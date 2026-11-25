@@ -130,6 +130,7 @@ set(TRAINING_NEW_SOURCES
     ops/popspa.cpp
     ops/calibration_portable.cpp
     ops/blur_ssim_portable.cpp
+    ops/mrnf_growth_portable.cpp
     losses/mask_loss.cpp
     strategies/strategy_utils.cpp
     strategies/postprocess_compaction.cpp
@@ -290,6 +291,7 @@ foreach(_blur_radius RANGE 1 5)
         COMPUTE blur_forward blur_forward_masked blur_reduce blur_branch blur_branch_masked blur_gradient blur_gradient_masked
         DEFINES LFS_BLUR_RADIUS=${_blur_radius} RELAXED_MATH)
 endforeach()
+lfs_add_gpu_program(lfs_training mrnf_growth_program SOURCE ops/mrnf_growth.slang COMPUTE fold_view mean_view fold_need blend_peak covered_factor retire_key)
 
 target_include_directories(lfs_training
     PUBLIC
