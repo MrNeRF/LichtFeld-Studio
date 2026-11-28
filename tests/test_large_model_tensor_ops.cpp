@@ -94,6 +94,36 @@ namespace {
         }
     }
 
+    // index_put_ row assignment into an [N, 6] float tensor whose elements pass 2^31 at row 357,913,942: a backend
+    // that addresses the destination row in 64 bits takes it (Metal, and CUDA with ff775e03d); the others stop with
+    // an error. The written rows must hold their values, their neighbours must stay zero. Vulkan bounds row
+    // assignment by elements by design (on NVIDIA its element helpers index from the buffer's start), so it is not
+    // asked here.
+    TEST_P(LargeModelTensorOps, IndexPutRowsPastInt32ElementsReachTheLastRows) {
+        if (GetParam() == GpuBackend::Vulkan)
+            GTEST_SKIP() << "Vulkan bounds index_put_ row assignment by elements, by design";
+        constexpr size_t n = 357'913'942 + 1024, width = 6;
+        LFS_LARGE_MODEL_NEEDS(n * width * sizeof(float));
+        Tensor state = Tensor::zeros({n, width}, Device::GPU);
+        const std::vector<int> rows{0, 357'913'940, 357'913'941, 357'913'942, static_cast<int>(n - 1)};
+        std::vector<float> values(rows.size() * width);
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = static_cast<float>(i + 1);
+        state.index_put_(host_tensor(rows, {rows.size()}, DataType::Int32).gpu(),
+                         host_tensor(values, {rows.size(), width}, DataType::Float32).gpu());
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto row = static_cast<size_t>(rows[r]);
+            const auto written = lm::host_copy<float>(state.slice(0, row, row + 1));
+            for (size_t c = 0; c < width; ++c)
+                EXPECT_EQ(written[c], values[r * width + c]) << "row " << row << ", column " << c;
+        }
+        for (const size_t row : {size_t{1}, size_t{357'913'939}, size_t{357'913'943}, n - 2}) {
+            const auto untouched = lm::host_copy<float>(state.slice(0, row, row + 1));
+            for (size_t c = 0; c < width; ++c)
+                EXPECT_EQ(untouched[c], 0.0f) << "row " << row << ", column " << c << " was written";
+        }
+    }
+
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelTensorOps,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
