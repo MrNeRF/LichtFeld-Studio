@@ -13,14 +13,17 @@ namespace lfs::core {
 
     namespace {
 
-        // Float4 slot index in the swizzled buffer for primitive p, float4 slot k.
-        __device__ __forceinline__ std::uint32_t shAt_device(
+        // Float4 slot index in the swizzled buffer for primitive p, float4 slot k. 64-bit: with 12 slots
+        // (SH degree 3) a 32-bit index wraps past 357.9M primitives. The block's start is 64-bit and the
+        // offset inside it (below 384) stays 32-bit.
+        __device__ __forceinline__ std::uint64_t shAt_device(
             std::uint32_t p,
             std::uint32_t k,
             std::uint32_t slots_per_primitive) {
             const std::uint32_t block = p / kShReorderSize;
             const std::uint32_t lane = p % kShReorderSize;
-            return block * (slots_per_primitive * kShReorderSize) + k * kShReorderSize + lane;
+            return static_cast<std::uint64_t>(block) * (slots_per_primitive * kShReorderSize) +
+                   (k * kShReorderSize + lane);
         }
 
         // Packing: read 4 consecutive floats from the 45-float canonical block (c0..c14, 15
