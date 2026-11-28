@@ -100,7 +100,8 @@ namespace lfs::core {
                 return;
 
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
-            float* canonical_row = dst + p * active_floats;
+            // 64-bit row start: p * 45 passes 2^32 at 95.4M primitives (SH degree 3).
+            float* canonical_row = dst + static_cast<std::size_t>(p) * active_floats;
 
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
                 const std::uint32_t start_off = k * 4u;
