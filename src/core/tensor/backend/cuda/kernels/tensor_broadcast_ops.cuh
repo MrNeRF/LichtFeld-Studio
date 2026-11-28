@@ -773,7 +773,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_same_shape_kernel(
         const T* __restrict__ a, const T* __restrict__ b, OutputT* __restrict__ c,
         size_t n, BinaryOp op) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n) {
             c[idx] = op(a[idx], b[idx]);
         }
@@ -783,7 +784,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_same_shape_vec4_kernel_float(
         const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c,
         size_t n, BinaryOp op) {
-        const size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t idx = vec_idx * 4;
         if (idx + 3 < n) {
             float4 av = reinterpret_cast<const float4*>(a)[vec_idx];
@@ -805,7 +807,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_kernel(
         const T* a, const T* b, OutputT* c, BroadcastBinaryParams params,
         BinaryOp op) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx >= params.c_elements)
             return;
 
