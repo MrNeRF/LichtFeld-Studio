@@ -268,6 +268,65 @@ namespace {
         }
     }
 
+    // What a masked assignment of n bytes holds: the destination, the values, the mask and the selection the
+    // assignment checks its count with, a byte an element each, and the backend's scan of the mask: 4 bytes an
+    // element on Metal and Vulkan (uint32), and on CUDA 4 (int) or, past INT32_MAX elements, 8 (int64).
+    size_t masked_assignment_bytes(const GpuBackend backend, const size_t n) {
+        const bool wide_scan =
+            backend == GpuBackend::CUDA && n > static_cast<size_t>(std::numeric_limits<int32_t>::max());
+        return n * (4 + (wide_scan ? 8 : 4));
+    }
+
+    // Masked assignment of `wrap` + 4,096 bytes with every element selected: the destination must equal the values
+    // in the three windows (or, past 2^32 - 1 on Metal and Vulkan, the assignment may refuse).
+    void assign_masked_bytes(const GpuBackend backend, const size_t wrap) {
+        const size_t n = wrap + kWindow;
+        Tensor destination = Tensor::zeros({n}, Device::GPU, DataType::UInt8);
+        Tensor values = Tensor::zeros({n}, Device::GPU, DataType::UInt8);
+        for (const size_t first : windows(wrap, n)) {
+            std::vector<uint8_t> v(kWindow);
+            for (size_t i = 0; i < kWindow; ++i)
+                v[i] = static_cast<uint8_t>(pattern(first + i) + 1);
+            values.slice(0, first, first + kWindow).copy_(host_tensor(v, {kWindow}, DataType::UInt8).gpu());
+        }
+        {
+            const Tensor mask = Tensor::ones_bool({n}, Device::GPU);
+            try {
+                destination[mask] = values;
+            } catch (const std::exception&) {
+                if (!may_refuse(backend, n))
+                    throw;
+                return; // the backend's documented stop
+            }
+        }
+        for (const size_t first : windows(wrap, n)) {
+            const auto got = lm::host_copy<uint8_t>(destination.slice(0, first, first + kWindow));
+            size_t wrong = 0, at = 0;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (got[i] != pattern(first + i) + 1 && wrong++ == 0)
+                    at = first + i;
+            EXPECT_EQ(wrong, 0u) << "destination[mask] = values: " << wrong << " of " << kWindow
+                                 << " elements from " << first << " wrong; first at " << at;
+        }
+    }
+
+    // Masked assignment of 2^31 + 4,096 bytes, every one selected: CUDA's masked scatter found each element's source
+    // with an int scan of the mask, which overflows past 2^31 selections. 25.8 GB on CUDA (its scan is int64 there),
+    // 17.2 GB on Metal and Vulkan.
+    TEST_P(LargeModelTensorOps, AssignsMaskedBytesPastInt32Selections) {
+        LFS_LARGE_MODEL_NEEDS(masked_assignment_bytes(GetParam(), kTwoTo31 + kWindow));
+        assign_masked_bytes(GetParam(), kTwoTo31);
+    }
+
+    // The same past 2^32 bytes: the masked scatter's kernel took its element at blockIdx.x * blockDim.x +
+    // threadIdx.x in 32 bits, which wraps at 2^32. 51.5 GB on CUDA and 34.4 GB on Metal and Vulkan, which stop such
+    // a count with an error: the second tier everywhere.
+    TEST_P(LargeModelTensorOps, AssignsMaskedBytesPastFourBillionElements) {
+        const size_t wrap = wrap_of_thread_index();
+        LFS_LARGE_MODEL_NEEDS(masked_assignment_bytes(GetParam(), wrap + kWindow));
+        assign_masked_bytes(GetParam(), wrap);
+    }
+
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelTensorOps,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
