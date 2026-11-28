@@ -28,10 +28,12 @@ namespace lfs::core::sh_value_quant {
 
         using lfs::core::sh_value::DeviceCodec16;
 
-        __device__ __forceinline__ std::uint32_t shAtF4(
+        // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
+        // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
+        __device__ __forceinline__ std::uint64_t shAtF4(
             std::uint32_t p, std::uint32_t k, std::uint32_t slots) {
             constexpr std::uint32_t R = lfs::core::kShReorderSize;
-            return (p / R) * (slots * R) + k * R + (p % R);
+            return static_cast<std::uint64_t>(p / R) * (slots * R) + (k * R + (p % R));
         }
 
         // Identical min/max tree as the original encode kernel: 256-wide
