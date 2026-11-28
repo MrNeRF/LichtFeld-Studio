@@ -17,7 +17,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +33,7 @@ namespace {
     namespace lm = lfs::test::large_model;
 
     constexpr size_t kTwoTo31 = size_t{1} << 31;
+    constexpr size_t kTwoTo32 = size_t{1} << 32;
     constexpr size_t kWindow = 4096; // elements checked at each place
 
     // The three places a test checks: the start, around `wrap` and the end of `count` elements.
@@ -43,6 +47,22 @@ namespace {
         Tensor host = Tensor::empty(shape, Device::CPU, dtype);
         std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(T));
         return host;
+    }
+
+    // A byte pattern of the element index, 0 to 4.
+    uint8_t pattern(const size_t i) { return static_cast<uint8_t>((i * 7 + 3) % 5); }
+
+    // The wrap point of the 2^32 tests: 2^32, or LFS_TEST_LARGE_OPS_WRAP.
+    size_t wrap_of_thread_index() {
+        if (const char* value = std::getenv("LFS_TEST_LARGE_OPS_WRAP"))
+            return static_cast<size_t>(std::strtoull(value, nullptr, 10));
+        return kTwoTo32;
+    }
+
+    // Metal and Vulkan may refuse a pointwise or mask count past 2^32 - 1 elements (checked_u32): a loud stop, not
+    // a wrong result. CUDA must take it.
+    bool may_refuse(const GpuBackend backend, const size_t count) {
+        return backend != GpuBackend::CUDA && count > std::numeric_limits<uint32_t>::max();
     }
 
     class LargeModelTensorOps : public ::testing::TestWithParam<GpuBackend> {
@@ -172,6 +192,78 @@ namespace {
                         at = first + i;
                 EXPECT_EQ(outside, 0u) << "randint: " << outside << " of " << kWindow << " elements from " << first
                                        << " outside [5, 9); first at " << at;
+            }
+        }
+    }
+
+    // Byte tensors that are zero except the three windows, where a holds pattern(i) and b holds 2: a > b must be true
+    // exactly where pattern(i) > 2.
+    struct ByteOperands {
+        Tensor a, b;
+    };
+    ByteOperands byte_operands(const size_t n, const size_t wrap) {
+        ByteOperands o{Tensor::zeros({n}, Device::GPU, DataType::UInt8), Tensor::zeros({n}, Device::GPU, DataType::UInt8)};
+        for (const size_t first : windows(wrap, n)) {
+            std::vector<uint8_t> a(kWindow), b(kWindow, 2);
+            for (size_t i = 0; i < kWindow; ++i)
+                a[i] = pattern(first + i);
+            o.a.slice(0, first, first + kWindow).copy_(host_tensor(a, {kWindow}, DataType::UInt8).gpu());
+            o.b.slice(0, first, first + kWindow).copy_(host_tensor(b, {kWindow}, DataType::UInt8).gpu());
+        }
+        return o;
+    }
+
+    // Comparisons of 2^32 + 4,096 bytes, the same-shape form and the broadcast one ([N / 2, 2] against [1, 2]). On
+    // CUDA the broadcast form takes the generic binary broadcast kernel, which took its element at
+    // blockIdx.x * blockDim.x + threadIdx.x in 32 bits: past 2^32 threads it rewrote the first elements and never
+    // wrote the last ones. The same-shape form of contiguous bytes takes launch_binary_op_generic, whose fallback
+    // for bytes is thrust::transform, and is checked past 2^32 too.
+    TEST_P(LargeModelTensorOps, ComparesBytesPastFourBillionElements) {
+        const size_t wrap = wrap_of_thread_index();
+        const size_t n = wrap + kWindow;
+        LFS_LARGE_MODEL_NEEDS(3 * n);
+        {
+            const ByteOperands o = byte_operands(n, wrap);
+            Tensor greater;
+            try {
+                greater = o.a.gt(o.b);
+            } catch (const std::exception&) {
+                if (!may_refuse(GetParam(), n))
+                    throw;
+                return; // the backend's documented stop
+            }
+            ASSERT_EQ(greater.dtype(), DataType::Bool);
+            for (const size_t first : windows(wrap, n)) {
+                const auto got = lm::host_copy<uint8_t>(greater.slice(0, first, first + kWindow));
+                size_t wrong = 0, at = 0;
+                for (size_t i = 0; i < got.size(); ++i)
+                    if ((got[i] != 0) != (pattern(first + i) > 2) && wrong++ == 0)
+                        at = first + i;
+                EXPECT_EQ(wrong, 0u) << "a > b, same shape: " << wrong << " of " << kWindow << " elements from "
+                                     << first << " wrong; first at " << at;
+            }
+        }
+        {
+            // a as [N / 2, 2] against [[2, 3]]: element i compares with 2 + i % 2.
+            const Tensor a = byte_operands(n, wrap).a.reshape(lfs::core::TensorShape({n / 2, size_t{2}}));
+            const Tensor b = host_tensor(std::vector<uint8_t>{2, 3}, {1, 2}, DataType::UInt8).gpu();
+            Tensor greater;
+            try {
+                greater = a.gt(b).reshape({-1});
+            } catch (const std::exception&) {
+                if (!may_refuse(GetParam(), n))
+                    throw;
+                return; // the backend's documented stop
+            }
+            ASSERT_EQ(static_cast<size_t>(greater.numel()), n);
+            for (const size_t first : windows(wrap, n)) {
+                const auto got = lm::host_copy<uint8_t>(greater.slice(0, first, first + kWindow));
+                size_t wrong = 0, at = 0;
+                for (size_t i = 0; i < got.size(); ++i)
+                    if ((got[i] != 0) != (pattern(first + i) > 2 + (first + i) % 2) && wrong++ == 0)
+                        at = first + i;
+                EXPECT_EQ(wrong, 0u) << "a > b, broadcast: " << wrong << " of " << kWindow << " elements from "
+                                     << first << " wrong; first at " << at;
             }
         }
     }
