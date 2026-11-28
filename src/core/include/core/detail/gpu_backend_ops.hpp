@@ -660,7 +660,9 @@ namespace lfs::core {
             void inference(StorageRef input, StorageRef output,
                            const InferenceProgram& program, ExecContext context) override;
             bool nn_kernels() const override { return false; }
-            bool index_copy_rows_in_64_bits() const override { return false; }
+            // index_copy scatters through scatter_kernel, which forms the destination as
+            // outer * dim_size * inner + row * inner + inner_idx in size_t.
+            bool index_copy_rows_in_64_bits() const override { return true; }
             void nn_linear(StorageRef, StorageRef, std::optional<StorageRef>, std::optional<StorageRef>,
                            std::optional<StorageRef>, StorageRef, const LinearProgram&, ExecContext) override;
             void nn_attention(StorageRef, StorageRef, StorageRef, std::optional<StorageRef>, StorageRef,
