@@ -34,13 +34,16 @@ namespace gsplat_lfs {
         return (d + 1u) * (d + 1u);
     }
 
-    __device__ __forceinline__ uint32_t shAt(
+    // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
+    // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
+    __device__ __forceinline__ uint64_t shAt(
         const uint32_t primitive_idx,
         const uint32_t float4_slot,
         const uint32_t slots_per_primitive) {
         const uint32_t block = primitive_idx / kShReorderSize;
         const uint32_t lane = primitive_idx % kShReorderSize;
-        return block * (slots_per_primitive * kShReorderSize) + float4_slot * kShReorderSize + lane;
+        return static_cast<uint64_t>(block) * (slots_per_primitive * kShReorderSize) +
+               (float4_slot * kShReorderSize + lane);
     }
 
     __device__ __forceinline__ float float4_component(const float4 v, const uint32_t component) {
