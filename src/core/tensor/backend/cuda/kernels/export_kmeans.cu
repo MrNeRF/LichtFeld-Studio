@@ -153,14 +153,16 @@ namespace lfs::core::export_cuda {
             return data.gpu().contiguous();
         }
 
-        __device__ __forceinline__ std::uint32_t shAt_device(
+        // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M points.
+        // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
+        __device__ __forceinline__ std::uint64_t shAt_device(
             std::uint32_t p,
             std::uint32_t k,
             std::uint32_t slots_per_primitive) {
             const std::uint32_t block = p / lfs::core::kShReorderSize;
             const std::uint32_t lane = p % lfs::core::kShReorderSize;
-            return block * (slots_per_primitive * lfs::core::kShReorderSize) +
-                   k * lfs::core::kShReorderSize + lane;
+            return static_cast<std::uint64_t>(block) * (slots_per_primitive * lfs::core::kShReorderSize) +
+                   (k * lfs::core::kShReorderSize + lane);
         }
 
         __device__ __forceinline__ float float4_component(const float4 v, const std::uint32_t component) {
