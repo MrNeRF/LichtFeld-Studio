@@ -545,8 +545,10 @@ namespace gsplat_lfs {
                 }
             }
         } else {
+            // 64-bit row start: elem_id * 48 passes 2^32 at 89.5M Gaussians (SH degree 3).
+            const size_t row = static_cast<size_t>(elem_id) * (K * 3u);
             for (uint32_t k = 0; k < coeff_count; ++k) {
-                v_coeffs[elem_id * K * 3u + k * 3u + c] = v_coeffs_local[k * 3u + c];
+                v_coeffs[row + k * 3u + c] = v_coeffs_local[k * 3u + c];
             }
         }
         if (compute_dir_grad) {
@@ -577,7 +579,7 @@ namespace gsplat_lfs {
         if (grad_sh0 != nullptr) {
             grad_sh0[elem_id * 3u + c] += v_coeff;
         } else {
-            v_coeffs[elem_id * K * 3u + c] = v_coeff;
+            v_coeffs[static_cast<size_t>(elem_id) * (K * 3u) + c] = v_coeff;
         }
     }
 

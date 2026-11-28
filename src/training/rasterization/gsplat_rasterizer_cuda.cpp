@@ -786,7 +786,8 @@ namespace lfs::training {
             size_t v_quats_size = align(N * 4 * sizeof(float));
             size_t v_scales_size = align(N * 3 * sizeof(float));
             size_t v_opacities_size = align(N * sizeof(float));
-            size_t v_sh_coeffs_size = align(N * K * 3 * sizeof(float));
+            // 64-bit product: N * K * 3 passes 2^32 at 89.5M Gaussians with K = 16 (SH degree 3).
+            size_t v_sh_coeffs_size = align(static_cast<size_t>(N) * K * 3 * sizeof(float));
 
             size_t total_bwd_size = v_render_colors_size + v_render_alphas_size +
                                     v_means_size + v_quats_size + v_scales_size +
