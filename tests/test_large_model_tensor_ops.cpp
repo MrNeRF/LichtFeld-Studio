@@ -30,6 +30,12 @@ namespace {
     namespace lm = lfs::test::large_model;
 
     constexpr size_t kTwoTo31 = size_t{1} << 31;
+    constexpr size_t kWindow = 4096; // elements checked at each place
+
+    // The three places a test checks: the start, around `wrap` and the end of `count` elements.
+    std::array<size_t, 3> windows(const size_t wrap, const size_t count) {
+        return {0, wrap - kWindow / 2, count - kWindow};
+    }
 
     // A host tensor of `values`, shaped `shape`.
     template <class T>
@@ -121,6 +127,52 @@ namespace {
             const auto untouched = lm::host_copy<float>(state.slice(0, row, row + 1));
             for (size_t c = 0; c < width; ++c)
                 EXPECT_EQ(untouched[c], 0.0f) << "row " << row << ", column " << c << " was written";
+        }
+    }
+
+    // The uniform, Bernoulli and integer random fills of 2^31 + 4,096 elements: CUDA's kernels took their element
+    // from an int thread index, which goes negative past 2^31, and the elements there were never filled. Every
+    // element of the three windows must hold a value of its fill: uniform in [2, 3] (written over zeros),
+    // Bernoulli with p = 1 a one (a draw of exactly 1.0 may give a zero: at least 99% of each window), integers
+    // in [5, 9).
+    TEST_P(LargeModelTensorOps, RandomFillsReachPastInt32Elements) {
+        constexpr size_t n = kTwoTo31 + kWindow;
+        LFS_LARGE_MODEL_NEEDS(n * sizeof(float));
+        {
+            Tensor t = Tensor::zeros({n}, Device::GPU);
+            t.uniform_(2.0f, 3.0f);
+            for (const size_t first : windows(kTwoTo31, n)) {
+                const auto got = lm::host_copy<float>(t.slice(0, first, first + kWindow));
+                size_t outside = 0, at = 0;
+                for (size_t i = 0; i < got.size(); ++i)
+                    if (!(got[i] >= 2.0f && got[i] <= 3.0f) && outside++ == 0)
+                        at = first + i;
+                EXPECT_EQ(outside, 0u) << "uniform_: " << outside << " of " << kWindow << " elements from "
+                                       << first << " outside [2, 3]; first at " << at;
+            }
+        }
+        {
+            const Tensor t = Tensor::bernoulli({n}, 1.0f, Device::GPU, DataType::Float32);
+            for (const size_t first : windows(kTwoTo31, n)) {
+                const auto got = lm::host_copy<float>(t.slice(0, first, first + kWindow));
+                size_t ones = 0;
+                for (const float v : got)
+                    ones += v == 1.0f;
+                EXPECT_GE(ones, kWindow * 99 / 100)
+                    << "bernoulli(p = 1): " << ones << " ones of " << kWindow << " elements from " << first;
+            }
+        }
+        {
+            const Tensor t = Tensor::randint({n}, 5, 9, Device::GPU, DataType::Int32);
+            for (const size_t first : windows(kTwoTo31, n)) {
+                const auto got = lm::host_copy<int32_t>(t.slice(0, first, first + kWindow));
+                size_t outside = 0, at = 0;
+                for (size_t i = 0; i < got.size(); ++i)
+                    if ((got[i] < 5 || got[i] >= 9) && outside++ == 0)
+                        at = first + i;
+                EXPECT_EQ(outside, 0u) << "randint: " << outside << " of " << kWindow << " elements from " << first
+                                       << " outside [5, 9); first at " << at;
+            }
         }
     }
 
