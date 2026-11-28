@@ -426,19 +426,21 @@ namespace lfs::core::export_cuda {
         }
 
         __global__ void prepare_half_sh_kernel(const float4* sh, const float* centroids, half* points, half* palette, int n, int k) {
-            const int i = blockIdx.x * blockDim.x + threadIdx.x;
-            const int row = i / 48, d = i % 48;
-            const int np = (n + 127) / 128 * 128, kp = (k + 31) / 32 * 32;
+            // 64-bit element index: the points' half matrix holds np * 48 halves, past 2^31 from 44.7M points.
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const size_t row = i / 48;
+            const int d = static_cast<int>(i % 48);
+            const size_t np = (static_cast<size_t>(n) + 127) / 128 * 128, kp = (static_cast<size_t>(k) + 31) / 32 * 32;
             if (row < np) {
                 float v = 0;
-                if (row < n && d < 45) {
-                    const auto slot = sh[shAt_device(row, d / 4, 12)];
+                if (row < static_cast<size_t>(n) && d < 45) {
+                    const auto slot = sh[shAt_device(static_cast<std::uint32_t>(row), d / 4, 12)];
                     v = reinterpret_cast<const float*>(&slot)[d % 4];
                 }
                 points[i] = __float2half_rn(v);
             }
             if (row < kp)
-                palette[i] = __float2half_rn(row < k && d < 45 ? centroids[row * 45 + d] : 0);
+                palette[i] = __float2half_rn(row < static_cast<size_t>(k) && d < 45 ? centroids[row * 45 + d] : 0);
         }
 
         // Half-precision products only reject distant candidates. Every possible
@@ -499,7 +501,7 @@ namespace lfs::core::export_cuda {
             const int warp = tid / 32;
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> a[3];
             for (int d = 0; d < D; d += 16)
-                nvcuda::wmma::load_matrix_sync(a[d / 16], half_points + (start + (warp / 2) * 16) * D + d, D);
+                nvcuda::wmma::load_matrix_sync(a[d / 16], half_points + static_cast<size_t>(start + (warp / 2) * 16) * D + d, D);
 #endif
             for (int base = 0; base < k; base += C) {
                 if (tid < C)
