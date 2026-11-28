@@ -73,7 +73,9 @@ namespace lfs::core {
 
             const bool valid_primitive = p < n_primitives;
             const std::uint32_t active_floats = valid_primitive ? active_coeffs_rest * 3u : 0u;
-            const float* canonical_row = valid_primitive ? src + p * active_coeffs_rest * 3u : nullptr;
+            // 64-bit row start: p * 45 passes 2^32 at 95.4M primitives (SH degree 3).
+            const float* canonical_row =
+                valid_primitive ? src + static_cast<std::size_t>(p) * (active_coeffs_rest * 3u) : nullptr;
 
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
                 float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
