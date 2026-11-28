@@ -32,7 +32,8 @@ namespace lfs::core::tensor_ops {
         __global__ void affine_transform_vec4_kernel(const float* __restrict__ input,
                                                      float* __restrict__ output,
                                                      size_t n, float a, float b) {
-            const size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+            // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+            const size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             const size_t idx = vec_idx * 4;
 
             if (idx + 3 < n) {
@@ -52,7 +53,8 @@ namespace lfs::core::tensor_ops {
         __global__ void affine_transform_scalar_kernel(const float* __restrict__ input,
                                                        float* __restrict__ output,
                                                        size_t n, float a, float b) {
-            const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx < n) {
                 output[idx] = fmaf(a, input[idx], b);
             }
@@ -126,7 +128,8 @@ namespace lfs::core::tensor_ops {
         __global__ void pointwise_chain_vec4_kernel(const float* __restrict__ input,
                                                     float* __restrict__ output,
                                                     size_t n, FusedPointwiseOpChain chain) {
-            const size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+            // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+            const size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             const size_t idx = vec_idx * 4;
 
             if (idx + 3 < n) {
@@ -146,7 +149,8 @@ namespace lfs::core::tensor_ops {
         __global__ void pointwise_chain_scalar_kernel(const float* __restrict__ input,
                                                       float* __restrict__ output,
                                                       size_t n, FusedPointwiseOpChain chain) {
-            const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx < n) {
                 output[idx] = apply_chain(input[idx], chain, idx);
             }
