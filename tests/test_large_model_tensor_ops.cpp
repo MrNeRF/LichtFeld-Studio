@@ -327,6 +327,34 @@ namespace {
         assign_masked_bytes(GetParam(), wrap);
     }
 
+    // masked_select of 2^31 + 4,096 bytes, every one selected, as the masked assignment above checks its count with
+    // it. On CUDA the count is count_nonzero's grid-stride kernel and the selection thrust::copy_if, whose offsets
+    // past INT32_MAX items depend on the CCCL version. The selection must equal the input in the three windows.
+    TEST_P(LargeModelTensorOps, SelectsMaskedBytesPastInt32Elements) {
+        constexpr size_t n = kTwoTo31 + kWindow;
+        // The input, the mask and the selection, a byte an element each, and on Metal and Vulkan their uint32 scan.
+        LFS_LARGE_MODEL_NEEDS(n * (GetParam() == GpuBackend::CUDA ? 3 : 7));
+        Tensor input = Tensor::zeros({n}, Device::GPU, DataType::UInt8);
+        for (const size_t first : windows(kTwoTo31, n)) {
+            std::vector<uint8_t> v(kWindow);
+            for (size_t i = 0; i < kWindow; ++i)
+                v[i] = static_cast<uint8_t>(pattern(first + i) + 1);
+            input.slice(0, first, first + kWindow).copy_(host_tensor(v, {kWindow}, DataType::UInt8).gpu());
+        }
+        const Tensor mask = Tensor::ones_bool({n}, Device::GPU);
+        const Tensor selected = input.masked_select(mask);
+        ASSERT_EQ(static_cast<size_t>(selected.numel()), n);
+        for (const size_t first : windows(kTwoTo31, n)) {
+            const auto got = lm::host_copy<uint8_t>(selected.slice(0, first, first + kWindow));
+            size_t wrong = 0, at = 0;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (got[i] != pattern(first + i) + 1 && wrong++ == 0)
+                    at = first + i;
+            EXPECT_EQ(wrong, 0u) << "masked_select: " << wrong << " of " << kWindow << " elements from " << first
+                                 << " wrong; first at " << at;
+        }
+    }
+
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelTensorOps,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
