@@ -120,13 +120,42 @@ namespace lfs::core::tensor_ops {
         launch_masked_fill_impl(data, mask, val, n, s);
     }
 
-    template <typename T>
+    template <typename T, typename ScanT>
     __global__ void masked_scatter_compact_kernel(T* data, const unsigned char* mask,
-                                                  const T* src, const int* scan, size_t n) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                                  const T* src, const ScanT* scan, size_t n) {
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n && mask[idx]) {
             data[idx] = src[scan[idx]];
         }
+    }
+
+    namespace {
+        // Reads a mask byte as a 64-bit count. CUB's scan accumulates in the type of its input and initial value,
+        // and two bytes sum as int, so a 64-bit output alone would still count in int.
+        struct mask_byte_as_int64 {
+            __host__ __device__ std::int64_t operator()(unsigned char selected) const {
+                return static_cast<std::int64_t>(selected);
+            }
+        };
+    } // namespace
+
+    template <typename T, typename ScanT, typename CountIt>
+    void masked_scatter_with_scan(T* data, const unsigned char* mask, CountIt counts, const T* src, size_t n,
+                                  cudaStream_t stream) {
+        ScopedDeviceBuffer scan_result(
+            n * sizeof(ScanT), stream, "tensor.masked_scatter_scan");
+        run_cub_operation(
+            "cub::DeviceScan::ExclusiveSum", stream,
+            [&](void* workspace, size_t& workspace_bytes) {
+                return cub::DeviceScan::ExclusiveSum(
+                    workspace, workspace_bytes, counts, scan_result.as<ScanT>(), n, stream);
+            });
+
+        const size_t blocks = (n + 255) / 256;
+        masked_scatter_compact_kernel<T, ScanT><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+            data, mask, src, scan_result.as<ScanT>(), n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.masked_scatter_compact");
     }
 
     template <typename T>
@@ -134,20 +163,14 @@ namespace lfs::core::tensor_ops {
                                     const T* src, size_t n, size_t src_size, cudaStream_t stream) {
         if (n == 0 || src_size == 0)
             return;
-
-        ScopedDeviceBuffer scan_result(
-            n * sizeof(int), stream, "tensor.masked_scatter_scan");
-        run_cub_operation(
-            "cub::DeviceScan::ExclusiveSum", stream,
-            [&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceScan::ExclusiveSum(
-                    workspace, workspace_bytes, mask, scan_result.as<int>(), n, stream);
-            });
-
-        int blocks = (n + 255) / 256;
-        masked_scatter_compact_kernel<T><<<blocks, 256, 0, stream>>>(
-            data, mask, src, scan_result.as<int>(), n);
-        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.masked_scatter_compact");
+        // The scan counts the selected elements before each one. An int holds the count of any mask of at most
+        // INT32_MAX elements, which scans as before; a longer mask scans in 64 bits.
+        if (n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            masked_scatter_with_scan<T, int>(data, mask, mask, src, n, stream);
+        } else {
+            masked_scatter_with_scan<T, std::int64_t>(
+                data, mask, thrust::make_transform_iterator(mask, mask_byte_as_int64{}), src, n, stream);
+        }
     }
 
     void launch_masked_scatter(float* data, const unsigned char* mask,
@@ -599,7 +622,8 @@ namespace lfs::core::tensor_ops {
                                   const size_t* in_shape, const size_t* idx_shape,
                                   size_t in_rank, size_t idx_rank, int dim, size_t total, int boundary,
                                   DeviceFaultRecord* fault, uint32_t op_id, bool trap_after_record) {
-        size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (tid >= total)
             return;
 
