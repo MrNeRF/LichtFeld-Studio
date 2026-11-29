@@ -170,15 +170,13 @@ namespace {
         const ShFormat format = q16 ? ShFormat::Q16 : model.shN().dtype() == DataType::Float16 ? ShFormat::Float16
                                                                                                : ShFormat::Float32;
         for (const auto& [first, count] : {std::pair{size_t{0}, kHeadRows}, std::pair{far_begin, kFarRows}}) {
-            const lm::Store store{.format = format, .rows = rows, .values = model.shN(),
-                                  .bounds = q16 ? model.shN_value_bounds() : Tensor{}};
+            const lm::Store store{.format = format, .rows = rows, .values = model.shN(), .bounds = q16 ? model.shN_value_bounds() : Tensor{}};
             // Decode the rows to canonical on the host through the CPU codec (64-bit offsets).
             const size_t aligned_first = first / lm::kQuantBlock * lm::kQuantBlock;
             const size_t aligned_end = (first + count + lm::kQuantBlock - 1) / lm::kQuantBlock * lm::kQuantBlock;
             const size_t n = std::min(aligned_end, rows) - aligned_first;
             const size_t padded = (n + lm::kReorder - 1) / lm::kReorder * lm::kReorder;
-            lm::Store host{.format = format, .rows = n,
-                           .values = lm::values_of_rows(store.values, format, aligned_first, padded).cpu().contiguous()};
+            lm::Store host{.format = format, .rows = n, .values = lm::values_of_rows(store.values, format, aligned_first, padded).cpu().contiguous()};
             if (q16)
                 host.bounds = store.bounds.slice(0, aligned_first / lm::kQuantBlock * 2,
                                                  (aligned_first + n + lm::kQuantBlock - 1) / lm::kQuantBlock * 2)

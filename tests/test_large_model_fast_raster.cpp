@@ -24,10 +24,10 @@
 
 #include <array>
 #include <cstdint>
-#include <tuple>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -112,9 +112,7 @@ namespace {
             for (size_t k = 0; k < kVisible.size(); ++k) {
                 const size_t m = visible_rows[k];
                 const auto f = static_cast<float>(k);
-                means.slice(0, m, m + 1).copy_(host_tensor({(kVisible[k].u - kCenter) * kDepth / kFocal,
-                                                            (kVisible[k].v - kCenter) * kDepth / kFocal, 0.01f * f},
-                                                           {1, 3}).gpu());
+                means.slice(0, m, m + 1).copy_(host_tensor({(kVisible[k].u - kCenter) * kDepth / kFocal, (kVisible[k].v - kCenter) * kDepth / kFocal, 0.01f * f}, {1, 3}).gpu());
                 rotations.slice(0, m, m + 1).copy_(host_tensor({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}).gpu());
                 sh0.slice(0, m, m + 1).copy_(host_tensor({0.1f * f, -0.05f * f, 0.02f * f}, {1, 1, 3}).gpu());
             }
@@ -123,9 +121,7 @@ namespace {
             const Tensor background = host_tensor({0, 0, 0}, {3}).gpu();
             const Tensor none;
             const ops::ShParams sh_params{.storage = storage_of(sh.format), .active_bases = 16, .layout_bases = 16};
-            const ops::SplatInputs splats{.means = means, .raw_scales = scales, .raw_rotations = rotations,
-                                          .raw_opacities = opacities, .sh0 = sh0, .shN = sh.values,
-                                          .sh_value_bounds = sh.format == ShFormat::Q16 ? sh.bounds : none};
+            const ops::SplatInputs splats{.means = means, .raw_scales = scales, .raw_rotations = rotations, .raw_opacities = opacities, .sh0 = sh0, .shN = sh.values, .sh_value_bounds = sh.format == ShFormat::Q16 ? sh.bounds : none};
             Tensor image, alpha, depth, normal;
             ops::RasterResult result;
             if (rasterizer == Rasterizer::Fast) {
@@ -192,8 +188,7 @@ namespace {
             compact_rows[k] = lm::compact_row(kVisible[k].row);
         }
 
-        const lm::Store small{.format = format, .rows = lm::kCompactRows, .values = compact.values.gpu(),
-                              .bounds = format == ShFormat::Q16 ? compact.bounds.gpu() : Tensor{}};
+        const lm::Store small{.format = format, .rows = lm::kCompactRows, .values = compact.values.gpu(), .bounds = format == ShFormat::Q16 ? compact.bounds.gpu() : Tensor{}};
         const Rendered reference = render(lm::kCompactRows, small, compact_rows);
         ASSERT_EQ(reference.alpha.size(), size_t{kSize} * kSize) << "the reference frame did not render";
         // Not a vacuous frame: every visible splat covers its pixel.

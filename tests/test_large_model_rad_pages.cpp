@@ -136,7 +136,7 @@ namespace {
         const auto got = quantize_page(*big, attributes(lm::kRows, true), block.begin, count);
 
         static constexpr std::array<const char*, 7> kRegions{"positions", "colours", "SH", "rotations",
-                                                              "scales",    "opacities", "page frame"};
+                                                             "scales", "opacities", "page frame"};
         ASSERT_EQ(got.size(), expected.size());
         for (size_t r = 0; r < got.size(); ++r) {
             ASSERT_EQ(got[r].size(), expected[r].size()) << kRegions[r];

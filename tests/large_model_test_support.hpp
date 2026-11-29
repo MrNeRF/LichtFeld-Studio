@@ -308,14 +308,12 @@ namespace lfs::test::large_model {
             std::memcpy(data + row * kCells, values.data(), sizeof(float) * kCells);
             touched[row / kQuantBlock] = true;
         }
-        Store result{.format = ShFormat::Q16, .rows = compact_q16.rows, .values = compact_q16.values.clone(),
-                     .bounds = compact_q16.bounds.clone()};
+        Store result{.format = ShFormat::Q16, .rows = compact_q16.rows, .values = compact_q16.values.clone(), .bounds = compact_q16.bounds.clone()};
         for (size_t block = 0; block < touched.size(); ++block) {
             if (!touched[block])
                 continue;
             const size_t first = block * kQuantBlock;
-            Store rows{.format = ShFormat::Canonical, .rows = kQuantBlock,
-                       .values = values_of_rows(canonical.values, ShFormat::Canonical, first, kQuantBlock).contiguous()};
+            Store rows{.format = ShFormat::Canonical, .rows = kQuantBlock, .values = values_of_rows(canonical.values, ShFormat::Canonical, first, kQuantBlock).contiguous()};
             Store encoded = cpu_store(ShFormat::Q16, kQuantBlock);
             convert(rows, encoded, {.count = kQuantBlock});
             values_of_rows(result.values, ShFormat::Q16, first, kQuantBlock).copy_(encoded.values);

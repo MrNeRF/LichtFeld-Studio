@@ -173,8 +173,7 @@ namespace {
         }
 
         static lm::Store to_device(const lm::Store& host) {
-            return {.format = host.format, .rows = host.rows, .values = host.values.gpu(),
-                    .bounds = host.format == ShFormat::Q16 ? host.bounds.gpu() : Tensor{}};
+            return {.format = host.format, .rows = host.rows, .values = host.values.gpu(), .bounds = host.format == ShFormat::Q16 ? host.bounds.gpu() : Tensor{}};
         }
 
         std::optional<lfs::test::DefaultGpuBackendForTesting> session_;

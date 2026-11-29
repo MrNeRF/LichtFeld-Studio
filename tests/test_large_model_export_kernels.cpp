@@ -25,13 +25,13 @@
 #include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <optional>
 #include <string>
-#include <array>
 #include <tuple>
 #include <vector>
 
@@ -50,7 +50,8 @@ namespace {
 
     // The label each block's points must get against the centroids {0, V, W}.
     int32_t expected_label(const lm::Block& block) {
-        return !block.holds_values ? 0 : block.begin == 0 ? 2 : 1;
+        return !block.holds_values ? 0 : block.begin == 0 ? 2
+                                                          : 1;
     }
 
     class LargeModelExportKmeans : public ::testing::TestWithParam<std::tuple<GpuBackend, bool>> {

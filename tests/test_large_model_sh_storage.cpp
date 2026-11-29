@@ -142,10 +142,10 @@ namespace {
         std::string unavailable_;
     };
 
-#define LFS_LARGE_MODEL_NEEDS(bytes)                         \
-    do {                                                     \
-        if (const auto reason = lm::skip_reason(bytes))      \
-            GTEST_SKIP() << *reason;                         \
+#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
+    do {                                                \
+        if (const auto reason = lm::skip_reason(bytes)) \
+            GTEST_SKIP() << *reason;                    \
     } while (false)
 
 #define LFS_LARGE_MODEL_OR_SKIP(optional) \
@@ -443,8 +443,7 @@ namespace {
         const std::vector<size_t> rows = shuffled_rows({0, 2, 3}, 4207);
         Tensor canonical = Tensor::zeros({rows.size() * lm::kCells}, Device::GPU);
         sh_->gather_canonical(source->values, lm::index_tensor<int64_t>(rows, Device::GPU), canonical,
-                              {.source_rows = lm::kRows, .count = rows.size(), .source_rest = lm::kRest,
-                               .destination_rest = lm::kRest});
+                              {.source_rows = lm::kRows, .count = rows.size(), .source_rest = lm::kRest, .destination_rest = lm::kRest});
         lm::Store reference = lm::cpu_store(ShFormat::Canonical, rows.size());
         const Tensor indices = lm::index_tensor<int64_t>(compact_rows(rows), Device::CPU);
         lm::convert(lm::compact_blocks(ShFormat::Float32), reference, {.count = rows.size()}, &indices);
@@ -576,8 +575,7 @@ namespace {
         };
 
         // The reference: the compact stores on the device.
-        lm::Store small{.format = ShFormat::Q16, .rows = lm::kCompactRows, .values = compact_values.values.gpu(),
-                        .bounds = compact_values.bounds.gpu()};
+        lm::Store small{.format = ShFormat::Q16, .rows = lm::kCompactRows, .values = compact_values.values.gpu(), .bounds = compact_values.bounds.gpu()};
         Tensor small_packed, small_bounds;
         step(small, compact_gradient.values.gpu(), lm::kCompactRows, small_packed, small_bounds);
 

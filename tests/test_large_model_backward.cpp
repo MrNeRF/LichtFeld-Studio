@@ -149,8 +149,7 @@ namespace {
         // require a valid one.
         const Tensor no_sh_rest = Tensor::zeros({0}, Device::GPU);
         const ops::ShParams sh{.storage = ops::ShStorage::Float32, .active_bases = 1, .layout_bases = 1};
-        const ops::SplatInputs splats{.means = m.means, .raw_scales = m.scales, .raw_rotations = m.rotations,
-                                      .raw_opacities = m.opacities, .sh0 = m.sh0, .shN = no_sh_rest, .sh_value_bounds = none};
+        const ops::SplatInputs splats{.means = m.means, .raw_scales = m.scales, .raw_rotations = m.rotations, .raw_opacities = m.opacities, .sh0 = m.sh0, .shN = no_sh_rest, .sh_value_bounds = none};
         Gradients g{{Tensor::zeros({rows, 3}, Device::GPU), Tensor::zeros({rows, 3}, Device::GPU),
                      Tensor::zeros({rows, 4}, Device::GPU), Tensor::zeros({rows, 1}, Device::GPU),
                      Tensor::zeros({rows, 1, 3}, Device::GPU)}};
@@ -192,7 +191,8 @@ namespace {
                                               .joint_bits = 0,
                                               .primitives = static_cast<int>(rows),
                                               .elements = i < 5 ? static_cast<int>(std::min<size_t>(parameters[i]->numel(), 0x7fffffff)) : 0,
-                                              .attributes = i == 2 ? 4 : i == 3 ? 1 : 3,
+                                              .attributes = i == 2 ? 4 : i == 3 ? 1
+                                                                                : 3,
                                               .enabled = false,
                                               .gradient = i < 5 ? g[i] : Tensor{}};
             };

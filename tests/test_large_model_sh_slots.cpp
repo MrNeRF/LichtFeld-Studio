@@ -142,8 +142,7 @@ namespace {
         Tensor destination = Tensor::zeros({lfs::core::sh_swizzled_float_count(rows.size(), lm::kRest)}, Device::GPU,
                                            DataType::UInt8);
         sh_->gather_swizzled(*source, lm::index_tensor<int32_t>(rows, Device::GPU), destination,
-                             {.source_rows = kSlotRows, .count = rows.size(), .destination_offset = 0,
-                              .source_rest = lm::kRest, .destination_rest = lm::kRest});
+                             {.source_rows = kSlotRows, .count = rows.size(), .destination_offset = 0, .source_rest = lm::kRest, .destination_rest = lm::kRest});
         const auto bytes = lm::host_copy<uint8_t>(destination);
         size_t wrong = 0;
         std::string first;

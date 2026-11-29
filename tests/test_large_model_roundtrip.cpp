@@ -302,7 +302,10 @@ namespace {
         ASSERT_TRUE(captured) << lfs::format_for_developer(captured.error());
         ASSERT_TRUE(document->set_splat(node, std::move(*captured)));
         ASSERT_TRUE(document->edit_project().upsert_embed_decision(project::EmbedDecision{
-            .uuid = node, .node_uuid = node, .payload_fourcc = "SPLT", .decision = "embedded",
+            .uuid = node,
+            .node_uuid = node,
+            .payload_fourcc = "SPLT",
+            .decision = "embedded",
             .reason = "large model round trip"}));
         // An embedded payload needs the provenance of its import (the save fills in its content hash).
         project::ReferenceFingerprint fingerprint;
@@ -317,8 +320,7 @@ namespace {
             .import_locator = {.preferred = "assets/model.ply", .base = project::LocatorBase::Project},
             .import_fingerprint = fingerprint}));
         const auto saved = document->save(
-            path, {.commit = {.kind = project::CommitKind::Explicit, .commit_uuid = uuid(tag + 2),
-                              .snapshot_uuid = uuid(tag + 3), .wallclock_unix_ns = 200},
+            path, {.commit = {.kind = project::CommitKind::Explicit, .commit_uuid = uuid(tag + 2), .snapshot_uuid = uuid(tag + 3), .wallclock_unix_ns = 200},
                    .file_uuid = uuid(tag + 4)});
         ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
     }
@@ -442,9 +444,7 @@ namespace {
             const fs::path cropped_ply = folder / "cropped.ply";
             const auto saved = lfs::io::save_ply(cropped, {.output_path = cropped_ply});
             ASSERT_TRUE(saved) << saved.error().format();
-            expect_ply(cropped_ply, reference, rows,
-                       [&](const uint64_t r) { return r >= first_row && r < end_row; }, end_row - first_row,
-                       "PLY export through a crop box");
+            expect_ply(cropped_ply, reference, rows, [&](const uint64_t r) { return r >= first_row && r < end_row; }, end_row - first_row, "PLY export through a crop box");
             fs::remove(cropped_ply);
         }
         model = SplatData{}; // the rest needs only the exported file and the reference

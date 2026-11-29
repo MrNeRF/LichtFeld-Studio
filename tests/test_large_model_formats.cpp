@@ -49,7 +49,7 @@ namespace {
 
     constexpr size_t kSogLimit = 100'000'000;
     constexpr size_t kSpzLimit = 30'000'000;
-    constexpr size_t kMsgpackLimitSh3 = 47'721'859;   // 90 bytes of specular SH a splat pass 2^32 - 1 bytes
+    constexpr size_t kMsgpackLimitSh3 = 47'721'859; // 90 bytes of specular SH a splat pass 2^32 - 1 bytes
     static_assert(kMsgpackLimitSh3 * 90 > (size_t{1} << 32) - 1 && (kMsgpackLimitSh3 - 1) * 90 <= (size_t{1} << 32) - 1);
 
     // Means, sh0, scaling, rotation and opacity: 14 floats a splat.

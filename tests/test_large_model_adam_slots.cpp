@@ -116,8 +116,7 @@ namespace {
             adam->step_sh(values.values, packed, bounds, values.bounds, gradient, masks, ops::AdamHyper{},
                           ops::AdamModifiers{}, params);
         };
-        lm::Store small{.format = lm::ShFormat::Q16, .rows = kCompact, .values = compact_values.values.gpu(),
-                        .bounds = compact_values.bounds.gpu()};
+        lm::Store small{.format = lm::ShFormat::Q16, .rows = kCompact, .values = compact_values.values.gpu(), .bounds = compact_values.bounds.gpu()};
         Tensor small_packed, small_bounds;
         step(small, compact_gradient.values.gpu(), kCompact, small_packed, small_bounds);
 
