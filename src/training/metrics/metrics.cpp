@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metrics.hpp"
+#include "../components/corner_wedges.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../noise_infill.hpp"
 #include "../rasterization/fast_rasterizer.hpp"
@@ -996,6 +997,21 @@ namespace lfs::training {
                 }
             }
 
+            const auto corner_wedges =
+                camera.has_alpha() ? std::optional<CornerWedges>{}
+                                   : find_corner_wedges(inputs.gt_image, kResampledPhotoReach);
+            if (corner_wedges) {
+                const auto outside_wedges = corner_wedge_weight(*corner_wedges, 0, 0, corner_wedges->width,
+                                                                corner_wedges->height);
+                const auto without_wedges = [&outside_wedges](const lfs::core::Tensor& mask) {
+                    const auto kept = mask.is_valid() ? mask.to(lfs::core::DataType::Float32) * outside_wedges
+                                                      : outside_wedges;
+                    return kept.gt(0.5f).to(lfs::core::DataType::UInt8).contiguous();
+                };
+                validity_mask = without_wedges(validity_mask);
+                metric_mask = without_wedges(metric_mask);
+            }
+
             if (const auto range = lfs::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
                 if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
                     return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
@@ -1139,9 +1155,9 @@ namespace lfs::training {
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = warp_to_distorted,
+                .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
                 .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
-                                   mask_splat != nullptr ||
+                                   mask_splat != nullptr || corner_wedges.has_value() ||
                                    lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied};
         } catch (const std::exception& e) {

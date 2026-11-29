@@ -2376,6 +2376,17 @@ namespace lfs::training {
         }
     } // namespace
 
+    const CornerWedges* Trainer::corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo) {
+        if (camera.has_alpha())
+            return nullptr;
+        const int height = static_cast<int>(photo.shape()[1]);
+        const int width = static_cast<int>(photo.shape()[2]);
+        auto& cached = corner_wedges_[camera.uid()];
+        if (cached.height != height || cached.width != width)
+            cached = {.height = height, .width = width, .wedges = find_corner_wedges(photo, kResampledPhotoReach)};
+        return cached.wedges ? &*cached.wedges : nullptr;
+    }
+
     void Trainer::install_cropbox_view_damping(
         lfs::core::SplatData& model,
         AdamOptimizer& optimizer,
@@ -7687,6 +7698,18 @@ namespace lfs::training {
                                 roi_report_weight = roi_report_weight_map_;
                             }
                         }
+                    }
+                    if (const auto* wedges = corner_wedges_of(*cam, source_gt)) {
+                        const int x0 = fast_ctx ? fast_ctx->tile_x_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0);
+                        const int y0 = fast_ctx ? fast_ctx->tile_y_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0);
+                        const auto outside_wedges = corner_wedge_weight(*wedges, x0, y0, output.width, output.height);
+                        roi_weight = roi_weight.is_valid() ? roi_weight * outside_wedges : outside_wedges;
+                        if (roi_report_weight.is_valid())
+                            roi_report_weight = roi_report_weight * outside_wedges;
+                        if (color_variance.weight > 0.0f)
+                            color_variance.pixel_weight = roi_weight;
                     }
 
                     current_phase = StepPhase::Loss;

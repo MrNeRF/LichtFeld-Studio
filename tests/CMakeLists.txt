@@ -851,6 +851,7 @@ set(TEST_FILES
     test_mask_memory_alignment.cpp
     test_mask_tiff_consistency.cpp
     test_roi_weight_map.cpp
+    test_corner_wedges.cpp
     test_mesh_mask_kernels.cpp
     test_flip.cpp
     test_compare_images.cpp

@@ -7,6 +7,7 @@
 #include "checkpoint.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_pose_refinement.hpp"
+#include "components/corner_wedges.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -708,6 +709,9 @@ namespace lfs::training {
             lfs::core::SplatData& model,
             AdamOptimizer& optimizer,
             const lfs::core::Camera& camera);
+        // The photo's corner wedges at its training size, found on its first step at that size; null when it has none
+        // or has alpha, which tells the scene itself.
+        const CornerWedges* corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo);
         // Refine, sampling and keep scores of splats that no training camera sees inside, in
         // front of or behind the crop box are scaled by cropbox_lr_scale, and new splats are
         // split between the ROI and the rest by cropbox_growth_inside.
@@ -1055,6 +1059,12 @@ namespace lfs::training {
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
         core::Tensor roi_weight_map_;
+        struct PhotoCornerWedges {
+            int height = 0;
+            int width = 0;
+            std::optional<CornerWedges> wedges;
+        };
+        std::unordered_map<int, PhotoCornerWedges> corner_wedges_;
         // The reported loss measures the image inside the crop box: its weight map (outside 0)
         // and the forward-only L1/D-SSIM over it, on loss readback iterations.
         core::Tensor roi_report_weight_map_;
