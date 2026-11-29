@@ -25,6 +25,17 @@ class BorderPaletteTest(unittest.TestCase):
         self.assertRegex(document, r'id="rotation-value" class="text-body"')
         self.assertRegex(document, r'id="time-label" class="text-body"')
 
+    def test_training_preparation_status_uses_theme_colors(self):
+        source = (RESOURCES / "training.rcss").read_text()
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        self.assertNotRegex(source, r"#[0-9a-fA-F]{3,8}\b|\brgba?\(")
+        theme = (RESOURCES / "training.theme.rcss").read_text()
+        self.assertIn("background-color: @{alpha(primary,0.08)}",
+                      rule_body(theme, ".training-preparation-status"))
+        self.assertIn("color: @{text}", rule_body(theme, ".training-preparation-label"))
+        self.assertIn("background-color: @{primary}",
+                      rule_body(theme, ".training-preparation-indicator"))
+
     def test_rml_markup_does_not_embed_visual_style_rules(self):
         class StyleAudit(HTMLParser):
             def handle_starttag(self, tag, attrs):
