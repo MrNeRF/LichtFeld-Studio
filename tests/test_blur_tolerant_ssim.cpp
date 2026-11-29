@@ -207,13 +207,13 @@ TEST(BlurTolerantSsim, GradientMatchesDirectionalDerivative) {
     for (size_t i = 0; i < weights.size(); ++i)
         weights[i] = (i / W) % 9 == 4 ? 0.0f : uniform(rng);
     const auto weight = Tensor::from_vector(weights, {H, W}, Device::GPU);
-    // +1 where a gradient element is positive, -1 where it is negative, 0 where it is zero, in the image's shape.
+    // -1 where a gradient element is negative and +1 elsewhere, zeros included so the check still sees them, in the image's shape.
     const auto signs_of = [&](const Tensor& gradient) {
         const auto cpu = gradient.contiguous().cpu();
         std::vector<float> signs(cpu.numel());
         for (size_t i = 0; i < signs.size(); ++i) {
             const float g = cpu.ptr<float>()[i];
-            signs[i] = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+            signs[i] = g < 0.0f ? -1.0f : 1.0f;
         }
         return Tensor::from_vector(signs, image.shape(), Device::GPU);
     };
