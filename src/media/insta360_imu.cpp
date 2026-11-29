@@ -9,6 +9,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,6 +20,8 @@ namespace lfs::media::detail {
         constexpr int footer_size = 72;
         constexpr int header_size = 6;
         constexpr int compact_size = 20;
+        constexpr int index_entry_size = 10;
+        constexpr int index_slot_count = 256;
         constexpr std::size_t trailer_record_limit = 4096;
         constexpr std::size_t layout_metadata_limit = 1024 * 1024;
         // Allow a 90-minute segment at 1 kHz, plus room for rate variation.
@@ -74,6 +77,21 @@ namespace lfs::media::detail {
         std::uint32_t imu_length = 0;
         std::int64_t metadata_offset = -1;
         std::uint32_t metadata_length = 0;
+        const auto remember = [&](std::uint8_t id, std::int64_t offset, std::uint32_t length) -> std::optional<Error> {
+            if (id == 3) {
+                if (imu_offset >= 0)
+                    return trailerError(ErrorCode::DataLoss, "Multiple Insta360 IMU records");
+                imu_offset = offset;
+                imu_length = length;
+            } else if (id == 1) {
+                if (metadata_offset >= 0)
+                    return trailerError(ErrorCode::DataLoss, "Multiple Insta360 metadata records");
+                metadata_offset = offset;
+                metadata_length = length;
+            }
+            return {};
+        };
+
         std::size_t records = 0;
         while (end != start) {
             if (interrupted())
@@ -91,19 +109,51 @@ namespace lfs::media::detail {
             if (payload_length > end - start)
                 return trailerError(ErrorCode::DataLoss, "Insta360 record extends outside the trailer (declared_bytes=" + std::to_string(payload_length) + ", remaining_bytes=" + std::to_string(end - start) + ")");
             const auto tag = AV_RL16(header.data());
-            if (records == 1 && tag == 0)
-                return trailerError(ErrorCode::Unsupported, "Indexed Insta360 trailers are unsupported");
             end -= payload_length;
-            if (tag == 0x0300) {
-                if (imu_offset >= 0)
-                    return trailerError(ErrorCode::DataLoss, "Multiple Insta360 IMU records");
-                imu_offset = end;
-                imu_length = payload_length;
-            } else if (tag == 0x0101) {
-                if (metadata_offset >= 0)
-                    return trailerError(ErrorCode::DataLoss, "Multiple Insta360 metadata records");
-                metadata_offset = end;
-                metadata_length = payload_length;
+            if (records == 1 && tag == 0) {
+                if (payload_length % index_entry_size != 0)
+                    return trailerError(ErrorCode::DataLoss, "Invalid Insta360 trailer directory length (directory_bytes=" + std::to_string(payload_length) + ", entry_bytes=" + std::to_string(index_entry_size) + ")");
+                const auto entries = payload_length / index_entry_size;
+                if (entries > index_slot_count)
+                    return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout (entries=" + std::to_string(entries) + ", limit=" + std::to_string(index_slot_count) + ")");
+
+                // A1 directory offsets are relative to the start of the trailer.
+                // Slot payloads need not have a sequential record footer.
+                std::array<std::uint8_t, index_slot_count * index_entry_size> index;
+                status = readAt(input, end, index.data(), static_cast<int>(payload_length));
+                if (status < 0)
+                    return probeFailure(status, "Read Insta360 trailer directory", interrupted());
+                const auto data_length = end - start;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+                for (std::uint32_t slot = 0; slot < entries; ++slot) {
+                    const auto* entry = index.data() + slot * index_entry_size;
+                    const auto id = entry[0];
+                    const auto format = entry[1];
+                    const auto record_length = AV_RL32(entry + 2);
+                    const auto offset = AV_RL32(entry + 6);
+                    if (id == 0 && format == 0 && record_length == 0 && offset == 0)
+                        continue;
+                    if (slot == 0 || id != slot)
+                        return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout (slot=" + std::to_string(slot) + ", id=" + std::to_string(id) + ", format=" + std::to_string(format) + ")");
+                    if (record_length == 0 || offset > data_length || record_length > data_length - offset)
+                        return trailerError(ErrorCode::DataLoss, "Invalid Insta360 directory record range (slot=" + std::to_string(slot) + ", offset=" + std::to_string(offset) + ", length=" + std::to_string(record_length) + ", payload_bytes=" + std::to_string(data_length) + ")");
+                    ranges.emplace_back(offset, offset + record_length);
+                    if ((id == 3 && format == 0) || (id == 1 && format == 1)) {
+                        if (auto error = remember(id, start + offset, record_length))
+                            return std::move(*error);
+                    }
+                }
+                std::ranges::sort(ranges);
+                for (std::size_t i = 1; i < ranges.size(); ++i) {
+                    if (ranges[i].first < ranges[i - 1].second)
+                        return trailerError(ErrorCode::DataLoss, "Overlapping Insta360 directory records (previous=[" + std::to_string(ranges[i - 1].first) + ", " + std::to_string(ranges[i - 1].second) + "), current=[" + std::to_string(ranges[i].first) + ", " + std::to_string(ranges[i].second) + "))");
+                }
+                break;
+            }
+            if (tag == 0x0300 || tag == 0x0101) {
+                // Sequential headers put the ID in byte 1, while indexed entries put it in byte 0.
+                if (auto error = remember(header[1], end, payload_length))
+                    return std::move(*error);
             }
         }
         if (imu_offset < 0)
