@@ -322,19 +322,13 @@ namespace lfs::training {
 
         void launch_with(const std::string_view function, const auto& params, const std::initializer_list<const Tensor*> uses,
                          const std::array<uint32_t, 3> groups, const std::array<uint32_t, 3> group,
-                         const std::span<const std::pair<uint32_t, uint32_t>> constants) {
+                         const Constants& constants) {
             mk::kernels().launch({.function = function,
                                   .params = std::as_bytes(std::span(&params, 1)),
                                   .uses = std::span(uses.begin(), uses.size()),
                                   .groups = groups,
                                   .group = group,
-                                  .constants = constants});
-        }
-
-        void launch_with(const std::string_view function, const auto& params, const std::initializer_list<const Tensor*> uses,
-                         const std::array<uint32_t, 3> groups, const std::array<uint32_t, 3> group,
-                         const Constants& constants) {
-            launch_with(function, params, uses, groups, group, std::span<const std::pair<uint32_t, uint32_t>>(constants.values));
+                                  .constants = std::span(constants.values)});
         }
 
         struct ForwardParams {
