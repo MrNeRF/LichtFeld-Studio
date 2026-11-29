@@ -478,7 +478,7 @@ namespace lfs::core {
             return result;
         const auto original = dataset_root / "images" / relative_image_name;
         std::error_code ec;
-        if (original == image || std::filesystem::equivalent(original, image, ec))
+        if (original == image || lfs::core::native_fs::equivalent(original, image, ec))
             return result;
         const auto fallback = read_photo_exif(original);
         if (!result.capture_time)
