@@ -2521,6 +2521,107 @@ namespace lfs::training {
         optimizer.set_crop_roi_rows(growth_inside > 0.0f ? in_roi : lfs::core::Tensor{}, growth_inside);
     }
 
+    struct Trainer::HoldoutAppearanceCache {
+        std::mutex mutex;
+        std::optional<HoldoutAppearanceIndex> index;
+        struct PhotoExposure {
+            int photo_uid;
+            double ev;
+        };
+        std::unordered_map<int, PhotoExposure> training_exif;
+        const PPISP* model = nullptr;
+        int model_frames = 0;
+        std::map<int, ExposureFit> fits;
+        int64_t fitted_step = -1;
+
+        void build(const Trainer& trainer, const std::filesystem::path& root) {
+            model = trainer.ppisp_.get();
+            model_frames = model->num_frames();
+            training_exif.clear();
+            fits.clear();
+            fitted_step = -1;
+            std::vector<HoldoutAppearanceFrame> frames;
+            std::unordered_map<std::filesystem::path, core::PhotoExif> photos;
+            const auto add = [&](const auto& dataset, bool training) {
+                if (!dataset)
+                    return;
+                for (const auto& camera : dataset->get_cameras()) {
+                    if (training && (!model->is_known_frame(camera->uid()) ||
+                                     model->camera_for_frame(camera->uid()) != camera->camera_id()))
+                        continue;
+                    const auto name = camera->is_undistort_prepared() && core::is_view(camera->undistort_params())
+                                          ? core::photograph_image_name(camera->image_name())
+                                          : camera->image_name();
+                    const auto relative = core::utf8_to_path(name);
+                    const auto key = camera->image_path().empty() ? root / "images" / relative : camera->image_path();
+                    auto [it, inserted] = photos.try_emplace(key);
+                    if (inserted)
+                        it->second = core::photo_exif_for_training_image(camera->image_path(), root, relative);
+                    frames.push_back({camera.get(), training, it->second});
+                    if (training && it->second.complete_exposure)
+                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *it->second.exposure_ev});
+                }
+            };
+            add(trainer.train_dataset_, true);
+            add(trainer.val_dataset_, false);
+            index.emplace(frames);
+        }
+
+        void fit(const PPISP& ppisp, float seed_mean) {
+            fits.clear();
+            // A photograph expanded into several pinhole views contributes once.
+            struct Photograph {
+                double exif = 0, learned_sum = 0;
+                int views = 0;
+            };
+            std::map<std::pair<int, int>, Photograph> photos;
+            for (const auto& [uid, learned] : ppisp.frame_exposures_by_uid()) {
+                const auto tag = training_exif.find(uid);
+                if (tag == training_exif.end() || !std::isfinite(learned))
+                    continue;
+                auto& photo = photos[{ppisp.camera_for_frame(uid), tag->second.photo_uid}];
+                photo.exif = tag->second.ev;
+                photo.learned_sum += learned;
+                ++photo.views;
+            }
+            for (const auto& [key, photo] : photos) {
+                const double learned = photo.learned_sum / photo.views;
+                fits[key.first].add(photo.exif, learned);
+                LOG_DEBUG("PPISP training photograph camera={} uid={} exif_ev={:.12g} learned_ev={:.12g} seed_mean={:.9g}",
+                          key.first, key.second, photo.exif, learned, seed_mean);
+            }
+            for (const auto& [camera, fit] : fits) {
+                const auto format = [](std::optional<double> v) { return v ? std::format("{:.6f}", *v) : "unavailable"; };
+                LOG_INFO("Held-out exposure fit camera={} training_photos={} slope={} r_squared={}",
+                         camera, fit.count, format(fit.slope()), format(fit.r_squared()));
+            }
+            fitted_step = ppisp.get_step();
+        }
+
+        std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
+            const Trainer& trainer, const core::Camera& camera, const std::filesystem::path& root, bool use_exif_exposure) {
+            std::lock_guard lock(mutex);
+            if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
+                build(trainer, root);
+            auto selection = index->lookup(camera.uid());
+            if (selection && (!model->is_known_frame(selection->left_uid) || !model->is_known_frame(selection->right_uid))) {
+                build(trainer, root);
+                selection = index->lookup(camera.uid());
+            }
+            float delta = 0.0f;
+            if (use_exif_exposure && trainer.ppisp_exif_exposure_mean_ && !training_exif.empty()) {
+                if (fitted_step != trainer.ppisp_->get_step())
+                    fit(*trainer.ppisp_, *trainer.ppisp_exif_exposure_mean_);
+                const auto found = fits.find(camera.camera_id());
+                if (selection && selection->exif_difference && found != fits.end()) {
+                    if (const auto slope = found->second.slope())
+                        delta = static_cast<float>(*slope * *selection->exif_difference);
+                }
+            }
+            return {selection, delta};
+        }
+    };
+
     Trainer::Trainer(lfs::core::Scene& scene)
         : scene_(&scene) {
         LFS_ASSERT_MSG(scene.hasTrainingData(), "Scene has no cameras");
@@ -3745,11 +3846,7 @@ namespace lfs::training {
                     }
                 }
             }
-            if (params_.optimization.ppisp_active() && ppisp_ && ppisp_->isFinalized()) {
-                evaluator_->set_appearance([this](const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) {
-                    return applyPPISPForEval(rgb, cam);
-                });
-            }
+            reset_evaluation_appearance();
             LOG_DEBUG("Metrics evaluator initialized");
 
             // Resume from checkpoint if provided
@@ -10906,6 +11003,19 @@ namespace lfs::training {
             last_project_writer_error_.empty() ? "the snapshot was not captured" : last_project_writer_error_);
     }
 
+    void Trainer::reset_evaluation_appearance() {
+        if (!evaluator_)
+            return;
+        if (!params_.optimization.ppisp_active() || !ppisp_ || !ppisp_->isFinalized()) {
+            evaluator_->set_appearance({});
+            return;
+        }
+        evaluator_->set_appearance([this, cache = std::make_shared<HoldoutAppearanceCache>()](
+                                       const core::Tensor& rgb, const core::Camera& cam) {
+            return applyPPISPForEval(rgb, cam, cache.get());
+        });
+    }
+
     void Trainer::log_eval_appearance() const {
         if (!evaluator_->has_appearance())
             return;
@@ -10917,7 +11027,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor Trainer::applyPPISPForEval(const lfs::core::Tensor& rgb,
-                                                 const lfs::core::Camera& cam) const {
+                                                 const lfs::core::Camera& cam, HoldoutAppearanceCache* cache) const {
         eval_ppisp_applied_.fetch_add(1, std::memory_order_relaxed);
 
         const auto params = getParams();
@@ -10954,17 +11064,14 @@ namespace lfs::training {
 
         if (params.optimization.ppisp_holdout_appearance == core::param::PPISPHoldoutAppearance::Nearest &&
             train_dataset_) {
-            std::vector<HoldoutAppearanceFrame> capture;
-            for (const auto& frame : train_dataset_->get_cameras())
-                if (ppisp_->is_known_frame(frame->uid()))
-                    capture.push_back({frame.get(), true});
-            if (val_dataset_)
-                for (const auto& frame : val_dataset_->get_cameras())
-                    capture.push_back({frame.get(), false});
-            if (const auto selection = select_holdout_appearance(std::move(capture), cam)) {
+            std::optional<HoldoutAppearanceCache> temporary;
+            if (!cache)
+                cache = &temporary.emplace();
+            const auto [selection, delta] = cache->select(*this, cam, params.dataset.data_path, params.optimization.ppisp_exposure_from_exif);
+            if (selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
-                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id,
-                                                         selection->left_uid, selection->right_uid, selection->fraction);
+                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,
+                                                         selection->right_uid, selection->fraction, delta);
             }
         }
 
@@ -11189,6 +11296,8 @@ namespace lfs::training {
         if (!result) {
             return result;
         }
+        // The checkpoint committed its PPISP weights, even if later model setup fails.
+        reset_evaluation_appearance();
         {
             std::lock_guard lock(params_mutex_);
             depth_anchor_seed_ = params_.depth_anchor_seed_v1;
