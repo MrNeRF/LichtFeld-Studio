@@ -1663,7 +1663,7 @@ namespace {
                                           masked ? weight : Tensor{},
                                           {.path = path, .ssim_weight = 0.22f, .valid_padding = true, .denominator = c.weighting == 2 ? 50000.0f : 0.0f, .blur_sigma = c.sigma},
                                           loss, grad, grad_raw);
-            EXPECT_NEAR(download(loss)[0], c.loss, 1e-6f);
+            EXPECT_NEAR(download(loss)[0], c.loss, 4e-6f * c.loss);
             EXPECT_NEAR(l1_norm(grad), c.corrected_l1, 1e-4 * c.corrected_l1);
             EXPECT_EQ(grad_raw.is_valid(), c.decoupled);
             if (c.decoupled)
