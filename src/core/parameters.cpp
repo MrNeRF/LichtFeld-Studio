@@ -1163,6 +1163,16 @@ namespace lfs::core {
             return {};
         }
 
+        std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
+            const auto& opt = optimization;
+            if (!cli_iterations_set || !is_mrnf_strategy(opt.strategy) ||
+                opt.iterations >= opt.stop_refine || opt.start_refine >= opt.stop_refine)
+                return std::nullopt;
+            return std::format("--iter {} ends before MRNF's refinement cutoff. The configured growth cutoff is {} "
+                               "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+                               opt.iterations, opt.grow_until_iter, opt.stop_refine);
+        }
+
         std::string TrainingParameters::validate() const {
             if (auto error = optimization.validate(); !error.empty()) {
                 return error;

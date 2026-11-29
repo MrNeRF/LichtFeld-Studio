@@ -9727,6 +9727,9 @@ namespace lfs::training {
             })));
         }
 
+        if (const auto warning = params_.mrnf_iteration_warning())
+            LOG_WARN("{}", *warning);
+
         // An existing --save-project-at-iter file fails the run before it trains.
         if (saves_standalone_projects()) {
             bool saves_at_steps = false;

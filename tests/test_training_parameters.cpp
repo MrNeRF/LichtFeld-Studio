@@ -35,6 +35,39 @@ using lfs::core::prop::PropertyObjectRef;
 using lfs::core::prop::PropertyRegistry;
 using lfs::core::prop::PropType;
 
+TEST(TrainingScheduleTest, ExplicitIterationLimitReportsTheResolvedMrnfCutoffs) {
+    lfs::core::param::TrainingParameters params;
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.headless = true;
+    params.optimization.iterations = 15000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.cli_iterations_set = true;
+    const auto message = params.mrnf_iteration_warning();
+    ASSERT_TRUE(message);
+    for (const char* word : {"--iter 15000", "27500", "28500", "--steps-scaler"})
+        EXPECT_NE(message->find(word), std::string::npos);
+    EXPECT_EQ(params.optimization.stop_refine, 28500u);
+    params.optimization.iterations = 28000;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization.iterations = params.optimization.stop_refine;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 15000;
+    params.optimization.stop_refine = 14000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.stop_refine = 28500;
+    params.optimization.headless = false;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.steps_scaler = .5f;
+    params.optimization.apply_step_scaling();
+    EXPECT_EQ(params.optimization.iterations, 15000u);
+    EXPECT_EQ(params.optimization.stop_refine, 14250u);
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 4000;
+    params.optimization.strategy = "mcmc";
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+}
+
 namespace {
 
     PropertyMeta optimization_meta(const std::string& id) {
