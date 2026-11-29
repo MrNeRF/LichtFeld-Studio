@@ -6134,7 +6134,7 @@ namespace lfs::python {
                         modes.push_back(gamepad_binding_contexts[m]);
                 catalog["actions"].push_back({{"id", gamepad_actions[a]}, {"continuous", continuousAction(a)}, {"modes", modes}});
             }
-            for (int c = -1; c < SDL_GAMEPAD_AXIS_COUNT + SDL_GAMEPAD_BUTTON_COUNT; ++c)
+            for (int c = -1; c < static_cast<int>(SDL_GAMEPAD_AXIS_COUNT) + static_cast<int>(SDL_GAMEPAD_BUTTON_COUNT); ++c)
                 catalog["controls"].push_back({{"id", controlName(c)}, {"axis", c >= 0 && c < SDL_GAMEPAD_AXIS_COUNT}, {"signed", c >= 0 && c < SDL_GAMEPAD_AXIS_LEFT_TRIGGER}, {"index", c < SDL_GAMEPAD_AXIS_COUNT ? c : c - SDL_GAMEPAD_AXIS_COUNT}});
             return catalog.dump();
         });
