@@ -10,14 +10,21 @@
 #include "core/tensor.hpp"
 #include "io/project_document.hpp"
 #include "licht_test_support.hpp"
+#include "training/checkpoint.hpp"
 #include "training/trainer.hpp"
+#include "training/training_setup.hpp"
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -165,11 +172,214 @@ TEST(PPISPHoldoutAppearanceTest, InterpolationMatchesExplicitParametersOnRealCro
         ASSERT_EQ(expected.size(), actual.size());
         for (size_t i = 0; i < actual.size(); ++i)
             EXPECT_NEAR(actual[i], expected[i], 2e-6f);
+        values[0] += .375f;
+        explicit_params = lfs::core::Tensor::from_vector(values, {1, 9}, Device::CUDA);
+        expected = ppisp.apply_with_controller_params(rgb, explicit_params, ppisp.camera_index(camera_id)).cpu().to_vector();
+        actual = ppisp.apply_interpolated_frames(rgb, camera_id, 10, 20, t, .375f).cpu().to_vector();
+        for (size_t i = 0; i < actual.size(); ++i)
+            EXPECT_NEAR(actual[i], expected[i], 2e-6f);
     }
     auto direct = ppisp.apply(rgb, 7, 10).cpu().to_vector();
     auto endpoint = ppisp.apply_interpolated_frames(rgb, 7, 10, 10, 0.0f).cpu().to_vector();
     EXPECT_EQ(std::memcmp(direct.data(), endpoint.data(), direct.size() * sizeof(float)), 0);
+    std::vector<float> with_shift(9);
+    with_shift[0] = -.4f + .5f;
+    std::copy_n(color.begin(), 8, with_shift.begin() + 1);
+    const auto reference = ppisp.apply_with_controller_params(
+                                    rgb, lfs::core::Tensor::from_vector(with_shift, {1, 9}, Device::CUDA), ppisp.camera_index(7))
+                               .cpu()
+                               .to_vector();
+    const auto shifted = ppisp.apply_interpolated_frames(rgb, 7, 10, 10, 0.f, .5f).cpu().to_vector();
+    ASSERT_EQ(shifted.size(), reference.size());
+    for (size_t i = 0; i < shifted.size(); ++i)
+        EXPECT_NEAR(shifted[i], reference[i], 2e-6f);
 }
+
+TEST(PPISPHoldoutAppearanceTest, NearestUsesQueryCameraAndPhotoDirectory) {
+    using namespace lfs::training;
+    using lfs::core::Camera;
+    using lfs::core::Tensor;
+    std::vector<std::shared_ptr<Camera>> cameras;
+    std::vector<HoldoutAppearanceFrame> capture;
+    const auto add = [&](const char* folder, const char* name, int id, bool training) -> const Camera& {
+        const int uid = static_cast<int>(cameras.size());
+        const auto path = std::filesystem::path(folder) / name;
+        auto camera = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 16.f, 16.f, 8.f, 8.f,
+            Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE, name, path,
+            std::filesystem::path{}, 16, 16, uid, id);
+        capture.push_back({camera.get(), training});
+        cameras.push_back(camera);
+        return *camera;
+    };
+
+    const auto& left = add("walk1", "01.jpg", 3, true);
+    const auto& foreign_camera = add("walk1", "04.jpg", 8, true);
+    const auto& foreign_folder = add("walk2", "05.jpg", 3, true);
+    const auto& other_query = add("walk2", "06.jpg", 3, false);
+    const auto& query = add("walk1", "06.jpg", 3, false);
+    const auto& right = add("walk1", "09.jpg", 3, true);
+    const auto& first = add("walk1", "00.jpg", 3, false);
+    const auto& last = add("walk1", "10.jpg", 3, false);
+    const auto& no_donor = add("walk3", "07.jpg", 8, false);
+
+    const auto middle = select_holdout_appearance(capture, query);
+    ASSERT_TRUE(middle);
+    EXPECT_EQ(middle->camera_id, query.camera_id());
+    EXPECT_EQ(middle->left_uid, left.uid());
+    EXPECT_EQ(middle->right_uid, right.uid());
+    EXPECT_FLOAT_EQ(middle->fraction, 0.5f);
+    for (const auto& [edge, donor] : {std::pair{&first, &left}, {&last, &right}, {&other_query, &foreign_folder}}) {
+        const auto selected = select_holdout_appearance(capture, *edge);
+        ASSERT_TRUE(selected);
+        EXPECT_EQ(selected->left_uid, donor->uid());
+        EXPECT_EQ(selected->right_uid, donor->uid());
+        EXPECT_FLOAT_EQ(selected->fraction, 0.f);
+    }
+    EXPECT_FALSE(select_holdout_appearance(capture, no_donor));
+    EXPECT_FALSE(select_holdout_appearance(capture, foreign_camera));
+
+    // The timed query brackets across folders on the same camera-day.
+    using namespace std::chrono;
+    const local_days day{year{2018} / March / 21};
+    const std::array sec{101, 104, 105, 106, 106, 109, 90, 110, 86490};
+    for (size_t i = 0; i < capture.size(); ++i) {
+        capture[i].exif = {.exposure_ev = static_cast<double>(sec[i] - 100),
+                           .capture_time = day + seconds{sec[i]},
+                           .complete_exposure = true};
+    }
+    capture[4].exif.exposure_ev = 8.;
+    const auto timed = select_holdout_appearance(capture, query);
+    ASSERT_TRUE(timed);
+    EXPECT_EQ(timed->left_uid, foreign_folder.uid());
+    EXPECT_EQ(timed->right_uid, right.uid());
+    EXPECT_EQ(timed->fraction, .25f);
+    EXPECT_EQ(timed->exif_difference, 2.);
+    capture[4].exif.capture_time = capture[2].exif.capture_time;
+    const auto same_time = select_holdout_appearance(capture, query);
+    ASSERT_TRUE(same_time);
+    EXPECT_EQ(same_time->left_uid, foreign_folder.uid());
+    EXPECT_EQ(same_time->right_uid, foreign_folder.uid());
+    capture[4].exif.complete_exposure = false;
+    EXPECT_FALSE(select_holdout_appearance(capture, query)->exif_difference);
+    capture[4].exif.capture_time = day + days{1};
+    EXPECT_FALSE(select_holdout_appearance(capture, query));
+}
+
+TEST(PPISPHoldoutAppearanceTest, ExposureSlopeUsesTrainingObservations) {
+    lfs::training::ExposureFit fit;
+    fit.add(2., 2.5);
+    fit.add(4., 4.);
+    EXPECT_FALSE(fit.slope());
+    fit.add(6., 5.5);
+    EXPECT_EQ(fit.slope(), .75);
+    EXPECT_EQ(fit.r_squared(), 1.);
+    lfs::training::ExposureFit flat;
+    for (int i = 0; i < 4; ++i)
+        flat.add(6., i);
+    EXPECT_FALSE(flat.slope());
+    EXPECT_FALSE(flat.r_squared());
+}
+
+namespace {
+    class HoldoutCheckpointRestoreTest : public ::testing::Test {
+    protected:
+        const std::filesystem::path fixture = std::filesystem::path(PROJECT_ROOT_PATH) / "tests/fixtures/holdout_exposure";
+        lfs::test::licht::TemporaryDirectory temp{"lfs-holdout-restore"};
+        lfs::core::param::TrainingParameters params;
+        std::unique_ptr<lfs::core::Scene> scene;
+        std::unique_ptr<lfs::training::Trainer> trainer;
+        std::string checkpoint_a, checkpoint_b;
+        static constexpr int step = 7;
+
+        void start_trainer() {
+            if (trainer)
+                trainer->shutdown();
+            trainer.reset();
+            scene = std::make_unique<lfs::core::Scene>();
+            lfs::training::loadTrainingDataIntoScene(params, *scene).value();
+            lfs::training::initializeTrainingModel(params, *scene).value();
+            trainer = std::make_unique<lfs::training::Trainer>(*scene);
+            trainer->initialize(params).value();
+        }
+
+        std::string checkpoint() const {
+            std::ostringstream bytes(std::ios::binary);
+            static_cast<void>(lfs::test::licht::require_result(lfs::training::serialize_checkpoint(
+                bytes, step, trainer->get_strategy(), trainer->getParams(), nullptr, trainer->getPPISP(), nullptr)));
+            return bytes.str();
+        }
+
+        void SetUp() override {
+            params.dataset.data_path = temp.path / "dataset";
+            params.dataset.output_path = temp.path / "output";
+            std::filesystem::copy(fixture, params.dataset.data_path, std::filesystem::copy_options::recursive);
+            std::filesystem::create_directories(params.dataset.output_path);
+            params.dataset.test_every = 4;
+            params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.enable_eval = true;
+            params.optimization.use_ppisp = true;
+            params.optimization.calibration_correction = false;
+            params.optimization.headless = true;
+            params.optimization.max_cap = 64;
+            params.optimization.bg_color = {.20f, .18f, .16f};
+            params.no_download = true;
+            start_trainer();
+            auto* ppisp = trainer->getPPISP();
+            ASSERT_NE(ppisp, nullptr);
+            ASSERT_EQ(ppisp->num_frames(), 3);
+            ASSERT_TRUE(ppisp->exif_exposure_mean().has_value());
+            const auto seed = ppisp->exposure_params().clone();
+            // Training ISO 100, 200, 400 gives seeds -0.5, 0, 0.5. The sole test
+            // photograph (ISO 200) precedes the ISO 100 donor. Both checkpoints
+            // give that donor zero exposure, while their fitted slopes are 0 and 1.
+            ppisp->exposure_params().copy_from(lfs::core::Tensor::zeros({3}, Device::CUDA));
+            checkpoint_a = checkpoint();
+            ppisp->exposure_params().copy_from(seed * 2.0f + 1.0f);
+            checkpoint_b = checkpoint();
+        }
+
+        auto restore(const std::string& bytes) {
+            std::istringstream input(bytes, std::ios::binary);
+            return trainer->load_checkpoint(input, bytes.size(), "synthetic exposure checkpoint");
+        }
+
+        std::vector<unsigned char> held_out_pixels() const {
+            const auto png = params.dataset.output_path / "eval_step_7/00.png";
+            std::filesystem::remove(png);
+            lfs::test::licht::require_status(trainer->evaluate_current_model());
+            const auto [bytes, width, height, channels] = lfs::core::load_image(png);
+            std::unique_ptr<void, decltype(&lfs::core::free_image)> owner(bytes, lfs::core::free_image);
+            if (!bytes || width < 16 || height < 16 || channels < 3)
+                throw std::runtime_error("Missing held-out comparison image");
+            // Sample rendered RGB from the right-hand panel, clear of captions and borders.
+            const auto* row = bytes + (height / 2) * width * channels;
+            return {row + (width * 5 / 8) * channels, row + (width * 7 / 8) * channels};
+        }
+    };
+
+    TEST_F(HoldoutCheckpointRestoreTest, SameStepRestoreMatchesFreshTrainer) {
+        ASSERT_EQ(restore(checkpoint_a).value(), step);
+        const auto first = held_out_pixels();
+        ASSERT_EQ(restore(checkpoint_b).value(), step);
+        const auto second = held_out_pixels();
+        start_trainer();
+        ASSERT_EQ(restore(checkpoint_b).value(), step);
+        const auto fresh = held_out_pixels();
+        EXPECT_NE(first, fresh);
+        EXPECT_EQ(second, fresh);
+    }
+
+    TEST_F(HoldoutCheckpointRestoreTest, FailedRestorePreservesLearnedWeightsAndCachedPhotoMetadata) {
+        ASSERT_EQ(restore(checkpoint_b).value(), step);
+        const auto before = held_out_pixels();
+        // The two images have identical RGB. A new fit would now see different query EXIF.
+        const auto images = params.dataset.data_path / "images";
+        std::filesystem::copy_file(images / "01.jpg", images / "00.jpg", std::filesystem::copy_options::overwrite_existing);
+        ASSERT_FALSE(restore(checkpoint_a.substr(0, checkpoint_a.size() / 2)));
+        EXPECT_EQ(held_out_pixels(), before);
+    }
+} // namespace
 
 TEST(PPISPHoldoutAppearanceTest, RealCaptureOrderBoundariesAndKnownFrames) {
     const auto* path = std::getenv("LFS_SPLIT_TEST_MODEL");
@@ -181,9 +391,14 @@ TEST(PPISPHoldoutAppearanceTest, RealCaptureOrderBoundariesAndKnownFrames) {
     lfs::core::Scene scene;
     auto document = require_result(ProjectDocument::open(path));
     static_cast<void>(require_result(document.hydrate(scene)));
-    auto cameras = scene.getAllCameras();
+    // This tests the filename fallback within one camera and capture folder.
+    std::map<std::pair<int, std::filesystem::path>, std::vector<std::shared_ptr<lfs::core::Camera>>> groups;
+    for (const auto& camera : scene.getAllCameras())
+        groups[{camera->camera_id(), camera->image_path().parent_path()}].push_back(camera);
+    const auto eligible = std::find_if(groups.begin(), groups.end(), [](const auto& group) { return group.second.size() >= 7; });
+    ASSERT_NE(eligible, groups.end()) << "the supplied model needs seven views from one camera and folder";
+    auto& cameras = eligible->second;
     std::sort(cameras.begin(), cameras.end(), [](const auto& a, const auto& b) { return a->image_name() < b->image_name(); });
-    ASSERT_GE(cameras.size(), 7u);
     std::vector<HoldoutAppearanceFrame> frames;
     for (size_t i = 0; i < 7; ++i)
         frames.push_back({cameras[i].get(), i == 1 || i == 5});
