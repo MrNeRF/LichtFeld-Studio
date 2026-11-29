@@ -151,6 +151,7 @@ namespace lfs::media::detail {
                 break;
             }
             if (tag == 0x0300 || tag == 0x0101) {
+                // Sequential headers put the ID in byte 1, while indexed entries put it in byte 0.
                 if (auto error = remember(header[1], end, payload_length))
                     return std::move(*error);
             }
