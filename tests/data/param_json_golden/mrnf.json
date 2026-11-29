@@ -127,6 +127,7 @@
   "scaling_lr": 0.008280159905552864,
   "scaling_lr_end": 0.004999999888241291,
   "screen_share_penalty": 0.8470849990844727,
+  "session_colors": false,
   "sh_degree": 3,
   "sh_degree_interval": 1,
   "sh_rest_reg": 0.375,

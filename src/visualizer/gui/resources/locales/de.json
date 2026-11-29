@@ -3315,6 +3315,7 @@
   },
   "toast": {
     "camera_training_next_run": "Kameraänderungen gelten erst beim nächsten Trainingslauf. Dieser Lauf verwendet weiterhin die bisherigen Bilder.",
+    "session_colors_day": "Farben pro Aufnahmetag: Tag {} von {} ({})",
     "trainer_not_restored": {
       "title": "Trainer nicht wiederhergestellt",
       "message": "Das Projektmodell ist zum Anzeigen verfügbar, aber das Training konnte nicht fortgesetzt werden. Prüfen Sie den Dataset-Pfad und die Protokolle."
@@ -4033,6 +4034,8 @@
   },
   "training.save.keep_all_checkpoints": "Keep all checkpoints",
   "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.session_colors": "Farben pro Aufnahmetag",
+  "training.tooltip.session_colors": "Stammen die Fotos von zwei oder mehr Aufnahmetagen, werden nach dem Training die Farben jedes Tages mit den Fotos dieses Tages bei fester Geometrie neu trainiert. Ein Tag, dessen Farben das Hauptmodell auf seinen eigenen zurückgehaltenen Fotos mit 97,5 % Sicherheit übertreffen, wird als sessions/YYYY-MM-DD.ply neben dem Export gespeichert; die übrigen Tage und Tage mit weniger als zwei zurückgehaltenen Fotos bleiben beim Hauptmodell. Jeder Tag kostet 19 Schritte pro Trainingsfoto.",
   "editor.diagnostic": "Diagnose",
   "editor.loaded": "Geladen: {}",
   "editor.python": "Python",

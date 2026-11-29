@@ -3315,6 +3315,7 @@
   },
   "toast": {
     "camera_training_next_run": "相机更改将在下一次训练时生效。当前训练仍使用原来的图像。",
+    "session_colors_day": "按拍摄日的颜色：第 {} 天，共 {} 天（{}）",
     "trainer_not_restored": {
       "title": "未能恢复训练器",
       "message": "项目模型可供查看，但无法恢复训练。请检查数据集路径和日志。"
@@ -4033,6 +4034,8 @@
   },
   "training.save.keep_all_checkpoints": "Keep all checkpoints",
   "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.session_colors": "按拍摄日的颜色",
+  "training.tooltip.session_colors": "当照片跨越两个或更多拍摄日时，训练结束后在几何固定的情况下，仅用当天的照片重新训练每一天的颜色。只有在当天保留照片上以 97.5% 置信度优于主模型的日子，才会在导出文件旁写入 sessions/YYYY-MM-DD.ply；其余日子以及保留照片少于两张的日子保持使用主模型。每一天按每张训练照片花费 19 步。",
   "editor.diagnostic": "诊断",
   "editor.loaded": "已加载：{}",
   "editor.python": "Python",

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <new>
+#include <optional>
 #include <sstream>
 #include <tuple>
 #include <vector>
@@ -429,3 +431,89 @@ TEST_P(AdamShCapacity, GrowthReserveAndResumePreserveUnitsAndValues) {
 INSTANTIATE_TEST_SUITE_P(DegreesAndGrowthPaths, AdamShCapacity,
                          ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Bool(),
                                             ::testing::Bool(), ::testing::Bool()));
+
+TEST(AdamMomentsOnHost, MovingTheMomentsToTheHostAndBackKeepsEverySavedByte) {
+    auto splat = create_adam_test_splat(300, 1);
+    AdamConfig cfg;
+    cfg.lr = 1e-2f;
+    AdamOptimizer opt(splat, cfg);
+    opt.allocate_gradients();
+    for (int iteration = 1; iteration <= 3; ++iteration) {
+        for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN, ParamType::Scaling,
+                                ParamType::Rotation, ParamType::Opacity})
+            opt.get_grad(type).copy_from(Tensor::randn(opt.get_grad(type).shape(), Device::CUDA));
+        opt.step(iteration);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::stringstream before(std::ios::in | std::ios::out | std::ios::binary);
+    opt.serialize(before);
+
+    EXPECT_FALSE(opt.moments_on_host());
+    const size_t moved = opt.move_moments_to(Device::CPU);
+    EXPECT_TRUE(opt.moments_on_host());
+    size_t moment_bytes = 0;
+    for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN, ParamType::Scaling,
+                            ParamType::Rotation, ParamType::Opacity}) {
+        const auto* state = opt.get_state(type);
+        ASSERT_NE(state, nullptr);
+        moment_bytes += state->exp_avg.bytes() + state->joint_bounds.bytes();
+        EXPECT_EQ(state->exp_avg.device(), Device::CPU);
+        EXPECT_EQ(state->joint_bounds.device(), Device::CPU);
+        EXPECT_FALSE(state->grad.is_valid()) << "the transient gradients stay on the device";
+    }
+
+    opt.move_moments_to(Device::CUDA);
+    EXPECT_FALSE(opt.moments_on_host());
+    for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN, ParamType::Scaling,
+                            ParamType::Rotation, ParamType::Opacity}) {
+        const auto* state = opt.get_state(type);
+        EXPECT_EQ(state->exp_avg.device(), Device::CUDA);
+        EXPECT_EQ(state->joint_bounds.device(), Device::CUDA);
+    }
+    std::stringstream after(std::ios::in | std::ios::out | std::ios::binary);
+    opt.serialize(after);
+    EXPECT_TRUE(before.str() == after.str()) << "a project saved after the days differs from one saved before";
+    EXPECT_GT(before.str().size(), 1000u);
+    EXPECT_EQ(moved, moment_bytes) << "the reported bytes are the moments' own";
+}
+
+TEST(AdamMomentsOnHost, AHostFailurePartWayLeavesEveryMomentWholeAndTheyAllComeBack) {
+    auto splat = create_adam_test_splat(300, 1);
+    AdamConfig cfg;
+    cfg.lr = 1e-2f;
+    AdamOptimizer opt(splat, cfg);
+    opt.allocate_gradients();
+    for (int iteration = 1; iteration <= 3; ++iteration) {
+        for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN, ParamType::Scaling,
+                                ParamType::Rotation, ParamType::Opacity})
+            opt.get_grad(type).copy_from(Tensor::randn(opt.get_grad(type).shape(), Device::CUDA));
+        opt.step(iteration);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::stringstream before(std::ios::in | std::ios::out | std::ios::binary);
+    opt.serialize(before);
+
+    struct Restore {
+        ~Restore() { AdamOptimizer::fail_moment_moves_for_testing(Device::CPU, std::nullopt); }
+    } restore;
+    AdamOptimizer::fail_moment_moves_for_testing(Device::CPU, 3);
+    EXPECT_THROW(opt.move_moments_to(Device::CPU), std::bad_alloc);
+    EXPECT_TRUE(opt.moments_on_host());
+    int on_host = 0;
+    for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN, ParamType::Scaling,
+                            ParamType::Rotation, ParamType::Opacity}) {
+        const auto* state = opt.get_state(type);
+        ASSERT_NE(state, nullptr);
+        for (const auto* moments : {&state->exp_avg, &state->joint_bounds}) {
+            ASSERT_TRUE(moments->is_valid()) << "a failed move loses no moment";
+            on_host += moments->device() == Device::CPU;
+        }
+    }
+    EXPECT_EQ(on_host, 3) << "the moments moved before the failure stay whole on the host";
+
+    opt.move_moments_to(Device::CUDA);
+    EXPECT_FALSE(opt.moments_on_host());
+    std::stringstream after(std::ios::in | std::ios::out | std::ios::binary);
+    opt.serialize(after);
+    EXPECT_TRUE(before.str() == after.str()) << "a failed move to the host changed the saved optimizer";
+}

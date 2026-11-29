@@ -1236,3 +1236,38 @@ TEST_F(TrainingParametersTest, DatasetConfigFromJsonRejectsMissingRequiredKeys) 
         EXPECT_THROW((void)lfs::core::param::DatasetConfig::from_json(json), nlohmann::json::exception) << key;
     }
 }
+
+TEST_F(TrainingParametersTest, SessionChildSettingsAreNeverWritten) {
+    using namespace std::chrono;
+    auto optimization = OptimizationParameters::mrnf_defaults();
+    optimization.colors_only = true;
+    EXPECT_EQ(optimization.to_json(), OptimizationParameters::mrnf_defaults().to_json());
+    lfs::core::param::DatasetConfig dataset;
+    const auto unset = dataset.to_json();
+    dataset.capture_day = local_days{year{2020} / March / 5};
+    EXPECT_EQ(dataset.to_json(), unset);
+}
+
+TEST_F(TrainingParametersTest, ColorsOnlyFreezesGeometryAndKeepsTheColorSchedule) {
+    auto params = OptimizationParameters::mrnf_defaults();
+    params.enable_sparsity = true;
+    params.iterations = 1500;
+    const auto shs_lr = params.shs_lr;
+    const auto late_lr_anneal = params.late_lr_anneal;
+    params.freeze_all_but_colors();
+
+    EXPECT_FALSE(params.enable_sparsity);
+    EXPECT_EQ(params.resolved_total_iterations(), 1500);
+    for (const float rate : {params.means_lr, params.means_lr_end, params.scaling_lr, params.scaling_lr_end,
+                             params.rotation_lr, params.opacity_lr, params.opacity_decay, params.scale_decay})
+        EXPECT_EQ(rate, 0.0f);
+    EXPECT_EQ(params.start_refine, 0u);
+    EXPECT_EQ(params.stop_refine, 0u);
+    EXPECT_EQ(params.grow_until_iter, 0u);
+    EXPECT_GT(params.reset_every, params.iterations);
+    EXPECT_EQ(params.ppisp_warmup_steps, 500);
+    EXPECT_EQ(params.exposure_correction_grid_start_iter, 1000);
+    EXPECT_EQ(params.shs_lr, shs_lr);
+    EXPECT_EQ(params.late_lr_anneal, late_lr_anneal);
+    EXPECT_TRUE(params.validate().empty()) << params.validate();
+}
