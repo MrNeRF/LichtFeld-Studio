@@ -2164,16 +2164,29 @@ class IngestCLI(unittest.TestCase):
         self.assertEqual(result["media"].pop("insta360_imu"), samples)
         self.assertEqual(result, ordinary)
 
-        for entry, expected in (
-            ((3, imu_entry[1], len(data)), "DataLoss"),
-            ((3, imu_entry[1], 0xFFFFFFFF), "DataLoss"),
-            ((3, imu_entry[1], imu_offset + 1), "DataLoss"),
-            ((0x0300, imu_entry[1], imu_offset), "Unsupported"),
+        for name, records, expected, detail in (
+            ("past payload", indexed(empty, metadata_entry, empty, (3, 40, len(data))),
+             "DataLoss", f"slot=3, offset={len(data)}, length=40, payload_bytes={len(data)}"),
+            ("maximum offset", indexed(empty, metadata_entry, empty, (3, 40, 0xFFFFFFFF)),
+             "DataLoss", f"slot=3, offset=4294967295, length=40, payload_bytes={len(data)}"),
+            ("overlap", indexed(empty, metadata_entry, empty, (3, 40, imu_offset + 1)),
+             "DataLoss", f"previous=[{imu_offset + 1}, {metadata_offset + 1}), current=[{metadata_offset}, {len(data)})"),
+            ("wrong slot", indexed(empty, metadata_entry, empty, (0x0300, 40, imu_offset)),
+             "Unsupported", "slot=3, id=0, format=3"),
+            ("unaligned directory", data + record(0, bytes(11)),
+             "DataLoss", "directory_bytes=11, entry_bytes=10"),
+            ("too many slots", indexed(*([empty] * 257)),
+             "Unsupported", "entries=257, limit=256"),
+            ("occupied slot zero", indexed((1, 1, 0), metadata_entry, empty, imu_entry),
+             "Unsupported", "slot=0, id=1, format=0"),
+            ("empty record", indexed(empty, metadata_entry, empty, (3, 0, imu_offset)),
+             "DataLoss", f"slot=3, offset={imu_offset}, length=0, payload_bytes={len(data)}"),
         ):
-            with self.subTest(index_entry=entry):
-                write(indexed(empty, metadata_entry, empty, entry))
+            with self.subTest(directory_case=name):
+                write(records)
                 result, _ = self.invoke("probe", path, "--insta360-imu", code=3)
                 self.assertEqual(result["error"]["code"], expected)
+                self.assertIn(detail, result["error"]["message"])
 
         # Seek across a valid-sized compact record that exceeds retained storage.
         payload_size = 20 * 6_000_001

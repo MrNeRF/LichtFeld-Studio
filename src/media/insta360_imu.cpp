@@ -77,13 +77,13 @@ namespace lfs::media::detail {
         std::uint32_t imu_length = 0;
         std::int64_t metadata_offset = -1;
         std::uint32_t metadata_length = 0;
-        const auto remember = [&](std::uint16_t tag, std::int64_t offset, std::uint32_t length) -> std::optional<Error> {
-            if (tag == 0x0300 || tag == 0x0003) {
+        const auto remember = [&](std::uint8_t id, std::int64_t offset, std::uint32_t length) -> std::optional<Error> {
+            if (id == 3) {
                 if (imu_offset >= 0)
                     return trailerError(ErrorCode::DataLoss, "Multiple Insta360 IMU records");
                 imu_offset = offset;
                 imu_length = length;
-            } else if (tag == 0x0101) {
+            } else if (id == 1) {
                 if (metadata_offset >= 0)
                     return trailerError(ErrorCode::DataLoss, "Multiple Insta360 metadata records");
                 metadata_offset = offset;
@@ -112,9 +112,10 @@ namespace lfs::media::detail {
             end -= payload_length;
             if (records == 1 && tag == 0) {
                 if (payload_length % index_entry_size != 0)
-                    return trailerError(ErrorCode::DataLoss, "Invalid Insta360 trailer directory length");
-                if (payload_length / index_entry_size > index_slot_count)
-                    return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout");
+                    return trailerError(ErrorCode::DataLoss, "Invalid Insta360 trailer directory length (directory_bytes=" + std::to_string(payload_length) + ", entry_bytes=" + std::to_string(index_entry_size) + ")");
+                const auto entries = payload_length / index_entry_size;
+                if (entries > index_slot_count)
+                    return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout (entries=" + std::to_string(entries) + ", limit=" + std::to_string(index_slot_count) + ")");
 
                 // A1 directory offsets are relative to the start of the trailer.
                 // Slot payloads need not have a sequential record footer.
@@ -124,32 +125,33 @@ namespace lfs::media::detail {
                     return probeFailure(status, "Read Insta360 trailer directory", interrupted());
                 const auto data_length = end - start;
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
-                for (std::uint32_t slot = 0; slot < payload_length / index_entry_size; ++slot) {
+                for (std::uint32_t slot = 0; slot < entries; ++slot) {
                     const auto* entry = index.data() + slot * index_entry_size;
-                    const auto entry_tag = AV_RL16(entry);
-                    const auto length = AV_RL32(entry + 2);
+                    const auto id = entry[0];
+                    const auto format = entry[1];
+                    const auto record_length = AV_RL32(entry + 2);
                     const auto offset = AV_RL32(entry + 6);
-                    if (entry_tag == 0 && length == 0 && offset == 0)
+                    if (id == 0 && format == 0 && record_length == 0 && offset == 0)
                         continue;
-                    if (slot == 0 || (entry_tag & 0xff) != slot)
-                        return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout");
-                    if (length == 0 || offset > data_length || length > data_length - offset)
-                        return trailerError(ErrorCode::DataLoss, "Insta360 directory record extends outside the trailer payload");
-                    ranges.emplace_back(offset, offset + length);
-                    if (entry_tag == 0x0003 || entry_tag == 0x0101) {
-                        if (auto error = remember(entry_tag, start + offset, length))
+                    if (slot == 0 || id != slot)
+                        return trailerError(ErrorCode::Unsupported, "Unsupported Insta360 trailer directory layout (slot=" + std::to_string(slot) + ", id=" + std::to_string(id) + ", format=" + std::to_string(format) + ")");
+                    if (record_length == 0 || offset > data_length || record_length > data_length - offset)
+                        return trailerError(ErrorCode::DataLoss, "Invalid Insta360 directory record range (slot=" + std::to_string(slot) + ", offset=" + std::to_string(offset) + ", length=" + std::to_string(record_length) + ", payload_bytes=" + std::to_string(data_length) + ")");
+                    ranges.emplace_back(offset, offset + record_length);
+                    if ((id == 3 && format == 0) || (id == 1 && format == 1)) {
+                        if (auto error = remember(id, start + offset, record_length))
                             return std::move(*error);
                     }
                 }
                 std::ranges::sort(ranges);
                 for (std::size_t i = 1; i < ranges.size(); ++i) {
                     if (ranges[i].first < ranges[i - 1].second)
-                        return trailerError(ErrorCode::DataLoss, "Overlapping Insta360 directory records");
+                        return trailerError(ErrorCode::DataLoss, "Overlapping Insta360 directory records (previous=[" + std::to_string(ranges[i - 1].first) + ", " + std::to_string(ranges[i - 1].second) + "), current=[" + std::to_string(ranges[i].first) + ", " + std::to_string(ranges[i].second) + "))");
                 }
                 break;
             }
             if (tag == 0x0300 || tag == 0x0101) {
-                if (auto error = remember(tag, end, payload_length))
+                if (auto error = remember(header[1], end, payload_length))
                     return std::move(*error);
             }
         }
