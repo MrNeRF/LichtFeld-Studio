@@ -34,13 +34,16 @@ namespace gsplat_lfs {
         return (d + 1u) * (d + 1u);
     }
 
-    __device__ __forceinline__ uint32_t shAt(
+    // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
+    // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
+    __device__ __forceinline__ uint64_t shAt(
         const uint32_t primitive_idx,
         const uint32_t float4_slot,
         const uint32_t slots_per_primitive) {
         const uint32_t block = primitive_idx / kShReorderSize;
         const uint32_t lane = primitive_idx % kShReorderSize;
-        return block * (slots_per_primitive * kShReorderSize) + float4_slot * kShReorderSize + lane;
+        return static_cast<uint64_t>(block) * (slots_per_primitive * kShReorderSize) +
+               (float4_slot * kShReorderSize + lane);
     }
 
     __device__ __forceinline__ float float4_component(const float4 v, const uint32_t component) {
@@ -542,8 +545,10 @@ namespace gsplat_lfs {
                 }
             }
         } else {
+            // 64-bit row start: elem_id * 48 passes 2^32 at 89.5M Gaussians (SH degree 3).
+            const size_t row = static_cast<size_t>(elem_id) * (K * 3u);
             for (uint32_t k = 0; k < coeff_count; ++k) {
-                v_coeffs[elem_id * K * 3u + k * 3u + c] = v_coeffs_local[k * 3u + c];
+                v_coeffs[row + k * 3u + c] = v_coeffs_local[k * 3u + c];
             }
         }
         if (compute_dir_grad) {
@@ -574,7 +579,7 @@ namespace gsplat_lfs {
         if (grad_sh0 != nullptr) {
             grad_sh0[elem_id * 3u + c] += v_coeff;
         } else {
-            v_coeffs[elem_id * K * 3u + c] = v_coeff;
+            v_coeffs[static_cast<size_t>(elem_id) * (K * 3u) + c] = v_coeff;
         }
     }
 

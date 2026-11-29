@@ -140,7 +140,8 @@ namespace lfs::core::tensor_ops {
         const float* a, const float* b, float* c,
         size_t a_size, size_t b_size, size_t c_elements,
         BinaryOp op) {
-        const size_t idx_vec = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx_vec = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t idx = idx_vec * 4;
 
         if (idx >= c_elements)
@@ -773,7 +774,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_same_shape_kernel(
         const T* __restrict__ a, const T* __restrict__ b, OutputT* __restrict__ c,
         size_t n, BinaryOp op) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n) {
             c[idx] = op(a[idx], b[idx]);
         }
@@ -783,7 +785,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_same_shape_vec4_kernel_float(
         const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c,
         size_t n, BinaryOp op) {
-        const size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t idx = vec_idx * 4;
         if (idx + 3 < n) {
             float4 av = reinterpret_cast<const float4*>(a)[vec_idx];
@@ -805,7 +808,8 @@ namespace lfs::core::tensor_ops {
     __global__ void broadcast_binary_kernel(
         const T* a, const T* b, OutputT* c, BroadcastBinaryParams params,
         BinaryOp op) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx >= params.c_elements)
             return;
 
@@ -987,9 +991,10 @@ namespace lfs::core::tensor_ops {
                 for (size_t i = 0; i < b_rank; ++i)
                     b_size *= b_shape[i];
 
-                // Each thread processes 4 elements, so divide by 4
-                const int num_vecs = (c_elements + 3) / 4;
-                const int grid_size = (num_vecs + block_size - 1) / block_size;
+                // Each thread processes 4 elements, so divide by 4. The count is 64-bit: an int went negative
+                // past 2^33 elements.
+                const size_t num_vecs = (c_elements + 3) / 4;
+                const int grid_size = static_cast<int>((num_vecs + block_size - 1) / block_size);
 
 #ifdef __CUDACC__
                 broadcast_scalar_kernel_float<<<grid_size, block_size, 0, stream>>>(

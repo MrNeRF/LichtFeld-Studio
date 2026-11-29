@@ -462,18 +462,19 @@ namespace lfs::core::tensor_ops {
 
         // OPTIMIZED PATH: Contiguous segments - use CUB's segmented reduce
         if (inner_size == 1) {
-            // begin_offsets: [0, N, 2N, 3N, ...]
+            // begin_offsets: [0, N, 2N, 3N, ...]. 64-bit: the offsets pass 2^31 elements (an [N, 45] input
+            // from 47.7M rows).
             auto begin_offsets = thrust::make_transform_iterator(
-                thrust::counting_iterator<int>(0),
-                [reduce_size] __host__ __device__(int i) -> int {
-                    return i * static_cast<int>(reduce_size);
+                thrust::counting_iterator<std::int64_t>(0),
+                [reduce_size] __host__ __device__(std::int64_t i) -> std::int64_t {
+                    return i * static_cast<std::int64_t>(reduce_size);
                 });
 
             // end_offsets: [N, 2N, 3N, 4N, ...]
             auto end_offsets = thrust::make_transform_iterator(
-                thrust::counting_iterator<int>(1),
-                [reduce_size] __host__ __device__(int i) -> int {
-                    return i * static_cast<int>(reduce_size);
+                thrust::counting_iterator<std::int64_t>(1),
+                [reduce_size] __host__ __device__(std::int64_t i) -> std::int64_t {
+                    return i * static_cast<std::int64_t>(reduce_size);
                 });
 
             run_cub_operation(

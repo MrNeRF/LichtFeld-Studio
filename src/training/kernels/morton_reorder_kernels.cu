@@ -193,11 +193,12 @@ namespace lfs::training::kernels {
             }
         }
 
+        // 64-bit slot index: with 12 slots (SH degree 3) a 32-bit one wraps past 357.9M primitives.
         __device__ __forceinline__ std::int64_t sh_moment_cell(
             std::uint32_t prim, std::uint32_t k, int c, std::uint32_t slots) {
             constexpr std::uint32_t R = lfs::core::kShReorderSize;
-            const std::uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<std::int64_t>(slot) * 4 + c;
+            const std::int64_t slot = static_cast<std::int64_t>(prim / R) * (slots * R) + (k * R + (prim % R));
+            return slot * 4 + c;
         }
 
         template <int BITS>

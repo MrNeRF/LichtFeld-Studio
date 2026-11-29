@@ -52,7 +52,8 @@ namespace lfs::core::tensor_ops {
     // Uniform random generation
     __global__ void uniform_kernel(float* data, size_t n, float low, float high,
                                    unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;
@@ -70,7 +71,8 @@ namespace lfs::core::tensor_ops {
     // Bernoulli random generation
     __global__ void bernoulli_kernel(float* data, size_t n, float p,
                                      unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;
@@ -83,7 +85,8 @@ namespace lfs::core::tensor_ops {
     // Random integer generation
     __global__ void randint_kernel(int* data, size_t n, int low, int high,
                                    unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;

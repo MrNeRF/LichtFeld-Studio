@@ -311,9 +311,10 @@ namespace fast_lfs::optimizer::kernels::adam {
         const bool valid = p < n_prims;
         const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
 
+        // 64-bit slot index: with 12 slots (SH degree 3) a 32-bit one wraps past 357.9M primitives.
         auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
+            const int64_t slot = static_cast<int64_t>(prim / R) * (slots * R) + (k * R + (prim % R));
+            return slot * 4 + c;
         };
 
         __shared__ float4 sm_old;
