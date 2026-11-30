@@ -1405,7 +1405,7 @@
     "enable_crop_polygon": "Włącz wielokąt przycinania",
     "invert_crop": "Odwróć przycinanie",
     "roi_ellipsoid_unsupported": "Elipsoida nie jest obsługiwana jako ROI treningu. Zmień ją na prostopadłościan lub wielokąt.",
-    "crop_roi_settings": "Ustawienia ROI przycinania",
+    "crop_roi_settings": "Ustawienia ROI",
     "rejected_splat_lr_scale": "Skala LR odrzuconych splatów",
     "outside_roi_loss_weight": "Waga straty poza ROI",
     "roi_growth_inside": "Wzrost wewnątrz ROI",

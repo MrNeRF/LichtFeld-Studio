@@ -1405,7 +1405,7 @@
     "enable_crop_polygon": "자르기 다각형 활성화",
     "invert_crop": "자르기 반전",
     "roi_ellipsoid_unsupported": "타원체는 학습 ROI로 지원되지 않습니다. 상자 또는 다각형으로 변경하세요.",
-    "crop_roi_settings": "자르기 ROI 설정",
+    "crop_roi_settings": "ROI 설정",
     "rejected_splat_lr_scale": "제외된 스플랫 LR 배율",
     "outside_roi_loss_weight": "ROI 외부 손실 가중치",
     "roi_growth_inside": "ROI 내부 성장",

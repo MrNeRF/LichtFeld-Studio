@@ -1194,7 +1194,7 @@ def test_crop_enable_toggle_tracks_dataset_stages_and_uses_cropbox_operator(
             "icon_src": "../icon/settings.png",
             "label": "",
             "tooltip_key": "toolbar.crop_roi_settings",
-            "tooltip_text": "Crop ROI Settings",
+            "tooltip_text": "ROI Settings",
             "action_id": "",
             "selected": False,
             "enabled": True,

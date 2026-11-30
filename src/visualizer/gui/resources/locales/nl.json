@@ -1405,7 +1405,7 @@
     "enable_crop_polygon": "Bijsnijpolygoon inschakelen",
     "invert_crop": "Bijsnijden omkeren",
     "roi_ellipsoid_unsupported": "Een ellipsoïde wordt niet ondersteund als trainings-ROI. Kies een box of polygoon.",
-    "crop_roi_settings": "Instellingen voor bijsnij-ROI",
+    "crop_roi_settings": "ROI-instellingen",
     "rejected_splat_lr_scale": "LR-schaal voor afgewezen splats",
     "outside_roi_loss_weight": "Verliesgewicht buiten ROI",
     "roi_growth_inside": "Groei binnen de ROI",

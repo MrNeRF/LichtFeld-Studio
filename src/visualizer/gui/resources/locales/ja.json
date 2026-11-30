@@ -1405,7 +1405,7 @@
     "enable_crop_polygon": "クロップポリゴンを有効化",
     "invert_crop": "クロップを反転",
     "roi_ellipsoid_unsupported": "楕円体はトレーニングROIに対応していません。ボックスまたはポリゴンに変更してください。",
-    "crop_roi_settings": "クロップ ROI 設定",
+    "crop_roi_settings": "ROI 設定",
     "rejected_splat_lr_scale": "除外スプラットの LR スケール",
     "outside_roi_loss_weight": "ROI 外の損失の重み",
     "roi_growth_inside": "ROI 内の成長",
