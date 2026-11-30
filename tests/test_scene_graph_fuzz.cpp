@@ -403,6 +403,29 @@ namespace {
         EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[1][0], 1.75);
     }
 
+    TEST_F(SceneGraphRegression, BakeDatasetTransformIntoChildSplats) {
+        auto& scene = manager_->getScene();
+        const NodeId dataset_id = scene.addDataset("dataset");
+        const NodeId splat_id = scene.addSplat("child", make_cpu_splat(2, 1.0f), dataset_id);
+        ASSERT_NE(splat_id, lfs::core::NULL_NODE);
+        const auto* splat = scene.getNodeById(splat_id);
+        ASSERT_NE(splat, nullptr);
+        ASSERT_NE(splat->model, nullptr);
+
+        const auto original_means = splat->model->means_raw().cpu().to_vector();
+        scene.setNodeTransform(dataset_id, glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, -2.0f, 3.0f)));
+
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"dataset"}, "Bake Dataset Transform");
+        ASSERT_TRUE(result) << result.error();
+        EXPECT_EQ(*result, 1u);
+
+        const auto* baked = scene.getNodeById(splat_id);
+        ASSERT_NE(baked, nullptr);
+        ASSERT_NE(baked->model, nullptr);
+        EXPECT_NE(baked->model->means_raw().cpu().to_vector(), original_means);
+        EXPECT_EQ(baked->local_transform.get(), glm::mat4(1.0f));
+        EXPECT_EQ(scene.getNodeById(dataset_id)->local_transform.get(), glm::mat4(1.0f));
+    }
     TEST_F(SceneGraphRegression, BakeTransformUndoRestoresMeans) {
         auto& scene = manager_->getScene();
         const NodeId node_id = scene.addSplat("bake", make_cpu_splat(2, 1.0f));

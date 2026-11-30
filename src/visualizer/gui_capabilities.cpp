@@ -1337,7 +1337,41 @@ namespace lfs::vis::cap {
             const auto* const node = scene.getNode(name);
             if (!node)
                 return std::unexpected("Node not found: " + name);
-            if (!isTransformableNodeType(node->type) || scene_manager.getScene().isNodeEffectivelyLocked(node->id) || !has_bakeable_payload(*node))
+            if (!isTransformableNodeType(node->type) || scene_manager.getScene().isNodeEffectivelyLocked(node->id))
+                continue;
+
+            if (node->type == core::NodeType::DATASET) {
+                // A dataset has no payload of its own: its transform is pushed into the
+                // bakeable children, which are then baked like any other selected node.
+                const glm::mat4 dataset_transform = node->local_transform.get();
+                if (is_identity_transform(dataset_transform))
+                    continue;
+
+                std::vector<std::string> child_names;
+                for (const core::NodeId child_id : node->children) {
+                    const auto* const child = scene.getNodeById(child_id);
+                    if (!child || !has_bakeable_payload(*child) || scene.isNodeEffectivelyLocked(child->id))
+                        continue;
+
+                    if (child->model && child->model->get_max_sh_degree() > 3 &&
+                        has_significant_rotation(dataset_transform * child->local_transform.get())) {
+                        return std::unexpected("Cannot bake rotated SH degree > 3 splat node: " + child->name);
+                    }
+                    child_names.push_back(child->name);
+                }
+                if (child_names.empty())
+                    continue;
+
+                if (std::ranges::find(bake_names, name) == bake_names.end())
+                    bake_names.push_back(name);
+                for (const auto& child_name : child_names) {
+                    if (std::ranges::find(bake_names, child_name) == bake_names.end())
+                        bake_names.push_back(child_name);
+                }
+                continue;
+            }
+
+            if (!has_bakeable_payload(*node))
                 continue;
 
             const glm::mat4 local_transform = node->local_transform.get();
@@ -1368,6 +1402,12 @@ namespace lfs::vis::cap {
                 continue;
 
             const glm::mat4 local_transform = node->local_transform.get();
+            if (node->type == core::NodeType::DATASET) {
+                // Children are baked in later iterations, after their local transforms include this one.
+                preserve_child_world_transforms(scene_manager, *node, local_transform);
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+                continue;
+            }
             if (node->model) {
                 if (auto result = bakeSplatTransformPreservingStorage(*node->model, local_transform); !result) {
                     // Earlier nodes, or part of this one, may already hold baked values.
