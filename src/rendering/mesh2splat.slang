@@ -9,6 +9,8 @@
 // the per-triangle values the geometry shader emitted; every vertex of a
 // triangle computes them from the same inputs, so the flat outputs agree.
 
+#include "../core/include/core/gpu_address.slangh"
+
 struct Parameters {
     Ptr<float, Access.Read> vertices; // PerVertexData, 21 floats per vertex
     Ptr<float4, Access.ReadWrite> gaussians; // GaussianVertex, 6 float4 each
@@ -41,12 +43,8 @@ struct VertexOutput {
     nointerpolation float4 quaternion : TEXCOORD5;
 };
 
-// Vertices (84 bytes each) and generated splats (96 bytes each) at their 64-bit byte address, not as an index from the
-// buffer's pointer: NVIDIA's Vulkan computes an access chain's byte offset in 32 bits without
-// VK_EXT_shader_64bit_indexing, and the output passes 4 GiB at 44.7M splats, the vertices at 51.1M. The addresses and
-// the bytes are the ones the indices gave, so every backend computes the same values.
 float vertexAttribute(uint index, uint component) {
-    return ((Ptr<float, Access.Read>)(uint64_t(p.vertices) + uint64_t(index) * 84u))[component];
+    return rowAt(p.vertices, index, 21u)[component];
 }
 
 float3 vertexPosition(uint index) {
@@ -258,7 +256,7 @@ float4 mesh2splatFragment(VertexOutput input) : SV_Target {
     float3 albedo = (outColor * p.materialFactor).rgb;
     float3 color = pow(clamp(albedo, 0.0, 1.0), float3(1.0 / 2.2));
 
-    const Ptr<float4, Access.ReadWrite> splat = (Ptr<float4, Access.ReadWrite>)(uint64_t(p.gaussians) + uint64_t(index) * 96u);
+    const Ptr<float4, Access.ReadWrite> splat = rowAt(p.gaussians, index, 6u);
     splat[0] = float4(input.position, 1.0);
     splat[1] = float4(color, outColor.a);
     splat[2] = float4(input.scale, 0.0);

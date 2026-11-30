@@ -2,6 +2,7 @@
 // Float-float edge costs. The final value is rounded to float32, which is the
 // precision the decimator sorts; the double host oracle is the reference.
 #include "df64.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 96;
@@ -61,15 +62,8 @@ Df df_area(Df x, Df y, Df z) {
     return df_mul(K_4PI, df_pow(mean, K_INVP));
 }
 
-// Row i of `width` floats at its 64-bit byte address, its values as small indices: NVIDIA's Vulkan computes an access
-// chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and the 3-float rows (positions, log scales,
-// colours) pass 4 GiB at 357.9M points, the quaternions and the [N, 4] pair and cost lists at 268.4M.
-Ptr<float, Access.Read> float_row(uint64_t base, uint i, uint width) {
-    return (Ptr<float, Access.Read>)(base + uint64_t(i) * width * 4u);
-}
-
 void cache_one(uint64_t pos, uint64_t rot, uint64_t scale, Ptr<float, Access.Read> opacity, uint i, out GCache c) {
-    const Ptr<float, Access.Read> pos_i = float_row(pos, i, 3u), rot_i = float_row(rot, i, 4u), scale_i = float_row(scale, i, 3u);
+    const Ptr<float, Access.ReadWrite> pos_i = rowAt<float>(pos, i, 3), rot_i = rowAt<float>(rot, i, 4), scale_i = rowAt<float>(scale, i, 3);
     Df variance[3];
     Df axes[3];
     Df ld = df_from(0);
@@ -163,24 +157,11 @@ Df df_det(Df s[9]) {
     return df_add(df_sub(df_mul(s[0], t0), df_mul(s[1], t1)), df_mul(s[2], t2));
 }
 
-// Per-point rows are addressed in 64 bits: SH rows (rest * 3 floats) pass 2^32 floats at 95.4M points at SH 3, the
-// 32-float cache rows at 134.2M and the 16 neighbours at 268.4M. The row's address is integer math because NVIDIA's
-// Vulkan computes an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing (SH rows pass 4 GiB
-// at 23.9M points, the cache at 33.5M, the neighbours at 67.1M); values are small indices from it.
-float sh_value(uint64_t sh, uint rest, uint i, uint c) {
-    return ((Ptr<float, Access.Read>)(sh + uint64_t(i) * (rest * 3) * 4))[c];
-}
-Ptr<float, Access.ReadWrite> cache_row(uint64_t cache, uint i) {
-    return (Ptr<float, Access.ReadWrite>)(cache + uint64_t(i) * 128);
-}
-Ptr<uint, Access.Read> neighbour_row(uint64_t neighbors, uint i) {
-    return (Ptr<uint, Access.Read>)(neighbors + uint64_t(i) * 64);
-}
-
 float edge_cost(uint64_t pos, uint64_t dc, uint64_t sh, uint rest,
                 GCache a, GCache b, uint i, uint j) {
-    const Ptr<float, Access.Read> pos_i = float_row(pos, i, 3u), pos_j = float_row(pos, j, 3u);
-    const Ptr<float, Access.Read> dc_i = float_row(dc, i, 3u), dc_j = float_row(dc, j, 3u);
+    const Ptr<float, Access.ReadWrite> pos_i = rowAt<float>(pos, i, 3), pos_j = rowAt<float>(pos, j, 3);
+    const Ptr<float, Access.ReadWrite> dc_i = rowAt<float>(dc, i, 3), dc_j = rowAt<float>(dc, j, 3);
+    const Ptr<float, Access.ReadWrite> sh_i = rowAt<float>(sh, i, rest * 3), sh_j = rowAt<float>(sh, j, rest * 3);
     const Df w = df_add(df_from(a.mass), df_from(b.mass));
     Df p = df_div(df_from(a.mass), df_as(w) > 0 ? w : df_from(1));
     const float pf = df_as(p);
@@ -218,8 +199,8 @@ float edge_cost(uint64_t pos, uint64_t dc, uint64_t sh, uint rest,
     const Df crossB = df_logadd(df_add(lp, df_logpdf(b.sample0, b.sample1, b.sample2, pos_i[0], pos_i[1], pos_i[2], a)), df_add(lq, b.selfLog));
     Df cost = df_add(df_add(df_mul(p, crossA), df_mul(q, crossB)), df_mul(df_from(0.5), df_add(df_add(df_mul(df_from(3), K_LOG2PI), df_log(df_floor(df_det(s), 1e-30))), df_from(3))));
     for (uint c = 0; c < 3 + rest * 3; ++c) {
-        float left = c < 3 ? dc_i[c] : sh_value(sh, rest, i, c - 3);
-        float right = c < 3 ? dc_j[c] : sh_value(sh, rest, j, c - 3);
+        float left = c < 3 ? dc_i[c] : sh_i[c - 3];
+        float right = c < 3 ? dc_j[c] : sh_j[c - 3];
         const float delta = left - right;
         cost = df_add(cost, df_from(delta * delta));
     }
@@ -227,7 +208,7 @@ float edge_cost(uint64_t pos, uint64_t dc, uint64_t sh, uint rest,
 }
 
 void store_cache(uint64_t cache, uint i, GCache c) {
-    Ptr<float, Access.ReadWrite> o = cache_row(cache, i);
+    Ptr<float, Access.ReadWrite> o = rowAt<float>(cache, i, 32);
     [ForceUnroll] for (uint a = 0; a < 9; ++a) o[a] = c.r[a];
     [ForceUnroll] for (uint a = 0; a < 3; ++a) o[9 + a] = c.invv[a];
     [ForceUnroll] for (uint a = 0; a < 9; ++a) o[12 + a] = c.sigma[a];
@@ -240,7 +221,7 @@ void store_cache(uint64_t cache, uint i, GCache c) {
 }
 
 void load_cache(uint64_t cache, uint i, out GCache c) {
-    Ptr<float, Access.ReadWrite> o = cache_row(cache, i);
+    Ptr<float, Access.ReadWrite> o = rowAt<float>(cache, i, 32);
     [ForceUnroll] for (uint a = 0; a < 9; ++a) c.r[a] = o[a];
     [ForceUnroll] for (uint a = 0; a < 3; ++a) c.invv[a] = o[9 + a];
     [ForceUnroll] for (uint a = 0; a < 9; ++a) c.sigma[a] = o[12 + a];
@@ -275,7 +256,7 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
         const float inf = asfloat(0x7f800000u);
         float best[4] = {inf, inf, inf, inf};
         uint chosen[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
-        Ptr<uint, Access.Read> mine_neighbors = neighbour_row(p.neighbors, i);
+        Ptr<uint, Access.ReadWrite> mine_neighbors = rowAt<uint>(p.neighbors, i, 16);
         for (uint a = 0; a < 16; ++a) {
             const uint j = mine_neighbors[a];
             if (j == 0xffffffffu) continue;
@@ -292,8 +273,8 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
             best[at] = value;
             chosen[at] = j;
         }
-        const Ptr<uint, Access.ReadWrite> idx = (Ptr<uint, Access.ReadWrite>)(p.idx + uint64_t(i) * 16u);
-        const Ptr<float, Access.ReadWrite> cost = (Ptr<float, Access.ReadWrite>)(p.cost + uint64_t(i) * 16u);
+        const Ptr<uint, Access.ReadWrite> idx = rowAt<uint>(p.idx, i, 4);
+        const Ptr<float, Access.ReadWrite> cost = rowAt<float>(p.cost, i, 4);
         [ForceUnroll] for (uint a = 0; a < 4; ++a) {
             idx[a] = chosen[a];
             cost[a] = chosen[a] == 0xffffffffu ? asfloat(0x7f800000u) : best[a];

@@ -17,10 +17,7 @@ uint64_t shSlotStart(uint row, uint slots) {
 }
 // Byte address of a row of an SH store, and the index of the row's value c from there in the store's element type.
 // Formats: 0 canonical fp32 rows of rest * 3 values, 1 fp32 and 2 f16 float4 slots, 3 Q16 cells, 4 bytes in float4
-// slots. The row's start is 64-bit integer math and the value a small index from it, because NVIDIA's Vulkan computes
-// an access chain's byte offset in 32 bits unless the pipeline asks for 64-bit indexing: indexed from its own start, an
-// SH store that passes 4 GiB (22.4M rows in fp32 at degree 3, 44.7M in f16, 47.7M in Q16) is read and written at the
-// wrong address past it.
+// slots. The row's start is 64-bit integer math and the value a small index from it (see core/gpu_address.slangh).
 uint64_t shRowAddress(uint64_t store, uint format, uint rest, uint row) {
     if (format == 0)
         return store + uint64_t(row) * (rest * 3) * 4;

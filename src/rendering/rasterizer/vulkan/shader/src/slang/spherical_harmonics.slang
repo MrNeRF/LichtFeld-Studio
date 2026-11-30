@@ -88,10 +88,8 @@ uint64_t shAtU16(uint primitive_idx, uint cell, uint n_cells) {
     return block * (n * SH_REORDER_SIZE) + uint64_t(cell) * SH_REORDER_SIZE + lane;
 }
 
-// Load one u16 from a uint-packed PhysicalStorageBuffer64 (two cells per word). The word is read at its 64-bit
-// byte address, not as an index from the store's start: NVIDIA's Vulkan computes an access chain's byte offset in
-// 32 bits without VK_EXT_shader_64bit_indexing, and a Q16 store passes 4 GiB at 47.7M splats at SH degree 3
-// (89.5M at degree 2, 238.6M at degree 1).
+// Load one u16 from a uint-packed PhysicalStorageBuffer64 (two cells per word), the word at its 64-bit byte address
+// (see core/gpu_address.slangh).
 [ForceInline]
 uint load_shn_q16_u16(uint64_t shN_address, uint64_t u16_index) {
     const uint word = *((uint*)(shN_address + (u16_index >> 1) * 4u));
@@ -179,9 +177,7 @@ SpherHarmCoeffs read_spherical_harmonics_coeffs_split_f16(
     if (shN_slots_per_primitive == 0)
         return g_sh_coeffs;
 
-    // The splat's first slot at its 64-bit byte address, its slots as small indices from there: NVIDIA's Vulkan
-    // computes an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and an f16 store
-    // passes 4 GiB at 44.7M splats at SH degree 3 (89.5M at degree 2, 179.0M at degree 1).
+    // The splat's first slot at its 64-bit byte address, its slots as small indices (see core/gpu_address.slangh).
   #if SH_REORDER_SIZE <= 1
     uint64_t base = uint64_t(shN_slots_per_primitive) * uint64_t(g_idx);
     uint2* shN = (uint2*)(shN_address + base * 8u);

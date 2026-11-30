@@ -36,12 +36,6 @@ void gsplat_atomic_add(Ptr<float, Access.ReadWrite> output, uint index, float va
     }
 #endif
 }
-// A splat's gradient row starts at a 64-bit byte offset: g * kGsplatGradStride in 32 bits wraps past 306.8M
-// Gaussians. Fields are small indices from the row's address, which also keeps every access within 4 GiB of its
-// pointer, as NVIDIA's Vulkan needs without VK_EXT_shader_64bit_indexing (the buffer passes 4 GiB at 76.7M rows).
-Ptr<float, Access.ReadWrite> gsplat_grad_row(Ptr<float, Access.ReadWrite> grads, uint g) {
-    return (Ptr<float, Access.ReadWrite>)(uint64_t(grads) + uint64_t(g) * kGsplatGradStride * 4);
-}
 // One pixel of the backward walk.
 struct GsplatPixel {
     float3 origin, dir, v_c, buffer, depth_axis;
@@ -215,12 +209,12 @@ struct GsplatAccumulateParams {
 void gsplat_accumulate(GsplatAccumulateParams p, uint g) {
     if (g >= p.count)
         return;
-    Ptr<float, Access.ReadWrite> v = gsplat_grad_row(p.grads, g);
+    Ptr<float, Access.ReadWrite> v = rowAt(p.grads, g, kGsplatGradStride);
     const float3 scale = exp(gsplat_load3(p.scales, g));
     const float3 scaleChain = p.mip != 0 ? scale * scale / gsplat_filtered_scale(scale, p.mip, g) : scale;
-    const Ptr<float, Access.ReadWrite> means_grad = gsplat_row(p.means_grad, g, 3u);
-    const Ptr<float, Access.ReadWrite> scaling_grad = gsplat_row(p.scaling_grad, g, 3u);
-    const Ptr<float, Access.ReadWrite> rotation_grad = gsplat_row(p.rotation_grad, g, 4u);
+    const Ptr<float, Access.ReadWrite> means_grad = rowAt(p.means_grad, g, 3u);
+    const Ptr<float, Access.ReadWrite> scaling_grad = rowAt(p.scaling_grad, g, 3u);
+    const Ptr<float, Access.ReadWrite> rotation_grad = rowAt(p.rotation_grad, g, 4u);
     for (uint k = 0; k < 3u; ++k) {
         means_grad[k] += v[k];
         scaling_grad[k] += v[3u + k] * scaleChain[k];
@@ -236,7 +230,7 @@ void gsplat_accumulate(GsplatAccumulateParams p, uint g) {
     const uint bases = (p.degree + 1u) * (p.degree + 1u);
     // The SH-rest gradient row's 64-bit address (see shRowAddress), with its values as small indices.
     Ptr<float, Access.ReadWrite> sh_rest_row = (Ptr<float, Access.ReadWrite>)shRowAddress(uint64_t(p.sh_rest_grad), 1, p.layout_rest, g);
-    const Ptr<float, Access.ReadWrite> sh0_grad = gsplat_row(p.sh0_grad, g, 3u);
+    const Ptr<float, Access.ReadWrite> sh0_grad = rowAt(p.sh0_grad, g, 3u);
     for (uint c = 0; c < 3u; ++c) {
         const float v_color = v[11u + c];
         sh0_grad[c] += basis[0] * v_color;
@@ -332,7 +326,7 @@ void raster(GsplatRasterParams p, uint tile, uint lane) {
                     }
                     const uint g = ids[t];
                     if (wl < 14 && values[0] != 0)
-                        gsplat_atomic_add(gsplat_grad_row(p.grads, g), wl, values[0]);
+                        gsplat_atomic_add(rowAt(p.grads, g, kGsplatGradStride), wl, values[0]);
                     if (wl >= 14 && wl < 16 && p.densification != 0 && p.error_map != 0)
                         gsplat_atomic_add(p.densification, (wl - 14) * p.count + g, values[0]);
                     if (wl == 16 && p.edge_scores != 0)
@@ -356,7 +350,7 @@ void raster(GsplatRasterParams p, uint tile, uint lane) {
             if (WaveGetLaneCount() != 32 && lane % 32 == 0) {
                 uint g = ids[t];
                 [unroll] for (uint k = 0; k < 14; ++k) if (values[k] != 0)
-                    gsplat_atomic_add(gsplat_grad_row(p.grads, g), k, values[k]);
+                    gsplat_atomic_add(rowAt(p.grads, g, kGsplatGradStride), k, values[k]);
                 if (p.densification != 0 && p.error_map != 0) {
                     gsplat_atomic_add(p.densification, g, values[14]);
                     gsplat_atomic_add(p.densification, p.count + g, values[15]);

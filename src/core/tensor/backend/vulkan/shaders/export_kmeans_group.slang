@@ -19,18 +19,7 @@ struct Parameters {
     uint slots;
 };
 
-// A point's SH values are addressed in 64 bits: its float4 rows pass 2^32 floats at 89.5M points at SH 3. The address
-// is integer math because NVIDIA's Vulkan computes an access chain's byte offset in 32 bits without
-// VK_EXT_shader_64bit_indexing, and a float4 SH store passes 4 GiB at 22.4M points.
-float sh_value(uint64_t sh, uint64_t index) {
-    return ((Ptr<float, Access.Read>)(sh + index * 4u))[0];
-}
-uint64_t sh_at(uint p, uint slot, uint slots) {
-    return uint64_t(p / 32u) * (slots * 32u) + slot * 32u + (p % 32u);
-}
-float sh_dim(uint64_t sh, uint p, uint dim, uint slots) {
-    return sh_value(sh, sh_at(p, dim / 4u, slots) * 4u + (dim % 4u));
-}
+#include "export_kmeans_sh.slangh"
 
 groupshared float tile[32 * 45];
 groupshared float tileNorm[32];
@@ -39,7 +28,6 @@ groupshared int tileId[32];
 [numthreads(256, 1, 1)]
 void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Parameters p LFS_PHASE_ARGUMENT) {
     const uint3 groups = dispatchGroups();
-    Ptr<float, Access.Read> sh = (Ptr<float, Access.Read>)p.sh;
     Ptr<float, Access.Read> centroids = (Ptr<float, Access.Read>)p.centroids;
     Ptr<float, Access.Read> norms = (Ptr<float, Access.Read>)p.norms;
     Ptr<int, Access.ReadWrite> labels = (Ptr<int, Access.ReadWrite>)p.labels;

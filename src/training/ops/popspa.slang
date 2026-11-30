@@ -3,6 +3,7 @@
 // POPSpa per-row kernels for devices without FP64. Scores are unevaluated float
 // pairs hi + lo; the effective-rank terms are rearranged so that float keeps the
 // near-rank-one derivative the CUDA kernels get from double intermediates.
+#include "../../core/include/core/gpu_address.slangh"
 struct Parameters {
     Ptr<float2, Access.ReadWrite> scores;
     Ptr<float, Access.Read> a, b, c;
@@ -156,11 +157,8 @@ void effective_rank(uint3 id : SV_DispatchThreadID) {
     }
     float eps = p.epsilon;
     float log_eps = log(eps);
-    // The Gaussian's 3-float rows at their 64-bit byte address, not as an index from the buffers' pointers: NVIDIA's
-    // Vulkan computes an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and the rows pass
-    // 4 GiB at 357.9M Gaussians. The addresses and the bytes are the ones the indices gave.
-    const Ptr<float, Access.Read> scales = (Ptr<float, Access.Read>)(uint64_t(p.a) + uint64_t(i) * 12u);
-    const Ptr<float, Access.ReadWrite> gradient = (Ptr<float, Access.ReadWrite>)(uint64_t(p.out0) + uint64_t(i) * 12u);
+    const Ptr<float, Access.Read> scales = rowAt(p.a, i, 3);
+    const Ptr<float, Access.ReadWrite> gradient = rowAt(p.out0, i, 3);
     float raw[3] = { scales[0], scales[1], scales[2] };
     uint minimum = 0;
     uint peak = 0;

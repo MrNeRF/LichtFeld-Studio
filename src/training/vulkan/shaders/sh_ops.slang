@@ -1,4 +1,5 @@
 #include "../../../core/include/core/rounded_math.slangh"
+#include "../../../core/include/core/gpu_address.slangh"
 
 #include "sh_codec.slangh"
 
@@ -21,9 +22,7 @@ struct ReencodeParams {
     uint sortedCount, primitives, decodeRows, rest;
     uint reserved0, reserved1, reserved2, reserved3;
 };
-// Every SH row below is addressed from its 64-bit start (shRowAddress) with a small index (shRowIndex): NVIDIA's
-// Vulkan computes an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, so a store past
-// 4 GiB must not be indexed from its own start.
+// SH rows are addressed from their 64-bit start (shRowAddress) with a small index (shRowIndex).
 
 [numthreads(256, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters p) {
@@ -124,7 +123,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters 
             uint row = uint((i / (width * 32)) * 32 + (i / 4) % 32);
             uint c = uint(((i / 128) % (width / 4)) * 4 + i % 4);
             float v = c < sourceRest * 3 ? readCell(p, row, c) : 0.0f;
-            ((Ptr<float, Access.ReadWrite>)(p.destination + i * 4))[0] = v;
+            elementAt<float>(p.destination, i)[0] = v;
         }
         return;
     }
@@ -175,7 +174,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters 
                                               : ((Ptr<float, Access.Read>)address)[index];
                 }
             }
-            ((Ptr<float, Access.ReadWrite>)(p.destination + uint64_t(i) * 4))[0] = value;
+            elementAt<float>(p.destination, i)[0] = value;
         }
         return;
     }
@@ -222,7 +221,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters 
             uint dstRow = operation == 7 ? row : operation == 8 ? p.destinationOffset + row : uint(((Ptr<int, Access.Read>)p.indices)[row]);
             if (operation == 7) {
                 const uint64_t source = shRowAddress(p.source, 1, srcRest, srcRow);
-                ((Ptr<float, Access.ReadWrite>)(p.destination + i * 4))[0] = cell < srcRest * 3
+                elementAt<float>(p.destination, i)[0] = cell < srcRest * 3
                     ? ((Ptr<float, Access.Read>)source)[shRowIndex(1, cell)] : 0.0f;
             } else {
                 const uint64_t source = shRowAddress(p.source, 0, srcRest, row);

@@ -1,3 +1,5 @@
+#include "../../../../include/core/gpu_address.slangh"
+
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 32;
 // Each invocation owns this many consecutive elements of a tile.
@@ -30,19 +32,6 @@ groupshared uint sharedTile[kTile + kTile / 32];
 uint tileSlot(uint element)
 {
     return element + element / 32;
-}
-
-// Element `index` of a buffer at its own 64-bit byte address: NVIDIA's Vulkan computes an access chain's byte offset in
-// 32 bits without VK_EXT_shader_64bit_indexing, whatever the index's type, so a scan indexed from the data's address
-// goes wrong more than 4 GiB past it. Both element types are 4 bytes.
-Ptr<float, Access.ReadWrite> floatAt(uint64_t address, uint64_t index)
-{
-    return (Ptr<float, Access.ReadWrite>)(address + index * 4u);
-}
-
-Ptr<int, Access.ReadWrite> intAt(uint64_t address, uint64_t index)
-{
-    return (Ptr<int, Access.ReadWrite>)(address + index * 4u);
 }
 
 uint64_t lineBase(uint line, Parameters parameters)
@@ -102,13 +91,13 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
                 const uint64_t index = base + uint64_t(element) * parameters.inner;
                 if (kDType == 0)
                 {
-                    Ptr<float, Access.ReadWrite> value = floatAt(parameters.dataAddress, index);
+                    Ptr<float, Access.ReadWrite> value = elementAt<float>(parameters.dataAddress, index);
                     runningFloat += value[0];
                     value[0] = runningFloat;
                 }
                 else
                 {
-                    Ptr<int, Access.ReadWrite> value = intAt(parameters.dataAddress, index);
+                    Ptr<int, Access.ReadWrite> value = elementAt<int>(parameters.dataAddress, index);
                     runningInt += value[0];
                     value[0] = runningInt;
                 }
@@ -135,8 +124,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
             if (element < tileCount)
             {
                 const uint64_t index = base + uint64_t(tileStart + element) * parameters.inner;
-                bits = kDType == 0 ? asuint(floatAt(parameters.dataAddress, index)[0])
-                                   : asuint(intAt(parameters.dataAddress, index)[0]);
+                bits = kDType == 0 ? asuint(elementAt<float>(parameters.dataAddress, index)[0])
+                                   : asuint(elementAt<int>(parameters.dataAddress, index)[0]);
             }
             sharedTile[tileSlot(element)] = bits;
         }
@@ -154,12 +143,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
             if (kMode == 2)
             {
                 if (thread == LFS_LOCAL_SIZE_X - 1)
-                    floatAt(parameters.totalsAddress, task)[0] = sharedFloat[thread];
+                    elementAt<float>(parameters.totalsAddress, task)[0] = sharedFloat[thread];
             }
             else
             {
                 const float earlier = kMode == 3 && tile > 0
-                                          ? floatAt(parameters.totalsAddress, task - 1)[0]
+                                          ? elementAt<float>(parameters.totalsAddress, task - 1)[0]
                                           : 0.0f;
                 const float offset = earlier + before;
                 for (uint item = 0; item < kItems; ++item)
@@ -179,12 +168,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
             if (kMode == 2)
             {
                 if (thread == LFS_LOCAL_SIZE_X - 1)
-                    intAt(parameters.totalsAddress, task)[0] = sharedInt[thread];
+                    elementAt<int>(parameters.totalsAddress, task)[0] = sharedInt[thread];
             }
             else
             {
                 const int earlier = kMode == 3 && tile > 0
-                                        ? intAt(parameters.totalsAddress, task - 1)[0]
+                                        ? elementAt<int>(parameters.totalsAddress, task - 1)[0]
                                         : 0;
                 const int offset = earlier + before;
                 for (uint item = 0; item < kItems; ++item)
@@ -202,9 +191,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
                 const uint64_t index = base + uint64_t(tileStart + element) * parameters.inner;
                 const uint bits = sharedTile[tileSlot(element)];
                 if (kDType == 0)
-                    floatAt(parameters.dataAddress, index)[0] = asfloat(bits);
+                    elementAt<float>(parameters.dataAddress, index)[0] = asfloat(bits);
                 else
-                    intAt(parameters.dataAddress, index)[0] = asint(bits);
+                    elementAt<int>(parameters.dataAddress, index)[0] = asint(bits);
             }
         }
         GroupMemoryBarrierWithGroupSync();

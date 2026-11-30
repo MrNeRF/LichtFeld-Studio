@@ -39,10 +39,7 @@ void atomicFloat(uint64_t address, uint index, float value) {
 float3 image3(uint64_t address, uint pixel, uint pixels) {
     return address == 0 ? float3(0) : float3(loadFloat(address, pixel), loadFloat(address, pixels + pixel), loadFloat(address, 2 * pixels + pixel));
 }
-// A work item's 16-float screen-gradient row starts at a 64-bit byte offset: work ids are dense (one per
-// Gaussian), so work * 16 in 32 bits wraps past 268.4M Gaussians. Fields are small indices from the row's address,
-// which also keeps every access within 4 GiB of its pointer, as NVIDIA's Vulkan needs without
-// VK_EXT_shader_64bit_indexing (the buffer passes 4 GiB at 67.1M rows).
+// A work item's 16-float screen-gradient row.
 uint64_t screenRow(BackPush b, uint work) { return b.screenGradient + uint64_t(work) * 64; }
 float screen(BackPush b, uint work, uint field) { return loadFloat(screenRow(b, work), field); }
 float3 screen3(BackPush b, uint work, uint field) { return float3(screen(b, work, field), screen(b, work, field + 1), screen(b, work, field + 2)); }

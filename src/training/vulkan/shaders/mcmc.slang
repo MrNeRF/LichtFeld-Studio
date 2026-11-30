@@ -1,3 +1,4 @@
+#include "../../../core/include/core/gpu_address.slangh"
 [SpecializationConstant] const uint kOperation = 0;
 
 struct Parameters {
@@ -17,18 +18,6 @@ struct Parameters {
     float first;
     float second;
 };
-
-// Row i of `width` floats at its 64-bit byte address, its values as small indices from there: NVIDIA's Vulkan computes
-// an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and a per-Gaussian buffer of 3 floats
-// (means, scales, sh0) passes 4 GiB at 357.9M Gaussians, one of 4 (quaternions) at 268.4M.
-Ptr<float, Access.ReadWrite> float_row(uint64_t base, uint i, uint width) {
-    return (Ptr<float, Access.ReadWrite>)(base + uint64_t(i) * width * 4u);
-}
-
-// Element i of an int64 buffer at its 64-bit byte address, as float_row.
-Ptr<int64_t, Access.ReadWrite> int64_at(uint64_t base, uint i) {
-    return (Ptr<int64_t, Access.ReadWrite>)(base + uint64_t(i) * 8u);
-}
 
 uint4 philox_round(uint4 counter, uint2 key) {
     const uint64_t p0 = uint64_t(0xD2511F53u) * counter.x;
@@ -82,10 +71,10 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
     if (kOperation == 0u) {
         if (i >= p.count) return;
         Ptr<float, Access.Read> opacity = (Ptr<float, Access.Read>)p.a;
-        Ptr<float, Access.ReadWrite> scales = float_row(p.b, i, 3u);
+        Ptr<float, Access.ReadWrite> scales = rowAt<float>(p.b, i, 3u);
         Ptr<int, Access.Read> ratios = (Ptr<int, Access.Read>)p.c;
         Ptr<float, Access.ReadWrite> new_opacity = (Ptr<float, Access.ReadWrite>)p.d;
-        Ptr<float, Access.ReadWrite> new_scales = float_row(p.e, i, 3u);
+        Ptr<float, Access.ReadWrite> new_scales = rowAt<float>(p.e, i, 3u);
         Ptr<float, Access.Read> coeff = (Ptr<float, Access.Read>)p.f;
         const int n = ratios[i];
         const float o = clamp(opacity[i], 1e-6f, 1.0f - 1e-6f);
@@ -105,10 +94,10 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
     if (kOperation == 1u) {
         if (i >= p.count) return;
         Ptr<float, Access.Read> opacity = (Ptr<float, Access.Read>)p.a;
-        Ptr<float, Access.ReadWrite> scales = float_row(p.b, i, 3u);
-        Ptr<float, Access.ReadWrite> quats = float_row(p.c, i, 4u);
+        Ptr<float, Access.ReadWrite> scales = rowAt<float>(p.b, i, 3u);
+        Ptr<float, Access.ReadWrite> quats = rowAt<float>(p.c, i, 4u);
         Ptr<uint8_t, Access.Read> frozen = (Ptr<uint8_t, Access.Read>)p.d;
-        Ptr<float, Access.ReadWrite> means = float_row(p.e, i, 3u);
+        Ptr<float, Access.ReadWrite> means = rowAt<float>(p.e, i, 3u);
         if (i < p.count2 && frozen[i] != 0u) return;
         const float w = quats[0], x = quats[1];
         const float y = quats[2], z = quats[3];
@@ -148,12 +137,12 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
     if (kOperation == 2u) {
         if (i >= p.count) return;
         Ptr<int64_t, Access.Read> indices = (Ptr<int64_t, Access.Read>)p.a;
-        Ptr<float, Access.ReadWrite> new_scales = float_row(p.b, i, 3u);
+        Ptr<float, Access.ReadWrite> new_scales = rowAt<float>(p.b, i, 3u);
         Ptr<float, Access.Read> new_opacity = (Ptr<float, Access.Read>)p.c;
         Ptr<float, Access.ReadWrite> opacity = (Ptr<float, Access.ReadWrite>)p.e;
         const int64_t target = indices[i];
         if (target < 0 || target >= int64_t(p.count2)) return;
-        Ptr<float, Access.ReadWrite> scales = float_row(p.d, uint(target), 3u);
+        Ptr<float, Access.ReadWrite> scales = rowAt<float>(p.d, uint(target), 3u);
         for (uint axis = 0; axis < 3; ++axis) scales[axis] = new_scales[axis];
         opacity[target] = new_opacity[i];
         return;
@@ -167,26 +156,24 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
         if (source < 0 || source >= int64_t(p.count2) || destination < 0 || destination >= int64_t(p.count2)) return;
         const uint from = uint(source), to = uint(destination);
         for (uint axis = 0; axis < 3; ++axis) {
-            float_row(p.c, to, 3u)[axis] = float_row(p.c, from, 3u)[axis];
-            float_row(p.d, to, 3u)[axis] = float_row(p.d, from, 3u)[axis];
-            float_row(p.e, to, 3u)[axis] = float_row(p.e, from, 3u)[axis];
+            rowAt<float>(p.c, to, 3u)[axis] = rowAt<float>(p.c, from, 3u)[axis];
+            rowAt<float>(p.d, to, 3u)[axis] = rowAt<float>(p.d, from, 3u)[axis];
+            rowAt<float>(p.e, to, 3u)[axis] = rowAt<float>(p.e, from, 3u)[axis];
         }
-        for (uint axis = 0; axis < 4; ++axis) float_row(p.f, to, 4u)[axis] = float_row(p.f, from, 4u)[axis];
+        for (uint axis = 0; axis < 4; ++axis) rowAt<float>(p.f, to, 4u)[axis] = rowAt<float>(p.f, from, 4u)[axis];
         opacity[destination] = opacity[source];
         return;
     }
     if (kOperation == 4u) {
         if (i >= p.count) return;
-        // The cumulative weights (p.a), the alive rows (p.b) and the opacities (p.c) pass 4 GiB from 2^30 categories
-        // (2^29 alive rows), so every element is read at its own address, as the rows are.
-        Ptr<int64_t, Access.ReadWrite> index_out = int64_at(p.e, i);
-        Ptr<float, Access.ReadWrite> opacity_out = float_row(p.f, i, 1u);
+        Ptr<int64_t, Access.ReadWrite> index_out = elementAt<int64_t>(p.e, i);
+        Ptr<float, Access.ReadWrite> opacity_out = elementAt<float>(p.f, i);
         const uint domain_count = p.count2;
-        const float total = float_row(p.a, domain_count - 1u, 1u)[0];
+        const float total = elementAt<float>(p.a, domain_count - 1u)[0];
         if (total <= 0.0f) {
             index_out[0] = 0;
             opacity_out[0] = 0.0f;
-            Ptr<float, Access.ReadWrite> zero_scales = float_row(p.g, i, 3u);
+            Ptr<float, Access.ReadWrite> zero_scales = rowAt<float>(p.g, i, 3u);
             zero_scales[0] = 0.0f;
             zero_scales[1] = 0.0f;
             zero_scales[2] = 0.0f;
@@ -198,13 +185,13 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
         uint left = 0u, right = domain_count - 1u, selected = domain_count - 1u;
         while (left <= right) {
             const uint middle = left + (right - left) / 2u;
-            if (float_row(p.a, middle, 1u)[0] * probability_scale >= u) { selected = middle; if (middle == 0u) break; right = middle - 1u; }
+            if (elementAt<float>(p.a, middle)[0] * probability_scale >= u) { selected = middle; if (middle == 0u) break; right = middle - 1u; }
             else left = middle + 1u;
         }
-        const int64_t global_index = p.mode != 0u ? int64_at(p.b, selected)[0] : int64_t(selected);
+        const int64_t global_index = p.mode != 0u ? elementAt<int64_t>(p.b, selected)[0] : int64_t(selected);
         index_out[0] = global_index;
-        opacity_out[0] = float_row(p.c, uint(global_index), 1u)[0];
-        Ptr<float, Access.ReadWrite> sampled = float_row(p.d, uint(global_index), 3u), sampled_out = float_row(p.g, i, 3u);
+        opacity_out[0] = elementAt<float>(p.c, uint(global_index))[0];
+        Ptr<float, Access.ReadWrite> sampled = rowAt<float>(p.d, uint(global_index), 3u), sampled_out = rowAt<float>(p.g, i, 3u);
         for (uint axis = 0; axis < 3; ++axis) sampled_out[axis] = cuda_exp(sampled[axis]);
         return;
     }
@@ -219,7 +206,6 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
     }
     if (kOperation == 6u) {
         if (i >= p.count) return;
-        // The draw's alive gather, at the elements' own addresses like op 4.
-        float_row(p.c, i, 1u)[0] = float_row(p.a, uint(int64_at(p.b, i)[0]), 1u)[0];
+        elementAt<float>(p.c, i)[0] = elementAt<float>(p.a, uint(elementAt<int64_t>(p.b, i)[0]))[0];
     }
 }

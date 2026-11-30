@@ -386,7 +386,8 @@ lfs_add_gpu_program(lfs_core linear_video_program SOURCE tensor/programs/linear_
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tensor/programs/video_sampling.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/video_color_math.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/color_transfer.h")
 lfs_add_gpu_program(lfs_core nn_sampling_program SOURCE nn/image_sampling.slang COMPUTE sampleAttention resampleAxis)
 lfs_add_gpu_program(lfs_core vignette_program SOURCE tensor/programs/vignette.slang COMPUTE vignette)
-lfs_add_gpu_program(lfs_core mirror_centroid_program SOURCE tensor/programs/mirror_centroid.slang COMPUTE mirrorCentroid DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/core/rounded_math.slangh")
+lfs_add_gpu_program(lfs_core mirror_centroid_program SOURCE tensor/programs/mirror_centroid.slang COMPUTE mirrorCentroid
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/core/rounded_math.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/gpu_address.slangh")
 if(LFS_TENSOR_METAL)
     lfs_add_gpu_program(lfs_core image_warp_program
         SOURCE tensor/backend/vulkan/shaders/image_warp.slang COMPUTE imageWarp

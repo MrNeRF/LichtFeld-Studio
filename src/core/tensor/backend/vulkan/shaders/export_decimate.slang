@@ -1,5 +1,6 @@
 #include "native_entry.slangh"
 #include "df64.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 48;
@@ -52,15 +53,10 @@ int float_exponent(float x) { return int((asuint(x) >> 23) & 0xffu) - 127; }
 
 bool wd_gt(Wd a, Wd b) { return a.e != b.e ? a.e > b.e : df_gt(a.m, b.m); }
 
-// A point's position row at its 64-bit byte address, its coordinates as small indices: NVIDIA's Vulkan computes an
-// access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and the positions pass 4 GiB at
-// 357.9M points.
-Ptr<float, Access.Read> pos_row(uint64_t pos, uint i) { return (Ptr<float, Access.Read>)(pos + uint64_t(i) * 12u); }
-
 Wd squared_distance(uint64_t pos, uint i, uint j) {
     Df delta[3];
     int top = WD_ZERO;
-    const Ptr<float, Access.Read> pi = pos_row(pos, i), pj = pos_row(pos, j);
+    const float3 pi = loadFloat3(pos, i), pj = loadFloat3(pos, j);
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
         delta[a] = df_sub(df_from(pi[a]), df_from(pj[a]));
         if (delta[a].hi != 0) top = max(top, float_exponent(delta[a].hi));
@@ -103,7 +99,7 @@ float unscaled_limit(Wd worst) {
 void consider(inout NeighbourHeap heap, uint64_t pos, uint i, uint j) {
     if (j == i) return;
     float approx = 0;
-    const Ptr<float, Access.Read> pi = pos_row(pos, i), pj = pos_row(pos, j);
+    const float3 pi = loadFloat3(pos, i), pj = loadFloat3(pos, j);
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
         const float delta = pi[a] - pj[a];
         approx += delta * delta;
@@ -143,8 +139,7 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
             float3 hi = float3(-inf, -inf, -inf);
             for (uint t = leaf * 8u; t < (leaf + 1u) * 8u && t < p.n; ++t) {
                 const uint i = order[t];
-                const Ptr<float, Access.Read> row = pos_row(p.pos, i);
-                const float3 v = float3(row[0], row[1], row[2]);
+                const float3 v = loadFloat3(p.pos, i);
                 lo = min(lo, v);
                 hi = max(hi, v);
             }
@@ -165,8 +160,7 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
     } else {
         for (uint row = gid.x * 256u + tid.x; row < p.n; row += groups.x * 256u) {
             const uint i = order[row];
-            const Ptr<float, Access.Read> row_of_i = pos_row(p.pos, i);
-            const float3 point = float3(row_of_i[0], row_of_i[1], row_of_i[2]);
+            const float3 point = loadFloat3(p.pos, i);
             NeighbourHeap heap;
             [ForceUnroll] for (uint a = 0; a < 16; ++a) {
                 heap.distance[a] = wd_inf();
@@ -196,9 +190,7 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
                 while ((node & 1u) != 0) node >>= 1u;
                 if (node != 0) ++node;
             }
-            // 64-bit row start: i * 16 wraps past 268.4M points, and the rows pass 4 GiB at 67.1M, past which
-            // NVIDIA's Vulkan wraps an access chain's 32-bit byte offset without VK_EXT_shader_64bit_indexing.
-            Ptr<uint, Access.ReadWrite> nearest = (Ptr<uint, Access.ReadWrite>)(p.neighbors + uint64_t(i) * 64u);
+            Ptr<uint, Access.ReadWrite> nearest = rowAt<uint>(p.neighbors, i, 16);
             [ForceUnroll] for (uint a = 0; a < 16; ++a) nearest[a] = heap.ids[a];
         }
     }

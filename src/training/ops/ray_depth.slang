@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../../core/include/core/gpu_address.slangh"
 struct Parameters {
     Ptr<float, Access.ReadWrite> state, means, scales;
     Ptr<float, Access.Read> rotations, gradient, camera;
@@ -11,16 +12,6 @@ struct Parameters {
 [[vk::push_constant]] ConstantBuffer<Parameters> p;
 static const float unobserved = 1e30;
 float3 viewPosition() { return float3(p.camera[0], p.camera[1], p.camera[2]); }
-// A Gaussian's row at its 64-bit byte address, not as an index from the buffer's pointer: NVIDIA's Vulkan computes an
-// access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and the 6-float state passes 4 GiB at
-// 179.0M Gaussians, the rotations at 268.4M and the 3-float rows at 357.9M. The addresses and the bytes are the ones
-// the indices gave, so every backend computes the same values.
-Ptr<float, Access.ReadWrite> row(Ptr<float, Access.ReadWrite> base, uint i, uint width) {
-    return (Ptr<float, Access.ReadWrite>)(uint64_t(base) + uint64_t(i) * width * 4u);
-}
-Ptr<float, Access.Read> readRow(Ptr<float, Access.Read> base, uint i, uint width) {
-    return (Ptr<float, Access.Read>)(uint64_t(base) + uint64_t(i) * width * 4u);
-}
 
 [shader("compute")]
 [numthreads(256,1,1)]
@@ -28,9 +19,9 @@ void propose(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     if (i >= p.count) return;
     p.proposals[i] = unobserved;
-    const Ptr<float, Access.ReadWrite> state = row(p.state, i, 6u);
-    const Ptr<float, Access.ReadWrite> mean = row(p.means, i, 3u), scale = row(p.scales, i, 3u);
-    const Ptr<float, Access.Read> gradient = readRow(p.gradient, i, 3u);
+    const Ptr<float, Access.ReadWrite> state = rowAt(p.state, i, 6u);
+    const Ptr<float, Access.ReadWrite> mean = rowAt(p.means, i, 3u), scale = rowAt(p.scales, i, 3u);
+    const Ptr<float, Access.Read> gradient = rowAt(p.gradient, i, 3u);
     float3 g, x, scales, anchor;
     [unroll] for (uint d = 0; d < 3; ++d) {
         x[d] = mean[d];
@@ -69,7 +60,7 @@ void propose(uint3 id : SV_DispatchThreadID) {
     p.proposals[i] = 0;
     if (!(v > 0)) return;
     float4 q;
-    const Ptr<float, Access.Read> rotation = readRow(p.rotations, i, 4u);
+    const Ptr<float, Access.Read> rotation = rowAt(p.rotations, i, 4u);
     [unroll] for(uint j=0;j<4;++j) q[j] = rotation[j];
     float qq = dot(q,q), s = qq > 0 ? 2/qq : 0;
     float3 axes[3] = {
@@ -96,8 +87,8 @@ void commit(uint3 id : SV_DispatchThreadID) {
     float dt = p.proposals[i];
     if (dt == unobserved) return;
     float3 camera = viewPosition(), anchor, x;
-    const Ptr<float, Access.ReadWrite> state = row(p.state, i, 6u);
-    const Ptr<float, Access.ReadWrite> mean = row(p.means, i, 3u), scale = row(p.scales, i, 3u);
+    const Ptr<float, Access.ReadWrite> state = rowAt(p.state, i, 6u);
+    const Ptr<float, Access.ReadWrite> mean = rowAt(p.means, i, 3u), scale = rowAt(p.scales, i, 3u);
     [unroll] for(uint d=0;d<3;++d) {
         x[d] = mean[d];
         anchor[d] = state[d];

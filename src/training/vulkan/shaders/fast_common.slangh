@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 struct FastPush {
     uint64_t means, scales, rotations, opacities, sh0, sh, view, camera;
@@ -32,13 +33,8 @@ struct Projected {
     float mx, my, a, b, c, opacity, red, green, blue, depth, nx, ny, nz;
     uint xmin, xmax, ymin, ymax, depthKey;
 };
-// A work item's record at its 64-bit byte address. Records are 72 bytes (fast_state.hpp asserts the host's size) and
-// work ids are dense, one per Gaussian, so the buffer passes 4 GiB at 59.7M Gaussians at every SH degree; indexed from
-// its start, NVIDIA's Vulkan wraps an access chain's 32-bit byte offset there without VK_EXT_shader_64bit_indexing.
-static const uint kProjectedBytes = 72;
-uint64_t projectedAddress(FastPush p, uint work) { return p.projected + uint64_t(work) * kProjectedBytes; }
 Projected projectedAt(FastPush p, uint work) {
-    return ((Ptr<Projected, Access.Read>)projectedAddress(p, work))[0];
+    return elementAt<Projected>(p.projected, work)[0];
 }
 // Closed pixel-center rectangle test, conservative at the contribution boundary.
 bool overlapsSubtile(Projected o, float2 origin) {
@@ -79,19 +75,12 @@ Projected broadcastProjected(Projected o, uint lane, bool depth, bool normal) {
     }
     return result;
 }
-// Floats at their 64-bit byte address, not as an index from their buffer's start: NVIDIA's Vulkan computes an access
-// chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and a per-Gaussian buffer of 3 floats (means,
-// scales, sh0 and their gradients) passes 4 GiB at 357.9M Gaussians, one of 4 floats (rotations and their gradient) at
-// 268.4M.
-float loadFloat(uint64_t a, uint i) { return ((Ptr<float, Access.Read>)(a + uint64_t(i) * 4))[0]; }
-float3 load3(uint64_t a, uint i) {
-    Ptr<float, Access.Read> v = (Ptr<float, Access.Read>)(a + uint64_t(i) * 12);
-    return float3(v[0], v[1], v[2]);
-}
-float4 load4(uint64_t a, uint i) { return ((Ptr<float4, Access.Read>)(a + uint64_t(i) * 16))[0]; }
-void storeFloat(uint64_t a, uint i, float v) { ((Ptr<float, Access.ReadWrite>)(a + uint64_t(i) * 4))[0] = v; }
+float loadFloat(uint64_t a, uint i) { return elementAt<float>(a, i)[0]; }
+float3 load3(uint64_t a, uint i) { return loadFloat3(a, i); }
+float4 load4(uint64_t a, uint i) { return elementAt<float4>(a, i)[0]; }
+void storeFloat(uint64_t a, uint i, float v) { elementAt<float>(a, i)[0] = v; }
 void store3(uint64_t a, uint i, float3 v) {
-    Ptr<float, Access.ReadWrite> o = (Ptr<float, Access.ReadWrite>)(a + uint64_t(i) * 12);
+    Ptr<float, Access.ReadWrite> o = rowAt<float>(a, i, 3);
     o[0] = v.x;
     o[1] = v.y;
     o[2] = v.z;

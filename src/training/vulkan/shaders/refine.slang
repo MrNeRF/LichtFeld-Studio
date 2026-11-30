@@ -1,3 +1,4 @@
+#include "../../../core/include/core/gpu_address.slangh"
 [SpecializationConstant] const uint operation = 0;
 struct Parameters {
     uint64_t a,b,c,d,e,f,g,h,i,j,k,l;
@@ -10,10 +11,6 @@ float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 uint longestAxis(float3 v) {
     float m=max(v.x,max(v.y,v.z)); return m==v.x ? 0u : (m==v.y ? 1u : 2u);
 }
-// Row i of `width` floats at its 64-bit byte address, its values as small indices from there: NVIDIA's Vulkan computes
-// an access chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and a per-Gaussian buffer of 3 floats
-// (means, scales, sh0) passes 4 GiB at 357.9M Gaussians, one of 4 (rotations) at 268.4M.
-Ptr<float,Access.ReadWrite> floatRow(uint64_t base,uint i,uint width){return (Ptr<float,Access.ReadWrite>)(base+uint64_t(i)*width*4u);}
 float logOnePlus(float x) {
     precise float y = 1.0f + x;
     return y == 1.0f ? x : log(y) * (x / (y - 1.0f));
@@ -79,9 +76,9 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         Ptr<float,Access.ReadWrite> opacity=(Ptr<float,Access.ReadWrite>)p.e;
         Ptr<float,Access.ReadWrite> childOpacity=(Ptr<float,Access.ReadWrite>)p.j;
         uint src=uint(((Ptr<int64_t,Access.Read>)p.k)[index]);
-        Ptr<float,Access.ReadWrite> means=floatRow(p.a,src,3u), rotations=floatRow(p.b,src,4u), scales=floatRow(p.c,src,3u), sh0=floatRow(p.d,src,3u);
-        Ptr<float,Access.ReadWrite> childMeans=floatRow(p.f,index,3u), childRotations=floatRow(p.g,index,4u);
-        Ptr<float,Access.ReadWrite> childScales=floatRow(p.h,index,3u), childSh0=floatRow(p.i,index,3u);
+        Ptr<float,Access.ReadWrite> means=rowAt<float>(p.a,src,3u), rotations=rowAt<float>(p.b,src,4u), scales=rowAt<float>(p.c,src,3u), sh0=rowAt<float>(p.d,src,3u);
+        Ptr<float,Access.ReadWrite> childMeans=rowAt<float>(p.f,index,3u), childRotations=rowAt<float>(p.g,index,4u);
+        Ptr<float,Access.ReadWrite> childScales=rowAt<float>(p.h,index,3u), childSh0=rowAt<float>(p.i,index,3u);
         float3 pos=float3(means[0],means[1],means[2]);
         float4 q=float4(rotations[0],rotations[1],rotations[2],rotations[3]);
         float3 s=float3(scales[0],scales[1],scales[2]);
@@ -119,8 +116,8 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         if(index>=p.count)return;
         int64_t t=((Ptr<int64_t,Access.Read>)p.a)[index]; if(t<0 || uint64_t(t)>=p.rows)return;
         uint dst=uint(t); Ptr<float,Access.Read> opacity=(Ptr<float,Access.Read>)p.f;
-        Ptr<float,Access.ReadWrite> means=floatRow(p.b,index,3u), rotations=floatRow(p.c,index,4u), scales=floatRow(p.d,index,3u), sh=floatRow(p.e,index,3u);
-        Ptr<float,Access.ReadWrite> dm=floatRow(p.g,dst,3u), dr=floatRow(p.h,dst,4u), ds=floatRow(p.i,dst,3u), dh=floatRow(p.j,dst,3u), dop=(Ptr<float,Access.ReadWrite>)p.k;
+        Ptr<float,Access.ReadWrite> means=rowAt<float>(p.b,index,3u), rotations=rowAt<float>(p.c,index,4u), scales=rowAt<float>(p.d,index,3u), sh=rowAt<float>(p.e,index,3u);
+        Ptr<float,Access.ReadWrite> dm=rowAt<float>(p.g,dst,3u), dr=rowAt<float>(p.h,dst,4u), ds=rowAt<float>(p.i,dst,3u), dh=rowAt<float>(p.j,dst,3u), dop=(Ptr<float,Access.ReadWrite>)p.k;
         for(uint j=0;j<3;++j){dm[j]=means[j];ds[j]=scales[j];dh[j]=sh[j];}
         for(uint j=0;j<4;++j)dr[j]=rotations[j];
         dop[dst]=opacity[index]; if(p.l!=0)((Ptr<uint8_t,Access.ReadWrite>)p.l)[dst]=0; return;
@@ -141,7 +138,7 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
     if(operation==5) {
         if(index>=p.count)return; Ptr<uint8_t,Access.Read> frozen=(Ptr<uint8_t,Access.Read>)p.a;
         if(p.countA!=0 && index<p.countA && frozen[index]!=0)return;
-        Ptr<float,Access.ReadWrite> scales=floatRow(p.b,index,3u); Ptr<float,Access.Read> shares=(Ptr<float,Access.Read>)p.c; float share=shares[index];
+        Ptr<float,Access.ReadWrite> scales=rowAt<float>(p.b,index,3u); Ptr<float,Access.Read> shares=(Ptr<float,Access.Read>)p.c; float share=shares[index];
         if(!(share>p.limit))return; float delta=min(log(share/p.limit),log(1.5f)); uint axis=longestAxis(float3(scales[0],scales[1],scales[2]));scales[axis]-=delta;return;
     }
     if(operation==6) {
@@ -149,7 +146,7 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         score[index]=p.countA!=0 && index<p.countA && frozen[index]!=0 ? 0.0f : (!(p.limit>0.0f) || !(shares[index]>p.limit) || !(error[index]>0.0f) ? 0.0f : sqrt(error[index])*shares[index]/p.limit);return;
     }
     if(operation==7 || operation==8) {
-        if(index>=p.count)return; Ptr<float,Access.ReadWrite> q=floatRow(p.b,index,4u); float norm=0.0f;for(uint j=0;j<4;++j)norm+=q[j]*q[j];
+        if(index>=p.count)return; Ptr<float,Access.ReadWrite> q=rowAt<float>(p.b,index,4u); float norm=0.0f;for(uint j=0;j<4;++j)norm+=q[j]*q[j];
         ((Ptr<uint8_t,Access.ReadWrite>)p.c)[index]=(norm<1e-8f || (operation==7 && ((Ptr<float,Access.Read>)p.a)[index]<=p.minimumOpacity))?1:0;
     }
 }

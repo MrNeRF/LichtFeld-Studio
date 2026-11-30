@@ -2,6 +2,7 @@
 // Moment match for one kept row. Groups hold at most four members.
 // Float-float sums track the double host merge; stored channels are float32.
 #include "df64.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 24;
@@ -37,16 +38,9 @@ Df df_area(Df x, Df y, Df z) {
     return df_mul(K_4PI, df_pow(mean, K_INVP));
 }
 
-// Row i of `width` floats at its 64-bit byte address, its values as small indices: NVIDIA's Vulkan computes an access
-// chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, and the 3-float rows (positions, log scales,
-// colours) pass 4 GiB at 357.9M points, the quaternions at 268.4M.
-Ptr<float, Access.ReadWrite> float_row(uint64_t base, uint i, uint width) {
-    return (Ptr<float, Access.ReadWrite>)(base + uint64_t(i) * width * 4u);
-}
-
 Df splat_mass(uint64_t scale, Ptr<float, Access.Read> opacity, uint i, float eps) {
     Df axes[3];
-    const Ptr<float, Access.ReadWrite> scale_i = float_row(scale, i, 3u);
+    const Ptr<float, Access.ReadWrite> scale_i = rowAt<float>(scale, i, 3u);
     [ForceUnroll] for (uint a = 0; a < 3; ++a)
         axes[a] = df_max(df_exp(df_from(scale_i[a])), df_from(1e-12));
     const Df sig = df_sigmoid(opacity[i]);
@@ -54,7 +48,7 @@ Df splat_mass(uint64_t scale, Ptr<float, Access.Read> opacity, uint i, float eps
 }
 
 void rotation(uint64_t rotations, uint i, out Df r[9]) {
-    const Ptr<float, Access.ReadWrite> rot = float_row(rotations, i, 4u);
+    const Ptr<float, Access.ReadWrite> rot = rowAt<float>(rotations, i, 4u);
     const Df invn = df_div(df_from(1), df_max(df_sqrt(df_add(df_add(df_mul(df_from(rot[0]), df_from(rot[0])), df_mul(df_from(rot[1]), df_from(rot[1]))), df_add(df_mul(df_from(rot[2]), df_from(rot[2])), df_mul(df_from(rot[3]), df_from(rot[3]))))), df_from(1e-12)));
     const Df w = df_mul(df_from(rot[0]), invn);
     const Df x = df_mul(df_from(rot[1]), invn);
@@ -194,25 +188,19 @@ void decompose(inout Df a[9], out Df scales[3], out Df quaternion[4]) {
     quaternion[3] = df_mul(z, inv);
 }
 
-// SH rows (rest * 3 floats) start at a 64-bit byte offset: they pass 2^32 floats at 95.4M points at SH 3 (179M at
-// SH 2), and the address is integer math because NVIDIA's Vulkan computes an access chain's byte offset in 32 bits
-// without VK_EXT_shader_64bit_indexing (the rows pass 4 GiB at 23.9M points). Values are small indices from it.
-uint64_t sh_row(uint64_t sh, uint i, uint rest) { return sh + uint64_t(i) * (rest * 3) * 4; }
-
 void copy_one(uint64_t pos, uint64_t rot, uint64_t scale,
               Ptr<float, Access.Read> opacity, uint64_t dc, uint64_t sh,
               uint64_t opos, uint64_t orot, uint64_t oscale,
               Ptr<float, Access.ReadWrite> oopacity, uint64_t odc, uint64_t osh,
               uint rest, uint i, uint row) {
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-        float_row(opos, row, 3u)[a] = float_row(pos, i, 3u)[a];
-        float_row(oscale, row, 3u)[a] = float_row(scale, i, 3u)[a];
-        float_row(odc, row, 3u)[a] = float_row(dc, i, 3u)[a];
+        rowAt<float>(opos, row, 3u)[a] = rowAt<float>(pos, i, 3u)[a];
+        rowAt<float>(oscale, row, 3u)[a] = rowAt<float>(scale, i, 3u)[a];
+        rowAt<float>(odc, row, 3u)[a] = rowAt<float>(dc, i, 3u)[a];
     }
-    [ForceUnroll] for (uint a = 0; a < 4; ++a) float_row(orot, row, 4u)[a] = float_row(rot, i, 4u)[a];
+    [ForceUnroll] for (uint a = 0; a < 4; ++a) rowAt<float>(orot, row, 4u)[a] = rowAt<float>(rot, i, 4u)[a];
     oopacity[row] = opacity[i];
-    Ptr<float, Access.Read> from = (Ptr<float, Access.Read>)sh_row(sh, i, rest);
-    Ptr<float, Access.ReadWrite> to = (Ptr<float, Access.ReadWrite>)sh_row(osh, row, rest);
+    const Ptr<float, Access.ReadWrite> from = rowAt<float>(sh, i, rest * 3), to = rowAt<float>(osh, row, rest * 3);
     for (uint a = 0; a < rest * 3; ++a) to[a] = from[a];
 }
 
@@ -233,7 +221,7 @@ void merge_one(uint64_t pos, uint64_t rot, uint64_t scale,
         weights[m] = df_div(weights[m], massSum);
         const uint id = members[begin + m];
         [ForceUnroll] for (uint a = 0; a < 3; ++a)
-            mean[a] = df_add(mean[a], df_mul(weights[m], df_from(float_row(pos, id, 3u)[a])));
+            mean[a] = df_add(mean[a], df_mul(weights[m], df_from(rowAt<float>(pos, id, 3u)[a])));
     }
     Df sig[9];
     for (uint a = 0; a < 9; ++a) sig[a] = df_from(0);
@@ -244,9 +232,9 @@ void merge_one(uint64_t pos, uint64_t rot, uint64_t scale,
         Df variance[3];
         Df delta[3];
         [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-            const Df sc = df_max(df_exp(df_from(float_row(scale, id, 3u)[a])), df_from(1e-12));
+            const Df sc = df_max(df_exp(df_from(rowAt<float>(scale, id, 3u)[a])), df_from(1e-12));
             variance[a] = df_mul(sc, sc);
-            delta[a] = df_sub(df_from(float_row(pos, id, 3u)[a]), mean[a]);
+            delta[a] = df_sub(df_from(rowAt<float>(pos, id, 3u)[a]), mean[a]);
         }
         Df si[9];
         covariance(r, variance, si);
@@ -263,10 +251,10 @@ void merge_one(uint64_t pos, uint64_t rot, uint64_t scale,
     Df quat[4];
     decompose(sig, scales, quat);
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-        float_row(opos, row, 3u)[a] = df_store(mean[a]);
-        float_row(oscale, row, 3u)[a] = df_store(df_log(scales[a]));
+        rowAt<float>(opos, row, 3u)[a] = df_store(mean[a]);
+        rowAt<float>(oscale, row, 3u)[a] = df_store(df_log(scales[a]));
     }
-    [ForceUnroll] for (uint a = 0; a < 4; ++a) float_row(orot, row, 4u)[a] = df_store(quat[a]);
+    [ForceUnroll] for (uint a = 0; a < 4; ++a) rowAt<float>(orot, row, 4u)[a] = df_store(quat[a]);
     const Df area = df_max(df_area(scales[0], scales[1], scales[2]), df_from(1e-30));
     Df alpha = df_div(massSum, area);
     // The reference clamps in double; both bounds need float-float constants.
@@ -278,11 +266,11 @@ void merge_one(uint64_t pos, uint64_t rot, uint64_t scale,
         Df acc = df_from(0);
         for (uint m = 0; m < count; ++m) {
             const uint id = members[begin + m];
-            const float value = c < 3 ? float_row(dc, id, 3u)[c] : ((Ptr<float, Access.Read>)sh_row(sh, id, rest))[c - 3];
+            const float value = c < 3 ? rowAt<float>(dc, id, 3u)[c] : rowAt<float>(sh, id, rest * 3)[c - 3];
             acc = df_add(acc, df_mul(weights[m], df_from(value)));
         }
-        if (c < 3) float_row(odc, row, 3u)[c] = df_store(acc);
-        else ((Ptr<float, Access.ReadWrite>)sh_row(osh, row, rest))[c - 3] = df_store(acc);
+        if (c < 3) rowAt<float>(odc, row, 3u)[c] = df_store(acc);
+        else rowAt<float>(osh, row, rest * 3)[c - 3] = df_store(acc);
     }
 }
 
