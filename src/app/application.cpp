@@ -32,6 +32,7 @@
 #include "io/project_recovery.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
+#include "training/session_colors.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/training/training_manager.hpp"
@@ -1004,13 +1005,33 @@ namespace lfs::app {
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
             HeadlessPluginSignalGuard plugin_signals;
-            const auto export_and_shutdown = [](std::unique_ptr<training::Trainer>& trainer,
-                                                const core::param::TrainingParameters& export_params) {
+            const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
+                                                            const core::param::TrainingParameters& export_params,
+                                                            core::Scene& scene) {
                 auto result = training::export_final_splats(*trainer, export_params);
+                auto session_colors = result ? training::prepare_session_colors(*trainer, export_params)
+                                             : lfs::Result<std::optional<training::SessionColors>>{std::nullopt};
                 trainer->shutdown();
                 static_cast<void>(trainer.release());
                 if (!result) {
                     LOG_ERROR("{}", lfs::format_for_developer(result.error()));
+                    return false;
+                }
+                if (!session_colors) {
+                    LOG_ERROR("{}", lfs::format_for_developer(session_colors.error()));
+                    return false;
+                }
+                if (!*session_colors)
+                    return true;
+                // The main outputs are written; the session runs need the device the main model holds.
+                scene.clear();
+                core::Tensor::trim_memory_pool();
+                if (auto refit = training::run_session_colors(**session_colors, coordinator.stop_token()); !refit) {
+                    if (refit.error().code() == lfs::ErrorCode::Cancelled) {
+                        LOG_WARN("{}; the main outputs are complete", lfs::format_for_developer(refit.error()));
+                        return true;
+                    }
+                    LOG_ERROR("{}", lfs::format_for_developer(refit.error()));
                     return false;
                 }
                 return true;
@@ -1115,7 +1136,7 @@ namespace lfs::app {
                                 rebound.error()));
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, with_export_folder(*params, params->resume_project->parent_path())))
+                    if (!export_and_shutdown(trainer, with_export_folder(*params, params->resume_project->parent_path()), scene))
                         return 1;
                 } else if (params->resume_checkpoint) {
                     const auto ckpt_params_result = loadCheckpointParams(*params, scene);
@@ -1163,7 +1184,7 @@ namespace lfs::app {
                         }
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path)))
+                    if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path), scene))
                         return 1;
                 } else {
                     if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
@@ -1210,7 +1231,7 @@ namespace lfs::app {
                         }
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, *params))
+                    if (!export_and_shutdown(trainer, *params, scene))
                         return 1;
                 }
 

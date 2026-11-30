@@ -6,8 +6,10 @@
 
 #include "core/checkpoint_format.hpp"
 #include "core/error_bus.hpp"
+#include "core/event_bridge/control_boundary.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/localization_manager.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/executable_path.hpp"
 #include "core/guarded_task.hpp"
@@ -42,6 +44,7 @@
 #include "io/project_container.hpp"
 #include "io/project_document.hpp"
 #include "io/project_inspector.hpp"
+#include "io/project_operations.hpp"
 #include "io/project_path.hpp"
 #include "io/project_recovery.hpp"
 #include "io/session_chapters.hpp"
@@ -3734,11 +3737,16 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             std::string json;
             ~Restore() { (void)UserPreferences::instance().setRenderingDefaults(json); }
         } restore{preferences.renderingDefaults()};
-        ASSERT_TRUE(preferences.setRenderingDefaults(R"({"show_grid":false,"axes_size":4.5})"));
+        ASSERT_TRUE(preferences.setRenderingDefaults(R"({"show_grid":false,"axes_size":4.5,"selection_outline":true,"hide_outside_depth_box":true})"));
         VisualizerImpl viewer(projectOptions());
         auto* const rendering = viewer.getRenderingManager();
         ASSERT_NE(rendering, nullptr);
         auto settings = rendering->getSettings();
+        EXPECT_TRUE(settings.selection_outline);
+        EXPECT_TRUE(settings.hide_outside_depth_box);
+        EXPECT_FALSE(settings.show_grid);
+        EXPECT_FLOAT_EQ(settings.axes_size, 4.5f);
+
         settings.show_grid = true;
         settings.axes_size = 2.0f;
         settings.scene_upscaler = "spatial";
@@ -15919,7 +15927,8 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         // is_paused() true with no live training thread.
         // File Save must still route through the
         // trainer, inline-flush, and finish the
-        // ProjectWrite job.
+        // ProjectWrite job; with no training step left
+        // to run them, a frame runs its save hooks.
         if (!cuda_device_available()) {
             GTEST_SKIP() << "CUDA device unavailable";
         }
@@ -16006,6 +16015,15 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             ASSERT_TRUE(
                 trainer->can_flush_project_snapshot());
 
+            using lfs::training::ControlHook;
+            std::vector<std::pair<ControlHook, lfs::training::HookContext>> heard;
+            lfs::event::ScopedHandler hooks;
+            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
+                hooks.subscribe_hook(hook, [&heard, hook](const lfs::training::HookContext& ctx) {
+                    heard.emplace_back(hook, ctx);
+                });
+            }
+
             auto saved = lifecycle->save(false);
             ASSERT_TRUE(saved)
                 << lfs::format_for_developer(
@@ -16026,6 +16044,24 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                 JobType::ProjectWrite));
             EXPECT_TRUE(std::filesystem::is_regular_file(
                 project_path));
+
+            // A frame runs them once the writer has queued the end.
+            ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+                lifecycle->updateMaintenance();
+                return heard.size() >= 2;
+            }));
+            ASSERT_EQ(heard.size(), 2u);
+            const auto& [start_hook, start] = heard[0];
+            const auto& [end_hook, end] = heard[1];
+            EXPECT_EQ(start_hook, ControlHook::SaveStart);
+            EXPECT_EQ(end_hook, ControlHook::SaveEnd);
+            ASSERT_TRUE(start.save);
+            ASSERT_TRUE(end.save);
+            EXPECT_EQ(end.save->snapshot_id, start.save->snapshot_id);
+            EXPECT_EQ(lfs::core::utf8_to_path(end.save->path).lexically_normal(),
+                      project_path.lexically_normal());
+            EXPECT_TRUE(end.save->ok) << end.save->error;
+            EXPECT_GT(end.save->bytes, 0u);
             const auto metrics =
                 trainer->get_project_snapshot_metrics();
             EXPECT_GT(
@@ -19162,6 +19198,65 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             std::string::npos);
     }
 
+    TEST_F(VisualizerImplResetTest, MovedProjectRestoresExternalAndEmbeddedDatasetCameraPaths) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        const auto project_path = temporary_.path / "embedded.licht";
+        const auto standalone_path = temporary_.path / "standalone" / "embedded.licht";
+        const auto dataset_path = temporary_.path / "external";
+        const auto sibling_path = standalone_path.parent_path() / dataset_path.filename();
+        const auto moved_path = temporary_.path / "external-moved";
+        const std::string image_name = "frame_0001.png";
+        write_minimal_transforms_dataset(dataset_path);
+        write_dataset_project_with_named_cameras(project_path, dataset_path, {{image_name, true}});
+        const auto embedded = lfs::io::project::embed_dataset_file(project_path);
+        ASSERT_TRUE(embedded) << lfs::format_for_developer(embedded.error());
+        ASSERT_EQ(embedded->images_embedded, 1u);
+
+        std::filesystem::create_directories(standalone_path.parent_path());
+        std::filesystem::copy_file(project_path, standalone_path);
+        for (const auto& expected_external : {dataset_path, sibling_path, std::filesystem::path{}}) {
+            SCOPED_TRACE(expected_external);
+            if (expected_external == sibling_path) {
+                std::filesystem::rename(dataset_path, sibling_path);
+            } else if (expected_external.empty()) {
+                std::filesystem::rename(sibling_path, moved_path);
+            }
+            auto options = projectOptions();
+            VisualizerImpl viewer(options);
+            ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+            ASSERT_TRUE(viewer.getWindowManager()->init());
+            const auto opened = viewer.projectOpen(expected_external == dataset_path ? project_path : standalone_path,
+                                                   ProjectSwitchDisposition::DiscardChanges);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            viewer.noteGuiSessionRestoreOwnerReady(1);
+            ASSERT_TRUE(waitUntil([&] {
+                viewer.pumpPostedWorkForProjectWrite();
+                const auto info = viewer.projectGetInfo();
+                return info && info->hydration_state == "complete" &&
+                       !viewer.jobs().anyRunning(JobType::ProjectOpen);
+            }));
+            ASSERT_TRUE(viewer.restoreProjectTrainingSession());
+            ASSERT_TRUE(waitUntil([&] {
+                viewer.pumpPostedWorkForProjectWrite();
+                return !viewer.projectTrainingSessionState().restoring &&
+                       viewer.getTrainerManager()->hasTrainer();
+            }));
+            const auto& root = viewer.getSceneManager()->getDatasetPath();
+            if (!expected_external.empty()) {
+                EXPECT_EQ(root, expected_external);
+            } else {
+                EXPECT_EQ(root.parent_path(), temporary_.path / "home" / "cache" / "embedded_datasets");
+            }
+            const auto* camera = camera_by_image_name(viewer.getSceneManager()->getScene(), image_name);
+            ASSERT_NE(camera, nullptr);
+            EXPECT_EQ(camera->image_path(), root / image_name);
+            EXPECT_TRUE(camera->has_image());
+            EXPECT_TRUE(std::filesystem::is_regular_file(camera->image_path()));
+        }
+    }
+
     TEST_F(VisualizerImplResetTest,
            MissingDatasetProjectArmsRelocationInsteadOfImport) {
         if (!cuda_device_available()) {
@@ -19231,9 +19326,12 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         const auto moved_path =
             temporary_.path /
             "dataset-relocate-restore-moved";
+        const auto portable_path = temporary_.path / "portable" / project_path.filename();
+        const std::string image_name = "frame_0001.png";
         write_minimal_transforms_dataset(dataset_path);
-        write_dataset_project_without_checkpoint(
-            project_path, dataset_path);
+        write_dataset_project_with_named_cameras(project_path, dataset_path, {{image_name, true}});
+        std::filesystem::create_directories(portable_path.parent_path());
+        std::filesystem::copy_file(project_path, portable_path);
         std::filesystem::rename(dataset_path, moved_path);
 
         auto options = projectOptions();
@@ -19242,7 +19340,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                         ->ensureLoaded());
         ASSERT_TRUE(viewer.getWindowManager()->init());
         auto opened = viewer.projectOpen(
-            project_path,
+            portable_path,
             ProjectSwitchDisposition::DiscardChanges);
         ASSERT_TRUE(opened)
             << lfs::format_for_developer(
@@ -19293,6 +19391,10 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             viewer.getSceneManager()->getDatasetPath(),
             moved_path);
         ASSERT_NE(viewer.getTrainer(), nullptr);
+        const auto* camera = camera_by_image_name(viewer.getSceneManager()->getScene(), image_name);
+        ASSERT_NE(camera, nullptr);
+        EXPECT_EQ(camera->image_path(), moved_path / image_name);
+        EXPECT_TRUE(camera->has_image());
         EXPECT_EQ(
             viewer.getTrainer()->getParams().optimization.iterations,
             1234);

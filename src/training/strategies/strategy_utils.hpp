@@ -121,6 +121,8 @@ namespace lfs::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
+    // Starts both peaks over from what the pool holds now, so the next run reports its own.
+    void restart_tensor_pool_high_marks();
 
     // Called after training recovered from running out of VRAM: the plan
     // missed something, so later growth keeps `bytes` more free. Cleared when
@@ -326,6 +328,9 @@ namespace lfs::training {
         size_t n,
         lfs::core::Device device,
         size_t reserve_capacity = 0);
+
+    // [n] Float32 zeros; on CUDA an exact allocation without spare capacity.
+    [[nodiscard]] lfs::core::Tensor zero_splat_vector(size_t n, lfs::core::Device device);
 
     inline void ensure_max_screen_share_shape(
         lfs::core::SplatData& splat,

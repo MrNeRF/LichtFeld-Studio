@@ -6,6 +6,7 @@
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -853,13 +854,13 @@ namespace lfs::training {
             record_vram_current(scope, "backward.grad_conic_helper", num_primitives * 3 * sizeof(float));
             record_vram_current(scope,
                                 "backward.fused_grad_opacity_helper",
-                                run_gaussian_backward && ctx.forward_ctx.grad_opacity_helper
+                                run_gaussian_backward && ctx.forward_ctx.n_visible > 0
                                     ? num_primitives * sizeof(float)
                                     : 0,
                                 true);
             record_vram_current(scope,
                                 "backward.fused_grad_color_helper",
-                                run_gaussian_backward && ctx.forward_ctx.grad_color_helper
+                                run_gaussian_backward && ctx.forward_ctx.n_visible > 0
                                     ? num_primitives * 3 * sizeof(float)
                                     : 0,
                                 true);
@@ -1227,6 +1228,7 @@ namespace lfs::training {
         pose_refinement_.reset();
         calibration_correction_.reset();
         ppisp_exif_exposure_mean_.reset();
+        latest_evaluation_.reset();
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
@@ -1253,6 +1255,8 @@ namespace lfs::training {
         current_iteration_ = 0;
         current_loss_ = 0.0f;
         train_dataset_size_ = 0;
+        last_morton_size_ = 0;
+        last_morton_iter_ = 0;
         setCameraLossHeatmap(nullptr);
 
         LOG_DEBUG("Trainer cleanup complete");
@@ -1876,6 +1880,26 @@ namespace lfs::training {
         return mask_regularization_loss.is_valid() ? loss + mask_regularization_loss : loss;
     }
 
+    void Trainer::select_blur_tolerant_ssim(const core::param::OptimizationParameters& params,
+                                            const core::Tensor& gt_image, const bool in_popspa) {
+        blur_sigma_ = 0.0f;
+        if (in_popspa || !core::param::is_mrnf_strategy(params.strategy) || !(params.lambda_dssim > 0.0f) ||
+            gt_image.ndim() < 2)
+            return;
+        const int height = static_cast<int>(gt_image.shape()[gt_image.ndim() - 2]);
+        const int width = static_cast<int>(gt_image.shape()[gt_image.ndim() - 1]);
+        blur_sigma_ = kernels::blur_tolerant_ssim_sigma(height, width);
+        if (std::ranges::find(blur_sigma_logged_sizes_, std::pair{width, height}) != blur_sigma_logged_sizes_.end())
+            return;
+        blur_sigma_logged_sizes_.emplace_back(width, height);
+        if (blur_sigma_ > 0.0f)
+            LOG_INFO("MRNF blur-tolerant SSIM: {}x{} photos, blur sigma {:.4f} (radius {})", width, height, blur_sigma_,
+                     static_cast<int>(std::ceil(3.0 * blur_sigma_)));
+        else
+            LOG_INFO("MRNF blur-tolerant SSIM: {}x{} photos, blur sigma 0 (plain SSIM below a short side of {} pixels)",
+                     width, height, kernels::BLUR_TOLERANT_SSIM_MIN_SHORT_SIDE);
+    }
+
     // Compute photometric loss AND gradient manually
     std::expected<Trainer::PhotometricLossResult, std::string> Trainer::compute_photometric_loss_with_gradient(
         const lfs::core::Tensor& corrected,
@@ -1894,6 +1918,24 @@ namespace lfs::training {
             raw_rendered.numel() > 0 &&
             opt_params.lambda_dssim > 0.0f;
 
+        if (blur_sigma_ > 0.0f) {
+            auto result = kernels::blur_tolerant_loss(
+                corrected, use_decoupled_appearance_loss ? raw_rendered : core::Tensor{}, gt_image, core::Tensor{},
+                opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena());
+            auto grad_corrected = corrected.ndim() == 3 ? result.grad_corrected.squeeze(0) : result.grad_corrected;
+            std::optional<RawGradientResidual> raw_residual;
+            if (fit)
+                fit->accumulate(corrected, grad_corrected, {}, photometric_value_count(), photometric_valid_padding,
+                                result.raw ? &*result.raw : nullptr, loss_step_scratch_);
+            add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration, result.loss,
+                                  grad_corrected, raw_residual);
+            return PhotometricLossResult{
+                .loss = result.loss,
+                .grad_corrected = grad_corrected,
+                .raw_gradient = result.raw,
+                .raw_residual = raw_residual};
+        }
+
         if (use_decoupled_appearance_loss) {
             auto& decoupled_ws = photometric_loss_.arena().decoupled();
             auto [loss_tensor, ctx] = lfs::training::kernels::decoupled_fused_l1_ssim_forward(
@@ -1906,10 +1948,22 @@ namespace lfs::training {
             }
 
             std::optional<RawGradientResidual> raw_residual;
-            const auto raw_gradient = lfs::training::kernels::decoupled_raw_gradient(ctx);
-            if (fit)
+            auto raw_gradient = lfs::training::kernels::decoupled_raw_gradient(ctx);
+            if (fit) {
+                if (!raw_gradient.precomputed.is_valid() && loss_step_scratch_ && grads.grad_corrected.is_valid()) {
+                    const size_t bytes = grads.grad_corrected.numel() * sizeof(float);
+                    if (char* const memory = loss_step_scratch_(bytes)) {
+                        auto precomputed = lfs::core::Tensor::from_blob(
+                            memory, grads.grad_corrected.shape(), lfs::core::Device::CUDA,
+                            lfs::core::DataType::Float32, lfs::core::getCurrentCUDAStream());
+                        lfs::training::kernels::compute_decoupled_raw_gradient(
+                            raw_gradient, precomputed);
+                        raw_gradient.precomputed = std::move(precomputed);
+                    }
+                }
                 fit->accumulate(corrected, grads.grad_corrected, {}, photometric_value_count(),
-                                photometric_valid_padding, &raw_gradient);
+                                photometric_valid_padding, &raw_gradient, loss_step_scratch_);
+            }
             add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration,
                                   loss_tensor, grads.grad_corrected, raw_residual);
             return PhotometricLossResult{
@@ -2029,6 +2083,16 @@ namespace lfs::training {
             return {};
         }
 
+        // A day of a masked capture can have no masked photo; it trains unmasked, as it did in the run over all days.
+        if (params_.dataset.capture_day && scene_ &&
+            std::ranges::any_of(scene_->getAllCameras(), [&](const auto& cam) {
+                return cam && (cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha()));
+            })) {
+            LOG_INFO("No photo of {} has a mask; they train unmasked, as in the run over all days",
+                     format_capture_day(*params_.dataset.capture_day));
+            return {};
+        }
+
         const auto path_str = lfs::core::path_to_utf8(params_.dataset.data_path);
         if (opt.use_alpha_as_mask) {
             return std::unexpected(std::format(
@@ -2107,7 +2171,19 @@ namespace lfs::training {
 
         if (photometric_weight.is_valid()) {
             float mask_normalization = 0.0f;
-            if (use_decoupled_appearance_loss) {
+            if (blur_sigma_ > 0.0f) {
+                auto result = kernels::blur_tolerant_loss(
+                    corrected, use_decoupled_appearance_loss ? raw_rendered : Tensor{}, gt_image, photometric_weight,
+                    opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena(), base_denominator);
+                mask_normalization = result.mask_sum_value;
+                grad_corrected = result.grad_corrected;
+                raw_gradient = result.raw;
+                loss = result.loss;
+
+                if (grad_corrected.ndim() == 4 && corrected.ndim() == 3) {
+                    grad_corrected = grad_corrected.squeeze(0);
+                }
+            } else if (use_decoupled_appearance_loss) {
                 auto& masked_decoupled_ws = photometric_loss_.arena().masked_decoupled();
                 auto [loss_tensor, ctx] = lfs::training::kernels::masked_decoupled_fused_l1_ssim_forward(
                     corrected, raw_rendered, gt_image, photometric_weight, opt_params.lambda_dssim,
@@ -2136,9 +2212,22 @@ namespace lfs::training {
                 }
             }
 
-            if (fit)
+            if (fit) {
+                if (raw_gradient && !raw_gradient->precomputed.is_valid() && loss_step_scratch_ &&
+                    grad_corrected.is_valid()) {
+                    const size_t bytes = grad_corrected.numel() * sizeof(float);
+                    if (char* const memory = loss_step_scratch_(bytes)) {
+                        auto precomputed = lfs::core::Tensor::from_blob(
+                            memory, grad_corrected.shape(), lfs::core::Device::CUDA,
+                            lfs::core::DataType::Float32, lfs::core::getCurrentCUDAStream());
+                        lfs::training::kernels::compute_decoupled_raw_gradient(
+                            *raw_gradient, precomputed);
+                        raw_gradient->precomputed = std::move(precomputed);
+                    }
+                }
                 fit->accumulate(corrected, grad_corrected, photometric_weight, mask_normalization, 0,
-                                raw_gradient ? &*raw_gradient : nullptr);
+                                raw_gradient ? &*raw_gradient : nullptr, loss_step_scratch_);
+            }
 
             // The loss already reads this normalization; epsilon alone means no contributing pixels.
             if (has_user_mask && mode == param::MaskMode::Ignore && !empty_ignore_mask_warned_ &&
@@ -2240,13 +2329,50 @@ namespace lfs::training {
     }
 
     void Trainer::maybe_morton_reorder(const int iter) {
-        if (!morton_reorder_due(iter) || !strategy_) {
+        if (!strategy_ || params_.optimization.morton_reorder_interval == 0) {
             return;
         }
         auto& model = strategy_->get_model();
-        static_cast<void>(morton::apply_morton_reorder(
+        const size_t n = static_cast<size_t>(model.size());
+        const bool scheduled = morton_reorder_due(iter);
+        bool growth_due = false;
+        bool refine_cadence_due = false;
+        if (!scheduled && strategy_->is_refining(iter) && iter > 0 &&
+            static_cast<size_t>(iter) <= params_.optimization.stop_refine && n >= 500000) {
+            if (last_morton_size_ == 0) {
+                growth_due = (n >= 1000000);
+            } else {
+                const size_t step_threshold =
+                    last_morton_size_ + std::max<size_t>(500000, last_morton_size_ / 5);
+                const size_t max_cap =
+                    params_.optimization.max_cap > 0
+                        ? static_cast<size_t>(params_.optimization.max_cap)
+                        : 0;
+                const bool hit_cap_with_tail =
+                    max_cap > 0 && n >= max_cap && n >= last_morton_size_ + 250000;
+                growth_due = (n >= step_threshold) || hit_cap_with_tail;
+            }
+            constexpr int kActiveRefineMortonCadence = 1500;
+            refine_cadence_due = (iter - last_morton_iter_) >= kActiveRefineMortonCadence;
+            // A scheduled reorder within kScheduledMortonLead steps stands in for the cadence one.
+            constexpr std::size_t kScheduledMortonLead = 500;
+            const std::size_t interval = params_.optimization.morton_reorder_interval;
+            const std::size_t next_scheduled = (static_cast<std::size_t>(iter) / interval + 1) * interval;
+            if (next_scheduled - static_cast<std::size_t>(iter) < kScheduledMortonLead &&
+                next_scheduled <= params_.optimization.stop_refine) {
+                refine_cadence_due = false;
+            }
+        }
+        if (!scheduled && !growth_due && !refine_cadence_due) {
+            return;
+        }
+        const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
-            [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); }));
+            [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
+        if (res.applied) {
+            last_morton_size_ = n;
+            last_morton_iter_ = iter;
+        }
     }
 
     void Trainer::setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry) {
@@ -2298,6 +2424,17 @@ namespace lfs::training {
         }
     } // namespace
 
+    const CornerWedges* Trainer::corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo) {
+        if (camera.has_alpha())
+            return nullptr;
+        const int height = static_cast<int>(photo.shape()[1]);
+        const int width = static_cast<int>(photo.shape()[2]);
+        auto& cached = corner_wedges_[camera.uid()];
+        if (cached.height != height || cached.width != width)
+            cached = {.height = height, .width = width, .wedges = find_corner_wedges(photo, kResampledPhotoReach)};
+        return cached.wedges ? &*cached.wedges : nullptr;
+    }
+
     void Trainer::install_cropbox_view_damping(
         lfs::core::SplatData& model,
         AdamOptimizer& optimizer,
@@ -2327,11 +2464,11 @@ namespace lfs::training {
         optimizer.set_crop_damping_mask(rejected);
     }
 
-    void Trainer::crop_to_training_cropbox() {
+    lfs::Status Trainer::crop_to_training_cropbox() {
         refresh_cropbox_snapshot();
         if (!cropbox_ || !strategy_) {
             LOG_WARN("--crop: the training model has no active crop box or polygon, nothing is removed");
-            return;
+            return {};
         }
         // Removing rows rebuilds each per-splat buffer beside the old one; a
         // model grown to the VRAM limit needs the idle rasterizer memory back.
@@ -2340,18 +2477,36 @@ namespace lfs::training {
         std::unique_lock render_lock(render_mutex_);
         std::unique_lock model_lock(model_access_mutex_);
         waitForModelReaders();
-        const auto& model = strategy_->get_model();
+        auto& model = strategy_->get_model();
         if (model.size() == 0)
-            return;
+            return {};
         const auto before = model.visible_count();
         const auto outside = training_cropbox_crop_mask(model, *cropbox_);
         LFS_ASSERT_MSG(outside && outside->numel() == model.size(), "crop selection must cover every splat");
         // Removed through the strategy so the optimizer state shrinks with the model and the project stays resumable.
-        if (outside->sum_scalar() > 0)
+        if (outside->sum_scalar() > 0) {
             strategy_->remove_gaussians(*outside);
+            // Compaction may replace renderer-shareable tensors with ordinary CUDA
+            // allocations. Restore them while the model and renderer are locked.
+            if (auto storage = lfs::from_legacy_expected(
+                    ensureModelTensorAllocatorStorage(model, "crop at training completion"),
+                    lfs::LegacyErrorContext{
+                        .code = lfs::ErrorCode::Internal,
+                        .domain = lfs::ErrorDomain::Training,
+                        .operation = "restore model storage after training ROI crop",
+                        .source = LFS_SOURCE_SITE_CURRENT(),
+                    });
+                !storage) {
+                return lfs::Status::failure(std::move(storage).error());
+            }
+            // MCMC only marks the rows deleted; the scene's live count reads the cached deleted count.
+            strategy_->get_model().refresh_deleted_count();
+            syncTrainingSceneTopology(scene_, strategy_->get_model());
+        }
         // MCMC soft-deletes removed splats, so count the live ones.
         LOG_INFO("Cropped the trained model to its crop {}: {} of {} splats kept",
                  cropbox_->is_polygon() ? "polygon" : "box", strategy_->get_model().visible_count(), before);
+        return {};
     }
 
     bool Trainer::cropbox_contains_camera(const lfs::core::Camera& camera) const {
@@ -2424,6 +2579,99 @@ namespace lfs::training {
         optimizer.set_crop_score_mask(scale == 1.0f ? lfs::core::Tensor{} : rejected);
         optimizer.set_crop_roi_rows(growth_inside > 0.0f ? in_roi : lfs::core::Tensor{}, growth_inside);
     }
+
+    struct Trainer::HoldoutAppearanceCache {
+        std::mutex mutex;
+        std::optional<HoldoutAppearanceIndex> index;
+        struct PhotoExposure {
+            int photo_uid;
+            double ev;
+        };
+        std::unordered_map<int, PhotoExposure> training_exif;
+        const PPISP* model = nullptr;
+        int model_frames = 0;
+        std::map<int, ExposureFit> fits;
+        int64_t fitted_step = -1;
+
+        void build(const Trainer& trainer) {
+            model = trainer.ppisp_.get();
+            model_frames = model->num_frames();
+            training_exif.clear();
+            fits.clear();
+            fitted_step = -1;
+            std::vector<HoldoutAppearanceFrame> frames;
+            const auto add = [&](const auto& dataset, bool training) {
+                if (!dataset)
+                    return;
+                for (const auto& camera : dataset->get_cameras()) {
+                    if (training && (!model->is_known_frame(camera->uid()) ||
+                                     model->camera_for_frame(camera->uid()) != camera->camera_id()))
+                        continue;
+                    const auto exif = trainer.photograph_exif(*camera);
+                    frames.push_back({camera.get(), training, exif});
+                    if (training && exif.complete_exposure)
+                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *exif.exposure_ev});
+                }
+            };
+            add(trainer.train_dataset_, true);
+            add(trainer.val_dataset_, false);
+            index.emplace(frames);
+        }
+
+        void fit(const PPISP& ppisp, float seed_mean) {
+            fits.clear();
+            // A photograph expanded into several pinhole views contributes once.
+            struct Photograph {
+                double exif = 0, learned_sum = 0;
+                int views = 0;
+            };
+            std::map<std::pair<int, int>, Photograph> photos;
+            for (const auto& [uid, learned] : ppisp.frame_exposures_by_uid()) {
+                const auto tag = training_exif.find(uid);
+                if (tag == training_exif.end() || !std::isfinite(learned))
+                    continue;
+                auto& photo = photos[{ppisp.camera_for_frame(uid), tag->second.photo_uid}];
+                photo.exif = tag->second.ev;
+                photo.learned_sum += learned;
+                ++photo.views;
+            }
+            for (const auto& [key, photo] : photos) {
+                const double learned = photo.learned_sum / photo.views;
+                fits[key.first].add(photo.exif, learned);
+                LOG_DEBUG("PPISP training photograph camera={} uid={} exif_ev={:.12g} learned_ev={:.12g} seed_mean={:.9g}",
+                          key.first, key.second, photo.exif, learned, seed_mean);
+            }
+            for (const auto& [camera, fit] : fits) {
+                const auto format = [](std::optional<double> v) { return v ? std::format("{:.6f}", *v) : "unavailable"; };
+                LOG_INFO("Held-out exposure fit camera={} training_photos={} slope={} r_squared={}",
+                         camera, fit.count, format(fit.slope()), format(fit.r_squared()));
+            }
+            fitted_step = ppisp.get_step();
+        }
+
+        std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
+            const Trainer& trainer, const core::Camera& camera, bool use_exif_exposure) {
+            std::lock_guard lock(mutex);
+            if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
+                build(trainer);
+            auto selection = index->lookup(camera.uid());
+            if (selection && (!model->is_known_frame(selection->left_uid) || !model->is_known_frame(selection->right_uid))) {
+                build(trainer);
+                selection = index->lookup(camera.uid());
+            }
+            float delta = 0.0f;
+            if (use_exif_exposure && trainer.ppisp_exif_exposure_mean_ && !training_exif.empty()) {
+                if (fitted_step != trainer.ppisp_->get_step())
+                    fit(*trainer.ppisp_, *trainer.ppisp_exif_exposure_mean_);
+                const auto found = fits.find(camera.camera_id());
+                if (selection && selection->exif_difference && found != fits.end()) {
+                    if (const auto slope = found->second.slope())
+                        delta = static_cast<float>(*slope * *selection->exif_difference);
+                }
+            }
+            return {selection, delta};
+        }
+    };
 
     Trainer::Trainer(lfs::core::Scene& scene)
         : scene_(&scene) {
@@ -2751,7 +2999,10 @@ namespace lfs::training {
     // cloud once, so the supervision target is absolute and multi-view
     // consistent instead of chasing the current render.
     void Trainer::fitDepthAnchors(const size_t cameras_with_depth) {
-        nvtxRangePush("fit_depth_anchors");
+        nvtxRangePush("depth_anchors/fit");
+        struct FitRange {
+            ~FitRange() { nvtxRangePop(); }
+        } fit_range;
         const auto fit_start = std::chrono::steady_clock::now();
         const auto phase_ms = [](std::chrono::steady_clock::time_point start) {
             return std::chrono::duration<double, std::milli>(
@@ -2763,15 +3014,22 @@ namespace lfs::training {
         depth_anchor_fit_attempted_ = false;
         const auto configured_depth_prior = depth_prior_from_mode(params_.optimization.depth_loss_mode);
         resolved_depth_prior_ = configured_depth_prior;
-        auto& model = strategy_->get_model();
-        const auto& means = model.means();
-        const auto num_points = static_cast<size_t>(model.size());
-        if (num_points == 0) {
-            LOG_WARN("Depth anchors: no initial point cloud available; depth supervision is disabled without anchors");
-            nvtxRangePop();
-            return;
+        const bool resumed = current_iteration_.load() > 0;
+        std::optional<std::uint64_t> seed;
+        {
+            std::lock_guard lock(params_mutex_);
+            seed = depth_anchor_seed_;
         }
-        depth_anchor_fit_attempted_ = true;
+        lfs::core::Tensor means;
+        const char* geometry = "initial point cloud";
+        if (!resumed) {
+            means = strategy_->get_model().means();
+            if (!means.is_valid() || means.numel() == 0) {
+                LOG_WARN("Depth anchors: no initial point cloud available; depth supervision is disabled without anchors");
+                return;
+            }
+            seed = computeAnchorSeedFingerprint(means);
+        }
 
         // Prefer a precomputed sidecar (written by `preprocess` or a prior run);
         // fall back to fitting here and write it through so the next run is fast.
@@ -2791,34 +3049,96 @@ namespace lfs::training {
             cameras.push_back(group.photograph);
         const auto sidecar = depthAnchorSidecarPath(cameras);
 
-        nvtxRangePush("depth_anchors/fingerprint");
-        const auto fingerprint_start = std::chrono::steady_clock::now();
-        const auto fingerprint = computeAnchorFingerprint(means, cameras);
-        const auto fingerprint_ms = phase_ms(fingerprint_start);
-        nvtxRangePop();
+        DepthAnchorFingerprint fingerprint;
+        double fingerprint_ms = 0.0;
+        double source_ms = 0.0;
+        const auto try_cached_anchors = [&]() -> std::optional<RawDepthAnchorMap> {
+            LOG_INFO("Depth anchors: validating depth files for {} photographs", cameras.size());
+            {
+                nvtxRangePush("depth_anchors/fingerprint");
+                const FitRange fingerprint_range;
+                const auto start = std::chrono::steady_clock::now();
+                fingerprint = computeAnchorFingerprint(*seed, cameras, [](std::size_t file, std::size_t total) {
+                    if (file == 1 || file == total || file % 256 == 0)
+                        LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
+                });
+                fingerprint_ms += phase_ms(start);
+            }
+            nvtxRangePush("depth_anchors/read_sidecar");
+            const FitRange read_range;
+            const auto start = std::chrono::steady_clock::now();
+            auto result = readDepthAnchorSidecar(sidecar, fingerprint);
+            source_ms += phase_ms(start);
+            if (!result) {
+                LOG_INFO("Depth anchors: cache miss after {:.1f} ms fingerprinting ({})", fingerprint_ms, result.error());
+                return std::nullopt;
+            }
+            return std::move(*result);
+        };
+
+        auto cached = seed ? try_cached_anchors() : std::nullopt;
+        if (!cached && resumed) {
+            const auto saved_seed = seed;
+            const auto source = getParams();
+            auto loaded = loadInitialPointCloud(source, scene_->getTrainingDataOrigin());
+            if (loaded && *loaded && (*loaded)->means.is_valid() && (*loaded)->means.numel() > 0) {
+                means = (*loaded)->means.to(lfs::core::DataType::Float32).contiguous();
+                seed = computeAnchorSeedFingerprint(means);
+                const auto& opt = source.optimization;
+                const bool legacy_geometry_unverified =
+                    !saved_seed &&
+                    (opt.random || !source.add_splat_paths.empty() || !opt.noise_infill_mesh.empty() ||
+                     (opt.max_cap > 0 && (*loaded)->size() > opt.max_cap));
+                if ((saved_seed && seed != saved_seed) || legacy_geometry_unverified) {
+                    geometry = "source point cloud";
+                    LOG_WARN("Depth anchors: the original anchor geometry could not be verified; "
+                             "using the source point cloud. A new fit can change depth supervision targets.");
+                }
+            } else {
+                geometry = "restored model";
+                means = strategy_->get_model().means();
+                if (!means.is_valid() || means.numel() == 0) {
+                    LOG_WARN("Depth anchors: no source point cloud or restored geometry available; "
+                             "depth supervision is disabled without anchors");
+                    return;
+                }
+                LOG_WARN("Depth anchors: initial point cloud unavailable ({}); using the restored model. "
+                         "A new fit can change depth supervision targets.",
+                         loaded ? "no points found" : lfs::format_for_developer(loaded.error()));
+                seed = computeAnchorSeedFingerprint(means);
+            }
+            // An earlier resume may have written this sidecar before saving its checkpoint.
+            if (seed != saved_seed)
+                cached = try_cached_anchors();
+        }
 
         RawDepthAnchorMap raw;
-        nvtxRangePush("depth_anchors/read_sidecar");
-        const auto read_start = std::chrono::steady_clock::now();
-        auto cached = readDepthAnchorSidecar(sidecar, fingerprint);
-        const auto read_ms = phase_ms(read_start);
-        nvtxRangePop();
-
-        double source_ms = read_ms;
         if (cached) {
             raw = std::move(*cached);
             LOG_INFO("Depth anchors: loaded {} cached anchors from {}", raw.size(), lfs::core::path_to_utf8(sidecar));
         } else {
-            nvtxRangePush("depth_anchors/compute");
+            LOG_INFO("Depth anchors: no matching readable sidecar; fitting against the {}", geometry);
             const auto compute_start = std::chrono::steady_clock::now();
-            raw = computeRawDepthAnchors(
-                means, cameras, params_.dataset.resize_factor, params_.dataset.max_width);
+            {
+                nvtxRangePush("depth_anchors/compute");
+                const FitRange compute_range;
+                raw = computeRawDepthAnchors(
+                    means.to(lfs::core::Device::CUDA), cameras, params_.dataset.resize_factor, params_.dataset.max_width,
+                    [](std::size_t started, std::size_t total) {
+                        if (started == 1 || started == total || started % 256 == 0)
+                            LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);
+                    });
+            }
             source_ms = phase_ms(compute_start);
-            nvtxRangePop();
             if (!sidecar.empty() && !writeDepthAnchorSidecar(sidecar, raw, fingerprint)) {
                 LOG_WARN("Depth anchors: failed to write sidecar {}", lfs::core::path_to_utf8(sidecar));
             }
         }
+        {
+            std::lock_guard lock(params_mutex_);
+            depth_anchor_seed_ = seed;
+        }
+        depth_anchor_fit_attempted_ = true;
         LOG_INFO("Depth anchors: fingerprint {:.1f} ms, {} {:.1f} ms",
                  fingerprint_ms, cached ? "sidecar load" : "recompute", source_ms);
 
@@ -2911,16 +3231,15 @@ namespace lfs::training {
                                 std::chrono::steady_clock::now() - fit_start)
                                 .count();
         if (reliable_anchors > 0) {
-            LOG_INFO("Depth anchors: {}/{} cameras aligned to the initial point cloud "
+            LOG_INFO("Depth anchors: {}/{} cameras aligned "
                      "(mean |corr| {:.3f}, {} ms)",
                      reliable_anchors, processed,
                      reliable_corr_sum / static_cast<double>(reliable_anchors), fit_ms);
         } else {
-            LOG_WARN("Depth anchors: no camera could be aligned to the initial point cloud "
+            LOG_WARN("Depth anchors: no camera could be aligned "
                      "({} cameras with depth); depth loss will be skipped for this anchored dataset",
                      cameras_with_depth);
         }
-        nvtxRangePop();
     }
 
     bool Trainer::fillCameraLossColors(
@@ -3121,6 +3440,46 @@ namespace lfs::training {
         ++heatmap->published_generation;
     }
 
+    lfs::core::PhotoExif Trainer::photograph_exif(const lfs::core::Camera& camera) const {
+        if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
+            return found->second;
+        return read_photograph_exif(camera, params_.dataset.data_path);
+    }
+
+    std::vector<CaptureSession> Trainer::capture_sessions() const {
+        const auto heatmap = getCameraLossHeatmap();
+        std::vector<float> latest_loss;
+        if (heatmap && heatmap->latest_loss_gpu.is_valid())
+            latest_loss = heatmap->latest_loss_gpu.cpu().to_vector();
+        std::vector<SessionImage> images;
+        const auto add = [&](const std::shared_ptr<CameraDataset>& dataset, const bool training) {
+            if (!dataset)
+                return;
+            for (const auto& camera : dataset->get_cameras()) {
+                const auto day = capture_day(photograph_exif(*camera));
+                if (!day)
+                    continue;
+                std::optional<float> loss;
+                if (training && heatmap) {
+                    const auto slot = heatmap->uid_to_slot.find(camera->uid());
+                    if (slot != heatmap->uid_to_slot.end() && latest_loss[slot->second] >= 0.0f)
+                        loss = latest_loss[slot->second];
+                }
+                images.push_back({*day, training, loss});
+            }
+        };
+        add(train_dataset_, true);
+        if (params_.optimization.holds_out_eval_images())
+            add(val_dataset_, false);
+        return rank_capture_sessions(images);
+    }
+
+    lfs::Status Trainer::write_capture_sessions_report() const {
+        if (params_.dataset.output_path.empty())
+            return {};
+        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
+    }
+
     void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
         const auto heatmap = getCameraLossHeatmap();
         if (!heatmap) {
@@ -3193,6 +3552,33 @@ namespace lfs::training {
         }
     }
 
+    namespace {
+        lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
+            if (params.optimization.colors_only)
+                params.optimization.freeze_all_but_colors();
+            return params;
+        }
+
+        // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
+        std::expected<void, std::string> keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                                          const std::unordered_map<int, lfs::core::PhotoExif>& exif,
+                                                          const std::chrono::local_days day) {
+            const size_t photos = cameras.size();
+            std::erase_if(cameras, [&](const auto& camera) {
+                const auto found = exif.find(camera->photograph_uid());
+                return found == exif.end() || capture_day(found->second) != day;
+            });
+            if (cameras.empty())
+                return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
+                                                   photos, format_capture_day(day)));
+            LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
+                     format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
+                         return camera->split() == lfs::core::CameraSplit::Eval;
+                     }));
+            return {};
+        }
+    } // namespace
+
     std::expected<void, std::string> Trainer::initialize(const lfs::core::param::TrainingParameters& params) {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
@@ -3225,7 +3611,11 @@ namespace lfs::training {
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
         try {
-            params_ = params;
+            params_ = with_colors_only(params);
+            if (params_.optimization.colors_only)
+                LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
+                         params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
+            depth_anchor_seed_.reset();
 
             // Wire CLI instruments (replaces former env flags).
             PerfBenchCollector::configure(
@@ -3299,6 +3689,19 @@ namespace lfs::training {
                 if (params.optimization.enable_eval && params.optimization.eval_all) {
                     for (const auto& camera : source_cameras)
                         camera->set_split(lfs::core::CameraSplit::Train);
+                }
+
+                photograph_exif_.clear();
+                const auto exif_start = std::chrono::steady_clock::now();
+                auto exif = read_photograph_exif(source_cameras, params.dataset.data_path);
+                for (size_t i = 0; i < source_cameras.size(); ++i)
+                    photograph_exif_.emplace(source_cameras[i]->photograph_uid(), std::move(exif[i]));
+                LOG_DEBUG("Read the EXIF of {} photographs in {:.1f} ms", photograph_exif_.size(),
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exif_start).count());
+
+                if (params.dataset.capture_day) {
+                    if (auto kept = keep_capture_day(source_cameras, photograph_exif_, *params.dataset.capture_day); !kept)
+                        return std::unexpected(std::move(kept).error());
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
@@ -3577,11 +3980,7 @@ namespace lfs::training {
                     }
                 }
             }
-            if (params_.optimization.ppisp_active() && ppisp_ && ppisp_->isFinalized()) {
-                evaluator_->set_appearance([this](const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) {
-                    return applyPPISPForEval(rgb, cam);
-                });
-            }
+            reset_evaluation_appearance();
             LOG_DEBUG("Metrics evaluator initialized");
 
             // Resume from checkpoint if provided
@@ -4018,6 +4417,9 @@ namespace lfs::training {
         LFS_CUDA_LOG_TEARDOWN(cudaDeviceSynchronize(), nullptr, "shutdown: device sync");
 
         finish_project_writer();
+        // Its hooks still queued, such as the end of the save just joined, would otherwise
+        // run later with this trainer gone.
+        ControlBoundary::instance().discard_callbacks(this);
         project_snapshot_service_.reset();
 
         const bool exiting_headless = params_.optimization.headless;
@@ -4143,12 +4545,12 @@ namespace lfs::training {
             return;
         }
 
-        auto accepted = params;
+        auto accepted = with_colors_only(params);
         bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (is_running_.load(std::memory_order_acquire)) {
-                pending_params_ = params;
+                pending_params_ = accepted;
                 return;
             }
             preserve_active_popspa_parameters(accepted);
@@ -4682,6 +5084,99 @@ namespace lfs::training {
         clear_prepared_project_request();
     }
 
+    namespace {
+        // What the save hooks say of a failed save: why it failed. Most save errors share one
+        // message meant for people, and only their detail says why.
+        std::string save_error_text(const lfs::Error& error) {
+            if (const auto detail = error.detail(); !detail.empty()) {
+                return std::string(detail);
+            }
+            const auto message = error.user_message();
+            return message.empty() ? lfs::format_for_developer(error) : std::string(message);
+        }
+
+        // Which kind of save the save hooks are told of. The last save is the one the
+        // trainer writes as training ends; why training ended says which kind it is.
+        SaveType save_type(const bool standalone, const Trainer::ProjectSnapshotWriteKind write_kind,
+                           const bool last_save,
+                           const lfs::io::project::TrainingFinishReason finish_reason) {
+            if (standalone) {
+                return SaveType::Standalone;
+            }
+            if (write_kind == Trainer::ProjectSnapshotWriteKind::Autosave) {
+                return SaveType::Autosave;
+            }
+            if (!last_save) {
+                return SaveType::Save;
+            }
+            switch (finish_reason) {
+            case lfs::io::project::TrainingFinishReason::Error:
+                return SaveType::Emergency;
+            case lfs::io::project::TrainingFinishReason::UserStopped:
+                return SaveType::Stopped;
+            default:
+                return SaveType::Final;
+            }
+        }
+
+        // What on_save_end is told: the save as it started, and how its write ended.
+        HookContext ended_save(HookContext ctx, const bool ok, std::string error,
+                               const std::uint64_t generation,
+                               const std::filesystem::path& path,
+                               const std::chrono::steady_clock::time_point began) {
+            auto end = std::make_shared<SaveRecord>(*ctx.save);
+            end->ok = ok;
+            end->error = std::move(error);
+            end->generation = generation;
+            end->seconds = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - began)
+                               .count();
+            if (ok) {
+                std::error_code ec;
+                if (const auto size = lfs::core::native_fs::file_size(path, ec); !ec) {
+                    end->bytes = size;
+                }
+            }
+            ctx.save = std::move(end);
+            return ctx;
+        }
+    } // namespace
+
+    HookContext Trainer::save_hook_context(const int iteration, const lfs::core::Uuid& snapshot_uuid,
+                                           const std::filesystem::path& path, const bool standalone,
+                                           const ProjectSnapshotWriteKind write_kind) {
+        return HookContext{
+            .iteration = iteration,
+            .loss = current_loss_.load(),
+            .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
+            // A save outside training (Save As through a finished trainer) may hold
+            // a strategy never initialized to train: it has no refine window.
+            .is_refining = strategy_ && isInitialized() ? strategy_->is_refining(iteration) : false,
+            .trainer = this,
+            .save = std::make_shared<SaveRecord>(SaveRecord{
+                .snapshot_id = snapshot_uuid.to_string(),
+                .path = lfs::core::path_to_utf8(path),
+                .type = save_type(standalone, write_kind,
+                                  saving_model_.load(std::memory_order_acquire),
+                                  pending_snapshot_finish_reason_)})};
+    }
+
+    void Trainer::run_save_hooks() {
+        save_hooks_running_.fetch_add(1, std::memory_order_acq_rel);
+        const auto running = makeScopeGuard([this] {
+            save_hooks_running_.fetch_sub(1, std::memory_order_acq_rel);
+        });
+        // The other hooks stay queued for the drain at the end of their step.
+        ControlBoundary::instance().drain_callbacks({ControlHook::SaveStart, ControlHook::SaveEnd});
+    }
+
+    void Trainer::queue_refused_save(const HookContext& ctx, std::string error) {
+        auto& boundary = ControlBoundary::instance();
+        boundary.notify(ControlHook::SaveStart, ctx);
+        boundary.notify(ControlHook::SaveEnd, ended_save(ctx, false, std::move(error), 0, {},
+                                                         std::chrono::steady_clock::now()));
+    }
+
     void Trainer::prepare_project_snapshot_at_safe_point(
         const int capture_iteration,
         const std::filesystem::path& requested_path,
@@ -4690,7 +5185,8 @@ namespace lfs::training {
         const ProjectSnapshotWriteKind write_kind,
         const lfs::core::Uuid
             base_explicit_commit_uuid,
-        const std::uint64_t autosave_sequence) {
+        const std::uint64_t autosave_sequence,
+        const bool retried_if_refused) {
         join_finished_project_writer();
         if (write_kind ==
             ProjectSnapshotWriteKind::Autosave) {
@@ -4781,6 +5277,7 @@ namespace lfs::training {
         if (request_id == 0)
             reserve_project_hook_chapters();
         lfs::core::Uuid snapshot_uuid;
+        bool standalone = false;
         {
             std::lock_guard lock(
                 project_snapshot_mutex_);
@@ -4799,6 +5296,7 @@ namespace lfs::training {
                 return;
             }
             snapshot_uuid = reserved->snapshot_uuid;
+            standalone = reserved->standalone;
         }
 
         const auto checkpoint_params =
@@ -4837,6 +5335,11 @@ namespace lfs::training {
                 "Failed to prepare .licht training snapshot "
                 "at iteration {}: {}",
                 capture_iteration, message);
+            if (!retried_if_refused) {
+                queue_refused_save(
+                    save_hook_context(capture_iteration, snapshot_uuid, path, standalone, write_kind),
+                    save_error_text(prepared.error()));
+            }
             std::lock_guard lock(project_snapshot_mutex_);
             last_project_writer_typed_error_ =
                 prepared.error();
@@ -5181,6 +5684,8 @@ namespace lfs::training {
                     "at iteration {}: {}",
                     iteration, message);
             }
+            // The last save has no later point to be retried at.
+            bool given_up = saving_model_.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(
                     project_snapshot_mutex_);
@@ -5191,6 +5696,7 @@ namespace lfs::training {
                 // layout. Coalesce and replan at the next post-step point.
                 if (chapters->standalone) {
                     // A standalone file names its iteration: not retried later.
+                    given_up = true;
                 } else if (!requested_project_path_) {
                     requested_project_path_ = path;
                     requested_project_preview_png_ =
@@ -5211,7 +5717,14 @@ namespace lfs::training {
                     fail_project_request_locked(
                         request_id,
                         "A newer project snapshot request replaced the failed capture");
+                    given_up = true;
                 }
+            }
+            // A capture retried later is told of when it is retried.
+            if (given_up) {
+                queue_refused_save(
+                    save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind),
+                    save_error_text(pending.error()));
             }
             return;
         }
@@ -5244,6 +5757,11 @@ namespace lfs::training {
                 .arm_after_snapshot(iteration);
             retained_source = retained_project_source_;
         }
+        // Before the writer starts, which queues the save's end once it is written.
+        const auto save_ctx =
+            save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind);
+        ControlBoundary::instance().notify(ControlHook::SaveStart, save_ctx);
+
         project_writer_done_.store(
             false, std::memory_order_release);
         project_writer_in_flight_.store(
@@ -5253,7 +5771,7 @@ namespace lfs::training {
         try {
             project_writer_thread_ = std::jthread(
                 [this, path, chapters, cpu_state, headless_source_path,
-                 request_id, write_kind,
+                 request_id, write_kind, save_ctx,
                  base_explicit_commit_uuid,
                  autosave_sequence,
                  retained_source,
@@ -5276,6 +5794,8 @@ namespace lfs::training {
                             background_priority));
                     }
 #endif
+                    const auto save_began = std::chrono::steady_clock::now();
+                    std::uint64_t written_generation = 0;
                     auto writer_result =
                         [&]()
                         -> lfs::Result<
@@ -5990,6 +6510,7 @@ namespace lfs::training {
                             if (!live_project_path_ || live_project_path_->lexically_normal() == path.lexically_normal())
                                 retained_project_source_ = std::make_shared<lfs::io::project::ProjectReader>(document->source_reader()->share());
                         }
+                        written_generation = saved->generation;
                         LOG_INFO(
                             "Background .licht {} complete: {} "
                             "generation={} snapshot={} rewritten={} "
@@ -6012,6 +6533,10 @@ namespace lfs::training {
                         return captured->metrics;
                     }();
 
+                    const auto save_end = ended_save(
+                        save_ctx, writer_result.has_value(),
+                        writer_result ? std::string{} : save_error_text(writer_result.error()),
+                        written_generation, path, save_began);
                     {
                         std::lock_guard lock(
                             project_snapshot_mutex_);
@@ -6048,6 +6573,16 @@ namespace lfs::training {
                                 record_project_at_iteration_failure_locked(chapters->iteration, path,
                                                                            last_project_writer_error_);
                         }
+                        // Under the lock that publishes the outcome, and before the flags say the
+                        // writer is done: whoever sees this save finished, or starts the next
+                        // one, finds this save's end already queued.
+                        ControlBoundary::instance().notify(ControlHook::SaveEnd, save_end);
+                        project_writer_in_flight_.store(
+                            false,
+                            std::memory_order_release);
+                        project_writer_done_.store(
+                            true,
+                            std::memory_order_release);
                     }
                     if (!writer_result) {
                         LOG_ERROR(
@@ -6057,18 +6592,18 @@ namespace lfs::training {
                             lfs::format_for_developer(
                                 writer_result.error()));
                     }
-                    project_writer_in_flight_.store(
-                        false,
-                        std::memory_order_release);
-                    project_writer_done_.store(
-                        true,
-                        std::memory_order_release);
                 });
         } catch (const std::exception& error) {
+            // The flags first: they must not stay "in flight" if building the end fails too.
             project_writer_in_flight_.store(
                 false, std::memory_order_release);
             project_writer_done_.store(
                 true, std::memory_order_release);
+            ControlBoundary::instance().notify(
+                ControlHook::SaveEnd,
+                ended_save(save_ctx, false,
+                           std::string("Failed to start .licht project writer: ") + error.what(),
+                           0, path, std::chrono::steady_clock::now()));
             const std::lock_guard lock(
                 project_snapshot_mutex_);
             fail_project_request_locked(
@@ -6152,6 +6687,8 @@ namespace lfs::training {
                !stop_requested_.load(std::memory_order_acquire) &&
                !stop_token.stop_requested()) {
             consume_requested_project_snapshot(project_snapshot_iteration());
+            // Paused, the step's end, where its save hooks run, is not reached.
+            run_save_hooks();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             handle_control_requests(iteration, stop_token);
         }
@@ -6712,6 +7249,8 @@ namespace lfs::training {
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     consume_requested_project_snapshot(
                         project_snapshot_iteration());
+                    // Paused, the step's end, where its save hooks run, is not reached.
+                    run_save_hooks();
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     handle_control_requests(iter, stop_token);
                 }
@@ -6823,6 +7362,7 @@ namespace lfs::training {
                                                                           (core::param::is_mrnf_strategy(step_params.strategy) &&
                                                                            step_params.use_error_map));
                 const bool use_ssim_error = use_pixel_error_densification;
+                select_blur_tolerant_ssim(step_params, gt_image, in_popspa);
                 DensificationType densification_type = DensificationType::None;
                 if (!in_popspa && step_params.strategy == "mcmc")
                     densification_type = DensificationType::MCMC;
@@ -6917,6 +7457,11 @@ namespace lfs::training {
                     const size_t model_size_before = static_cast<size_t>(model.size());
                     ++mutation_epoch_;
                     persistent_commit = true;
+                    if (need_exclusive && iter > 1) {
+                        fast_rasterize_flush_lazy_adam(
+                            model, strategy_->get_optimizer(), iter - 1,
+                            step_params.dc_reg, step_params.sh_rest_reg);
+                    }
                     post_backward_or_undo(iter, r_output, refine_undone);
                     maybe_morton_reorder(iter);
                     fastgs_strategy_hooks_at_start = true;
@@ -6978,12 +7523,21 @@ namespace lfs::training {
                     assert(support.ndim() == 1 && support.numel() == strategy_->get_model().size());
                     fused_extra_gradients.rendered_count = support.ptr<float>();
                 }
+                lfs::core::Tensor blend_peak_rows;
+                if (fastgs_path && !in_popspa) {
+                    auto peak = strategy_->blend_peak_scratch(iter);
+                    if (peak.is_valid() && peak.dtype() == lfs::core::DataType::Float32 &&
+                        peak.numel() == static_cast<size_t>(strategy_->get_model().size())) {
+                        blend_peak_rows = std::move(peak);
+                        fused_extra_gradients.blend_peak = blend_peak_rows.ptr<float>();
+                    }
+                }
+                fused_extra_gradients.reg_rendered_only =
+                    fastgs_path && !in_popspa && strategy_->regularize_rendered_only();
                 if (pose_refinement_ && run_fastgs_gaussian_backward)
                     pose_refinement_->bind_gradients(fused_extra_gradients, iter);
                 lfs::core::Tensor edge_score_scratch;
                 lfs::core::Tensor edge_weight_map;
-                lfs::core::Tensor impact_sum_scratch;
-                lfs::core::Tensor impact_peak_scratch;
                 lfs::core::Tensor fused_scale_reg_loss_gpu;
                 lfs::core::Tensor fused_opacity_reg_loss_gpu;
                 lfs::core::Tensor fused_erank_reg_loss_gpu;
@@ -7033,19 +7587,6 @@ namespace lfs::training {
                             fused_extra_gradients.edge_weight_map = edge_weight_map.ptr<float>();
                             fused_extra_gradients.edge_score_out = edge_score_scratch.ptr<float>();
                         }
-                        {
-                            auto impact = in_popspa ? std::pair<lfs::core::Tensor, lfs::core::Tensor>{} : strategy_->impact_scratch(iter);
-                            impact_sum_scratch = std::move(impact.first);
-                            impact_peak_scratch = std::move(impact.second);
-                            if (impact_sum_scratch.is_valid() && impact_peak_scratch.is_valid() &&
-                                impact_sum_scratch.dtype() == lfs::core::DataType::Float32 &&
-                                impact_peak_scratch.dtype() == lfs::core::DataType::Float32 &&
-                                impact_sum_scratch.numel() == static_cast<size_t>(model.size()) &&
-                                impact_peak_scratch.numel() == static_cast<size_t>(model.size())) {
-                                fused_extra_gradients.impact_sum_out = impact_sum_scratch.ptr<float>();
-                                fused_extra_gradients.impact_peak_out = impact_peak_scratch.ptr<float>();
-                            }
-                        }
                         const float scale_weight = step_params.scale_reg_at(iter);
                         const bool log_scale_reg = core::param::is_mrnf_strategy(step_params.strategy);
                         fused_extra_gradients.scale_reg_weight = scale_weight;
@@ -7063,7 +7604,12 @@ namespace lfs::training {
                         }
                         // Fused backward owns regularization accumulation, avoiding
                         // separate full-N kernels and their temporary allocations.
-                        if (scale_weight > 0.0f) {
+                        // On rendered-only strategies, the scalars are only consumed
+                        // on readback iterations, so skip zeroing and reductions on
+                        // other steps.
+                        const bool need_reg_loss_scalars =
+                            !fused_extra_gradients.reg_rendered_only || is_loss_readback_iteration(iter);
+                        if (need_reg_loss_scalars && scale_weight > 0.0f) {
                             if (!fused_scale_reg_loss_.is_valid()) {
                                 fused_scale_reg_loss_ = lfs::core::Tensor::zeros(
                                     {1}, lfs::core::Device::CUDA);
@@ -7073,28 +7619,28 @@ namespace lfs::training {
                                 fused_scale_reg_loss_.ptr<float>();
                             fused_scale_reg_loss_gpu = fused_scale_reg_loss_;
                         }
-                        if (step_params.erank_reg > 0.0f) {
+                        if (need_reg_loss_scalars && step_params.erank_reg > 0.0f) {
                             if (!fused_erank_reg_loss_.is_valid())
                                 fused_erank_reg_loss_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
                             fused_erank_reg_loss_.zero_();
                             fused_erank_reg_loss_gpu = fused_erank_reg_loss_;
                             fused_extra_gradients.erank_reg_loss_out = fused_erank_reg_loss_gpu.ptr<float>();
                         }
-                        if (step_params.dc_reg > 0.0f) {
+                        if (need_reg_loss_scalars && step_params.dc_reg > 0.0f) {
                             if (!fused_dc_reg_loss_.is_valid())
                                 fused_dc_reg_loss_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
                             fused_dc_reg_loss_.zero_();
                             fused_dc_reg_loss_gpu = fused_dc_reg_loss_;
                             fused_extra_gradients.dc_reg_loss_out = fused_dc_reg_loss_gpu.ptr<float>();
                         }
-                        if (step_params.sh_rest_reg > 0.0f && model.get_active_sh_degree() > 0) {
+                        if (need_reg_loss_scalars && step_params.sh_rest_reg > 0.0f && model.get_active_sh_degree() > 0) {
                             if (!fused_sh_rest_reg_loss_.is_valid())
                                 fused_sh_rest_reg_loss_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
                             fused_sh_rest_reg_loss_.zero_();
                             fused_sh_rest_reg_loss_gpu = fused_sh_rest_reg_loss_;
                             fused_extra_gradients.sh_rest_reg_loss_out = fused_sh_rest_reg_loss_gpu.ptr<float>();
                         }
-                        if (step_params.opacity_reg > 0.0f) {
+                        if (need_reg_loss_scalars && step_params.opacity_reg > 0.0f) {
                             if (!fused_opacity_reg_loss_.is_valid()) {
                                 fused_opacity_reg_loss_ = lfs::core::Tensor::zeros(
                                     {1}, lfs::core::Device::CUDA);
@@ -7337,12 +7883,25 @@ namespace lfs::training {
                     r_output.stable_target_image = stable_gt;
                     nvtxRangePop();
 
+                    // The loss scratch that is dead before the backward reuses the forward's sort space
+                    // above the retained outputs; the backward rewinds over it.
+                    const auto release_loss_scratch = [this] {
+                        loss_step_scratch_ = {};
+                        photometric_loss_.arena().release_step_scratch();
+                    };
+                    auto loss_scratch_guard = makeScopeGuard(release_loss_scratch);
+                    if (fast_ctx) {
+                        loss_step_scratch_ = fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx);
+                        photometric_loss_.arena().bind_step_scratch(loss_step_scratch_);
+                    }
+
                     bool tile_context_cleaned = false;
                     auto cleanup_tile_context = [&]() {
                         if (tile_context_cleaned) {
                             return;
                         }
                         tile_context_cleaned = true;
+                        release_loss_scratch();
 
                         if (fast_ctx) {
                             fast_ctx->release_forward_context();
@@ -7499,6 +8058,18 @@ namespace lfs::training {
                                 roi_report_weight = roi_report_weight_map_;
                             }
                         }
+                    }
+                    if (const auto* wedges = corner_wedges_of(*cam, source_gt)) {
+                        const int x0 = fast_ctx ? fast_ctx->tile_x_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0);
+                        const int y0 = fast_ctx ? fast_ctx->tile_y_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0);
+                        const auto outside_wedges = corner_wedge_weight(*wedges, x0, y0, output.width, output.height);
+                        roi_weight = roi_weight.is_valid() ? roi_weight * outside_wedges : outside_wedges;
+                        if (roi_report_weight.is_valid())
+                            roi_report_weight = roi_report_weight * outside_wedges;
+                        if (color_variance.weight > 0.0f)
+                            color_variance.pixel_weight = roi_weight;
                     }
 
                     current_phase = StepPhase::Loss;
@@ -8328,16 +8899,20 @@ namespace lfs::training {
                         if (use_pixel_error_densification) {
                             LFS_VRAM_SCOPE("train.densification_error_map");
                             LOG_VRAM_DIFF("train.densification_error_map");
+                            // The blur-tolerant SSIM always fills the decoupled workspaces; its error map is
+                            // squared, so well-fit pixels add little and strong structure errors lead, and keeps
+                            // its scale across views (no per-view normalization below).
+                            const bool blur_tolerant = blur_sigma_ > 0.0f;
                             if (use_ssim_error && step_params.lambda_dssim > 0.0f) {
                                 lfs::core::Tensor ssim_map;
                                 lfs::core::Tensor cs_map;
-                                if (used_masked_fused && raw_loss_input.is_valid()) {
+                                if (used_masked_fused && (raw_loss_input.is_valid() || blur_tolerant)) {
                                     ssim_map = photometric_loss_.arena().masked_decoupled().ssim_map;
                                     cs_map = photometric_loss_.arena().masked_decoupled().cs_map;
                                 } else if (used_masked_fused) {
                                     ssim_map = photometric_loss_.arena().masked_fused().ssim_map;
                                     cs_map = photometric_loss_.arena().masked_fused().cs_map;
-                                } else if (raw_loss_input.is_valid()) {
+                                } else if (raw_loss_input.is_valid() || blur_tolerant) {
                                     ssim_map = photometric_loss_.arena().decoupled().ssim_map;
                                     cs_map = photometric_loss_.arena().decoupled().cs_map;
                                 } else if (step_params.lambda_dssim < 1.0f) {
@@ -8357,7 +8932,8 @@ namespace lfs::training {
                                     const size_t H = densify_src.shape()[2];
                                     const size_t W = densify_src.shape()[3];
                                     tile_error_map = densify_src.reshape({static_cast<int>(H), static_cast<int>(W)});
-                                    lfs::training::kernels::launch_ssim_to_error_map(densify_src, tile_error_map);
+                                    lfs::training::kernels::launch_ssim_to_error_map(densify_src, tile_error_map,
+                                                                                     blur_tolerant);
                                 } else {
                                     const size_t H = densify_src.shape()[2];
                                     const size_t W = densify_src.shape()[3];
@@ -8369,7 +8945,7 @@ namespace lfs::training {
                                             core::Device::CUDA);
                                     }
                                     lfs::training::kernels::launch_ssim_to_error_map(
-                                        densify_src, densification_error_map_);
+                                        densify_src, densification_error_map_, blur_tolerant);
                                     tile_error_map = densification_error_map_;
                                 }
                             } else if (use_ssim_error) {
@@ -8441,7 +9017,8 @@ namespace lfs::training {
                                                                     params_.optimization.densify_structure_weight);
                         }
 
-                        if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy)) {
+                        if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
+                            !(blur_sigma_ > 0.0f)) {
                             LFS_VRAM_SCOPE("train.densification_error_map");
                             LOG_VRAM_DIFF("train.densification_error_map.normalize");
                             const auto map_mean = tile_error_map.mean();
@@ -8559,6 +9136,7 @@ namespace lfs::training {
                         }
                         if (fit && (tile_raw_gradient || tile_raw_residual))
                             fit->clear_outside(raster_grad);
+                        release_loss_scratch();
 
                         current_phase = StepPhase::Backward;
                         nvtxRangePush("rasterize_backward");
@@ -8600,6 +9178,62 @@ namespace lfs::training {
                                     if (strategy_->is_refining(iter))
                                         model_write_lock.lock();
                                     const cudaStream_t backward_stream = fast_ctx->forward_ctx.stream;
+                                    struct PostBackwardSparseHookCtx {
+                                        IStrategy* strategy = nullptr;
+                                        int iter = 0;
+                                        bool do_edge = false;
+                                        bool do_fold = false;
+                                        bool edge_handled = false;
+                                        FastGSFusedMrnfHooks mrnf_hooks{};
+                                    } hook_ctx{
+                                        .strategy = strategy_.get(),
+                                        .iter = iter,
+                                        .do_edge = fused_extra_gradients.edge_score_out != nullptr,
+                                        .do_fold = fastgs_strategy_hooks_at_start && !in_popspa && !in_sparsification,
+                                    };
+                                    if (hook_ctx.strategy != nullptr && (hook_ctx.do_edge || hook_ctx.do_fold)) {
+                                        fused_extra_gradients.post_backward_hook = {
+                                            .fn = [](void* user,
+                                                     const unsigned int* visible_indices,
+                                                     size_t n_visible,
+                                                     bool used_sparse_backward,
+                                                     cudaStream_t stream) {
+                                                auto* ctx = static_cast<PostBackwardSparseHookCtx*>(user);
+                                                if (ctx->do_edge) {
+                                                    ctx->strategy->on_edge_score_accumulated_sparse(
+                                                        ctx->iter, visible_indices, n_visible, stream);
+                                                    ctx->edge_handled = true;
+                                                }
+                                                if (ctx->do_fold) {
+                                                    if (used_sparse_backward && ctx->mrnf_hooks.fold_prepared) {
+                                                        ctx->strategy->commit_fastgs_fused_mrnf_hooks(ctx->mrnf_hooks, stream);
+                                                    } else {
+                                                        static_cast<void>(ctx->strategy->fold_step_stats_sparse(
+                                                            ctx->iter, visible_indices, n_visible, stream));
+                                                    }
+                                                }
+                                            },
+                                            .user = &hook_ctx,
+                                        };
+                                    }
+                                    if (hook_ctx.strategy != nullptr && hook_ctx.do_fold) {
+                                        // The next step's post_backward noise is fused only when nothing
+                                        // reads the model between this backward and that post_backward.
+                                        const int total_iterations = get_total_iterations();
+                                        const bool allow_noise =
+                                            !pose_refinement_ && iter < total_iterations &&
+                                            !(evaluator_->is_enabled() && evaluator_->should_evaluate(iter, total_iterations)) &&
+                                            std::find(step_params.save_steps.begin(), step_params.save_steps.end(),
+                                                      static_cast<size_t>(iter)) == step_params.save_steps.end() &&
+                                            (params_.dataset.timelapse_images.empty() ||
+                                             iter % params_.dataset.timelapse_every != 0) &&
+                                            !(get_active_sparsify_steps() > 0 && iter == get_sparsity_boundary_iteration());
+                                        if (hook_ctx.strategy->prepare_fastgs_fused_mrnf_hooks(
+                                                iter, allow_noise, backward_stream, hook_ctx.mrnf_hooks)) {
+                                            fused_extra_gradients.mrnf_fold = hook_ctx.mrnf_hooks.fold;
+                                            fused_extra_gradients.mrnf_noise = hook_ctx.mrnf_hooks.noise;
+                                        }
+                                    }
                                     fast_rasterize_backward(*fast_ctx, raster_grad, strategy_->get_model(),
                                                             gaussian_optimizer, tile_grad_alpha,
                                                             use_pixel_error_densification ? tile_error_map : lfs::core::Tensor{},
@@ -8608,13 +9242,13 @@ namespace lfs::training {
                                                             fused_extra_gradients,
                                                             tile_grad_depth,
                                                             tile_grad_normal, in_popspa, color_variance);
+                                    fused_extra_gradients.post_backward_hook = {};
+                                    fused_extra_gradients.mrnf_fold = {};
+                                    fused_extra_gradients.mrnf_noise = {};
                                     if (pose_refinement_)
                                         pose_refinement_->step(*cam, iter, backward_stream);
-                                    if (fused_extra_gradients.edge_score_out != nullptr) {
+                                    if (fused_extra_gradients.edge_score_out != nullptr && !hook_ctx.edge_handled) {
                                         strategy_->on_edge_score_accumulated(iter);
-                                    }
-                                    if (fused_extra_gradients.impact_sum_out != nullptr) {
-                                        strategy_->on_impact_accumulated(iter);
                                     }
                                     if (model_write_lock.owns_lock()) {
                                         recordParamsReady();
@@ -8681,7 +9315,8 @@ namespace lfs::training {
                         LFS_VRAM_SCOPE("train.regularizers.scale_loss");
                         LOG_VRAM_DIFF("train.regularizers.scale_loss");
                         if (fastgs_path) {
-                            loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
+                            if (fused_scale_reg_loss_gpu.is_valid())
+                                loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
                         } else {
                             auto scale_loss_result = compute_scale_reg_loss(strategy_->get_model(), gaussian_optimizer, step_params);
                             if (!scale_loss_result) {
@@ -8711,7 +9346,8 @@ namespace lfs::training {
                         LFS_VRAM_SCOPE("train.regularizers.opacity_loss");
                         LOG_VRAM_DIFF("train.regularizers.opacity_loss");
                         if (fastgs_path) {
-                            loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
+                            if (fused_opacity_reg_loss_gpu.is_valid())
+                                loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
                         } else {
                             auto opacity_loss_result = compute_opacity_reg_loss(
                                 strategy_->get_model(), gaussian_optimizer, step_params);
@@ -8959,6 +9595,11 @@ namespace lfs::training {
                             // This boundary capture has priority over a writer
                             // still in flight: otherwise the request would be
                             // coalesced until after pruning.
+                            if (strategy_ && iter > 0) {
+                                fast_rasterize_flush_lazy_adam(
+                                    strategy_->get_model(), strategy_->get_optimizer(), iter,
+                                    params_.optimization.dc_reg, params_.optimization.sh_rest_reg);
+                            }
                             finish_project_writer();
                             static_cast<void>(
                                 request_project_save(
@@ -9077,6 +9718,8 @@ namespace lfs::training {
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
                             bilateral_grid_->log_eval_diagnostics();
                         }
+                        if (!metrics.cancelled)
+                            latest_evaluation_ = std::move(metrics);
                         // B2: retain only the current active shape after evaluation.
                         photometric_loss_.arena().shrink_to_required();
                     }
@@ -9232,9 +9875,12 @@ namespace lfs::training {
                             !(popspa_enabled() && target > get_regular_iterations()) &&
                             int64_t{iter} + 1 == target &&
                             !prepared_project_snapshot_) {
+                            // Prepared again at the target if refused here.
                             prepare_project_snapshot_at_safe_point(
                                 target,
-                                project_hook_destination);
+                                project_hook_destination, {}, 0,
+                                ProjectSnapshotWriteKind::Explicit, {}, 0,
+                                /*retried_if_refused=*/true);
                         }
                         if (iter == target) {
                             // The explicit request consumed above may have started
@@ -9354,6 +10000,11 @@ namespace lfs::training {
                 refit->restore();
             }
         });
+        if (strategy_ && iteration > 0) {
+            fast_rasterize_flush_lazy_adam(
+                strategy_->get_model(), strategy_->get_optimizer(), iteration,
+                params_.optimization.dc_reg, params_.optimization.sh_rest_reg);
+        }
         return evaluator_->evaluate(iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
                                     std::move(on_view_boundary));
     }
@@ -9401,6 +10052,7 @@ namespace lfs::training {
         LOG_INFO("{}", metrics.to_string());
         for (const auto& line : metrics.mask_set_summaries())
             LOG_INFO("{}", line);
+        latest_evaluation_ = std::move(metrics);
         photometric_loss_.arena().shrink_to_required();
     }
 
@@ -9462,6 +10114,24 @@ namespace lfs::training {
                 .user_message = "Trainer not initialized. Call initialize() before train().",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             })));
+        }
+
+        if (const auto warning = params_.mrnf_iteration_warning())
+            LOG_WARN("{}", *warning);
+
+        // Session colors park a finished run's moments on the host, and a failed return leaves them there.
+        if (auto& optimizer = strategy_->get_optimizer(); optimizer.moments_on_host()) {
+            try {
+                optimizer.move_moments_to(lfs::core::Device::CUDA);
+            } catch (const std::exception& e) {
+                return lfs::Status::failure(attach_train_stamp(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "The optimizer's moments are on the host and could not return to the device.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                })));
+            }
         }
 
         // An existing --save-project-at-iter file fails the run before it trains.
@@ -10125,6 +10795,9 @@ namespace lfs::training {
             : user_stopped
                 ? lfs::io::project::TrainingFinishReason::UserStopped
                 : lfs::io::project::TrainingFinishReason::Completed;
+        // A failed step leaves its hooks queued: they come before the terminal saves' hooks.
+        lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
+        lfs::training::ControlBoundary::instance().drain_callbacks();
         // A save-project-at-iter capture that needed replan is re-queued for
         // the next post-step. When the target is the final iteration there is
         // no next post-step; drain here (layout is stable) before the terminal save.
@@ -10135,6 +10808,11 @@ namespace lfs::training {
                 drain_requested_project_snapshot = requested_project_path_.has_value();
             }
             if (drain_requested_project_snapshot) {
+                if (strategy_ && terminal_iteration > 0) {
+                    fast_rasterize_flush_lazy_adam(
+                        strategy_->get_model(), strategy_->get_optimizer(), terminal_iteration,
+                        params_.optimization.dc_reg, params_.optimization.sh_rest_reg);
+                }
                 consume_requested_project_snapshot(terminal_iteration);
                 finish_project_writer();
             }
@@ -10177,17 +10855,21 @@ namespace lfs::training {
                 terminal_project_path = *live_project_path_;
             }
         }
+        // Before the terminal save, whose own failure must not drop the final
+        // standalone --save-project-at-iter file.
+        // Only a completed run is cropped: a stopped one saves every splat so it can resume, and its exports
+        // are cropped instead (export_cropbox()).
+        if (!terminal_error && !user_stopped && params_.optimization.crop_to_cropbox) {
+            if (auto cropped = crop_to_training_cropbox(); !cropped)
+                append_terminal_error(std::move(cropped).error());
+        }
+        const bool training_failed = terminal_error.has_value();
+        if (training_failed)
+            pending_snapshot_finish_reason_ = lfs::io::project::TrainingFinishReason::Error;
         const bool authorize_terminal_save =
             (user_stopped || terminal_error)
                 ? terminal_save_policy.on_stop_or_error
                 : terminal_save_policy.on_completion;
-        // Before the terminal save, whose own failure must not drop the final
-        // standalone --save-project-at-iter file.
-        const bool training_failed = terminal_error.has_value();
-        // Only a completed run is cropped: a stopped one saves every splat so it can resume, and its exports
-        // are cropped instead (export_cropbox()).
-        if (!terminal_error && !user_stopped && params_.optimization.crop_to_cropbox)
-            crop_to_training_cropbox();
         if (authorize_terminal_save &&
             terminal_project_path) {
             saving_model_.store(true, std::memory_order_release);
@@ -10343,6 +11025,8 @@ namespace lfs::training {
                                  lfs::format_for_developer(written.error()));
                 }
             }
+            if (auto written = write_capture_sessions_report(); !written)
+                LOG_WARN("Capture sessions not written: {}", lfs::format_for_developer(written.error()));
             if (progress_ && strategy_) {
                 progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
                                                terminal_iteration, user_stopped);
@@ -10518,6 +11202,11 @@ namespace lfs::training {
                 "Project destination must end in .licht");
         }
 
+        if (strategy_ && iteration > 0) {
+            fast_rasterize_flush_lazy_adam(
+                strategy_->get_model(), strategy_->get_optimizer(), iteration,
+                params_.optimization.dc_reg, params_.optimization.sh_rest_reg);
+        }
         finish_project_writer();
         auto chapters =
             reserve_project_snapshot_chapters();
@@ -10550,6 +11239,7 @@ namespace lfs::training {
         capture_project_snapshot_at_safe_point(
             iteration);
         finish_project_writer();
+        run_save_hooks();
 
         std::lock_guard lock(project_snapshot_mutex_);
         if (!last_project_writer_error_.empty()) {
@@ -10632,6 +11322,19 @@ namespace lfs::training {
             last_project_writer_error_.empty() ? "the snapshot was not captured" : last_project_writer_error_);
     }
 
+    void Trainer::reset_evaluation_appearance() {
+        if (!evaluator_)
+            return;
+        if (!params_.optimization.ppisp_active() || !ppisp_ || !ppisp_->isFinalized()) {
+            evaluator_->set_appearance({});
+            return;
+        }
+        evaluator_->set_appearance([this, cache = std::make_shared<HoldoutAppearanceCache>()](
+                                       const core::Tensor& rgb, const core::Camera& cam) {
+            return applyPPISPForEval(rgb, cam, cache.get());
+        });
+    }
+
     void Trainer::log_eval_appearance() const {
         if (!evaluator_->has_appearance())
             return;
@@ -10643,7 +11346,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor Trainer::applyPPISPForEval(const lfs::core::Tensor& rgb,
-                                                 const lfs::core::Camera& cam) const {
+                                                 const lfs::core::Camera& cam, HoldoutAppearanceCache* cache) const {
         eval_ppisp_applied_.fetch_add(1, std::memory_order_relaxed);
 
         const auto params = getParams();
@@ -10680,17 +11383,14 @@ namespace lfs::training {
 
         if (params.optimization.ppisp_holdout_appearance == core::param::PPISPHoldoutAppearance::Nearest &&
             train_dataset_) {
-            std::vector<HoldoutAppearanceFrame> capture;
-            for (const auto& frame : train_dataset_->get_cameras())
-                if (ppisp_->is_known_frame(frame->uid()))
-                    capture.push_back({frame.get(), true});
-            if (val_dataset_)
-                for (const auto& frame : val_dataset_->get_cameras())
-                    capture.push_back({frame.get(), false});
-            if (const auto selection = select_holdout_appearance(std::move(capture), cam)) {
+            std::optional<HoldoutAppearanceCache> temporary;
+            if (!cache)
+                cache = &temporary.emplace();
+            const auto [selection, delta] = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
+            if (selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
-                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id,
-                                                         selection->left_uid, selection->right_uid, selection->fraction);
+                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,
+                                                         selection->right_uid, selection->fraction, delta);
             }
         }
 
@@ -10781,7 +11481,12 @@ namespace lfs::training {
     }
 
     lfs::core::param::TrainingParameters Trainer::params_for_project_snapshot() const {
-        auto params = getParams();
+        auto params = [this] {
+            std::lock_guard lock(params_mutex_);
+            auto snapshot = params_;
+            snapshot.depth_anchor_seed_v1 = depth_anchor_seed_;
+            return snapshot;
+        }();
         if (scene_) {
             const auto disabled = scene_->getTrainingDisabledCameraUids();
             params.disabled_camera_uids.assign(disabled.begin(), disabled.end());
@@ -10909,6 +11614,12 @@ namespace lfs::training {
             restore_popspa ? popspa_optimizer_.get() : nullptr, calibration_correction_.get());
         if (!result) {
             return result;
+        }
+        // The checkpoint committed its PPISP weights, even if later model setup fails.
+        reset_evaluation_appearance();
+        {
+            std::lock_guard lock(params_mutex_);
+            depth_anchor_seed_ = params_.depth_anchor_seed_v1;
         }
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)

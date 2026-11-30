@@ -12,6 +12,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "diagnostics/vram_profiler.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/ply.hpp"
 #include "io/loader.hpp"
@@ -243,6 +244,35 @@ TEST(ShValueStorageTest, Q16WorkspaceGrowthAfterReleasedStreamDoesNotReportCudaF
     CudaMemoryPool::instance().release_stream(stream_b);
     EXPECT_EQ(cudaStreamDestroy(stream_b), cudaSuccess);
     sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
+}
+
+TEST(ShValueStorageTest, Q16SplitKeepsNoBlockRunWorkspace) {
+    auto& profiler = lfs::diagnostics::VramProfiler::instance();
+    struct Restore {
+        lfs::diagnostics::VramProfiler& profiler;
+        bool profiling;
+        ~Restore() {
+            profiler.setEnabled(profiling);
+            sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
+        }
+    } restore{profiler, profiler.enabled()};
+    profiler.setEnabled(true);
+    auto splat = make_random_sh3(2 * (512 * kN + 17));
+    const auto rows = static_cast<size_t>(splat.size());
+    const Tensor canonical = splat.shN_canonical();
+    sh_value::set_sh_value_quant_enabled_for_testing(true);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(splat));
+    {
+        const Tensor indices = Tensor::arange(static_cast<float>(rows)).to(DataType::Int64);
+        LiveModelMutationGuard mutation_guard("q16_split_workspace_test");
+        sh_value::scatter_canonical_into_shN(splat, indices, canonical);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    size_t workspace_bytes = 0;
+    for (const auto& row : profiler.snapshot().rows)
+        if (row.label.starts_with("training.q16.block_runs"))
+            workspace_bytes += row.live_bytes;
+    EXPECT_EQ(workspace_bytes, 0u) << "the split's block-run workspace stays on the device after the split";
 }
 
 TEST(ShValueStorageTest, CanonicalExportIsFp32BitCompat) {

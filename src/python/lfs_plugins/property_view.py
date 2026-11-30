@@ -93,6 +93,7 @@ NUMBER_PROPS = (
 
 BOOL_PROPS = (
     "keep_all_checkpoints",
+    "session_colors",
     "use_exposure_correction",
     "use_bilateral_grid",
     "invert_masks",
@@ -344,9 +345,7 @@ REGISTRY_PLACEMENT = {
     ),
     "refinement_registry": (
         "min_opacity",
-        "growth_grad_threshold",
         "grow_fraction",
-        "growth_exchange",
         "cropbox_growth_inside",
         "opacity_decay",
         "opacity_decay_rendered_only",
@@ -393,7 +392,7 @@ SECTIONS = (
     SectionSpec("losses", "training.section.losses", LOSS_RUNS),
     SectionSpec("init", "training.section.initialization", INIT_RUNS),
     SectionSpec("evaluation", "training.section.evaluation", EVALUATION_RUNS),
-    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints"),)),
+    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints", "session_colors"),)),
     SectionSpec(
         "advanced_registry",
         "training.section.advanced_registry",

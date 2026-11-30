@@ -274,6 +274,21 @@ namespace lfs::training {
                         pool_attribute(default_device_pool(), cudaMemPoolAttrUsedMemHigh));
     }
 
+    void restart_tensor_pool_high_marks() {
+        g_pool_reserved_high_closed.store(0, std::memory_order_relaxed);
+        g_pool_used_high_closed.store(0, std::memory_order_relaxed);
+        const cudaMemPool_t pool = default_device_pool();
+        if (!pool) {
+            return;
+        }
+        for (const auto attr : {cudaMemPoolAttrReservedMemHigh, cudaMemPoolAttrUsedMemHigh}) {
+            std::uint64_t reset = 0;
+            if (cudaMemPoolSetAttribute(pool, attr, &reset) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap) {
         g_vram_extra_reserve.store(0, std::memory_order_relaxed);
         g_frame_transient.store(0, std::memory_order_relaxed);
@@ -317,6 +332,8 @@ namespace lfs::training {
         config.param_lrs["scaling"] = params.scaling_lr;
         config.param_lrs["rotation"] = params.rotation_lr;
         config.param_lrs["opacity"] = params.opacity_lr;
+        config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
+        config.fixed_geometry = params.colors_only;
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
         // This dramatically reduces peak memory usage by avoiding double-buffering during growth
@@ -997,6 +1014,15 @@ namespace lfs::training {
         info.set_name("splat.densification_info");
     }
 
+    lfs::core::Tensor zero_splat_vector(const size_t n, const lfs::core::Device device) {
+        if (device != lfs::core::Device::CUDA) {
+            return lfs::core::Tensor::zeros({n}, device);
+        }
+        auto tensor = lfs::core::Tensor::empty_exact({n}, lfs::core::DataType::Float32);
+        tensor.zero_();
+        return tensor;
+    }
+
     void ensure_score_buffer_inplace(
         lfs::core::Tensor& scores,
         const size_t n,
@@ -1125,6 +1151,8 @@ namespace lfs::training {
         }
         // The deleted mask and strategy buffers may be dropped or rebuilt
         // by a refine; one that did not exist before goes away again.
+        record(optimizer.lazy_last_step_mutable(), true);
+        record(optimizer.geom_last_step_mutable(), true);
         record(splat.deleted(), true);
         if (strategy_rows) {
             strategy_rows([&](lfs::core::Tensor& rows) { record(rows, true); });

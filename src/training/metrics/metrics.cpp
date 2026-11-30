@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metrics.hpp"
+#include "../components/corner_wedges.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../noise_infill.hpp"
 #include "../rasterization/fast_rasterizer.hpp"
@@ -11,6 +12,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/events.hpp"
+#include "core/filename_key.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
@@ -124,16 +126,30 @@ namespace lfs::training {
         }
 
         // Saved evaluation images are named after their camera; a repeated stem keeps its view index.
-        std::vector<std::string> eval_image_stems(const CameraDataset& dataset) {
+        std::vector<std::string> eval_image_stems(const CameraDataset& dataset, const std::filesystem::path& directory) {
             std::vector<std::string> stems;
             stems.reserve(dataset.size());
-            std::unordered_set<std::string> used;
             for (size_t i = 0; i < dataset.size(); ++i) {
-                auto stem = lfs::core::path_to_utf8(
-                    lfs::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem());
-                if (stem.empty() || !used.insert(stem).second)
-                    stem = stem.empty() ? std::to_string(i) : std::format("{}_{}", stem, i);
-                stems.push_back(std::move(stem));
+                stems.push_back(lfs::core::path_to_utf8(
+                    lfs::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem()));
+            }
+            // Preserve original stems even if a generated suffix would match a later image.
+            const bool case_sensitive = lfs::core::detail::artifact_directory_case_sensitive(directory);
+            const auto key = [case_sensitive](const std::string& stem) {
+                return lfs::core::detail::artifact_filename_key(lfs::core::utf8_to_path(stem + ".png"), case_sensitive);
+            };
+            std::unordered_set<std::filesystem::path> original;
+            for (const auto& stem : stems)
+                original.insert(key(stem));
+            std::unordered_set<std::filesystem::path> used;
+            for (size_t i = 0; i < stems.size(); ++i) {
+                auto& stem = stems[i];
+                if (!stem.empty() && used.insert(key(stem)).second)
+                    continue;
+                const auto base = stem.empty() ? std::to_string(i) : std::format("{}_{}", stem, i);
+                stem = base;
+                for (size_t suffix = 1; original.contains(key(stem)) || !used.insert(key(stem)).second; ++suffix)
+                    stem = std::format("{}_{}", base, suffix);
             }
             return stems;
         }
@@ -981,6 +997,21 @@ namespace lfs::training {
                 }
             }
 
+            const auto corner_wedges =
+                camera.has_alpha() ? std::optional<CornerWedges>{}
+                                   : find_corner_wedges(inputs.gt_image, kResampledPhotoReach);
+            if (corner_wedges) {
+                const auto outside_wedges = corner_wedge_weight(*corner_wedges, 0, 0, corner_wedges->width,
+                                                                corner_wedges->height);
+                const auto without_wedges = [&outside_wedges](const lfs::core::Tensor& mask) {
+                    const auto kept = mask.is_valid() ? mask.to(lfs::core::DataType::Float32) * outside_wedges
+                                                      : outside_wedges;
+                    return kept.gt(0.5f).to(lfs::core::DataType::UInt8).contiguous();
+                };
+                validity_mask = without_wedges(validity_mask);
+                metric_mask = without_wedges(metric_mask);
+            }
+
             if (const auto range = lfs::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
                 if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
                     return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
@@ -1124,9 +1155,9 @@ namespace lfs::training {
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = warp_to_distorted,
+                .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
                 .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
-                                   mask_splat != nullptr ||
+                                   mask_splat != nullptr || corner_wedges.has_value() ||
                                    lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied};
         } catch (const std::exception& e) {
@@ -1723,7 +1754,7 @@ namespace lfs::training {
         }
 
         const size_t val_dataset_size = val_dataset->size();
-        const auto image_stems = _params.optimization.enable_save_eval_images ? eval_image_stems(*val_dataset)
+        const auto image_stems = _params.optimization.enable_save_eval_images ? eval_image_stems(*val_dataset, eval_dir)
                                                                               : std::vector<std::string>{};
         size_t skipped_images = 0;
         size_t evaluated_images = 0;

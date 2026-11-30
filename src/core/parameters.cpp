@@ -647,6 +647,23 @@ namespace lfs::core {
             scale_steps(steps_scaler);
         }
 
+        void OptimizationParameters::freeze_all_but_colors() {
+            enable_sparsity = false;
+            means_lr = means_lr_end = 0.0f;
+            scaling_lr = scaling_lr_end = 0.0f;
+            rotation_lr = 0.0f;
+            opacity_lr = 0.0f;
+            start_refine = stop_refine = grow_until_iter = 0;
+            reset_every = iterations + 1;
+            opacity_decay = scale_decay = 0.0f;
+            opacity_reg = scale_reg = 0.0f;
+            const auto share = [this](const double fraction) {
+                return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
+            };
+            ppisp_warmup_steps = share(1.0 / 3.0);
+            exposure_correction_grid_start_iter = share(2.0 / 3.0);
+        }
+
         void OptimizationParameters::remove_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;
@@ -1085,7 +1102,6 @@ namespace lfs::core {
                 std::pair{"ppisp_lr", ppisp_lr},
                 std::pair{"ppisp_reg_weight", ppisp_reg_weight},
                 std::pair{"ppisp_controller_lr", ppisp_controller_lr},
-                std::pair{"growth_grad_threshold", growth_grad_threshold},
                 std::pair{"means_noise_weight", means_noise_weight},
                 std::pair{"screen_share_penalty", screen_share_penalty},
             };
@@ -1162,6 +1178,16 @@ namespace lfs::core {
                     "normal_start_fraction must not exceed normal_end_fraction ({} > {})",
                     normal_start_fraction, normal_end_fraction);
             return {};
+        }
+
+        std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
+            const auto& opt = optimization;
+            if (!cli_iterations_set || !is_mrnf_strategy(opt.strategy) ||
+                opt.iterations >= opt.stop_refine || opt.start_refine >= opt.stop_refine)
+                return std::nullopt;
+            return std::format("--iter {} ends before MRNF's refinement cutoff. The configured growth cutoff is {} "
+                               "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+                               opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 
         std::string TrainingParameters::validate() const {
@@ -1370,6 +1396,7 @@ namespace lfs::core {
             p.refine_every = 200;
             p.start_refine = 0;
             p.stop_refine = 28'500;
+            p.grow_until_iter = 27'500;
             p.max_cap = 5'000'000;
             p.grow_fraction = -1.0f;
             p.shs_lr = -1.0f;
@@ -1379,11 +1406,10 @@ namespace lfs::core {
             p.densify_structure_weight = 1.0f;
             p.min_opacity = 1.0f / 255.0f;
             p.means_lr_end = 2e-7f;
-            p.opacity_lr = 0.012f;
+            p.opacity_lr = 0.025f;
             p.scaling_lr_end = 5e-3f;
             p.late_lr_anneal = 0.3f;
             p.lambda_dssim = 0.22f;
-            p.growth_grad_threshold = 0.00309693f;
             p.max_screen_share = 0.586511f;
             p.screen_share_penalty = 0.847085f;
             p.means_lr = 2.17871e-5f;
@@ -1395,9 +1421,10 @@ namespace lfs::core {
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
-            p.sh_rest_reg = 0.001f;
+            p.sh_rest_reg = 0.375f;
             p.use_error_map = true;
             p.use_edge_map = true;
+            p.sh_degree_interval = 1; // every SH degree from the first steps
             return p;
         }
 

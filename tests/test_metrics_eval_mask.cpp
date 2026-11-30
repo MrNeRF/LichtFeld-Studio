@@ -640,6 +640,73 @@ TEST(MetricsEvalMask, BatchEvaluatorIgnoresPhotometricErrorInSegmentBand) {
     }
 }
 
+TEST(MetricsEvalMask, EvalMaskLoadKeepsNoMaskItCachedAndADroppedMaskLoadsAgain) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_eval_mask_release");
+    constexpr size_t size = 32;
+    std::vector<uint8_t> keep_all(size * size, 255);
+    std::vector<uint8_t> keep_right(size * size, 255);
+    for (size_t y = 0; y < size; ++y)
+        for (size_t x = 0; x < size / 2; ++x)
+            keep_right[y * size + x] = 0;
+    const auto image_path = tmp.path() / "gt.png";
+    const auto mask_path = tmp.path() / "mask.png";
+    write_rgba_png(image_path, keep_all, size, size);
+    write_gray_png(mask_path, keep_right, size, size);
+    std::vector<float> prediction(3 * size * size);
+    constexpr std::array<float, 3> color{64.0f / 255, 96.0f / 255, 160.0f / 255};
+    for (size_t c = 0; c < 3; ++c)
+        std::fill_n(prediction.begin() + c * size * size, size * size, color[c]);
+    auto predicted = Tensor::from_vector(prediction, {3, size, size}, Device::CUDA);
+    lfs::core::SplatData splat(
+        0, Tensor::zeros({1, 3}, Device::CUDA),
+        Tensor::zeros({1, 1, 3}, Device::CUDA), Tensor::zeros({1, 0, 3}, Device::CUDA),
+        Tensor::full({1, 3}, -2.0f, Device::CUDA),
+        Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA),
+        Tensor::full({1, 1}, 2.0f, Device::CUDA), 1.0f);
+    auto background = Tensor::zeros({3}, Device::CUDA);
+
+    lfs::core::param::TrainingParameters params;
+    params.optimization.enable_eval = true;
+    params.optimization.headless = true;
+    params.optimization.mask_mode = MaskMode::Ignore;
+    params.optimization.mask_threshold = 0.5f;
+    params.dataset.resize_factor = -1;
+    params.dataset.max_width = 0;
+    params.dataset.output_path = tmp.path();
+    const auto config = lfs::training::metrics_mask_config_from(params);
+    Tensor gt;
+
+    auto evaluated = make_camera(image_path, mask_path, size, size);
+    auto loaded_directly = make_camera(image_path, mask_path, size, size);
+    auto cached_before = make_camera(image_path, mask_path, size, size);
+    const auto right_half = mask_bytes(load_eval_mask(loaded_directly.get(), gt, false, config));
+    ASSERT_TRUE(cached_before
+                    ->load_and_get_mask(config.resize_factor, config.max_width, config.invert_masks,
+                                        config.mask_threshold, true, config.apply_undistortion)
+                    .is_valid());
+    auto dataset = std::make_shared<lfs::training::CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{evaluated, cached_before}, lfs::training::DatasetConfig{},
+        lfs::training::CameraDataset::Split::ALL);
+    MetricsEvaluator evaluator(params);
+    evaluator.set_appearance([&](const Tensor&, const Camera&) { return predicted; });
+    ASSERT_TRUE(evaluator.evaluate(1, splat, dataset, background).valid);
+
+    write_gray_png(mask_path, keep_all, size, size);
+    lfs::io::CacheLoader::getInstance().clear_cpu_cache();
+    const auto everything = mask_bytes(load_eval_mask(make_camera(image_path, mask_path, size, size).get(), gt, false,
+                                                      config));
+    ASSERT_NE(everything, right_half);
+    EXPECT_EQ(mask_bytes(load_eval_mask(evaluated.get(), gt, false, config)), everything)
+        << "the evaluation kept the mask it loaded instead of loading the file again";
+    EXPECT_EQ(mask_bytes(load_eval_mask(loaded_directly.get(), gt, false, config)), everything)
+        << "load_eval_mask kept the mask it loaded instead of loading the file again";
+    EXPECT_EQ(mask_bytes(load_eval_mask(cached_before.get(), gt, false, config)), right_half)
+        << "a mask cached before the evaluation stays";
+}
+
 TEST(MetricsEvalMask, MovedCameraPreservesMaskCacheProcessingKey) {
     if (!cuda_available())
         GTEST_SKIP() << "CUDA not available";

@@ -31,6 +31,7 @@
 #include "io/exporter.hpp"
 #include "io/video/video_export_options.hpp"
 #include "mcp/mcp_http_server.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "py_command.hpp"
@@ -57,6 +58,7 @@
 #include "visualizer/gui/gizmo_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
+#include "visualizer/gui_capabilities.hpp"
 #include "visualizer/input/sdl_coordinate_utils.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_history.hpp"
@@ -70,6 +72,7 @@
 #include "visualizer/tools/unified_tool_registry.hpp"
 #include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include "vr/openxr_runtimes.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core/Core.h>
@@ -131,6 +134,7 @@ namespace lfs::python {
             event.type = vis::op::ModalEvent::Type::NONE;
             return vis::op::operators().dispatchModalEvent(event);
         }
+
     } // namespace
 
     using lfs::training::CommandCenter;
@@ -172,6 +176,16 @@ namespace lfs::python {
                     return viewer->postWork(std::move(work));
                 },
                 std::forward<F>(fn), [] {});
+        }
+
+        std::optional<vis::op::OperatorResult> dispatchModelAlignmentUiAction(vis::PointPickState::UiAction action) {
+            return invoke_on_viewer([action]() -> std::optional<vis::op::OperatorResult> {
+                auto* alignment = vis::op::ModelAlignmentOperator::active();
+                if (!alignment)
+                    return std::nullopt;
+                return dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(), action);
+            },
+                                    std::nullopt);
         }
 
         std::string get_class_id(nb::object cls) {
@@ -3448,6 +3462,14 @@ namespace lfs::python {
             "title is accepted for compatibility and currently ignored.");
 
         m.def(
+            "open_file_dialog",
+            [](const std::string& start_dir) {
+                const auto path = vis::gui::OpenFileDialog(core::utf8_to_path(start_dir));
+                return path.empty() ? std::string{} : core::path_to_utf8(path);
+            },
+            nb::arg("start_dir") = "", "Open a native file picker. Returns an empty string on cancellation.");
+
+        m.def(
             "open_project_file_dialog",
             [](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
@@ -4240,6 +4262,23 @@ namespace lfs::python {
             nb::arg("id"), "Set the active tool via C++ event");
 
         m.def(
+            "activate_crop_tool", [](const std::string& role) -> bool {
+                if (role != "roi" && role != "crop")
+                    return false;
+                return invoke_on_viewer([role] {
+                    const std::string id = "builtin." + role;
+                    auto& registry = vis::UnifiedToolRegistry::instance();
+                    auto* gui = get_gui_manager();
+                    if (!gui || !registry.poll(id) || !gui->gizmo().activateCropTool(id))
+                        return false;
+                    markProjectSessionChapterCommitted("VIEW");
+                    return true;
+                },
+                                        false);
+            },
+            nb::arg("role"), "Activate the pre-training roi or crop tool and select its volume, creating a box when there is none");
+
+        m.def(
             "set_active_operator",
             [](const std::string& id, const std::string& gizmo_type) {
                 invoke_on_viewer([id, gizmo_type] {
@@ -4605,6 +4644,36 @@ namespace lfs::python {
             "Apply the active crop tool primitive through the node-backed crop command path");
 
         m.def(
+            "set_crop_polygon_outline", [](const std::string& uuid, const std::vector<std::array<float, 2>>& points) {
+                const auto parsed = core::Uuid::from_string(uuid);
+                if (!parsed)
+                    return false;
+                return invoke_on_viewer([uuid = *parsed, points] {
+                    auto* manager = get_scene_manager();
+                    const auto* node = manager ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+                    if (!node || !node->crop_polygon)
+                        return false;
+                    // Same availability as the crop tool: no edits while locked, tools are disabled or a
+                    // modal runs, and the retained training ROI stays fixed while training is active.
+                    auto& scene = manager->getScene();
+                    const auto* editor = vis::services().editorOrNull();
+                    const auto* trainer = vis::services().trainerOrNull();
+                    if (scene.isNodeEffectivelyLocked(node->id) || (editor && editor->isToolsDisabled()) ||
+                        vis::op::operators().hasModalOperator() ||
+                        (vis::isTrainingRoi(scene, *node) && trainer && trainer->isTrainingActive()))
+                        return false;
+                    std::vector<glm::vec2> vertices;
+                    vertices.reserve(points.size());
+                    for (const auto& p : points)
+                        vertices.emplace_back(p[0], p[1]);
+                    return static_cast<bool>(vis::cap::setCropPolygonOutline(
+                        *manager, get_rendering_manager(), node->id, std::move(vertices)));
+                },
+                                        false);
+            },
+            nb::arg("uuid"), nb::arg("vertices"), "Update a crop polygon outline in one undo step");
+
+        m.def(
             "start_crop_polygon",
             []() {
                 if (auto* const gui = lfs::python::get_gui_manager()) {
@@ -4612,6 +4681,63 @@ namespace lfs::python {
                 }
             },
             "Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane");
+
+        nb::enum_<vis::op::ModelAlignmentDisplayMode>(m, "ModelAlignmentDisplayMode")
+            .value("SEPARATE", vis::op::ModelAlignmentDisplayMode::Separate)
+            .value("OVERLAY_LEFT", vis::op::ModelAlignmentDisplayMode::OverlayLeft)
+            .value("OVERLAY_RIGHT", vis::op::ModelAlignmentDisplayMode::OverlayRight)
+            .value("WIPE", vis::op::ModelAlignmentDisplayMode::Wipe);
+        nb::class_<vis::op::ModelAlignmentState>(m, "ModelAlignmentState")
+            .def_ro("active", &vis::op::ModelAlignmentState::active)
+            .def_ro("preview", &vis::op::ModelAlignmentState::preview)
+            .def_ro("can_apply", &vis::op::ModelAlignmentState::can_apply)
+            .def_ro("linked", &vis::op::ModelAlignmentState::linked)
+            .def_ro("display_mode", &vis::op::ModelAlignmentState::display_mode)
+            .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
+            .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
+            .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
+        m.def("get_model_alignment_state", [] {
+            if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment)) return vis::op::ModelAlignmentState{};
+            return invoke_on_viewer([] {
+                const auto* alignment = vis::op::ModelAlignmentOperator::active();
+                return alignment ? alignment->state() : vis::op::ModelAlignmentState{};
+            }, vis::op::ModelAlignmentState{}); }, "Current model alignment controls with named fields");
+        m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
+                                                     auto* alignment = vis::op::ModelAlignmentOperator::active();
+                                                     const auto* scene = vis::services().sceneOrNull();
+                                                     if (alignment && scene && alignment->state().can_swap_roles)
+                                                         alignment->swapRoles(scene->getScene());
+                                                 }); }, "Swap reference and moving model before picking points");
+        m.def("set_model_alignment_display", [](vis::op::ModelAlignmentDisplayMode mode) { invoke_on_viewer([mode] {
+                                                                                               if (auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                                                                   alignment->setDisplayMode(mode);
+                                                                                               }
+                                                                                           }); }, nb::arg("mode"), "Choose separate views, an overlay in either panel, or a shared-camera wipe");
+        m.def("set_model_alignment_camera_link", [](bool linked) { invoke_on_viewer([linked] {
+                                                                       if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && alignment->state().linked != linked)
+                                                                           alignment->toggleCameraLink();
+                                                                   }); }, nb::arg("linked"), "Link or unlink navigation in the alignment preview");
+        m.def("cancel_model_alignment", [] { invoke_on_viewer([] {
+                                                 if (vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                     vis::op::operators().cancelModalOperator();
+                                             }); }, "Cancel model alignment and restore the previous views");
+        m.def("undo_model_alignment", [] { invoke_on_viewer([] {
+                                               if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                   return;
+                                               vis::op::ModalEvent event{};
+                                               event.type = vis::op::ModalEvent::Type::ACTION;
+                                               event.data = vis::op::ActionEvent{vis::input::Action::UNDO, 0, {0, 0}};
+                                               (void)vis::op::operators().dispatchModalEvent(event);
+                                           }); }, "Undo the last point edit or exit alignment preview");
+        m.def("delete_model_alignment_pair", [] { invoke_on_viewer([] {
+                                                      if (auto* alignment = vis::op::ModelAlignmentOperator::active())
+                                                          (void)dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(),
+                                                                                          vis::PointPickState::UiAction::DeleteSelected);
+                                                  }); }, "Delete the selected matching point pair");
+
+        m.def("apply_model_alignment", [] { return dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Apply) == vis::op::OperatorResult::FINISHED; }, "Apply the matching-point alignment and end the session");
+        m.def("clear_model_alignment_points", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Clear); }, "Clear matching points while keeping them available to Undo");
+        m.def("toggle_model_alignment_preview", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::TogglePreview); }, "Switch between picking matching points and previewing model alignment");
 
         m.def(
             "can_apply_align",
@@ -6016,7 +6142,7 @@ namespace lfs::python {
                         modes.push_back(gamepad_binding_contexts[m]);
                 catalog["actions"].push_back({{"id", gamepad_actions[a]}, {"continuous", continuousAction(a)}, {"modes", modes}});
             }
-            for (int c = -1; c < SDL_GAMEPAD_AXIS_COUNT + SDL_GAMEPAD_BUTTON_COUNT; ++c)
+            for (int c = -1; c < static_cast<int>(SDL_GAMEPAD_AXIS_COUNT) + static_cast<int>(SDL_GAMEPAD_BUTTON_COUNT); ++c)
                 catalog["controls"].push_back({{"id", controlName(c)}, {"axis", c >= 0 && c < SDL_GAMEPAD_AXIS_COUNT}, {"signed", c >= 0 && c < SDL_GAMEPAD_AXIS_LEFT_TRIGGER}, {"index", c < SDL_GAMEPAD_AXIS_COUNT ? c : c - SDL_GAMEPAD_AXIS_COUNT}});
             return catalog.dump();
         });
@@ -6451,6 +6577,9 @@ namespace lfs::python {
                 return path;
             },
             "Return the MCP per-session log directory");
+
+        m.def("open_preferences", &vis::gui::openPreferencesPanel,
+              nb::arg("section") = "", "Open Preferences at the requested section");
 
         m.def(
             "take_preferences_section_request",

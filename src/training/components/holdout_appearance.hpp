@@ -3,15 +3,19 @@
 #pragma once
 
 #include "core/camera.hpp"
+#include "core/exif.hpp"
 #include <algorithm>
-#include <cstddef>
+#include <cmath>
+#include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace lfs::training {
     struct HoldoutAppearanceFrame {
         const lfs::core::Camera* camera;
         bool training;
+        lfs::core::PhotoExif exif{};
     };
 
     struct HoldoutAppearanceSelection {
@@ -19,33 +23,124 @@ namespace lfs::training {
         int right_uid;
         int camera_id;
         float fraction;
+        std::optional<double> exif_difference;
+    };
+
+    class HoldoutAppearanceIndex {
+    public:
+        explicit HoldoutAppearanceIndex(const std::vector<HoldoutAppearanceFrame>& capture) {
+            using namespace std::chrono;
+            std::map<std::pair<int, local_days>, Group> days;
+            std::map<std::pair<int, std::filesystem::path>, Group> folders;
+            for (const auto& frame : capture) {
+                const int id = frame.camera->camera_id();
+                if (frame.exif.capture_time)
+                    days[{id, floor<std::chrono::days>(*frame.exif.capture_time)}].push_back(&frame);
+                // The positions of all frames contribute to filename-based interpolation.
+                folders[{id, frame.camera->image_path().parent_path().lexically_normal()}].push_back(&frame);
+            }
+            for (auto& [_, group] : days)
+                index_group(group, true);
+            for (auto& [_, group] : folders)
+                index_group(group, false);
+        }
+
+        [[nodiscard]] std::optional<HoldoutAppearanceSelection> lookup(int uid) const {
+            const auto it = selections_.find(uid);
+            if (it == selections_.end())
+                return std::nullopt;
+            return it->second;
+        }
+
+    private:
+        using Group = std::vector<const HoldoutAppearanceFrame*>;
+        std::unordered_map<int, HoldoutAppearanceSelection> selections_;
+
+        void index_group(Group& group, bool timed) {
+            std::sort(group.begin(), group.end(), [timed](const auto* a, const auto* b) {
+                if (timed && a->exif.capture_time != b->exif.capture_time)
+                    return a->exif.capture_time < b->exif.capture_time;
+                if (a->camera->image_name() != b->camera->image_name())
+                    return a->camera->image_name() < b->camera->image_name();
+                return a->camera->uid() < b->camera->uid();
+            });
+            const auto end = group.size();
+            size_t left = end;
+            size_t right = 0;
+            for (size_t i = 0; i < end; ++i) {
+                const auto& query = *group[i];
+                if (query.training) {
+                    left = i;
+                    continue;
+                }
+                if (timed != query.exif.capture_time.has_value())
+                    continue;
+                if (right <= i) {
+                    right = i + 1;
+                    while (right < end && !group[right]->training)
+                        ++right;
+                }
+                if (left == end && right == end)
+                    continue;
+                auto a = left == end ? right : left;
+                auto b = right == end ? left : right;
+                float fraction = 0.0f;
+                if (a != b && timed) {
+                    const auto time = *query.exif.capture_time;
+                    const auto ta = *group[a]->exif.capture_time, tb = *group[b]->exif.capture_time;
+                    if (time == ta)
+                        b = a;
+                    else if (time == tb)
+                        a = b;
+                    else
+                        fraction = static_cast<float>((time - ta).count()) / static_cast<float>((tb - ta).count());
+                } else if (a != b) {
+                    fraction = static_cast<float>(i - a) / static_cast<float>(b - a);
+                }
+                const auto& before = *group[a];
+                const auto& after = *group[b];
+                std::optional<double> difference;
+                if (query.exif.complete_exposure && before.exif.complete_exposure && after.exif.complete_exposure)
+                    difference = *query.exif.exposure_ev - std::lerp(*before.exif.exposure_ev, *after.exif.exposure_ev,
+                                                                     static_cast<double>(fraction));
+                selections_.emplace(query.camera->uid(), HoldoutAppearanceSelection{
+                                                             before.camera->uid(), after.camera->uid(), query.camera->camera_id(), fraction, difference});
+            }
+        }
     };
 
     inline std::optional<HoldoutAppearanceSelection> select_holdout_appearance(
-        std::vector<HoldoutAppearanceFrame> capture, const lfs::core::Camera& query) {
-        std::sort(capture.begin(), capture.end(), [](const auto& a, const auto& b) {
-            return a.camera->image_name() < b.camera->image_name();
-        });
-        const auto position = std::lower_bound(capture.begin(), capture.end(), query.image_name(),
-                                               [](const auto& frame, const auto& name) { return frame.camera->image_name() < name; });
-        if (position == capture.end() || position->camera->image_name() != query.image_name() || position->training)
-            return std::nullopt;
-        const auto index = position - capture.begin();
-        auto left = index - 1;
-        auto right = index + 1;
-        const auto size = static_cast<std::ptrdiff_t>(capture.size());
-        while (left >= 0 && !capture[left].training)
-            --left;
-        while (right < size && !capture[right].training)
-            ++right;
-        if (left < 0 && right == size)
-            return std::nullopt;
-        if (left < 0)
-            left = right;
-        if (right == size)
-            right = left;
-        const float fraction = left == right ? 0.0f : static_cast<float>(index - left) / static_cast<float>(right - left);
-        const auto nearest = index - left <= right - index ? left : right;
-        return HoldoutAppearanceSelection{capture[left].camera->uid(), capture[right].camera->uid(), capture[nearest].camera->camera_id(), fraction};
+        const std::vector<HoldoutAppearanceFrame>& capture, const lfs::core::Camera& query) {
+        return HoldoutAppearanceIndex(capture).lookup(query.uid());
     }
+
+    // Regression of learned training exposures on complete EXIF exposure values.
+    struct ExposureFit {
+        int count = 0;
+        double mean_exif = 0, mean_learned = 0, exif_variance = 0, learned_variance = 0, covariance = 0;
+
+        void add(double exif, double learned) {
+            if (!std::isfinite(exif) || !std::isfinite(learned))
+                return;
+            ++count;
+            const double dx = exif - mean_exif, dy = learned - mean_learned;
+            mean_exif += dx / count;
+            mean_learned += dy / count;
+            exif_variance += dx * (exif - mean_exif);
+            learned_variance += dy * (learned - mean_learned);
+            covariance += dx * (learned - mean_learned);
+        }
+
+        [[nodiscard]] std::optional<double> slope() const {
+            if (count < 3 || exif_variance <= 1e-10)
+                return std::nullopt;
+            return covariance / exif_variance;
+        }
+
+        [[nodiscard]] std::optional<double> r_squared() const {
+            if (!slope() || learned_variance <= 1e-10)
+                return std::nullopt;
+            return std::clamp(covariance * covariance / (exif_variance * learned_variance), 0., 1.);
+        }
+    };
 } // namespace lfs::training

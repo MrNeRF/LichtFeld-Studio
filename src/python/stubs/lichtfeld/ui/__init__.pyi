@@ -426,6 +426,16 @@ def get_panel_names(space: PanelSpace = PanelSpace.FLOATING) -> list[str]:
 def set_panel_enabled(panel_id: str, enabled: bool) -> None:
     """Enable or disable a panel by id"""
 
+def get_panel_always_on_top(panel_id: str) -> bool | None:
+    """
+    Get the session pin choice, or None if the panel has no desktop window or pinning is unavailable.
+    """
+
+def set_panel_always_on_top(panel_id: str, enabled: bool) -> bool:
+    """
+    Pin a desktop panel above other windows for this session. Return whether the change succeeded.
+    """
+
 def save_startup_sidebar() -> bool:
     """
     Save the right sidebar as a startup default; saved .licht workspaces take precedence.
@@ -468,6 +478,12 @@ def get_bottom_dock_active_tab() -> str:
 
 def set_bottom_dock_active_tab(panel_id: str) -> None:
     """Set the active bottom-dock panel id"""
+
+def is_bottom_dock_collapsed() -> bool:
+    """Return whether the bottom dock is collapsed."""
+
+def activate_bottom_dock_tab(panel_id: str) -> None:
+    """Activate a bottom-dock panel and reopen the dock if it is collapsed."""
 
 def set_main_panel_active_tab(panel_id: str) -> None:
     """Activate a main panel tab by panel id"""
@@ -1961,6 +1977,9 @@ def open_folder_dialog(title: str = 'Select Folder', start_dir: str = '') -> str
     Open a folder selection dialog. Returns empty string if cancelled. title is accepted for compatibility and currently ignored.
     """
 
+def open_file_dialog(start_dir: str = '') -> str:
+    """Open a native file picker. Returns an empty string on cancellation."""
+
 def open_project_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a LichtFeld project (.licht). Returns empty string if cancelled.
@@ -2266,6 +2285,11 @@ def is_tool_available(id: str) -> bool:
 def set_active_tool(id: str) -> None:
     """Set the active tool via C++ event"""
 
+def activate_crop_tool(role: str) -> bool:
+    """
+    Activate the pre-training roi or crop tool and select its volume, creating a box when there is none
+    """
+
 def set_active_operator(id: str, gizmo_type: str = '') -> None:
     """Set active operator with optional gizmo type"""
 
@@ -2375,10 +2399,79 @@ def apply_crop_tool() -> None:
     Apply the active crop tool primitive through the node-backed crop command path
     """
 
+def set_crop_polygon_outline(uuid: str, vertices: Sequence[Sequence[float]]) -> bool:
+    """Update a crop polygon outline in one undo step"""
+
 def start_crop_polygon() -> None:
     """
     Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane
     """
+
+class ModelAlignmentDisplayMode(enum.Enum):
+    SEPARATE = 0
+
+    OVERLAY_LEFT = 1
+
+    OVERLAY_RIGHT = 2
+
+    WIPE = 3
+
+class ModelAlignmentState:
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def preview(self) -> bool: ...
+
+    @property
+    def can_apply(self) -> bool: ...
+
+    @property
+    def linked(self) -> bool: ...
+
+    @property
+    def display_mode(self) -> ModelAlignmentDisplayMode: ...
+
+    @property
+    def can_swap_roles(self) -> bool: ...
+
+    @property
+    def can_delete_pair(self) -> bool: ...
+
+    @property
+    def can_undo(self) -> bool: ...
+
+def get_model_alignment_state() -> ModelAlignmentState:
+    """Current model alignment controls with named fields"""
+
+def swap_model_alignment_roles() -> None:
+    """Swap reference and moving model before picking points"""
+
+def set_model_alignment_display(mode: ModelAlignmentDisplayMode) -> None:
+    """
+    Choose separate views, an overlay in either panel, or a shared-camera wipe
+    """
+
+def set_model_alignment_camera_link(linked: bool) -> None:
+    """Link or unlink navigation in the alignment preview"""
+
+def cancel_model_alignment() -> None:
+    """Cancel model alignment and restore the previous views"""
+
+def undo_model_alignment() -> None:
+    """Undo the last point edit or exit alignment preview"""
+
+def delete_model_alignment_pair() -> None:
+    """Delete the selected matching point pair"""
+
+def apply_model_alignment() -> bool:
+    """Apply the matching-point alignment and end the session"""
+
+def clear_model_alignment_points() -> None:
+    """Clear matching points while keeping them available to Undo"""
+
+def toggle_model_alignment_preview() -> None:
+    """Switch between picking matching points and previewing model alignment"""
 
 def can_apply_align() -> bool:
     """True when the align tool has 3 non-degenerate points ready to apply"""
@@ -3148,6 +3241,9 @@ def get_mcp_status() -> dict:
 
 def get_mcp_log_directory() -> str:
     """Return the MCP per-session log directory"""
+
+def open_preferences(section: str = '') -> None:
+    """Open Preferences at the requested section"""
 
 def take_preferences_section_request() -> str:
     """Consume a requested Preferences section name"""

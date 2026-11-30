@@ -7,8 +7,21 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <iterator>
 
 namespace lfs::training {
+
+    namespace {
+        // Moves the entries that match out of `entries`, each part keeping its order.
+        template <typename Entries, typename Matches>
+        Entries take_matching(Entries& entries, Matches matches) {
+            const auto first = std::stable_partition(entries.begin(), entries.end(),
+                                                     [&](const auto& entry) { return !matches(entry); });
+            Entries taken(std::make_move_iterator(first), std::make_move_iterator(entries.end()));
+            entries.erase(first, entries.end());
+            return taken;
+        }
+    } // namespace
 
     ControlBoundary& ControlBoundary::instance() {
         static ControlBoundary boundary;
@@ -54,31 +67,26 @@ namespace lfs::training {
     }
 
     void ControlBoundary::notify(ControlHook hook, const HookContext& ctx) {
-        std::vector<Registration> local;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = callbacks_.find(hook);
-            if (it != callbacks_.end()) {
-                local = it->second;
-            }
-        }
-
-        if (local.empty()) {
+        if (lfs::event::DetachedScope::active())
+            return;
+        // One lock, and no copy of a callback outside the queue: an unregister cannot slip in
+        // between, and no callback, which may own a Python object, is dropped on the thread
+        // that raised the hook, such as a project writer.
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = callbacks_.find(hook);
+        if (it == callbacks_.end()) {
             return;
         }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending_callbacks_.reserve(pending_callbacks_.size() + local.size());
-            for (const auto& reg : local) {
-                if (reg.cb) {
-                    pending_callbacks_.push_back(PendingCallback{reg.id, reg.cb, ctx});
-                }
+        for (const auto& reg : it->second) {
+            if (reg.cb) {
+                pending_callbacks_.push_back(PendingCallback{hook, reg.id, reg.cb, ctx});
             }
         }
     }
 
     void ControlBoundary::drain_callbacks() {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<PendingCallback> local;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -95,6 +103,37 @@ namespace lfs::training {
                 spdlog::error("Hook callback threw");
             }
         }
+    }
+
+    void ControlBoundary::drain_callbacks(const std::initializer_list<ControlHook> hooks) {
+        if (lfs::event::DetachedScope::active())
+            return;
+        std::vector<PendingCallback> due;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            due = take_matching(pending_callbacks_, [hooks](const PendingCallback& pending) {
+                return std::ranges::find(hooks, pending.hook) != hooks.end();
+            });
+        }
+
+        for (const auto& pending : due) {
+            try {
+                pending.cb(pending.ctx);
+            } catch (...) {
+                spdlog::error("Hook callback threw");
+            }
+        }
+    }
+
+    void ControlBoundary::discard_callbacks(const Trainer* const trainer) {
+        std::vector<PendingCallback> discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            discarded = take_matching(pending_callbacks_, [trainer](const PendingCallback& pending) {
+                return pending.ctx.trainer == trainer;
+            });
+        }
+        // Dropped here, with the lock let go: dropping a Python callback takes the GIL.
     }
 
     void ControlBoundary::clear_all() {

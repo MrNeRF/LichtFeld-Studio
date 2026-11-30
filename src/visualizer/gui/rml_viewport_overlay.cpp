@@ -58,8 +58,7 @@ namespace lfs::vis::gui {
                    element->GetId() != "dm-root" &&
                    element->GetId() != "viewport-content" &&
                    !element->IsClassSet("viewport-split-divider") &&
-                   !element->IsClassSet("comparison-name") &&
-                   !element->IsClassSet("left-dock-resize-indicator");
+                   !element->IsClassSet("comparison-name");
         }
 
         [[nodiscard]] bool isViewportOverlayHoverRoot(const Rml::Element* const element) {
@@ -155,7 +154,6 @@ namespace lfs::vis::gui {
         append(RenderReason::PointerDrag, "pointer_drag");
         append(RenderReason::Keyboard, "keyboard");
         append(RenderReason::LodStats, "lod_stats");
-        append(RenderReason::LeftDockResize, "left_dock_resize");
         append(RenderReason::ProjectDrag, "project_drag");
         append(RenderReason::ThemePresentation, "theme_presentation");
         return sources.empty() ? "unknown" : sources;
@@ -275,7 +273,6 @@ namespace lfs::vis::gui {
             document_->Show();
             applyGTMetricsOverlay();
             applySplitDividerOverlay();
-            applyLeftDockResizeIndicator();
             applyLodStatsOverlay();
             applyProjectDragOverlay();
             applySideDocks();
@@ -398,7 +395,8 @@ namespace lfs::vis::gui {
 
     void RmlViewportOverlay::SideDockListener::ProcessEvent(Rml::Event& event) {
         auto* target = event.GetTargetElement();
-        while (target && target->GetId() != "left-side-dock-toggle" && target->GetId() != "right-side-dock-toggle")
+        while (target && target->GetId() != "left-side-dock-toggle" && target->GetId() != "right-side-dock-toggle" &&
+               target->GetId() != "bottom-dock-toggle")
             target = target->GetParentNode();
         if (!target)
             return;
@@ -408,19 +406,26 @@ namespace lfs::vis::gui {
                 (key != Rml::Input::KI_RETURN && key != Rml::Input::KI_SPACE))
                 return;
         }
-        lfs::core::events::ui::ToggleSideDock{.side = target->GetId() == "right-side-dock-toggle" ? lfs::core::SideDock::Right : lfs::core::SideDock::Left}.emit();
+        const auto side = target->GetId() == "bottom-dock-toggle"       ? lfs::core::SideDock::Bottom
+                          : target->GetId() == "right-side-dock-toggle" ? lfs::core::SideDock::Right
+                                                                        : lfs::core::SideDock::Left;
+        lfs::core::events::ui::ToggleSideDock{.side = side}.emit();
         event.StopPropagation();
     }
 
     void RmlViewportOverlay::setSideDocks(const bool left_visible, const bool left_collapsed,
-                                          const bool right_visible, const bool right_collapsed) {
+                                          const bool right_visible, const bool right_collapsed,
+                                          const bool bottom_visible, const bool bottom_collapsed) {
         if (left_dock_available_ == left_visible && left_dock_collapsed_ == left_collapsed &&
-            right_dock_available_ == right_visible && right_dock_collapsed_ == right_collapsed)
+            right_dock_available_ == right_visible && right_dock_collapsed_ == right_collapsed &&
+            bottom_dock_available_ == bottom_visible && bottom_dock_collapsed_ == bottom_collapsed)
             return;
         left_dock_available_ = left_visible;
         left_dock_collapsed_ = left_collapsed;
         right_dock_available_ = right_visible;
         right_dock_collapsed_ = right_collapsed;
+        bottom_dock_available_ = bottom_visible;
+        bottom_dock_collapsed_ = bottom_collapsed;
         applySideDocks();
         markRenderNeeded(RenderReason::ToolbarLayout);
     }
@@ -437,6 +442,7 @@ namespace lfs::vis::gui {
         };
         apply("left-side-dock-toggle", left_dock_available_, left_dock_collapsed_);
         apply("right-side-dock-toggle", right_dock_available_, right_dock_collapsed_);
+        apply("bottom-dock-toggle", bottom_dock_available_, bottom_dock_collapsed_);
     }
 
     void RmlViewportOverlay::setToolbarPanels(const float primary_x,
@@ -488,22 +494,6 @@ namespace lfs::vis::gui {
         split_divider_overlay_ = state;
         applySplitDividerOverlay();
         markRenderNeeded(RenderReason::SplitDivider);
-    }
-
-    void RmlViewportOverlay::setLeftDockResizeIndicator(
-        const bool visible, const bool active, const float thickness) {
-        const float clamped_thickness = std::max(thickness, 0.0f);
-        if (left_dock_resize_visible_ == visible &&
-            left_dock_resize_active_ == active &&
-            std::abs(left_dock_resize_thickness_ - clamped_thickness) <= 0.5f) {
-            return;
-        }
-
-        left_dock_resize_visible_ = visible;
-        left_dock_resize_active_ = active;
-        left_dock_resize_thickness_ = clamped_thickness;
-        applyLeftDockResizeIndicator();
-        markRenderNeeded(RenderReason::LeftDockResize);
     }
 
     void RmlViewportOverlay::setGTMetricsOverlay(GTMetricsOverlayState state) {
@@ -985,7 +975,6 @@ namespace lfs::vis::gui {
         }
         if (auto* const border = document_->GetElementById("left-frame-border"))
             border->SetProperty("left", std::format("{:.1f}px", viewport_content_offset_));
-        applyLeftDockResizeIndicator();
         applySplitDividerOverlay();
         applyProjectDragOverlay();
         viewport_content_offset_dirty_ = false;
@@ -1015,14 +1004,15 @@ namespace lfs::vis::gui {
         if (auto* const overlay = document_->GetElementById("split-divider-overlay")) {
             overlay->SetClass("hidden", !split_divider_overlay_.visible);
             overlay->SetProperty("left", std::format("{:.1f}px", split_divider_overlay_.x - viewport_content_offset_));
-            overlay->SetProperty("top", std::format("{:.1f}px", split_divider_overlay_.y));
+            overlay->SetProperty("top", std::format("{:.1f}px", split_divider_overlay_.y + split_divider_toolbar_clearance_));
             overlay->SetProperty("width", std::format("{:.1f}px", std::max(split_divider_overlay_.width, 0.0f)));
-            overlay->SetProperty("height", std::format("{:.1f}px", std::max(split_divider_overlay_.height, 0.0f)));
+            overlay->SetProperty("height", std::format("{:.1f}px",
+                                                       std::max(split_divider_overlay_.height - split_divider_toolbar_clearance_, 0.0f)));
             markRenderNeeded(RenderReason::SplitDivider);
         }
         const auto apply_name = [&](const char* id, const std::string& name, float right) {
             if (auto* element = document_->GetElementById(id)) {
-                element->SetClass("hidden", !split_divider_overlay_.visible || name.empty());
+                element->SetClass("hidden", name.empty());
                 element->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
                 element->SetProperty("right", std::format("{:.1f}px", vp_size_.x - right));
                 element->SetProperty("bottom", std::format("{:.1f}px", vp_size_.y - split_divider_overlay_.name_bottom));
@@ -1033,21 +1023,34 @@ namespace lfs::vis::gui {
         apply_name("comparison-name-right", split_divider_overlay_.right_name, split_divider_overlay_.right_name_right);
     }
 
-    void RmlViewportOverlay::applyLeftDockResizeIndicator() {
-        if (!document_)
-            return;
+    bool RmlViewportOverlay::updateSplitDividerToolbarClearance() {
+        if (!document_ || !split_divider_overlay_.visible)
+            return false;
+        auto* divider = document_->GetElementById("split-divider-overlay");
+        if (!divider)
+            return false;
 
-        if (auto* const indicator =
-                document_->GetElementById("left-dock-resize-indicator")) {
-            indicator->SetClass("hidden", !left_dock_resize_visible_);
-            indicator->SetClass("active", left_dock_resize_active_);
-            indicator->SetProperty(
-                "left",
-                std::format("{:.1f}px", viewport_content_offset_ - left_dock_resize_thickness_));
-            indicator->SetProperty(
-                "width",
-                std::format("{:.1f}px", left_dock_resize_thickness_));
+        const auto divider_offset = divider->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const float top = divider_offset.y - split_divider_toolbar_clearance_;
+        float clearance = 0.0f;
+        for (const auto* id : {"primary-align-toolbar", "primary-scale-distance-toolbar",
+                               "secondary-align-toolbar", "secondary-scale-distance-toolbar"}) {
+            auto* toolbar = document_->GetElementById(id);
+            if (!toolbar || !toolbar->IsVisible(true))
+                continue;
+            const auto offset = toolbar->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = toolbar->GetBox().GetSize(Rml::BoxArea::Border);
+            if (offset.x < divider_offset.x + split_divider_overlay_.width &&
+                offset.x + size.x > divider_offset.x) {
+                clearance = std::max(clearance, offset.y + size.y - top);
+            }
         }
+
+        if (std::abs(clearance - split_divider_toolbar_clearance_) < 0.5f)
+            return false;
+        split_divider_toolbar_clearance_ = clearance;
+        applySplitDividerOverlay();
+        return true;
     }
 
     void RmlViewportOverlay::applyGTMetricsOverlay() {
@@ -1474,7 +1477,6 @@ namespace lfs::vis::gui {
         updateViewportContentOffset();
         applyGTMetricsOverlay();
         applySplitDividerOverlay();
-        applyLeftDockResizeIndicator();
         applyLodStatsOverlay();
         applyProjectDragOverlay();
         applySideDocks();
@@ -1822,6 +1824,68 @@ namespace lfs::vis::gui {
                 if (updateViewportOverlayPanelLayout())
                     rml_context_->Update();
             }
+            if (auto* bar = document_->GetElementById("primary-align-toolbar")) {
+                auto* row = bar->GetParentNode();
+                const float dpi = rml_context_->GetDensityIndependentPixelRatio();
+                const bool model_alignment = row->IsClassSet("model-align-active") && bar->IsVisible(true);
+                float bar_width = 0.0f;
+                bool bar_size_changed = false;
+                if (model_alignment) {
+                    const auto& box = bar->GetBox();
+                    bar_width = box.GetSize(Rml::BoxArea::Border).x - box.GetSize(Rml::BoxArea::Content).x;
+                    for (int i = 0; i < bar->GetNumChildren(); ++i) {
+                        auto* child = bar->GetChild(i);
+                        if (child->IsVisible(true))
+                            bar_width += child->GetBox().GetSize(Rml::BoxArea::Margin).x;
+                    }
+                    if (std::abs(box.GetSize(Rml::BoxArea::Border).x - bar_width) > 0.5f) {
+                        bar->SetProperty("width", std::format("{:.1f}px", bar_width));
+                        bar_size_changed = true;
+                    }
+                } else {
+                    bar->RemoveProperty("width");
+                }
+                auto* primary_controls = document_->GetElementById("primary-viewport-gizmo-controls");
+                const float left = row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+                const float margin = 8.0f * dpi;
+                float lane_width = primary_toolbar_width_;
+                if (primary_controls && primary_controls->IsVisible(true))
+                    lane_width = primary_controls->GetAbsoluteOffset(Rml::BoxArea::Border).x - left;
+                const bool wide = bar_width + 2.0f * margin > lane_width;
+                if (model_alignment) {
+                    float top = 5.0f * dpi;
+                    float width = lane_width;
+                    if (wide) {
+                        width = show_secondary_toolbar_
+                                    ? secondary_toolbar_x_ + secondary_toolbar_width_ - primary_toolbar_x_
+                                    : primary_toolbar_width_;
+                        for (const auto* id : {"primary-viewport-gizmo-controls", "secondary-viewport-gizmo-controls"}) {
+                            if (auto* controls = document_->GetElementById(id); controls && controls->IsVisible(true)) {
+                                top = std::max(top, controls->GetAbsoluteOffset(Rml::BoxArea::Border).y -
+                                                        row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).y +
+                                                        controls->GetBox().GetSize(Rml::BoxArea::Border).y + 5.0f * dpi);
+                            }
+                        }
+                    }
+                    const float current_top = row->GetAbsoluteOffset(Rml::BoxArea::Border).y -
+                                              row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+                    if (bar_size_changed || !row->IsClassSet("alignment-positioned") ||
+                        std::abs(row->GetBox().GetSize(Rml::BoxArea::Border).x - width) > 0.5f ||
+                        std::abs(current_top - top) > 0.5f) {
+                        row->SetClass("alignment-positioned", true);
+                        row->SetProperty("width", std::format("{:.1f}px", width));
+                        row->SetProperty("top", std::format("{:.1f}px", top));
+                        rml_context_->Update();
+                    }
+                } else if (row->IsClassSet("alignment-positioned")) {
+                    row->SetClass("alignment-positioned", false);
+                    row->RemoveProperty("width");
+                    row->RemoveProperty("top");
+                    rml_context_->Update();
+                }
+            }
+            if (updateSplitDividerToolbarClearance())
+                rml_context_->Update();
         }
 
         queueCachedVulkanContext(true);

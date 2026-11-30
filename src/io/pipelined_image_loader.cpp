@@ -2372,20 +2372,23 @@ namespace lfs::io {
                 degradation, lfs::core::ReportChannel::OwnerLog);
         }
 
+        // Counted before the image is handed out, so a consumer that has it reads it in the stats.
+        {
+            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+            ++stats_.total_images_loaded;
+            if (mask_has_value) {
+                ++stats_.masks_loaded;
+            }
+            if (depth_has_value) {
+                ++stats_.depths_loaded;
+            }
+            if (normal_has_value) {
+                ++stats_.normals_loaded;
+            }
+        }
+
         settle_completion(sequence_id, loader_generation,
                           lfs::Result<ReadyImage>(std::move(ready)), tally);
-
-        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-        ++stats_.total_images_loaded;
-        if (mask_has_value) {
-            ++stats_.masks_loaded;
-        }
-        if (depth_has_value) {
-            ++stats_.depths_loaded;
-        }
-        if (normal_has_value) {
-            ++stats_.normals_loaded;
-        }
     }
 
     void PipelinedImageLoader::try_complete_pair(

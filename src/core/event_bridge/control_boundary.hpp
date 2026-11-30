@@ -7,8 +7,12 @@
 #include "event_bridge.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
+#include <initializer_list>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -21,7 +25,31 @@ namespace lfs::training {
         IterationStart,
         PreOptimizerStep,
         PostStep,
-        TrainingEnd
+        TrainingEnd,
+        SaveStart,
+        SaveEnd
+    };
+
+    // What kind of save the trainer writes.
+    enum class SaveType { Save,
+                          Autosave,
+                          Standalone,
+                          Final,
+                          Stopped,
+                          Emergency };
+
+    // One project file the trainer writes, or refuses to. SaveStart fills snapshot_id, path
+    // and type; SaveEnd also how the write ended. Both carry the same snapshot_id, the one
+    // the save's checkpoint is stored under in the file.
+    struct SaveRecord {
+        std::string snapshot_id;
+        std::string path;
+        SaveType type = SaveType::Save;
+        bool ok = false;
+        std::string error;
+        std::uint64_t generation = 0;
+        std::uint64_t bytes = 0;
+        double seconds = 0.0;
     };
 
     struct ControlHookHash {
@@ -42,6 +70,8 @@ namespace lfs::training {
         bool is_refining = false;
         Trainer* trainer = nullptr;
         TrainingOutcome terminal_outcome = TrainingOutcome::Unspecified;
+        // SaveStart and SaveEnd only: the save, whose iteration is `iteration`.
+        std::shared_ptr<const SaveRecord> save;
     };
 
     class LFS_BRIDGE_API ControlBoundary {
@@ -54,6 +84,12 @@ namespace lfs::training {
         void unregister_callback(ControlHook hook, std::size_t handle);
         void notify(ControlHook hook, const HookContext& ctx);
         void drain_callbacks();
+        // Runs only the queued callbacks of these hooks, in the order they were queued, and
+        // leaves the rest queued: for hooks that must also run where no step drains the queue.
+        void drain_callbacks(std::initializer_list<ControlHook> hooks);
+        // Drops the queued callbacks raised for `trainer`, unrun: a trainer that goes away
+        // takes its queued hooks with it.
+        void discard_callbacks(const Trainer* trainer);
         void clear_all();
 
     private:
@@ -67,6 +103,7 @@ namespace lfs::training {
         };
 
         struct PendingCallback {
+            ControlHook hook;
             std::size_t registration_id;
             Callback cb;
             HookContext ctx;

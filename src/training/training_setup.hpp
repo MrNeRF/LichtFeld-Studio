@@ -14,6 +14,7 @@
 #include "io/project_recovery.hpp"
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,13 @@ namespace lfs::io::project {
 namespace lfs::training {
     class Trainer;
 
+    struct PreservedRoiIdentity {
+        lfs::core::Uuid uuid;
+        std::string name;
+        bool visible = true;
+        bool locked = false;
+    };
+
     /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
     /// is finished; the owner thread still has to replace the POINTCLOUD node.
     struct TrainingModelGraphInstall {
@@ -35,6 +43,7 @@ namespace lfs::training {
         glm::mat4 node_transform{1.0f};
         // Removing the point cloud node drops the scene's initial point cloud; the points eval mask still needs it.
         bool keep_initial_point_cloud = false;
+        std::optional<PreservedRoiIdentity> roi_identity;
         bool has_preserved_cropbox = false;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
@@ -50,6 +59,7 @@ namespace lfs::training {
         lfs::core::NodeId parent_id = lfs::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
         std::optional<lfs::core::PointCloud> point_cloud;
+        std::optional<PreservedRoiIdentity> roi_identity;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
         bool has_preserved_cropbox = false;
@@ -84,6 +94,13 @@ namespace lfs::training {
     /// nullopt when model has no frozen ranges.
     [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
         const lfs::core::SplatData& model);
+
+    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows or
+    /// noise infill, inside the training crop box when --crop was given.
+    [[nodiscard]] lfs::Status with_final_export_model(
+        const Trainer& trainer,
+        const lfs::core::param::TrainingParameters& params,
+        const std::function<lfs::Status(const lfs::core::SplatData&)>& use);
 
     /// Write `--export` formats next to project.licht after a terminal project
     /// save. No-op when `params.export_formats` is empty. Frozen --add-splat rows

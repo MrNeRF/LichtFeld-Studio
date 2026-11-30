@@ -30,6 +30,7 @@
 #include "training/rasterization/fast_rasterizer.hpp"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
+#include "training/session_colors.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
@@ -415,14 +416,10 @@ namespace lfs::vis {
                 if (!had_model) {
                     if (const auto* node = scene.getDatasetPointCloudNode()) {
                         point_cloud = makeRestoreNodeDesc(*node);
-                        const auto cropbox_id = scene.getCropBoxForSplat(node->id);
-                        if (const auto* cropbox_node = scene.getNodeById(cropbox_id);
-                            cropbox_node && cropbox_node->cropbox) {
-                            cropbox = makeRestoreNodeDesc(*cropbox_node);
-                        }
-                        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(node->id));
-                            polygon_node && polygon_node->crop_polygon) {
-                            crop_polygon = makeRestoreNodeDesc(*polygon_node);
+                        for (const auto child_id : node->children) {
+                            const auto* child = scene.getNodeById(child_id);
+                            if (child && child->cropRole())
+                                crop_volumes.push_back(makeRestoreNodeDesc(*child));
                         }
                     }
                 }
@@ -475,6 +472,9 @@ namespace lfs::vis {
                 if (node.cropbox) {
                     result.cropbox = std::make_unique<lfs::core::CropBoxData>(*node.cropbox);
                 }
+                if (node.ellipsoid) {
+                    result.ellipsoid = std::make_unique<lfs::core::EllipsoidData>(*node.ellipsoid);
+                }
                 if (node.crop_polygon) {
                     result.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*node.crop_polygon);
                 }
@@ -501,15 +501,11 @@ namespace lfs::vis {
                             auto restored_point_cloud = std::move(*point_cloud);
                             const auto point_cloud_id =
                                 scene->restoreNodeWithUuid(std::move(restored_point_cloud));
-                            if (point_cloud_id != lfs::core::NULL_NODE && cropbox) {
-                                auto restored_cropbox = std::move(*cropbox);
-                                restored_cropbox.parent = point_cloud_id;
-                                static_cast<void>(scene->restoreNodeWithUuid(std::move(restored_cropbox)));
-                            }
-                            if (point_cloud_id != lfs::core::NULL_NODE && crop_polygon) {
-                                auto restored_polygon = std::move(*crop_polygon);
-                                restored_polygon.parent = point_cloud_id;
-                                static_cast<void>(scene->restoreNodeWithUuid(std::move(restored_polygon)));
+                            if (point_cloud_id != lfs::core::NULL_NODE) {
+                                for (auto& volume : crop_volumes) {
+                                    volume.parent = point_cloud_id;
+                                    static_cast<void>(scene->restoreNodeWithUuid(std::move(volume)));
+                                }
                             }
                         }
                         scene->setTrainingModelNode(scene->getNodeByUuid(transient_model_uuid)
@@ -532,8 +528,7 @@ namespace lfs::vis {
             std::string model_name;
             std::unique_ptr<lfs::core::SplatData> original_model;
             std::optional<lfs::core::Scene::RestoreNodeDesc> point_cloud;
-            std::optional<lfs::core::Scene::RestoreNodeDesc> cropbox;
-            std::optional<lfs::core::Scene::RestoreNodeDesc> crop_polygon;
+            std::vector<lfs::core::Scene::RestoreNodeDesc> crop_volumes;
             std::shared_ptr<lfs::core::PointCloud> initial_point_cloud;
             bool point_cloud_modified = false;
             std::vector<std::pair<std::shared_ptr<lfs::core::Camera>, lfs::core::CameraSplit>> camera_splits;
@@ -1202,6 +1197,14 @@ namespace lfs::vis {
     bool TrainerManager::clearTrainer() {
         LOG_DEBUG("Clearing trainer");
 
+        // A save hook running on this thread, as lf.clear_scene() from one does, cannot
+        // release the trainer it runs for: refused before anything changes. With a training
+        // thread, the stop below waits for that thread, and so for any hook it is running.
+        if (trainer_ && !hasLiveTrainingThread() && trainer_->is_running_save_hooks()) {
+            LOG_ERROR("Trainer clear refused: its save hooks are running");
+            return false;
+        }
+
         const auto state = state_machine_.getState();
         if (state == TrainingState::Running || state == TrainingState::Paused) {
             LOG_INFO("Stopping active training before clearing");
@@ -1701,6 +1704,10 @@ namespace lfs::vis {
 
         if (trainer_) {
             trainer_->request_pause();
+            // A day of per-day colors is detached, so the panel hears its pause from here.
+            if (lfs::training::CommandCenter::instance().control_session_colors(
+                    lfs::training::CommandCenter::SessionControl::Pause))
+                dispatchTrainingPaused(getCurrentIteration());
             if (getState() == TrainingState::Starting) {
                 initialization_pause_requested_.store(true, std::memory_order_release);
                 LOG_INFO("Training pause requested during initialization");
@@ -1745,6 +1752,8 @@ namespace lfs::vis {
         if (!need_thread) {
             notifyUnusedCameraMasks();
             trainer_->request_resume();
+            lfs::training::CommandCenter::instance().control_session_colors(
+                lfs::training::CommandCenter::SessionControl::Resume);
         }
 
         training_start_time_ = std::chrono::steady_clock::now();
@@ -2706,7 +2715,9 @@ namespace lfs::vis {
             },
             [this, stop_token]() -> lfs::Result<void> {
                 LOG_DEBUG("Starting trainer->train() with stop token");
-                return trainer_->train(stop_token);
+                if (auto trained = trainer_->train(stop_token); !trained || stop_token.stop_requested())
+                    return trained;
+                return refitSessionColors(stop_token);
             },
             [this](lfs::Result<void>&& result) {
                 if (result) {
@@ -2725,6 +2736,36 @@ namespace lfs::vis {
             });
 
         release_training_thread_local_cuda_caches();
+    }
+
+    lfs::Status TrainerManager::refitSessionColors(const std::stop_token stop_token) {
+        auto prepared = lfs::training::prepare_session_colors(*trainer_, trainer_->getParams());
+        if (!prepared)
+            return lfs::Status::failure(std::move(prepared.error()));
+        if (!*prepared)
+            return {};
+        auto* const gui_manager = viewer_ ? viewer_->getGuiManager() : nullptr;
+        auto refit = lfs::training::run_session_colors_beside(
+            *trainer_, **prepared, stop_token,
+            [this, gui_manager](const lfs::training::SessionRefit& refit, const size_t day, const size_t days) {
+                if (isPaused() && lfs::training::CommandCenter::instance().control_session_colors(
+                                      lfs::training::CommandCenter::SessionControl::Pause))
+                    dispatchTrainingPaused(getCurrentIteration());
+                if (!gui_manager)
+                    return;
+                const auto date = lfs::training::format_capture_day(refit.day);
+                gui_manager->enqueueToast({
+                    .title = LOC("window.training"),
+                    .message = std::vformat(LOC("toast.session_colors_day"), std::make_format_args(day, days, date)),
+                    .level = gui::ErrorNoticeLevel::Info,
+                    .fingerprint = 0x4c4653534e434c00ULL + day,
+                });
+            });
+        if (!refit && refit.error().code() == lfs::ErrorCode::Cancelled) {
+            LOG_WARN("{}; the main outputs are complete", lfs::format_for_developer(refit.error()));
+            return {};
+        }
+        return refit;
     }
 
     void TrainerManager::handleTrainingComplete(const bool success, const std::string& error,

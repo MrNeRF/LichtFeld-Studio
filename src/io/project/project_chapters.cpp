@@ -219,14 +219,16 @@ namespace lfs::io::project {
             return {};
         }
 
+        std::string chapter_field(const std::string_view prefix, const std::string_view key) {
+            return prefix.empty() ? std::string(key) : std::format("{}.{}", prefix, key);
+        }
+
         template <typename T>
         lfs::Result<T> required(const Json& object, const std::string_view key,
                                 const std::string_view chapter,
                                 const std::string_view field_prefix = {}) {
-            const std::string field =
-                field_prefix.empty() ? std::string(key)
-                                     : std::format("{}.{}", field_prefix, key);
             if (!object.is_object()) {
+                const auto field = chapter_field(field_prefix, key);
                 return fail<T>(
                     lfs::ErrorCode::DataLoss, "The project chapter has an invalid structure.",
                     std::format("Parent of {}.{} is {}, expected object", chapter, field,
@@ -235,6 +237,7 @@ namespace lfs::io::project {
             }
             const auto found = object.find(std::string(key));
             if (found == object.end()) {
+                const auto field = chapter_field(field_prefix, key);
                 return fail<T>(
                     lfs::ErrorCode::DataLoss, "The project chapter is missing a required field.",
                     std::format("{}.{} is missing", chapter, field), chapter, field);
@@ -242,6 +245,7 @@ namespace lfs::io::project {
             try {
                 return found->template get<T>();
             } catch (const nlohmann::json::exception& error) {
+                const auto field = chapter_field(field_prefix, key);
                 return fail<T>(
                     lfs::ErrorCode::DataLoss, "The project chapter contains an invalid field.",
                     std::format("{}.{} cannot be decoded: {}", chapter, field, error.what()),
@@ -254,10 +258,8 @@ namespace lfs::io::project {
                                                const std::string_view key,
                                                const std::string_view chapter,
                                                const std::string_view field_prefix = {}) {
-            const std::string field =
-                field_prefix.empty() ? std::string(key)
-                                     : std::format("{}.{}", field_prefix, key);
             if (!object.is_object()) {
+                const auto field = chapter_field(field_prefix, key);
                 return fail<std::optional<T>>(
                     lfs::ErrorCode::DataLoss, "The project chapter has an invalid structure.",
                     std::format("Parent of {}.{} is {}, expected object", chapter, field,
@@ -271,6 +273,7 @@ namespace lfs::io::project {
             try {
                 return std::optional<T>(found->template get<T>());
             } catch (const nlohmann::json::exception& error) {
+                const auto field = chapter_field(field_prefix, key);
                 return fail<std::optional<T>>(
                     lfs::ErrorCode::DataLoss, "The project chapter contains an invalid field.",
                     std::format("{}.{} cannot be decoded: {}", chapter, field, error.what()),
@@ -359,11 +362,7 @@ namespace lfs::io::project {
 
         template <typename T, std::size_t N>
         Json json_array(const std::array<T, N>& value) {
-            Json result = Json::array();
-            for (const T item : value) {
-                result.push_back(item);
-            }
-            return result;
+            return Json(value);
         }
 
         Json semantic_version_json(const SemanticVersion& value) {
@@ -1935,6 +1934,21 @@ namespace lfs::io::project {
         return element->set("unresolved", record.unresolved);
     }
 
+    lfs::Result<void> ReferencesChapter::update_locator(const lfs::core::Uuid& uuid, const ReferenceLocator& locator) {
+        auto element = dom_.array_find("references", uuid.to_string());
+        if (!element) {
+            return fail<void>(
+                lfs::ErrorCode::NotFound, "The external reference record is missing.",
+                std::format("REFS UUID {} does not exist", uuid.to_string()), "REFS",
+                "references.uuid");
+        }
+        auto value = element->get_json("locator").value_or(Json::object());
+        value.update(locator_json(locator));
+        if (!locator.absolute_fallback)
+            value.erase("absolute_fallback");
+        return element->set_json("locator", std::move(value));
+    }
+
     lfs::Result<bool> ReferencesChapter::remove(const lfs::core::Uuid& uuid) {
         if (uuid.is_nil()) {
             return fail<bool>(
@@ -2119,6 +2133,29 @@ namespace lfs::io::project {
 
     } // namespace
 
+    ReferenceLocator make_path_reference_locator(
+        const std::filesystem::path& project_root,
+        const std::filesystem::path& live_path) {
+        const auto absolute = absolute_lexically(live_path);
+        const auto absolute_text = lfs::core::path_to_utf8(absolute);
+        ReferenceLocator locator{
+            .preferred = absolute_text,
+            .base = LocatorBase::Absolute,
+            .absolute_fallback = absolute_text,
+        };
+        if (!project_root.empty()) {
+            const auto root = absolute_lexically(project_root);
+            const auto relative = absolute.lexically_relative(root);
+            if (!relative.empty() && relative != "." &&
+                relative.is_relative()) {
+                locator.preferred =
+                    lfs::core::path_to_generic_utf8(relative);
+                locator.base = LocatorBase::Project;
+            }
+        }
+        return locator;
+    }
+
     lfs::Result<lfs::core::Uuid> upsert_path_reference(
         ReferencesChapter& references,
         const std::filesystem::path& project_root,
@@ -2144,23 +2181,7 @@ namespace lfs::io::project {
         if (!fingerprint) {
             return std::move(fingerprint).error();
         }
-        const auto absolute = absolute_lexically(live_path);
-        const auto absolute_text = lfs::core::path_to_utf8(absolute);
-        ReferenceLocator locator{
-            .preferred = absolute_text,
-            .base = LocatorBase::Absolute,
-            .absolute_fallback = absolute_text,
-        };
-        if (!project_root.empty()) {
-            const auto root = absolute_lexically(project_root);
-            const auto relative = absolute.lexically_relative(root);
-            if (!relative.empty() && relative != "." &&
-                relative.is_relative()) {
-                locator.preferred =
-                    lfs::core::path_to_generic_utf8(relative);
-                locator.base = LocatorBase::Project;
-            }
-        }
+        auto locator = make_path_reference_locator(project_root, live_path);
 
         auto records = references.records();
         if (!records) {
@@ -2660,36 +2681,36 @@ namespace lfs::io::project {
         }
 
         Json camera_json(const CameraRecord& value) {
-            auto json = Json{
-                {"uid", value.uid},
-                {"camera_id", value.camera_id},
-                {"rotation", json_array(value.rotation)},
-                {"translation", json_array(value.translation)},
-                {"focal_x", value.focal_x},
-                {"focal_y", value.focal_y},
-                {"center_x", value.center_x},
-                {"center_y", value.center_y},
-                {"radial_distortion", value.radial_distortion},
-                {"tangential_distortion", value.tangential_distortion},
-                {"camera_model_type", value.camera_model_type},
-                {"camera_width", value.camera_width},
-                {"camera_height", value.camera_height},
-                {"image_width", value.image_width},
-                {"image_height", value.image_height},
-                {"image_name", value.image_name},
-                {"image_path", value.image_path},
-                {"mask_path", value.mask_path},
-                {"depth_path", value.depth_path},
-                {"normal_path", value.normal_path},
-                {"has_alpha", value.has_alpha},
-                {"has_image", value.has_image},
-                {"split", value.split},
-            };
+            Json::object_t fields;
+            fields.reserve(25);
+            fields.emplace_back("uid", value.uid);
+            fields.emplace_back("camera_id", value.camera_id);
+            fields.emplace_back("rotation", json_array(value.rotation));
+            fields.emplace_back("translation", json_array(value.translation));
+            fields.emplace_back("focal_x", value.focal_x);
+            fields.emplace_back("focal_y", value.focal_y);
+            fields.emplace_back("center_x", value.center_x);
+            fields.emplace_back("center_y", value.center_y);
+            fields.emplace_back("radial_distortion", value.radial_distortion);
+            fields.emplace_back("tangential_distortion", value.tangential_distortion);
+            fields.emplace_back("camera_model_type", value.camera_model_type);
+            fields.emplace_back("camera_width", value.camera_width);
+            fields.emplace_back("camera_height", value.camera_height);
+            fields.emplace_back("image_width", value.image_width);
+            fields.emplace_back("image_height", value.image_height);
+            fields.emplace_back("image_name", value.image_name);
+            fields.emplace_back("image_path", value.image_path);
+            fields.emplace_back("mask_path", value.mask_path);
+            fields.emplace_back("depth_path", value.depth_path);
+            fields.emplace_back("normal_path", value.normal_path);
+            fields.emplace_back("has_alpha", value.has_alpha);
+            fields.emplace_back("has_image", value.has_image);
+            fields.emplace_back("split", value.split);
             if (value.sfm_observation_count > 0)
-                json["sfm_observations"] = value.sfm_observation_count;
+                fields.emplace_back("sfm_observations", value.sfm_observation_count);
             if (value.mask_asset_uuid)
-                json["mask_asset_uuid"] = value.mask_asset_uuid->to_string();
-            return json;
+                fields.emplace_back("mask_asset_uuid", value.mask_asset_uuid->to_string());
+            return Json(std::move(fields));
         }
 
         lfs::Result<SceneNodeRecord> parse_scene_node(
@@ -2800,6 +2821,11 @@ namespace lfs::io::project {
                     return std::move(parsed).error();
                 }
                 result.payload = std::move(*parsed);
+            }
+            if (const Json* role = JsonChapterDom::read_json_ref(element, "secondary_crop")) {
+                if (!role->is_boolean())
+                    return fail<SceneNodeRecord>(lfs::ErrorCode::DataLoss, "Invalid crop role.", "secondary_crop must be boolean", "SCNG", "nodes.secondary_crop");
+                result.secondary_crop = role->get<bool>();
             }
             if (const Json* cropbox =
                     JsonChapterDom::read_json_ref(element, "cropbox");
@@ -3047,6 +3073,11 @@ namespace lfs::io::project {
             element["visible"] = value.visible;
             element["locked"] = value.locked;
             element["training_enabled"] = value.training_enabled;
+            // Primary is the default role; only a secondary crop stores the key.
+            if (value.secondary_crop)
+                element["secondary_crop"] = true;
+            else
+                element.erase("secondary_crop");
             element["payload_diverged"] = value.payload_diverged;
             if (value.point_cloud_source)
                 element["point_cloud_source"] = true;

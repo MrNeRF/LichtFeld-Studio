@@ -816,6 +816,7 @@ set(TEST_FILES
     ${POPSPA_TEST_FILES}
     test_mcmc_tensor_ops.cpp
     test_training_cropbox_mask.cpp
+    test_crop_roles.cpp
     test_training_parameters.cpp
     test_property_defaults.cpp
     test_tensor_index_select_uint8.cpp
@@ -850,6 +851,7 @@ set(TEST_FILES
     test_mask_memory_alignment.cpp
     test_mask_tiff_consistency.cpp
     test_roi_weight_map.cpp
+    test_corner_wedges.cpp
     test_mesh_mask_kernels.cpp
     test_flip.cpp
     test_compare_images.cpp
@@ -906,6 +908,7 @@ set(TEST_FILES
     test_video_cuda_frame_handoff.cpp
     test_video_hdr_logic.cpp
     test_visualizer_post_work.cpp
+    test_orthographic_zoom.cpp
     test_collision_project_open.cpp
     test_file_association.cpp
     test_panel_registry_animation_demand.cpp
@@ -925,6 +928,7 @@ set(TEST_FILES
     test_expanded_tensor_ops.cpp
     test_bool_any_all.cpp
     test_fused_l1_ssim.cpp
+    test_blur_tolerant_ssim.cpp
     test_masked_ssim_window.cpp
     test_densify_error_map.cpp
     test_screen_share.cpp
@@ -1063,6 +1067,8 @@ set(TEST_FILES
     test_ppisp_cuda_vs_torch.cpp
     test_ppisp_banded_region.cpp
     test_ppisp_exposure_seed.cpp
+    test_capture_sessions.cpp
+    test_session_colors.cpp
     test_metrics_evaluator_appearance.cpp
     test_export_env_composite.cpp
     test_image_io.cpp
@@ -1318,6 +1324,7 @@ target_link_libraries(lichtfeld_tests PRIVATE
     Zep::Zep
     vterm
     GTest::gtest
+    TBB::tbb
     nanobind-static
     ZLIB::ZLIB
     ${TORCH_LIBRARIES}
