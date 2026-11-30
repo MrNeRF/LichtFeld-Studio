@@ -13,6 +13,7 @@
 #include "core/vulkan_queue_sync.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "mesh2splat_shared.hpp"
+#include "rendering/vulkan_buffer_copy.hpp"
 #include "rendering/vulkan_result.hpp"
 #include "rendering/vulkan_wait.hpp"
 
@@ -888,8 +889,7 @@ void main() {
                 auto cmd = beginCommands();
                 if (!cmd)
                     return cmd.error();
-                const auto copy = buffer_copy_pieces(VkBufferCopy{0, 0, size});
-                vkCmdCopyBuffer(*cmd, staging->buffer, dst.buffer, static_cast<uint32_t>(copy.size()), copy.data());
+                copy_buffer_in_pieces(*cmd, staging->buffer, dst.buffer, size);
                 return submitAndWait(*cmd);
             }
 
@@ -1645,9 +1645,7 @@ void main() {
         auto read_cmd = ctx.beginCommands();
         if (!read_cmd)
             return std::unexpected(read_cmd.error());
-        const auto output_copy = buffer_copy_pieces(VkBufferCopy{0, 0, readback_size});
-        vkCmdCopyBuffer(*read_cmd, output_buffer->buffer, output_readback->buffer,
-                        static_cast<uint32_t>(output_copy.size()), output_copy.data());
+        copy_buffer_in_pieces(*read_cmd, output_buffer->buffer, output_readback->buffer, readback_size);
         if (auto submit_error = ctx.submitAndWait(*read_cmd))
             return std::unexpected(*submit_error);
 

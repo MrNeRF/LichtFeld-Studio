@@ -14,6 +14,7 @@
 #include "core/tensor.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "internal/resource_paths.hpp"
+#include "rendering/vulkan_buffer_copy.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_result.hpp"
@@ -990,13 +991,10 @@ namespace lfs::vis {
             destroyMesh(gpu);
             return false;
         }
-        using lfs::rendering::buffer_copy_pieces;
-        const auto vertex_copy = buffer_copy_pieces(VkBufferCopy{0, 0, static_cast<VkDeviceSize>(vbytes)});
-        const auto index_copy = buffer_copy_pieces(VkBufferCopy{0, 0, static_cast<VkDeviceSize>(ibytes)});
-        vkCmdCopyBuffer(upload_commands, vertex_staging, gpu.vertex_buffer, static_cast<uint32_t>(vertex_copy.size()),
-                        vertex_copy.data());
-        vkCmdCopyBuffer(upload_commands, index_staging, gpu.index_buffer, static_cast<uint32_t>(index_copy.size()),
-                        index_copy.data());
+        lfs::rendering::copy_buffer_in_pieces(upload_commands, vertex_staging, gpu.vertex_buffer,
+                                              static_cast<VkDeviceSize>(vbytes));
+        lfs::rendering::copy_buffer_in_pieces(upload_commands, index_staging, gpu.index_buffer,
+                                              static_cast<VkDeviceSize>(ibytes));
         std::array<VkBufferMemoryBarrier2, 2> barriers{};
         for (auto& barrier : barriers) {
             barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;

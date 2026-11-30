@@ -12,6 +12,7 @@
 #include "core/logger.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "python/python_runtime.hpp"
+#include "rendering/vulkan_buffer_copy.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_result.hpp"
 
@@ -311,9 +312,7 @@ namespace lfs::vis {
                 return false;
             }
 
-            const auto regions = lfs::rendering::buffer_copy_pieces(VkBufferCopy{0, 0, bytes});
-            vkCmdCopyBuffer(cb, staging_scratch.buffer, dst.buffer, static_cast<uint32_t>(regions.size()),
-                            regions.data());
+            lfs::rendering::copy_buffer_in_pieces(cb, staging_scratch.buffer, dst.buffer, bytes);
             return true;
         }
 
