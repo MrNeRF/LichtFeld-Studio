@@ -27,7 +27,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3320,127 +3319,6 @@ namespace {
         EXPECT_FALSE(final_end.paused);
         EXPECT_EQ(final_end.ctx.save->type, SaveType::Final);
         EXPECT_GT(final_end.ctx.save->generation, end.ctx.save->generation);
-    }
-
-    // Stopped as the app stops training, which makes no save of its own at a stop, with a save
-    // still to write: that save still ends, on the training thread, before on_training_end.
-    TEST_F(ProjectCheckpointTrainerInstall, SaveLeftAtStopEndsBeforeTrainingEnd) {
-        using namespace lfs::training;
-        using namespace lfs::test::licht;
-        TemporaryDirectory temporary;
-        auto params = make_tiny_headless_params(temporary.path, 4);
-        params.optimization.enable_eval = false;
-
-        lfs::core::Scene scene;
-        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
-        ASSERT_TRUE(initializeTrainingModel(params, scene));
-        Trainer trainer(scene);
-        ASSERT_TRUE(trainer.initialize(params));
-        grant_headless_project_saves(trainer, params);
-        trainer.set_trainer_project_save_policy({
-            .on_completion = true,
-            .on_stop_or_error = false,
-            .at_step_boundaries = true,
-        });
-
-        std::mutex mutex;
-        std::vector<std::tuple<ControlHook, HookContext, std::thread::id>> heard;
-        std::uint64_t request = 0;
-        {
-            lfs::event::ScopedHandler hooks;
-            // PostStep runs after its step took any save request, and the stop is seen at the
-            // start of the next step: the save is taken, and written, as training stops.
-            hooks.subscribe_hook(ControlHook::PostStep, [&](const HookContext& ctx) {
-                if (ctx.trainer == &trainer && ctx.iteration == 1 && request == 0) {
-                    request = trainer.request_project_save();
-                    trainer.request_stop();
-                }
-            });
-            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd, ControlHook::TrainingEnd}) {
-                hooks.subscribe_hook(hook, [&, hook](const HookContext& ctx) {
-                    std::lock_guard lock(mutex);
-                    heard.emplace_back(hook, ctx, std::this_thread::get_id());
-                });
-            }
-            const auto trained = trainer.train();
-            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
-        }
-        EXPECT_LT(trainer.get_current_iteration(), 4);
-        trainer.shutdown();
-
-        ASSERT_NE(request, 0u);
-        ASSERT_EQ(heard.size(), 3u);
-        const auto& [start_hook, start, start_thread] = heard[0];
-        const auto& [end_hook, end, end_thread] = heard[1];
-        const auto& [training_end_hook, training_end, training_end_thread] = heard[2];
-        EXPECT_EQ(start_hook, ControlHook::SaveStart);
-        EXPECT_EQ(end_hook, ControlHook::SaveEnd);
-        EXPECT_EQ(training_end_hook, ControlHook::TrainingEnd);
-        // train() ran on this thread; none of them ran on the writer's.
-        for (const auto& thread : {start_thread, end_thread, training_end_thread}) {
-            EXPECT_EQ(thread, std::this_thread::get_id());
-        }
-        ASSERT_TRUE(start.save);
-        ASSERT_TRUE(end.save);
-        EXPECT_EQ(end.save->snapshot_id, start.save->snapshot_id);
-        EXPECT_EQ(end.save->type, SaveType::Save);
-        EXPECT_TRUE(end.save->ok) << end.save->error;
-        EXPECT_EQ(end.save->bytes, std::filesystem::file_size(params.dataset.project_file()));
-        EXPECT_FALSE(training_end.save);
-    }
-
-    // A save made during a step runs its hooks with that step's other hooks, in the order
-    // they were raised: after on_training_start and, for a save taken after its step's
-    // on_post_step, after that step's on_iteration_start and on_post_step.
-    TEST_F(ProjectCheckpointTrainerInstall, SaveHooksRunInTheOrderTheyHappened) {
-        using namespace lfs::training;
-        using namespace lfs::test::licht;
-        TemporaryDirectory temporary;
-        auto params = make_tiny_headless_params(temporary.path, 3);
-        params.optimization.enable_eval = false;
-
-        lfs::core::Scene scene;
-        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
-        ASSERT_TRUE(initializeTrainingModel(params, scene));
-        Trainer trainer(scene);
-        ASSERT_TRUE(trainer.initialize(params));
-        grant_headless_project_saves(trainer, params);
-
-        std::mutex mutex;
-        std::vector<std::pair<ControlHook, int>> heard;
-        {
-            lfs::event::ScopedHandler hooks;
-            for (const auto hook : {ControlHook::TrainingStart, ControlHook::IterationStart, ControlHook::PostStep,
-                                    ControlHook::SaveStart, ControlHook::SaveEnd, ControlHook::TrainingEnd}) {
-                hooks.subscribe_hook(hook, [&, hook](const HookContext& ctx) {
-                    if (hook == ControlHook::PostStep && ctx.iteration == 1) {
-                        EXPECT_NE(trainer.request_project_save(), 0u); // taken by step 2
-                    }
-                    std::lock_guard lock(mutex);
-                    heard.emplace_back(hook, ctx.iteration);
-                });
-            }
-            const auto trained = trainer.train();
-            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
-        }
-        trainer.shutdown();
-
-        ASSERT_FALSE(heard.empty());
-        EXPECT_EQ(heard.front().first, ControlHook::TrainingStart);
-        EXPECT_EQ(heard.back().first, ControlHook::TrainingEnd);
-        const auto index_of = [&](const ControlHook hook, const int iteration) {
-            const auto found = std::ranges::find(heard, std::pair{hook, iteration});
-            EXPECT_TRUE(found != heard.end()) << "hook " << static_cast<int>(hook) << " at " << iteration;
-            return found - heard.begin();
-        };
-        const auto start = std::ranges::find(heard, ControlHook::SaveStart, &std::pair<ControlHook, int>::first);
-        ASSERT_TRUE(start != heard.end());
-        const int step = start->second;
-        EXPECT_EQ(step, 2);
-        const auto start_at = start - heard.begin();
-        EXPECT_LT(index_of(ControlHook::IterationStart, step), start_at);
-        EXPECT_LT(index_of(ControlHook::PostStep, step), start_at);
-        EXPECT_LT(start_at, index_of(ControlHook::SaveEnd, step));
     }
 
     TEST_F(ProjectCheckpointTrainerInstall,

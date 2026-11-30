@@ -526,7 +526,6 @@ namespace lfs::training {
         friend struct TrainerCameraErrorTestAccess;
         friend struct TrainerCropboxMaskTestAccess;
         friend struct TrainerPausedProgressTestAccess;
-        friend struct TrainerSaveHooksTestAccess;
         friend struct TrainerCameraLossTestAccess;
         friend struct TrainerDepthAnchorTestAccess;
         friend struct TrainerViewIdTestAccess;

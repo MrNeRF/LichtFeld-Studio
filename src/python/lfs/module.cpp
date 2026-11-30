@@ -419,7 +419,7 @@ namespace {
         if (auto posted = lfs::vis::post_guarded_and_wait<void>(
                 viewer, context,
                 [emit = std::forward<EmitFn>(emit_fn)]() mutable
-                    -> lfs::Result<void> {
+                -> lfs::Result<void> {
                     emit();
                     return {};
                 },
@@ -609,9 +609,6 @@ namespace {
     // The save hooks' own fields: which save, and on its end how the write went.
     // `iteration`, `loss` and `num_splats` are those of the trained state the save holds.
     void add_save_fields(nb::dict& payload, const ControlHook hook, const HookContext& ctx) {
-        if (!ctx.save) {
-            return;
-        }
         const auto& save = *ctx.save;
         payload["snapshot_id"] = save.snapshot_id;
         payload["path"] = save.path;
