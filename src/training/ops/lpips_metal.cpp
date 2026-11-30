@@ -28,11 +28,11 @@ namespace lfs::training {
 
         bool is_half(const Tensor& tensor) { return tensor.dtype() == DataType::Float16; }
 
-        // What the fast path holds per crop pixel on this backend: the four float16 ping-pong buffers of 64 channels
-        // (512 bytes), the two float32 tile copies (24), a convolution's result before it is copied into its buffer
-        // (128) and the scaled RGB input (18), with the 64 MiB im2col chunk of the wide layers spread over a tile of
-        // about 700 x 700 (an evaluation's 384 MiB). Measured as the pool's high-water mark.
-        constexpr std::size_t kFastBytesPerPixel = 850;
+        // What the fast path holds on this backend per crop pixel: the four float16 buffers of 64 channels (512 bytes),
+        // the float32 tile copy (12), a convolution's result before it is copied into its buffer (128) and the scaled
+        // RGB input (18); and whatever the crop, the nn convolution's 64 MiB im2col chunk of the wide layers.
+        constexpr std::size_t kFastBytesPerPixel = 670;
+        constexpr std::size_t kFastFixedBytes = std::size_t{64} << 20;
 
         struct TapsParams {
             uint64_t weight, taps;
@@ -137,6 +137,7 @@ namespace lfs::training {
             .convolution = convolution,
             .pool_reduce = pool_reduce,
             .fast_bytes_per_pixel = kFastBytesPerPixel,
+            .fast_fixed_bytes = kFastFixedBytes,
         }};
         return ops;
     }

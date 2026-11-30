@@ -182,17 +182,19 @@ namespace lfs::core::nn::models {
         if (height <= 0 || width <= 0)
             return 0;
         const std::size_t pixels = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+        const auto [crop_pixel_bytes, fixed_bytes] = crop_bytes();
+        const std::size_t budget = activation_budget_bytes_ - std::min(activation_budget_bytes_, fixed_bytes);
         const std::size_t bytes_per_pixel = compute_ == DataType::Float16 && gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA
                                                 ? kFastBytesPerPixel
-                                                : crop_bytes_per_pixel();
+                                                : crop_pixel_bytes;
         const auto untiled_bytes = compute_ == DataType::Float16 && gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA
                                        ? fast_activation_bytes(height, width, false)
                                        : pixels * bytes_per_pixel;
-        if (untiled_bytes <= activation_budget_bytes_)
+        if (untiled_bytes <= budget)
             return std::max(static_cast<std::size_t>(height), static_cast<std::size_t>(width));
-        if (activation_budget_bytes_ <= bytes_per_pixel * kTileHalo * kTileHalo)
+        if (budget <= bytes_per_pixel * kTileHalo * kTileHalo)
             return 16;
-        const auto max_crop_pixels = activation_budget_bytes_ / bytes_per_pixel;
+        const auto max_crop_pixels = budget / bytes_per_pixel;
         const auto max_crop_edge = static_cast<std::size_t>(std::sqrt(
             static_cast<double>(max_crop_pixels)));
         if (max_crop_edge <= 2 * kTileHalo + 16)
@@ -229,7 +231,8 @@ namespace lfs::core::nn::models {
                                               static_cast<std::size_t>(width >> block) * sizeof(float));
         }
         if (compute_ == DataType::Float32 || gpu_backend_of(weights_.begin()->second) != GpuBackend::CUDA) {
-            std::size_t bytes = crop_h * crop_w * crop_bytes_per_pixel() + mask_bytes;
+            const auto [bytes_per_pixel, fixed_bytes] = crop_bytes();
+            std::size_t bytes = crop_h * crop_w * bytes_per_pixel + fixed_bytes + mask_bytes;
             if (compute_ == DataType::Float16 && dispatch_ &&
                 gpu_backend_of(weights_.begin()->second) == GpuBackend::Vulkan && !fast_weight_taps_.is_valid()) {
                 for (std::size_t i = 1; i < kLayers.size(); ++i)
@@ -463,10 +466,10 @@ namespace lfs::core::nn::models {
                (dispatch_ != nullptr || gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA);
     }
 
-    std::size_t Lpips::crop_bytes_per_pixel() const {
-        return takes_fast_path() && dispatch_ != nullptr && dispatch_->fast_bytes_per_pixel > 0
-                   ? dispatch_->fast_bytes_per_pixel
-                   : kExactBytesPerPixel;
+    std::pair<std::size_t, std::size_t> Lpips::crop_bytes() const {
+        if (takes_fast_path() && dispatch_ != nullptr && dispatch_->fast_bytes_per_pixel > 0)
+            return {dispatch_->fast_bytes_per_pixel, dispatch_->fast_fixed_bytes};
+        return {kExactBytesPerPixel, 0};
     }
 
     std::optional<lfs::Error> Lpips::validate_pair(const Tensor& pred, const Tensor& target) const {

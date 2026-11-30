@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lfs::core::nn::models {
@@ -101,7 +102,8 @@ namespace lfs::core::nn::models {
                                                    InputScaling scaling, const Tensor* mask);
         lfs::Result<MaskWeights> mask_weights(const Tensor& mask, const Tensor& pred) const;
         [[nodiscard]] bool takes_fast_path() const;
-        [[nodiscard]] std::size_t crop_bytes_per_pixel() const;
+        // Bytes a call holds per crop pixel and whatever the crop.
+        [[nodiscard]] std::pair<std::size_t, std::size_t> crop_bytes() const;
         lfs::Result<std::array<Tensor, 5>> extract_normalized_features(
             const Tensor& input, InputScaling scaling);
         // Fast mode without taps: fused kernels writing ping-pong feature buffers,

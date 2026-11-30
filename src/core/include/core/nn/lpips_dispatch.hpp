@@ -29,8 +29,10 @@ namespace lfs::core::nn {
                             const PoolReduceParams&);
         // Run exclusively on a worker queue to overlap independent CPU metrics.
         bool prefer_independent_queue = false;
-        // Bytes a crop pixel holds on the fast path, for its tile size; 0 keeps the exact path's count.
+        // Bytes the fast path holds per crop pixel, for its tile size; 0 keeps the exact path's count. The fixed bytes,
+        // held whatever the crop, come off the budget before its pixels share it.
         std::size_t fast_bytes_per_pixel = 0;
+        std::size_t fast_fixed_bytes = 0;
     };
 
 } // namespace lfs::core::nn
