@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <format>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,7 @@ namespace lfs::core::nn::models {
                                                  {26, 512, 512},
                                                  {28, 512, 512}}};
         constexpr std::array<int, kBlocks> kStageLayers{2, 2, 3, 3, 3};
+        constexpr std::array<std::size_t, kBlocks> kStageChannels{64, 128, 256, 512, 512};
 
         TensorShape shape_of(std::initializer_list<std::size_t> dims) {
             return TensorShape(std::vector<std::size_t>(dims));
@@ -161,8 +163,7 @@ namespace lfs::core::nn::models {
                 return lpips_error(lfs::ErrorCode::NotFound,
                                    std::format("weight file is missing lin{}.weight", i));
             }
-            constexpr std::array<std::size_t, kBlocks> channels{64, 128, 256, 512, 512};
-            if (model.w(std::format("lin{}.weight", i)).shape() != shape_of({1, channels[i], 1, 1}))
+            if (model.w(std::format("lin{}.weight", i)).shape() != shape_of({1, kStageChannels[i], 1, 1}))
                 return lpips_error(lfs::ErrorCode::InvalidArgument,
                                    std::format("invalid LPIPS linear weight shape for lin{}", i));
         }
@@ -181,17 +182,19 @@ namespace lfs::core::nn::models {
         if (height <= 0 || width <= 0)
             return 0;
         const std::size_t pixels = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+        const auto [crop_pixel_bytes, fixed_bytes] = crop_bytes();
+        const std::size_t budget = activation_budget_bytes_ - std::min(activation_budget_bytes_, fixed_bytes);
         const std::size_t bytes_per_pixel = compute_ == DataType::Float16 && gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA
                                                 ? kFastBytesPerPixel
-                                                : kExactBytesPerPixel;
+                                                : crop_pixel_bytes;
         const auto untiled_bytes = compute_ == DataType::Float16 && gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA
                                        ? fast_activation_bytes(height, width, false)
                                        : pixels * bytes_per_pixel;
-        if (untiled_bytes <= activation_budget_bytes_)
+        if (untiled_bytes <= budget)
             return std::max(static_cast<std::size_t>(height), static_cast<std::size_t>(width));
-        if (activation_budget_bytes_ <= bytes_per_pixel * kTileHalo * kTileHalo)
+        if (budget <= bytes_per_pixel * kTileHalo * kTileHalo)
             return 16;
-        const auto max_crop_pixels = activation_budget_bytes_ / bytes_per_pixel;
+        const auto max_crop_pixels = budget / bytes_per_pixel;
         const auto max_crop_edge = static_cast<std::size_t>(std::sqrt(
             static_cast<double>(max_crop_pixels)));
         if (max_crop_edge <= 2 * kTileHalo + 16)
@@ -228,7 +231,8 @@ namespace lfs::core::nn::models {
                                               static_cast<std::size_t>(width >> block) * sizeof(float));
         }
         if (compute_ == DataType::Float32 || gpu_backend_of(weights_.begin()->second) != GpuBackend::CUDA) {
-            std::size_t bytes = crop_h * crop_w * kExactBytesPerPixel + mask_bytes;
+            const auto [bytes_per_pixel, fixed_bytes] = crop_bytes();
+            std::size_t bytes = crop_h * crop_w * bytes_per_pixel + fixed_bytes + mask_bytes;
             if (compute_ == DataType::Float16 && dispatch_ &&
                 gpu_backend_of(weights_.begin()->second) == GpuBackend::Vulkan && !fast_weight_taps_.is_valid()) {
                 for (std::size_t i = 1; i < kLayers.size(); ++i)
@@ -351,6 +355,13 @@ namespace lfs::core::nn::models {
                                       std::optional<InputScaling> scaling) {
         if (auto error = validate_pair(pred, target))
             return std::move(*error);
+        auto weights = mask_weights(mask, pred);
+        if (!weights)
+            return std::move(weights.error());
+        return run(pred, target, scaling.value_or(scaling_), nullptr, &*weights);
+    }
+
+    lfs::Result<Lpips::MaskWeights> Lpips::mask_weights(const Tensor& mask, const Tensor& pred) const {
         const auto height = pred.shape()[pred.ndim() - 2];
         const auto width = pred.shape()[pred.ndim() - 1];
         if (!mask.is_valid() || mask.device() != Device::GPU || gpu_backend_of(mask) != gpu_backend_of(pred) || mask.ndim() != 2 ||
@@ -373,7 +384,54 @@ namespace lfs::core::nn::models {
             if (!(weights.sums[static_cast<std::size_t>(stage)] > 0.0))
                 return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS mask covers no pixel");
         }
-        return run(pred, target, scaling.value_or(scaling_), nullptr, &weights);
+        return weights;
+    }
+
+    lfs::Result<std::array<float, 2>> Lpips::forward_pair(const Tensor& pred_a, const Tensor& pred_b,
+                                                          const Tensor& target,
+                                                          std::optional<InputScaling> scaling) {
+        return run_pair(pred_a, pred_b, target, scaling.value_or(scaling_), nullptr);
+    }
+
+    lfs::Result<std::array<float, 2>> Lpips::forward_pair(const Tensor& pred_a, const Tensor& pred_b,
+                                                          const Tensor& target, const Tensor& mask,
+                                                          std::optional<InputScaling> scaling) {
+        return run_pair(pred_a, pred_b, target, scaling.value_or(scaling_), &mask);
+    }
+
+    // Both predictions share each tile's target features on the fused fast path and where the model tiles on the
+    // generic ops. An image in one tile on the generic ops takes a call per prediction.
+    lfs::Result<std::array<float, 2>> Lpips::run_pair(const Tensor& pred_a, const Tensor& pred_b, const Tensor& target,
+                                                      const InputScaling scaling, const Tensor* mask) {
+        for (const Tensor* pred : {&pred_a, &pred_b})
+            if (auto error = validate_pair(*pred, target))
+                return std::move(*error);
+        std::optional<MaskWeights> weights;
+        if (mask) {
+            auto built = mask_weights(*mask, pred_a);
+            if (!built)
+                return std::move(built.error());
+            weights = std::move(*built);
+        }
+        const MaskWeights* const pixel_weights = weights ? &*weights : nullptr;
+        GpuBackendScope backend_scope(*gpu_backend_of(pred_a));
+        const int height = static_cast<int>(pred_a.shape()[pred_a.ndim() - 2]);
+        const int width = static_cast<int>(pred_a.shape()[pred_a.ndim() - 1]);
+        if (takes_fast_path() || tile_size_for(height, width) < static_cast<std::size_t>(std::max(height, width))) {
+            const std::array<const Tensor*, 2> preds{&pred_a, &pred_b};
+            auto values = takes_fast_path() ? run_fast(preds, target, scaling, pixel_weights)
+                                            : run_tiled(preds, target, scaling, pixel_weights);
+            if (!values)
+                return std::move(values.error());
+            return std::array<float, 2>{(*values)[0], (*values)[1]};
+        }
+        auto a = run(pred_a, target, scaling, nullptr, pixel_weights);
+        if (!a)
+            return std::move(a.error());
+        auto b = run(pred_b, target, scaling, nullptr, pixel_weights);
+        if (!b)
+            return std::move(b.error());
+        return std::array<float, 2>{*a, *b};
     }
 
     lfs::Result<LpipsTaps> Lpips::forward_with_taps(const Tensor& pred, const Tensor& target,
@@ -395,17 +453,23 @@ namespace lfs::core::nn::models {
             (pred.ndim() == 3 || pred.ndim() == 4) && pred.shape() == target.shape()) {
             const int height = static_cast<int>(pred.shape()[pred.ndim() - 2]);
             const int width = static_cast<int>(pred.shape()[pred.ndim() - 1]);
-            if (compute_ == DataType::Float16 && gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA)
-                return run_fast(pred, target, scaling, mask);
-            // Metal's family kernels are reference implementations; its nn
-            // convolutions (below) are the fast path there.
-            if (compute_ == DataType::Float16 && dispatch_ != nullptr &&
-                gpu_backend_of(weights_.begin()->second) == GpuBackend::Vulkan)
+            if (takes_fast_path())
                 return run_fast(pred, target, scaling, mask);
             if (tile_size_for(height, width) < static_cast<std::size_t>(std::max(height, width)))
                 return run_tiled(pred, target, scaling, mask);
         }
         return run_untiled(pred, target, scaling, taps, mask);
+    }
+
+    bool Lpips::takes_fast_path() const {
+        return compute_ == DataType::Float16 &&
+               (dispatch_ != nullptr || gpu_backend_of(weights_.begin()->second) == GpuBackend::CUDA);
+    }
+
+    std::pair<std::size_t, std::size_t> Lpips::crop_bytes() const {
+        if (takes_fast_path() && dispatch_ != nullptr && dispatch_->fast_bytes_per_pixel > 0)
+            return {dispatch_->fast_bytes_per_pixel, dispatch_->fast_fixed_bytes};
+        return {kExactBytesPerPixel, 0};
     }
 
     std::optional<lfs::Error> Lpips::validate_pair(const Tensor& pred, const Tensor& target) const {
@@ -439,34 +503,9 @@ namespace lfs::core::nn::models {
         weights_on_stream_ = true;
     }
 
-    lfs::Result<float> Lpips::run_fast(const Tensor& pred, const Tensor& target,
-                                       const InputScaling scaling, const MaskWeights* mask) {
-        if (auto error = validate_pair(pred, target))
-            return std::move(*error);
-        Tensor x_in = as_batch(pred).contiguous();
-        Tensor y_in = as_batch(target).contiguous();
-        const bool cuda_backend = gpu_backend_of(pred) == GpuBackend::CUDA;
-        const int height = static_cast<int>(x_in.shape()[2]);
-        const int width = static_cast<int>(x_in.shape()[3]);
-        const std::size_t tile = tile_size_for(height, width);
-        if (tile == 0)
-            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
-        const auto full_dim = [](const int dimension, const int block) {
-            return static_cast<int>(static_cast<std::size_t>(dimension) >> block);
-        };
-
-        const cudaStream_t stream = cuda_backend ? getCurrentCUDAStream() : nullptr;
-        x_in.sync_to_stream(stream);
-        y_in.sync_to_stream(stream);
-        bind_weights_to_stream(stream);
-
-        if (dispatch_ && !cuda_backend && gpu_backend_of(pred) == GpuBackend::Vulkan &&
-            !fast_features_[0].is_valid()) {
-            // Release completed transient storage at the phase boundary before
-            // weight taps and activations pin additional allocator blocks.
-            gpu_trim_cached_memory(GpuBackend::Vulkan);
-        }
-
+    // The fast path's 3x3 weight taps, made once: CUDA's tensor-core layout and Vulkan's tap-major one; none elsewhere.
+    lfs::Result<Lpips::FastTaps> Lpips::fast_taps(const cudaStream_t stream, const bool cuda_backend, const Tensor& like) {
+        FastTaps result;
         std::size_t taps_bytes = 0;
         if (cuda_backend) {
             for (std::size_t i = 1; i < kLayers.size(); ++i) {
@@ -474,13 +513,12 @@ namespace lfs::core::nn::models {
                 taps_bytes += kernels::conv2d_weight_scratch_bytes(kLayers[i].cout, kLayers[i].cin,
                                                                    DataType::Float16);
             }
-        } else if (dispatch_ && gpu_backend_of(pred) == GpuBackend::Vulkan) {
+        } else if (dispatch_ && gpu_backend_of(like) == GpuBackend::Vulkan) {
             for (std::size_t i = 1; i < kLayers.size(); ++i) {
                 fast_weight_tap_offsets_[i] = taps_bytes;
                 taps_bytes += static_cast<std::size_t>(9 * kLayers[i].cout * kLayers[i].cin) * sizeof(uint16_t);
             }
         }
-        std::array<Tensor, 13> tap_views;
         if (taps_bytes > 0 && !fast_weight_taps_.is_valid()) {
             fast_weight_taps_ = Tensor::empty(shape_of({taps_bytes / sizeof(uint16_t)}), Device::GPU,
                                               DataType::Float16);
@@ -513,14 +551,12 @@ namespace lfs::core::nn::models {
         }
         if (fast_weight_taps_.is_valid())
             fast_weight_taps_.set_stream(stream);
-        const auto* taps_base = taps_bytes > 0
-                                    ? static_cast<const unsigned char*>(fast_weight_taps_.data_ptr())
-                                    : nullptr;
+        result.base = taps_bytes > 0 ? static_cast<const unsigned char*>(fast_weight_taps_.data_ptr()) : nullptr;
 
-        if (dispatch_ && taps_base) {
+        if (dispatch_ && result.base) {
             for (std::size_t i = 1; i < kLayers.size(); ++i) {
                 const auto shape = shape_of({9, static_cast<std::size_t>(kLayers[i].cout), static_cast<std::size_t>(kLayers[i].cin)});
-                tap_views[i] = cuda_backend
+                result.views[i] = cuda_backend
                                    ? Tensor::from_blob(
                                          static_cast<unsigned char*>(fast_weight_taps_.data_ptr()) + fast_weight_tap_offsets_[i],
                                          shape, Device::GPU, DataType::Float16, stream)
@@ -532,81 +568,89 @@ namespace lfs::core::nn::models {
             }
         }
 
+        return result;
+    }
+
+    lfs::Result<float> Lpips::run_fast(const Tensor& pred, const Tensor& target, const InputScaling scaling,
+                                       const MaskWeights* mask) {
+        const std::array<const Tensor*, 1> preds{&pred};
+        auto values = run_fast(preds, target, scaling, mask);
+        if (!values)
+            return std::move(values.error());
+        if (!std::isfinite(values->front()))
+            return lpips_error(lfs::ErrorCode::Internal, "LPIPS produced a non-finite value");
+        return values->front();
+    }
+
+    // Each tile's target runs through the network once and keeps its five stage features; then each prediction runs
+    // alone and is scored against them at every stage by the pool reduce (prediction first, target second), into its
+    // own scores. A non-finite score comes back as it is.
+    lfs::Result<std::vector<float>> Lpips::run_fast(std::span<const Tensor* const> preds, const Tensor& target,
+                                                    const InputScaling scaling, const MaskWeights* mask) {
+        std::vector<Tensor> x_in;
+        for (const Tensor* pred : preds)
+            x_in.push_back(as_batch(*pred).contiguous());
+        Tensor y_in = as_batch(target).contiguous();
+        const bool cuda_backend = gpu_backend_of(target) == GpuBackend::CUDA;
+        const int height = static_cast<int>(y_in.shape()[2]);
+        const int width = static_cast<int>(y_in.shape()[3]);
+        const std::size_t tile = tile_size_for(height, width);
+        if (tile == 0)
+            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
+        const auto full_dim = [](const int dimension, const int block) {
+            return static_cast<int>(static_cast<std::size_t>(dimension) >> block);
+        };
+        const cudaStream_t stream = cuda_backend ? getCurrentCUDAStream() : nullptr;
+        for (auto& input : x_in)
+            input.sync_to_stream(stream);
+        y_in.sync_to_stream(stream);
+        bind_weights_to_stream(stream);
+
+        if (dispatch_ && !cuda_backend && gpu_backend_of(target) == GpuBackend::Vulkan &&
+            !fast_features_[0].is_valid()) {
+            // Release completed transient storage at the phase boundary before
+            // weight taps and activations pin additional allocator blocks.
+            gpu_trim_cached_memory(GpuBackend::Vulkan);
+        }
+        auto prepared_taps = fast_taps(stream, cuda_backend, target);
+        if (!prepared_taps)
+            return std::move(prepared_taps.error());
+        const auto& tap_views = prepared_taps->views;
+        const auto* taps_base = prepared_taps->base;
+
         const bool tiled = tile < static_cast<std::size_t>(std::max(height, width));
         const auto crop_height = std::min<std::size_t>(height, tile + 2 * kTileHalo);
         const auto crop_width = std::min<std::size_t>(width, tile + 2 * kTileHalo);
-        Tensor tile_x, tile_y;
-        if (tiled) {
-            tile_x = Tensor::empty(shape_of({1, 3, crop_height, crop_width}), Device::GPU);
-            tile_y = Tensor::empty(tile_x.shape(), Device::GPU);
+        // [0] and [1] are the ping-pong buffers of the image that runs, each pool followed by the second pooled output,
+        // which nothing reads; [2] keeps the target's first stage features and [3] its other four (58 channels).
+        for (auto& buffer : fast_features_) {
+            if (!buffer.is_valid() || buffer.numel() < 64 * crop_height * crop_width)
+                buffer = Tensor::empty(shape_of({64 * crop_height * crop_width}), Device::GPU, DataType::Float16);
+            buffer.set_stream(stream);
         }
-        const std::size_t max_feature_elems = 64ULL * crop_height * crop_width;
-        const bool share_rgb_features = dispatch_ && gpu_backend_of(pred) == GpuBackend::Vulkan;
-        if (share_rgb_features) {
-            fast_features_[1] = Tensor{};
-            for (std::size_t i = 0; i < fast_features_.size(); ++i) {
-                auto& buffer = fast_features_[i];
-                if (i == 1) {
-                    // After the RGB block, each side needs at most half of the
-                    // shared RGB scratch. Keep the two regions disjoint.
-                    buffer = fast_features_[0].slice(0, max_feature_elems / 2, max_feature_elems);
-                    continue;
-                }
-                // Complete the first block for one image before starting the other.
-                const std::size_t elements = max_feature_elems;
-                if (!buffer.is_valid() || buffer.numel() < elements)
-                    buffer = Tensor::empty(shape_of({elements}), Device::GPU, DataType::Float16);
-                buffer.set_stream(stream);
-            }
-        } else {
-            for (auto& buffer : fast_features_) {
-                if (!buffer.is_valid() || buffer.numel() < max_feature_elems)
-                    buffer = Tensor::empty(shape_of({max_feature_elems}), Device::GPU, DataType::Float16);
-                buffer.set_stream(stream);
-            }
-        }
-        if (!fast_scores_.is_valid())
-            fast_scores_ = Tensor::empty(shape_of({kBlocks}), Device::GPU, DataType::Float32);
+        std::array<std::size_t, kBlocks> stage_offsets{};
+        for (int stage = 2; stage < kBlocks; ++stage)
+            stage_offsets[stage] = stage_offsets[stage - 1] + kStageChannels[stage - 1] * (crop_height >> (stage - 1)) *
+                                                                  (crop_width >> (stage - 1));
+        // kBlocks scores per prediction, then one that the target's own pass adds to and nothing reads.
+        const std::size_t score_count = preds.size() * kBlocks + 1;
+        if (!fast_scores_.is_valid() || fast_scores_.numel() < score_count)
+            fast_scores_ = Tensor::empty(shape_of({score_count}), Device::GPU, DataType::Float32);
         fast_scores_.set_stream(stream);
-        auto* scores = fast_scores_.ptr<float>();
-        if (cuda_backend) {
-#if LFS_HAS_CUDA
-            LFS_CUDA_CHECK(cudaMemsetAsync(scores, 0, kBlocks * sizeof(float), stream));
-#else
-            return lpips_error(lfs::ErrorCode::Unsupported, "CUDA LPIPS is unavailable in this build");
-#endif
-        } else {
-            fast_scores_.zero_();
+        fast_scores_.zero_();
+        Tensor tile_input;
+        if (tiled) {
+            tile_input = Tensor::empty(shape_of({1, 3, crop_height, crop_width}), Device::GPU);
+            tile_input.set_stream(stream);
         }
-
-        const auto copy_tile = [&](const Tensor& source, Tensor& destination, const int cy0,
-                                   const int cx0, const int crop_h, const int crop_w) {
-            if (!cuda_backend) {
-                auto source_tile = source.slice(2, static_cast<std::size_t>(cy0),
-                                                static_cast<std::size_t>(cy0 + crop_h))
-                                       .slice(3, static_cast<std::size_t>(cx0),
-                                              static_cast<std::size_t>(cx0 + crop_w));
-                destination.copy_from(source_tile);
-                return;
-            }
-#if LFS_HAS_CUDA
-            const auto* src = static_cast<const float*>(source.data_ptr());
-            auto* dst = static_cast<float*>(destination.data_ptr());
-            const std::size_t source_plane = static_cast<std::size_t>(height) * width;
-            const std::size_t destination_plane = static_cast<std::size_t>(crop_h) * crop_w;
-            for (int c = 0; c < 3; ++c) {
-                const auto* src_channel = src + static_cast<std::size_t>(c) * source_plane +
-                                          static_cast<std::size_t>(cy0) * width + cx0;
-                auto* dst_channel = dst + static_cast<std::size_t>(c) * destination_plane;
-                LFS_CUDA_CHECK(cudaMemcpy2DAsync(
-                    dst_channel, static_cast<std::size_t>(crop_w) * sizeof(float), src_channel,
-                    static_cast<std::size_t>(width) * sizeof(float),
-                    static_cast<std::size_t>(crop_w) * sizeof(float), static_cast<std::size_t>(crop_h),
-                    cudaMemcpyDeviceToDevice, stream));
-            }
-#else
-            throw std::runtime_error("CUDA LPIPS tile copy is unavailable in this build");
-#endif
+        const auto view = [](const Tensor& buffer, const std::size_t offset, const TensorShape& shape) {
+            return buffer.slice(0, offset, offset + shape.elements()).reshape(shape);
+        };
+        const auto nchw = [](const std::size_t c, const std::size_t h, const std::size_t w) {
+            return shape_of({1, c, h, w});
+        };
+        const auto stage_feature = [&](const int stage, const TensorShape& shape) {
+            return view(fast_features_[stage == 0 ? 2 : 3], stage_offsets[static_cast<std::size_t>(stage)], shape);
         };
 
         for (int y0 = 0; y0 < height; y0 += static_cast<int>(tile)) {
@@ -617,221 +661,183 @@ namespace lfs::core::nn::models {
                 const int x1 = std::min(width, x0 + static_cast<int>(tile));
                 const int cx0 = std::max(0, x0 - static_cast<int>(kTileHalo));
                 const int cx1 = std::min(width, x1 + static_cast<int>(kTileHalo));
-                const int crop_h = cy1 - cy0;
-                const int crop_w = cx1 - cx0;
-                if (tiled) {
-                    if (!cuda_backend && tile_x.shape() != shape_of({1, 3, static_cast<std::size_t>(crop_h),
-                                                                     static_cast<std::size_t>(crop_w)})) {
-                        tile_x = Tensor::empty(shape_of({1, 3, static_cast<std::size_t>(crop_h),
-                                                         static_cast<std::size_t>(crop_w)}),
-                                               Device::GPU);
-                        tile_y = Tensor::empty(tile_x.shape(), Device::GPU);
-                    }
-                    copy_tile(x_in, tile_x, cy0, cx0, crop_h, crop_w);
-                    copy_tile(y_in, tile_y, cy0, cx0, crop_h, crop_w);
-                }
-                void* cur[2] = {tiled ? tile_x.data_ptr() : x_in.data_ptr(),
-                                tiled ? tile_y.data_ptr() : y_in.data_ptr()};
-                void* next[2] = {fast_features_[0].data_ptr(), fast_features_[1].data_ptr()};
-                // Prepare shaped, non-owning views before the inference loop. The
-                // ping-pong allocations, offsets and launch order stay unchanged.
-                std::array<std::array<Tensor, 2>, 13> inputs, outputs;
-                std::array<std::array<Tensor, 2>, kBlocks> features, pooled;
-                std::array<Tensor, kBlocks> score_views;
-                Tensor scratch;
-                if (dispatch_) {
-                    const auto make_view = [&](void* pointer, const TensorShape& shape,
-                                               const DataType dtype) {
-                        if (cuda_backend)
-                            return Tensor::from_blob(pointer, shape, Device::GPU, dtype, stream);
-                        if (pointer == x_in.data_ptr())
-                            return x_in.reshape(shape);
-                        if (pointer == y_in.data_ptr())
-                            return y_in.reshape(shape);
-                        if (tiled && pointer == tile_x.data_ptr())
-                            return tile_x.reshape(shape);
-                        if (tiled && pointer == tile_y.data_ptr())
-                            return tile_y.reshape(shape);
-                        for (auto& buffer : fast_features_) {
-                            if (pointer == buffer.data_ptr())
-                                return buffer.slice(0, 0, shape.elements()).reshape(shape);
+                const auto crop_h = static_cast<std::size_t>(cy1 - cy0), crop_w = static_cast<std::size_t>(cx1 - cx0);
+                const auto crop_of = [&](const Tensor& source) -> Tensor {
+                    if (!tiled)
+                        return source;
+                    if (!cuda_backend) {
+                        if (tile_input.shape() != nchw(3, crop_h, crop_w)) {
+                            tile_input = Tensor::empty(nchw(3, crop_h, crop_w), Device::GPU);
+                            tile_input.set_stream(stream);
                         }
-                        throw std::runtime_error("LPIPS Vulkan view does not belong to a model tensor");
-                    };
-                    void* read[2] = {cur[0], cur[1]};
-                    void* write[2] = {next[0], next[1]};
-                    if (share_rgb_features)
-                        write[1] = write[0];
-                    int h = crop_h, width = crop_w, index = 0;
+                        tile_input.copy_from(source.slice(2, static_cast<std::size_t>(cy0), static_cast<std::size_t>(cy1))
+                                                 .slice(3, static_cast<std::size_t>(cx0), static_cast<std::size_t>(cx1)));
+                        return tile_input;
+                    }
+#if LFS_HAS_CUDA
+                    const auto* src = static_cast<const float*>(source.data_ptr());
+                    auto* dst = static_cast<float*>(tile_input.data_ptr());
+                    const std::size_t source_plane = static_cast<std::size_t>(height) * width;
+                    for (int c = 0; c < 3; ++c)
+                        LFS_CUDA_CHECK(cudaMemcpy2DAsync(
+                            dst + static_cast<std::size_t>(c) * crop_h * crop_w, crop_w * sizeof(float),
+                            src + static_cast<std::size_t>(c) * source_plane + static_cast<std::size_t>(cy0) * width + cx0,
+                            static_cast<std::size_t>(width) * sizeof(float), crop_w * sizeof(float), crop_h,
+                            cudaMemcpyDeviceToDevice, stream));
+                    return Tensor::from_blob(tile_input.data_ptr(), nchw(3, crop_h, crop_w), Device::GPU,
+                                             DataType::Float32, stream);
+#else
+                    throw std::runtime_error("CUDA LPIPS tile copy is unavailable in this build");
+#endif
+                };
+                // One image through the network. side < 0: the target, whose stage features stay in [2] and [3];
+                // otherwise the prediction of that index, scored against them.
+                const auto run_side = [&](const Tensor& input, const int side) -> std::optional<lfs::Error> {
+                    Tensor cur = input;
+                    int held = -1; // the work buffer that holds cur, -1 for the input or a stage feature
+                    std::size_t h = crop_h, wd = crop_w;
+                    int layer = 0;
                     for (int stage = 0; stage < kBlocks; ++stage) {
-                        for (int i = 0; i < kStageLayers[stage]; ++i, ++index) {
-                            const auto& spec = kLayers[index];
-                            for (int side = 0; side < 2; ++side) {
-                                inputs[index][side] = make_view(read[side],
-                                                                shape_of({1, static_cast<std::size_t>(spec.cin), static_cast<std::size_t>(h), static_cast<std::size_t>(width)}),
-                                                                index == 0 ? DataType::Float32 : DataType::Float16);
-                                outputs[index][side] = make_view(write[side],
-                                                                 shape_of({1, static_cast<std::size_t>(spec.cout), static_cast<std::size_t>(h), static_cast<std::size_t>(width)}),
-                                                                 DataType::Float16);
-                                std::swap(read[side], write[side]);
-                                if (index == 0)
-                                    write[side] = fast_features_[side + 2].data_ptr();
-                            }
-                        }
-                        if (share_rgb_features && stage == 0)
-                            write[1] = fast_features_[1].data_ptr();
-                        for (int side = 0; side < 2; ++side) {
-                            features[stage][side] = outputs[index - 1][side];
-                            if (stage + 1 < kBlocks) {
-                                pooled[stage][side] = make_view(
-                                    write[side],
-                                    shape_of({1, static_cast<std::size_t>(kLayers[index - 1].cout), static_cast<std::size_t>(h / 2), static_cast<std::size_t>(width / 2)}),
-                                    DataType::Float16);
-                                std::swap(read[side], write[side]);
-                            }
-                        }
-                        score_views[stage] = cuda_backend
-                                                 ? Tensor::from_blob(scores + stage, shape_of({1}), Device::GPU, DataType::Float32, stream)
-                                                 : fast_scores_.slice(0, static_cast<std::size_t>(stage), static_cast<std::size_t>(stage + 1));
-                        h /= 2;
-                        width /= 2;
-                    }
-                }
-                int cur_h = crop_h;
-                int cur_w = crop_w;
-                int layer = 0;
-                for (int stage = 0; stage < kBlocks; ++stage) {
-                    if (share_rgb_features && stage == 0) {
-                        for (int side = 0; side < 2; ++side) {
-                            dispatch_->rgb_conv(inputs[0][side], w("vgg.features.0.weight"),
-                                                w("vgg.features.0.bias"), outputs[0][side],
-                                                {scaling_shift_, scaling_scale_, scaling == InputScaling::Normalize});
-                            Conv2dParams params;
-                            params.pad_h = params.pad_w = 1;
-                            params.activation = Activation::Relu;
-                            dispatch_->convolution(inputs[1][side], w("vgg.features.2.weight"),
-                                                   tap_views[1], w("vgg.features.2.bias"),
-                                                   outputs[1][side], scratch, params);
-                        }
-                        layer = kStageLayers[0];
-                    } else {
-                        for (int i = 0; i < kStageLayers[static_cast<std::size_t>(stage)]; ++i,
-                                 ++layer) {
+                        const int layers = kStageLayers[static_cast<std::size_t>(stage)];
+                        for (int i = 0; i < layers; ++i, ++layer) {
                             const auto& spec = kLayers[static_cast<std::size_t>(layer)];
                             const auto& weight = w(std::format("vgg.features.{}.weight", spec.index));
                             const auto& bias = w(std::format("vgg.features.{}.bias", spec.index));
-                            for (int side = 0; side < 2; ++side) {
-                                if (dispatch_) {
-                                    if (layer == 0) {
-                                        dispatch_->rgb_conv(inputs[layer][side], weight, bias, outputs[layer][side],
-                                                            {scaling_shift_, scaling_scale_, scaling == InputScaling::Normalize});
-                                    } else {
-                                        Conv2dParams params;
-                                        params.pad_h = params.pad_w = 1;
-                                        params.activation = Activation::Relu;
-                                        dispatch_->convolution(inputs[layer][side], weight, tap_views[layer], bias,
-                                                               outputs[layer][side], scratch, params);
-                                    }
-                                } else if (layer == 0) {
+                            const auto shape = nchw(static_cast<std::size_t>(spec.cout), h, wd);
+                            const bool keep = side < 0 && i + 1 == layers;
+                            const int target_buffer = keep ? -1 : (held == 0 ? 1 : 0);
+                            Tensor out = keep ? stage_feature(stage, shape)
+                                              : view(fast_features_[static_cast<std::size_t>(target_buffer)], 0, shape);
+                            if (dispatch_) {
+                                if (layer == 0) {
+                                    dispatch_->rgb_conv(cur, weight, bias, out,
+                                                        {scaling_shift_, scaling_scale_, scaling == InputScaling::Normalize});
+                                } else {
+                                    Conv2dParams params;
+                                    params.pad_h = params.pad_w = 1;
+                                    params.activation = Activation::Relu;
+                                    Tensor scratch;
+                                    dispatch_->convolution(cur, weight, tap_views[static_cast<std::size_t>(layer)], bias, out,
+                                                           scratch, params);
+                                }
+                            } else {
 #if LFS_HAS_CUDA
-                                    kernels::lpips_rgb_conv3x3(
-                                        static_cast<const float*>(cur[side]), weight.data_ptr(),
-                                        bias.data_ptr(), next[side], scaling_shift_.data(),
-                                        scaling_scale_.data(), scaling == InputScaling::Normalize, 1, cur_h,
-                                        cur_w, stream);
-#else
-                                    return lpips_error(lfs::ErrorCode::Unsupported,
-                                                       "CUDA LPIPS kernels are unavailable in this build");
-#endif
+                                if (layer == 0) {
+                                    kernels::lpips_rgb_conv3x3(static_cast<const float*>(cur.data_ptr()), weight.data_ptr(),
+                                                               bias.data_ptr(), out.data_ptr(), scaling_shift_.data(),
+                                                               scaling_scale_.data(), scaling == InputScaling::Normalize, 1,
+                                                               static_cast<int>(h), static_cast<int>(wd), stream);
                                 } else {
                                     const void* weight_taps =
-                                        taps_base
-                                            ? taps_base + fast_weight_tap_offsets_[static_cast<std::size_t>(layer)]
-                                            : nullptr;
-                                    kernels::conv2d_implicit(
-                                        cur[side], weight.data_ptr(), weight_taps, bias.data_ptr(), next[side],
-                                        nullptr, 1, spec.cin, cur_h, cur_w, spec.cout, 3, 3, cur_h, cur_w,
-                                        1, 1, 1, 1, 1, 1, 0, static_cast<int>(Activation::Relu),
-                                        DataType::Float16, stream);
+                                        taps_base ? taps_base + fast_weight_tap_offsets_[static_cast<std::size_t>(layer)]
+                                                  : nullptr;
+                                    kernels::conv2d_implicit(cur.data_ptr(), weight.data_ptr(), weight_taps, bias.data_ptr(),
+                                                             out.data_ptr(), nullptr, 1, spec.cin, static_cast<int>(h),
+                                                             static_cast<int>(wd), spec.cout, 3, 3, static_cast<int>(h),
+                                                             static_cast<int>(wd), 1, 1, 1, 1, 1, 1, 0,
+                                                             static_cast<int>(Activation::Relu), DataType::Float16, stream);
                                 }
+#else
+                                return lpips_error(lfs::ErrorCode::Unsupported,
+                                                   "CUDA LPIPS kernels are unavailable in this build");
+#endif
                             }
-                            std::swap(cur[0], next[0]);
-                            std::swap(cur[1], next[1]);
-                            if (layer == 0) {
-                                next[0] = fast_features_[2].data_ptr();
-                                next[1] = fast_features_[3].data_ptr();
-                            }
+                            cur = out;
+                            held = target_buffer;
+                        }
+                        const int factor = 1 << stage;
+                        const int feature_h = full_dim(height, stage);
+                        const int feature_w = full_dim(width, stage);
+                        const int gy0 = y0 / factor;
+                        const int gy1 = std::min(feature_h, y1 / factor);
+                        const int gx0 = x0 / factor;
+                        const int gx1 = std::min(feature_w, x1 / factor);
+                        const int ih = static_cast<int>(h), iw = static_cast<int>(wd);
+                        const int interior_y0 = std::clamp(gy0 - cy0 / factor, 0, ih);
+                        const int interior_y1 = std::clamp(gy1 - cy0 / factor, 0, ih);
+                        const int interior_x0 = std::clamp(gx0 - cx0 / factor, 0, iw);
+                        const int interior_x1 = std::clamp(gx1 - cx0 / factor, 0, iw);
+                        const bool last = stage + 1 == kBlocks;
+                        const auto channels = kStageChannels[static_cast<std::size_t>(stage)];
+                        const Tensor target_feature = stage_feature(stage, nchw(channels, h, wd));
+                        const int next_buffer = held == 0 ? 1 : 0;
+                        Tensor pooled, unread;
+                        if (!last) {
+                            const auto pooled_shape = nchw(channels, h / 2, wd / 2);
+                            pooled = view(fast_features_[static_cast<std::size_t>(next_buffer)], 0, pooled_shape);
+                            unread = view(fast_features_[static_cast<std::size_t>(next_buffer)], pooled_shape.elements(),
+                                          pooled_shape);
+                        }
+                        const std::size_t slot =
+                            side < 0 ? preds.size() * kBlocks : static_cast<std::size_t>(side * kBlocks + stage);
+                        const float inverse_count =
+                            mask ? 1.0f : 1.0f / (static_cast<float>(feature_h) * static_cast<float>(feature_w));
+                        if (dispatch_) {
+                            Tensor score = fast_scores_.slice(0, slot, slot + 1);
+                            dispatch_->pool_reduce(cur, target_feature, w(std::format("lin{}.weight", stage)), score, pooled,
+                                                   unread,
+                                                   {interior_y0, interior_y1, interior_x0, interior_x1, inverse_count,
+                                                    mask ? &mask->maps[static_cast<std::size_t>(stage)] : nullptr,
+                                                    feature_w, cy0 / factor, cx0 / factor});
+                        } else {
+#if LFS_HAS_CUDA
+                            kernels::lpips_pool_reduce(
+                                cur.data_ptr(), target_feature.data_ptr(), w(std::format("lin{}.weight", stage)).data_ptr(),
+                                fast_scores_.ptr<float>() + slot, last ? nullptr : pooled.data_ptr(),
+                                last ? nullptr : unread.data_ptr(), 1, static_cast<int>(channels), ih, iw, interior_y0,
+                                interior_y1, interior_x0, interior_x1, inverse_count,
+                                mask ? mask->maps[static_cast<std::size_t>(stage)].ptr<float>() : nullptr, feature_w,
+                                cy0 / factor, cx0 / factor, stream);
+#else
+                            return lpips_error(lfs::ErrorCode::Unsupported,
+                                               "CUDA LPIPS kernels are unavailable in this build");
+#endif
+                        }
+                        if (!last) {
+                            cur = pooled;
+                            held = next_buffer;
+                            h /= 2;
+                            wd /= 2;
                         }
                     }
-                    const int factor = 1 << stage;
-                    const int feature_h = full_dim(height, stage);
-                    const int feature_w = full_dim(width, stage);
-                    const int gy0 = y0 / factor;
-                    const int gy1 = std::min(feature_h, y1 / factor);
-                    const int gx0 = x0 / factor;
-                    const int gx1 = std::min(feature_w, x1 / factor);
-                    const int interior_y0 = std::clamp(gy0 - cy0 / factor, 0, cur_h);
-                    const int interior_y1 = std::clamp(gy1 - cy0 / factor, 0, cur_h);
-                    const int interior_x0 = std::clamp(gx0 - cx0 / factor, 0, cur_w);
-                    const int interior_x1 = std::clamp(gx1 - cx0 / factor, 0, cur_w);
-                    const bool last = stage + 1 == kBlocks;
-                    const int channels = kLayers[static_cast<std::size_t>(layer - 1)].cout;
-                    if (dispatch_) {
-                        dispatch_->pool_reduce(features[stage][0], features[stage][1], w(std::format("lin{}.weight", stage)),
-                                               score_views[stage], pooled[stage][0], pooled[stage][1],
-                                               {interior_y0, interior_y1, interior_x0, interior_x1,
-                                                mask ? 1.0f : 1.0f / (static_cast<float>(feature_h) * static_cast<float>(feature_w)),
-                                                mask ? &mask->maps[static_cast<std::size_t>(stage)] : nullptr,
-                                                feature_w, cy0 / factor, cx0 / factor});
-                    } else {
-#if LFS_HAS_CUDA
-                        kernels::lpips_pool_reduce(
-                            cur[0], cur[1], w(std::format("lin{}.weight", stage)).data_ptr(),
-                            scores + stage, last ? nullptr : next[0], last ? nullptr : next[1], 1,
-                            channels, cur_h, cur_w, interior_y0, interior_y1, interior_x0, interior_x1,
-                            mask ? 1.0f : 1.0f / (static_cast<float>(feature_h) * static_cast<float>(feature_w)),
-                            mask ? mask->maps[static_cast<std::size_t>(stage)].ptr<float>() : nullptr,
-                            feature_w, cy0 / factor, cx0 / factor, stream);
-#else
-                        return lpips_error(lfs::ErrorCode::Unsupported,
-                                           "CUDA LPIPS kernels are unavailable in this build");
-#endif
-                    }
-                    if (!last) {
-                        std::swap(cur[0], next[0]);
-                        std::swap(cur[1], next[1]);
-                        cur_h /= 2;
-                        cur_w /= 2;
-                    }
-                }
+                    return std::nullopt;
+                };
+                if (auto error = run_side(crop_of(y_in), -1))
+                    return std::move(*error);
+                for (std::size_t p = 0; p < x_in.size(); ++p)
+                    if (auto error = run_side(crop_of(x_in[p]), static_cast<int>(p)))
+                        return std::move(*error);
             }
         }
 
-        std::array<float, kBlocks> values{};
-        if (cuda_backend) {
-#if LFS_HAS_CUDA
-            LFS_CUDA_CHECK(cudaMemcpyAsync(values.data(), scores, kBlocks * sizeof(float),
-                                           cudaMemcpyDeviceToHost, stream));
-            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-#else
-            return lpips_error(lfs::ErrorCode::Unsupported, "CUDA LPIPS is unavailable in this build");
-#endif
-        } else {
-            const auto values_cpu = fast_scores_.cpu();
-            std::copy_n(values_cpu.ptr<float>(), kBlocks, values.begin());
+        const auto values_cpu = fast_scores_.cpu();
+        const auto* values = values_cpu.ptr<float>();
+        std::vector<float> totals;
+        for (std::size_t p = 0; p < preds.size(); ++p) {
+            float total = 0.0f;
+            for (int stage = 0; stage < kBlocks; ++stage) {
+                const float value = values[p * kBlocks + static_cast<std::size_t>(stage)];
+                total += mask ? static_cast<float>(value / mask->sums[static_cast<std::size_t>(stage)]) : value;
+            }
+            totals.push_back(total);
         }
-        float total = 0.0f;
-        for (int stage = 0; stage < kBlocks; ++stage) {
-            const float value = values[static_cast<std::size_t>(stage)];
-            total += mask ? static_cast<float>(value / mask->sums[static_cast<std::size_t>(stage)]) : value;
-        }
-        if (!std::isfinite(total))
-            return lpips_error(lfs::ErrorCode::Internal, "LPIPS produced a non-finite value");
-        return total;
+        return totals;
     }
 
     lfs::Result<float> Lpips::run_tiled(const Tensor& pred, const Tensor& target,
                                         const InputScaling scaling, const MaskWeights* mask) {
+        const std::array<const Tensor*, 1> preds{&pred};
+        auto values = run_tiled(preds, target, scaling, mask);
+        if (!values)
+            return std::move(values.error());
+        return values->front();
+    }
+
+    // Every prediction is scored against the same target, which goes through the network once per tile. Each
+    // prediction's tiles and blocks run and add up in the order a call of its own takes.
+    lfs::Result<std::vector<float>> Lpips::run_tiled(std::span<const Tensor* const> preds, const Tensor& target,
+                                                     const InputScaling scaling, const MaskWeights* mask) {
+        const Tensor& pred = *preds.front();
         if (pred.ndim() != 3 && pred.ndim() != 4)
             return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled inputs must be rank 3 or 4");
         const int height = static_cast<int>(pred.shape()[pred.ndim() - 2]);
@@ -847,7 +853,7 @@ namespace lfs::core::nn::models {
             std::size_t region_count;
             Tensor value;
         };
-        std::vector<TileScore> tile_scores;
+        std::vector<std::vector<TileScore>> tile_scores(preds.size());
         std::array<std::size_t, kBlocks> counts{};
         const auto full_dim = [](const int dimension, const int block) {
             return static_cast<int>(static_cast<std::size_t>(dimension) >> block);
@@ -868,96 +874,100 @@ namespace lfs::core::nn::models {
                 const int cx0 = std::max(0, x0 - static_cast<int>(kTileHalo));
                 const int cx1 = std::min(width, x1 + static_cast<int>(kTileHalo));
                 const auto target_tile = crop(target, cy0, cy1, cx0, cx1);
-                const auto pred_tile = crop(pred, cy0, cy1, cx0, cx1);
 
                 LpipsTaps target_taps;
-                LpipsTaps pred_taps;
                 // Without the CUDA activation arena, extract each tile's features
                 // once instead of running the paired network on (tile, tile).
-                if (gpu_backend_of(pred) != GpuBackend::CUDA) {
-                    auto target_features = extract_normalized_features(target_tile, scaling);
-                    if (!target_features)
-                        return std::move(target_features.error());
-                    target_taps.normalized_features = std::move(*target_features);
-                    auto pred_features = extract_normalized_features(pred_tile, scaling);
-                    if (!pred_features)
-                        return std::move(pred_features.error());
-                    pred_taps.normalized_features = std::move(*pred_features);
-                } else {
-                    auto target_result = run_untiled(
-                        target_tile, target_tile, scaling, &target_taps, nullptr);
-                    if (!target_result)
-                        return std::move(target_result.error());
-                    release_activations();
-                    auto pred_result = run_untiled(
-                        pred_tile, pred_tile, scaling, &pred_taps, nullptr);
-                    if (!pred_result)
-                        return std::move(pred_result.error());
-                    release_activations();
-                }
-                for (int block = 0; block < kBlocks; ++block) {
-                    const int factor = 1 << block;
-                    const int feature_h = full_dim(height, block);
-                    const int feature_w = full_dim(width, block);
-                    const int gy0 = y0 / factor;
-                    const int gy1 = std::min(feature_h, y1 / factor);
-                    const int gx0 = x0 / factor;
-                    const int gx1 = std::min(feature_w, x1 / factor);
-                    const int ly0 = gy0 - cy0 / factor;
-                    const int ly1 = gy1 - cy0 / factor;
-                    const int lx0 = gx0 - cx0 / factor;
-                    const int lx1 = gx1 - cx0 / factor;
-                    if (ly1 <= ly0 || lx1 <= lx0)
-                        continue;
-                    const auto& target_feature = target_taps.normalized_features[block];
-                    const auto& pred_feature = pred_taps.normalized_features[block];
-                    const auto target_region = target_feature.slice(
-                                                                 2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
-                                                   .slice(3, static_cast<std::size_t>(lx0),
-                                                          static_cast<std::size_t>(lx1));
-                    const auto pred_region = pred_feature.slice(
-                                                             2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
-                                                 .slice(3, static_cast<std::size_t>(lx0),
-                                                        static_cast<std::size_t>(lx1));
-                    const auto difference = pred_region.sub(target_region).square();
-                    const auto linear_weight = w(std::format("lin{}.weight", block)).to(DataType::Float32);
-                    const auto score = conv(difference, linear_weight);
-                    const auto region_count = static_cast<std::size_t>(ly1 - ly0) *
-                                              static_cast<std::size_t>(lx1 - lx0);
-                    if (mask) {
-                        const auto region_weights =
-                            mask->maps[static_cast<std::size_t>(block)]
-                                .slice(0, static_cast<std::size_t>(gy0), static_cast<std::size_t>(gy1))
-                                .slice(1, static_cast<std::size_t>(gx0), static_cast<std::size_t>(gx1))
-                                .contiguous()
-                                .unsqueeze(0)
-                                .unsqueeze(0);
-                        tile_scores.push_back({block, region_count, score.mul(region_weights).sum()});
-                    } else {
-                        tile_scores.push_back({block, region_count, score.mean()});
+                const bool extract = gpu_backend_of(pred) != GpuBackend::CUDA;
+                const auto features_of = [&](const Tensor& tile_input, LpipsTaps& taps) -> std::optional<lfs::Error> {
+                    if (extract) {
+                        auto features = extract_normalized_features(tile_input, scaling);
+                        if (!features)
+                            return std::move(features.error());
+                        taps.normalized_features = std::move(*features);
+                        return std::nullopt;
                     }
-                    counts[block] += region_count;
+                    auto result = run_untiled(tile_input, tile_input, scaling, &taps, nullptr);
+                    if (!result)
+                        return std::move(result.error());
+                    release_activations();
+                    return std::nullopt;
+                };
+                if (auto error = features_of(target_tile, target_taps))
+                    return std::move(*error);
+                for (std::size_t p = 0; p < preds.size(); ++p) {
+                    const auto pred_tile = crop(*preds[p], cy0, cy1, cx0, cx1);
+                    LpipsTaps pred_taps;
+                    if (auto error = features_of(pred_tile, pred_taps))
+                        return std::move(*error);
+                    for (int block = 0; block < kBlocks; ++block) {
+                        const int factor = 1 << block;
+                        const int feature_h = full_dim(height, block);
+                        const int feature_w = full_dim(width, block);
+                        const int gy0 = y0 / factor;
+                        const int gy1 = std::min(feature_h, y1 / factor);
+                        const int gx0 = x0 / factor;
+                        const int gx1 = std::min(feature_w, x1 / factor);
+                        const int ly0 = gy0 - cy0 / factor;
+                        const int ly1 = gy1 - cy0 / factor;
+                        const int lx0 = gx0 - cx0 / factor;
+                        const int lx1 = gx1 - cx0 / factor;
+                        if (ly1 <= ly0 || lx1 <= lx0)
+                            continue;
+                        const auto& target_feature = target_taps.normalized_features[block];
+                        const auto& pred_feature = pred_taps.normalized_features[block];
+                        const auto target_region = target_feature.slice(
+                                                                     2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
+                                                       .slice(3, static_cast<std::size_t>(lx0),
+                                                              static_cast<std::size_t>(lx1));
+                        const auto pred_region = pred_feature.slice(
+                                                                 2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
+                                                     .slice(3, static_cast<std::size_t>(lx0),
+                                                            static_cast<std::size_t>(lx1));
+                        const auto difference = pred_region.sub(target_region).square();
+                        const auto linear_weight = w(std::format("lin{}.weight", block)).to(DataType::Float32);
+                        const auto score = conv(difference, linear_weight);
+                        const auto region_count = static_cast<std::size_t>(ly1 - ly0) *
+                                                  static_cast<std::size_t>(lx1 - lx0);
+                        if (mask) {
+                            const auto region_weights =
+                                mask->maps[static_cast<std::size_t>(block)]
+                                    .slice(0, static_cast<std::size_t>(gy0), static_cast<std::size_t>(gy1))
+                                    .slice(1, static_cast<std::size_t>(gx0), static_cast<std::size_t>(gx1))
+                                    .contiguous()
+                                    .unsqueeze(0)
+                                    .unsqueeze(0);
+                            tile_scores[p].push_back({block, region_count, score.mul(region_weights).sum()});
+                        } else {
+                            tile_scores[p].push_back({block, region_count, score.mean()});
+                        }
+                        if (p == 0)
+                            counts[block] += region_count;
+                    }
                 }
                 target_taps = LpipsTaps{};
-                pred_taps = LpipsTaps{};
             }
         }
         // The first readback waits for every tile; the rest find the GPU done.
-        std::array<double, kBlocks> weighted{};
-        for (const auto& score : tile_scores) {
-            const auto value = static_cast<double>(score.value.item<float>());
-            weighted[score.block] += mask ? value : value * score.region_count;
+        std::vector<float> totals;
+        for (const auto& scores : tile_scores) {
+            std::array<double, kBlocks> weighted{};
+            for (const auto& score : scores) {
+                const auto value = static_cast<double>(score.value.item<float>());
+                weighted[score.block] += mask ? value : value * score.region_count;
+            }
+            double total = 0.0;
+            for (int block = 0; block < kBlocks; ++block) {
+                const auto denominator = static_cast<std::size_t>(full_dim(height, block)) *
+                                         static_cast<std::size_t>(full_dim(width, block));
+                if (counts[block] != denominator)
+                    return lpips_error(lfs::ErrorCode::Internal, "LPIPS tiled coverage is incomplete");
+                total += weighted[block] /
+                         (mask ? mask->sums[static_cast<std::size_t>(block)] : static_cast<double>(denominator));
+            }
+            totals.push_back(static_cast<float>(total));
         }
-        double total = 0.0;
-        for (int block = 0; block < kBlocks; ++block) {
-            const auto denominator = static_cast<std::size_t>(full_dim(height, block)) *
-                                     static_cast<std::size_t>(full_dim(width, block));
-            if (counts[block] != denominator)
-                return lpips_error(lfs::ErrorCode::Internal, "LPIPS tiled coverage is incomplete");
-            total += weighted[block] /
-                     (mask ? mask->sums[static_cast<std::size_t>(block)] : static_cast<double>(denominator));
-        }
-        return static_cast<float>(total);
+        return totals;
     }
 
     lfs::Result<std::array<Tensor, kBlocks>> Lpips::extract_normalized_features(

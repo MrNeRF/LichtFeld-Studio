@@ -5,6 +5,7 @@
 #include "core/nn.hpp"
 #include "cuda_backend_test.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "lpips_test_support.hpp"
 #include "metrics/metrics.hpp"
 
 #include <cuda_runtime.h>
@@ -36,13 +37,7 @@ namespace {
 
     fs::path repo_root() { return PROJECT_ROOT_PATH; }
 
-    fs::path weights_path() {
-        if (const char* env = std::getenv("LFS_LPIPS_WEIGHTS"); env && env[0])
-            return env;
-        if (const char* home = std::getenv("HOME"); home && home[0])
-            return fs::path(home) / ".lichtfeld/onnx/lpips-vgg16-v0.1.lfw";
-        return {};
-    }
+    using lfs::test::lpips_weights_path;
 
     Tensor chw_tensor(const std::vector<float>& values, int height, int width,
                       Device device = Device::GPU) {
@@ -115,7 +110,7 @@ namespace {
     }
 
     std::optional<lfs::core::nn::models::Lpips> load_model(DataType dtype = DataType::Float32) {
-        const auto path = weights_path();
+        const auto path = lpips_weights_path();
         if (path.empty() || !fs::is_regular_file(path))
             return std::nullopt;
         auto loaded = lfs::core::nn::models::Lpips::load(path, Device::GPU, dtype);
@@ -132,8 +127,8 @@ namespace {
             if (this->IsSkipped()) {
                 return;
             }
-            if (!fs::is_regular_file(weights_path()))
-                GTEST_SKIP() << "LPIPS weights absent: " << weights_path();
+            if (!fs::is_regular_file(lpips_weights_path()))
+                GTEST_SKIP() << "LPIPS weights absent: " << lpips_weights_path();
         }
     };
 
@@ -245,7 +240,7 @@ TEST_F(LpipsTest, TiledMatchesUntiled) {
     auto untiled = load_model();
     constexpr std::size_t small_budget = 64ULL * 1024ULL * 1024ULL;
     auto tiled_loaded = Lpips::load(
-        weights_path(), Device::GPU, DataType::Float32,
+        lpips_weights_path(), Device::GPU, DataType::Float32,
         lfs::core::nn::models::InputScaling::Identity, small_budget);
     ASSERT_TRUE(untiled.has_value());
     ASSERT_TRUE(tiled_loaded.has_value()) << tiled_loaded.error().detail();
@@ -263,7 +258,7 @@ TEST_F(LpipsTest, TiledMatchesUntiled) {
 TEST_F(LpipsTest, FastTilingCoversOddSyntheticImage) {
     auto [a, b] = synthetic_pair(257, 319);
     auto untiled = load_model(DataType::Float16);
-    auto tiled = Lpips::load(weights_path(), Device::GPU, DataType::Float16,
+    auto tiled = Lpips::load(lpips_weights_path(), Device::GPU, DataType::Float16,
                              lfs::core::nn::models::InputScaling::Identity, 24ULL * 1024 * 1024);
     ASSERT_TRUE(untiled);
     ASSERT_TRUE(tiled);
@@ -345,7 +340,7 @@ TEST_F(LpipsTest, TiledRealPairMatchesUntiled) {
         auto real_b = load_rgb(bicycle_b());
         constexpr std::size_t real_budget = 1024ULL * 1024ULL * 1024ULL;
         auto real_tiled_loaded = Lpips::load(
-            weights_path(), Device::GPU, DataType::Float32,
+            lpips_weights_path(), Device::GPU, DataType::Float32,
             lfs::core::nn::models::InputScaling::Identity, real_budget);
         ASSERT_TRUE(real_tiled_loaded.has_value()) << real_tiled_loaded.error().detail();
         auto real_tiled = std::move(*real_tiled_loaded);
@@ -374,7 +369,7 @@ TEST_F(LpipsTest, TiledFastMatchesUntiled) {
     auto untiled_loaded = load_model(DataType::Float16);
     constexpr std::size_t tiled_budget = 512ULL * 1024ULL * 1024ULL;
     auto tiled_loaded = Lpips::load(
-        weights_path(), Device::GPU, DataType::Float16,
+        lpips_weights_path(), Device::GPU, DataType::Float16,
         lfs::core::nn::models::InputScaling::Identity, tiled_budget);
     ASSERT_TRUE(untiled_loaded.has_value());
     ASSERT_TRUE(tiled_loaded.has_value()) << tiled_loaded.error().detail();
@@ -654,7 +649,7 @@ namespace {
                                                    {DataType::Float16, 24ULL << 20}}};
 
     Lpips load_path(const PathConfig& path) {
-        auto loaded = Lpips::load(weights_path(), Device::CUDA, path.dtype,
+        auto loaded = Lpips::load(lpips_weights_path(), Device::CUDA, path.dtype,
                                   lfs::core::nn::models::InputScaling::Identity, path.budget);
         if (!loaded)
             throw std::runtime_error(std::string(loaded.error().detail()));
