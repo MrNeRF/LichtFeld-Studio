@@ -278,6 +278,68 @@ namespace {
         }
     }
 
+    // MRNF's keep-covered: both decays scale by the row's reach, clamped to [0, 1]; at reach 0 the scales stay as
+    // they are. Rows without renders keep their opacity (opacity_decay_rendered_only).
+    TEST_P(PortableDensifyOps, MrnfDecayScalesByReach) {
+        constexpr size_t n = 263;
+        auto raw = values(n, 1.5f, 9);
+        raw[3] = std::numeric_limits<float>::infinity();
+        const auto log_scales = values(3 * n, 0.4f, 11);
+        const auto frozen = every(n, 5);
+        constexpr std::array<float, 6> kReach{-0.5f, 0.0f, 0.3f, 1.0f, 1.7f, 0.75f};
+        std::vector<float> reach(n), rendered(n);
+        for (size_t i = 0; i < n; ++i) {
+            reach[i] = kReach[i % kReach.size()];
+            rendered[i] = i % 4 == 0 ? 0.0f : 2.0f;
+        }
+        const ops::DecayParams params{.opacity_decay = 0.02f,
+                                      .scale_decay = 0.01f,
+                                      .train_t = 0.4f,
+                                      .rendered_count = gpu(rendered),
+                                      .reach = gpu(reach)};
+        auto raw_gpu = gpu(raw);
+        auto scales_gpu = gpu_rows(log_scales, 3);
+        mrnf().decay(raw_gpu, scales_gpu, gpu_bool(frozen), params);
+
+        // mrnf_decay_kernel of mrnf_kernels.cu.
+        auto expected_raw = raw;
+        auto expected_scales = log_scales;
+        std::vector<bool> scales_kept(n), opacity_kept(n);
+        for (size_t i = 0; i < n; ++i) {
+            scales_kept[i] = opacity_kept[i] = frozen[i];
+            if (frozen[i])
+                continue;
+            const float r = std::clamp(reach[i], 0.0f, 1.0f);
+            const float t = (1.0f - params.train_t) * r;
+            const float delta = params.opacity_decay * t;
+            if (rendered[i] > 0.0f && (delta != 0.0f || std::isinf(raw[i]))) {
+                const float p = std::clamp(sigmoid(raw[i]) - delta, 1e-12f, std::nextafter(1.0f, 0.0f));
+                expected_raw[i] = std::log(p / (1.0f - p));
+            } else {
+                opacity_kept[i] = true;
+            }
+            if (!(r > 0.0f)) {
+                scales_kept[i] = true;
+                continue;
+            }
+            for (int d = 0; d < 3; ++d)
+                expected_scales[i * 3 + d] =
+                    std::log(std::max(std::exp(log_scales[i * 3 + d]) * (1.0f - params.scale_decay * t), 1e-12f));
+        }
+        const auto actual_raw = host_f(raw_gpu);
+        const auto actual_scales = host_f(scales_gpu);
+        expect_close(actual_raw, expected_raw, "mrnf.decay_reach.opacity");
+        expect_close(actual_scales, expected_scales, "mrnf.decay_reach.scales");
+        for (size_t i = 0; i < n; ++i) {
+            if (opacity_kept[i])
+                EXPECT_EQ(std::bit_cast<uint32_t>(actual_raw[i]), std::bit_cast<uint32_t>(raw[i])) << i;
+            if (scales_kept[i])
+                for (size_t d = 0; d < 3; ++d)
+                    EXPECT_EQ(std::bit_cast<uint32_t>(actual_scales[3 * i + d]), std::bit_cast<uint32_t>(log_scales[3 * i + d]))
+                        << i;
+        }
+    }
+
     TEST_P(PortableDensifyOps, MrnfPercentileBoundsSelectCubOrder) {
         constexpr size_t n = 1029;
         auto means = values(3 * n, 3.f, 2);
@@ -426,6 +488,140 @@ namespace {
         }
     }
 
+    // A row's reach (mrnf_retire_kernels.cu).
+    float row_reach(const float peak, const float raw_opacity) {
+        const float opacity = std::max(1.0f / (1.0f + std::exp(-raw_opacity)), 1e-6f);
+        return peak >= opacity ? 1.0f : std::clamp(peak / opacity, 0.0f, 1.0f);
+    }
+
+    // MRNF's growth operations against transliterations of mrnf_growth_kernels.cu, mrnf_retire_kernels.cu and
+    // the stable radix sort of lowest_eligible_keys (mrnf_kernels.cu).
+    TEST_P(PortableDensifyOps, MrnfGrowthOpsMatchReference) {
+        ASSERT_NE(mrnf().growth, nullptr) << "MrnfGrowthOps missing";
+        const auto& growth = *mrnf().growth;
+        constexpr size_t n = 2063;
+
+        // fold_view: one view's coverage (row 0) and error sum (row 1) into the window, with and without the
+        // per-splat view counts.
+        auto info = values(4 * n, 1.2f, 21, 0.4f);
+        for (size_t i = 0; i < n; i += 9)
+            info[i] = info[n + i] = 0.0f;
+        const auto error0 = unit_values(n);
+        const auto views0 = values(n, 1.0f, 5, 1.0f);
+        for (const bool with_views : {true, false}) {
+            SCOPED_TRACE(with_views ? "with views" : "without views");
+            auto expected_error = error0;
+            auto expected_info = info;
+            auto expected_views = views0;
+            for (size_t i = 0; i < n; ++i) {
+                const float coverage = info[i], value = info[n + i];
+                if (with_views && coverage > 0.0f)
+                    expected_views[i] += 1.0f;
+                const float compressed = value > 0.0f ? std::pow(value, 0.2f) : 0.0f;
+                expected_error[i] += compressed;
+                if (compressed > 0.0f)
+                    expected_info[3 * n + i] += 1.0f;
+                expected_info[2 * n + i] += coverage;
+                expected_info[i] = expected_info[n + i] = 0.0f;
+            }
+            auto error_gpu = gpu(error0);
+            auto info_gpu = gpu_rows(info, n);
+            auto views_gpu = with_views ? gpu(views0) : Tensor();
+            growth.fold_view(error_gpu, info_gpu, views_gpu);
+            expect_close(host_f(error_gpu), expected_error, "growth.fold_view.error");
+            expect_same(host_f(info_gpu), expected_info, "growth.fold_view.info");
+            if (with_views)
+                expect_same(host_f(views_gpu), expected_views, "growth.fold_view.views");
+            if (!with_views)
+                continue;
+
+            // mean_view, then fold_need, on the folded window.
+            auto mean = expected_error;
+            for (size_t i = 0; i < n; ++i)
+                mean[i] /= std::max(expected_info[3 * n + i], 1.0f);
+            growth.mean_view(error_gpu, info_gpu);
+            expect_close(host_f(error_gpu), mean, "growth.mean_view");
+            auto need = mean;
+            for (auto& e : need)
+                e = e > 0.0f ? std::pow(std::min(e / 0.3f, 2.5f), 0.7f) : 0.0f;
+            growth.fold_need(error_gpu, 0.3f, 2.5f, 0.7f);
+            expect_close(host_f(error_gpu), need, "growth.fold_need");
+        }
+
+        // blend_peak: the step's peak into the running peak, a render where the step saw the splat.
+        const auto step = values(n, 0.07f, 6, 0.03f);
+        const auto peak0 = unit_values(n);
+        std::vector<float> renders0(n);
+        for (size_t i = 0; i < n; ++i)
+            renders0[i] = static_cast<float>(27 + i % 7);
+        auto expected_peak = peak0, expected_renders = renders0;
+        for (size_t i = 0; i < n; ++i) {
+            if (step[i] > 0.0f)
+                expected_renders[i] += 1.0f;
+            expected_peak[i] = std::max(peak0[i] * 0.975f, step[i]);
+        }
+        auto step_gpu = gpu(step), peak_gpu = gpu(peak0), renders_gpu = gpu(renders0);
+        growth.blend_peak(step_gpu, peak_gpu, renders_gpu, 0.975f);
+        expect_same(host_f(step_gpu), std::vector<float>(n, 0.0f), "growth.blend_peak.step");
+        expect_same(host_f(renders_gpu), expected_renders, "growth.blend_peak.renders");
+        expect_close(host_f(peak_gpu), expected_peak, "growth.blend_peak.peak");
+
+        // covered_factor and retire_key on the folded peak.
+        const auto logits = values(n, 7.0f, 7, -1.0f);
+        const auto scales = values(3 * n, 3.0f, 8, -2.0f);
+        std::vector<float> expected_factor(n), expected_key(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float r = expected_renders[i] >= 30.0f ? row_reach(expected_peak[i], logits[i]) : 1.0f;
+            const float largest = std::max({scales[3 * i], scales[3 * i + 1], scales[3 * i + 2]});
+            expected_factor[i] = r < 0.16f && largest >= -2.0f ? r : 1.0f;
+            const float p = expected_peak[i];
+            expected_key[i] = p < 0.01f ? p - 1.0f : row_reach(p, logits[i]);
+        }
+        auto logits_gpu = gpu(logits);
+        const auto scales_gpu = gpu_rows(scales, 3);
+        auto factor = Tensor::empty({n}, Device::GPU), key = Tensor::empty({n}, Device::GPU);
+        growth.covered_factor(peak_gpu, renders_gpu, logits_gpu, scales_gpu, 30.0f, 0.16f, -2.0f, factor);
+        growth.retire_key(peak_gpu, logits_gpu, 0.01f, key);
+        expect_close(host_f(factor), expected_factor, "growth.covered_factor");
+        expect_close(host_f(key), expected_key, "growth.retire_key");
+
+        // lowest_rows: eligible rows by ascending value (-0 = +0), then eligible NaNs, then ineligible rows, ties
+        // by row; the full order and its first rows.
+        std::vector<float> tied(n);
+        for (size_t i = 0; i < n; ++i)
+            tied[i] = static_cast<float>(static_cast<int>((i * 7919u) % 19u) - 9);
+        tied[11] = -0.0f;
+        tied[12] = 0.0f;
+        tied[13] = std::numeric_limits<float>::infinity();
+        tied[14] = std::numeric_limits<float>::quiet_NaN();
+        tied[15] = -std::numeric_limits<float>::infinity();
+        tied[16] = std::numeric_limits<float>::quiet_NaN();
+        const auto eligible = every(n, 3);
+        std::vector<bool> chosen(n);
+        for (size_t i = 0; i < n; ++i)
+            chosen[i] = !eligible[i];
+        const auto key_of = [&](const size_t i) {
+            if (!chosen[i])
+                return 0xffffffffu;
+            const uint32_t bits = std::bit_cast<uint32_t>(tied[i]);
+            if ((bits & 0x7fffffffu) > 0x7f800000u)
+                return 0xfffffffeu;
+            if (bits == 0x80000000u)
+                return 0x80000000u;
+            return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        };
+        std::vector<int64_t> order(n);
+        std::iota(order.begin(), order.end(), int64_t{0});
+        std::stable_sort(order.begin(), order.end(),
+                         [&](const int64_t a, const int64_t b) { return key_of(size_t(a)) < key_of(size_t(b)); });
+        for (const size_t count : {n, size_t{100}}) {
+            auto rows = Tensor::empty({count}, Device::GPU, DataType::Int64);
+            growth.lowest_rows(gpu(tied), gpu_bool(chosen), rows);
+            EXPECT_EQ(host_i64(rows), std::vector<int64_t>(order.begin(), order.begin() + static_cast<ptrdiff_t>(count)))
+                << count << " rows";
+        }
+    }
+
     TEST_P(PortableDensifyOps, MrnfWeightsAndCompaction) {
         constexpr size_t m = 64;
         const auto opacity = values(m, 1.f, 3, 0.5f);
@@ -461,6 +657,48 @@ namespace {
 
     // ---- Refine ----------------------------------------------------------
 
+    // One row of long_axis_split_gaussians_inplace_kernel (densification_kernels.cu): the parent moves by `offset`
+    // along its longest axis and the child by -offset. Factor 0 is the ordinary split; a positive factor is the
+    // conserving split at the cap, whose halves composite back to the parent's opacity.
+    struct SplitRow {
+        std::array<float, 3> offset, scales;
+        float opacity;
+    };
+
+    SplitRow split_row(const float* q, const float* sc, const float opacity, const float factor) {
+        // Placement normalizes the quaternion like projection (master #2655).
+        const float inverse_norm = std::min(1.0f / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e12f);
+        const float w = q[0] * inverse_norm, x = q[1] * inverse_norm, y = q[2] * inverse_norm, z = q[3] * inverse_norm;
+        const float r[9] = {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z), 2.0f * (x * z + w * y),
+                            2.0f * (x * y + w * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
+                            2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)};
+        const float largest = std::max(sc[0], std::max(sc[1], sc[2]));
+        const unsigned axes[3][3] = {{0, 1, 2}, {1, 0, 2}, {2, 0, 1}};
+        const unsigned* order = largest == sc[0] ? axes[0] : (largest == sc[1] ? axes[1] : axes[2]);
+        const float magnitude = std::exp(sc[order[0]]) * 0.5f;
+        SplitRow out{};
+        for (int d = 0; d < 3; ++d)
+            out.offset[d] = r[order[0] + 3 * d] * magnitude;
+        if (factor > 0.0f) {
+            const unsigned smallest = sc[order[1]] <= sc[order[2]] ? order[1] : order[2];
+            const unsigned middle = smallest == order[1] ? order[2] : order[1];
+            out.scales[order[0]] = sc[order[0]] + std::log(factor);
+            out.scales[middle] = sc[middle];
+            out.scales[smallest] = sc[smallest] + std::log(factor);
+            const float softplus_x = std::max(opacity, 0.0f) + std::log1p(std::exp(-std::abs(opacity)));
+            const float softplus_neg_x = std::max(-opacity, 0.0f) + std::log1p(std::exp(-std::abs(opacity)));
+            const float log_s = -0.5f * softplus_x;
+            out.opacity = -softplus_neg_x - std::log1p(std::exp(log_s)) - log_s;
+        } else {
+            out.scales[order[0]] = sc[order[0]] + std::log(0.5f);
+            out.scales[order[1]] = sc[order[1]] + std::log(0.85f);
+            out.scales[order[2]] = sc[order[2]] + std::log(0.85f);
+            const float raw = std::clamp(sigmoid(opacity) * 0.6f, 1e-7f, 1.0f - 1e-7f);
+            out.opacity = std::log(raw / (1.0f - raw));
+        }
+        return out;
+    }
+
     TEST_P(PortableDensifyOps, RefineSplitAndFill) {
         constexpr size_t n = 257;
         auto means = unit_values(3 * n);
@@ -483,36 +721,18 @@ namespace {
             expected_child_opacity;
         for (const int64_t id : ids) {
             const size_t s = static_cast<size_t>(id);
-            const float* q = &rotations[s * 4];
-            // Placement normalizes the quaternion like projection (master #2655).
-            const float inverse_norm = std::min(1.0f / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e12f);
-            const float w = q[0] * inverse_norm, x = q[1] * inverse_norm, y = q[2] * inverse_norm, z = q[3] * inverse_norm;
-            const float r[9] = {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z), 2.0f * (x * z + w * y),
-                                2.0f * (x * y + w * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
-                                2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)};
-            const float* sc = &scales[s * 3];
-            const float largest = std::max(sc[0], std::max(sc[1], sc[2]));
-            const unsigned axes[3][3] = {{0, 1, 2}, {1, 0, 2}, {2, 0, 1}};
-            const unsigned* order = largest == sc[0] ? axes[0] : (largest == sc[1] ? axes[1] : axes[2]);
-            const float magnitude = std::exp(sc[order[0]]) * 0.5f;
-            float new_scale[3];
-            new_scale[order[0]] = sc[order[0]] + std::log(0.5f);
-            new_scale[order[1]] = sc[order[1]] + std::log(0.85f);
-            new_scale[order[2]] = sc[order[2]] + std::log(0.85f);
-            const float raw = std::clamp(sigmoid(opacity[s]) * 0.6f, 1e-7f, 1.0f - 1e-7f);
-            const float new_opacity = std::log(raw / (1.0f - raw));
+            const auto split = split_row(&rotations[s * 4], &scales[s * 3], opacity[s], 0.0f);
             for (int d = 0; d < 3; ++d) {
-                const float offset = r[order[0] + 3 * d] * magnitude;
-                expected_child_means.push_back(means[s * 3 + d] - offset);
-                means[s * 3 + d] += offset;
-                expected_child_scales.push_back(new_scale[d]);
-                scales[s * 3 + d] = new_scale[d];
+                expected_child_means.push_back(means[s * 3 + d] - split.offset[d]);
+                means[s * 3 + d] += split.offset[d];
+                expected_child_scales.push_back(split.scales[d]);
+                scales[s * 3 + d] = split.scales[d];
                 expected_child_sh0.push_back(sh0[s * 3 + d]);
             }
             for (int d = 0; d < 4; ++d)
                 expected_child_rotations.push_back(rotations[s * 4 + d]);
-            opacity[s] = new_opacity;
-            expected_child_opacity.push_back(new_opacity);
+            opacity[s] = split.opacity;
+            expected_child_opacity.push_back(split.opacity);
         }
         expect_close(host_f(means_gpu), means, "refine.split.means");
         expect_close(host_f(scales_gpu), scales, "refine.split.scales");
@@ -552,6 +772,59 @@ namespace {
         expect_same(host_f(sh0_gpu), dst_sh0, "refine.fill.sh0");
         expect_same(host_f(opacity_gpu), dst_opacity, "refine.fill.opacity");
         EXPECT_EQ(host_u8(free_gpu), expected_free);
+    }
+
+    // MRNF splits at the cap so that the halves composite back to the parent: each child takes 1 - sqrt(1 - o),
+    // computed in logits so that it stays exact at both ends, and the longest and the smallest axis shrink by the
+    // factor while the middle one stays.
+    TEST_P(PortableDensifyOps, RefineConservingSplitCompositesToTheParentOpacity) {
+        constexpr float kFactor = 0.7f;
+        const std::vector<float> opacity{-20.f, -6.f, -1.f, 0.f, 0.5f, 2.f, 6.f, 15.f, 20.f};
+        const size_t n = opacity.size();
+        auto means = unit_values(3 * n);
+        auto rotations = unit_values(4 * n, 0.1f);
+        auto scales = unit_values(3 * n, -2.f);
+        // A tie between the two shorter axes: the smallest is the lower axis.
+        scales[4 * 3] = -1.0f;
+        scales[4 * 3 + 1] = scales[4 * 3 + 2] = -1.8f;
+        const auto sh0 = unit_values(3 * n);
+        std::vector<int64_t> ids(n);
+        std::iota(ids.begin(), ids.end(), int64_t{0});
+        auto means_gpu = gpu_rows(means, 3), rotations_gpu = gpu_rows(rotations, 4), scales_gpu = gpu_rows(scales, 3);
+        auto sh0_gpu = Tensor::from_vector(sh0, {n, 1, 3}, Device::GPU);
+        auto opacity_gpu = Tensor::from_vector(opacity, {n, 1}, Device::GPU);
+        auto child_means = Tensor::zeros({n, 3}, Device::GPU), child_rotations = Tensor::zeros({n, 4}, Device::GPU);
+        auto child_scales = Tensor::zeros({n, 3}, Device::GPU), child_sh0 = Tensor::zeros({n, 1, 3}, Device::GPU);
+        auto child_opacity = Tensor::zeros({n, 1}, Device::GPU);
+        ASSERT_NE(refine().conserving_split, nullptr);
+        refine().conserving_split({means_gpu, rotations_gpu, scales_gpu, sh0_gpu, opacity_gpu},
+                                  {child_means, child_rotations, child_scales, child_sh0, child_opacity}, gpu_i64(ids),
+                                  kFactor);
+
+        std::vector<float> expected_means = means, expected_scales = scales, expected_opacity(n);
+        std::vector<float> expected_child_means, expected_child_scales;
+        for (size_t s = 0; s < n; ++s) {
+            const auto split = split_row(&rotations[s * 4], &scales[s * 3], opacity[s], kFactor);
+            expected_opacity[s] = split.opacity;
+            for (int d = 0; d < 3; ++d) {
+                expected_child_means.push_back(means[s * 3 + d] - split.offset[d]);
+                expected_means[s * 3 + d] = means[s * 3 + d] + split.offset[d];
+                expected_child_scales.push_back(split.scales[d]);
+                expected_scales[s * 3 + d] = split.scales[d];
+            }
+            // The two halves composite to the parent: 1 - (1 - child)^2 = parent.
+            const double child = 1.0 / (1.0 + std::exp(-double(expected_opacity[s])));
+            const double parent = 1.0 / (1.0 + std::exp(-double(opacity[s])));
+            EXPECT_NEAR(1.0 - (1.0 - child) * (1.0 - child), parent, 1e-6 + 1e-5 * parent) << s;
+        }
+        expect_close(host_f(means_gpu), expected_means, "refine.conserving.means");
+        expect_close(host_f(scales_gpu), expected_scales, "refine.conserving.scales");
+        expect_close(host_f(opacity_gpu), expected_opacity, "refine.conserving.opacity");
+        expect_close(host_f(child_means), expected_child_means, "refine.conserving.child_means");
+        expect_close(host_f(child_scales), expected_child_scales, "refine.conserving.child_scales");
+        expect_close(host_f(child_opacity), expected_opacity, "refine.conserving.child_opacity");
+        expect_same(host_f(child_rotations), rotations, "refine.conserving.child_rotations");
+        expect_same(host_f(child_sh0), sh0, "refine.conserving.child_sh0");
     }
 
     TEST_P(PortableDensifyOps, RefineCountsAndMedian) {
