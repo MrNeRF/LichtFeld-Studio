@@ -813,7 +813,7 @@ class _GizmoToolbarController:
                 "",
                 _icon_src("settings"),
                 tooltip_key="toolbar.crop_roi_settings",
-                tooltip_text="Crop ROI Settings",
+                tooltip_text="ROI Settings",
                 selected=bool(settings_open),
             )
         ]
@@ -1699,7 +1699,7 @@ class _ViewportToolbarController:
             model.bind_record_list(field)
         model.bind_func(
             "label_crop_roi_settings",
-            lambda: _ui_label("toolbar.crop_roi_settings", "Crop ROI Settings"),
+            lambda: _ui_label("toolbar.crop_roi_settings", "ROI Settings"),
         )
         model.bind_func(
             "label_cropbox_lr_scale",
