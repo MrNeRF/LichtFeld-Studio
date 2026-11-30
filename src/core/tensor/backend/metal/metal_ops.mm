@@ -13,12 +13,12 @@
 #include "image_warp_program.hpp"
 #include "metal_backend_ops.hpp"
 #include "metal_context.hpp"
-#include "metal_testing.hpp"
 
 #include "core/assert.hpp"
 #include "core/detail/fused_pointwise.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/pieces.hpp"
 #include "core/tensor_environment.hpp"
 #include "core/tensor_image.hpp"
 #include "core/tensor_labels.hpp"
@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -64,10 +63,8 @@ namespace lfs::core::internal {
             return MTLSizeMake(count, 1, 1);
         }
 
-        // Generic fills and copies dispatch one thread per element of up to 16 bytes, so a call past this many
-        // elements goes in pieces, each from its own 64-bit offset; below it, it is a single dispatch. A test lowers it.
+        // Elements of one generic fill or copy dispatch; longer calls go in pieces.
         constexpr size_t kCopyPieceElements = size_t{1} << 31;
-        std::atomic<size_t> copy_piece_elements{kCopyPieceElements};
 
         uint32_t checked_u32(const size_t value, const char* const description) {
             LFS_ASSERT_MSG(value <= std::numeric_limits<uint32_t>::max(), std::format("{} (value={})", description, value));
@@ -217,16 +214,16 @@ namespace lfs::core::internal {
                 element_size = 16;
             const auto pipeline = context.pipeline("fill", {{0, 0}, {5, static_cast<uint32_t>(element_size)}});
             const std::array uses{output};
-            const size_t count = bytes / element_size, piece = copy_piece_elements.load(std::memory_order_relaxed);
-            for (size_t first = 0; first < count; first += piece) {
-                const FillParams params{.output_offset = output_at.offset + first * element_size,
-                                        .pattern = pattern,
-                                        .count = std::min(piece, count - first)};
+            for_each_piece(bytes / element_size, kCopyPieceElements, [&](const size_t first, const size_t count) {
+                const FillParams params{
+                    .output_offset = output_at.offset + first * element_size,
+                    .pattern = pattern,
+                    .count = count};
                 context.dispatch(uses, {.pipeline = pipeline,
                                         .buffers = {output_at.address},
                                         .params = param_bytes(params),
-                                        .grid = threads(params.count)});
-            }
+                                        .grid = threads(count)});
+            });
         }
 
         API_AVAILABLE(macos(26.0))
@@ -244,18 +241,17 @@ namespace lfs::core::internal {
                                                                         : 1;
             const auto pipeline = context.pipeline("copy_bytes", {{5, element_size}});
             const std::array uses{source, destination};
-            const size_t count = bytes / element_size, piece = copy_piece_elements.load(std::memory_order_relaxed);
-            for (size_t first = 0; first < count; first += piece) {
+            for_each_piece(bytes / element_size, kCopyPieceElements, [&](const size_t first, const size_t count) {
                 const CopyParams params{
                     .source_offset = source_at.offset + first * element_size,
                     .destination_offset = destination_at.offset + first * element_size,
-                    .count = std::min(piece, count - first),
+                    .count = count,
                 };
                 context.dispatch(uses, {.pipeline = pipeline,
                                         .buffers = {source_at.address, destination_at.address},
                                         .params = param_bytes(params),
-                                        .grid = threads(params.count)});
-            }
+                                        .grid = threads(count)});
+            });
         }
 
         struct StridedParams {
@@ -1597,10 +1593,6 @@ namespace lfs::core::internal {
             bool pending_ = false;
         };
     } // namespace
-
-    void set_metal_copy_piece_elements_for_testing(const size_t elements) noexcept {
-        copy_piece_elements.store(elements == 0 ? kCopyPieceElements : elements, std::memory_order_relaxed);
-    }
 
     // Fused expressions compile to MSL once per layout class; the launch
     // arguments are the dispatch parameters.

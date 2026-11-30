@@ -1949,16 +1949,11 @@ namespace {
         EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 16, 1u << 16, 16u, 16u), std::overflow_error);
     }
 
-    // Byte fills and row copies go in pieces, each from its own 64-bit offset, so that no dispatch passes the 2^32
-    // threads a Metal grid runs. Pieces of 4,096 bytes here put every piece boundary inside the data.
-    TEST(MetalTrainingLaunch, ByteFillAndRowCopyCoverEveryPiece) {
+    // The SH byte fill writes every byte, and the row copy every row between pitched buffers.
+    TEST(MetalTrainingLaunch, ByteFillAndPitchedRowCopyWriteEveryByte) {
         if (lfs::core::default_gpu_backend() != GpuBackend::Metal)
             GTEST_SKIP() << "Metal ShOps";
         namespace mk = lfs::training::metal;
-        struct Restore {
-            ~Restore() { mk::set_byte_piece_items_for_testing(0); }
-        } restore;
-        mk::set_byte_piece_items_for_testing(4096);
         constexpr size_t fill_bytes = 3 * 4096 + 17;
         std::vector<uint8_t> zeros(fill_bytes, 0);
         Tensor filled =

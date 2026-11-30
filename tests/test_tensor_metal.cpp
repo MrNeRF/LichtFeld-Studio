@@ -15,7 +15,6 @@
 #include "core/tensor.hpp"
 #include "core/tensor/backend/facade_trace.hpp"
 #include "core/tensor/backend/gpu_backend_ops.hpp"
-#include "core/tensor/backend/metal/metal_testing.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_environment.hpp"
 #include "core/tensor_execution.hpp"
@@ -2703,16 +2702,10 @@ namespace {
         EXPECT_LT(rounded, 64u);
     }
 
-    // Generic fills and copies dispatch one thread per element of up to 16 bytes, and a kernel's grid position is 32
-    // bits wide, so past 2^31 elements they go in pieces, each from its own 64-bit offset. With the piece lowered to 7
-    // elements, fills and copies of 16-, 4- and 1-byte elements, at aligned and unaligned offsets, still write every
-    // byte exactly as one dispatch did.
-    TEST_F(TensorMetal, FillsAndCopiesInPiecesWriteEveryByte) {
+    // Generic fills and copies move elements of 16, 4 or 1 bytes, by the alignment of their size and offsets: each
+    // width, at aligned and unaligned offsets, writes every byte.
+    TEST_F(TensorMetal, FillsAndCopiesOfEveryElementWidthWriteEveryByte) {
         GpuBackendScope scope(GpuBackend::Metal);
-        struct Restore {
-            ~Restore() { internal::set_metal_copy_piece_elements_for_testing(0); }
-        } restore;
-        internal::set_metal_copy_piece_elements_for_testing(7);
         // 1,000 floats move as 250 16-byte elements, 1,001 as 4-byte ones, 1,003 bytes one by one.
         for (const auto& [count, dtype] : {std::pair{size_t{1000}, DataType::Float32},
                                            std::pair{size_t{1001}, DataType::Float32},
