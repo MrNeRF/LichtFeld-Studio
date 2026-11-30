@@ -42,37 +42,6 @@ namespace lfs::vis {
         IndependentDual
     };
 
-    [[nodiscard]] inline const char* splitViewModeName(const SplitViewMode mode) noexcept {
-        switch (mode) {
-        case SplitViewMode::GTComparison:
-            return "gt_comparison";
-        case SplitViewMode::NodeComparison:
-            return "node_comparison";
-        case SplitViewMode::IndependentDual:
-            return "independent_dual";
-        case SplitViewMode::Disabled:
-        default:
-            return "none";
-        }
-    }
-
-    [[nodiscard]] inline std::optional<SplitViewMode> parseSplitViewModeName(
-        const std::string_view name) noexcept {
-        if (name == "none" || name == "disabled") {
-            return SplitViewMode::Disabled;
-        }
-        if (name == "node_comparison" || name == "ply_comparison") {
-            return SplitViewMode::NodeComparison;
-        }
-        if (name == "gt_comparison") {
-            return SplitViewMode::GTComparison;
-        }
-        if (name == "independent_dual") {
-            return SplitViewMode::IndependentDual;
-        }
-        return std::nullopt;
-    }
-
     enum class GTComparisonMode {
         RGB = 0,
         Normal = 1,

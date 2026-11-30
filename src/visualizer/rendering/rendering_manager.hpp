@@ -1027,8 +1027,8 @@ namespace lfs::vis {
         void handleSceneChanged(uint32_t mutation_flags);
         void handleSceneCleared();
         void handleNodeVisibilityChanged();
-        void handleNodeAdded();
-        void handleNodeRemoved();
+        void handlePLYAdded();
+        void handlePLYRemoved();
         void handleCropBoxChanged(bool enabled);
         void handleEllipsoidChanged(bool enabled);
         void handlePointCloudModeChanged(const lfs::core::events::ui::PointCloudModeChanged& event);

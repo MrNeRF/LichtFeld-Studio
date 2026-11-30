@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/gui_manager.hpp"
-#include <charconv>
 #include "control/command_api.hpp"
 #include "core/camera.hpp"
 #include "core/cuda_error.hpp"
@@ -103,6 +102,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <bit>
 #include <cassert>

@@ -2197,21 +2197,6 @@ namespace lfs::vis {
         EXPECT_EQ(*nodeComparisonPairForOffset(3, 3), (std::pair<size_t, size_t>{0, 1}));
     }
 
-    TEST(SplitViewServiceTest, SplitViewModeNameAndBackwardsCompatibleAlias) {
-        EXPECT_STREQ(splitViewModeName(SplitViewMode::Disabled), "none");
-        EXPECT_STREQ(splitViewModeName(SplitViewMode::NodeComparison), "node_comparison");
-        EXPECT_STREQ(splitViewModeName(SplitViewMode::GTComparison), "gt_comparison");
-        EXPECT_STREQ(splitViewModeName(SplitViewMode::IndependentDual), "independent_dual");
-
-        EXPECT_EQ(parseSplitViewModeName("none"), SplitViewMode::Disabled);
-        EXPECT_EQ(parseSplitViewModeName("disabled"), SplitViewMode::Disabled);
-        EXPECT_EQ(parseSplitViewModeName("node_comparison"), SplitViewMode::NodeComparison);
-        EXPECT_EQ(parseSplitViewModeName("ply_comparison"), SplitViewMode::NodeComparison);
-        EXPECT_EQ(parseSplitViewModeName("gt_comparison"), SplitViewMode::GTComparison);
-        EXPECT_EQ(parseSplitViewModeName("independent_dual"), SplitViewMode::IndependentDual);
-        EXPECT_FALSE(parseSplitViewModeName("unknown_mode").has_value());
-    }
-
     TEST_F(SceneManagerRenderStateTest, TrainingRoiDoesNotCreateViewportCropFilters) {
         SceneManager manager;
         auto& scene = manager.getScene();
@@ -4696,10 +4681,10 @@ namespace lfs::vis {
             EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
         }
         scene.removeNode("third");
-        lfs::core::events::state::NodeRemoved{}.emit();
+        lfs::core::events::state::PLYRemoved{}.emit();
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
         scene.removeNode("second");
-        lfs::core::events::state::NodeRemoved{}.emit();
+        lfs::core::events::state::PLYRemoved{}.emit();
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
     }
 

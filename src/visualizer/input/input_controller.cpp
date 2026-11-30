@@ -2396,8 +2396,8 @@ namespace lfs::vis {
                 }
                 return;
 
-            case input::Action::CYCLE_NODE:
-                cmd::CycleNode{}.emit();
+            case input::Action::CYCLE_PLY:
+                cmd::CyclePLY{}.emit();
                 return;
 
             case input::Action::CYCLE_SELECTION_VIS:
