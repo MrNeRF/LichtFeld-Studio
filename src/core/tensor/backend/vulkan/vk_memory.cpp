@@ -829,19 +829,16 @@ namespace lfs::core::internal {
                                         ? std::min<size_t>(request.bytes, (16u - (source & 15u)) & 15u)
                                         : request.bytes;
                 const size_t bulk = (request.bytes - head) & ~size_t{15};
-                // Each part in pieces of at most kTransferPiece bytes; a part below that is one region, as before.
-                std::vector<VkBufferCopy> regions;
-                regions.reserve(3 + request.bytes / kTransferPiece);
+                // Each part in pieces of at most kTransferPiece bytes, one region per command.
                 size_t offset = 0;
                 for (const size_t bytes : {head, bulk, request.bytes - head - bulk}) {
                     for (size_t done = 0; done < bytes; done += kTransferPiece) {
-                        const VkDeviceSize piece = std::min<VkDeviceSize>(kTransferPiece, bytes - done);
-                        regions.push_back(VkBufferCopy{source + offset + done, destination + offset + done, piece});
+                        const VkBufferCopy region{source + offset + done, destination + offset + done,
+                                                  std::min<VkDeviceSize>(kTransferPiece, bytes - done)};
+                        vkCmdCopyBuffer(command, buffer_for(request.src), buffer_for(request.dst), 1, &region);
                     }
                     offset += bytes;
                 }
-                vkCmdCopyBuffer(command, buffer_for(request.src), buffer_for(request.dst),
-                                static_cast<uint32_t>(regions.size()), regions.data());
             },
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, request.bytes);
         if (request.synchronous) {
@@ -1038,14 +1035,11 @@ namespace lfs::core::internal {
         const uint64_t value = context_.recorders().record(
             reads, writes, [&](const VkCommandBuffer command) {
                 // In pieces of at most kTransferPiece bytes; one below that, as before.
-                std::vector<VkBufferCopy> regions;
-                regions.reserve(1 + bytes / kTransferPiece);
                 for (size_t done = 0; done < bytes; done += kTransferPiece) {
-                    regions.push_back(VkBufferCopy{offset_for(src) + done, offset_for(dst) + done,
-                                                   std::min<VkDeviceSize>(kTransferPiece, bytes - done)});
+                    const VkBufferCopy region{offset_for(src) + done, offset_for(dst) + done,
+                                              std::min<VkDeviceSize>(kTransferPiece, bytes - done)};
+                    vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst), 1, &region);
                 }
-                vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst),
-                                static_cast<uint32_t>(regions.size()), regions.data());
                 const VkMemoryBarrier2 host_read{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
