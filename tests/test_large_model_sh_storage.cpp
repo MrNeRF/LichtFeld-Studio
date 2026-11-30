@@ -16,8 +16,6 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/splat_data.hpp"
-#include "core/tensor_backend.hpp"
 #include "core/tensor_execution.hpp"
 #include "lfs/training/idle_arena_scratch.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
@@ -26,7 +24,6 @@
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -51,8 +48,7 @@ namespace {
     namespace sh_value = lfs::training::sh_value;
     namespace ops = lfs::gpu_ops;
 
-    // Means, sh0, scaling, rotation and opacity: 14 floats a Gaussian.
-    size_t attribute_bytes(const size_t rows) { return rows * 14 * sizeof(float); }
+    using lm::attribute_bytes;
 
     std::vector<size_t> shuffled_rows(const std::initializer_list<size_t> block_numbers, const unsigned seed) {
         std::vector<size_t> rows;
@@ -80,13 +76,12 @@ namespace {
         return host.gpu();
     }
 
-    class LargeModelShStorage : public ::testing::TestWithParam<GpuBackend> {
+    class LargeModelShStorage : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
+            BackendSuite::SetUp();
+            if (IsSkipped() || HasFatalFailure())
+                return;
             const auto& table = lfs::training::training_ops(GetParam());
             sh_ = table.sh;
             morton_ = table.morton;
@@ -95,16 +90,7 @@ namespace {
 
         void TearDown() override {
             sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
-            session_.reset();
-        }
-
-        // A zeroed device store, or nullopt with the reason in unavailable_.
-        std::optional<lm::Store> device_store(const ShFormat format, const size_t rows) {
-            auto store = lm::zero_store(format, rows, Device::GPU);
-            if (!store)
-                unavailable_ = std::format("this device can't allocate or clear {} rows of {} ({:.1f} GB)", rows,
-                                           lm::format_name(format), lm::store_bytes(format, rows) / lm::kGB);
-            return store;
+            BackendSuite::TearDown();
         }
 
         // A device store of the blocks in `format`, for a model of `rows` Gaussians.
@@ -136,23 +122,9 @@ namespace {
             return {.format = ShFormat::Q16, .rows = rows, .values = splat.shN(), .bounds = splat.shN_value_bounds()};
         }
 
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
         const ops::ShOps* sh_ = nullptr;
         const ops::MortonOps* morton_ = nullptr;
-        std::string unavailable_;
     };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
-
-#define LFS_LARGE_MODEL_OR_SKIP(optional) \
-    do {                                  \
-        if (!(optional))                  \
-            GTEST_SKIP() << unavailable_; \
-    } while (false)
 
     // ensure_shN_fp32_for_mutation (before a densification, a GUI transform bake, Morton's fp32 path) decodes the
     // whole Q16 store into fp32 float4 rows: the codec's destination enumeration and its float4 offsets pass 2^32,
@@ -598,9 +570,6 @@ namespace {
                                block.rows() / lm::kQuantBlock, 4, where + ", moment bounds");
         }
     }
-
-#undef LFS_LARGE_MODEL_NEEDS
-#undef LFS_LARGE_MODEL_OR_SKIP
 
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelShStorage,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),

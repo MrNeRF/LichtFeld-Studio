@@ -30,6 +30,7 @@
 #include "core/tensor_spatial.hpp"
 #include "core/tensor_splat.hpp"
 #include "core/tensor_upload.hpp"
+#include "large_model_test_support.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
@@ -2740,8 +2741,7 @@ namespace {
     // chunk start 2.45e9 bytes into the coefficients, which the expression launcher refused before. Runs on Metal and,
     // where available, on Vulkan. Opt-in, about 8 GB per backend.
     TEST_F(TensorMetal, ShRotationReachesRowsPastTwoGigabytesOfCoefficients) {
-        if (std::getenv("LFS_TEST_LARGE_SH") == nullptr)
-            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH=1 for this 8 GB test";
+        LFS_LARGE_MODEL_NEEDS(size_t{8'000'000'000});
         constexpr size_t third_chunk = 2 * 6'817'408, n = third_chunk + 4096;
         const std::array<size_t, 6> probes{0, 6'817'407, 6'817'408, third_chunk, third_chunk + 1, n - 1};
         constexpr size_t probed = probes.size();
@@ -2795,10 +2795,9 @@ namespace {
     // A GEMM whose output passes 2^31 floats: C[i][j] = i for A[i] = (i, 0, 0, 0) and B all ones. Rows past 65,408 sit
     // more than 2^31 elements into C, past what the tiles' int32 views could reach from the matrix start. Opt-in, 8.6 GB.
     TEST_F(TensorMetal, GemmRowsPastInt32ElementsAreExact) {
-        if (std::getenv("LFS_TEST_LARGE_SH") == nullptr)
-            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH=1 for this 8.6 GB test";
-        GpuBackendScope scope(GpuBackend::Metal);
         constexpr size_t m = 65600, n = 32832, k = 4;
+        LFS_LARGE_MODEL_NEEDS(m * n * sizeof(float));
+        GpuBackendScope scope(GpuBackend::Metal);
         std::vector<float> a(m * k, 0.0f);
         for (size_t i = 0; i < m; ++i)
             a[i * k] = static_cast<float>(i);
@@ -2814,10 +2813,9 @@ namespace {
     // MRNF's ray-depth state is [N, 6]: past 357,913,941 rows its elements pass INT32_MAX, while its rows do not.
     // Row assignment there must reach the last rows. Opt-in, 8.6 GB.
     TEST_F(TensorMetal, IndexPutRowsPastInt32ElementsReachTheLastRows) {
-        if (std::getenv("LFS_TEST_LARGE_SH") == nullptr)
-            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH=1 for this 8.6 GB test";
-        GpuBackendScope scope(GpuBackend::Metal);
         constexpr size_t n = 357'913'942 + 1024, width = 6;
+        LFS_LARGE_MODEL_NEEDS(n * width * sizeof(float));
+        GpuBackendScope scope(GpuBackend::Metal);
         auto state = Tensor::zeros({n, width}, Device::GPU);
         const std::vector<int> rows{0, 357'913'940, 357'913'941, 357'913'942, static_cast<int>(n - 1)};
         std::vector<float> values(rows.size() * width);

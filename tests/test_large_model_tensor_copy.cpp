@@ -16,9 +16,6 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
-
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -36,48 +33,10 @@ namespace {
     using lfs::core::Tensor;
     namespace lm = lfs::test::large_model;
 
-    constexpr size_t kTwoTo32 = size_t{1} << 32;
+    using lm::kTwoTo32;
     constexpr size_t kProbe = 4096; // elements checked at each place
 
-    class LargeModelTensorCopy : public ::testing::TestWithParam<GpuBackend> {
-    protected:
-        void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
-        }
-
-        void TearDown() override { session_.reset(); }
-
-        // An uninitialized device tensor, or nullopt with the reason in unavailable_.
-        std::optional<Tensor> device_tensor(const lfs::core::TensorShape& shape, const DataType dtype) {
-            try {
-                Tensor tensor = Tensor::empty(shape, Device::GPU, dtype);
-                const size_t n = tensor.numel();
-                (void)tensor.flatten().slice(0, n - 1, n).cpu();
-                return tensor;
-            } catch (const std::exception& e) {
-                unavailable_ = std::format("this device can't allocate {} elements: {}", shape.elements(), e.what());
-                return std::nullopt;
-            }
-        }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
-        std::string unavailable_;
-    };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
-
-#define LFS_LARGE_MODEL_OR_SKIP(optional) \
-    do {                                  \
-        if (!(optional))                  \
-            GTEST_SKIP() << unavailable_; \
-    } while (false)
+    class LargeModelTensorCopy : public lm::BackendSuite<> {};
 
     // Elements at the start, from 2^32 - kProbe / 2 and at the end of [0, count) must equal expected(index).
     template <class T, class Expected>
@@ -185,9 +144,6 @@ namespace {
         gradient->zero_();
         expect_elements<float>(*gradient, count, [](size_t) { return 0.0f; }, "zero_ of an fp32 SH gradient");
     }
-
-#undef LFS_LARGE_MODEL_NEEDS
-#undef LFS_LARGE_MODEL_OR_SKIP
 
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelTensorCopy,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),

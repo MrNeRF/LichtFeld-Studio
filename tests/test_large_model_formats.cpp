@@ -17,16 +17,12 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/splat_data.hpp"
-#include "core/tensor_backend.hpp"
 #include "io/exporter.hpp"
 #include "io/loaders/usd_loader.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 
 #include <gtest/gtest.h>
 
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -35,7 +31,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <system_error>
 #include <vector>
 
 namespace {
@@ -52,31 +47,11 @@ namespace {
     constexpr size_t kMsgpackLimitSh3 = 47'721'859; // 90 bytes of specular SH a splat pass 2^32 - 1 bytes
     static_assert(kMsgpackLimitSh3 * 90 > (size_t{1} << 32) - 1 && (kMsgpackLimitSh3 - 1) * 90 <= (size_t{1} << 32) - 1);
 
-    // Means, sh0, scaling, rotation and opacity: 14 floats a splat.
-    size_t attribute_bytes(const size_t rows) { return rows * 14 * sizeof(float); }
+    using lm::attribute_bytes;
+    using lm::sh0_model;
 
     class LargeModelFormats : public ::testing::Test {
     protected:
-        void SetUp() override {
-            static std::atomic<int> counter{0};
-            folder_ = fs::temp_directory_path() /
-                      std::format("lfs_large_model_formats_{}_{}", std::chrono::steady_clock::now().time_since_epoch().count(),
-                                  counter++);
-            fs::create_directories(folder_);
-        }
-
-        void TearDown() override {
-            std::error_code ignored;
-            fs::remove_all(folder_, ignored);
-        }
-
-        // A model of `rows` zeroed splats at SH degree 0 on `device`.
-        static SplatData sh0_model(const size_t rows, const Device device) {
-            return SplatData(0, Tensor::zeros({rows, 3}, device), Tensor::zeros({rows, 1, 3}, device), Tensor{},
-                             Tensor::zeros({rows, 3}, device), Tensor::full({rows, 4}, 0.5f, device),
-                             Tensor::zeros({rows, 1}, device), 1.0f);
-        }
-
         // Nothing at the path, and nothing else in the folder either (no temporary left behind).
         void expect_no_file(const fs::path& path) const {
             EXPECT_FALSE(fs::exists(path)) << path.filename() << " was written";
@@ -86,14 +61,9 @@ namespace {
             EXPECT_EQ(entries, 0u) << "the export left files in its folder";
         }
 
-        fs::path folder_;
+        const lm::TempFolder temp_{"lfs_large_model_formats"};
+        const fs::path& folder_ = temp_.path;
     };
-
-#define LFS_LARGE_MODEL_NEEDS(device_bytes, host_bytes)                    \
-    do {                                                                   \
-        if (const auto reason = lm::skip_reason(device_bytes, host_bytes)) \
-            GTEST_SKIP() << *reason;                                       \
-    } while (false)
 
     // SOG past the reader's 100M: INVALID_DATASET before anything is written.
     TEST_F(LargeModelFormats, SogRefusesPastTheReaderLimit) {
@@ -239,7 +209,5 @@ namespace {
         LFS_LARGE_MODEL_NEEDS(kRowsPast4GiB * 59 * sizeof(float) * 2, kRowsPast4GiB * 59 * sizeof(float) * 4);
         round_trip(folder_, kRowsPast4GiB);
     }
-
-#undef LFS_LARGE_MODEL_NEEDS
 
 } // namespace

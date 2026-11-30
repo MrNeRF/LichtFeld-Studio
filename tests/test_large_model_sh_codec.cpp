@@ -21,9 +21,6 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
-
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -136,28 +133,11 @@ namespace {
         }
     }
 
-    class LargeModelShCodec : public ::testing::TestWithParam<Case> {
+    class LargeModelShCodec : public lm::BackendSuite<Case> {
     protected:
         void SetUp() override {
-            const Case& c = GetParam();
-            if (const auto reason = lm::skip_reason(device_bytes(c)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(c.backend))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(c.backend) << " device unavailable";
-            session_.emplace(c.backend);
-            ASSERT_TRUE(session_->switched());
-        }
-
-        void TearDown() override { session_.reset(); }
-
-        // A zeroed device store of `rows`, or nullopt with the reason in unavailable_ when the device can't hold or
-        // clear it (the caller skips).
-        std::optional<lm::Store> device_store(const ShFormat format, const size_t rows) {
-            auto store = lm::zero_store(format, rows, Device::GPU);
-            if (!store)
-                unavailable_ = std::format("this device can't allocate or clear {} rows of {} ({:.1f} GB)", rows,
-                                           lm::format_name(format), lm::store_bytes(format, rows) / lm::kGB);
-            return store;
+            LFS_LARGE_MODEL_NEEDS(device_bytes(GetParam()));
+            BackendSuite::SetUp();
         }
 
         // The small side of the writing cases: rows of second_value() for the given destination rows, in `format`.
@@ -175,9 +155,6 @@ namespace {
         static lm::Store to_device(const lm::Store& host) {
             return {.format = host.format, .rows = host.rows, .values = host.values.gpu(), .bounds = host.format == ShFormat::Q16 ? host.bounds.gpu() : Tensor{}};
         }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
-        std::string unavailable_;
     };
 
     TEST_P(LargeModelShCodec, MatchesTheCpuCodecPastTheWrap) {
@@ -189,14 +166,12 @@ namespace {
             // A big source holding the blocks.
             const lm::Store compact_source = lm::compact_blocks(c.source);
             auto source = device_store(c.source, lm::kRows);
-            if (!source)
-                GTEST_SKIP() << unavailable_;
+            LFS_LARGE_MODEL_OR_SKIP(source);
             lm::place_blocks(*source, compact_source);
 
             if (c.mode == Mode::Whole) {
                 auto destination = device_store(c.destination, lm::kRows);
-                if (!destination)
-                    GTEST_SKIP() << unavailable_;
+                LFS_LARGE_MODEL_OR_SKIP(destination);
                 lm::convert(*source, *destination, {.count = lm::kRows});
                 lm::Store reference = lm::cpu_store(c.destination, lm::kCompactRows);
                 lm::convert(compact_source, reference, {.count = lm::kCompactRows});
@@ -207,8 +182,7 @@ namespace {
             if (c.mode == Mode::SourceOffset) {
                 for (const auto& [first, count] : kWindows) {
                     auto destination = device_store(c.destination, count);
-                    if (!destination)
-                        GTEST_SKIP() << unavailable_;
+                    LFS_LARGE_MODEL_OR_SKIP(destination);
                     lm::convert(*source, *destination, {.count = count, .source_offset = first});
                     lm::Store reference = lm::cpu_store(c.destination, count);
                     lm::convert(compact_source, reference, {.count = count, .source_offset = lm::compact_row(first)});
@@ -229,8 +203,7 @@ namespace {
             const Tensor compact_indices = wide ? lm::index_tensor<int64_t>(compact, Device::CPU)
                                                 : lm::index_tensor<int32_t>(compact, Device::CPU);
             auto destination = device_store(c.destination, rows.size());
-            if (!destination)
-                GTEST_SKIP() << unavailable_;
+            LFS_LARGE_MODEL_OR_SKIP(destination);
             lm::convert(*source, *destination, {.count = rows.size()}, &indices);
             lm::Store reference = lm::cpu_store(c.destination, rows.size());
             lm::convert(compact_source, reference, {.count = rows.size()}, &compact_indices);
@@ -241,8 +214,7 @@ namespace {
         // The writing cases: a big destination holding the blocks, written in F and Q.
         lm::Store reference = lm::compact_blocks(c.destination);
         auto destination = device_store(c.destination, lm::kRows);
-        if (!destination)
-            GTEST_SKIP() << unavailable_;
+        LFS_LARGE_MODEL_OR_SKIP(destination);
         lm::place_blocks(*destination, reference);
 
         if (c.mode == Mode::DestinationOffset) {

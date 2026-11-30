@@ -10,7 +10,6 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/ops/sh.hpp"
 #ifdef LFS_TENSOR_METAL
@@ -18,7 +17,6 @@
 #include "ops/sh_metal.hpp"
 #endif
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -35,44 +33,17 @@ namespace {
     namespace lm = lfs::test::large_model;
     namespace ops = lfs::gpu_ops;
 
-    class LargeModelShBytesBase : public ::testing::TestWithParam<GpuBackend> {
+    // The SH byte fill: 2^32 + 1 MiB bytes of 128 (the zero code of 8-bit moments). Vulkan refuses such a fill loudly
+    // (its size is checked to 32 bits), so it runs on CUDA and Metal.
+    class LargeModelShBytes : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
+            BackendSuite::SetUp();
             sh_ = lfs::training::training_ops(GetParam()).sh;
         }
 
-        void TearDown() override { session_.reset(); }
-
-        // An uninitialized device tensor, or nullopt with the reason.
-        std::optional<Tensor> device_tensor(const size_t elements, const DataType dtype) {
-            try {
-                Tensor tensor = Tensor::empty({elements}, Device::GPU, dtype);
-                (void)tensor.slice(0, elements - 1, elements).cpu();
-                return tensor;
-            } catch (const std::exception& e) {
-                unavailable_ = std::format("this device can't allocate {} elements: {}", elements, e.what());
-                return std::nullopt;
-            }
-        }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
         const ops::ShOps* sh_ = nullptr;
-        std::string unavailable_;
     };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
-
-    // The SH byte fill: 2^32 + 1 MiB bytes of 128 (the zero code of 8-bit moments). Vulkan refuses such a fill loudly
-    // (its size is checked to 32 bits), so it runs on CUDA and Metal.
-    class LargeModelShBytes : public LargeModelShBytesBase {};
 
     constexpr size_t kBytes = (size_t{1} << 32) + (size_t{1} << 20);
 
@@ -94,9 +65,8 @@ namespace {
         LFS_LARGE_MODEL_NEEDS(kBytes);
         if (sh_ == nullptr)
             GTEST_SKIP() << "Sh slot is empty";
-        auto bytes = device_tensor(kBytes, DataType::UInt8);
-        if (!bytes)
-            GTEST_SKIP() << unavailable_;
+        auto bytes = device_tensor({kBytes}, DataType::UInt8);
+        LFS_LARGE_MODEL_OR_SKIP(bytes);
         sh_->fill_bytes(*bytes, kBytes, 128);
         expect_filled(*bytes, 128, "ShOps::fill_bytes");
     }
@@ -115,9 +85,8 @@ namespace {
         } catch (const std::exception& e) {
             GTEST_SKIP() << "this device can't allocate " << kBytes << " bytes: " << e.what();
         }
-        auto destination = device_tensor(kBytes, DataType::UInt8);
-        if (!destination)
-            GTEST_SKIP() << unavailable_;
+        auto destination = device_tensor({kBytes}, DataType::UInt8);
+        LFS_LARGE_MODEL_OR_SKIP(destination);
         expect_filled(*source, 7, "the source");
         namespace mk = lfs::training::metal;
         mk::copy_rows(mk::address(*source), mk::address(*destination), kBytes, 1, kBytes, kBytes,
@@ -128,7 +97,5 @@ namespace {
 
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelShBytes, testing::Values(GpuBackend::CUDA, GpuBackend::Metal),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
-
-#undef LFS_LARGE_MODEL_NEEDS
 
 } // namespace

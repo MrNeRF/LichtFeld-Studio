@@ -19,10 +19,8 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "core/tensor_export.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -54,21 +52,12 @@ namespace {
                                                           : 1;
     }
 
-    class LargeModelExportKmeans : public ::testing::TestWithParam<std::tuple<GpuBackend, bool>> {
+    class LargeModelExportKmeans : public lm::BackendSuite<std::tuple<GpuBackend, bool>> {
     protected:
         void SetUp() override {
-            const auto [backend, fast] = GetParam();
-            if (const auto reason = lm::skip_reason(lm::store_bytes(ShFormat::Float32, lm::kRows) + lm::kRows * 16))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(backend))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(backend) << " device unavailable";
-            session_.emplace(backend);
-            ASSERT_TRUE(session_->switched());
+            LFS_LARGE_MODEL_NEEDS(lm::store_bytes(ShFormat::Float32, lm::kRows) + lm::kRows * 16);
+            BackendSuite::SetUp();
         }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelExportKmeans, AssignmentReadsPointsPastTheWrap) {
@@ -151,22 +140,14 @@ namespace {
         }
     }
 
-    class LargeModelDecimate : public ::testing::TestWithParam<GpuBackend> {
+    class LargeModelDecimate : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
             // Splats and SH (75 floats a point), the cost cache (32), neighbours (16), candidates (8) and the Morton
             // keys and order (3).
-            if (const auto reason = lm::skip_reason(lm::kRows * 134 * sizeof(float), lm::kRows * 8 * sizeof(float)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
+            LFS_LARGE_MODEL_NEEDS(lm::kRows * 134 * sizeof(float), lm::kRows * 8 * sizeof(float));
+            BackendSuite::SetUp();
         }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelDecimate, CandidateCostsReadShPastTheWrap) {

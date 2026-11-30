@@ -14,10 +14,8 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "core/tensor_rad.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -96,22 +94,12 @@ namespace {
         return regions;
     }
 
-    class LargeModelRadPages : public ::testing::TestWithParam<std::tuple<GpuBackend, ShFormat>> {
+    class LargeModelRadPages : public lm::BackendSuite<std::tuple<GpuBackend, ShFormat>> {
     protected:
         void SetUp() override {
-            const auto [backend, format] = GetParam();
-            const size_t attribute_bytes = lm::kRows * 14 * sizeof(float);
-            if (const auto reason = lm::skip_reason(lm::store_bytes(format, lm::kRows) + attribute_bytes))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(backend))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(backend) << " device unavailable";
-            session_.emplace(backend);
-            ASSERT_TRUE(session_->switched());
+            LFS_LARGE_MODEL_NEEDS(lm::store_bytes(std::get<1>(GetParam()), lm::kRows) + lm::attribute_bytes(lm::kRows));
+            BackendSuite::SetUp();
         }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelRadPages, ResidentPagePastTheWrapMatchesTheSameRowsAlone) {

@@ -10,7 +10,6 @@
 #include "large_model_test_support.hpp"
 
 #include "core/splat_data.hpp"
-#include "core/tensor_backend.hpp"
 
 #include <gtest/gtest.h>
 
@@ -23,17 +22,10 @@ namespace {
     using lfs::core::Tensor;
     namespace lm = lfs::test::large_model;
 
-    SplatData sh0_model(const size_t rows) {
-        return SplatData(0, Tensor::zeros({rows, 3}, Device::GPU), Tensor::zeros({rows, 1, 3}, Device::GPU), Tensor{},
-                         Tensor::zeros({rows, 3}, Device::GPU), Tensor::full({rows, 4}, 0.5f, Device::GPU),
-                         Tensor::zeros({rows, 1}, Device::GPU), 1.0f);
-    }
-
     // Deletes every splat but the first `kept` of a model of `rows`, and checks both counts.
     void expect_counts(const size_t rows, const size_t kept) {
-        if (const auto reason = lm::skip_reason(rows * 14 * sizeof(float) + 2 * rows))
-            GTEST_SKIP() << *reason;
-        SplatData model = sh0_model(rows);
+        LFS_LARGE_MODEL_NEEDS(lm::attribute_bytes(rows) + 2 * rows);
+        SplatData model = lm::sh0_model(rows);
         Tensor mask = Tensor::ones_bool({rows}, Device::GPU);
         if (kept > 0)
             mask.slice(0, 0, kept).copy_(Tensor::zeros_bool({kept}, Device::GPU));

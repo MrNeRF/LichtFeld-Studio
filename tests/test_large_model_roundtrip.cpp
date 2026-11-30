@@ -4,8 +4,7 @@
 // A large model through save, load, export and import, every row checked at every stage:
 //   build in memory -> save .licht -> load -> export PLY (whole, and through a crop box) -> import PLY
 //   -> save .licht -> load.
-// The model has SH degree 3, held in Q16 as training holds it, and LFS_TEST_LARGE_ROUNDTRIP_ROWS rows (100,000,000 by
-// default; 150,000,000 needs an exclusive hold of the GPU lock on a shared machine). Row r stores its id exactly in
+// The model has SH degree 3, held in Q16 as training holds it, and 100,000,000 rows. Row r stores its id exactly in
 // its position, x = r / 4096 and y = r % 4096, with z = 0.5 and rotation (1, 0, 0, 0); every other value is a hash of
 // (r, column), a multiple of 2^-24 in [-0.5, 0.5), which fp32 holds exactly (the scheme of tools/ply_roundtrip.py and
 // tools/ply_check.py, so their checks can read the same files). Rows can come back in any order: the id comes from
@@ -16,7 +15,6 @@
 // stores the values the Q16 codes decode to and loads them bit for bit, as fp32; the PLY holds exactly what the CPU
 // decodes from those codes; an import quantizes again, so its decoded values stay within one quantization step of
 // its own block's bounds.
-// LFS_TEST_LARGE_ROUNDTRIP_KEEP=1 keeps the exported PLY in the test's folder for tools/ply_check.py.
 //
 // Runs with LFS_TEST_HUGE_SH=1: about 52 GB of device and 90 GB of host memory at 100M rows (on unified memory the
 // peak footprint was 15.4 GB at 10M rows, about 1.4 KB a row), and about 45 GB of disk in TMPDIR at its peak.
@@ -42,8 +40,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -55,7 +51,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace {
@@ -108,12 +103,6 @@ namespace {
 
     // The canonical SH cell (coefficient k, channel ch) is the PLY's f_rest_{ch * 15 + k}.
     size_t rest_column(const uint32_t cell) { return kRest + (cell % 3) * 15 + cell / 3; }
-
-    size_t rows_from_environment() {
-        if (const char* value = std::getenv("LFS_TEST_LARGE_ROUNDTRIP_ROWS"))
-            return static_cast<size_t>(std::strtoull(value, nullptr, 10));
-        return 100'000'000;
-    }
 
     // A host [rows, width] tensor of columns first..first + width.
     Tensor columns(const size_t rows, const size_t first, const size_t width, const lfs::core::TensorShape& shape) {
@@ -362,28 +351,14 @@ namespace {
     }
 
     void round_trip(const size_t rows) {
-        ASSERT_GE(rows, size_t{1024}) << "the round trip needs at least 1,024 rows";
         if (const auto reason = lm::skip_reason(rows * 518, rows * 900))
             GTEST_SKIP() << *reason;
         lfs::training::sh_value::set_sh_value_quant_enabled_for_testing(true);
         struct Restore {
             ~Restore() { lfs::training::sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt); }
         } restore;
-        static std::atomic<int> counter{0};
-        const fs::path folder =
-            fs::temp_directory_path() /
-            std::format("lfs_large_model_roundtrip_{}_{}", std::chrono::steady_clock::now().time_since_epoch().count(),
-                        counter++);
-        fs::create_directories(folder);
-        struct Remove {
-            fs::path folder;
-            ~Remove() {
-                if (!lm::env_is_one("LFS_TEST_LARGE_ROUNDTRIP_KEEP")) {
-                    std::error_code ignored;
-                    fs::remove_all(folder, ignored);
-                }
-            }
-        } remove{folder};
+        const lm::TempFolder temp("lfs_large_model_roundtrip");
+        const fs::path& folder = temp.path;
 
         // The model, SH in Q16.
         SplatData model;
@@ -424,8 +399,7 @@ namespace {
         }
         fs::remove(first_project);
 
-        // Export everything, and through a crop box over the rows around both SH wraps (or the upper half of a
-        // smaller model).
+        // Export everything, and through a crop box over the rows around both SH wraps.
         const fs::path ply = folder / "export.ply";
         {
             const auto saved = lfs::io::save_ply(model, {.output_path = ply});
@@ -433,8 +407,7 @@ namespace {
         }
         expect_ply(ply, reference, rows, [](uint64_t) { return true; }, rows, "PLY export");
         {
-            const float x0 = rows > 96'000'000 ? 89'000'000.0f / 4096 : std::floor(rows / 2 / 4096.0f);
-            const float x1 = rows > 96'000'000 ? 96'000'000.0f / 4096 : std::floor((rows - 1) / 4096.0f);
+            const float x0 = 89'000'000.0f / 4096, x1 = 96'000'000.0f / 4096;
             const uint64_t first_row = static_cast<uint64_t>(std::ceil(x0)) * 4096;
             const uint64_t end_row = std::min<uint64_t>(rows, (static_cast<uint64_t>(std::floor(x1)) + 1) * 4096);
             const Tensor mask = lfs::core::compute_cropbox_mask(model.means(), {x0 - 0.25f, -1.0f, 0.0f},
@@ -459,8 +432,7 @@ namespace {
         expect_sh(*imported, reference, rows, false, "PLY import");
         const HostQ16 imported_q16 = host_q16(*imported);
         reference = HostQ16{};
-        if (!lm::env_is_one("LFS_TEST_LARGE_ROUNDTRIP_KEEP"))
-            fs::remove(ply);
+        fs::remove(ply);
         const fs::path second_project = folder / "second.licht";
         save_project(*imported, second_project, 20);
         imported.reset();
@@ -473,16 +445,10 @@ namespace {
         }
     }
 
-    TEST(LargeModelRoundTrip, EveryRowSurvivesSaveLoadExportImport) { round_trip(rows_from_environment()); }
+    TEST(LargeModelRoundTrip, EveryRowSurvivesSaveLoadExportImport) { round_trip(100'000'000); }
 
-    // The same with a row count that is not a multiple of 4 (100,000,002 by default, or
-    // LFS_TEST_LARGE_ROUNDTRIP_ODD_ROWS): an fp32 canonical SH tensor of such a model is only 4-byte aligned, so any
-    // whole copy of one moves 4-byte elements, 2^32 of them from 95,443,718 rows.
-    TEST(LargeModelRoundTrip, RowsNotAMultipleOfFourSurvive) {
-        const char* value = std::getenv("LFS_TEST_LARGE_ROUNDTRIP_ODD_ROWS");
-        const size_t rows = value ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : size_t{100'000'002};
-        ASSERT_NE(rows % 4, 0u) << "LFS_TEST_LARGE_ROUNDTRIP_ODD_ROWS must not be a multiple of 4";
-        round_trip(rows);
-    }
+    // The same at 100,000,002 rows, not a multiple of 4: an fp32 canonical SH tensor of such a model is only 4-byte
+    // aligned, so any whole copy of one moves 4-byte elements, 2^32 of them from 95,443,718 rows.
+    TEST(LargeModelRoundTrip, RowsNotAMultipleOfFourSurvive) { round_trip(100'000'002); }
 
 } // namespace

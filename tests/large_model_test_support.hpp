@@ -24,23 +24,47 @@
 
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_backend.hpp"
 #include "core/tensor_sh.hpp"
 
+#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+// Skips the test unless skip_reason(device_bytes[, host_bytes]) lets it run.
+#define LFS_LARGE_MODEL_NEEDS(...)                                                  \
+    do {                                                                            \
+        if (const auto reason = ::lfs::test::large_model::skip_reason(__VA_ARGS__)) \
+            GTEST_SKIP() << *reason;                                                \
+    } while (false)
+
+// Skips the test when a BackendSuite's device_tensor() or device_store() came back empty.
+#define LFS_LARGE_MODEL_OR_SKIP(optional) \
+    do {                                  \
+        if (!(optional))                  \
+            GTEST_SKIP() << unavailable_; \
+    } while (false)
 
 namespace lfs::test::large_model {
 
@@ -427,6 +451,98 @@ namespace lfs::test::large_model {
         if (actual.format == ShFormat::Q16)
             expect_bounds_match(actual.bounds, expected.bounds, 0, what);
     }
+
+    // ---- Models and helpers -------------------------------------------------------------------------------------
+
+    // Means, sh0, scaling, rotation and opacity: 14 floats a splat.
+    inline size_t attribute_bytes(const size_t rows) { return rows * 14 * sizeof(float); }
+
+    // A model of `rows` zeroed splats at SH degree 0.
+    inline core::SplatData sh0_model(const size_t rows, const Device device = Device::GPU) {
+        return core::SplatData(0, Tensor::zeros({rows, 3}, device), Tensor::zeros({rows, 1, 3}, device), Tensor{},
+                               Tensor::zeros({rows, 3}, device), Tensor::full({rows, 4}, 0.5f, device),
+                               Tensor::zeros({rows, 1}, device), 1.0f);
+    }
+
+    // A host tensor of `values`, shaped `shape`.
+    template <class T = float>
+    Tensor host_tensor(const std::vector<T>& values, const core::TensorShape& shape,
+                       const DataType dtype = DataType::Float32) {
+        Tensor host = Tensor::empty(shape, Device::CPU, dtype);
+        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(T));
+        return host;
+    }
+
+    // A new folder in the temporary directory, removed with its contents at the end of the scope.
+    struct TempFolder {
+        explicit TempFolder(const std::string_view prefix) {
+            static std::atomic<int> counter{0};
+            path = std::filesystem::temp_directory_path() /
+                   std::format("{}_{}_{}", prefix, std::chrono::steady_clock::now().time_since_epoch().count(),
+                               counter++);
+            std::filesystem::create_directories(path);
+        }
+        ~TempFolder() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+        TempFolder(const TempFolder&) = delete;
+        TempFolder& operator=(const TempFolder&) = delete;
+        std::filesystem::path path;
+    };
+
+    // A suite parametrised by backend (the parameter itself, a tuple's first element or a `backend` member): skips
+    // an unavailable backend and makes the tested one the default for the test.
+    template <class Param = core::GpuBackend>
+    class BackendSuite : public ::testing::TestWithParam<Param> {
+    public:
+        static core::GpuBackend backend() {
+            const Param& param = ::testing::TestWithParam<Param>::GetParam();
+            if constexpr (std::is_same_v<Param, core::GpuBackend>)
+                return param;
+            else if constexpr (requires(const Param& p) { p.backend; })
+                return param.backend;
+            else
+                return std::get<0>(param);
+        }
+
+    protected:
+        void SetUp() override {
+            if (!core::gpu_backend_available(backend()))
+                GTEST_SKIP() << core::gpu_backend_name(backend()) << " device unavailable";
+            session_.emplace(backend());
+            ASSERT_TRUE(session_->switched());
+        }
+
+        void TearDown() override { session_.reset(); }
+
+        // An uninitialized device tensor, or nullopt with the reason in unavailable_.
+        std::optional<Tensor> device_tensor(const core::TensorShape& shape, const DataType dtype) {
+            try {
+                Tensor tensor = Tensor::empty(shape, Device::GPU, dtype);
+                const size_t n = tensor.numel();
+                (void)tensor.flatten().slice(0, n - 1, n).cpu();
+                return tensor;
+            } catch (const std::exception& e) {
+                unavailable_ = std::format("this device can't allocate {} elements: {}", shape.elements(), e.what());
+                return std::nullopt;
+            }
+        }
+
+        // A zeroed device store, or nullopt with the reason in unavailable_.
+        std::optional<Store> device_store(const ShFormat format, const size_t rows) {
+            auto store = zero_store(format, rows, Device::GPU);
+            if (!store)
+                unavailable_ = std::format("this device can't allocate or clear {} rows of {} ({:.1f} GB)", rows,
+                                           format_name(format), store_bytes(format, rows) / kGB);
+            return store;
+        }
+
+        std::string unavailable_;
+
+    private:
+        std::optional<DefaultGpuBackendForTesting> session_;
+    };
 
     template <class T>
     Tensor index_tensor(const std::vector<size_t>& rows, const Device device) {

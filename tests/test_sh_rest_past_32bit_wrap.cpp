@@ -10,17 +10,16 @@
 // The stores take about 8.6 GB of device memory (Q16, f16) and 17.2 GB (fp32). The tests run only
 // with LFS_TEST_LARGE_SH=1 and skip a store that can't be allocated or cleared.
 
+#include "large_model_test_support.hpp"
+
 #include "core/sh_value_quant.hpp"
 #include "core/tensor.hpp"
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <optional>
@@ -34,25 +33,20 @@ namespace {
     using lfs::core::Tensor;
     namespace ops = lfs::gpu_ops;
     namespace quant = lfs::core::sh_value_quant;
+    namespace lm = lfs::test::large_model;
 
-    constexpr uint32_t kRest = 15;         // SH degree 3
-    constexpr uint32_t kCells = kRest * 3; // canonical values, and Q16 cells, per row
-    constexpr uint32_t kSlots = 12;        // float4 slots per row
-    constexpr size_t kReorder = 32;        // rows per swizzle block
+    // SH degree 3 and the first rows of the blocks that hold element 2^32: see large_model_test_support.hpp.
+    using lm::kCells;
+    using lm::kQ16WrapRow;
+    using lm::kReorder;
+    using lm::kRest;
+    using lm::kSlots;
+    constexpr size_t kFloatWrapRow = lm::kFloat4WrapRow;
     constexpr size_t kTailRows = 2 * kReorder;
-
-    // First row of the block that holds element 2^32: 2^32 / (45 * 32) and 2^32 / (48 * 32) blocks,
-    // rounded down, times 32 rows.
-    constexpr size_t kQ16WrapRow = 95'443'712;
-    constexpr size_t kFloatWrapRow = 89'478'464;
-    static_assert((kQ16WrapRow / kReorder) * kCells * kReorder < (size_t{1} << 32));
-    static_assert((kQ16WrapRow / kReorder + 1) * kCells * kReorder > (size_t{1} << 32));
-    static_assert((kFloatWrapRow / kReorder) * kSlots * kReorder * 4 < (size_t{1} << 32));
-    static_assert((kFloatWrapRow / kReorder + 1) * kSlots * kReorder * 4 > (size_t{1} << 32));
 
     // Value of tail row r, canonical cell c: an integer in [1, 2047], exact in half and in Q16 with
     // bounds [0, 65535].
-    float value(const size_t r, const uint32_t c) { return static_cast<float>(1 + (r * kCells + c) % 2047); }
+    using lm::value;
 
     template <class T>
     Tensor upload(const std::vector<T>& values, const DataType dtype) {
@@ -66,13 +60,6 @@ namespace {
 
     // Q16 codes travel as Float16-typed bits, as the training store holds them.
     Tensor upload_codes(const std::vector<uint16_t>& codes) { return upload(codes, DataType::Float16); }
-
-    std::vector<float> download_f32(const Tensor& tensor) {
-        const Tensor cpu = tensor.cpu().contiguous();
-        std::vector<float> values(cpu.numel());
-        std::memcpy(values.data(), cpu.data_ptr(), values.size() * sizeof(float));
-        return values;
-    }
 
     void expect_tail(const std::vector<float>& decoded, const float tolerance) {
         ASSERT_EQ(decoded.size(), kTailRows * kCells);
@@ -89,22 +76,15 @@ namespace {
         EXPECT_EQ(wrong, 0u) << wrong << " of " << kTailRows * kCells << " values wrong; first: " << first;
     }
 
-    class ShRestPast32BitWrap : public ::testing::TestWithParam<GpuBackend> {
+    class ShRestPast32BitWrap : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            const char* flag = std::getenv("LFS_TEST_LARGE_SH");
-            if (flag == nullptr || std::string(flag) != "1")
-                GTEST_SKIP() << "set LFS_TEST_LARGE_SH=1 to run (8.6 GB of device memory, 17.2 GB for fp32)";
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
+            LFS_LARGE_MODEL_NEEDS(kFloatWrapRow * lm::kFloatWidth * sizeof(float)); // the fp32 store, the largest
+            BackendSuite::SetUp();
             sh_ = lfs::training::training_ops(GetParam()).sh;
-            if (sh_ == nullptr)
+            if (!IsSkipped() && sh_ == nullptr)
                 GTEST_SKIP() << "Sh slot is empty";
         }
-
-        void TearDown() override { session_.reset(); }
 
         // A zeroed store of `elements`, or nullopt when the device can't hold or clear it. A device reports a
         // failed clear only when its commands complete (MoltenVK can't clear the 17.2 GB fp32 store), so this
@@ -144,10 +124,9 @@ namespace {
                                .destination_rest = kRest,
                                .layout_rest = kRest,
                                .storage = storage});
-            expect_tail(download_f32(decoded), 0.0f);
+            expect_tail(lm::host_copy<float>(decoded), 0.0f);
         }
 
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
         const ops::ShOps* sh_ = nullptr;
     };
 
@@ -177,7 +156,7 @@ namespace {
                            .destination_rest = kRest,
                            .layout_rest = kRest,
                            .storage = ops::ShStorage::Q16});
-        expect_tail(download_f32(decoded), 0.02f);
+        expect_tail(lm::host_copy<float>(decoded), 0.02f);
     }
 
     TEST_P(ShRestPast32BitWrap, HalfDecodesTheBlocksPastTheWrap) { float_case(ops::ShStorage::IeeeFloat16); }
