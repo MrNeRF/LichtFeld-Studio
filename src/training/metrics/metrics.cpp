@@ -2100,27 +2100,29 @@ namespace lfs::training {
                 }
                 return std::nullopt;
             };
-            // The aligned render is made before LPIPS scores the plain one and goes into the same LPIPS call, so that
-            // the reference goes through the network once for both. Where LPIPS would run on a worker queue the two
-            // calls stay apart, the aligned one after FLIP.
             lfs::core::Tensor aligned, aligned_displacement;
-            if (score_aligned) {
+            const auto align = [&] {
+                // Aligned from the render as rendered and rounded onto the reference's grid once, like the plain one.
+                aligned = image_for_metrics(
+                    CalibrationCorrection::align_for_scoring(unrounded_render, image_as_float01(gt_image),
+                                                             headline_pixels, aligned_displacement),
+                    view.bit_depth);
+            };
+            // Paired, the aligned render is made before LPIPS scores the plain one and goes into the same LPIPS call,
+            // so that the reference goes through the network once for both. Where LPIPS would run on a worker queue
+            // the two calls stay apart and the aligned render is made after FLIP.
+            const bool pair_lpips = score_aligned && _lpips_metric &&
+                                    !(_lpips_metric->prefers_independent_queue() && cam->has_normal());
+            if (pair_lpips) {
                 try {
-                    // Aligned from the render as rendered and rounded onto the reference's grid once, like the plain one.
-                    aligned = image_for_metrics(
-                        CalibrationCorrection::align_for_scoring(unrounded_render, image_as_float01(gt_image),
-                                                                 headline_pixels, aligned_displacement),
-                        view.bit_depth);
+                    align();
                 } catch (const std::exception& e) {
-                    aligned = {};
                     LOG_WARN("Eval: camera '{}' has no aligned scores ({})", cam->image_name(), e.what());
                 }
             }
-            const bool pair_lpips = _lpips_metric && aligned.is_valid() &&
-                                    !(_lpips_metric->prefers_independent_queue() && cam->has_normal());
             std::optional<float> paired_aligned_lpips;
             if (_lpips_metric) {
-                view.lpips = pair_lpips
+                view.lpips = aligned.is_valid()
                                  ? score_lpips(r_output.image, headline_pixels, true, &aligned, &paired_aligned_lpips)
                                  : score_lpips(r_output.image, headline_pixels, true);
                 if (view.lpips)
@@ -2166,9 +2168,11 @@ namespace lfs::training {
                         set.scores.flip.push_back(*set.metrics.flip);
                 }
             }
-            // Without an aligned render its warning is already in the log, from the alignment above.
-            if (score_aligned && aligned.is_valid()) {
+            // A paired alignment that failed has already logged its warning.
+            if (score_aligned && (!pair_lpips || aligned.is_valid())) {
                 try {
+                    if (!pair_lpips)
+                        align();
                     const float aligned_psnr = _psnr_metric->compute(aligned, gt_image, headline_pixels);
                     const float aligned_ssim = _ssim_metric->compute_evaluation(aligned, gt_image, headline_pixels,
                                                                                 headline_erodes, cam->image_name());
