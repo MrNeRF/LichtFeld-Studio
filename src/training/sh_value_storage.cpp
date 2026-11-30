@@ -37,11 +37,6 @@ namespace lfs::training::sh_value {
         using core::Tensor;
         using core::TensorShape;
 
-        [[nodiscard]] cuda_scratch::Q16BlockRunWorkspace& q16_block_run_workspace() {
-            static cuda_scratch::Q16BlockRunWorkspace workspace;
-            return workspace;
-        }
-
         [[nodiscard]] std::uint32_t layout_rest(const core::SplatData& splat) {
             return static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
         }
@@ -382,7 +377,7 @@ namespace lfs::training::sh_value {
             run_offsets.set_stream(stream);
             n_runs.set_stream(stream);
 
-            auto& run_workspace = q16_block_run_workspace();
+            cuda_scratch::Q16BlockRunWorkspace run_workspace;
             run_workspace.ensure(
                 K,
                 core::sh_value_quant::sorted_block_runs_scan_workspace_bytes(K, stream),
