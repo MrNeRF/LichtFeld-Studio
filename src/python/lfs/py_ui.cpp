@@ -3464,6 +3464,14 @@ namespace lfs::python {
             "title is accepted for compatibility and currently ignored.");
 
         m.def(
+            "open_file_dialog",
+            [](const std::string& start_dir) {
+                const auto path = vis::gui::OpenFileDialog(core::utf8_to_path(start_dir));
+                return path.empty() ? std::string{} : core::path_to_utf8(path);
+            },
+            nb::arg("start_dir") = "", "Open a native file picker. Returns an empty string on cancellation.");
+
+        m.def(
             "open_project_file_dialog",
             [](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
@@ -4679,7 +4687,8 @@ namespace lfs::python {
         nb::enum_<vis::op::ModelAlignmentDisplayMode>(m, "ModelAlignmentDisplayMode")
             .value("SEPARATE", vis::op::ModelAlignmentDisplayMode::Separate)
             .value("OVERLAY_LEFT", vis::op::ModelAlignmentDisplayMode::OverlayLeft)
-            .value("OVERLAY_RIGHT", vis::op::ModelAlignmentDisplayMode::OverlayRight);
+            .value("OVERLAY_RIGHT", vis::op::ModelAlignmentDisplayMode::OverlayRight)
+            .value("WIPE", vis::op::ModelAlignmentDisplayMode::Wipe);
         nb::class_<vis::op::ModelAlignmentState>(m, "ModelAlignmentState")
             .def_ro("active", &vis::op::ModelAlignmentState::active)
             .def_ro("preview", &vis::op::ModelAlignmentState::preview)
@@ -4703,9 +4712,9 @@ namespace lfs::python {
                                                  }); }, "Swap reference and moving model before picking points");
         m.def("set_model_alignment_display", [](vis::op::ModelAlignmentDisplayMode mode) { invoke_on_viewer([mode] {
                                                                                                if (auto* alignment = vis::op::ModelAlignmentOperator::active()) {
-                                                                                                   alignment->setComposite(mode == vis::op::ModelAlignmentDisplayMode::Separate ? std::nullopt : std::optional{mode == vis::op::ModelAlignmentDisplayMode::OverlayLeft ? vis::SplitViewPanelId::Left : vis::SplitViewPanelId::Right});
+                                                                                                   alignment->setDisplayMode(mode);
                                                                                                }
-                                                                                           }); }, nb::arg("mode"), "Choose separate models or an overlay in the left or right panel");
+                                                                                           }); }, nb::arg("mode"), "Choose separate views, an overlay in either panel, or a shared-camera wipe");
         m.def("set_model_alignment_camera_link", [](bool linked) { invoke_on_viewer([linked] {
                                                                        if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && alignment->state().linked != linked)
                                                                            alignment->toggleCameraLink();
@@ -6135,7 +6144,7 @@ namespace lfs::python {
                         modes.push_back(gamepad_binding_contexts[m]);
                 catalog["actions"].push_back({{"id", gamepad_actions[a]}, {"continuous", continuousAction(a)}, {"modes", modes}});
             }
-            for (int c = -1; c < SDL_GAMEPAD_AXIS_COUNT + SDL_GAMEPAD_BUTTON_COUNT; ++c)
+            for (int c = -1; c < static_cast<int>(SDL_GAMEPAD_AXIS_COUNT) + static_cast<int>(SDL_GAMEPAD_BUTTON_COUNT); ++c)
                 catalog["controls"].push_back({{"id", controlName(c)}, {"axis", c >= 0 && c < SDL_GAMEPAD_AXIS_COUNT}, {"signed", c >= 0 && c < SDL_GAMEPAD_AXIS_LEFT_TRIGGER}, {"index", c < SDL_GAMEPAD_AXIS_COUNT ? c : c - SDL_GAMEPAD_AXIS_COUNT}});
             return catalog.dump();
         });
@@ -6570,6 +6579,9 @@ namespace lfs::python {
                 return path;
             },
             "Return the MCP per-session log directory");
+
+        m.def("open_preferences", &vis::gui::openPreferencesPanel,
+              nb::arg("section") = "", "Open Preferences at the requested section");
 
         m.def(
             "take_preferences_section_request",

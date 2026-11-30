@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -421,6 +422,12 @@ namespace lfs::core {
             // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
             std::string noise_infill_mesh = "";
 
+            // The trainer applies freeze_all_but_colors() once its iteration count is final. Set by session colors.
+            bool colors_only = false;
+            // After a run over two or more capture days, each day's colors are refit on the final geometry. A day that
+            // beats the main model on its held-out photos at 97.5 % confidence is written as sessions/<day>.ply.
+            bool session_colors = false;
+
             // POPSpa post-training sparsification
             bool enable_sparsity = false;
             int popspa_target_count = 256000;
@@ -453,6 +460,10 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
+            // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
+            // of the run and fits its grid over the last third. Call once the iteration count is final.
+            void freeze_all_but_colors();
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -529,6 +540,9 @@ namespace lfs::core {
             std::string images = "images";
             int resize_factor = -1;
             int test_every = 8;
+            // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
+            // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
+            std::optional<std::chrono::local_days> capture_day;
             std::vector<std::string> timelapse_images = {};
             int timelapse_every = 50;
             int max_width = 3840;
@@ -634,6 +648,9 @@ namespace lfs::core {
             bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
 
+            // Internal checkpoint metadata. Hash of the original depth-anchor geometry.
+            std::optional<std::uint64_t> depth_anchor_seed_v1;
+
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
 
@@ -690,6 +707,7 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
             [[nodiscard]] std::string validate() const;
         };
 

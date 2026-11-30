@@ -756,7 +756,7 @@ namespace lfs::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Exposure and white balance used to evaluate held-out photos: nearest blends the training photos shot just before and after, mean uses one average setting")
+                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -812,6 +812,12 @@ namespace lfs::core::param {
                        "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,

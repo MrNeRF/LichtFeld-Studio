@@ -35,6 +35,39 @@ using lfs::core::prop::PropertyObjectRef;
 using lfs::core::prop::PropertyRegistry;
 using lfs::core::prop::PropType;
 
+TEST(TrainingScheduleTest, ExplicitIterationLimitReportsTheResolvedMrnfCutoffs) {
+    lfs::core::param::TrainingParameters params;
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.headless = true;
+    params.optimization.iterations = 15000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.cli_iterations_set = true;
+    const auto message = params.mrnf_iteration_warning();
+    ASSERT_TRUE(message);
+    for (const char* word : {"--iter 15000", "27500", "28500", "--steps-scaler"})
+        EXPECT_NE(message->find(word), std::string::npos);
+    EXPECT_EQ(params.optimization.stop_refine, 28500u);
+    params.optimization.iterations = 28000;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization.iterations = params.optimization.stop_refine;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 15000;
+    params.optimization.stop_refine = 14000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.stop_refine = 28500;
+    params.optimization.headless = false;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.steps_scaler = .5f;
+    params.optimization.apply_step_scaling();
+    EXPECT_EQ(params.optimization.iterations, 15000u);
+    EXPECT_EQ(params.optimization.stop_refine, 14250u);
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 4000;
+    params.optimization.strategy = "mcmc";
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+}
+
 namespace {
 
     PropertyMeta optimization_meta(const std::string& id) {
@@ -1202,4 +1235,39 @@ TEST_F(TrainingParametersTest, DatasetConfigFromJsonRejectsMissingRequiredKeys) 
         json.erase(key);
         EXPECT_THROW((void)lfs::core::param::DatasetConfig::from_json(json), nlohmann::json::exception) << key;
     }
+}
+
+TEST_F(TrainingParametersTest, SessionChildSettingsAreNeverWritten) {
+    using namespace std::chrono;
+    auto optimization = OptimizationParameters::mrnf_defaults();
+    optimization.colors_only = true;
+    EXPECT_EQ(optimization.to_json(), OptimizationParameters::mrnf_defaults().to_json());
+    lfs::core::param::DatasetConfig dataset;
+    const auto unset = dataset.to_json();
+    dataset.capture_day = local_days{year{2020} / March / 5};
+    EXPECT_EQ(dataset.to_json(), unset);
+}
+
+TEST_F(TrainingParametersTest, ColorsOnlyFreezesGeometryAndKeepsTheColorSchedule) {
+    auto params = OptimizationParameters::mrnf_defaults();
+    params.enable_sparsity = true;
+    params.iterations = 1500;
+    const auto shs_lr = params.shs_lr;
+    const auto late_lr_anneal = params.late_lr_anneal;
+    params.freeze_all_but_colors();
+
+    EXPECT_FALSE(params.enable_sparsity);
+    EXPECT_EQ(params.resolved_total_iterations(), 1500);
+    for (const float rate : {params.means_lr, params.means_lr_end, params.scaling_lr, params.scaling_lr_end,
+                             params.rotation_lr, params.opacity_lr, params.opacity_decay, params.scale_decay})
+        EXPECT_EQ(rate, 0.0f);
+    EXPECT_EQ(params.start_refine, 0u);
+    EXPECT_EQ(params.stop_refine, 0u);
+    EXPECT_EQ(params.grow_until_iter, 0u);
+    EXPECT_GT(params.reset_every, params.iterations);
+    EXPECT_EQ(params.ppisp_warmup_steps, 500);
+    EXPECT_EQ(params.exposure_correction_grid_start_iter, 1000);
+    EXPECT_EQ(params.shs_lr, shs_lr);
+    EXPECT_EQ(params.late_lr_anneal, late_lr_anneal);
+    EXPECT_TRUE(params.validate().empty()) << params.validate();
 }

@@ -57,6 +57,7 @@ namespace {
         std::uint16_t type = 0;
         std::uint32_t a = 0;
         std::uint32_t b = 0;
+        std::string ascii;
     };
 
     [[nodiscard]] bool is_rational(const std::uint16_t type) {
@@ -93,8 +94,19 @@ namespace {
         for (const auto& tag : tags) {
             put_u16(tiff, tag.tag, endian);
             put_u16(tiff, tag.type, endian);
-            put_u32(tiff, 1, endian);
-            if (is_rational(tag.type)) {
+            const auto count = tag.type == 2 ? static_cast<uint32_t>(tag.ascii.size() + 1) : 1u;
+            put_u32(tiff, count, endian);
+            if (tag.type == 2) {
+                if (count <= 4) {
+                    for (unsigned i = 0; i < 4; ++i)
+                        tiff.push_back(i < tag.ascii.size() ? tag.ascii[i] : 0);
+                } else {
+                    put_u32(tiff, extra_cursor, endian);
+                    extra.insert(extra.end(), tag.ascii.begin(), tag.ascii.end());
+                    extra.push_back(0);
+                    extra_cursor += count;
+                }
+            } else if (is_rational(tag.type)) {
                 put_u32(tiff, extra_cursor, endian);
                 put_u32(extra, tag.a, endian);
                 put_u32(extra, tag.b, endian);
@@ -270,4 +282,42 @@ TEST(ExifExposureTest, BatchMatchesSingleImageInOrder) {
         EXPECT_EQ(batch[i], lfs::core::exif_exposure_ev_for_training_image(paths[i], root)) << paths[i];
     EXPECT_FALSE(batch[0].has_value());
     EXPECT_NE(batch[1], batch[2]);
+}
+
+TEST(ExifExposureTest, ReadsCaptureTimeAndExposureTogether) {
+    using namespace std::chrono;
+    auto tags = kDirectTags;
+    tags.push_back({0x9003, 2, 0, 0, "2016:02:29 23:59:58"});
+    tags.push_back({0x9291, 2, 0, 0, "45"});
+    const auto expected = local_days{year{2016} / February / 29} + hours{23} + minutes{59} + seconds{58} + milliseconds{450};
+    for (const auto endian : {Endian::Little, Endian::Big}) {
+        const auto file = write_temp("exposure_datetime.jpg", wrap_jpeg(build_tiff(endian, tags)));
+        const auto meta = lfs::core::photo_exif_for_training_image(file, {}, {});
+        EXPECT_EQ(meta.capture_time, expected);
+        ASSERT_TRUE(meta.complete_exposure);
+        EXPECT_EQ(meta.exposure_ev, 2.0);
+    }
+    tags[3].ascii = "2017:02:29 10:00:00";
+    const auto file = write_temp("invalid_date.jpg", wrap_jpeg(build_tiff(Endian::Little, tags)));
+    const auto meta = lfs::core::photo_exif_for_training_image(file, {}, {});
+    EXPECT_FALSE(meta.capture_time);
+    EXPECT_TRUE(meta.complete_exposure);
+}
+
+TEST(ExifExposureTest, MissingMetadataUsesOriginalPhotoFolder) {
+    auto tags = kDirectTags;
+    tags.push_back({0x9003, 2, 0, 0, "2018:04:12 08:15:16"});
+    const auto root = std::filesystem::temp_directory_path() / "lfs_exif_test" / "same_name";
+    const auto relative = std::filesystem::path("walk") / "frame.jpg";
+    const auto original = root / "images" / relative;
+    const auto resized = root / "images_4" / relative;
+    for (const auto& path : {resized, original})
+        std::filesystem::create_directories(path.parent_path());
+    const auto bytes = wrap_jpeg(build_tiff(Endian::Little, tags));
+    std::ofstream(original, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    std::ofstream(resized, std::ios::binary).put('x');
+    const auto meta = lfs::core::photo_exif_for_training_image(resized, root, relative);
+    EXPECT_TRUE(meta.capture_time.has_value());
+    EXPECT_TRUE(meta.complete_exposure);
+    EXPECT_EQ(meta.exposure_ev, 2.0);
 }

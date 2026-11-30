@@ -14,6 +14,7 @@
 #include "io/project_recovery.hpp"
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -93,6 +94,13 @@ namespace lfs::training {
     /// nullopt when model has no frozen ranges.
     [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
         const lfs::core::SplatData& model);
+
+    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows or
+    /// noise infill, inside the training crop box when --crop was given.
+    [[nodiscard]] lfs::Status with_final_export_model(
+        const Trainer& trainer,
+        const lfs::core::param::TrainingParameters& params,
+        const std::function<lfs::Status(const lfs::core::SplatData&)>& use);
 
     /// Write `--export` formats next to project.licht after a terminal project
     /// save. No-op when `params.export_formats` is empty. Frozen --add-splat rows

@@ -851,6 +851,7 @@ set(TEST_FILES
     test_mask_memory_alignment.cpp
     test_mask_tiff_consistency.cpp
     test_roi_weight_map.cpp
+    test_corner_wedges.cpp
     test_mesh_mask_kernels.cpp
     test_flip.cpp
     test_compare_images.cpp
@@ -1065,6 +1066,8 @@ set(TEST_FILES
     test_ppisp_cuda_vs_torch.cpp
     test_ppisp_banded_region.cpp
     test_ppisp_exposure_seed.cpp
+    test_capture_sessions.cpp
+    test_session_colors.cpp
     test_metrics_evaluator_appearance.cpp
     test_export_env_composite.cpp
     test_image_io.cpp

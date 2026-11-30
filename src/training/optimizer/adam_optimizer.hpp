@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime_api.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -45,6 +46,9 @@ namespace lfs::training {
         // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
         // the first step. A property of the strategy, not stored in checkpoints.
         bool sh_warmup = true;
+
+        // Colors-only runs: positions, scales, rotations and opacities hold no moments and take no step.
+        bool fixed_geometry = false;
     };
 
     struct AdamParamState {
@@ -107,6 +111,12 @@ namespace lfs::training {
 
     struct FastGSFusedAdamState {
         bool enabled = false;
+        std::uint32_t step_seed = 0u;
+        std::uint16_t* lazy_last_step = nullptr;
+        int lazy_last_step_n = 0;
+        std::uint16_t* geom_last_step = nullptr;
+        int geom_last_step_n = 0;
+        std::uint32_t last_geom_committed_step = 0u;
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float eps = 1e-15f;
@@ -232,9 +242,18 @@ namespace lfs::training {
         void deserialize(std::istream& is);
         void adopt_checkpoint_state(AdamOptimizer& loaded) noexcept;
         void reserve_capacity(size_t capacity);
+        // A finished run keeps its moments for a later project save, but nothing reads them on the device until
+        // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
+        // bytes moved. A failure part way leaves each moment whole on one device or the other.
+        size_t move_moments_to(lfs::core::Device device);
+        [[nodiscard]] bool moments_on_host() const noexcept;
+        // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
+        static void fail_moment_moves_for_testing(lfs::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
+        [[nodiscard]] lfs::core::Tensor& lazy_last_step_mutable() noexcept { return lazy_last_step_; }
+        [[nodiscard]] lfs::core::Tensor& geom_last_step_mutable() noexcept { return geom_last_step_; }
 
         /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
         /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
@@ -242,6 +261,9 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
+        [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
+            return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
+        }
         static void note_slow_path_grow(const char* site, const std::string& name);
         AdamConfig config_;
         lfs::core::SplatData& splat_data_;
@@ -272,6 +294,22 @@ namespace lfs::training {
         bool collect_projected_screen_share_ = false;
         int64_t fused_step_iteration_ = -1;
         bool last_step_zeroed_gradients_ = false;
+        // Per-primitive [N, 2] uint8 storage holding uint16_t last-update step
+        // for exact closed-form lazy Adam catch-up on sparse updates.
+        lfs::core::Tensor lazy_last_step_;
+        lfs::core::Tensor geom_last_step_;
+        size_t lazy_reserved_capacity_ = 0;
+        std::uint32_t last_shn_committed_step_ = 0u;
+        std::uint32_t last_geom_committed_step_ = 0u;
+
+        static constexpr std::uint16_t encode_lazy_step_host(const std::uint32_t step) noexcept {
+            return step == 0u ? 0u : static_cast<std::uint16_t>(1u + ((step - 1u) % 65535u));
+        }
+
+        std::uint16_t* ensure_lazy_step_buffer(
+            lfs::core::Tensor& buf, size_t n_live, std::uint32_t init_committed_step, cudaStream_t stream);
+        std::uint16_t* ensure_lazy_last_step(size_t n_live, cudaStream_t stream);
+        std::uint16_t* ensure_geom_last_step(size_t n_live, cudaStream_t stream);
 
         lfs::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;

@@ -994,6 +994,46 @@ namespace lfs::vis::op {
         EXPECT_EQ(manager_->getNodeTransform("reference"), reference);
     }
 
+    TEST_F(ModelAlignmentTest, UsingAnAlignedSplatAsReferenceKeepsTheEarlierPairFixed) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_);
+        ASSERT_FALSE(HasFatalFailure());
+        auto& scene = manager_->getScene();
+        scene.addSplat("third", lfs::test::licht::make_splat(1));
+        const auto third_id = scene.getNode("third")->id;
+        const auto original_second = manager_->getNodeTransform("mobile");
+        ASSERT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
+        const auto first = manager_->getNodeTransform("reference");
+        const auto second = manager_->getNodeTransform("mobile");
+
+        const auto third = manager_->getNodeTransform("third");
+        const auto third_world = scene_coords::nodeVisualizerWorldTransform(scene, third_id);
+        manager_->selectNodes({"mobile", "third"});
+        ASSERT_TRUE(operation_.begin(pair_primary_, scene, *scene.getNode("mobile"), *scene.getNode("third")));
+        OperatorProperties properties;
+        ASSERT_EQ(operation_.invoke(*context_, properties), OperatorResult::RUNNING_MODAL);
+        const glm::vec3 offset(3, -2, 1);
+        for (const auto point : {glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0, 1, 0)}) {
+            ASSERT_TRUE(sample(point + offset, SplitViewPanelId::Left));
+            ASSERT_TRUE(sample(point, SplitViewPanelId::Right));
+        }
+        ASSERT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_EQ(manager_->getNodeTransform("reference"), first);
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), second);
+        const auto third_after = scene_coords::nodeVisualizerWorldTransform(scene, third_id);
+        const auto expected = glm::translate(glm::mat4(1), offset) * third_world;
+        for (int column = 0; column < 4; ++column)
+            EXPECT_NEAR(glm::length(third_after[column] - expected[column]), 0.0f, 1e-5f);
+        ASSERT_EQ(undoHistory().undoCount(), 2u);
+        ASSERT_TRUE(undoHistory().undo().success);
+        EXPECT_EQ(manager_->getNodeTransform("third"), third);
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), second);
+        ASSERT_TRUE(undoHistory().undo().success);
+        EXPECT_EQ(manager_->getNodeTransform("reference"), first);
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), original_second);
+        EXPECT_EQ(manager_->getNodeTransform("third"), third);
+    }
+
     TEST_F(ModelAlignmentTest, DedicatedViewRestoresCamerasAndKeepsPreviewOutOfScene) {
         pair_rendering_ = std::make_unique<RenderingManager>();
         startPairAlignment(*pair_rendering_);
@@ -1022,21 +1062,52 @@ namespace lfs::vis::op {
         EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, saved_left * 2.0f);
         EXPECT_EQ(mobile.transform(), original);
         renderer.setFocusedSplitPanel(SplitViewPanelId::Right);
-        operation_.setComposite(SplitViewPanelId::Left);
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::OverlayLeft);
         EXPECT_EQ(renderer.getFocusedSplitPanel(), SplitViewPanelId::Right);
         EXPECT_EQ(primary.camera.t, saved_left);
         EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, saved_left * 2.0f);
-        operation_.setComposite(std::nullopt);
-        EXPECT_FALSE(operation_.session()->composite);
-        operation_.setComposite(SplitViewPanelId::Right);
-        EXPECT_EQ(operation_.session()->composite, SplitViewPanelId::Right);
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::Separate);
+        EXPECT_FALSE(operation_.session()->compositePanel());
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::OverlayRight);
+        EXPECT_EQ(operation_.session()->compositePanel(), SplitViewPanelId::Right);
         renderer.projectSecondaryViewport().camera.t += glm::vec3(5, 6, 7);
         const auto focused_position = renderer.projectSecondaryViewport().camera.t;
         operation_.toggleCameraLink();
         EXPECT_EQ(primary.camera.t, focused_position);
+
+        renderer.setGridPlaneForPanel(SplitViewPanelId::Left, 0);
+        renderer.setGridPlaneForPanel(SplitViewPanelId::Right, 1);
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::Wipe);
+        EXPECT_FALSE(renderer.isIndependentSplitViewActive());
+        EXPECT_EQ(renderer.getSettings().grid_plane, 0);
+        auto wipe_settings = renderer.getSettings();
+        wipe_settings.grid_plane = 2;
+        renderer.updateSettings(wipe_settings);
+        EXPECT_EQ(renderer.getGridPlaneForPanel(SplitViewPanelId::Left), 2);
+        EXPECT_EQ(renderer.getGridPlaneForPanel(SplitViewPanelId::Right), 1);
+        EXPECT_EQ(&renderer.resolvePanelViewport(primary, SplitViewPanelId::Right), &primary);
+        const auto wipe_right = renderer.resolveViewerPanel(primary, {0, 0}, {800, 400}, glm::vec2(700, 200));
+        ASSERT_TRUE(wipe_right);
+        EXPECT_EQ(wipe_right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(wipe_right->viewport, &primary);
+        EXPECT_EQ(wipe_right->width, 800.0f);
+        ASSERT_TRUE(renderer.independentPanelOverrides());
+        const auto& panels = renderer.independentPanelOverrides()->panels;
+        EXPECT_EQ(panels[0].visible_nodes, std::vector{reference.uuid});
+        EXPECT_EQ(panels[1].visible_nodes, std::vector{mobile.uuid});
+        ASSERT_EQ(panels[1].transforms.size(), 1u);
+        EXPECT_EQ(panels[1].transforms.front().second, similarity);
+        EXPECT_FALSE(operation_.state().linked);
         primary.camera.t += glm::vec3(1, 2, 3);
         operation_.syncCamera(primary);
+        EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, focused_position);
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::Separate);
+        EXPECT_TRUE(renderer.isIndependentSplitViewActive());
+        EXPECT_TRUE(operation_.state().linked);
+        EXPECT_EQ(renderer.getFocusedSplitPanel(), SplitViewPanelId::Right);
+        EXPECT_EQ(renderer.getSettings().grid_plane, 1);
         const auto linked_position = primary.camera.t;
+        EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, linked_position);
         operation_.toggleCameraLink();
         EXPECT_EQ(primary.camera.t, linked_position);
         EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, linked_position);
@@ -1045,6 +1116,9 @@ namespace lfs::vis::op {
         EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, linked_position);
         operation_.setPreview(std::nullopt);
         EXPECT_FALSE(operation_.session()->preview);
+        operation_.setDisplayMode(ModelAlignmentDisplayMode::Wipe);
+        EXPECT_EQ(operation_.state().display_mode, ModelAlignmentDisplayMode::Separate);
+        EXPECT_TRUE(renderer.isIndependentSplitViewActive());
         EXPECT_EQ(primary.camera.t, saved_left);
         EXPECT_EQ(renderer.projectSecondaryViewport().camera.t, saved_left);
 

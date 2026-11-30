@@ -1852,11 +1852,9 @@ namespace lfs::training {
         return std::optional<lfs::core::SplatData>{std::move(kept)};
     }
 
-    lfs::Status export_final_splats(const Trainer& trainer,
-                                    const lfs::core::param::TrainingParameters& params) {
-        if (params.export_formats.empty()) {
-            return {};
-        }
+    lfs::Status with_final_export_model(const Trainer& trainer,
+                                        const lfs::core::param::TrainingParameters& params,
+                                        const std::function<lfs::Status(const lfs::core::SplatData&)>& use) {
         const auto& trained = trainer.get_strategy().get_model();
         std::optional<lfs::core::SplatData> without_frozen;
         if (params.exclude_frozen_add_splats_from_export ||
@@ -1885,7 +1883,12 @@ namespace lfs::training {
             if (cropped)
                 LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
         }
-        const auto& model = cropped ? *cropped : unfrozen;
+        return use(cropped ? *cropped : unfrozen);
+    }
+
+    static lfs::Status write_final_splats(const Trainer& trainer,
+                                          const lfs::core::param::TrainingParameters& params,
+                                          const lfs::core::SplatData& model) {
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())
@@ -1925,6 +1928,16 @@ namespace lfs::training {
             .detail = std::format("Final export failed for {}", failed),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
+    }
+
+    lfs::Status export_final_splats(const Trainer& trainer,
+                                    const lfs::core::param::TrainingParameters& params) {
+        if (params.export_formats.empty()) {
+            return {};
+        }
+        return with_final_export_model(trainer, params, [&](const lfs::core::SplatData& model) {
+            return write_final_splats(trainer, params, model);
+        });
     }
 
 } // namespace lfs::training

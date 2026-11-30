@@ -308,6 +308,8 @@ namespace lfs::vis::tools {
         const auto selected_point = state.getSelectedPoint();
         auto* const sm = tool_context_->getSceneManager();
         if (alignment) {
+            // Role labels use RmlUi dp. Reserve space at the same UI scale.
+            const float role_label_space = 32.0f * getThemeDpiScale();
             const auto& point_state = op::ModelAlignmentOperator::active()->pointState();
             const bool pending_right = op::ModelAlignmentOperator::active()->pendingPairOnRight();
             if (!alignment->preview) {
@@ -320,7 +322,8 @@ namespace lfs::vis::tools {
                 }
                 const auto count = picked_points.size();
                 const auto next = count % 2 && !pending_right ? SplitViewPanelId::Right : SplitViewPanelId::Left;
-                const auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
+                auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
+                projection.info.height -= role_label_space;
                 const char* hint = pending_right                        ? "align.pair_match_left"
                                    : count % 2 != 0                     ? "align.pair_mobile"
                                    : op::hasEnoughAlignmentPairs(count) ? "align.pair_ready"
@@ -336,9 +339,20 @@ namespace lfs::vis::tools {
                                      ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
                                      : std::string{});
             } else {
-                const auto projection = pointPickOverlayFrame(
-                                            *tool_context_, alignment->composite.value_or(SplitViewPanelId::Right))
-                                            .panel;
+                auto projection = pointPickOverlayFrame(
+                                      *tool_context_, alignment->compositePanel().value_or(SplitViewPanelId::Right))
+                                      .panel;
+                if (alignment->display_mode == op::ModelAlignmentDisplayMode::Wipe) {
+                    auto& info = projection.info;
+                    if (const auto divider = renderer->getSplitDividerScreenX({info.x, info.y}, {info.width, info.height})) {
+                        const float left_width = *divider - info.x;
+                        const float right_width = info.width - left_width;
+                        if (right_width > left_width)
+                            info.x = *divider;
+                        info.width = std::max(left_width, right_width);
+                    }
+                }
+                projection.info.height -= role_label_space;
                 drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
                                  LOCF("align.pair_progress", picked_points.size() / 2),
                                  &op::ModelAlignmentOperator::active()->feedback().summary);

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <vector>
 
 namespace lfs::training {
     struct TrainerPausedProgressTestAccess {
@@ -263,6 +264,33 @@ namespace {
         command.args = {{"factor", 0.0}};
         EXPECT_FALSE(command_center.execute(command));
         command_center.clear_snapshot(trainer);
+    }
+
+    TEST_F(TrainingTerminalStateTest, APauseOfThePerDayColorsEndsWithTheirResumeAndWithTheDays) {
+        using lfs::training::CommandCenter;
+        auto& command_center = CommandCenter::instance();
+        std::vector<CommandCenter::SessionControl> controls;
+        command_center.begin_session_colors(
+            [&](const CommandCenter::SessionControl control) { controls.push_back(control); });
+        struct EndDays {
+            CommandCenter& center;
+            ~EndDays() { center.end_session_colors(); }
+        } end_days{command_center};
+        // As TrainerManager::pauseTraining pauses a day and tells the panel.
+        const auto pause_day = [&] {
+            ASSERT_TRUE(command_center.control_session_colors(CommandCenter::SessionControl::Pause));
+            lfs::core::events::state::TrainingPaused{.iteration = 1500}.emit();
+            ASSERT_TRUE(command_center.snapshot().is_paused);
+        };
+
+        pause_day();
+        ASSERT_TRUE(command_center.control_session_colors(CommandCenter::SessionControl::Resume));
+        EXPECT_FALSE(command_center.snapshot().is_paused) << "A resumed day still reads as paused";
+
+        pause_day();
+        command_center.end_session_colors();
+        EXPECT_FALSE(command_center.snapshot().is_paused) << "After days that ended paused, the run still reads as paused";
+        EXPECT_EQ(controls.size(), 3u);
     }
 
     TEST_F(TrainingTerminalStateTest, TrainingPausedSeedsSnapshotIterationAndPaused) {

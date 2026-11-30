@@ -7,11 +7,15 @@
 #include "checkpoint.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_pose_refinement.hpp"
+#include "components/capture_sessions.hpp"
+#include "components/corner_wedges.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
+#include "core/event_bridge/control_boundary.hpp"
+#include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
@@ -287,6 +291,11 @@ namespace lfs::training {
             python_scripts_ = std::move(scripts);
         }
 
+        // The photos' capture days, neediest first by each day's mean latest training loss.
+        [[nodiscard]] std::vector<CaptureSession> capture_sessions() const;
+        // The scores of the run's latest completed evaluation, each held-out view's among them.
+        [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
+
         // Get current training state
         int get_current_iteration() const { return current_iteration_.load(); }
         // A paused step has not run yet. Report the model's completed step,
@@ -464,6 +473,16 @@ namespace lfs::training {
             int iteration,
             std::optional<ProjectSnapshotDocumentContext>
                 document_context = std::nullopt);
+        // Runs the save hooks waiting in the hook queue, and only those, in order, on this
+        // thread: for where no step drains the queue. Training calls it while paused; an owner
+        // that saves through the trainer while no training thread runs calls it once the save
+        // settles. Call it with no lock held.
+        void run_save_hooks();
+        // Whether run_save_hooks() is running them now. A hook can ask for the trainer to be
+        // released, and the trainer must outlive its hooks: an owner refuses then.
+        [[nodiscard]] bool is_running_save_hooks() const {
+            return save_hooks_running_.load(std::memory_order_acquire) > 0;
+        }
         std::expected<int, std::string> load_checkpoint(const std::filesystem::path& checkpoint_path);
         CheckpointLoadResult load_checkpoint(
             std::istream& source,
@@ -624,6 +643,10 @@ namespace lfs::training {
                                         const lfs::core::Tensor& image_loss);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
+        // sessions.tsv in the output folder when the photos span two or more capture days.
+        [[nodiscard]] lfs::Status write_capture_sessions_report() const;
+        // Read once per photograph when training is set up; a camera the map lacks reads its own.
+        [[nodiscard]] lfs::core::PhotoExif photograph_exif(const lfs::core::Camera& camera) const;
 
         // The gradient residual on the raw render. It is added into the render gradient after the appearance
         // backward, so it needs no image-sized gradient of its own.
@@ -708,6 +731,9 @@ namespace lfs::training {
             lfs::core::SplatData& model,
             AdamOptimizer& optimizer,
             const lfs::core::Camera& camera);
+        // The photo's corner wedges at its training size, found on its first step at that size; null when it has none
+        // or has alpha, which tells the scene itself.
+        const CornerWedges* corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo);
         // Refine, sampling and keep scores of splats that no training camera sees inside, in
         // front of or behind the crop box are scaled by cropbox_lr_scale, and new splats are
         // split between the ROI and the rest by cropbox_growth_inside.
@@ -759,7 +785,10 @@ namespace lfs::training {
                    !params.optimization.ppisp_sidecar_path.empty();
         }
         [[nodiscard]] PPISPControllerPool* controller_pool_for_save(int iteration) const;
-        lfs::core::Tensor applyPPISPForEval(const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) const;
+        struct HoldoutAppearanceCache;
+        void reset_evaluation_appearance();
+        lfs::core::Tensor applyPPISPForEval(const lfs::core::Tensor& rgb, const lfs::core::Camera& cam,
+                                            HoldoutAppearanceCache* cache = nullptr) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
         void log_eval_appearance() const;
@@ -786,7 +815,10 @@ namespace lfs::training {
                 ProjectSnapshotWriteKind::Explicit,
             lfs::core::Uuid
                 base_explicit_commit_uuid = {},
-            std::uint64_t autosave_sequence = 0);
+            std::uint64_t autosave_sequence = 0,
+            // A prepare made a step ahead, prepared again at its iteration if refused:
+            // its refusal is not the save's, so the save hooks are not told of it.
+            bool retried_if_refused = false);
         [[nodiscard]] lfs::Result<
             std::shared_ptr<ProjectSnapshotChapters>>
         reserve_project_snapshot_chapters() const;
@@ -794,6 +826,13 @@ namespace lfs::training {
         initialize_project_snapshot_service();
         void capture_project_snapshot_at_safe_point(int iteration);
         void consume_requested_project_snapshot(int iteration);
+        // What the save hooks are told of one save as it starts.
+        [[nodiscard]] HookContext save_hook_context(
+            int iteration, const lfs::core::Uuid& snapshot_uuid,
+            const std::filesystem::path& path, bool standalone,
+            ProjectSnapshotWriteKind write_kind);
+        // A save given up on before its writer started: queues its start, and its end, not ok.
+        void queue_refused_save(const HookContext& ctx, std::string error);
         // Several --save-project-at-iter iterations with --save-project-path
         // write one standalone project each; a single one keeps saving through
         // the regular snapshot path.
@@ -865,6 +904,7 @@ namespace lfs::training {
         lfs::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::shared_ptr<CameraDataset> val_dataset_;
+        std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
         // Released once train() has built its loader, which then holds the decoders.
         std::future<std::unique_ptr<lfs::io::ImageDecoderWarmup>> image_decoder_warmup_;
@@ -918,6 +958,7 @@ namespace lfs::training {
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
+        std::optional<EvalMetrics> latest_evaluation_;
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
@@ -965,6 +1006,7 @@ namespace lfs::training {
         std::atomic<bool> project_writer_done_{true};
         std::atomic<bool> project_writer_in_flight_{false};
         mutable std::mutex project_snapshot_mutex_;
+        std::atomic<int> save_hooks_running_{0};
         std::optional<std::filesystem::path>
             requested_project_path_;
         std::vector<std::byte>
@@ -1024,6 +1066,8 @@ namespace lfs::training {
 
         // Cached GPU scalar to avoid per-iteration allocation
         core::Tensor loss_accumulator_;
+        size_t last_morton_size_ = 0;
+        int last_morton_iter_ = 0;
         // persistent FastGS scale/opacity reg loss scalars (filled in fused bwd)
         core::Tensor fused_scale_reg_loss_;
         core::Tensor fused_opacity_reg_loss_;
@@ -1053,6 +1097,12 @@ namespace lfs::training {
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
         core::Tensor roi_weight_map_;
+        struct PhotoCornerWedges {
+            int height = 0;
+            int width = 0;
+            std::optional<CornerWedges> wedges;
+        };
+        std::unordered_map<int, PhotoCornerWedges> corner_wedges_;
         // The reported loss measures the image inside the crop box: its weight map (outside 0)
         // and the forward-only L1/D-SSIM over it, on loss readback iterations.
         core::Tensor roi_report_weight_map_;
@@ -1069,6 +1119,7 @@ namespace lfs::training {
         // for camera-space priors.
         std::array<float, 9> normal_prior_world_rotation_{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
         std::unordered_map<int, lfs::training::kernels::DepthAnchor> depth_anchors_;
+        std::optional<std::uint64_t> depth_anchor_seed_;
         // View uid -> the uid earlier versions gave that view, for views whose uid changed.
         std::unordered_map<int, int> legacy_view_uids_;
         bool depth_anchor_fit_attempted_ = false;

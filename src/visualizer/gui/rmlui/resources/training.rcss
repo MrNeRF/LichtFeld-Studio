@@ -42,8 +42,6 @@ body {
     align-items: center;
     padding: 10dp 8dp;
     margin-bottom: 6dp;
-
-    background-color: #89b4fa14;
 }
 
 .training-preparation-label {
@@ -52,7 +50,6 @@ body {
     min-width: 0;
     white-space: normal;
     text-align: left;
-    color: #cdd6f4;
     font-size: 12dp;
 }
 
@@ -61,8 +58,6 @@ body {
     height: 8dp;
     flex-shrink: 0;
     margin-right: 8dp;
-
-    background-color: #89b4fa;
 }
 
 .training-preparation-indicator.is-active {

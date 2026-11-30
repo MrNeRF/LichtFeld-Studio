@@ -121,6 +121,8 @@ namespace lfs::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
+    // Starts both peaks over from what the pool holds now, so the next run reports its own.
+    void restart_tensor_pool_high_marks();
 
     // Called after training recovered from running out of VRAM: the plan
     // missed something, so later growth keeps `bytes` more free. Cleared when
