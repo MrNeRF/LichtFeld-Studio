@@ -1209,7 +1209,7 @@ namespace lfs::training {
         lfs::core::alloc_counter::ScopedSite densify_site("densify");
         LOG_TIMER("MRNF::refine");
         LFS_VRAM_SCOPE("MRNF::refine");
-        const RefineVramWindow vram_window(*_splat_data);
+        const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
         using namespace lfs::core;
         flush_blend_peak_scale();
         const cudaStream_t cur_stream = getCurrentCUDAStream();

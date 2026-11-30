@@ -719,7 +719,7 @@ namespace lfs::training {
         }
 
         if (is_refining(iter)) {
-            const RefineVramWindow vram_window(*_splat_data);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
             _pending_failure_snapshot = {};
             // No edge scores reach the strategy while PPISP distillation freezes the Gaussians.
             if (_precompute_valid)

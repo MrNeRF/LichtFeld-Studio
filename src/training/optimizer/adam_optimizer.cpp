@@ -195,6 +195,11 @@ namespace lfs::training {
                  n, site, name);
     }
 
+    void AdamOptimizer::raise_vram_growth_reserve(const size_t bytes) {
+        const size_t reserve = vram_growth_reserve_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        LOG_WARN("Training ran out of VRAM; densification now keeps {} MiB more free", reserve >> 20);
+    }
+
     AdamOptimizer::AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config)
         : config_(config),
           splat_data_(splat_data) {}

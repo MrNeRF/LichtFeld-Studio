@@ -143,6 +143,10 @@ namespace lfs::training {
     public:
         explicit AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config);
 
+        // Extra headroom learned from memory pressure over this optimizer's lifetime.
+        void raise_vram_growth_reserve(size_t bytes);
+        [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
+
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
         FastGSFusedAdamState prepare_fastgs_fused_adam(int iteration, cudaStream_t execution_stream = nullptr);
@@ -265,6 +269,7 @@ namespace lfs::training {
             return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
         }
         static void note_slow_path_grow(const char* site, const std::string& name);
+        std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
         lfs::core::SplatData& splat_data_;
         std::unordered_map<std::string, AdamParamState> states_;

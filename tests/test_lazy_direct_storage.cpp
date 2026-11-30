@@ -7,6 +7,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "lfs/training/vram_ledger.hpp"
+#include "training/optimizer/adam_optimizer.hpp"
 #include "training/strategies/strategy_utils.hpp"
 
 #include <cuda_runtime.h>
@@ -331,12 +332,13 @@ TEST(VramGrowthLimit, PlansForTheMeasuredRefineTransient) {
 // A refine that fit only after pressure relief planned too little: growth
 // keeps more free from then on, as after a recovered forward OOM.
 TEST(VramGrowthLimit, RefineThatNeededReliefRaisesTheReserve) {
-    auto splat = make_splat(4000000);
+    auto splat = make_splat(100000);
     lfs::training::initialize_gaussians(splat, 0);
+    lfs::training::AdamOptimizer optimizer(splat, {});
     auto& pressure = lfs::core::MemoryPressureCoordinator::instance();
     const auto refine = [&](const bool short_of_vram) {
         {
-            const lfs::training::RefineVramWindow window(splat);
+            const lfs::training::RefineVramWindow window(splat, &optimizer);
             // The same transient in both refines keeps their plans equal, so
             // only the reserve can tell them apart.
             auto transient = Tensor::empty({size_t{512} * kMiB}, Device::CUDA, DataType::UInt8);
@@ -357,7 +359,7 @@ TEST(VramGrowthLimit, RefineThatNeededReliefRaisesTheReserve) {
             }
         }
         Tensor::trim_memory_pool();
-        return lfs::training::vram_growth_limit(splat, nullptr);
+        return lfs::training::vram_growth_limit(splat, &optimizer);
     };
     const size_t after_plain_refine = refine(false);
     const size_t after_relieved_refine = refine(true);
