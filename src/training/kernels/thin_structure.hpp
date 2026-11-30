@@ -6,6 +6,7 @@
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 #include "mask_preprocess.hpp"
+#include <functional>
 
 namespace lfs::training::kernels {
 
@@ -14,6 +15,16 @@ namespace lfs::training::kernels {
         lfs::core::Tensor horizontal;
         lfs::core::Tensor reduction;
         size_t band_bytes = size_t{16} << 20;
+        std::function<char*(size_t)> step_scratch;
+        size_t step_scratch_bytes = 0;
+        void bind_step_scratch(std::function<char*(size_t)> allocator, size_t available_bytes) {
+            step_scratch = std::move(allocator);
+            step_scratch_bytes = available_bytes;
+        }
+        void release_step_scratch() {
+            step_scratch = {};
+            step_scratch_bytes = 0;
+        }
         [[nodiscard]] size_t band_rows(size_t height, size_t width) const;
         void ensure_size(size_t band_rows, size_t width, bool masked = false);
     };

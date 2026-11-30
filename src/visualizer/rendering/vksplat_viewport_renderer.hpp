@@ -496,6 +496,11 @@ namespace lfs::vis {
             std::size_t ring_slot,
             std::string_view reason);
         [[nodiscard]] std::size_t acquireRingSlot();
+        [[nodiscard]] std::size_t acquireTrainingRingSlot() noexcept {
+            const std::size_t slot = training_ring_slot_;
+            training_ring_slot_ = (training_ring_slot_ + 1u) % 2u;
+            return slot;
+        }
         [[nodiscard]] std::size_t latestOutputRingSlot(OutputSlot output_slot) const;
 
         static constexpr std::size_t kInputRegionCount = 7;
@@ -812,6 +817,8 @@ namespace lfs::vis {
         // selection-overlay re-render reuses its sorted buffers and must match.
         bool last_render_used_macro_chain_ = false;
         std::size_t resident_depth_wave_armed_ = 0;
+        std::size_t resident_depth_wave_capacity_ = HIGS_DEPTH_WAVE_INSTANCES;
+        std::size_t training_ring_slot_ = 0;
         int resident_sort_bits_ = 0;
         bool resident_projection_custom_ = false;
         // Program sets of linked shader programs, reused while those programs live.

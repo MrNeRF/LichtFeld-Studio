@@ -588,6 +588,7 @@ namespace lfs::core {
             if (release_pending_ && release_event_ == event &&
                 cudaEventQuery(release_event_) == cudaSuccess) {
                 release_pending_ = false;
+                release_submitted_at_ = {};
                 last_frame_gpu_complete_ = true;
                 // The imported-timeline wait is already satisfied; drop the
                 // semaphore so the tenant stream does not wait it again.
@@ -666,25 +667,63 @@ namespace lfs::core {
         uint64_t release_value = 0;
         bool chain_ok = false;
         cudaEvent_t previous_frame_event = nullptr;
-        // A viewer release with a live event was already host-waited by the
-        // admission loop for training frames; streamless tenants wait it here.
-        // Either way the Vulkan batch has finished and nothing of the previous
-        // frame is left on the GPU: the chain is re-established without the
-        // tenant-stream semaphore wait or a device sync.
-        (void)wait_release_event();
+        std::optional<double> sampled_turn_ms;
+        if (!stream) {
+            // Streamless tenants host-wait on any pending viewer release.
+            (void)wait_release_event();
+        }
         {
             std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
+            if (stream && release_pending_ && release_event_) {
+                const cudaError_t q = cudaEventQuery(release_event_);
+                if (q == cudaSuccess) {
+                    const double turn_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - release_submitted_at_)
+                            .count();
+                    release_pending_ = false;
+                    release_submitted_at_ = {};
+                    last_frame_gpu_complete_ = true;
+                    external_release_semaphore_ = nullptr;
+                    external_release_value_ = 0;
+                    sampled_turn_ms = turn_ms;
+                } else if (q == cudaErrorNotReady) {
+                    // Chain the training stream GPU-side behind the viewer's
+                    // release event so the training thread never drains the
+                    // GPU pipeline on the host.
+                    const cudaError_t wait_status = cudaStreamWaitEvent(stream, release_event_, 0);
+                    if (wait_status == cudaSuccess) {
+                        release_pending_ = false;
+                        external_release_semaphore_ = nullptr;
+                        external_release_value_ = 0;
+                        chain_ok = true;
+                    } else {
+                        ensure_cuda_success(
+                            wait_status, "cudaStreamWaitEvent(viewer release)",
+                            "fallback=semaphore wait on the tenant stream",
+                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
+                    }
+                }
+            } else if (stream && !release_pending_ && release_event_ &&
+                       release_submitted_at_ != std::chrono::steady_clock::time_point{} &&
+                       cudaEventQuery(release_event_) == cudaSuccess) {
+                sampled_turn_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - release_submitted_at_)
+                        .count();
+                release_submitted_at_ = {};
+            }
             release_semaphore = external_release_semaphore_;
             release_value = external_release_value_;
             external_release_semaphore_ = nullptr;
             external_release_value_ = 0;
             if (last_frame_gpu_complete_ && release_semaphore == nullptr) {
-                return cudaSuccess;
+                chain_ok = true;
             }
-            if (!stream && last_frame_event_valid_) {
+            if (!chain_ok && !stream && last_frame_event_valid_) {
                 previous_frame_event = last_frame_event_;
             }
-            if (stream) {
+            if (!chain_ok && stream) {
                 if (last_frame_event_valid_) {
                     const cudaError_t chain_status =
                         cudaStreamWaitEvent(stream, last_frame_event_, 0);
@@ -697,6 +736,10 @@ namespace lfs::core {
                     }
                 }
             }
+        }
+        if (sampled_turn_ms.has_value()) {
+            update_viewer_turn_cost(*sampled_turn_ms);
+            LOG_PERF("arena.viewer_turn took %.3fms", *sampled_turn_ms);
         }
 
         if (release_semaphore != nullptr && release_value != 0) {
@@ -803,12 +846,12 @@ namespace lfs::core {
                 }
                 last_tenant_was_training_ = false;
             };
-            // A training frame never claims the arena while a viewer batch is
-            // still on the GPU: it waits for that batch here, on the host, with
-            // the arena free, and the wait is logged as the viewer's turn
-            // (arena.viewer_turn) instead of surfacing inside the rasterizer.
-            const auto viewer_turn_pending = [this, from_rendering]() {
-                if (from_rendering) {
+            // Streamless training frames wait for a pending viewer batch on
+            // the host outside the arena frame. Stream-ordered training frames
+            // chain asynchronously on the GPU inside wait_for_previous_frame()
+            // so the training CPU thread never drains the GPU pipeline.
+            const auto viewer_turn_pending = [this, from_rendering, stream]() {
+                if (from_rendering || stream != nullptr) {
                     return false;
                 }
                 std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);

@@ -156,10 +156,11 @@ namespace lfs::core {
         if (live_or_needed == 0) {
             return max_capacity > 0 ? std::min<std::size_t>(1, max_capacity) : 1;
         }
-        // 1.5× headroom (same growth factor as AdamOptimizer).
+        // 1.25× headroom avoids over-committing large dead tails on dense scenes
+        // while keeping sparse chunk rebinds rare during densification.
         std::size_t grown = live_or_needed;
-        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 3 * 2) {
-            grown = live_or_needed + live_or_needed / 2;
+        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 5 * 4) {
+            grown = live_or_needed + live_or_needed / 4;
         }
         grown = std::max(grown, live_or_needed);
         if (max_capacity > 0) {

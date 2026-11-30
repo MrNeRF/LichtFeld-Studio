@@ -19,6 +19,7 @@
 #include "core/services.hpp"
 #include "core/shareable_allocation_limit.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "gui/gui_manager.hpp"
@@ -698,12 +699,13 @@ namespace lfs::vis {
             ++exportable_densify_barrier_depth_;
             return true;
         }
-        // Device-sync under render_mutex exclusive + waitForModelReaders.
-        // Full cuda-only↔Vulkan rebind is reserved for capacity grow (physical
-        // remap). Generation-checked bind handles protect FastGS and Adam
-        // readers from stale pointers during densification.
-        if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
-            LOG_ERROR("cudaDeviceSynchronize before densify exportable barrier failed: {} ({})",
+        // Stream-sync under render_mutex exclusive + waitForModelReaders.
+        // All prior training writes and viewer release waits are ordered on
+        // the trainer stream, so syncing this stream avoids stalling unrelated
+        // decode/sidecar streams on every refine step.
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            LOG_ERROR("cudaStreamSynchronize before densify exportable barrier failed: {} ({})",
                       cudaGetErrorName(err),
                       cudaGetErrorString(err));
             return false;
@@ -720,8 +722,9 @@ namespace lfs::vis {
         if (exportable_densify_barrier_depth_ > 0) {
             return true;
         }
-        if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
-            LOG_ERROR("cudaDeviceSynchronize after densify exportable barrier failed: {} ({})",
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            LOG_ERROR("cudaStreamSynchronize after densify exportable barrier failed: {} ({})",
                       cudaGetErrorName(err),
                       cudaGetErrorString(err));
             return false;

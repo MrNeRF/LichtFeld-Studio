@@ -3724,8 +3724,8 @@ namespace lfs::vis {
         // exporter's handle. A stale handle must assert instead of being hidden
         // by the VUID-01742 suppression below.
         {
-            struct stat st_src {};
-            struct stat st_dup {};
+            struct stat st_src{};
+            struct stat st_dup{};
             const int st_src_rc = ::fstat(handle, &st_src);
             const int st_dup_rc = ::fstat(dup_fd, &st_dup);
             int kcmp_rc = 0;
@@ -4701,7 +4701,9 @@ namespace lfs::vis {
             return fail("Vulkan swapchain does not support color attachment usage");
         }
 
-        uint32_t image_count = support.capabilities.minImageCount + 1;
+        uint32_t image_count = support.capabilities.minImageCount >= 3u
+                                   ? support.capabilities.minImageCount
+                                   : support.capabilities.minImageCount + 1u;
         if (support.capabilities.maxImageCount > 0 && image_count > support.capabilities.maxImageCount) {
             image_count = support.capabilities.maxImageCount;
         }

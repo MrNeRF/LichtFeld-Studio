@@ -1474,13 +1474,13 @@ TEST_F(ArenaMetricsContentionTest, OwedTurnsSurviveWithoutAReservation) {
 TEST(ViewerTurnBudget, ReproducesTheShippedScheduleAndBoundsSlowFrames) {
     using namespace lfs::vis;
     EXPECT_EQ(trainingTurnsPerViewerFrame(24.0, 30.0), 1u);     // RTX 4080, 2560x1440
-    EXPECT_EQ(trainingTurnsPerViewerFrame(38.0, 30.0), 1u);     // 3840x2160
+    EXPECT_EQ(trainingTurnsPerViewerFrame(38.0, 30.0), 2u);     // 3840x2160
     EXPECT_EQ(trainingTurnsPerViewerFrame(0.0, 0.0), 1u);       // nothing measured yet
-    EXPECT_EQ(trainingTurnsPerViewerFrame(2500.0, 100.0), 11u); // paging GPU: training keeps 30%
+    EXPECT_EQ(trainingTurnsPerViewerFrame(2500.0, 100.0), 25u); // paging GPU: training keeps 50%
     EXPECT_EQ(trainingTurnsPerViewerFrame(1e6, 1.0), 64u);
     EXPECT_DOUBLE_EQ(idlePreviewIntervalSec(0.0), 0.0);
-    EXPECT_NEAR(idlePreviewIntervalSec(23.0), 0.186, 1e-3);
-    EXPECT_NEAR(idlePreviewIntervalSec(2500.0), 20.23, 1e-2);
+    EXPECT_NEAR(idlePreviewIntervalSec(23.0), 0.552, 1e-3);
+    EXPECT_NEAR(idlePreviewIntervalSec(2500.0), 60.0, 1e-2);
     EXPECT_FALSE(navigationRendersOnlyAtRest(499.0));
     EXPECT_TRUE(navigationRendersOnlyAtRest(501.0));
 }

@@ -89,6 +89,9 @@ namespace lfs::io {
         std::chrono::milliseconds batch_collect_timeout{config::DEFAULT_BATCH_TIMEOUT_MS};
         std::chrono::milliseconds output_wait_timeout{config::DEFAULT_OUTPUT_TIMEOUT_MS};
         bool use_16bit_color = false;
+        // Disable nvImageCodec GPU decode on compact <=2.5MP datasets where CPU
+        // libjpeg-turbo outpaces training and avoids ~40 MiB GPU codec VRAM.
+        bool use_gpu_jpeg_decode = true;
 
         // Default preserves today's unconditional "skip and continue" behavior
         // for every optional sidecar. Required fails the whole camera
@@ -466,7 +469,7 @@ namespace lfs::io {
 
         void prefetch_thread_func();
         void gpu_batch_decode_thread_func();
-        void cold_process_thread_func(size_t worker_index);
+        void cold_process_thread_func();
 
         std::string make_cache_key(const std::filesystem::path& path, const LoadParams& params) const;
         bool decodes_16bit(const LoadParams& params) const { return config_.use_16bit_color || params.decode_16bit; }
@@ -601,7 +604,7 @@ namespace lfs::io {
         mutable cudaStream_t decode_stream_ = nullptr;
         mutable std::mutex decode_ahead_mutex_;
         mutable std::optional<DecodeAhead> decode_ahead_;
-        std::vector<cudaStream_t> sidecar_streams_;
+        cudaStream_t sidecar_stream_ = nullptr;
 
         ThreadSafeQueue<ImageRequest> prefetch_queue_;
         ThreadSafeQueue<PrefetchedImage> hot_queue_;
@@ -679,6 +682,8 @@ namespace lfs::io {
         std::atomic<std::uint64_t> failed_sequences_{0};
         std::atomic<std::uint64_t> cancelled_sequences_{0};
         std::atomic<std::uint64_t> loader_generation_{0};
+        bool nvcodec_retained_ = false;
+        [[nodiscard]] bool use_nvcodec() const;
     };
 
 } // namespace lfs::io

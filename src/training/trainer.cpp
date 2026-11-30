@@ -221,7 +221,34 @@ namespace lfs::training {
         constexpr int INVISIBLE_ITERATION_LIMIT = 1000;
         // Datasets with at most this share of non-JPEG images take the JPEG hot path.
         constexpr float NON_JPEG_THRESHOLD = 0.1f;
-        constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 2;
+        constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 1;
+        // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
+        // holding the ~45 MiB GPU nvImageCodec decoder context and ring buffers.
+        // Keep GPU decode for high-res (>2.5 MP), 16-bit, or sidecar-cached datasets.
+        constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
+
+        [[nodiscard]] bool dataset_wants_gpu_jpeg_decode(
+            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+            const bool use_16bit_color,
+            const bool uses_sidecars) {
+            if (use_16bit_color || uses_sidecars || cameras.empty()) {
+                return true;
+            }
+            size_t max_pixels = 0;
+            for (const auto& cam : cameras) {
+                if (!cam) {
+                    continue;
+                }
+                const int w = cam->image_width() > 0 ? cam->image_width() : cam->camera_width();
+                const int h = cam->image_height() > 0 ? cam->image_height() : cam->camera_height();
+                if (w > 0 && h > 0) {
+                    max_pixels = std::max(
+                        max_pixels,
+                        lfs::core::saturating_multiply(static_cast<size_t>(w), static_cast<size_t>(h)));
+                }
+            }
+            return max_pixels == 0 || max_pixels > GPU_JPEG_DECODE_MIN_PIXELS;
+        }
 
         [[nodiscard]] std::optional<std::string_view> first_non_finite_parameter(
             const lfs::core::SplatData& model) {
@@ -902,11 +929,12 @@ namespace lfs::training {
         }
 
         void syncTrainingSceneTopology(lfs::core::Scene* const scene,
-                                       const lfs::core::SplatData& model) {
+                                       const lfs::core::SplatData& model,
+                                       const bool notify_viewport = true) {
             if (!scene) {
                 return;
             }
-            scene->syncTrainingModelTopology(static_cast<size_t>(model.size()));
+            scene->syncTrainingModelTopology(static_cast<size_t>(model.size()), notify_viewport);
         }
 
         size_t reported_gaussian_count(const lfs::core::SplatData& model) {
@@ -1047,13 +1075,13 @@ namespace lfs::training {
                 }
             }
 
-            constexpr size_t MIN_PIPELINE_BUDGET_BYTES = 256ULL * 1024 * 1024;
-            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 512ULL * 1024 * 1024;
+            constexpr size_t MIN_PIPELINE_BUDGET_BYTES = 64ULL * 1024 * 1024;
+            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 128ULL * 1024 * 1024;
             const size_t target_pipeline_budget = std::max<size_t>(
                 1,
                 std::min(
                     free_bytes / 2,
-                    std::clamp(free_bytes / 32, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
+                    std::clamp(free_bytes / 64, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
 
             config.prefetch_count = std::max<size_t>(1, config.prefetch_count);
             const size_t recommended_prefetch = std::min(
@@ -1079,6 +1107,10 @@ namespace lfs::training {
             config.decoder_pool_size = std::min(
                 std::max<size_t>(1, config.decoder_pool_size),
                 std::max<size_t>(1, config.jpeg_batch_size));
+            config.decode_frame_ring_capacity = std::clamp<size_t>(
+                config.prefetch_count + 2,
+                4,
+                lfs::io::DECODE_FRAME_RING_CAPACITY);
 
             return config;
         }
@@ -1268,6 +1300,7 @@ namespace lfs::training {
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
         setCameraLossHeatmap(nullptr);
+        lfs::core::SizeBucketedPool::instance().set_training_active(false);
 
         LOG_DEBUG("Trainer cleanup complete");
     }
@@ -3705,6 +3738,10 @@ namespace lfs::training {
 
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
+        // Engage the tight training bucket-cache budget in both CLI and GUI
+        // before strategy/optimizer allocations commit long-lived tensors.
+        lfs::core::SizeBucketedPool::instance().set_training_active(true);
+
         try {
             params_ = with_colors_only(params);
             if (params_.optimization.colors_only)
@@ -4244,11 +4281,20 @@ namespace lfs::training {
         shutdown();
         // The step measurement must not outlive the training that made it.
         lfs::core::set_measured_frame_headroom_bytes(0);
+        lfs::core::SizeBucketedPool::instance().set_training_active(false);
     }
 
     void Trainer::prewarm_image_decoders() {
-        if (image_decoder_warmup_.valid() || !scene_ ||
-            non_jpeg_ratio(scene_->getActiveCameras()) > NON_JPEG_THRESHOLD)
+        if (image_decoder_warmup_.valid() || !scene_)
+            return;
+        const auto cameras = scene_->getActiveCameras();
+        const bool uses_sidecars =
+            params_.optimization.use_depth_loss ||
+            params_.optimization.use_normal_loss ||
+            params_.optimization.mask_mode != lfs::core::param::MaskMode::None ||
+            (params_.optimization.use_alpha_as_mask && scene_->imagesHaveAlpha());
+        if (non_jpeg_ratio(cameras) > NON_JPEG_THRESHOLD ||
+            !dataset_wants_gpu_jpeg_decode(cameras, params_.dataset.loading_params.use_16bit_color, uses_sidecars))
             return;
         image_decoder_warmup_ = std::async(std::launch::async, [] {
             return std::make_unique<lfs::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
@@ -6987,16 +7033,12 @@ namespace lfs::training {
     }
 
     void Trainer::clearEdgeWeightCache() {
-        edge_weight_cache_.clear();
-        edge_weight_cache_bytes_ = 0;
-        edge_weight_cache_clock_ = 0;
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
         edge_map_buffer_ = {};
     }
 
     lfs::core::Tensor Trainer::get_edge_weight_map(
-        const int camera_uid,
         const lfs::core::Tensor& gt_image,
         const lfs::core::Tensor& photometric_mask) {
         LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.device() == lfs::core::Device::CUDA &&
@@ -7011,23 +7053,7 @@ namespace lfs::training {
         LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(float),
                        "edge-weight map byte size overflow");
         const lfs::core::TensorShape map_shape{height, width};
-        const size_t map_bytes = height * width * sizeof(float);
         const cudaStream_t stream = gt_image.stream();
-
-        if (auto it = edge_weight_cache_.find(camera_uid);
-            it != edge_weight_cache_.end() &&
-            it->second.height == height && it->second.width == width &&
-            it->second.preprocessing_generation == edge_weight_preprocessing_generation_ &&
-            it->second.tensor.dtype() == lfs::core::DataType::Float32) {
-            it->second.last_used = ++edge_weight_cache_clock_;
-            it->second.tensor.sync_to_stream(stream);
-            return it->second.tensor;
-        }
-        if (auto it = edge_weight_cache_.find(camera_uid); it != edge_weight_cache_.end()) {
-            edge_weight_cache_bytes_ -= std::min(
-                edge_weight_cache_bytes_, it->second.allocation_bytes);
-            edge_weight_cache_.erase(it);
-        }
 
         if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
             edge_map_buffer_.dtype() != lfs::core::DataType::Float32) {
@@ -7040,46 +7066,7 @@ namespace lfs::training {
                 ? kernels::MaskPhotoMode::SegmentAndIgnore
                 : kernels::MaskPhotoMode::BinaryGt0,
             edge_map_buffer_, stream);
-
-        lfs::core::Tensor map;
-        const bool cacheable = map_bytes <= EDGE_WEIGHT_CACHE_BUDGET_BYTES;
-        while (!edge_weight_cache_.empty() && cacheable &&
-               (edge_weight_cache_.size() >= EDGE_WEIGHT_CACHE_MAX_ENTRIES ||
-                edge_weight_cache_bytes_ > EDGE_WEIGHT_CACHE_BUDGET_BYTES - map_bytes)) {
-            const auto lru = std::min_element(
-                edge_weight_cache_.begin(), edge_weight_cache_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.second.last_used < right.second.last_used;
-                });
-            if (!map.is_valid() && lru->second.height == height && lru->second.width == width &&
-                lru->second.tensor.dtype() == lfs::core::DataType::Float32) {
-                map = std::move(lru->second.tensor);
-            }
-            edge_weight_cache_bytes_ -= std::min(
-                edge_weight_cache_bytes_, lru->second.allocation_bytes);
-            edge_weight_cache_.erase(lru);
-        }
-
-        if (!cacheable) {
-            return edge_map_buffer_;
-        }
-        if (!map.is_valid()) {
-            // Pooled, not direct: evicting a map of another resolution would
-            // otherwise cudaFree, a device-wide sync that stalls every thread.
-            map = lfs::core::Tensor::empty(map_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        }
-        map.set_stream(stream);
-        map.copy_(edge_map_buffer_);
-
-        auto [it, inserted] = edge_weight_cache_.insert_or_assign(
-            camera_uid,
-            EdgeWeightCacheEntry{
-                map, height, width, map_bytes, edge_weight_preprocessing_generation_,
-                ++edge_weight_cache_clock_});
-        (void)it;
-        (void)inserted;
-        edge_weight_cache_bytes_ += map_bytes;
-        return map;
+        return edge_map_buffer_;
     }
 
     lfs::core::Tensor Trainer::get_background_image_for_camera(int width, int height) {
@@ -7748,7 +7735,7 @@ namespace lfs::training {
                         // Defer topology fan-out until the densify barrier stabilizes
                         // exportable q16 so cache rebuilds cannot race the next forward.
                         if (!refining) {
-                            syncTrainingSceneTopology(scene_, model);
+                            syncTrainingSceneTopology(scene_, model, /*notify_viewport=*/false);
                         }
                     }
                     if (auto result = ensureModelTensorAllocatorStorage(model, "fastgs strategy post_backward"); !result) {
@@ -7778,7 +7765,7 @@ namespace lfs::training {
                 if (fastgs_path && refining_this_step && !in_sparsification) {
                     // Post-barrier topology publish (deferred from inside densify).
                     auto& model_after = strategy_->get_model();
-                    syncTrainingSceneTopology(scene_, model_after);
+                    syncTrainingSceneTopology(scene_, model_after, /*notify_viewport=*/false);
                 }
 
                 const bool normal_supervision_started = !in_popspa && normal_supervision_active(iter);
@@ -7851,7 +7838,7 @@ namespace lfs::training {
                                           params_.optimization.mask_threshold,
                                           mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
                         }
-                        edge_weight_map = get_edge_weight_map(cam->uid(), source_gt, photometric_mask);
+                        edge_weight_map = get_edge_weight_map(source_gt, photometric_mask);
                         edge_weight_scoring_active_ = true;
                     } else if (edge_weight_scoring_active_) {
                         clearEdgeWeightCache();
@@ -8210,6 +8197,7 @@ namespace lfs::training {
                     // above the retained outputs; the backward rewinds over it.
                     const auto release_loss_scratch = [this] {
                         loss_step_scratch_ = {};
+                        thin_structure_workspace_.release_step_scratch();
                         photometric_loss_.arena().release_step_scratch();
                     };
                     auto loss_scratch_guard = makeScopeGuard(release_loss_scratch);
@@ -8244,8 +8232,21 @@ namespace lfs::training {
                     auto prepare_target = [&](const core::Tensor& rendered, core::Tensor& mask, bool use_mask) {
                         const float gain = fit ? std::max(step_params.thin_structure_weight, step_params.densify_structure_weight)
                                                : step_params.thin_structure_weight;
+                        const bool borrow_ridge_scratch = fast_ctx.has_value() && loss_step_scratch_;
+                        if (borrow_ridge_scratch) {
+                            thin_structure_workspace_.bind_step_scratch(
+                                loss_step_scratch_,
+                                fast_lfs::rasterization::loss_phase_available_bytes(fast_ctx->forward_ctx));
+                        }
                         auto structure = get_thin_structure_map(cam->uid(), stable_gt, gain,
                                                                 use_mask && step_params.mask_mode != core::param::MaskMode::AlphaConsistent ? mask : core::Tensor{});
+                        if (borrow_ridge_scratch) {
+                            thin_structure_workspace_.release_step_scratch();
+                            // Ridge horizontal bands are dead once `structure` is written; rewind
+                            // the phase arena so photometric_loss_ reuses the same sort scratch.
+                            loss_step_scratch_ = fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx);
+                            photometric_loss_.arena().bind_step_scratch(loss_step_scratch_);
+                        }
                         if (!fit)
                             return structure;
                         const auto [fx, fy, cx, cy] = cam->get_intrinsics();
@@ -9972,7 +9973,7 @@ namespace lfs::training {
                         const bool topology_changed =
                             static_cast<size_t>(model.size()) != model_size_before;
                         if (topology_changed) {
-                            syncTrainingSceneTopology(scene_, model);
+                            syncTrainingSceneTopology(scene_, model, /*notify_viewport=*/false);
                             if (params_.optimization.max_cap > 0 &&
                                 model_size_before < static_cast<size_t>(params_.optimization.max_cap) &&
                                 static_cast<size_t>(model.size()) >= static_cast<size_t>(params_.optimization.max_cap))
@@ -9990,13 +9991,12 @@ namespace lfs::training {
                                 .error();
                         }
 
-                        if (topology_changed && !step_params.headless) {
-                            // Interactive sessions: densify/prune transients leave the
-                            // pool at a high-water mark it never revisits. Return the
-                            // slack to the driver at the commit boundary (device-sync
-                            // cost lands on an already-synchronizing phase) so the
-                            // viewer and other applications can use the VRAM.
-                            lfs::core::Tensor::trim_memory_pool();
+                        if (topology_changed || refining) {
+                            // Reclaim genuine pool tails after densify/prune/refine spikes
+                            // without stalling every step on a device-wide sync.
+                            constexpr std::size_t TOPOLOGY_TRIM_UNUSED_THRESHOLD = 16ULL << 20;
+                            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+                                TOPOLOGY_TRIM_UNUSED_THRESHOLD);
                         }
 
                         // End-of-step: parameters are consistent until the next
@@ -10587,11 +10587,13 @@ namespace lfs::training {
                     get_progress_phase(iter));
             }
 
-            // Conservative prefetch to avoid VRAM exhaustion
+            // Slim GPU prefetch ring: compact 8-bit JPEG datasets decode on CPU
+            // threads with zero GPU codec overhead; high-res/16-bit/sidecar
+            // datasets keep nvImageCodec with a slim ring.
             lfs::io::PipelinedLoaderConfig pipelined_config;
-            pipelined_config.jpeg_batch_size = 8;
-            pipelined_config.prefetch_count = 8;
-            pipelined_config.output_queue_size = 4;
+            pipelined_config.jpeg_batch_size = 2;
+            pipelined_config.prefetch_count = 3;
+            pipelined_config.output_queue_size = 1;
             pipelined_config.io_threads = 2;
             pipelined_config.use_16bit_color = params_.dataset.loading_params.use_16bit_color;
 
@@ -10775,10 +10777,25 @@ namespace lfs::training {
                 }
             }
 
+            const bool uses_sidecars =
+                aux_pipeline_config.load_masks || aux_pipeline_config.use_alpha_as_mask ||
+                aux_pipeline_config.load_depths || aux_pipeline_config.load_normals;
+            pipelined_config.use_gpu_jpeg_decode = dataset_wants_gpu_jpeg_decode(
+                train_dataset_->get_cameras(), pipelined_config.use_16bit_color, uses_sidecars);
+            if (!pipelined_config.use_gpu_jpeg_decode && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
+                pipelined_config.cold_process_threads = std::max(
+                    pipelined_config.cold_process_threads, MIN_COLD_THREADS);
+                pipelined_config.prefetch_count = std::max<size_t>(pipelined_config.prefetch_count, 4);
+                pipelined_config.output_queue_size = std::max<size_t>(pipelined_config.output_queue_size, 2);
+                LOG_INFO("Using CPU JPEG decode ({} threads) for compact 8-bit dataset",
+                         pipelined_config.cold_process_threads);
+            }
+
             pipelined_config = tunePipelinedLoaderConfig(
                 pipelined_config, train_dataset_, aux_pipeline_config);
-            // Decoders warmed for another pool size would only hold VRAM beside the loader's own.
-            if (pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
+            // Decoders warmed for another pool size (or unused on CPU-decode runs) would only hold VRAM.
+            if (!pipelined_config.use_gpu_jpeg_decode ||
+                pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
                 image_decoder_warmup_ = {};
 
             // Keep the camera stream stable across checkpoint resume.  The
@@ -10893,9 +10910,9 @@ namespace lfs::training {
                 cam = example.data.camera;
                 gt_image = std::move(example.data.image);
 
-                // Loss, edge weighting and MRNF accept the decoded uint8 image.
-                // Keep the decoder lease alive until train_step has consumed it.
-                if (gt_image.dtype() == lfs::core::DataType::UInt8) {
+                // Loss, edge weighting and MRNF accept the decoded image. Order
+                // async upload/decode streams before re-homing onto training_stream_.
+                if (gt_image.is_valid()) {
                     gt_image.sync_to_stream(training_stream_);
                 }
 

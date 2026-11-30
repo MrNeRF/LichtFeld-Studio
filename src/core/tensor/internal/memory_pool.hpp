@@ -34,6 +34,7 @@ namespace lfs::core {
 
     enum class AllocMethod : uint8_t { Slab,
                                        Bucketed,
+                                       ExactCached,
                                        Async,
                                        Direct };
 
@@ -166,7 +167,13 @@ namespace lfs::core {
 
             void* ptr = nullptr;
 
-            if (bytes <= SLAB_ALLOC_THRESHOLD && slab_enabled_) {
+            // During training, route allocations >2 KiB past the slab allocator so
+            // infrequent 8-256 KiB buffers (e.g. appearance grids, small aux arrays)
+            // don't pin up to six 8 MiB slabs (~48 MiB) in VRAM.
+            const size_t slab_threshold = SizeBucketedPool::instance().is_training_active()
+                                              ? size_t{2048}
+                                              : SLAB_ALLOC_THRESHOLD;
+            if (bytes <= slab_threshold && slab_enabled_) {
                 ptr = GPUSlabAllocator::instance().allocate(bytes, stream);
                 if (ptr) {
                     stats_.slab_allocs.fetch_add(1, std::memory_order_relaxed);
@@ -218,14 +225,33 @@ namespace lfs::core {
             }
 
 #if CUDART_VERSION >= 12080
+            const bool exact_cacheable = SizeBucketedPool::instance().may_exact_cache(bytes);
+            if (exact_cacheable) {
+                ptr = SizeBucketedPool::instance().try_allocate_exact_cached(bytes, stream);
+                if (ptr) {
+                    stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                    stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    track_allocation(ptr, bytes, AllocMethod::ExactCached, stream);
+                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
+                        AllocationProfiler::instance().record_allocation(bytes, 3);
+                    }
+                    return ptr;
+                }
+            }
+
             {
                 const auto pre_call_state = sample_cuda_pre_call_state(stream);
                 cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
+                if (err != cudaSuccess && exact_cacheable) {
+                    SizeBucketedPool::instance().trim_cache();
+                    err = cudaMallocAsync(&ptr, bytes, stream);
+                }
                 if (err == cudaSuccess) {
                     alloc_counter::record_site(alloc_counter::Site::PoolAsync);
                     stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
-                    track_allocation(ptr, bytes, AllocMethod::Async, stream);
+                    track_allocation(
+                        ptr, bytes, exact_cacheable ? AllocMethod::ExactCached : AllocMethod::Async, stream);
                     if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
                         AllocationProfiler::instance().record_allocation(bytes, 3);
                     }
@@ -485,11 +511,9 @@ namespace lfs::core {
                 return;
             }
 
-            // 64 MiB headroom: keep typical reuse fast (per-iter scratch buffers stay
-            // pool-resident) while letting the driver reclaim memory beyond peak
-            // densification spikes. UINT64_MAX hoards indefinitely and inflates
-            // cuda.pool.overhead at higher gaussian counts.
-            uint64_t threshold = std::uint64_t(64) << 20;
+            // 8 MiB headroom: exact training cache absorbs per-step image reuse
+            // while keeping the driver pool eager to release idle OS chunks.
+            uint64_t threshold = std::uint64_t(8) << 20;
             const cudaError_t attribute_status =
                 cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
             if (attribute_status != cudaSuccess) {
@@ -730,6 +754,9 @@ namespace lfs::core {
             case AllocMethod::Bucketed:
                 SizeBucketedPool::instance().deallocate(ptr, info.size, info.home_stream);
                 return;
+            case AllocMethod::ExactCached:
+                SizeBucketedPool::instance().deallocate_exact(ptr, info.size, info.home_stream);
+                return;
             case AllocMethod::Direct:
                 if (const cudaError_t status = cudaFree(ptr); status != cudaSuccess) {
                     ensure_cuda_success(
@@ -761,6 +788,7 @@ namespace lfs::core {
             switch (method) {
             case AllocMethod::Slab: return lfs::diagnostics::VramAllocationMethod::Slab;
             case AllocMethod::Bucketed: return lfs::diagnostics::VramAllocationMethod::Bucketed;
+            case AllocMethod::ExactCached: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Async: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Direct: return lfs::diagnostics::VramAllocationMethod::Direct;
             }

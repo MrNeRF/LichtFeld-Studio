@@ -328,6 +328,10 @@ namespace lfs::training {
     // [n] Float32 zeros; on CUDA an exact allocation without spare capacity.
     [[nodiscard]] lfs::core::Tensor zero_splat_vector(size_t n, lfs::core::Device device);
 
+    // Grow a 1D splat-tracking vector to `new_n` zero-filled rows, appending in place
+    // when reserved capacity suffices and preserving the prefix via zeros_direct otherwise.
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, size_t new_n, size_t capacity);
+
     inline void ensure_max_screen_share_shape(
         lfs::core::SplatData& splat,
         const size_t n,

@@ -6734,14 +6734,16 @@ namespace lfs::core {
         LOG_INFO("Created training model node '{}' from checkpoint", name);
     }
 
-    void Scene::syncTrainingModelTopology(const size_t gaussian_count) {
+    void Scene::syncTrainingModelTopology(const size_t gaussian_count, const bool notify_viewport) {
         if (auto* const node = getNodeByUuid(training_model_uuid_)) {
             node->gaussian_count.store(gaussian_count, std::memory_order_release);
         }
 
         // Densification/pruning changes invalidate cached merged-model state and
         // per-gaussian transform indices derived from the previous topology.
-        invalidateCache();
+        // Live training step refines pass notify_viewport=false so viewport refresh
+        // stays on its scheduled training preview cadence instead of firing on every refine.
+        invalidateCache(notify_viewport);
     }
 
     lfs::core::SplatData* Scene::getTrainingModel() {
