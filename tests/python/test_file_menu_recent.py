@@ -36,7 +36,12 @@ def test_file_menu_groups_preserve_existing_operators(monkeypatch):
     ]
     exports = submenus["tr:menu.file.export_menu"]
     assert [item["operator_id"].split(".")[-1] for item in exports] == [
-        "CollisionOperator", "ExportOperator", "ExportConfigOperator",
+        "ExportOperator", "CollisionOperator", "ExportConfigOperator",
+    ]
+    assert [item["label"] for item in exports] == [
+        "tr:menu.file.export_scene",
+        "tr:menu.file.export_collision",
+        "tr:menu.file.configuration",
     ]
     maintenance = submenus["tr:menu.file.project_maintenance"]
     assert [item["operator_id"].split(".")[-1] for item in maintenance if "operator_id" in item] == [
@@ -152,6 +157,7 @@ def _load_file_menu(monkeypatch, recent_paths=()):
     lf_stub.read_checkpoint_params = lambda _path: object()
     lf_stub.scene = SimpleNamespace(NodeType=SimpleNamespace(SPLAT="splat"))
     lf_stub.get_scene = lambda: SimpleNamespace(get_nodes=lambda: [], is_node_effectively_visible=lambda _node: True)
+    lf_stub.get_collision_state = lambda: {"has_collision": False}
     monkeypatch.setitem(sys.modules, "lichtfeld", lf_stub)
 
     class Operator:
@@ -1294,3 +1300,32 @@ def test_registered_load_confirmation_keeps_batch_after_prompt(monkeypatch, path
          {"discard_changes": True, "replace": True,
           "stop_training": False, "_user_batch": True})
     ]
+
+
+def _export_items(file_menu):
+    items = file_menu.FileMenu().menu_items()
+    submenus = {item["label"]: item["items"] for item in items if item["type"] == "submenu"}
+    return submenus["tr:menu.file.export_menu"]
+
+
+def test_file_export_menu_lists_scene_before_collision(monkeypatch):
+    """Scene comes first in File > Export, then Collision, then Configuration."""
+    module = _load_file_menu(monkeypatch)
+    exports = _export_items(module)
+    assert [item["operator_id"].split(".")[-1] for item in exports] == [
+        "ExportOperator", "CollisionOperator", "ExportConfigOperator",
+    ]
+
+
+def test_file_export_collision_is_disabled_when_there_is_nothing_to_export(monkeypatch):
+    """fixes #4108. Collision export stays disabled until a collision exists."""
+    module = _load_file_menu(monkeypatch)
+    exports = _export_items(module)
+    collision = next(item for item in exports if item["operator_id"].endswith("CollisionOperator"))
+    assert collision["label"] == "tr:menu.file.export_collision"
+    assert collision.get("enabled", True) is False
+
+    module.lf.get_collision_state = lambda: {"has_collision": True}
+    exports = _export_items(module)
+    collision = next(item for item in exports if item["operator_id"].endswith("CollisionOperator"))
+    assert collision.get("enabled", True) is True

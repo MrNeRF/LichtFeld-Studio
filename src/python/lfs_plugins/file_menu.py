@@ -608,6 +608,11 @@ def _can_publish_scene() -> bool:
     return _project_has_path() or bool(getattr(lf, "has_scene", lambda: False)())
 
 
+def _can_export_collision() -> bool:
+    state = getattr(lf, "get_collision_state", lambda: {})() or {}
+    return bool(state.get("has_collision"))
+
+
 def _visible_splats() -> list:
     scene = lf.get_scene()
     return [node for node in scene.get_nodes()
@@ -952,8 +957,12 @@ class FileMenu:
                 ],
             ),
             menu_submenu(lf.ui.tr("menu.file.export_menu"), [
-                menu_operator(CollisionOperator),
                 menu_operator(ExportOperator, label=lf.ui.tr("menu.file.export_scene")),
+                menu_operator(
+                    CollisionOperator,
+                    label=lf.ui.tr("menu.file.export_collision"),
+                    enabled=_can_export_collision(),
+                ),
                 menu_operator(ExportConfigOperator, label=lf.ui.tr("menu.file.configuration")),
             ]),
             menu_submenu(

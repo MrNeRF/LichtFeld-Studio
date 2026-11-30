@@ -368,6 +368,7 @@
     "file.browse_projects": "프로젝트 찾아보기…",
     "file.export_menu": "내보내기",
     "file.export_scene": "장면…",
+    "file.export_collision": "충돌…",
     "file.open_gallery": "갤러리 열기",
     "file.project_maintenance": "프로젝트 유지 관리",
     "view.split_view": "분할 보기",

@@ -368,6 +368,7 @@
     "file.browse_projects": "浏览项目…",
     "file.export_menu": "导出",
     "file.export_scene": "场景…",
+    "file.export_collision": "碰撞…",
     "file.open_gallery": "打开图库",
     "file.project_maintenance": "项目维护",
     "view.split_view": "分屏视图",
