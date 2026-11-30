@@ -192,22 +192,31 @@ TEST_F(BlurTolerantSsimTrainerTest, SigmaZeroIsPlainSsim) {
 
 // Catches a wrong gradient of the blur-tolerant SSIM: directional derivatives of the loss match <gradient, d> for
 // the plain, decoupled and weighted forms, with the blurred branch in force (the photo is a blur of the render). The
-// SSIM weight is 1, so no L1 kink sits inside the finite difference. d raises a random half of the pixels: random signs
-// cancel the corrected image's derivative in the decoupled form to below the float rounding of the loss.
+// SSIM weight is 1, so no L1 kink sits inside the finite difference. Each image moves along the signs of its own
+// gradient, so <gradient, d> is the sum of the gradient's magnitudes and no term cancels another. A fixed direction's
+// terms cancel, most of all on the raw render, whose contrast-structure terms don't change under a constant shift: a
+// random half of the pixels left sum |g d| / |sum g d| at about 100, which put the fp16 partials' rounding at the limit.
 TEST(BlurTolerantSsim, GradientMatchesDirectionalDerivative) {
     constexpr size_t H = 40, W = 48;
     constexpr float sigma = 0.8f, eps = 1e-3f;
     const auto image = random_image(H, W, 3), target = box_blurred(image);
     const auto raw_base = random_image(H, W, 5).mul(0.2f).add(image.mul(0.8f)).contiguous();
-    std::vector<float> picks(3 * H * W), weights(H * W);
+    std::vector<float> weights(H * W);
     std::mt19937 rng(13);
     std::uniform_real_distribution<float> uniform(0.5f, 1.5f);
-    for (auto& p : picks)
-        p = rng() % 2 == 0 ? 1.0f : 0.0f;
     for (size_t i = 0; i < weights.size(); ++i)
         weights[i] = (i / W) % 9 == 4 ? 0.0f : uniform(rng);
-    const auto direction = Tensor::from_vector(picks, {size_t{3}, H, W}, Device::GPU);
     const auto weight = Tensor::from_vector(weights, {H, W}, Device::GPU);
+    // -1 where a gradient element is negative and +1 elsewhere, zeros included so the check still sees them, in the image's shape.
+    const auto signs_of = [&](const Tensor& gradient) {
+        const auto cpu = gradient.contiguous().cpu();
+        std::vector<float> signs(cpu.numel());
+        for (size_t i = 0; i < signs.size(); ++i) {
+            const float g = cpu.ptr<float>()[i];
+            signs[i] = g < 0.0f ? -1.0f : 1.0f;
+        }
+        return Tensor::from_vector(signs, image.shape(), Device::GPU);
+    };
 
     for (const bool decoupled : {false, true}) {
         for (const bool masked : {false, true}) {
@@ -222,18 +231,21 @@ TEST(BlurTolerantSsim, GradientMatchesDirectionalDerivative) {
             const auto result = arena.evaluate(image, decoupled ? raw_base : Tensor{}, target, w, 1.0f, sigma);
             const auto grad_corrected = result.grad_corrected.clone();
             ASSERT_EQ(result.grad_raw.is_valid(), decoupled);
+            ASSERT_EQ(result.grad_corrected.numel(), image.numel());
             const auto grad_raw = result.grad_raw.is_valid() ? result.grad_raw.clone() : Tensor::zeros_like(grad_corrected);
 
+            const auto direction_c = signs_of(grad_corrected);
             const float numeric_c =
-                (value(image.add(direction.mul(eps)), raw_base) - value(image.sub(direction.mul(eps)), raw_base)) /
+                (value(image.add(direction_c.mul(eps)), raw_base) - value(image.sub(direction_c.mul(eps)), raw_base)) /
                 (2.0f * eps);
-            const float analytic_c = sum_of_products(grad_corrected, direction);
+            const float analytic_c = sum_of_products(grad_corrected, direction_c);
             EXPECT_NEAR(numeric_c, analytic_c, 0.03f * std::abs(analytic_c) + 1e-5f);
             if (decoupled) {
+                const auto direction_r = signs_of(grad_raw);
                 const float numeric_r =
-                    (value(image, raw_base.add(direction.mul(eps))) - value(image, raw_base.sub(direction.mul(eps)))) /
+                    (value(image, raw_base.add(direction_r.mul(eps))) - value(image, raw_base.sub(direction_r.mul(eps)))) /
                     (2.0f * eps);
-                const float analytic_r = sum_of_products(grad_raw, direction);
+                const float analytic_r = sum_of_products(grad_raw, direction_r);
                 EXPECT_NEAR(numeric_r, analytic_r, 0.03f * std::abs(analytic_r) + 1e-5f);
             }
         }
