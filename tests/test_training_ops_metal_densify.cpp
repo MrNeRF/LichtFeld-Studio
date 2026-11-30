@@ -657,6 +657,48 @@ namespace {
 
     // ---- Refine ----------------------------------------------------------
 
+    // One row of long_axis_split_gaussians_inplace_kernel (densification_kernels.cu): the parent moves by `offset`
+    // along its longest axis and the child by -offset. Factor 0 is the ordinary split; a positive factor is the
+    // conserving split at the cap, whose halves composite back to the parent's opacity.
+    struct SplitRow {
+        std::array<float, 3> offset, scales;
+        float opacity;
+    };
+
+    SplitRow split_row(const float* q, const float* sc, const float opacity, const float factor) {
+        // Placement normalizes the quaternion like projection (master #2655).
+        const float inverse_norm = std::min(1.0f / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e12f);
+        const float w = q[0] * inverse_norm, x = q[1] * inverse_norm, y = q[2] * inverse_norm, z = q[3] * inverse_norm;
+        const float r[9] = {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z), 2.0f * (x * z + w * y),
+                            2.0f * (x * y + w * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
+                            2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)};
+        const float largest = std::max(sc[0], std::max(sc[1], sc[2]));
+        const unsigned axes[3][3] = {{0, 1, 2}, {1, 0, 2}, {2, 0, 1}};
+        const unsigned* order = largest == sc[0] ? axes[0] : (largest == sc[1] ? axes[1] : axes[2]);
+        const float magnitude = std::exp(sc[order[0]]) * 0.5f;
+        SplitRow out{};
+        for (int d = 0; d < 3; ++d)
+            out.offset[d] = r[order[0] + 3 * d] * magnitude;
+        if (factor > 0.0f) {
+            const unsigned smallest = sc[order[1]] <= sc[order[2]] ? order[1] : order[2];
+            const unsigned middle = smallest == order[1] ? order[2] : order[1];
+            out.scales[order[0]] = sc[order[0]] + std::log(factor);
+            out.scales[middle] = sc[middle];
+            out.scales[smallest] = sc[smallest] + std::log(factor);
+            const float softplus_x = std::max(opacity, 0.0f) + std::log1p(std::exp(-std::abs(opacity)));
+            const float softplus_neg_x = std::max(-opacity, 0.0f) + std::log1p(std::exp(-std::abs(opacity)));
+            const float log_s = -0.5f * softplus_x;
+            out.opacity = -softplus_neg_x - std::log1p(std::exp(log_s)) - log_s;
+        } else {
+            out.scales[order[0]] = sc[order[0]] + std::log(0.5f);
+            out.scales[order[1]] = sc[order[1]] + std::log(0.85f);
+            out.scales[order[2]] = sc[order[2]] + std::log(0.85f);
+            const float raw = std::clamp(sigmoid(opacity) * 0.6f, 1e-7f, 1.0f - 1e-7f);
+            out.opacity = std::log(raw / (1.0f - raw));
+        }
+        return out;
+    }
+
     TEST_P(PortableDensifyOps, RefineSplitAndFill) {
         constexpr size_t n = 257;
         auto means = unit_values(3 * n);
@@ -679,36 +721,18 @@ namespace {
             expected_child_opacity;
         for (const int64_t id : ids) {
             const size_t s = static_cast<size_t>(id);
-            const float* q = &rotations[s * 4];
-            // Placement normalizes the quaternion like projection (master #2655).
-            const float inverse_norm = std::min(1.0f / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e12f);
-            const float w = q[0] * inverse_norm, x = q[1] * inverse_norm, y = q[2] * inverse_norm, z = q[3] * inverse_norm;
-            const float r[9] = {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z), 2.0f * (x * z + w * y),
-                                2.0f * (x * y + w * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
-                                2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)};
-            const float* sc = &scales[s * 3];
-            const float largest = std::max(sc[0], std::max(sc[1], sc[2]));
-            const unsigned axes[3][3] = {{0, 1, 2}, {1, 0, 2}, {2, 0, 1}};
-            const unsigned* order = largest == sc[0] ? axes[0] : (largest == sc[1] ? axes[1] : axes[2]);
-            const float magnitude = std::exp(sc[order[0]]) * 0.5f;
-            float new_scale[3];
-            new_scale[order[0]] = sc[order[0]] + std::log(0.5f);
-            new_scale[order[1]] = sc[order[1]] + std::log(0.85f);
-            new_scale[order[2]] = sc[order[2]] + std::log(0.85f);
-            const float raw = std::clamp(sigmoid(opacity[s]) * 0.6f, 1e-7f, 1.0f - 1e-7f);
-            const float new_opacity = std::log(raw / (1.0f - raw));
+            const auto split = split_row(&rotations[s * 4], &scales[s * 3], opacity[s], 0.0f);
             for (int d = 0; d < 3; ++d) {
-                const float offset = r[order[0] + 3 * d] * magnitude;
-                expected_child_means.push_back(means[s * 3 + d] - offset);
-                means[s * 3 + d] += offset;
-                expected_child_scales.push_back(new_scale[d]);
-                scales[s * 3 + d] = new_scale[d];
+                expected_child_means.push_back(means[s * 3 + d] - split.offset[d]);
+                means[s * 3 + d] += split.offset[d];
+                expected_child_scales.push_back(split.scales[d]);
+                scales[s * 3 + d] = split.scales[d];
                 expected_child_sh0.push_back(sh0[s * 3 + d]);
             }
             for (int d = 0; d < 4; ++d)
                 expected_child_rotations.push_back(rotations[s * 4 + d]);
-            opacity[s] = new_opacity;
-            expected_child_opacity.push_back(new_opacity);
+            opacity[s] = split.opacity;
+            expected_child_opacity.push_back(split.opacity);
         }
         expect_close(host_f(means_gpu), means, "refine.split.means");
         expect_close(host_f(scales_gpu), scales, "refine.split.scales");
@@ -777,42 +801,20 @@ namespace {
                                   {child_means, child_rotations, child_scales, child_sh0, child_opacity}, gpu_i64(ids),
                                   kFactor);
 
-        // The conserving branch of long_axis_split_gaussians_inplace_kernel (densification_kernels.cu).
         std::vector<float> expected_means = means, expected_scales = scales, expected_opacity(n);
         std::vector<float> expected_child_means, expected_child_scales;
         for (size_t s = 0; s < n; ++s) {
-            const float* q = &rotations[s * 4];
-            const float inverse_norm = std::min(1.0f / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e12f);
-            const float w = q[0] * inverse_norm, x = q[1] * inverse_norm, y = q[2] * inverse_norm, z = q[3] * inverse_norm;
-            const float r[9] = {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z), 2.0f * (x * z + w * y),
-                                2.0f * (x * y + w * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
-                                2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)};
-            const float* sc = &scales[s * 3];
-            const float largest = std::max(sc[0], std::max(sc[1], sc[2]));
-            const unsigned axes[3][3] = {{0, 1, 2}, {1, 0, 2}, {2, 0, 1}};
-            const unsigned* order = largest == sc[0] ? axes[0] : (largest == sc[1] ? axes[1] : axes[2]);
-            const unsigned smallest = sc[order[1]] <= sc[order[2]] ? order[1] : order[2];
-            const unsigned middle = smallest == order[1] ? order[2] : order[1];
-            const float magnitude = std::exp(sc[order[0]]) * 0.5f;
-            float new_scale[3];
-            new_scale[order[0]] = sc[order[0]] + std::log(kFactor);
-            new_scale[middle] = sc[middle];
-            new_scale[smallest] = sc[smallest] + std::log(kFactor);
-            const float o = opacity[s];
-            const float softplus_x = std::max(o, 0.0f) + std::log1p(std::exp(-std::abs(o)));
-            const float softplus_neg_x = std::max(-o, 0.0f) + std::log1p(std::exp(-std::abs(o)));
-            const float log_s = -0.5f * softplus_x;
-            expected_opacity[s] = -softplus_neg_x - std::log1p(std::exp(log_s)) - log_s;
+            const auto split = split_row(&rotations[s * 4], &scales[s * 3], opacity[s], kFactor);
+            expected_opacity[s] = split.opacity;
             for (int d = 0; d < 3; ++d) {
-                const float offset = r[order[0] + 3 * d] * magnitude;
-                expected_child_means.push_back(means[s * 3 + d] - offset);
-                expected_means[s * 3 + d] = means[s * 3 + d] + offset;
-                expected_child_scales.push_back(new_scale[d]);
-                expected_scales[s * 3 + d] = new_scale[d];
+                expected_child_means.push_back(means[s * 3 + d] - split.offset[d]);
+                expected_means[s * 3 + d] = means[s * 3 + d] + split.offset[d];
+                expected_child_scales.push_back(split.scales[d]);
+                expected_scales[s * 3 + d] = split.scales[d];
             }
             // The two halves composite to the parent: 1 - (1 - child)^2 = parent.
             const double child = 1.0 / (1.0 + std::exp(-double(expected_opacity[s])));
-            const double parent = 1.0 / (1.0 + std::exp(-double(o)));
+            const double parent = 1.0 / (1.0 + std::exp(-double(opacity[s])));
             EXPECT_NEAR(1.0 - (1.0 - child) * (1.0 - child), parent, 1e-6 + 1e-5 * parent) << s;
         }
         expect_close(host_f(means_gpu), expected_means, "refine.conserving.means");
