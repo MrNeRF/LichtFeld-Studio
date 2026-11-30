@@ -12,7 +12,6 @@ constant constexpr uint kGsplatTile = 16u;
 constant constexpr uint kGsplatBatch = 64u;
 constant constexpr uint kGsplatRadixItems = 8u;
 constant constexpr uint kGsplatRadixBlock = kThreadgroupWidth * kGsplatRadixItems;
-// A row starts at ulong(g) * kGsplatGradStride: in 32 bits that offset wraps past 306.8M Gaussians.
 constant constexpr uint kGsplatGradStride = 14u; // mean 3, scale 3, quat 4, opacity 1, rgb 3
 constant constexpr float kGsplatAlphaMin = 1.0f / 255.0f;
 constant constexpr float kGsplatPi = 3.14159265358979323846f;
@@ -498,7 +497,6 @@ static void gsplat_sh_basis(const float3 dir, const uint degree, thread float* b
 }
 
 // Float index of SH-rest value (coeff, channel) in swizzled float storage.
-// 64-bit: with 12 float4 slots (degree 3) a 32-bit float index wraps past 89.5M primitives.
 static ulong gsplat_sh_float_index(const uint g, const uint coeff, const uint channel, const uint layout_rest) {
     const uint offset = coeff * 3u + channel;
     return ulong(sh_swizzled_index(g, offset / 4u, layout_rest)) * 4u + offset % 4u;

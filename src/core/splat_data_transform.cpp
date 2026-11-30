@@ -1313,16 +1313,13 @@ namespace lfs::core {
         if (const auto backend = gpu_backend_of(splat_data._means))
             backend_scope.emplace(*backend);
 
-        const auto selection_mask = mask.to(DataType::Bool);
-        // Sizes the selected SH below, so it must be the exact count of the gathered rows.
-        const size_t count = selection_mask.count_nonzero();
-        if (count == 0) {
-            return SplatData();
-        }
-
-        auto indices = selection_mask.nonzero();
+        auto indices = mask.to(DataType::Bool).nonzero();
         if (indices.ndim() == 2) {
             indices = indices.squeeze(1);
+        }
+        const size_t count = indices.size(0);
+        if (count == 0) {
+            return SplatData();
         }
 
         Tensor shN_selected, selected_bounds;

@@ -2854,7 +2854,7 @@ static void sort_axes(thread float3& a, thread float3& b, thread float& la, thre
 kernel void affine_splat_geometry(constant AffineSplatParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.count)
         return;
-    // Row offsets in 64 bits: in 32, 9 floats a row wrap at 477.2M rows, 4 at 1.07G and 3 at 1.43G.
+    // Row offsets in 64 bits.
     const ulong r = i;
     float linear[9];
     for(int k=0;k<9;++k) linear[k]=p.matrices ? p.matrices[9*r+k] : p.linear[k];
@@ -3357,8 +3357,7 @@ static ulong rad_sh_index(constant RadPageParams& p, uint i, uint slot) {
     return ((ulong(p.page) * p.page_splats + i) / 32 * p.slots + slot) * 32 + i % 32;
 }
 
-// A resident row's SH offsets are 64-bit: in 32 bits, at SH 3, the Q16 cells wrap at 95.4M rows and the float4
-// slots of f32 and f16 at 89.5M.
+// A resident row's SH offsets are 64-bit: at SH 3 they pass 2^32 from 89.5M rows.
 static float rad_resident_sh(constant RadSources& s, uint i, uint c) {
     const ulong splat = ulong(s.offset) + i;
     if (s.quant_sh != 0) {
@@ -3397,7 +3396,7 @@ kernel void rad_page(constant RadPageParams& p [[buffer(0)]], uint i [[thread_po
             return;
         }
         const bool live = i < s.count;
-        // 64-bit as the SH above: 4 floats a row wrap at 1.07G rows in 32 bits, 3 at 1.43G.
+        // 64-bit, as the SH above.
         const ulong row = ulong(s.offset) + i;
         for (uint c = 0; c < 3; ++c)
             p.means[dst * 3 + c] = live ? as_type<uint>(s.means[row * 3 + c]) : 0;
@@ -3694,8 +3693,7 @@ static void gemm_tile(device float* lhs, device float* rhs, device float* output
         mpp::tensor_ops::matmul2d_descriptor(Tile, Tile, static_cast<int>(dynamic_extent), false, TransposeB);
     mpp::tensor_ops::matmul2d<descriptor, execution_simdgroups<4>> matmul;
     const int row = int(group.y) * Tile, column = int(group.x) * Tile;
-    // The views index in int32, so slicing whole matrices wraps past 2^31 elements. Each tile's rows start from a
-    // 64-bit offset instead, as do the columns of a transposed B; the views are the same, so are the results.
+    // The int32 views would wrap past 2^31 elements, so each tile starts from a 64-bit offset.
     // Extents list the innermost dimension first.
     Matrix a_tile(lhs + ulong(row) * uint(k), dextents<int32_t, 2>(k, m - row));
     Matrix b(TransposeB ? rhs + ulong(column) * uint(k) : rhs,

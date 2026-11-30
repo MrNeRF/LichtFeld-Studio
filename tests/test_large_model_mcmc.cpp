@@ -12,11 +12,9 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/mcmc.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -42,41 +40,26 @@ namespace {
     constexpr size_t kFirstTarget = kCategories - 2, kLastTarget = kCategories - 1;
     static_assert(kFirstTarget + kLastTarget > size_t{std::numeric_limits<int>::max()});
 
-    Tensor host_floats(const std::vector<float>& values) {
-        Tensor host = Tensor::empty({values.size()}, Device::CPU, DataType::Float32);
-        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(float));
-        return host;
-    }
-
-    class LargeModelMcmc : public ::testing::TestWithParam<GpuBackend> {
+    class LargeModelMcmc : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            if (const auto reason = lm::skip_reason(kCategories * 6 * sizeof(float)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            if (lfs::training::training_ops(GetParam()).mcmc == nullptr)
+            LFS_LARGE_MODEL_NEEDS(kCategories * 6 * sizeof(float));
+            BackendSuite::SetUp();
+            if (!IsSkipped() && lfs::training::training_ops(GetParam()).mcmc == nullptr)
                 GTEST_SKIP() << "MCMC slot is empty";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
         }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelMcmc, SampleSearchesPastTheIntMidpoint) {
         const ops::McmcOps& mcmc = *lfs::training::training_ops(GetParam()).mcmc;
         // Weights 0 except 1 and 3 at the two targets; the targets' opacities and log scales are their own.
         Tensor weights = Tensor::zeros({kCategories}, Device::GPU);
-        weights.slice(0, kFirstTarget, kCategories).copy_(host_floats({1.0f, 3.0f}).gpu());
+        weights.slice(0, kFirstTarget, kCategories).copy_(lm::host_tensor({1.0f, 3.0f}, {2}).gpu());
         Tensor opacity = Tensor::zeros({kCategories}, Device::GPU);
-        opacity.slice(0, kFirstTarget, kCategories).copy_(host_floats({0.25f, 0.75f}).gpu());
+        opacity.slice(0, kFirstTarget, kCategories).copy_(lm::host_tensor({0.25f, 0.75f}, {2}).gpu());
         Tensor scales = Tensor::zeros({kCategories, 3}, Device::GPU);
         scales.slice(0, kFirstTarget, kCategories)
-            .copy_(host_floats({std::log(2.0f), 0.0f, std::log(4.0f), std::log(8.0f), 0.0f, std::log(0.5f)})
-                       .reshape({2, 3})
+            .copy_(lm::host_tensor({std::log(2.0f), 0.0f, std::log(4.0f), std::log(8.0f), 0.0f, std::log(0.5f)}, {2, 3})
                        .gpu());
 
         Tensor indices = Tensor::empty({kSamples}, Device::GPU, DataType::Int64);

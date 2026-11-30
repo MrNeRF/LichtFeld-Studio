@@ -29,17 +29,7 @@ namespace fast_lfs::rasterization::kernels {
         return slots > config::sh_rest_float4_per_primitive ? config::sh_rest_float4_per_primitive : slots;
     }
 
-    // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
-    // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
-    __device__ __host__ __forceinline__ size_t shAt(
-        unsigned int primitive_idx,
-        unsigned int float4_slot,
-        unsigned int slots_per_primitive) {
-        constexpr unsigned int R = config::sh_reorder_size;
-        const unsigned int block = primitive_idx / R;
-        const unsigned int lane = primitive_idx % R;
-        return static_cast<size_t>(block) * (slots_per_primitive * R) + (float4_slot * R + lane);
-    }
+    using lfs::core::sh_value::shAtF4;
 
     // Safe normalize: returns (0,0,1) for degenerate vectors to prevent NaN
     __device__ inline float3 safe_normalize(const float3 v) {
@@ -113,7 +103,7 @@ namespace fast_lfs::rasterization::kernels {
         if (sh_value_bits == 16u) {
             const __half* sh_h = reinterpret_cast<const __half*>(sh_f4);
             auto load_half4 = [&](const uint slot) -> float4 {
-                const size_t base = static_cast<size_t>(shAt(primitive_idx, slot, slots_per_primitive)) * 4u;
+                const size_t base = shAtF4(primitive_idx, slot, slots_per_primitive) * 4u;
                 return make_float4(__half2float(sh_h[base + 0]),
                                    __half2float(sh_h[base + 1]),
                                    __half2float(sh_h[base + 2]),
@@ -154,9 +144,9 @@ namespace fast_lfs::rasterization::kernels {
         }
 
         // ---- fp32 float4 path ----
-        const float4 a0 = sh_f4[shAt(primitive_idx, 0, slots_per_primitive)];
-        const float4 a1 = sh_f4[shAt(primitive_idx, 1, slots_per_primitive)];
-        const float4 a2 = sh_f4[shAt(primitive_idx, 2, slots_per_primitive)];
+        const float4 a0 = sh_f4[shAtF4(primitive_idx, 0, slots_per_primitive)];
+        const float4 a1 = sh_f4[shAtF4(primitive_idx, 1, slots_per_primitive)];
+        const float4 a2 = sh_f4[shAtF4(primitive_idx, 2, slots_per_primitive)];
         c[0] = make_float3(a0.x, a0.y, a0.z);
         c[1] = make_float3(a0.w, a1.x, a1.y);
         c[2] = make_float3(a1.z, a1.w, a2.x);
@@ -167,9 +157,9 @@ namespace fast_lfs::rasterization::kernels {
         if (active_sh_bases <= 4)
             return;
 
-        const float4 a3 = sh_f4[shAt(primitive_idx, 3, slots_per_primitive)];
-        const float4 a4 = sh_f4[shAt(primitive_idx, 4, slots_per_primitive)];
-        const float4 a5 = sh_f4[shAt(primitive_idx, 5, slots_per_primitive)];
+        const float4 a3 = sh_f4[shAtF4(primitive_idx, 3, slots_per_primitive)];
+        const float4 a4 = sh_f4[shAtF4(primitive_idx, 4, slots_per_primitive)];
+        const float4 a5 = sh_f4[shAtF4(primitive_idx, 5, slots_per_primitive)];
         c[4] = make_float3(a3.x, a3.y, a3.z);
         c[5] = make_float3(a3.w, a4.x, a4.y);
         c[6] = make_float3(a4.z, a4.w, a5.x);
@@ -178,12 +168,12 @@ namespace fast_lfs::rasterization::kernels {
         if (active_sh_bases <= 9)
             return;
 
-        const float4 a6 = sh_f4[shAt(primitive_idx, 6, slots_per_primitive)];
-        const float4 a7 = sh_f4[shAt(primitive_idx, 7, slots_per_primitive)];
-        const float4 a8 = sh_f4[shAt(primitive_idx, 8, slots_per_primitive)];
-        const float4 a9 = sh_f4[shAt(primitive_idx, 9, slots_per_primitive)];
-        const float4 a10 = sh_f4[shAt(primitive_idx, 10, slots_per_primitive)];
-        const float4 a11 = sh_f4[shAt(primitive_idx, 11, slots_per_primitive)];
+        const float4 a6 = sh_f4[shAtF4(primitive_idx, 6, slots_per_primitive)];
+        const float4 a7 = sh_f4[shAtF4(primitive_idx, 7, slots_per_primitive)];
+        const float4 a8 = sh_f4[shAtF4(primitive_idx, 8, slots_per_primitive)];
+        const float4 a9 = sh_f4[shAtF4(primitive_idx, 9, slots_per_primitive)];
+        const float4 a10 = sh_f4[shAtF4(primitive_idx, 10, slots_per_primitive)];
+        const float4 a11 = sh_f4[shAtF4(primitive_idx, 11, slots_per_primitive)];
         c[8] = make_float3(a6.x, a6.y, a6.z);
         c[9] = make_float3(a6.w, a7.x, a7.y);
         c[10] = make_float3(a7.z, a7.w, a8.x);
@@ -219,13 +209,13 @@ namespace fast_lfs::rasterization::kernels {
         const uint sh_value_bits) {
         if (sh_value_bits == 16u) {
             const __half* sh_h = reinterpret_cast<const __half*>(sh_f4);
-            const size_t base = static_cast<size_t>(shAt(primitive_idx, slot, slots_per_primitive)) * 4u;
+            const size_t base = shAtF4(primitive_idx, slot, slots_per_primitive) * 4u;
             return make_float4(__half2float(sh_h[base + 0]),
                                __half2float(sh_h[base + 1]),
                                __half2float(sh_h[base + 2]),
                                __half2float(sh_h[base + 3]));
         }
-        return sh_f4[shAt(primitive_idx, slot, slots_per_primitive)];
+        return sh_f4[shAtF4(primitive_idx, slot, slots_per_primitive)];
     }
 
     template <int COEFF>
@@ -747,7 +737,7 @@ namespace fast_lfs::rasterization::kernels {
             return make_float4(px, py, pz, pw);
         }
         if (value_f16) {
-            const size_t base = static_cast<size_t>(slot) * 4u;
+            const size_t base = slot * 4u;
             return make_float4(__half2float(param_h[base + 0]),
                                __half2float(param_h[base + 1]),
                                __half2float(param_h[base + 2]),
@@ -929,7 +919,7 @@ namespace fast_lfs::rasterization::kernels {
             for (uint k = 0; k < 12u; ++k) {
                 if (k >= sh_layout_slots)
                     break;
-                const size_t slot = shAt(primitive_idx, k, sh_layout_slots);
+                const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
                 const bool active_slot = k < N_SLOTS;
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
                 float4 pc = load_shN_param_slot(value_q16, value_f16, param_u16, param_h, param4,
@@ -971,7 +961,7 @@ namespace fast_lfs::rasterization::kernels {
                 }
                 if (apply_step && active_slot && !defer_value_write) {
                     if (value_f16) {
-                        const size_t base = static_cast<size_t>(slot) * 4u;
+                        const size_t base = slot * 4u;
                         param_h[base + 0] = __float2half(pc.x);
                         param_h[base + 1] = __float2half(pc.y);
                         param_h[base + 2] = __float2half(pc.z);
@@ -1029,7 +1019,7 @@ namespace fast_lfs::rasterization::kernels {
             for (uint k = 0; k < 12u; ++k) {
                 if (k >= sh_layout_slots)
                     break;
-                const size_t slot = shAt(primitive_idx, k, sh_layout_slots);
+                const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
                 const bool active_slot = k < N_SLOTS;
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
                 float4 pc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1076,7 +1066,7 @@ namespace fast_lfs::rasterization::kernels {
                 }
                 if (defer_value_write && apply_step && active_slot && !value_q16) {
                     if (value_f16) {
-                        const size_t base = static_cast<size_t>(slot) * 4u;
+                        const size_t base = slot * 4u;
                         param_h[base + 0] = __float2half(pc.x);
                         param_h[base + 1] = __float2half(pc.y);
                         param_h[base + 2] = __float2half(pc.z);
@@ -1119,7 +1109,7 @@ namespace fast_lfs::rasterization::kernels {
                 const ShNGradFromColor<ACTIVE_SH_BASES> source(mean3d, cam_position, grad_color, compute_sh_grads);
                 auto* out = reinterpret_cast<float4*>(p.gradient_out);
                 for (uint k = 0; k < sh_layout_slots; ++k) {
-                    const size_t slot = shAt(primitive_idx, k, sh_layout_slots);
+                    const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
                     out[slot] += source(primitive_idx, k, slot, k < n_slots);
                 }
             }

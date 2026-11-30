@@ -10,9 +10,7 @@
 // Per-primitive gradient helper row: mean2d (0, 1), conic (2..4), opacity
 // (5), color (6..8; replaced by the SH mean gradient), depth (9), and with
 // kFastBlendPeak the largest blend weight alpha * T over the view's pixels
-// (10, float bits raised by atomic max). A row starts at
-// ulong(primitive) * kFastGradStride: in 32 bits that offset wraps past
-// 357.9M primitives.
+// (10, float bits raised by atomic max).
 constant constexpr uint kFastGradStride = 12u;
 constant constexpr uint kFastGradPeak = 10u;
 constant constexpr float kFastGradClamp = 1e4f;

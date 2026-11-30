@@ -276,8 +276,7 @@ namespace lfs::core::internal {
                 binding.host = input.storage.flags & STORAGE_REF_HOST_MEMORY;
                 require(supported(binding.dtype) && (binding.host ? dtype_size(binding.dtype) == 4 : input.storage.backend == backend),
                         "expression input backend or dtype invalid");
-                // The kernel's base address includes the byte offset in 64 bits on every backend, and its int32
-                // element offsets, bounded below, count from that base; so a view may start anywhere in its storage.
+                // The base address holds the byte offset in 64 bits; the int32 element offsets count from it.
                 require(input.storage.data && input.storage.byte_offset % dtype_size(binding.dtype) == 0,
                         "expression input address or byte offset invalid");
                 const uint32_t used = std::max(loaded[i] ? shape.rank : 0u, arity[i]);

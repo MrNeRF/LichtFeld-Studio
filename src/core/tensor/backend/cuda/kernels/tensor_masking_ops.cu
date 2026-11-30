@@ -622,7 +622,6 @@ namespace lfs::core::tensor_ops {
                                   const size_t* in_shape, const size_t* idx_shape,
                                   size_t in_rank, size_t idx_rank, int dim, size_t total, int boundary,
                                   DeviceFaultRecord* fault, uint32_t op_id, bool trap_after_record) {
-        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
         const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (tid >= total)
             return;

@@ -27,14 +27,7 @@ namespace lfs::core::sh_value_quant {
         constexpr int kThreads = 256;
 
         using lfs::core::sh_value::DeviceCodec16;
-
-        // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
-        // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
-        __device__ __forceinline__ std::uint64_t shAtF4(
-            std::uint32_t p, std::uint32_t k, std::uint32_t slots) {
-            constexpr std::uint32_t R = lfs::core::kShReorderSize;
-            return static_cast<std::uint64_t>(p / R) * (slots * R) + (k * R + (p % R));
-        }
+        using lfs::core::sh_value::shAtF4;
 
         // Identical min/max tree as the original encode kernel: 256-wide
         // shared reduction with 1e30/-1e30 sentinels for inactive lanes.
@@ -266,11 +259,7 @@ namespace lfs::core::sh_value_quant {
                 canonical_index % floats_per_primitive);
             const auto slot = row_offset / 4u;
             const auto component = row_offset % 4u;
-            const auto packed_index =
-                static_cast<std::uint64_t>(shAtF4(
-                    primitive, slot, slots_per_primitive)) *
-                    4u +
-                component;
+            const auto packed_index = shAtF4(primitive, slot, slots_per_primitive) * 4u + component;
             dst[output_index] = __half2float(src_f16[packed_index]);
         }
 
@@ -394,7 +383,7 @@ namespace lfs::core::sh_value_quant {
                     output[i] = host_rounding ? DeviceCodec16::decode_host_rounded(q, mm.x, mm.y)
                                               : DeviceCodec16::decode(q, mm.x, mm.y);
                 } else {
-                    const size_t offset = static_cast<size_t>(shAtF4(row, cell / 4u, (layout_cells + 3u) / 4u)) * 4u + cell % 4u;
+                    const size_t offset = shAtF4(row, cell / 4u, (layout_cells + 3u) / 4u) * 4u + cell % 4u;
                     if constexpr (std::is_same_v<Source, __half>)
                         output[i] = __half2float(source[offset]);
                     else

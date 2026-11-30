@@ -14,12 +14,10 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/gsplat.hpp"
 #include "lfs/training/ops/raster.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -70,11 +68,7 @@ namespace {
         return rows * 156 + lm::store_bytes(format, rows);
     }
 
-    Tensor host_tensor(const std::vector<float>& values, const lfs::core::TensorShape& shape) {
-        Tensor host = Tensor::empty(shape, Device::CPU, DataType::Float32);
-        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(float));
-        return host;
-    }
+    using lm::host_tensor;
 
     struct Rendered {
         std::vector<float> image, alpha, depth;
@@ -83,22 +77,16 @@ namespace {
     enum class Rasterizer { Fast,
                             Gsplat };
 
-    class LargeModelFastRaster : public ::testing::TestWithParam<std::tuple<GpuBackend, Rasterizer, ShFormat>> {
+    class LargeModelFastRaster : public lm::BackendSuite<std::tuple<GpuBackend, Rasterizer, ShFormat>> {
     protected:
         void SetUp() override {
             const auto [backend, rasterizer, format] = GetParam();
-            if (const auto reason = lm::skip_reason(frame_bytes(format, lm::kRows) + frame_bytes(format, lm::kCompactRows)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(backend))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(backend) << " device unavailable";
+            LFS_LARGE_MODEL_NEEDS(frame_bytes(format, lm::kRows) + frame_bytes(format, lm::kCompactRows));
+            BackendSuite::SetUp();
             const auto& table = lfs::training::training_ops(backend);
-            if (rasterizer == Rasterizer::Fast ? table.fast == nullptr : table.gsplat == nullptr)
+            if (!IsSkipped() && (rasterizer == Rasterizer::Fast ? table.fast == nullptr : table.gsplat == nullptr))
                 GTEST_SKIP() << "the rasterizer's slot is empty";
-            session_.emplace(backend);
-            ASSERT_TRUE(session_->switched());
         }
-
-        void TearDown() override { session_.reset(); }
 
         // Renders a model of `rows` Gaussians whose SH rest is `sh` and whose visible splats are the rows in
         // `visible_rows`; every other Gaussian sits behind the camera.
@@ -175,8 +163,6 @@ namespace {
             EXPECT_EQ(wrong, 0u) << what << ": " << wrong << " of " << actual.size() << " values differ; first at "
                                  << first << ": " << actual[first] << " instead of " << expected[first];
         }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelFastRaster, ForwardReadsShPastTheWrap) {

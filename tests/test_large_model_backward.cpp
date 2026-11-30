@@ -6,36 +6,30 @@
 // 357,913,942 and 306,783,379 Gaussians, and the splat there then adds its gradients into rows 0 and 1 and reads them
 // back from there. On Vulkan on NVIDIA a buffer past 4 GiB has the same problem at a smaller N, by the record size.
 //
-// One body serves every case: the model's size comes from the environment (LFS_TEST_LARGE_FAST_ROWS and
-// LFS_TEST_LARGE_GSPLAT_ROWS, by default just past Metal's wraps above), and the visible splats are chosen from it:
-// rows 0, 1 and 2, the first two rows past each known wrap point below the size (the two above, and the first records
-// past 4 GiB at 72, 64, 56 and 16 bytes a Gaussian), the last two rows, and any rows listed in
-// LFS_TEST_LARGE_VISIBLE_ROWS (comma separated). Every other Gaussian sits behind the camera. The forward's frame and
-// one backward's raw gradients are compared with the same visible splats alone, in a small model: the frames bit for
-// bit, the gradients within the blend backward's atomic reordering. A wrong record address draws a far splat from
-// another record; a wrong row start mixes the gradients of the splats it aliases; sampled invisible rows must get no
-// gradient.
+// One body serves every case: the model is just past Metal's wraps above, and the visible splats are chosen from its
+// size: rows 0, 1 and 2, the first two rows past each known wrap point below the size (the two above, and the first
+// records past 4 GiB at 72, 64, 56 and 16 bytes a Gaussian) and the last two rows. Every other Gaussian sits behind
+// the camera. The forward's frame and one backward's raw gradients are compared with the same visible splats alone,
+// in a small model: the frames bit for bit, the gradients within the blend backward's atomic reordering. A wrong
+// record address draws a far splat from another record; a wrong row start mixes the gradients of the splats it
+// aliases; sampled invisible rows must get no gradient.
 //
-// Memory: 280 bytes a Gaussian by the test's own count. At the default sizes that is 100 GB (FastGS) and 86 GB
-// (gsplat), tier 2 (LFS_TEST_HUGE_SH=1; on a shared machine, in an exclusive hold of the GPU lock); at the 61M, 68M
-// and 78M of Vulkan's 4 GiB points it is 17 to 22 GB, tier 1 (LFS_TEST_LARGE_SH=1).
+// Memory: 280 bytes a Gaussian by the test's own count, 100 GB (FastGS) and 86 GB (gsplat): tier 2
+// (LFS_TEST_HUGE_SH=1; on a shared machine, in an exclusive hold of the GPU lock).
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/domain_types.hpp"
 #include "lfs/training/ops/gsplat.hpp"
 #include "lfs/training/ops/raster.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -63,12 +57,6 @@ namespace {
     constexpr size_t past_floats(const size_t floats) { return ((size_t{1} << 32) + floats - 1) / floats; }
     static_assert(past_floats(12) == 357'913'942 && past_floats(14) == 306'783'379);
 
-    size_t rows_from(const char* const variable, const size_t fallback) {
-        if (const char* value = std::getenv(variable))
-            return static_cast<size_t>(std::strtoull(value, nullptr, 10));
-        return fallback;
-    }
-
     std::vector<size_t> visible_rows(const size_t rows) {
         std::set<size_t> picked{0, 1, 2, rows - 2, rows - 1};
         for (const size_t row : {past_floats(12), past_floats(14), past_bytes(72), past_bytes(64), past_bytes(56),
@@ -77,25 +65,10 @@ namespace {
                 picked.insert(row);
                 picked.insert(row + 1);
             }
-        if (const char* listed = std::getenv("LFS_TEST_LARGE_VISIBLE_ROWS")) {
-            for (const char* p = listed; *p;) {
-                char* end = nullptr;
-                const size_t row = static_cast<size_t>(std::strtoull(p, &end, 10));
-                if (end == p)
-                    break;
-                if (row < rows)
-                    picked.insert(row);
-                p = *end == ',' ? end + 1 : end;
-            }
-        }
         return {picked.begin(), picked.end()};
     }
 
-    Tensor host_tensor(const std::vector<float>& values, const lfs::core::TensorShape& shape) {
-        Tensor host = Tensor::empty(shape, Device::CPU, DataType::Float32);
-        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(float));
-        return host;
-    }
+    using lm::host_tensor;
 
     // The parameters of a model of `rows` Gaussians at SH degree 0, all behind the camera but the splats at
     // `visible` (row k of the list at grid cell k of the frame).
@@ -235,30 +208,21 @@ namespace {
         return g;
     }
 
-    class LargeModelBackward : public ::testing::TestWithParam<std::tuple<GpuBackend, Rasterizer>> {
+    class LargeModelBackward : public lm::BackendSuite<std::tuple<GpuBackend, Rasterizer>> {
     protected:
         void SetUp() override {
             const auto [backend, rasterizer] = GetParam();
-            rows_ = rasterizer == Rasterizer::Fast ? rows_from("LFS_TEST_LARGE_FAST_ROWS", past_floats(12) + 74)
-                                                   : rows_from("LFS_TEST_LARGE_GSPLAT_ROWS", past_floats(14) + 13);
-            ASSERT_GE(rows_, size_t{64});
+            rows_ = rasterizer == Rasterizer::Fast ? past_floats(12) + 74 : past_floats(14) + 13;
             // Parameters and captured gradients (14 floats each), the forward's buffers (about 24 values), the
             // backward's gradient rows (12 or 14) and the screen share and densification rows.
-            if (const auto reason = lm::skip_reason(rows_ * (28 + 24 + 14 + 4) * sizeof(float)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(backend))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(backend) << " device unavailable";
+            LFS_LARGE_MODEL_NEEDS(rows_ * (28 + 24 + 14 + 4) * sizeof(float));
+            BackendSuite::SetUp();
             const auto& table = lfs::training::training_ops(backend);
-            if (rasterizer == Rasterizer::Fast ? table.fast == nullptr : table.gsplat == nullptr)
+            if (!IsSkipped() && (rasterizer == Rasterizer::Fast ? table.fast == nullptr : table.gsplat == nullptr))
                 GTEST_SKIP() << "the rasterizer's slot is empty";
-            session_.emplace(backend);
-            ASSERT_TRUE(session_->switched());
         }
 
-        void TearDown() override { session_.reset(); }
-
         size_t rows_ = 0;
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelBackward, GradientsOfFarSplatsMatchTheSameSplatsAlone) {

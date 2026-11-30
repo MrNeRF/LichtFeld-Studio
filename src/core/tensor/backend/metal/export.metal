@@ -200,7 +200,7 @@ struct ExportKmeansParams {
     uint n, k, dims, slots, seed, padding;
 };
 
-// SH offsets are 64-bit: a point's float4 rows pass 2^32 floats at 89.5M points at SH 3, its canonical rows at 95.4M.
+// SH offsets are 64-bit: at SH 3 they pass 2^32 from 89.5M points.
 static float kmeans_sh_dim(device const float* sh, uint point, uint dim, uint slots) {
     return sh[(ulong(point / 32u) * (slots * 32u) + (dim / 4u) * 32u + point % 32u) * 4u + dim % 4u];
 }

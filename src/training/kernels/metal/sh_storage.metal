@@ -16,9 +16,7 @@ static uint sh_float4_slots(const uint coeffs_rest) {
     return coeffs_rest == 0u ? 0u : min(kShMaxSlots, (min(coeffs_rest, kShMaxRest) * 3u + 3u) / 4u);
 }
 
-// Index of a primitive's float4 slot 0 in swizzled storage with `slots` per primitive; slot k is at k * kShReorder
-// from it. 64-bit: with 12 slots (degree 3) a 32-bit slot index wraps past 357.9M primitives. Only the start needs
-// 64 bits; offsets within a primitive stay below 12 * 32, so hot loops add them to it in 32 bits.
+// 64-bit index of a primitive's float4 slot 0 in swizzled storage; slot k is at k * kShReorder from it.
 static ulong sh_slot_start(const uint primitive, const uint slots) {
     return ulong(primitive / kShReorder) * ulong(slots * kShReorder) + primitive % kShReorder;
 }
@@ -34,13 +32,11 @@ static ulong sh_swizzled_index(const uint primitive, const uint slot, const uint
 }
 
 // Index of a primitive's cell in swizzled Q16 storage with `cells` per primitive.
-// 64-bit: with 45 cells (degree 3) a 32-bit index wraps past 95.4M primitives.
 static ulong sh_q16_index(const uint primitive, const uint cell, const uint cells) {
     return ulong(primitive / kShReorder) * ulong(cells * kShReorder) + cell * kShReorder + primitive % kShReorder;
 }
 
-// A primitive's Q16 cells: cell c is at c * kShReorder from the pointer returned. Only the start needs 64 bits;
-// offsets within a primitive stay below 45 * 32, so hot loops index from it in 32 bits.
+// A primitive's Q16 cells: cell c is at c * kShReorder from the pointer returned.
 static device const ushort* sh_q16_cells(device const ushort* codes, const uint primitive, const uint cells) {
     return codes + (ulong(primitive / kShReorder) * ulong(cells * kShReorder) + primitive % kShReorder);
 }

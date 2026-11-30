@@ -129,7 +129,7 @@ static float3 fast_sh_rest(device const uchar* shN, device const float2* bounds,
     }
     if (layout_rest == 0u)
         return float3(0.0f);
-    // The primitive's slot 0 in floats, all in 64 bits; slot k, component j is at k * kShReorder * 4 + j from there.
+    // The primitive's 64-bit float start; slot k, component j is at k * kShReorder * 4 + j from it.
     const ulong row = (ulong(p / kShReorder) * ulong(sh_float4_slots(layout_rest) * kShReorder) + p % kShReorder) * 4u;
     float3 result;
     for (uint c = 0; c < 3u; ++c) {

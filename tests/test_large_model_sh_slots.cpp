@@ -12,11 +12,9 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/ops/sh.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -91,41 +89,15 @@ namespace {
         return rows;
     }
 
-    class LargeModelShSlots : public ::testing::TestWithParam<GpuBackend> {
+    class LargeModelShSlots : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
+            BackendSuite::SetUp();
             sh_ = lfs::training::training_ops(GetParam()).sh;
         }
 
-        void TearDown() override { session_.reset(); }
-
-        // An uninitialized device tensor (its unused bytes are never read), or nullopt with the reason. A store
-        // past 2^32 16-byte elements is not zero-filled here: the generic fill wraps there on its own.
-        std::optional<Tensor> device_tensor(const size_t elements, const DataType dtype) {
-            try {
-                Tensor tensor = Tensor::empty({elements}, Device::GPU, dtype);
-                (void)tensor.slice(0, elements - 1, elements).cpu();
-                return tensor;
-            } catch (const std::exception& e) {
-                unavailable_ = std::format("this device can't allocate {} elements: {}", elements, e.what());
-                return std::nullopt;
-            }
-        }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
         const ops::ShOps* sh_ = nullptr;
-        std::string unavailable_;
     };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
 
     // ShOps::gather_swizzled moves whole float4 slots of 4-byte cells (legacy 8-bit SH moments, one byte a cell)
     // from far rows into a small store.
@@ -134,9 +106,8 @@ namespace {
         LFS_LARGE_MODEL_NEEDS(source_bytes);
         if (sh_ == nullptr)
             GTEST_SKIP() << "Sh slot is empty";
-        auto source = device_tensor(source_bytes, DataType::UInt8);
-        if (!source)
-            GTEST_SKIP() << unavailable_;
+        auto source = device_tensor({source_bytes}, DataType::UInt8);
+        LFS_LARGE_MODEL_OR_SKIP(source);
         write_rows(*source, DataType::UInt8);
         const std::vector<size_t> rows = far_and_head_rows(4208);
         Tensor destination = Tensor::zeros({lfs::core::sh_swizzled_float_count(rows.size(), lm::kRest)}, Device::GPU,
@@ -162,9 +133,8 @@ namespace {
         LFS_LARGE_MODEL_NEEDS(store_elements * 2);
         if (sh_ == nullptr)
             GTEST_SKIP() << "Sh slot is empty";
-        auto store = device_tensor(store_elements, DataType::Float16);
-        if (!store)
-            GTEST_SKIP() << unavailable_;
+        auto store = device_tensor({store_elements}, DataType::Float16);
+        LFS_LARGE_MODEL_OR_SKIP(store);
         write_rows(*store, DataType::Float16);
         const size_t rows = kSlotRows - kFarBegin;
         Tensor decoded = Tensor::zeros({rows * lm::kCells}, Device::GPU);
@@ -194,9 +164,8 @@ namespace {
         LFS_LARGE_MODEL_NEEDS(store_elements * sizeof(float));
         if (sh_ == nullptr)
             GTEST_SKIP() << "Sh slot is empty";
-        auto store = device_tensor(store_elements, DataType::Float32);
-        if (!store)
-            GTEST_SKIP() << unavailable_;
+        auto store = device_tensor({store_elements}, DataType::Float32);
+        LFS_LARGE_MODEL_OR_SKIP(store);
         write_rows(*store, DataType::Float32);
         std::vector<size_t> rows;
         for (size_t r = kFarBegin; r < kSlotRows; ++r)
@@ -217,7 +186,5 @@ namespace {
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelShSlots,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
-
-#undef LFS_LARGE_MODEL_NEEDS
 
 } // namespace

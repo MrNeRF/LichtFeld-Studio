@@ -20,7 +20,6 @@ namespace gsplat_lfs {
     constexpr float SH_C0 = 0.2820947917738781f;
     constexpr float SH_C1 = 0.48860251190292f;
     constexpr float SH_DC_OFFSET = 0.5f; // 3DGS stores colors as (color - 0.5) / C0
-    constexpr uint32_t kShReorderSize = 32u;
     constexpr uint32_t kShMaxCoeffs = 16u;
 
     __device__ __forceinline__ uint32_t shSlotsForDegree(const uint32_t degree) {
@@ -34,17 +33,7 @@ namespace gsplat_lfs {
         return (d + 1u) * (d + 1u);
     }
 
-    // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M primitives.
-    // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
-    __device__ __forceinline__ uint64_t shAt(
-        const uint32_t primitive_idx,
-        const uint32_t float4_slot,
-        const uint32_t slots_per_primitive) {
-        const uint32_t block = primitive_idx / kShReorderSize;
-        const uint32_t lane = primitive_idx % kShReorderSize;
-        return static_cast<uint64_t>(block) * (slots_per_primitive * kShReorderSize) +
-               (float4_slot * kShReorderSize + lane);
-    }
+    using lfs::core::sh_value::shAtF4;
 
     __device__ __forceinline__ float float4_component(const float4 v, const uint32_t component) {
         switch (component) {
@@ -80,7 +69,7 @@ namespace gsplat_lfs {
         }
         const uint32_t slot = offset / 4u;
         const uint32_t component = offset % 4u;
-        return float4_component(sh_rest[shAt(primitive_idx, slot, slots_per_primitive)], component);
+        return float4_component(sh_rest[shAtF4(primitive_idx, slot, slots_per_primitive)], component);
     }
 
     template <typename scalar_t>
@@ -540,7 +529,7 @@ namespace gsplat_lfs {
             if (grad_shN != nullptr) {
                 for (uint32_t k = 1; k < coeff_count; ++k) {
                     const uint32_t offset = (k - 1u) * 3u + c;
-                    grad_shN[static_cast<size_t>(shAt(elem_id, offset / 4u, grad_shN_slots)) * 4u + offset % 4u] +=
+                    grad_shN[static_cast<size_t>(shAtF4(elem_id, offset / 4u, grad_shN_slots)) * 4u + offset % 4u] +=
                         v_coeffs_local[k * 3u + c];
                 }
             }

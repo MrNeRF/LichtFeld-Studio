@@ -54,4 +54,15 @@ namespace lfs::core::sh_value {
         return static_cast<std::uint64_t>(block) * (n_cells * R) + cell * R + lane;
     }
 
+    // Float4 slot index in swizzled SH rest storage [ceil(N/R), n_slots, R], R=32; 64-bit like shAtU16.
+    __device__ __host__ __forceinline__ std::uint64_t shAtF4(
+        unsigned int primitive_idx,
+        unsigned int float4_slot,
+        unsigned int n_slots) {
+        constexpr unsigned int R = 32u;
+        const unsigned int block = primitive_idx / R;
+        const unsigned int lane = primitive_idx % R;
+        return static_cast<std::uint64_t>(block) * (n_slots * R) + (float4_slot * R + lane);
+    }
+
 } // namespace lfs::core::sh_value

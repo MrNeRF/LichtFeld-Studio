@@ -10,9 +10,6 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
-
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -32,21 +29,14 @@ namespace {
     using lfs::core::Tensor;
     namespace lm = lfs::test::large_model;
 
+    using lm::host_tensor;
+    using lm::kTwoTo32;
     constexpr size_t kTwoTo31 = size_t{1} << 31;
-    constexpr size_t kTwoTo32 = size_t{1} << 32;
     constexpr size_t kWindow = 4096; // elements checked at each place
 
     // The three places a test checks: the start, around `wrap` and the end of `count` elements.
     std::array<size_t, 3> windows(const size_t wrap, const size_t count) {
         return {0, wrap - kWindow / 2, count - kWindow};
-    }
-
-    // A host tensor of `values`, shaped `shape`.
-    template <class T>
-    Tensor host_tensor(const std::vector<T>& values, const lfs::core::TensorShape& shape, const DataType dtype) {
-        Tensor host = Tensor::empty(shape, Device::CPU, dtype);
-        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(T));
-        return host;
     }
 
     // A byte pattern of the element index, 0 to 4.
@@ -65,25 +55,7 @@ namespace {
         return backend != GpuBackend::CUDA && count > std::numeric_limits<uint32_t>::max();
     }
 
-    class LargeModelTensorOps : public ::testing::TestWithParam<GpuBackend> {
-    protected:
-        void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
-        }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
-    };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
+    class LargeModelTensorOps : public lm::BackendSuite<> {};
 
     // A sum over the last dimension of a contiguous [N, 45] float tensor of more than 2^31 elements: CUDA reduces
     // it as segments of 45 with CUB's segmented reduction, whose segment offsets i * 45 passed 2^31 in int. Every
@@ -121,7 +93,7 @@ namespace {
     }
 
     // index_put_ row assignment into an [N, 6] float tensor whose elements pass 2^31 at row 357,913,942: a backend
-    // that addresses the destination row in 64 bits takes it (Metal, and CUDA with ff775e03d); the others stop with
+    // that addresses the destination row in 64 bits takes it (Metal and CUDA); the others stop with
     // an error. The written rows must hold their values, their neighbours must stay zero. Vulkan bounds row
     // assignment by elements by design (on NVIDIA its element helpers index from the buffer's start), so it is not
     // asked here.
@@ -358,7 +330,5 @@ namespace {
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelTensorOps,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
-
-#undef LFS_LARGE_MODEL_NEEDS
 
 } // namespace

@@ -11,11 +11,9 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/ops/refine.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -42,11 +40,7 @@ namespace {
         Tensor means, rotations, scales, sh0, opacity;
     };
 
-    Tensor host_tensor(const std::vector<float>& values, const lfs::core::TensorShape& shape) {
-        Tensor host = Tensor::empty(shape, Device::CPU, DataType::Float32);
-        std::memcpy(host.data_ptr(), values.data(), values.size() * sizeof(float));
-        return host;
-    }
+    using lm::host_tensor;
 
     // `rows` Gaussians; source k of kSources sits at rows_of[k] with its own values.
     Splats make_splats(const size_t rows, const std::array<size_t, 3>& rows_of) {
@@ -65,22 +59,14 @@ namespace {
         return s;
     }
 
-    class LargeModelRefine : public ::testing::TestWithParam<GpuBackend> {
+    class LargeModelRefine : public lm::BackendSuite<> {
     protected:
         void SetUp() override {
-            if (const auto reason = lm::skip_reason(kRows * 14 * sizeof(float)))
-                GTEST_SKIP() << *reason;
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            if (lfs::training::training_ops(GetParam()).refine == nullptr)
+            LFS_LARGE_MODEL_NEEDS(lm::attribute_bytes(kRows));
+            BackendSuite::SetUp();
+            if (!IsSkipped() && lfs::training::training_ops(GetParam()).refine == nullptr)
                 GTEST_SKIP() << "Refine slot is empty";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
         }
-
-        void TearDown() override { session_.reset(); }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
     };
 
     TEST_P(LargeModelRefine, SplitReadsSourcesPastTheIntWrap) {

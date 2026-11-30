@@ -3,12 +3,11 @@
 
 // PLY import past the float4 slot wrap: the importer writes each row's SH rest into float4-swizzled host storage at
 // sh_swizzled_index(row, slot), (row / 32) * 384 + slot * 32 + row % 32 at SH degree 3, which passes 2^32 in the block
-// of row 357,913,920. The file has 357,913,984 rows (LFS_TEST_LARGE_PLY_ROWS for a smaller check). The first 256 rows
-// and the last 128 (around the wrap at the default size) hold SH values; every other row is a zero splat with the
-// identity rotation. The importer reads a PLY as Gaussian splats only when it has opacity, scales and rotations, and
-// drops rows with a zero rotation, so every row is written. The imported SH of the head and far rows must equal what
-// the file holds; an index computed in 32 bits writes the far rows' SH over the first rows' and leaves the far rows
-// zero.
+// of row 357,913,920. The file has 357,913,984 rows. The first 256 rows and the last 128 (around the wrap) hold SH
+// values; every other row is a zero splat with the identity rotation. The importer reads a PLY as Gaussian splats only
+// when it has opacity, scales and rotations, and drops rows with a zero rotation, so every row is written. The
+// imported SH of the head and far rows must equal what the file holds; an index computed in 32 bits writes the far
+// rows' SH over the first rows' and leaves the far rows zero.
 //
 // Runs with LFS_TEST_HUGE_SH=1 and, on a shared machine, alone in an exclusive hold of the GPU lock: about 89 GB of
 // host staging and as much device memory (estimated), and an 84.5 GB file in TMPDIR while it runs.
@@ -23,17 +22,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
-#include <system_error>
 #include <vector>
 
 #ifndef _WIN32
@@ -50,15 +45,9 @@ namespace {
     using lfs::core::Tensor;
     namespace lm = lfs::test::large_model;
 
-    constexpr size_t kDefaultRows = lm::kSlotWrapRow + 2 * lm::kReorder;
-    constexpr size_t kFarRows = 4 * lm::kReorder; // the last rows: 64 below the wrap and 64 past it by default
+    constexpr size_t kRows = lm::kSlotWrapRow + 2 * lm::kReorder;
+    constexpr size_t kFarRows = 4 * lm::kReorder; // the last rows: 64 below the wrap and 64 past it
     constexpr size_t kHeadRows = 256;
-
-    size_t rows_from_environment() {
-        if (const char* value = std::getenv("LFS_TEST_LARGE_PLY_ROWS"))
-            return static_cast<size_t>(std::strtoull(value, nullptr, 10));
-        return kDefaultRows;
-    }
 
     // x y z, f_dc_0..2, f_rest_0..44, opacity, scale_0..2, rot_0..3: 59 floats a row.
     constexpr size_t kWidth = 59;
@@ -88,8 +77,7 @@ namespace {
 #ifdef _WIN32
         GTEST_SKIP() << "the PLY writer uses POSIX file calls";
 #else
-        const size_t rows = rows_from_environment();
-        ASSERT_GE(rows, kHeadRows + kFarRows);
+        const size_t rows = kRows;
         const size_t far_begin = rows - kFarRows;
         if (const auto reason = lm::skip_reason(rows * 248, rows * 248))
             GTEST_SKIP() << *reason;
@@ -97,20 +85,9 @@ namespace {
         struct Restore {
             ~Restore() { lfs::training::sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt); }
         } restore;
-        static std::atomic<int> counter{0};
-        const fs::path folder =
-            fs::temp_directory_path() /
-            std::format("lfs_large_model_ply_{}_{}", std::chrono::steady_clock::now().time_since_epoch().count(), counter++);
-        fs::create_directories(folder);
-        struct Remove {
-            fs::path folder;
-            ~Remove() {
-                std::error_code ignored;
-                fs::remove_all(folder, ignored);
-            }
-        } remove{folder};
+        const lm::TempFolder folder("lfs_large_model_ply");
 
-        const fs::path path = folder / "large.ply";
+        const fs::path path = folder.path / "large.ply";
         std::string header = std::format("ply\nformat binary_little_endian 1.0\nelement vertex {}\n", rows);
         for (const char* name : {"x", "y", "z"})
             header += std::format("property float {}\n", name);

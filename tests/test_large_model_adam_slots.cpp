@@ -9,12 +9,10 @@
 
 #include "large_model_test_support.hpp"
 
-#include "core/tensor_backend.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/ops/adam.hpp"
 #include "lfs/training/ops/registry.hpp"
 
-#include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -36,38 +34,7 @@ namespace {
     using lfs::core::Tensor;
     namespace lm = lfs::test::large_model;
 
-    class LargeModelAdamSlots : public ::testing::TestWithParam<GpuBackend> {
-    protected:
-        void SetUp() override {
-            if (!lfs::core::gpu_backend_available(GetParam()))
-                GTEST_SKIP() << lfs::core::gpu_backend_name(GetParam()) << " device unavailable";
-            session_.emplace(GetParam());
-            ASSERT_TRUE(session_->switched());
-        }
-
-        void TearDown() override { session_.reset(); }
-
-        // An uninitialized device tensor, or nullopt with the reason.
-        std::optional<Tensor> device_tensor(const size_t elements, const DataType dtype) {
-            try {
-                Tensor tensor = Tensor::empty({elements}, Device::GPU, dtype);
-                (void)tensor.slice(0, elements - 1, elements).cpu();
-                return tensor;
-            } catch (const std::exception& e) {
-                unavailable_ = std::format("this device can't allocate {} elements: {}", elements, e.what());
-                return std::nullopt;
-            }
-        }
-
-        std::optional<lfs::test::DefaultGpuBackendForTesting> session_;
-        std::string unavailable_;
-    };
-
-#define LFS_LARGE_MODEL_NEEDS(bytes)                    \
-    do {                                                \
-        if (const auto reason = lm::skip_reason(bytes)) \
-            GTEST_SKIP() << *reason;                    \
-    } while (false)
+    class LargeModelAdamSlots : public lm::BackendSuite<> {};
 
     // One SH Adam step over a Q16 model of 357,914,112 rows (1,398,102 Q16 blocks): the fp32 gradient's and the
     // moments' float4 slots pass 2^32 in the block of row 357,913,920. Gradients are nonzero only in the first 256
@@ -123,9 +90,8 @@ namespace {
         auto values = lm::zero_store(lm::ShFormat::Q16, kAdamRows, Device::GPU);
         if (!values)
             GTEST_SKIP() << "this device can't allocate or clear " << kAdamRows << " rows of Q16 SH";
-        auto gradient = device_tensor(lfs::core::sh_swizzled_float_count(kAdamRows, lm::kRest), DataType::Float32);
-        if (!gradient)
-            GTEST_SKIP() << unavailable_;
+        auto gradient = device_tensor({lfs::core::sh_swizzled_float_count(kAdamRows, lm::kRest)}, DataType::Float32);
+        LFS_LARGE_MODEL_OR_SKIP(gradient);
         // The two ranges of rows, in compact order: [0, 256) and [256, kCompact).
         const auto place = [&](lm::Store& big, Tensor* big_gradient) {
             for (const auto& [first, count, compact_first] :
@@ -166,8 +132,6 @@ namespace {
             EXPECT_EQ(std::memcmp(ab.data(), eb.data(), ab.size() * sizeof(float)), 0) << where << ", moment bounds";
         }
     }
-
-#undef LFS_LARGE_MODEL_NEEDS
 
     INSTANTIATE_TEST_SUITE_P(Backends, LargeModelAdamSlots,
                              testing::Values(GpuBackend::CUDA, GpuBackend::Metal, GpuBackend::Vulkan),
