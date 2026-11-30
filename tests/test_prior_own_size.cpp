@@ -333,6 +333,10 @@ namespace {
         size_t width;
     };
 
+    void PrintTo(const SampleCase& sample_case, std::ostream* os) {
+        *os << (sample_case.rgb ? "rgb16 " : "gray8 ") << sample_case.height << "x" << sample_case.width;
+    }
+
     class PriorOwnSizeJpeg2k : public ::testing::TestWithParam<SampleCase> {};
 } // namespace
 
