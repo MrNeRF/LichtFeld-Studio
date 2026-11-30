@@ -2134,8 +2134,8 @@ class _ViewportToolbarController:
             return
 
         self._sync_value(name, parsed)
-        if name == "cropbox_growth_inside" and self._handle:
-            self._handle.dirty("cropbox_growth_inside_percent")
+        if self._handle:
+            self._handle.dirty(f"{name}_percent")
         self._last_toolbar_signature = None
         if self._handle:
             request_update = getattr(self._handle, "request_update", None)

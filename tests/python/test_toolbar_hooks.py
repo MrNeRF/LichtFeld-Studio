@@ -1306,6 +1306,7 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     )
     assert controller._gizmo._build_crop_settings_records(True)[0]["selected"] is True
 
+    model.handle.dirty_calls.clear()
     lr_setter("0.35")
     loss_setter("0.65")
     growth_setter("0.5")
@@ -1315,6 +1316,9 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
         ("cropbox_loss_weight", 0.65),
         ("cropbox_growth_inside", 0.5),
     ]
+    assert "cropbox_lr_scale_percent" in model.handle.dirty_calls
+    assert "cropbox_loss_weight_percent" in model.handle.dirty_calls
+    assert "cropbox_growth_inside_percent" in model.handle.dirty_calls
     assert lr_getter() == "0.350"
     assert loss_getter() == "0.650"
     assert growth_getter() == "0.50"
