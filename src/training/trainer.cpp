@@ -7055,7 +7055,8 @@ namespace lfs::training {
         static_cast<void>(cudaGetLastError());
         // Densification planned for less than this view needed; stop it from
         // taking the room the retry relies on.
-        raise_vram_growth_reserve(kOomRecoveryReserveBytes);
+        if (strategy_)
+            strategy_->get_optimizer().raise_vram_growth_reserve(kOomRecoveryReserveBytes);
         return {};
     }
 

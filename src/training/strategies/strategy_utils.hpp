@@ -87,13 +87,14 @@ namespace lfs::training {
     // window per refine.
     class RefineVramWindow {
     public:
-        explicit RefineVramWindow(const lfs::core::SplatData& splat_data);
+        explicit RefineVramWindow(const lfs::core::SplatData& splat_data, AdamOptimizer* optimizer = nullptr);
         ~RefineVramWindow();
         RefineVramWindow(const RefineVramWindow&) = delete;
         RefineVramWindow& operator=(const RefineVramWindow&) = delete;
 
     private:
         const lfs::core::SplatData& splat_data_;
+        AdamOptimizer* optimizer_;
         std::uint64_t pressure_episodes_ = 0;
     };
 
@@ -123,11 +124,6 @@ namespace lfs::training {
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
     // Starts both peaks over from what the pool holds now, so the next run reports its own.
     void restart_tensor_pool_high_marks();
-
-    // Called after training recovered from running out of VRAM: the plan
-    // missed something, so later growth keeps `bytes` more free. Cleared when
-    // a training run initializes its Gaussians.
-    void raise_vram_growth_reserve(size_t bytes);
 
     // Logs (once per 1% of model growth) that VRAM granted fewer new
     // Gaussians than the strategy requested.

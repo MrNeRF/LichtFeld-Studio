@@ -502,6 +502,33 @@ namespace {
         return file.good();
     }
 
+    TEST(TrainerRetrySemantics, MrnfRecoveryReserveBelongsToTheAffectedTrainer) {
+        using namespace lfs;
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        params.optimization.max_cap = 16;
+        params.optimization.sh_degree = 0;
+        core::Scene scene, other_scene;
+        for (auto* target : {&scene, &other_scene}) {
+            add_checkpoint_test_camera(*target);
+            target->setTrainingModelNode(target->addSplat("Model", make_checkpoint_test_splat(3, core::Device::CUDA)));
+        }
+        training::Trainer first(scene), second(other_scene);
+        ASSERT_TRUE(first.initialize(params));
+        auto& first_optimizer = first.get_strategy_mutable().get_optimizer();
+        const auto error = make_retry_test_error(ErrorCode::ResourceExhausted);
+        ASSERT_TRUE(training::TrainerRetryTestAccess::recover_with_sync_status(first, error, cudaSuccess));
+        const auto reserve = first_optimizer.vram_growth_reserve();
+        ASSERT_GT(reserve, 0u);
+        ASSERT_TRUE(second.initialize(params));
+        auto& second_optimizer = second.get_strategy_mutable().get_optimizer();
+        EXPECT_EQ(second_optimizer.vram_growth_reserve(), 0u);
+        EXPECT_EQ(first_optimizer.vram_growth_reserve(), reserve);
+        ASSERT_TRUE(training::TrainerRetryTestAccess::recover_with_sync_status(second, error, cudaSuccess));
+        EXPECT_EQ(second_optimizer.vram_growth_reserve(), reserve);
+        EXPECT_EQ(first_optimizer.vram_growth_reserve(), reserve);
+    }
+
     TEST(CheckpointVersionTest, VersionOneWithoutSparsityLoads) {
         const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_v1_load";
         std::error_code ec;
