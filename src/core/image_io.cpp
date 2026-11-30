@@ -358,15 +358,6 @@ namespace {
                              : red;
     }
 
-    lfs::core::Tensor normalize_image_for_save(lfs::core::Tensor image) {
-        if (image.ndim() == 4)
-            image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
-        if (image.ndim() == 3 && image.shape()[0] <= 4)
-            image = image.permute({1, 2, 0}); // [C,H,W] -> [H,W,C]
-        image = image.to(lfs::core::Device::CPU).to(lfs::core::DataType::Float32).contiguous();
-        return image;
-    }
-
     lfs::core::Tensor prepare_image_for_write(lfs::core::Tensor image) {
         if (image.ndim() == 4)
             image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
@@ -376,11 +367,13 @@ namespace {
             image.ndim() == 3 && image.shape()[0] <= 4)
             return lfs::core::cuda::quantize_to_interleaved_bytes(image).to(lfs::core::Device::CPU);
 #endif
-        auto normalized = normalize_image_for_save(std::move(image));
-        return (normalized.clamp(0, 1) * 255.0f + 0.5f)
+        // Any other image is quantized where it lives and downloads as bytes.
+        if (image.ndim() == 3 && image.shape()[0] <= 4)
+            image = image.permute({1, 2, 0}); // [C,H,W] -> [H,W,C]
+        return (image.to(lfs::core::DataType::Float32).clamp(0, 1) * 255.0f + 0.5f)
             .to(lfs::core::DataType::UInt8)
-            .to(lfs::core::Device::CPU)
-            .contiguous();
+            .contiguous()
+            .to(lfs::core::Device::CPU);
     }
 
     lfs::core::Tensor prepare_image_grid_for_write(const std::vector<lfs::core::Tensor>& images,
