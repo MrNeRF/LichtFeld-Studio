@@ -309,6 +309,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_sdl_rml_key_mapping.cpp
         test_rml_form_control_layout.cpp
         test_histogram_layout.cpp
+        test_python_console_toolbar_layout.cpp
         test_image_preview_layout.cpp
         test_preview_texture_status.cpp
     )
