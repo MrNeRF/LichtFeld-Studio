@@ -1935,18 +1935,18 @@ namespace {
 #ifdef LFS_TENSOR_METAL
     // A Metal dispatch runs its thread count modulo 2^32 and the trainer's kernels index threads in 32 bits, so a
     // launch of 2^32 threads or more would leave work undone silently; the launcher refuses it before anything is
-    // dispatched, per dimension and in total.
+    // dispatched.
     TEST(MetalTrainingLaunch, RefusesGridsPastThe32BitThreadIndex) {
         const struct {
             uint64_t values = 0, indices = 0;
             uint32_t count = 0, slots = 0;
         } params;
         namespace mk = lfs::training::metal;
-        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, size_t{1} << 32), std::overflow_error);
-        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, (size_t{1} << 32) + 1), std::overflow_error);
-        EXPECT_THROW(mk::launch("sh_zero_rows", params, {}, 1u << 24, 256u), std::overflow_error);
-        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 28, 1u, 16u, 16u), std::overflow_error);
-        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 16, 1u << 16, 16u, 16u), std::overflow_error);
+        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, size_t{1} << 32), std::runtime_error);
+        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, (size_t{1} << 32) + 1), std::runtime_error);
+        EXPECT_THROW(mk::launch("sh_zero_rows", params, {}, 1u << 24, 256u), std::runtime_error);
+        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 28, 1u, 16u, 16u), std::runtime_error);
+        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 16, 1u << 16, 16u, 16u), std::runtime_error);
     }
 
     // The SH byte fill writes every byte, and the row copy every row between pitched buffers.

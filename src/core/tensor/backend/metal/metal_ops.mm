@@ -1419,9 +1419,11 @@ namespace lfs::core::internal {
         }
 
         MTLSize thread_groups(const size_t count) {
-            LFS_ASSERT_MSG(count <= std::numeric_limits<uint32_t>::max(),
-                           std::format("Metal dispatch of {} threads exceeds the 32-bit grid position", count));
-            return MTLSizeMake((count + kThreadgroupWidth - 1) / kThreadgroupWidth, 1, 1);
+            const size_t groups = (count + kThreadgroupWidth - 1) / kThreadgroupWidth;
+            LFS_ASSERT_MSG(groups * kThreadgroupWidth <= std::numeric_limits<uint32_t>::max(),
+                           std::format("Metal dispatch of {} threads in groups of {} exceeds the 32-bit grid position",
+                                       count, kThreadgroupWidth));
+            return MTLSizeMake(groups, 1, 1);
         }
 
         // Elementwise draws: every element is one Philox block keyed by the seed.
@@ -2624,7 +2626,7 @@ namespace lfs::core::internal {
         // Every thread of a threadgroup owns one of the 256 shared bins.
         context->dispatch(uses, {.pipeline = context->pipeline("histogram_u8"),
                                  .params = param_bytes(params),
-                                 .grid = MTLSizeMake(std::min<NSUInteger>(thread_groups(size).width, 4096), 1, 1),
+                                 .grid = MTLSizeMake(std::min<NSUInteger>((size + kThreadgroupWidth - 1) / kThreadgroupWidth, 4096), 1, 1),
                                  .group_size = MTLSizeMake(kThreadgroupWidth, 1, 1)});
     }
 
