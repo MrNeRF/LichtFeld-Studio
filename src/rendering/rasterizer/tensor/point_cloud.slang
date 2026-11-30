@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../../../core/include/core/gpu_address.slangh"
 
 // Point-cloud rendering shared by the Metal and Vulkan tensor backends. Native
 // points are expanded to pixel-sized camera-facing quads because tensor raster
@@ -87,7 +88,7 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if ((flags & 512u) != 0u && p.deleted[source] != 0u)
         return rejectedPoint();
 
-    float3 world = float3(p.positions[source * 3u], p.positions[source * 3u + 1u], p.positions[source * 3u + 2u]);
+    float3 world = loadFloat3(p.positions, source);
     if (POINT.counts.x != 0u) {
         int node = (flags & 16u) != 0u ? p.transformIndices[source] : 0;
         node = clamp(node, 0, int(POINT.counts.x) - 1);
@@ -143,7 +144,7 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     const float maxSize = float(POINT.counts.w);
     float diameter = clamp(2.0 * radiusPixels, 1.0, maxSize);
 
-    float3 color = saturate(float3(p.colors[source * 3u], p.colors[source * 3u + 1u], p.colors[source * 3u + 2u]));
+    float3 color = saturate(loadFloat3(p.colors, source));
     if (desaturate) {
         const float gray = dot(color, float3(0.299, 0.587, 0.114));
         color = lerp(color, float3(gray), 0.75);

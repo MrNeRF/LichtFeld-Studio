@@ -15,9 +15,4 @@ struct Parameters {
     uint padding;
 };
 
-uint sh_at(uint p, uint slot, uint slots) {
-    return (p / 32u) * (slots * 32u) + slot * 32u + (p % 32u);
-}
-float sh_dim(Ptr<float, Access.Read> sh, uint p, uint dim, uint slots) {
-    return sh[sh_at(p, dim / 4u, slots) * 4u + (dim % 4u)];
-}
+#include "export_kmeans_sh.slangh"

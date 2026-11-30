@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../../../core/include/core/gpu_address.slangh"
 
 static const float kPi = 3.14159265358979323846f;
 
@@ -74,18 +75,15 @@ float3 cap_covariance(float3 covariance, float opacity) {
     const float2 b = float2(a.y, -a.x);
     return float3(c1 * a.x * a.x + c2 * b.x * b.x, c1 * a.x * a.y + c2 * b.x * b.y, c1 * a.y * a.y + c2 * b.y * b.y);
 }
-float3 load3(Ptr<float, Access.Read> data, uint index) {
-    return float3(data[index * 3u], data[index * 3u + 1u], data[index * 3u + 2u]);
-}
 float3 load_half3(Ptr<float, Access.Read> data, uint index) {
-    const Ptr<half, Access.Read> h = (Ptr<half, Access.Read>)data;
-    return float3(float(h[index * 3u]), float(h[index * 3u + 1u]), float(h[index * 3u + 2u]));
+    const Ptr<half, Access.ReadWrite> row = rowAt<half>(uint64_t(data), index, 3);
+    return float3(float(row[0]), float(row[1]), float(row[2]));
 }
 float4 load_rotation(Ptr<float4, Access.Read> data, uint index, bool half_attributes) {
     if (!half_attributes)
-        return data[index];
-    const Ptr<half, Access.Read> h = (Ptr<half, Access.Read>)data;
-    return float4(float(h[index * 4u]), float(h[index * 4u + 1u]), float(h[index * 4u + 2u]), float(h[index * 4u + 3u]));
+        return elementAt(data, index)[0];
+    const Ptr<half, Access.ReadWrite> row = rowAt<half>(uint64_t(data), index, 4);
+    return float4(float(row[0]), float(row[1]), float(row[2]), float(row[3]));
 }
 // Queries deliberately use center geometry, including zero-opacity splats for
 // brush/rectangle/polygon, as in the shared editor's selection_mask contract.
@@ -103,7 +101,7 @@ bool project_query(uint id, SelectionParameters parameters, bool ring,
     model.c3 = float4(0, 0, 0, 1);
     if (parameters.scene.x != 0u)
         model = p.transforms[uint(clamp(object, 0, int(parameters.scene.x) - 1))];
-    const float3 mean = load3(p.means, id);
+    const float3 mean = loadFloat3(p.means, id);
     const Matrix4 matrix = mul44(parameters.world_to_camera, model);
     const float3 world = mul4(model, float4(mean, 1)).xyz;
     const float3 view = mul4(parameters.world_to_camera, float4(world, 1)).xyz;
@@ -119,7 +117,7 @@ bool project_query(uint id, SelectionParameters parameters, bool ring,
     if (!isfinite(norm2) || (!ring && norm2 <= 0))
         return false;
     q = norm2 > (ring ? 1e-8f : 0.f) ? q * rsqrt(norm2) : float4(1, 0, 0, 0);
-    const float3 raw = parameters.payload.x != 0u ? load_half3(p.scales, id) : load3(p.scales, id);
+    const float3 raw = parameters.payload.x != 0u ? load_half3(p.scales, id) : loadFloat3(p.scales, id);
     const float3 scale = exp(ring ? min(raw, float3(20.f)) : raw);
     if (!all(isfinite(scale)))
         return false;

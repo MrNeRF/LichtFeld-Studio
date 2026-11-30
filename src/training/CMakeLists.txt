@@ -8,7 +8,8 @@ target_link_libraries(lfs_geometry_camera PUBLIC lfs_core)
 set_target_properties(lfs_geometry_camera PROPERTIES POSITION_INDEPENDENT_CODE ON)
 lfs_add_gpu_program(lfs_geometry_camera geometry_camera_program SOURCE ops/geometry_camera.slang COMPUTE setup collect
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/gsplat_common.slangh"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh")
+            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
 
 add_library(lfs_roi_masks STATIC ops/roi_masks.cpp)
 target_include_directories(lfs_roi_masks PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -282,8 +283,10 @@ endif()
 # lfs_training - Training module with optimizer
 add_library(lfs_training STATIC ${TRAINING_NEW_SOURCES})
 target_link_libraries(lfs_training PRIVATE lfs_geometry_camera lfs_roi_masks)
-lfs_add_gpu_program(lfs_training ray_depth_program SOURCE ops/ray_depth.slang COMPUTE propose commit)
-lfs_add_gpu_program(lfs_training popspa_program SOURCE ops/popspa.slang COMPUTE fold split shifted proxy penalty effective_rank export_float64)
+lfs_add_gpu_program(lfs_training ray_depth_program SOURCE ops/ray_depth.slang COMPUTE propose commit
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
+lfs_add_gpu_program(lfs_training popspa_program SOURCE ops/popspa.slang COMPUTE fold split shifted proxy penalty effective_rank export_float64
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
 lfs_add_gpu_program(lfs_training calibration_program SOURCE ops/calibration.slang COMPUTE resample accumulate update clear_outside follow)
 # The blur-tolerant SSIM: one program per blur radius, so every tap loop has a fixed length.
 foreach(_blur_radius RANGE 1 5)

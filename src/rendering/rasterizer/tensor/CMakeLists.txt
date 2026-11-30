@@ -83,7 +83,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/splat_types.slang" "${CMAKE_CURRENT_SOURCE_DIR}/splat_overlay.slang"
     "${_rasterizer_dir}/slang/config.slang"
     "${_rasterizer_dir}/slang/portal_compact.inc"
-    "${_rasterizer_dir}/slang/display_color.inc")
+    "${_rasterizer_dir}/slang/display_color.inc"
+    "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
 
 lfs_add_gpu_program(lfs_tensor_rasterizer tensor_scene_texture_program SOURCE tensor_scene_texture.slang
     COMPUTE scene_texture_pack scene_texture_unpack)

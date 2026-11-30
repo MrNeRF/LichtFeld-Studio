@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#ifndef LFS_GPU_ADDRESS_SLANGH
+#define LFS_GPU_ADDRESS_SLANGH
+// 64-bit buffer addresses. Shaders form an element's or a row's byte address in 64-bit integer math, with a 64-bit
+// operand first in every product, and index only within the row from there: NVIDIA's Vulkan computes an access
+// chain's byte offset in 32 bits without VK_EXT_shader_64bit_indexing, whatever the index's type, so an element
+// indexed more than 4 GiB past its pointer is read and written at the wrong address. A per-Gaussian buffer of 3
+// floats passes 4 GiB at 357.9M rows, one of 4 floats at 268.4M, an fp32 SH store of degree 3 at 22.4M. The addresses
+// and the bytes are the ones the index gave, so every backend computes the same values.
+
+// Element `index` of an array of T.
+Ptr<T, Access.ReadWrite> elementAt<T>(uint64_t base, uint64_t index) {
+    return (Ptr<T, Access.ReadWrite>)(base + index * sizeof(T));
+}
+Ptr<T, A> elementAt<T, let A : Access>(Ptr<T, A> base, uint64_t index) {
+    return (Ptr<T, A>)(uint64_t(base) + index * sizeof(T));
+}
+
+// Row `row` of `width` Ts.
+Ptr<T, Access.ReadWrite> rowAt<T>(uint64_t base, uint64_t row, uint width) { return elementAt<T>(base, row * width); }
+Ptr<T, A> rowAt<T, let A : Access>(Ptr<T, A> base, uint64_t row, uint width) { return elementAt(base, row * width); }
+
+// Row `row` of three floats.
+float3 loadFloat3(uint64_t base, uint64_t row) {
+    const Ptr<float, Access.ReadWrite> values = rowAt<float>(base, row, 3);
+    return float3(values[0], values[1], values[2]);
+}
+float3 loadFloat3<let A : Access>(Ptr<float, A> base, uint64_t row) { return loadFloat3(uint64_t(base), row); }
+#endif

@@ -14,6 +14,7 @@
 #include "../slang/spark_alpha.inc"
 #include "splat_overlay.slang"
 #include "splat_types.slang"
+#include "../../../core/include/core/gpu_address.slangh"
 
 #ifndef LFS_BLEND_MODE
 #define LFS_BLEND_MODE 0
@@ -234,9 +235,9 @@ void tile_blend(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID) {
             bool active = source_lane < source_count;
             if (active) {
                 id = p.indices[batch + source_lane];
-                splat = p.splats[id];
+                splat = elementAt(p.splats, id)[0];
                 if (kRasterMode == 3u)
-                    g = p.gut[id];
+                    g = elementAt(p.gut, id)[0];
             }
             if (compact_candidates) {
                 // Integer support with a one-pixel rounding margin.
@@ -640,9 +641,9 @@ void tile_depth_compose(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThre
                 ProjectedSplat v = (ProjectedSplat)0;
                 GutSplat g = (GutSplat)0;
                 if (source < available)
-                    v = p.splats[id];
+                    v = elementAt(p.splats, id)[0];
                 if (kRasterMode == 3u && source < available)
-                    g = p.gut[id];
+                    g = elementAt(p.gut, id)[0];
                 const bool intersects = kRasterMode == 3u
                                             ? all(int2(v.bounds.xy) < int2(live_max) + 2) && all(int2(v.bounds.zw) > int2(live_min) - 1)
                                             : conic_intersects_pixels(v, live_min, live_max);

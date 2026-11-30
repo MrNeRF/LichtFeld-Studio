@@ -3,6 +3,7 @@
 // POPSpa per-row kernels for devices without FP64. Scores are unevaluated float
 // pairs hi + lo; the effective-rank terms are rearranged so that float keeps the
 // near-rank-one derivative the CUDA kernels get from double intermediates.
+#include "../../core/include/core/gpu_address.slangh"
 struct Parameters {
     Ptr<float2, Access.ReadWrite> scores;
     Ptr<float, Access.Read> a, b, c;
@@ -156,7 +157,9 @@ void effective_rank(uint3 id : SV_DispatchThreadID) {
     }
     float eps = p.epsilon;
     float log_eps = log(eps);
-    float raw[3] = { p.a[3 * i], p.a[3 * i + 1], p.a[3 * i + 2] };
+    const Ptr<float, Access.Read> scales = rowAt(p.a, i, 3);
+    const Ptr<float, Access.ReadWrite> gradient = rowAt(p.out0, i, 3);
+    float raw[3] = { scales[0], scales[1], scales[2] };
     uint minimum = 0;
     uint peak = 0;
     [unroll] for (uint d = 1; d < 3; ++d) {
@@ -210,6 +213,6 @@ void effective_rank(uint3 id : SV_DispatchThreadID) {
             bracket = -clamped[d] - indicator_d;
         }
         float thin = d == minimum ? p.thin_weight * scale_min : 0.0f;
-        p.out0[3 * i + d] = p.out0[3 * i + d] + (rank_factor * 2.0f * share[d] * bracket + thin) * p.inv_count;
+        gradient[d] = gradient[d] + (rank_factor * 2.0f * share[d] * bracket + thin) * p.inv_count;
     }
 }

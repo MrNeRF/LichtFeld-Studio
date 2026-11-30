@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 struct FastPush {
     uint64_t means, scales, rotations, opacities, sh0, sh, view, camera;
@@ -33,7 +34,7 @@ struct Projected {
     uint xmin, xmax, ymin, ymax, depthKey;
 };
 Projected projectedAt(FastPush p, uint work) {
-    return ((Ptr<Projected, Access.Read>)p.projected)[work];
+    return elementAt<Projected>(p.projected, work)[0];
 }
 // Closed pixel-center rectangle test, conservative at the contribution boundary.
 bool overlapsSubtile(Projected o, float2 origin) {
@@ -74,13 +75,15 @@ Projected broadcastProjected(Projected o, uint lane, bool depth, bool normal) {
     }
     return result;
 }
-float loadFloat(uint64_t a, uint i) { return ((Ptr<float, Access.Read>)a)[i]; }
-float3 load3(uint64_t a, uint i) { return float3(loadFloat(a, 3 * i), loadFloat(a, 3 * i + 1), loadFloat(a, 3 * i + 2)); }
-void storeFloat(uint64_t a, uint i, float v) { ((Ptr<float, Access.ReadWrite>)a)[i] = v; }
+float loadFloat(uint64_t a, uint i) { return elementAt<float>(a, i)[0]; }
+float3 load3(uint64_t a, uint i) { return loadFloat3(a, i); }
+float4 load4(uint64_t a, uint i) { return elementAt<float4>(a, i)[0]; }
+void storeFloat(uint64_t a, uint i, float v) { elementAt<float>(a, i)[0] = v; }
 void store3(uint64_t a, uint i, float3 v) {
-    storeFloat(a, 3 * i, v.x);
-    storeFloat(a, 3 * i + 1, v.y);
-    storeFloat(a, 3 * i + 2, v.z);
+    Ptr<float, Access.ReadWrite> o = rowAt<float>(a, i, 3);
+    o[0] = v.x;
+    o[1] = v.y;
+    o[2] = v.z;
 }
 uint loadUint(uint64_t a, uint i) { return ((Ptr<uint, Access.Read>)a)[i]; }
 void storeUint(uint64_t a, uint i, uint v) { ((Ptr<uint, Access.ReadWrite>)a)[i] = v; }

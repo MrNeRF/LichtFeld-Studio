@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../../../include/core/rad_packed_page.hpp"
 #include "../../../../include/core/rad_dequant_math.hpp"
+#include "../../../../include/core/gpu_address.slangh"
 using namespace lfs::core;
 using namespace lfs::core::radmath;
 static const uint LFS_LOCAL_SIZE_X = 256;
@@ -16,11 +17,11 @@ struct Sources {
     uint64_t means, sh0, shN, rotation, scaling, opacity, shBounds;
     uint offset, count, rest, halfSH, quantSH, padding;
 };
-uint word(uint64_t base, uint i) { return ((Ptr<uint, Access.Read>)base)[i]; }
-void put(uint64_t base, uint64_t i, uint value) { ((Ptr<uint, Access.ReadWrite>)base)[i] = value; }
-uint byteAt(uint64_t base, uint i) { return (word(base,i/4) >> ((i%4)*8)) & 255; }
-uint halfAt(uint64_t base, uint i) { return byteAt(base,i) | (byteAt(base,i+1)<<8); }
-float scalar(uint64_t base,uint i) { return asfloat(word(base,i)); }
+uint word(uint64_t base, uint64_t i) { return elementAt<uint>(base, i)[0]; }
+void put(uint64_t base, uint64_t i, uint value) { elementAt<uint>(base, i)[0] = value; }
+uint byteAt(uint64_t base, uint64_t i) { return (word(base,i/4) >> uint((i%4)*8)) & 255; }
+uint halfAt(uint64_t base, uint64_t i) { return byteAt(base,i) | (byteAt(base,i+1)<<8); }
+float scalar(uint64_t base,uint64_t i) { return asfloat(word(base,i)); }
 uint pair(float a,float b) { return floatToHalf(a) | (floatToHalf(b)<<16); }
 uint propIndex(RadPagePackedDesc d,uint kind) {
     for(uint p=0;p<d.property_count;++p) if(d.props[p].kind==kind) return p;
@@ -49,12 +50,13 @@ uint quantByte(float v,float m) { return uint(int(clamp(round(v/m*127.0),-127.0,
 uint64_t shIndex(Parameters p,uint i,uint s) {
     return ((uint64_t(p.page)*p.pageSplats+i)/32*p.slots+s)*32+i%32;
 }
+// The resident SH indices are 64-bit: as 32-bit indices they wrapped past 44.7M splats at SH degree 3.
 float residentSH(Sources s,uint i,uint c) {
     uint splat=s.offset+i;
-    uint index=((splat/32*((s.rest*3+3)/4)+c/4)*32+splat%32)*4+c%4;
+    uint64_t index=((uint64_t(splat/32)*((s.rest*3+3)/4)+c/4)*32+splat%32)*4+c%4;
     if(s.quantSH!=0) {
         float lo=scalar(s.shBounds,(splat/256)*2), hi=scalar(s.shBounds,(splat/256)*2+1);
-        uint cell=(splat/32)*(s.rest*3*32)+c*32+splat%32;
+        uint64_t cell=uint64_t(splat/32)*(s.rest*3*32)+c*32+splat%32;
         return lo+(hi-lo)*(float(halfAt(s.shN,cell*2))*(1.0/65535.0));
     }
     return s.halfSH!=0 ? halfToFloat(halfAt(s.shN,index*2)) : scalar(s.shN,index);

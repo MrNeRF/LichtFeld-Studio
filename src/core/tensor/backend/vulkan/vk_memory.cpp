@@ -7,6 +7,7 @@
 #include "core/assert.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/pieces.hpp"
 #include "vk_context.hpp"
 #if LFS_HAS_CUDA
 #include "vk_cuda_bridge.hpp"
@@ -822,17 +823,20 @@ namespace lfs::core::internal {
                                         ? std::min<size_t>(request.bytes, (16u - (source & 15u)) & 15u)
                                         : request.bytes;
                 const size_t bulk = (request.bytes - head) & ~size_t{15};
-                std::array<VkBufferCopy, 3> regions{};
-                uint32_t count = 0;
+                // Copies and fills go in pieces of kPieceBytes, each with its own offsets. Through MoltenVK a
+                // vkCmdCopyBuffer region past 4 GiB does not arrive whole: one of 2^32 + 1 bytes from an odd offset
+                // moved 1 byte, one of 2^34 + 4 bytes from a 4-byte offset moved 4 bytes, and a 16-byte-aligned one of
+                // 2^34 + 48 bytes arrived at its start but not from 2^34 - 8 KiB on. A 68.7 GB vkCmdFillBuffer is
+                // refused at vkEndCommandBuffer. The pieces cost other drivers nothing and keep the bulk of a copy
+                // 16-byte aligned and a fill 4-byte aligned.
                 size_t offset = 0;
                 for (const size_t bytes : {head, bulk, request.bytes - head - bulk}) {
-                    if (bytes != 0) {
-                        regions[count++] = VkBufferCopy{source + offset, destination + offset, bytes};
-                        offset += bytes;
-                    }
+                    for_each_piece(bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                        const VkBufferCopy region{source + offset + first, destination + offset + first, count};
+                        vkCmdCopyBuffer(command, buffer_for(request.src), buffer_for(request.dst), 1, &region);
+                    });
+                    offset += bytes;
                 }
-                vkCmdCopyBuffer(command, buffer_for(request.src),
-                                buffer_for(request.dst), count, regions.data());
             },
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, request.bytes);
         if (request.synchronous) {
@@ -866,12 +870,11 @@ namespace lfs::core::internal {
         const std::array writes{request.dst};
         const uint64_t value = context_.recorders().record(
             {}, writes, [&](const VkCommandBuffer command) {
-                if (aligned_bytes != 0) {
-                    const uint32_t pattern = static_cast<uint32_t>(request.value) *
-                                             0x01010101u;
-                    vkCmdFillBuffer(command, buffer_for(request.dst),
-                                    dst_offset + head_bytes, aligned_bytes, pattern);
-                }
+                // The aligned interior in pieces of kPieceBytes; one below that, as before.
+                const uint32_t pattern = static_cast<uint32_t>(request.value) * 0x01010101u;
+                for_each_piece(aligned_bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                    vkCmdFillBuffer(command, buffer_for(request.dst), dst_offset + head_bytes + first, count, pattern);
+                });
                 std::array<VkBufferCopy, 2> regions{};
                 uint32_t region_count = 0;
                 if (head_bytes != 0) {
@@ -1028,13 +1031,11 @@ namespace lfs::core::internal {
         const std::array writes{dst};
         const uint64_t value = context_.recorders().record(
             reads, writes, [&](const VkCommandBuffer command) {
-                const VkBufferCopy region{
-                    .srcOffset = offset_for(src),
-                    .dstOffset = offset_for(dst),
-                    .size = bytes,
-                };
-                vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst), 1,
-                                &region);
+                // In pieces of kPieceBytes; one below that, as before.
+                for_each_piece(bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                    const VkBufferCopy region{offset_for(src) + first, offset_for(dst) + first, count};
+                    vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst), 1, &region);
+                });
                 const VkMemoryBarrier2 host_read{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,

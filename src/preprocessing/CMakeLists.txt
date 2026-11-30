@@ -61,4 +61,5 @@ set_target_properties(lfs_preprocessing PROPERTIES
 
 lfs_add_gpu_program(lfs_preprocessing lens_views_program SOURCE lens_views.slang COMPUTE setup rays raysAt sampleFace projectFace blend
     DEPENDS "${CMAKE_SOURCE_DIR}/src/training/vulkan/shaders/gsplat_common.slangh"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh")
+            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")

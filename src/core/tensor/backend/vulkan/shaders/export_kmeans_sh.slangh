@@ -1,0 +1,6 @@
+#include "../../../../include/core/gpu_address.slangh"
+
+// Value `dim` of point `p` in the float4 SH store: blocks of 32 points, `slots` float4s per point.
+float sh_dim(uint64_t sh, uint p, uint dim, uint slots) {
+    return elementAt<float>(sh, (uint64_t(p / 32u) * (slots * 32u) + (dim / 4u) * 32u + p % 32u) * 4u + dim % 4u)[0];
+}

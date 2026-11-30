@@ -17,12 +17,7 @@ struct Parameters {
     uint haveLabels;
 };
 
-uint sh_at(uint p, uint slot, uint slots) {
-    return (p / 32u) * (slots * 32u) + slot * 32u + (p % 32u);
-}
-float sh_dim(Ptr<float, Access.Read> data, uint p, uint dim, uint slots) {
-    return data[sh_at(p, dim / 4u, slots) * 4u + (dim % 4u)];
-}
+#include "export_kmeans_sh.slangh"
 
 uint norm_bound(Ptr<float, Access.Read> norms, Ptr<int, Access.Read> order, uint k, float value, bool upper) {
     uint lo = 0, hi = k;
@@ -49,7 +44,6 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Paramete
     const uint warps = groups.x;
     const uint iters = warps == 0 ? 0u : (ntiles + warps - 1u) / warps;
     const uint tile0 = gid.x + warp;
-    Ptr<float, Access.Read> sh = (Ptr<float, Access.Read>)p.sh;
     Ptr<float, Access.ReadWrite> centroids = (Ptr<float, Access.ReadWrite>)p.centroids;
     Ptr<half, Access.ReadWrite> halfCentroids = (Ptr<half, Access.ReadWrite>)p.halfCentroids;
     Ptr<float, Access.Read> norms = (Ptr<float, Access.Read>)p.norms;
@@ -66,7 +60,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Paramete
             for (uint d = 0; d < 48u; ++d) {
                 half value = half(0);
                 if (active && point0 + lane < p.n && d < 45u)
-                    value = half(sh_dim(sh, uint(pointOrder[point0 + lane]), d, p.slots));
+                    value = half(sh_dim(p.sh, uint(pointOrder[point0 + lane]), d, p.slots));
                 packed[(warp * 16u + lane) * 48u + d] = value;
             }
         }
@@ -81,7 +75,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Paramete
             [ForceUnroll] for (uint d = 0; d < 45; ++d) vals[d] = 0;
             if (point0 + pointLane < p.n) {
                 [ForceUnroll] for (uint d = 0; d < 45; ++d) {
-                    const float v = sh_dim(sh, point, d, p.slots);
+                    const float v = sh_dim(p.sh, point, d, p.slots);
                     vals[d] = v;
                     pointNorm = fma(v, v, pointNorm);
                     if (!isfinite(v) || abs(v) > 65000.0) safe = 0;

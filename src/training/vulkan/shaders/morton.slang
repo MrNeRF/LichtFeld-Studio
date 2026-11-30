@@ -1,3 +1,4 @@
+#include "../../../core/include/core/gpu_address.slangh"
 [SpecializationConstant] const uint kPhase = 0;
 
 struct Parameters {
@@ -38,10 +39,9 @@ void main(uint3 id : SV_DispatchThreadID, uniform Parameters p) {
         destination[i] = int64_t(source[i]);
         return;
     }
-    Ptr<float, Access.Read> means = (Ptr<float, Access.Read>)p.means;
     Ptr<uint, Access.ReadWrite> codes = (Ptr<uint, Access.ReadWrite>)p.codes;
     Ptr<uint, Access.ReadWrite> indices = (Ptr<uint, Access.ReadWrite>)p.indices;
-    float3 q = (float3(means[i * 3], means[i * 3 + 1], means[i * 3 + 2]) - float3(p.centre_x, p.centre_y, p.centre_z)) *
+    float3 q = (loadFloat3(p.means, i) - float3(p.centre_x, p.centre_y, p.centre_z)) *
                p.inv_radius;
     const float r = sqrt(dot(q, q));
     if (r > 1.0)

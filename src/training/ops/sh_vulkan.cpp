@@ -4,6 +4,7 @@
 #include "lfs/training/ops/sh_vulkan.hpp"
 
 #include "core/assert.hpp"
+#include "core/pieces.hpp"
 #include "core/sh_layout.hpp"
 #include "core/tensor/backend/vulkan/vk_context.hpp"
 #include "core/tensor/backend/vulkan/vk_memory.hpp"
@@ -167,9 +168,9 @@ namespace lfs::training {
         void encode_q16(In swizzled, Out codes, Out bounds, const size_t primitives,
                         const uint32_t rest, const size_t code_offset, const size_t bounds_offset) {
             const auto src = ref(swizzled), dst = ref(codes), bnd = ref(bounds);
-            LFS_ASSERT_MSG(code_offset <= UINT32_MAX / sizeof(uint16_t) &&
-                               bounds_offset <= UINT32_MAX / sizeof(float),
-                           "Vulkan SH encode offset exceeds 32-bit byte indexing");
+            // The offsets are added to the 64-bit buffer addresses here, as on Metal and CUDA, and the shader
+            // indexes only these rows' cells from there, so they need no 32-bit limit; the row count does.
+            LFS_ASSERT_MSG(primitives <= UINT32_MAX, "Vulkan SH encode row count exceeds 32-bit indexing");
             StorageRef code_storage = dst;
             StorageRef bounds_storage = bnd;
             code_storage.byte_offset += code_offset * sizeof(uint16_t);
@@ -356,14 +357,19 @@ namespace lfs::training {
             launch(push, spec, reads, writes, groups(params.count * params.source_rest * 3));
         }
 
+        // The byte fill and copy (operations 10 and 11) count bytes in 32 bits and index from the addresses they are
+        // given, so a range goes in pieces of core::kPieceBytes, each from its own 64-bit address. That keeps the
+        // shader's index and its grid-stride step below 2^32, and every access within 4 GiB of its pointer, which
+        // NVIDIA's Vulkan needs without VK_EXT_shader_64bit_indexing.
         void fill_bytes(Out storage, const size_t byte_count, const uint8_t value) {
             if (byte_count == 0)
                 return;
             const auto dst = ref(storage);
-            Push push{0, vk::address(dst), 0, 0, 0, 0, 0,
-                      vk::checked_u32(byte_count, "SH byte fill exceeds 32-bit indexing"), value, 0, 0};
             const std::array writes{dst};
-            launch(push, {0, 1, 0, 0, 0, 0, 10}, std::span<const StorageRef>{}, writes, groups(byte_count));
+            core::for_each_piece(byte_count, core::kPieceBytes, [&](const size_t done, const size_t bytes) {
+                Push push{0, vk::address(dst) + done, 0, 0, 0, 0, 0, static_cast<uint32_t>(bytes), value, 0, 0};
+                launch(push, {0, 1, 0, 0, 0, 0, 10}, std::span<const StorageRef>{}, writes, groups(bytes));
+            });
         }
 
         Tensor concatenate_into_arena(const std::span<const Tensor> parts, char* data,
@@ -377,12 +383,14 @@ namespace lfs::training {
                                    part.device() == core::Device::GPU && part.dtype() == dtype,
                                "SH arena concatenate requires contiguous Vulkan parts of one dtype");
                 const auto src = ref(part);
-                Push push{vk::address(src), vk::address(dst), 0, 0, 0,
-                          0, 0, vk::checked_u32(part.bytes(), "SH arena copy exceeds 32-bit indexing"),
-                          0, vk::checked_u32(offset, "SH arena offset exceeds 32-bit indexing"), 0};
                 const std::array reads{src};
                 const std::array writes{dst};
-                launch(push, {0, 1, 0, 0, 0, 0, 11}, reads, writes, groups(part.bytes()));
+                // The part's place in the arena goes into the destination address, not the shader's 32-bit index.
+                core::for_each_piece(part.bytes(), core::kPieceBytes, [&](const size_t done, const size_t bytes) {
+                    Push push{vk::address(src) + done, vk::address(dst) + offset + done, 0, 0, 0,
+                              0, 0, static_cast<uint32_t>(bytes), 0, 0, 0};
+                    launch(push, {0, 1, 0, 0, 0, 0, 11}, reads, writes, groups(bytes));
+                });
                 offset += part.bytes();
             }
             LFS_ASSERT_MSG(offset == result.bytes(), "SH arena concatenate byte count mismatch");

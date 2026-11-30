@@ -2,6 +2,7 @@
 // Moment match for one kept row. Groups hold at most four members.
 // Float-float sums track the double host merge; stored channels are float32.
 #include "df64.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 24;
@@ -37,20 +38,22 @@ Df df_area(Df x, Df y, Df z) {
     return df_mul(K_4PI, df_pow(mean, K_INVP));
 }
 
-Df splat_mass(Ptr<float, Access.Read> scale, Ptr<float, Access.Read> opacity, uint i, float eps) {
+Df splat_mass(uint64_t scale, Ptr<float, Access.Read> opacity, uint i, float eps) {
     Df axes[3];
+    const Ptr<float, Access.ReadWrite> scale_i = rowAt<float>(scale, i, 3u);
     [ForceUnroll] for (uint a = 0; a < 3; ++a)
-        axes[a] = df_max(df_exp(df_from(scale[i * 3 + a])), df_from(1e-12));
+        axes[a] = df_max(df_exp(df_from(scale_i[a])), df_from(1e-12));
     const Df sig = df_sigmoid(opacity[i]);
     return df_add(df_mul(sig, df_area(axes[0], axes[1], axes[2])), df_from(eps));
 }
 
-void rotation(Ptr<float, Access.Read> rot, uint i, out Df r[9]) {
-    const Df invn = df_div(df_from(1), df_max(df_sqrt(df_add(df_add(df_mul(df_from(rot[i * 4]), df_from(rot[i * 4])), df_mul(df_from(rot[i * 4 + 1]), df_from(rot[i * 4 + 1]))), df_add(df_mul(df_from(rot[i * 4 + 2]), df_from(rot[i * 4 + 2])), df_mul(df_from(rot[i * 4 + 3]), df_from(rot[i * 4 + 3]))))), df_from(1e-12)));
-    const Df w = df_mul(df_from(rot[i * 4]), invn);
-    const Df x = df_mul(df_from(rot[i * 4 + 1]), invn);
-    const Df y = df_mul(df_from(rot[i * 4 + 2]), invn);
-    const Df z = df_mul(df_from(rot[i * 4 + 3]), invn);
+void rotation(uint64_t rotations, uint i, out Df r[9]) {
+    const Ptr<float, Access.ReadWrite> rot = rowAt<float>(rotations, i, 4u);
+    const Df invn = df_div(df_from(1), df_max(df_sqrt(df_add(df_add(df_mul(df_from(rot[0]), df_from(rot[0])), df_mul(df_from(rot[1]), df_from(rot[1]))), df_add(df_mul(df_from(rot[2]), df_from(rot[2])), df_mul(df_from(rot[3]), df_from(rot[3]))))), df_from(1e-12)));
+    const Df w = df_mul(df_from(rot[0]), invn);
+    const Df x = df_mul(df_from(rot[1]), invn);
+    const Df y = df_mul(df_from(rot[2]), invn);
+    const Df z = df_mul(df_from(rot[3]), invn);
     const Df two = df_from(2);
     r[0] = df_sub(df_from(1), df_mul(two, df_add(df_mul(y, y), df_mul(z, z))));
     r[1] = df_mul(two, df_sub(df_mul(x, y), df_mul(w, z)));
@@ -185,26 +188,27 @@ void decompose(inout Df a[9], out Df scales[3], out Df quaternion[4]) {
     quaternion[3] = df_mul(z, inv);
 }
 
-void copy_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<float, Access.Read> scale,
-              Ptr<float, Access.Read> opacity, Ptr<float, Access.Read> dc, Ptr<float, Access.Read> sh,
-              Ptr<float, Access.ReadWrite> opos, Ptr<float, Access.ReadWrite> orot, Ptr<float, Access.ReadWrite> oscale,
-              Ptr<float, Access.ReadWrite> oopacity, Ptr<float, Access.ReadWrite> odc, Ptr<float, Access.ReadWrite> osh,
+void copy_one(uint64_t pos, uint64_t rot, uint64_t scale,
+              Ptr<float, Access.Read> opacity, uint64_t dc, uint64_t sh,
+              uint64_t opos, uint64_t orot, uint64_t oscale,
+              Ptr<float, Access.ReadWrite> oopacity, uint64_t odc, uint64_t osh,
               uint rest, uint i, uint row) {
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-        opos[row * 3 + a] = pos[i * 3 + a];
-        oscale[row * 3 + a] = scale[i * 3 + a];
-        odc[row * 3 + a] = dc[i * 3 + a];
+        rowAt<float>(opos, row, 3u)[a] = rowAt<float>(pos, i, 3u)[a];
+        rowAt<float>(oscale, row, 3u)[a] = rowAt<float>(scale, i, 3u)[a];
+        rowAt<float>(odc, row, 3u)[a] = rowAt<float>(dc, i, 3u)[a];
     }
-    [ForceUnroll] for (uint a = 0; a < 4; ++a) orot[row * 4 + a] = rot[i * 4 + a];
+    [ForceUnroll] for (uint a = 0; a < 4; ++a) rowAt<float>(orot, row, 4u)[a] = rowAt<float>(rot, i, 4u)[a];
     oopacity[row] = opacity[i];
-    for (uint a = 0; a < rest * 3; ++a) osh[row * rest * 3 + a] = sh[i * rest * 3 + a];
+    const Ptr<float, Access.ReadWrite> from = rowAt<float>(sh, i, rest * 3), to = rowAt<float>(osh, row, rest * 3);
+    for (uint a = 0; a < rest * 3; ++a) to[a] = from[a];
 }
 
-void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<float, Access.Read> scale,
-               Ptr<float, Access.Read> opacity, Ptr<float, Access.Read> dc, Ptr<float, Access.Read> sh,
-               Ptr<uint, Access.Read> members, Ptr<float, Access.ReadWrite> opos, Ptr<float, Access.ReadWrite> orot,
-               Ptr<float, Access.ReadWrite> oscale, Ptr<float, Access.ReadWrite> oopacity, Ptr<float, Access.ReadWrite> odc,
-               Ptr<float, Access.ReadWrite> osh, uint rest, uint begin, uint count, uint row) {
+void merge_one(uint64_t pos, uint64_t rot, uint64_t scale,
+               Ptr<float, Access.Read> opacity, uint64_t dc, uint64_t sh,
+               Ptr<uint, Access.Read> members, uint64_t opos, uint64_t orot,
+               uint64_t oscale, Ptr<float, Access.ReadWrite> oopacity, uint64_t odc,
+               uint64_t osh, uint rest, uint begin, uint count, uint row) {
     Df weights[4];
     Df massSum = df_from(0);
     for (uint m = 0; m < count; ++m) {
@@ -217,7 +221,7 @@ void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<flo
         weights[m] = df_div(weights[m], massSum);
         const uint id = members[begin + m];
         [ForceUnroll] for (uint a = 0; a < 3; ++a)
-            mean[a] = df_add(mean[a], df_mul(weights[m], df_from(pos[id * 3 + a])));
+            mean[a] = df_add(mean[a], df_mul(weights[m], df_from(rowAt<float>(pos, id, 3u)[a])));
     }
     Df sig[9];
     for (uint a = 0; a < 9; ++a) sig[a] = df_from(0);
@@ -228,9 +232,9 @@ void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<flo
         Df variance[3];
         Df delta[3];
         [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-            const Df sc = df_max(df_exp(df_from(scale[id * 3 + a])), df_from(1e-12));
+            const Df sc = df_max(df_exp(df_from(rowAt<float>(scale, id, 3u)[a])), df_from(1e-12));
             variance[a] = df_mul(sc, sc);
-            delta[a] = df_sub(df_from(pos[id * 3 + a]), mean[a]);
+            delta[a] = df_sub(df_from(rowAt<float>(pos, id, 3u)[a]), mean[a]);
         }
         Df si[9];
         covariance(r, variance, si);
@@ -247,10 +251,10 @@ void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<flo
     Df quat[4];
     decompose(sig, scales, quat);
     [ForceUnroll] for (uint a = 0; a < 3; ++a) {
-        opos[row * 3 + a] = df_store(mean[a]);
-        oscale[row * 3 + a] = df_store(df_log(scales[a]));
+        rowAt<float>(opos, row, 3u)[a] = df_store(mean[a]);
+        rowAt<float>(oscale, row, 3u)[a] = df_store(df_log(scales[a]));
     }
-    [ForceUnroll] for (uint a = 0; a < 4; ++a) orot[row * 4 + a] = df_store(quat[a]);
+    [ForceUnroll] for (uint a = 0; a < 4; ++a) rowAt<float>(orot, row, 4u)[a] = df_store(quat[a]);
     const Df area = df_max(df_area(scales[0], scales[1], scales[2]), df_from(1e-30));
     Df alpha = df_div(massSum, area);
     // The reference clamps in double; both bounds need float-float constants.
@@ -262,11 +266,11 @@ void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<flo
         Df acc = df_from(0);
         for (uint m = 0; m < count; ++m) {
             const uint id = members[begin + m];
-            const float value = c < 3 ? dc[id * 3 + c] : sh[id * rest * 3 + c - 3];
+            const float value = c < 3 ? rowAt<float>(dc, id, 3u)[c] : rowAt<float>(sh, id, rest * 3)[c - 3];
             acc = df_add(acc, df_mul(weights[m], df_from(value)));
         }
-        if (c < 3) odc[row * 3 + c] = df_store(acc);
-        else osh[row * rest * 3 + c - 3] = df_store(acc);
+        if (c < 3) rowAt<float>(odc, row, 3u)[c] = df_store(acc);
+        else rowAt<float>(osh, row, rest * 3)[c - 3] = df_store(acc);
     }
 }
 
@@ -274,23 +278,23 @@ void merge_one(Ptr<float, Access.Read> pos, Ptr<float, Access.Read> rot, Ptr<flo
 void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Parameters p LFS_PHASE_ARGUMENT) {
     const uint3 groups = dispatchGroups();
     Ptr<uint64_t, Access.Read> table = (Ptr<uint64_t, Access.Read>)p.table;
-    Ptr<float, Access.Read> pos = (Ptr<float, Access.Read>)table[0];
-    Ptr<float, Access.Read> rot = (Ptr<float, Access.Read>)table[1];
-    Ptr<float, Access.Read> scale = (Ptr<float, Access.Read>)table[2];
+    const uint64_t pos = table[0];
+    const uint64_t rot = table[1];
+    const uint64_t scale = table[2];
     Ptr<float, Access.Read> opacity = (Ptr<float, Access.Read>)table[3];
-    Ptr<float, Access.Read> dc = (Ptr<float, Access.Read>)table[4];
-    Ptr<float, Access.Read> sh = (Ptr<float, Access.Read>)table[5];
+    const uint64_t dc = table[4];
+    const uint64_t sh = table[5];
     Ptr<int, Access.Read> member = (Ptr<int, Access.Read>)table[6];
     Ptr<uint, Access.Read> minimum = (Ptr<uint, Access.Read>)table[7];
     Ptr<uint, Access.Read> members = (Ptr<uint, Access.Read>)table[8];
     Ptr<uint, Access.Read> offsets = (Ptr<uint, Access.Read>)table[9];
     Ptr<uint, Access.Read> rows = (Ptr<uint, Access.Read>)table[10];
-    Ptr<float, Access.ReadWrite> opos = (Ptr<float, Access.ReadWrite>)table[11];
-    Ptr<float, Access.ReadWrite> orot = (Ptr<float, Access.ReadWrite>)table[12];
-    Ptr<float, Access.ReadWrite> oscale = (Ptr<float, Access.ReadWrite>)table[13];
+    const uint64_t opos = table[11];
+    const uint64_t orot = table[12];
+    const uint64_t oscale = table[13];
     Ptr<float, Access.ReadWrite> oopacity = (Ptr<float, Access.ReadWrite>)table[14];
-    Ptr<float, Access.ReadWrite> odc = (Ptr<float, Access.ReadWrite>)table[15];
-    Ptr<float, Access.ReadWrite> osh = (Ptr<float, Access.ReadWrite>)table[16];
+    const uint64_t odc = table[15];
+    const uint64_t osh = table[16];
     for (uint i = gid.x * 256u + tid.x; i < p.n; i += groups.x * 256u) {
         const int g = member[i];
         if (g < 0) {

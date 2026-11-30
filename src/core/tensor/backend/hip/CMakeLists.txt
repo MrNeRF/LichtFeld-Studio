@@ -70,7 +70,8 @@ function(lfs_hip_shader name source)
             -entry "${name}" -stage compute -target cuda -fp-mode precise -line-directive-mode none
             "-DLFS_KERNEL_ENTRY=${name}" ${ARGN} -o "${_output}"
         DEPENDS "${_shader_source}/${source}.slang" ${_shader_headers}
-            "${_point_source}/include/core/rounded_math.slangh" "${LFS_HIP_CORE_SLANGC}"
+            "${_point_source}/include/core/rounded_math.slangh" "${_point_source}/include/core/gpu_address.slangh"
+            "${LFS_HIP_CORE_SLANGC}"
         VERBATIM)
     set(_extended_outputs ${_extended_outputs} "${_output}" PARENT_SCOPE)
 endfunction()

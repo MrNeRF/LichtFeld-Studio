@@ -1,4 +1,5 @@
 #include "native_entry.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 64;
 
@@ -39,13 +40,12 @@ groupshared float red[256 * 6];
 [numthreads(256, 1, 1)]
 void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Parameters p LFS_PHASE_ARGUMENT) {
     const uint3 groups = dispatchGroups();
-    Ptr<float, Access.Read> pos = (Ptr<float, Access.Read>)p.positions;
     if (kPhase == 0) {
         const float inf = asfloat(0x7f800000u);
         float3 lo = float3(inf, inf, inf);
         float3 hi = float3(-inf, -inf, -inf);
         for (uint i = gid.x * 256u + tid.x; i < p.n; i += groups.x * 256u) {
-            const float3 v = float3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+            const float3 v = loadFloat3(p.positions, i);
             lo = min(lo, v);
             hi = max(hi, v);
         }
@@ -96,10 +96,11 @@ void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
         const float axisMax = float((1u << 21) - 1u);
         for (uint i = gid.x * 256u + tid.x; i < p.n; i += groups.x * 256u) {
             uint64_t code = 0;
+            const float3 v = loadFloat3(p.positions, i);
             [ForceUnroll] for (uint a = 0; a < 3; ++a) {
                 const float low = a == 0 ? p.minX : a == 1 ? p.minY : p.minZ;
                 const float mul = a == 0 ? p.mulX : a == 1 ? p.mulY : p.mulZ;
-                const float nrm = (pos[i * 3 + a] - low) * mul;
+                const float nrm = (v[a] - low) * mul;
                 const uint q = nrm <= 0 ? 0u : nrm >= axisMax ? uint(axisMax) : uint(nrm);
                 code |= spread(q) << a;
             }

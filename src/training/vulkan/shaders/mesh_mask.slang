@@ -4,6 +4,7 @@
 // Mesh coverage for evaluation masks, ported from training/kernels/mesh_mask.cu. Operation 0
 // prepares every face and rasterizes small ones; operation 1 drains the queue of large faces
 // with one workgroup per face.
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/distortion_model.slangh"
 
 [SpecializationConstant] const uint operation = 0;
@@ -279,10 +280,9 @@ void main(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex, uniform Paramet
     uint3 groups = spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };
     const Camera c = loadCamera(p.camera);
     if (operation == 2) {
-        Ptr<float, Access.Read> means = (Ptr<float, Access.Read>)p.vertices;
         const int radius = p.padding;
         for (uint i = groupId.x * THREADS + lane; i < uint(p.vertexCount); i += groups.x * THREADS) {
-            const float3 view = transformPoint(c, float3(means[3*i], means[3*i+1], means[3*i+2]));
+            const float3 view = transformPoint(c, loadFloat3(p.vertices, i));
             if (!(view.z > 1.0e-6f)) continue;
             float nx = view.x / view.z, ny = view.y / view.z;
             if (c.distorted) {

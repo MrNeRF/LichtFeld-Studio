@@ -1,3 +1,5 @@
+#include "../../../../include/core/gpu_address.slangh"
+
 static const uint LFS_LOCAL_SIZE_X = 256;
 static const uint LFS_PUSH_CONSTANT_SIZE = 160;
 
@@ -60,11 +62,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uniform FillParameters p
     {
         const uint64_t offset = logicalOffset(index, parameters);
         if (kDType == 0 || kDType == 2 || kDType == 6)
-            ((Ptr<uint, Access.ReadWrite>)parameters.outputAddress)[offset] = uint(parameters.pattern);
+            elementAt<uint>(parameters.outputAddress, offset)[0] = uint(parameters.pattern);
         else if (kDType == 1)
-            ((Ptr<uint16_t, Access.ReadWrite>)parameters.outputAddress)[offset] = uint16_t(parameters.pattern);
+            elementAt<uint16_t>(parameters.outputAddress, offset)[0] = uint16_t(parameters.pattern);
         else if (kDType == 3)
-            ((Ptr<uint64_t, Access.ReadWrite>)parameters.outputAddress)[offset] = parameters.pattern;
+            elementAt<uint64_t>(parameters.outputAddress, offset)[0] = parameters.pattern;
         else
             storeByte(parameters.outputAddress, offset, uint(parameters.pattern));
     }

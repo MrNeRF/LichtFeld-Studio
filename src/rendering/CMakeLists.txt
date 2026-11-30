@@ -35,7 +35,8 @@ endif()
 
 add_library(lfs_rendering_tensor STATIC ${RENDERING_TENSOR_SOURCES})
 lfs_add_gpu_program(lfs_rendering_tensor mesh2splat_program SOURCE mesh2splat.slang
-    VERTEX mesh2splatVertex FRAGMENT mesh2splatFragment)
+    VERTEX mesh2splatVertex FRAGMENT mesh2splatFragment
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
 
 target_link_libraries(lfs_rendering_tensor
         PUBLIC

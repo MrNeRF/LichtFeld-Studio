@@ -3,6 +3,7 @@
 
 // Gsplat camera and unscented projection math. Matrices store columns as rows
 // so indexed quaternion derivatives agree with the CUDA implementation.
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 static const uint kGsplatTile = 16u;
 static const uint kGsplatBatch = 64u;
@@ -454,11 +455,12 @@ void gsplat_camera_setup(GsplatSetupParams p) {
 // Gaussian math (Utils.cuh)
 
 static float3 gsplat_load3(Ptr<float, Access.ReadWrite> p, const uint i) {
-    return float3(p[i * 3u], p[i * 3u + 1u], p[i * 3u + 2u]);
+    return loadFloat3(p, i);
 }
 
 static float4 gsplat_load4(Ptr<float, Access.ReadWrite> p, const uint i) {
-    return float4(p[i * 4u], p[i * 4u + 1u], p[i * 4u + 2u], p[i * 4u + 3u]);
+    const Ptr<float, Access.ReadWrite> r = rowAt(p, i, 4u);
+    return float4(r[0], r[1], r[2], r[3]);
 }
 
 static float gsplat_sigmoid(const float raw) {
@@ -576,12 +578,6 @@ static void gsplat_sh_basis(const float3 dir, const uint degree, out float b[16]
     b[13] = fTmp0C * x;
     b[14] = fTmp1B * fC1;
     b[15] = -0.5900435899266435f * fC2;
-}
-
-// Float index of SH-rest value (coeff, channel) in swizzled float storage.
-static uint64_t gsplat_sh_float_index(const uint g, const uint coeff, const uint channel, const uint layout_rest) {
-    const uint offset = coeff * 3u + channel;
-    return shOffset(g, offset, layout_rest, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -747,13 +743,14 @@ void gsplat_project(GsplatProjectParams p, uint g) {
     float basis[16];
     gsplat_sh_basis(mean - cam.origin, p.degree, basis);
     const uint bases = (p.degree + 1u) * (p.degree + 1u);
+    const Ptr<float, Access.ReadWrite> sh0_row = rowAt(p.sh0, g, 3u), color_row = rowAt(p.colors, g, 3u);
     for (uint c = 0; c < 3u; ++c) {
-        float color = basis[0] * p.sh0[g * 3u + c];
+        float color = basis[0] * sh0_row[c];
         for (uint k = 1; k < bases; ++k) {
             color += basis[k] * shReadCell(p.sh_rest, p.sh_bounds, p.sh_format,
                                            p.layout_rest, p.count, g, (k - 1u) * 3u + c);
         }
-        p.colors[g * 3u + c] = color + 0.5f;
+        color_row[c] = color + 0.5f;
     }
 }
 

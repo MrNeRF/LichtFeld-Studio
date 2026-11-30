@@ -9,6 +9,8 @@
 // the per-triangle values the geometry shader emitted; every vertex of a
 // triangle computes them from the same inputs, so the flat outputs agree.
 
+#include "../core/include/core/gpu_address.slangh"
+
 struct Parameters {
     Ptr<float, Access.Read> vertices; // PerVertexData, 21 floats per vertex
     Ptr<float4, Access.ReadWrite> gaussians; // GaussianVertex, 6 float4 each
@@ -42,7 +44,7 @@ struct VertexOutput {
 };
 
 float vertexAttribute(uint index, uint component) {
-    return p.vertices[index * 21u + component];
+    return rowAt(p.vertices, index, 21u)[component];
 }
 
 float3 vertexPosition(uint index) {
@@ -254,12 +256,12 @@ float4 mesh2splatFragment(VertexOutput input) : SV_Target {
     float3 albedo = (outColor * p.materialFactor).rgb;
     float3 color = pow(clamp(albedo, 0.0, 1.0), float3(1.0 / 2.2));
 
-    uint at = index * 6u;
-    p.gaussians[at] = float4(input.position, 1.0);
-    p.gaussians[at + 1u] = float4(color, outColor.a);
-    p.gaussians[at + 2u] = float4(input.scale, 0.0);
-    p.gaussians[at + 3u] = float4(outNormal, 0.0);
-    p.gaussians[at + 4u] = input.quaternion;
-    p.gaussians[at + 5u] = float4(metallic, roughness, 0.0, 1.0);
+    const Ptr<float4, Access.ReadWrite> splat = rowAt(p.gaussians, index, 6u);
+    splat[0] = float4(input.position, 1.0);
+    splat[1] = float4(color, outColor.a);
+    splat[2] = float4(input.scale, 0.0);
+    splat[3] = float4(outNormal, 0.0);
+    splat[4] = input.quaternion;
+    splat[5] = float4(metallic, roughness, 0.0, 1.0);
     return float4(0.0);
 }
