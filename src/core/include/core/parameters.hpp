@@ -693,6 +693,7 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
             [[nodiscard]] std::string validate() const;
         };
 
