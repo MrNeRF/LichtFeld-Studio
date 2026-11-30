@@ -189,6 +189,8 @@ namespace lfs::training {
         constexpr uint32_t CALIBRATION_CORRECTION_TAG = 0x4C464343; // "LFCC"
         // The sky background follows the calibration correction field in the same framing: tag, byte length, state.
         constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
+        // Strategy state newer than its section follows in the same framing (IStrategy::has_trailing_state).
+        constexpr uint32_t STRATEGY_STATE_TAG = 0x4C465347; // "LFSG"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -257,6 +259,19 @@ namespace lfs::training {
             if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
                 throw std::runtime_error("block length does not match its tensor");
             return field;
+        }
+
+        // The strategy reads from the block alone; bytes it does not know (a later version's fields) are left over.
+        void read_strategy_state_block(std::istream& file, const uint64_t file_size, IStrategy& strategy) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "strategy state length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "strategy state");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            strategy.deserialize_trailing_state(block);
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
@@ -693,6 +708,10 @@ namespace lfs::training {
                            skybox->step_count() > 0)) {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });
+            }
+            if (strategy.has_trailing_state()) {
+                write_trailing_block(destination, STRATEGY_STATE_TAG,
+                                     [&](std::ostream& os) { strategy.serialize_trailing_state(os); });
             }
             const auto end_pos = destination.tellp();
             if (!destination ||
@@ -1143,6 +1162,15 @@ namespace lfs::training {
                 } catch (const std::exception& error) {
                     LOG_WARN("Sky background checkpoint block is damaged ({}); starting from a grey sky", error.what());
                     loaded_skybox.reset();
+                }
+            }
+
+            // Strategy state newer than its section also only continues a fit: a damaged block restarts it.
+            if (seek_trailing_block(file, header, file_size, STRATEGY_STATE_TAG)) {
+                try {
+                    read_strategy_state_block(file, file_size, *loaded_strategy);
+                } catch (const std::exception& error) {
+                    LOG_WARN("Strategy checkpoint block is damaged ({}); that state starts over", error.what());
                 }
             }
 

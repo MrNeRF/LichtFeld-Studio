@@ -3436,7 +3436,7 @@ TEST(MRNFStrategyTest, CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSol
         stream, 1500, strategy, params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &skybox);
     ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
 
-    // Appearance fast-skip cursor and fast skybox peek accept MRNF v4 checkpoints even under SolidColor.
+    // Appearance fast-skip cursor and fast skybox peek read the checkpoint even under SolidColor.
     stream.clear();
     stream.seekg(0);
     ASSERT_TRUE(load_checkpoint_appearance(stream, saved->bytes));
@@ -3479,6 +3479,49 @@ TEST(MRNFStrategyTest, CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSol
     std::memcpy(oversized.data() + trail + sizeof(uint32_t), &bogus_len, sizeof(bogus_len));
     std::istringstream bad_stream(oversized, std::ios::binary);
     EXPECT_FALSE(load_checkpoint_skybox(bad_stream, oversized.size(), *header).has_value());
+}
+
+// Builds that predate the peak rows read MRNF sections up to version 3, and their appearance reader walks the
+// section to reach the grid. The peak rows go in the trailing strategy block; version 4 sections still load.
+TEST(MRNFStrategyTest, CheckpointSectionStaysReadableByOlderBuilds) {
+    constexpr int n = 8;
+    auto splat = create_mrnf_test_splat_data(n, 0);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 3000;
+    opt.max_cap = 32;
+
+    MRNF strategy(splat);
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+    const std::vector<float> peaks = {0.10f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f};
+    const std::vector<float> renders = {1.0f, 5.0f, 12.0f, 35.0f, 40.0f, 60.0f, 0.0f, 100.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(peaks, {size_t{n}}, Device::CUDA));
+    strategy._renders.copy_(Tensor::from_vector(renders, {size_t{n}}, Device::CUDA));
+    strategy._retire_first_iter = 1200;
+
+    std::stringstream section(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize(section);
+    std::string bytes = section.str();
+    uint32_t version = 0;
+    std::memcpy(&version, bytes.data() + sizeof(uint32_t), sizeof(version));
+    EXPECT_EQ(version, 3u);
+
+    // A version 4 section ends with the trailing state's fields (without its version).
+    std::stringstream trailing(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(trailing);
+    bytes += trailing.str().substr(sizeof(uint32_t));
+    const uint32_t legacy_version = 4;
+    std::memcpy(bytes.data() + sizeof(uint32_t), &legacy_version, sizeof(legacy_version));
+
+    auto restored_splat = create_mrnf_test_splat_data(n, 0);
+    MRNF restored(restored_splat);
+    restored.initialize(opt);
+    std::istringstream legacy(bytes, std::ios::binary);
+    restored.deserialize(legacy);
+    EXPECT_EQ(legacy.peek(), std::char_traits<char>::eof());
+    EXPECT_EQ(restored._retire_first_iter, 1200);
+    EXPECT_EQ(restored._blend_peak.cpu().to_vector(), peaks);
+    EXPECT_EQ(restored._renders.cpu().to_vector(), renders);
 }
 
 TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls) {

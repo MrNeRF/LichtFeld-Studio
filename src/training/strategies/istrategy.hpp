@@ -65,6 +65,12 @@ namespace lfs::training {
         // Serialization for checkpoints
         virtual void serialize(std::ostream& os) const = 0;
         virtual void deserialize(std::istream& is) = 0;
+        // State added after a strategy's section layout shipped. Checkpoints keep it in a block after the
+        // parameter JSON, which older builds never read, so they still load the section. It is read after
+        // deserialize(); a reader that throws must leave the state as deserialize() set it.
+        [[nodiscard]] virtual bool has_trailing_state() const { return false; }
+        virtual void serialize_trailing_state(std::ostream& /*os*/) const {}
+        virtual void deserialize_trailing_state(std::istream& /*is*/) {}
 
         // Strategy type identifier for checkpoint compatibility
         virtual const char* strategy_type() const = 0;

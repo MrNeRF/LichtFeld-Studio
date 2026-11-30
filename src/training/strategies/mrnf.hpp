@@ -64,6 +64,7 @@ class MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
 class MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
 class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
 class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
@@ -114,6 +115,9 @@ namespace lfs::training {
 
         void serialize(std::ostream& os) const override;
         void deserialize(std::istream& is) override;
+        [[nodiscard]] bool has_trailing_state() const override { return true; }
+        void serialize_trailing_state(std::ostream& os) const override;
+        void deserialize_trailing_state(std::istream& is) override;
         bool has_checkpoint_runtime_state() const noexcept override { return static_cast<bool>(_optimizer); }
         bool can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept override;
         void adopt_checkpoint_state(IStrategy& loaded) noexcept override;
@@ -183,6 +187,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
         friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+        friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
@@ -214,6 +219,9 @@ namespace lfs::training {
         [[nodiscard]] bool peak_rows_on() const;
         // Sizes the peak rows to the model (new rows zero), or drops them without peak rows.
         void ensure_peak_rows();
+        // The retire start and the peak rows: version 4 sections end with them, the trailing state holds them since.
+        void write_peak_state(std::ostream& os) const;
+        void read_peak_state(std::istream& is);
         void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
