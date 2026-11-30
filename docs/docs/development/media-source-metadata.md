@@ -1252,7 +1252,7 @@ records are retained in the raw observation without interpreting their contents.
 A separate 128 MiB retained-decoded-data budget bounds expansion; adjust it with
 `--gpmf-max-decoded-bytes N`, Python's `decoded_byte_limit`, or the native argument.
 
-### Insta360 compact IMU observations
+### Insta360 IMU observations
 
 Read the accelerometer and gyroscope samples from a supported v3 INSV trailer:
 
@@ -1261,10 +1261,14 @@ Read the accelerometer and gyroscope samples from a supported v3 INSV trailer:
 In Python, call `media.MediaIngest.probe(path, insta360_imu=True).to_json()`.
 Native callers request `ProbeDepth::Headers` and set
 `ProbeOptions::collect_insta360_imu`. The result contains an `insta360_imu`
-array with `device_tick`, `acceleration_counts` and `angular_velocity_counts`.
-The counts are centered at the wire midpoint, in recorded axis order. The tick
-belongs to the device clock. This API leaves calibration and alignment with
-video presentation timestamps to the caller.
+array. Compact records have `device_tick`, `acceleration_counts` and
+`angular_velocity_counts`, with counts centered at the wire midpoint. The
+56-byte records observed on ONE X2 have `device_tick`, `acceleration_g` and
+`angular_velocity_rad_s`; the vectors retain their recorded floating-point
+values and axis order. In C++, these formats populate `insta360_imu` and
+`insta360_scaled_imu`, respectively. Ticks belong to the device clock.
+Calibration and alignment with video presentation timestamps are left to
+the caller.
 
 The same open input supplies the container headers and the trailer record.
 This path reads the declared compact 20-byte sample layout in sequential

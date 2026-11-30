@@ -17,7 +17,7 @@ namespace lfs::media::detail {
     [[nodiscard]] Result<TimedMetadataObservation> collectTimedMetadata(AVFormatContext*, int, const TimedMetadataLimits&);
 
     // Reads the trailer from the same input, after all other probe reads.
-    [[nodiscard]] Result<std::vector<Insta360ImuSample>> collectInsta360Imu(AVFormatContext*);
+    [[nodiscard]] std::optional<Error> collectInsta360Imu(AVFormatContext*, MediaDescription&);
 
     // Copies only demuxer-exposed static metadata, without reads or mutations.
     LFS_MEDIA_API void collectContextMetadata(const AVFormatContext*, MediaDescription&, const ContainerMetadataLimits& = {});

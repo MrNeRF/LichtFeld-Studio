@@ -133,6 +133,12 @@ namespace lfs::media {
         std::array<std::int32_t, 3> angular_velocity_counts{};
     };
 
+    struct Insta360ScaledImuSample {
+        std::uint64_t device_tick{};
+        std::array<double, 3> acceleration_g{};
+        std::array<double, 3> angular_velocity_rad_s{};
+    };
+
     struct MediaDescription {
         std::string container;
         // FFmpeg may derive properties during packet probing; this is not a CFR guarantee.
@@ -147,6 +153,7 @@ namespace lfs::media {
         // Present only after an explicit complete packet scan of one data/subtitle track.
         std::optional<TimedMetadataObservation> timed_metadata;
         std::optional<std::vector<Insta360ImuSample>> insta360_imu;
+        std::optional<std::vector<Insta360ScaledImuSample>> insta360_scaled_imu;
     };
     enum class ProbeDepth { Headers,
                             StreamInfo };
