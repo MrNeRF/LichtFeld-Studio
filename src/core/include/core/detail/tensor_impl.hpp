@@ -2103,6 +2103,9 @@ namespace lfs::core {
          * - values: Sorted values (same dtype as input)
          * - indices: Int64 tensor containing the indices that would sort the input
          *
+         * The sort is stable on every backend: equal values keep their input order. -0 equals +0, and
+         * NaNs equal each other and come after every number (before every number when descending).
+         *
          * Example:
          *   auto t = Tensor::from_vector({3.0f, 1.0f, 2.0f}, {3}, Device::CPU);
          *   auto sorted = t.sort(0, false);
