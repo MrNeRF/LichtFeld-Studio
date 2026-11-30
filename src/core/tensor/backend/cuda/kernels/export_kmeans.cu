@@ -5,6 +5,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/sh_value_codec.cuh"
 #include "core/tensor.hpp"
 #include <algorithm>
 #include <cmath>
@@ -153,17 +154,7 @@ namespace lfs::core::export_cuda {
             return data.gpu().contiguous();
         }
 
-        // Float4 slot index. 64-bit: with 12 slots (SH degree 3) a 32-bit index wraps past 357.9M points.
-        // The block's start is 64-bit and the offset inside it (below 384) stays 32-bit.
-        __device__ __forceinline__ std::uint64_t shAt_device(
-            std::uint32_t p,
-            std::uint32_t k,
-            std::uint32_t slots_per_primitive) {
-            const std::uint32_t block = p / lfs::core::kShReorderSize;
-            const std::uint32_t lane = p % lfs::core::kShReorderSize;
-            return static_cast<std::uint64_t>(block) * (slots_per_primitive * lfs::core::kShReorderSize) +
-                   (k * lfs::core::kShReorderSize + lane);
-        }
+        using lfs::core::sh_value::shAtF4;
 
         __device__ __forceinline__ float float4_component(const float4 v, const std::uint32_t component) {
             switch (component) {
@@ -186,7 +177,7 @@ namespace lfs::core::export_cuda {
             constexpr std::uint32_t slots_per_primitive = (N_DIMS + 3u) / 4u;
             const std::uint32_t slot = dim / 4u;
             const std::uint32_t component = dim % 4u;
-            return float4_component(shN[shAt_device(primitive_idx, slot, slots_per_primitive)], component);
+            return float4_component(shN[shAtF4(primitive_idx, slot, slots_per_primitive)], component);
         }
 
         template <int N_DIMS>
@@ -436,7 +427,7 @@ namespace lfs::core::export_cuda {
             if (row < np) {
                 float v = 0;
                 if (row < static_cast<size_t>(n) && d < 45) {
-                    const auto slot = sh[shAt_device(static_cast<std::uint32_t>(row), d / 4, 12)];
+                    const auto slot = sh[shAtF4(static_cast<std::uint32_t>(row), d / 4, 12)];
                     v = reinterpret_cast<const float*>(&slot)[d % 4];
                 }
                 points[i] = __float2half_rn(v);
@@ -465,7 +456,7 @@ namespace lfs::core::export_cuda {
                 const int p = i / D, d = i % D;
                 float v = 0;
                 if (start + p < n && d < 45) {
-                    const auto slot = shN[shAt_device(start + p, d / 4, 12)];
+                    const auto slot = shN[shAtF4(start + p, d / 4, 12)];
                     v = reinterpret_cast<const float*>(&slot)[d % 4];
                 }
                 points[p][d] = v;
@@ -584,8 +575,8 @@ namespace lfs::core::export_cuda {
                 const int slot = i % point_slots_count;
                 const int global_point = point_start + point;
                 const float4 values = global_point < n_points
-                                          ? shN[shAt_device(static_cast<std::uint32_t>(global_point),
-                                                            static_cast<std::uint32_t>(slot), point_slots_count)]
+                                          ? shN[shAtF4(static_cast<std::uint32_t>(global_point),
+                                                       static_cast<std::uint32_t>(slot), point_slots_count)]
                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 shared_points[point][slot * 4 + 0] = values.x;
                 shared_points[point][slot * 4 + 1] = values.y;
@@ -719,7 +710,7 @@ namespace lfs::core::export_cuda {
             float4 point_slots[point_slots_count];
 #pragma unroll
             for (int slot = 0; slot < point_slots_count; ++slot) {
-                point_slots[slot] = shN[shAt_device(
+                point_slots[slot] = shN[shAtF4(
                     static_cast<std::uint32_t>(tid), static_cast<std::uint32_t>(slot), point_slots_count)];
             }
 #pragma unroll
@@ -1001,8 +992,8 @@ namespace lfs::core::export_cuda {
                 const bool valid = point < point_count;
                 const int original_point = valid ? sorted_point_idx[point_start + point] : 0;
                 const float4 values = valid
-                                          ? shN[shAt_device(static_cast<std::uint32_t>(original_point),
-                                                            static_cast<std::uint32_t>(slot), point_slots_count)]
+                                          ? shN[shAtF4(static_cast<std::uint32_t>(original_point),
+                                                       static_cast<std::uint32_t>(slot), point_slots_count)]
                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 shared_points[point][slot * 4 + 0] = values.x;
                 shared_points[point][slot * 4 + 1] = values.y;
