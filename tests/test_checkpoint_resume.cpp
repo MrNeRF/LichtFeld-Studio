@@ -18,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -35,6 +36,7 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/event_bridge/control_boundary.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -3158,6 +3160,165 @@ namespace {
         EXPECT_GT(require_result(ProjectReader::open(path)).commit().generation, before);
         trainer.shutdown();
         EXPECT_TRUE(trainer.get_project_snapshot_metrics().last_writer_error.empty());
+    }
+
+    // With no training loop left, a save still runs both save hooks before save_project_to
+    // returns, paired by snapshot_id; a save refused before its writer started ends not ok.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveHooksHearStartAndEndOfSaveAfterTraining) {
+        using namespace lfs::training;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 1);
+        params.optimization.enable_eval = false;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(initializeTrainingModel(params, scene));
+        Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        grant_headless_project_saves(trainer, params);
+        const auto trained = trainer.train();
+        ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+
+        const auto path = temporary.path / "after_training.licht";
+        std::vector<std::pair<ControlHook, HookContext>> heard;
+        {
+            lfs::event::ScopedHandler hooks;
+            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
+                hooks.subscribe_hook(hook, [&heard, hook](const HookContext& ctx) {
+                    heard.emplace_back(hook, ctx);
+                });
+            }
+
+            ASSERT_TRUE(trainer.save_project_to(path, 1));
+            ASSERT_EQ(heard.size(), 2u);
+
+            // An empty model fails during preparation, before the writer starts.
+            auto& means = trainer.get_strategy_mutable().get_model().means();
+            auto original_means = std::move(means);
+            means = lfs::core::Tensor::zeros({0, 3}, lfs::core::Device::CUDA);
+            EXPECT_FALSE(trainer.save_project_to(temporary.path / "refused.licht", 1));
+            means = std::move(original_means);
+        }
+        trainer.shutdown();
+
+        ASSERT_EQ(heard.size(), 4u);
+        for (const auto& [hook, ctx] : heard) {
+            ASSERT_TRUE(ctx.save);
+            EXPECT_EQ(ctx.iteration, 1);
+            EXPECT_EQ(ctx.trainer, &trainer);
+            EXPECT_EQ(ctx.save->type, SaveType::Save);
+        }
+
+        const auto& [written_start_hook, written_start] = heard[0];
+        const auto& [written_end_hook, written_end] = heard[1];
+        EXPECT_EQ(written_start_hook, ControlHook::SaveStart);
+        EXPECT_EQ(written_end_hook, ControlHook::SaveEnd);
+        EXPECT_FALSE(written_start.save->snapshot_id.empty());
+        EXPECT_EQ(written_end.save->snapshot_id, written_start.save->snapshot_id);
+        EXPECT_EQ(written_end.save->path, lfs::core::path_to_utf8(path));
+        EXPECT_TRUE(written_end.save->ok);
+        EXPECT_TRUE(written_end.save->error.empty());
+        EXPECT_GT(written_end.save->generation, 0u);
+        EXPECT_EQ(written_end.save->bytes, std::filesystem::file_size(path));
+
+        const auto& [refused_start_hook, refused_start] = heard[2];
+        const auto& [refused_end_hook, refused_end] = heard[3];
+        EXPECT_EQ(refused_start_hook, ControlHook::SaveStart);
+        EXPECT_EQ(refused_end_hook, ControlHook::SaveEnd);
+        EXPECT_NE(refused_start.save->snapshot_id, written_start.save->snapshot_id);
+        EXPECT_EQ(refused_end.save->snapshot_id, refused_start.save->snapshot_id);
+        EXPECT_FALSE(refused_end.save->ok);
+        EXPECT_FALSE(refused_end.save->error.empty());
+        EXPECT_EQ(refused_end.save->bytes, 0u);
+    }
+
+    // While training is paused, the paused loop takes a save and runs both its hooks on the
+    // training thread: its on_save_end does not wait for training to resume.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveWhilePausedEndsBeforeTrainingResumes) {
+        using namespace lfs::training;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 3);
+        params.optimization.enable_eval = false;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(initializeTrainingModel(params, scene));
+        Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        grant_headless_project_saves(trainer, params);
+
+        struct Heard {
+            ControlHook hook;
+            HookContext ctx;
+            std::thread::id thread;
+            bool paused = false;
+        };
+        std::mutex mutex;
+        std::vector<Heard> heard;
+        std::thread::id training_thread;
+        const auto heard_count = [&] {
+            std::lock_guard lock(mutex);
+            return heard.size();
+        };
+        std::optional<lfs::Status> trained;
+        {
+            lfs::event::ScopedHandler hooks;
+            hooks.subscribe_hook(ControlHook::PostStep, [&](const HookContext& ctx) {
+                if (ctx.trainer == &trainer && ctx.iteration == 1) {
+                    std::lock_guard lock(mutex);
+                    training_thread = std::this_thread::get_id();
+                    trainer.request_pause();
+                }
+            });
+            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
+                hooks.subscribe_hook(hook, [&, hook](const HookContext& ctx) {
+                    std::lock_guard lock(mutex);
+                    heard.push_back({hook, ctx, std::this_thread::get_id(), trainer.is_paused()});
+                });
+            }
+
+            // Leaving this scope stops and joins training, so a failed check cannot leave it paused.
+            std::jthread training([&](const std::stop_token stop) { trained.emplace(trainer.train(stop)); });
+            ASSERT_TRUE(waitUntil([&] { return trainer.is_paused(); }, std::chrono::seconds(60)));
+            ASSERT_NE(trainer.request_project_save(), 0u);
+            const bool ended = waitUntil([&] { return heard_count() >= 2; }, std::chrono::seconds(60));
+            trainer.request_resume();
+            ASSERT_TRUE(ended) << "on_save_end did not run while training was paused";
+            training.join();
+        }
+        ASSERT_TRUE(trained.has_value());
+        ASSERT_TRUE(*trained) << lfs::format_for_developer(trained->error());
+        trainer.shutdown();
+
+        // The save made while paused, then the final save once training completed.
+        ASSERT_EQ(heard.size(), 4u);
+        const auto& start = heard[0];
+        const auto& end = heard[1];
+        EXPECT_EQ(start.hook, ControlHook::SaveStart);
+        EXPECT_EQ(end.hook, ControlHook::SaveEnd);
+        for (const auto* event : {&start, &end}) {
+            ASSERT_TRUE(event->ctx.save);
+            EXPECT_TRUE(event->paused);
+            EXPECT_EQ(event->thread, training_thread);
+            EXPECT_EQ(event->ctx.trainer, &trainer);
+            EXPECT_EQ(event->ctx.save->type, SaveType::Save);
+        }
+        EXPECT_FALSE(start.ctx.save->snapshot_id.empty());
+        EXPECT_EQ(end.ctx.save->snapshot_id, start.ctx.save->snapshot_id);
+        EXPECT_EQ(end.ctx.save->path, lfs::core::path_to_utf8(params.dataset.project_file()));
+        EXPECT_TRUE(end.ctx.save->ok) << end.ctx.save->error;
+        EXPECT_GT(end.ctx.save->bytes, 0u);
+
+        const auto& final_start = heard[2];
+        const auto& final_end = heard[3];
+        EXPECT_EQ(final_start.hook, ControlHook::SaveStart);
+        EXPECT_EQ(final_end.hook, ControlHook::SaveEnd);
+        ASSERT_TRUE(final_end.ctx.save);
+        EXPECT_FALSE(final_end.paused);
+        EXPECT_EQ(final_end.ctx.save->type, SaveType::Final);
+        EXPECT_GT(final_end.ctx.save->generation, end.ctx.save->generation);
     }
 
     TEST_F(ProjectCheckpointTrainerInstall,

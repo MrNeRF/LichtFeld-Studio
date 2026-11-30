@@ -1197,6 +1197,14 @@ namespace lfs::vis {
     bool TrainerManager::clearTrainer() {
         LOG_DEBUG("Clearing trainer");
 
+        // A save hook running on this thread, as lf.clear_scene() from one does, cannot
+        // release the trainer it runs for: refused before anything changes. With a training
+        // thread, the stop below waits for that thread, and so for any hook it is running.
+        if (trainer_ && !hasLiveTrainingThread() && trainer_->is_running_save_hooks()) {
+            LOG_ERROR("Trainer clear refused: its save hooks are running");
+            return false;
+        }
+
         const auto state = state_machine_.getState();
         if (state == TrainingState::Running || state == TrainingState::Paused) {
             LOG_INFO("Stopping active training before clearing");
