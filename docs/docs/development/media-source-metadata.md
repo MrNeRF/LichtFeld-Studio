@@ -1260,24 +1260,26 @@ Read the accelerometer and gyroscope samples from a supported v3 INSV trailer:
 
 In Python, call `media.MediaIngest.probe(path, insta360_imu=True).to_json()`.
 Native callers request `ProbeDepth::Headers` and set
-`ProbeOptions::collect_insta360_imu`. The result contains an `insta360_imu`
-array. Compact records have `device_tick`, `acceleration_counts` and
-`angular_velocity_counts`, with counts centered at the wire midpoint. The
-56-byte records observed on ONE X2 have `device_tick`, `acceleration_g` and
-`angular_velocity_rad_s`; the vectors retain their recorded floating-point
-values and axis order. In C++, these formats populate `insta360_imu` and
-`insta360_scaled_imu`, respectively. Ticks belong to the device clock.
+`ProbeOptions::collect_insta360_imu`. Compact samples appear in
+`insta360_imu` and contain `device_tick`, `acceleration_counts` and
+`angular_velocity_counts`, with counts centered at the wire midpoint.
+The 56-byte records observed on ONE X2 appear in `insta360_scaled_imu`
+and contain `device_tick`, `acceleration_g` and `angular_velocity_rad_s`
+in recorded axis order. Both JSON arrays use the same names as the C++
+fields. Ticks belong to the device clock.
 Calibration and alignment with video presentation timestamps are left to
 the caller.
 
 The same open input supplies the container headers and the trailer record.
-This path reads the declared compact 20-byte sample layout in sequential
-v3 trailers, as observed on ONE R and ONE RS. Trailer metadata selects the
-layout before samples are decoded. It also reads the compact IMU record from
+Trailer metadata selects the layout before decoding. A declared raw gyro
+uses the 20-byte layout seen on ONE R and ONE RS. The 56-byte layout is
+accepted for the ONE X2 model declaration when raw gyro is false or absent. It also reads the compact IMU record from
 the slot-indexed v3 layout observed on Antigravity A1. Slot ranges are checked
 against the trailer payload before reading the IMU and layout records. The
 probe applies its timeout and caps the sequential walk at 4,096 records,
 layout metadata at 1 MiB and retained IMU observations at 6 million samples.
 This covers a 90-minute segment at 1 kHz with headroom. JSON is serialized
 one sample at a time into the response string. Its memory use grows with the
-number of samples and is separate from the retained sample count.
+number of samples and is separate from the retained sample count. Before
+serialization, each scaled sample stores six doubles and a tick (56 bytes
+on the supported platforms), compared with 32 bytes for a compact sample.

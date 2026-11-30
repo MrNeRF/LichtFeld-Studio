@@ -2148,19 +2148,31 @@ class IngestCLI(unittest.TestCase):
                     self.assertIn(detail, result["error"]["message"])
 
         # Five 56-byte samples also fit fourteen compact samples by byte count.
-        model = record(0x101, b"\x12\x0fInsta360 ONE X2")
-        scaled = struct.pack("<Q6d", 17001, 0.125, -1.75, 0.0625, -0.5, 0.25, 1.5)
+        x2_model = b"\x12\x0fInsta360 ONE X2"
+        model = record(0x101, x2_model)
+        scaled = struct.pack("<Q6d", 17001, 1 / 3, -1.75, 0.0625, -0.5, 0.25, 1.5)
         write(record(0x300, scaled * 5) + model)
         result, _ = self.invoke("probe", path, "--insta360-imu")
-        self.assertEqual(result["media"]["insta360_imu"], [{
-            "device_tick": 17001, "acceleration_g": [0.125, -1.75, 0.0625],
+        self.assertNotIn("insta360_imu", result["media"])
+        self.assertEqual(result["media"]["insta360_scaled_imu"], [{
+            "device_tick": 17001, "acceleration_g": [1 / 3, -1.75, 0.0625],
             "angular_velocity_rad_s": [-0.5, 0.25, 1.5],
         }] * 5)
+
+        write(record(0x300, first * 14) + record(0x101, x2_model + insta360_fixture.COMPACT))
+        result, _ = self.invoke("probe", path, "--insta360-imu")
+        self.assertNotIn("insta360_scaled_imu", result["media"])
+        self.assertEqual(result["media"]["insta360_imu"], [samples[0]] * 14)
+
+        write(record(0x300, scaled * 5) + record(0x101, b"\x12\x0fInsta360 ONE X3"))
+        result, _ = self.invoke("probe", path, "--insta360-imu", code=3)
+        self.assertEqual(result["error"]["code"], "Unsupported")
+        self.assertIn("does not declare a supported IMU layout", result["error"]["message"])
 
         nonfinite = struct.pack("<Q6d", 17002, 0, 0, 0, 0, float("inf"), 0)
         for payload, detail in (
             (scaled + b"\x00", "record_bytes=57, sample_bytes=56"),
-            (scaled + nonfinite, "sample=1, axis=1"),
+            (scaled + nonfinite, "sample=1, axis=1, field=angular_velocity_rad_s"),
         ):
             with self.subTest(detail=detail):
                 write(record(0x300, payload) + model)

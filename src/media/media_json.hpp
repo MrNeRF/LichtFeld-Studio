@@ -452,22 +452,25 @@ namespace lfs::media::json_detail {
         if (!media.insta360_imu && !media.insta360_scaled_imu)
             return result;
         result.pop_back();
-        result += R"(,"insta360_imu":[)";
-        const auto appendSamples = [&](const auto& samples, const char* acceleration_key, const char* velocity_key,
-                                       auto acceleration, auto velocity) {
+        const auto appendSamples = [&](const auto& samples, std::string_view key, const char* acceleration_key,
+                                       const char* velocity_key, auto acceleration, auto velocity) {
+            result += ",\"";
+            result += key;
+            result += "\":[";
             for (const auto& sample : samples) {
                 if (result.back() != '[')
                     result += ',';
                 result += dump(json{{"device_tick", sample.device_tick}, {acceleration_key, sample.*acceleration}, {velocity_key, sample.*velocity}});
             }
+            result += ']';
         };
         if (media.insta360_imu)
-            appendSamples(*media.insta360_imu, "acceleration_counts", "angular_velocity_counts",
+            appendSamples(*media.insta360_imu, "insta360_imu", "acceleration_counts", "angular_velocity_counts",
                           &Insta360ImuSample::acceleration_counts, &Insta360ImuSample::angular_velocity_counts);
-        else
-            appendSamples(*media.insta360_scaled_imu, "acceleration_g", "angular_velocity_rad_s",
+        if (media.insta360_scaled_imu)
+            appendSamples(*media.insta360_scaled_imu, "insta360_scaled_imu", "acceleration_g", "angular_velocity_rad_s",
                           &Insta360ScaledImuSample::acceleration_g, &Insta360ScaledImuSample::angular_velocity_rad_s);
-        result += "]}";
+        result += '}';
         return result;
     }
 

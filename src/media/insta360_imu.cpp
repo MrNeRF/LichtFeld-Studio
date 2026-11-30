@@ -48,7 +48,7 @@ namespace lfs::media::detail {
         }
     } // namespace
 
-    std::optional<Error> collectInsta360Imu(AVFormatContext* context, MediaDescription& description) {
+    Result<Insta360Samples> collectInsta360Imu(AVFormatContext* context) {
         auto* input = context->pb;
         if (!input || !(input->seekable & AVIO_SEEKABLE_NORMAL))
             return trailerError(ErrorCode::Unsupported, "Insta360 IMU requires a seekable input");
@@ -166,7 +166,7 @@ namespace lfs::media::detail {
             return trailerError(ErrorCode::Unsupported, "Insta360 IMU declaration is absent");
         if (metadata_length > layout_metadata_limit)
             return trailerError(ErrorCode::ResourceExhausted, "Insta360 metadata record budget exceeded (bytes=" + std::to_string(metadata_length) + ", limit=" + std::to_string(layout_metadata_limit) + ")");
-        bool compact;
+        bool compact = false;
         {
             std::vector<std::uint8_t> metadata(metadata_length);
             status = readAt(input, metadata_offset, metadata.data(), static_cast<int>(metadata_length));
@@ -187,7 +187,7 @@ namespace lfs::media::detail {
                 return trailerError(error.code, "Insta360: " + std::string(error.detail));
             }
         }
-        const auto decodeSamples = [&]<typename Sample>(std::optional<std::vector<Sample>>& output) -> std::optional<Error> {
+        const auto decodeSamples = [&]<typename Sample>() -> Result<Insta360Samples> {
             constexpr bool scaled = std::is_same_v<Sample, Insta360ScaledImuSample>;
             constexpr int sample_size = scaled ? scaled_size : compact_size;
             if (imu_length % sample_size != 0)
@@ -211,10 +211,12 @@ namespace lfs::media::detail {
                     Sample sample{.device_tick = AV_RL64(data)};
                     if constexpr (scaled) {
                         for (std::size_t axis = 0; axis < sample.acceleration_g.size(); ++axis) {
-                            const double acceleration = std::bit_cast<double>(std::uint64_t(AV_RL64(data + 8 + axis * 8)));
-                            const double velocity = std::bit_cast<double>(std::uint64_t(AV_RL64(data + 32 + axis * 8)));
-                            if (!std::isfinite(acceleration) || !std::isfinite(velocity))
-                                return trailerError(ErrorCode::DataLoss, "Nonfinite Insta360 IMU value (sample=" + std::to_string(samples.size()) + ", axis=" + std::to_string(axis) + ")");
+                            const double acceleration = std::bit_cast<double>(AV_RL64(data + 8 + axis * 8));
+                            const double velocity = std::bit_cast<double>(AV_RL64(data + 32 + axis * 8));
+                            if (!std::isfinite(acceleration) || !std::isfinite(velocity)) {
+                                const auto* field = !std::isfinite(acceleration) ? "acceleration_g" : "angular_velocity_rad_s";
+                                return trailerError(ErrorCode::DataLoss, "Nonfinite Insta360 IMU value (sample=" + std::to_string(samples.size()) + ", axis=" + std::to_string(axis) + ", field=" + field + ")");
+                            }
                             sample.acceleration_g[axis] = acceleration;
                             sample.angular_velocity_rad_s[axis] = velocity;
                         }
@@ -229,9 +231,8 @@ namespace lfs::media::detail {
                 imu_offset += batch;
                 imu_length -= batch;
             }
-            output = std::move(samples);
-            return {};
+            return Insta360Samples{std::move(samples)};
         };
-        return compact ? decodeSamples(description.insta360_imu) : decodeSamples(description.insta360_scaled_imu);
+        return compact ? decodeSamples.operator()<Insta360ImuSample>() : decodeSamples.operator()<Insta360ScaledImuSample>();
     }
 } // namespace lfs::media::detail

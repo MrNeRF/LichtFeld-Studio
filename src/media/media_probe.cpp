@@ -299,8 +299,13 @@ namespace lfs::media {
                 description.timed_metadata = std::move(*observed);
             }
             if (options.collect_insta360_imu) {
-                if (auto error = detail::collectInsta360Imu(context.get(), description))
-                    return std::move(*error);
+                auto samples = detail::collectInsta360Imu(context.get());
+                if (!samples)
+                    return samples.error();
+                if (auto* compact = std::get_if<std::vector<Insta360ImuSample>>(&*samples))
+                    description.insta360_imu = std::move(*compact);
+                else
+                    description.insta360_scaled_imu = std::get<std::vector<Insta360ScaledImuSample>>(std::move(*samples));
             }
             return description;
         } catch (const std::bad_alloc&) {
