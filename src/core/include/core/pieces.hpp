@@ -10,6 +10,9 @@
 
 namespace lfs::core {
 
+    // Bytes in one piece of a split GPU copy, fill or byte kernel: a count or offset within a piece fits 31 bits.
+    inline constexpr std::size_t kPieceBytes = std::size_t{1} << 31;
+
     // Calls fn(first, count) for consecutive pieces of [0, total), each of at most `piece` items.
     template <class Fn>
     void for_each_piece(const std::size_t total, const std::size_t piece, Fn&& fn) {
