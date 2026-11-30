@@ -274,6 +274,21 @@ namespace lfs::training {
                         pool_attribute(default_device_pool(), cudaMemPoolAttrUsedMemHigh));
     }
 
+    void restart_tensor_pool_high_marks() {
+        g_pool_reserved_high_closed.store(0, std::memory_order_relaxed);
+        g_pool_used_high_closed.store(0, std::memory_order_relaxed);
+        const cudaMemPool_t pool = default_device_pool();
+        if (!pool) {
+            return;
+        }
+        for (const auto attr : {cudaMemPoolAttrReservedMemHigh, cudaMemPoolAttrUsedMemHigh}) {
+            std::uint64_t reset = 0;
+            if (cudaMemPoolSetAttribute(pool, attr, &reset) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap) {
         g_vram_extra_reserve.store(0, std::memory_order_relaxed);
         g_frame_transient.store(0, std::memory_order_relaxed);
@@ -318,6 +333,7 @@ namespace lfs::training {
         config.param_lrs["rotation"] = params.rotation_lr;
         config.param_lrs["opacity"] = params.opacity_lr;
         config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
+        config.fixed_geometry = params.colors_only;
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
         // This dramatically reduces peak memory usage by avoiding double-buffering during growth

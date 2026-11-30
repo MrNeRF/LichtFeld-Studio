@@ -606,7 +606,9 @@ namespace lfs::training {
         _mean_lr_gamma = compute_decay_gamma(_params->means_lr, _params->means_lr_end, _params->iterations);
         _scale_lr_gamma = compute_decay_gamma(_params->scaling_lr, _params->scaling_lr_end, _params->iterations);
 
-        ensure_densification_info_shape();
+        // A run that never refines (colors only) keeps no densification statistics.
+        if (_params->stop_refine > 0)
+            ensure_densification_info_shape();
 
         const size_t capacity = splat_reserved_capacity(*_splat_data);
         _free_mask = Tensor::zeros_direct(

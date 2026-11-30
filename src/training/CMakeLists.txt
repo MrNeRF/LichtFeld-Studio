@@ -117,6 +117,7 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/camera_pose_refinement.cpp
+    components/capture_sessions.cpp
     components/ppisp_controller.cu
     components/ppisp_controller_pool.cu
     components/ppisp_file.cpp
@@ -140,6 +141,7 @@ set(TRAINING_NEW_SOURCES
         normal_auto_generate.cpp
         vram_ledger.cpp
         perf_bench.cpp
+    session_colors.cpp
     training_setup.cpp
 )
 

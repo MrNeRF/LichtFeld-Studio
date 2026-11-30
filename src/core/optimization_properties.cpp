@@ -813,6 +813,12 @@ namespace lfs::core::param {
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
+            .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
                        "Train on every image and evaluate all of them; no image is held out")

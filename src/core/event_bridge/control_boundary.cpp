@@ -54,6 +54,8 @@ namespace lfs::training {
     }
 
     void ControlBoundary::notify(ControlHook hook, const HookContext& ctx) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<Registration> local;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -79,6 +81,8 @@ namespace lfs::training {
     }
 
     void ControlBoundary::drain_callbacks() {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<PendingCallback> local;
         {
             std::lock_guard<std::mutex> lock(mutex_);

@@ -109,6 +109,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--eval", "enable_eval", Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", Bool, true},
+            OptimizationCliBinding{"--session-colors", "session_colors", Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", Bool},
@@ -972,6 +973,7 @@ namespace {
             ::args::Flag no_save_eval_images(output_group, "no_save_eval_images", "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(output_group, "enabled", lfs::core::args::optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::Flag no_keep_all_checkpoints(output_group, "disabled", "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting.", {"no-keep-all-checkpoints"});
+            ::args::Flag session_colors(output_group, "session_colors", lfs::core::args::optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(output_group, "timelapse_images", "Image filenames to render timelapse images for", {"timelapse-images"});
             ::args::ValueFlag<int> timelapse_every(output_group, "timelapse_every", "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
             ::args::ValueFlagList<std::string> save_project_at_iteration(
@@ -1722,6 +1724,7 @@ namespace {
                                         no_save_eval_images_flag = bool(no_save_eval_images),
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
+                                        session_colors_flag = bool(session_colors),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -1917,6 +1920,7 @@ namespace {
                     opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
+                setFlag(session_colors_flag, opt.session_colors);
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -2043,6 +2047,7 @@ namespace {
                 note_opt("debug_python_port", debug_python_port_val.has_value());
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
+                note_opt("session_colors", session_colors_flag);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());

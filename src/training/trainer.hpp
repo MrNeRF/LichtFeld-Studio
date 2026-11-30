@@ -7,12 +7,14 @@
 #include "checkpoint.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_pose_refinement.hpp"
+#include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
+#include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
@@ -287,6 +289,11 @@ namespace lfs::training {
         void set_python_scripts(std::vector<std::filesystem::path> scripts) {
             python_scripts_ = std::move(scripts);
         }
+
+        // The photos' capture days, neediest first by each day's mean latest training loss.
+        [[nodiscard]] std::vector<CaptureSession> capture_sessions() const;
+        // The scores of the run's latest completed evaluation, each held-out view's among them.
+        [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
 
         // Get current training state
         int get_current_iteration() const { return current_iteration_.load(); }
@@ -625,6 +632,10 @@ namespace lfs::training {
                                         const lfs::core::Tensor& image_loss);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
+        // sessions.tsv in the output folder when the photos span two or more capture days.
+        [[nodiscard]] lfs::Status write_capture_sessions_report() const;
+        // Read once per photograph when training is set up; a camera the map lacks reads its own.
+        [[nodiscard]] lfs::core::PhotoExif photograph_exif(const lfs::core::Camera& camera) const;
 
         // The gradient residual on the raw render. It is added into the render gradient after the appearance
         // backward, so it needs no image-sized gradient of its own.
@@ -872,6 +883,7 @@ namespace lfs::training {
         lfs::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::shared_ptr<CameraDataset> val_dataset_;
+        std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
         // Released once train() has built its loader, which then holds the decoders.
         std::future<std::unique_ptr<lfs::io::ImageDecoderWarmup>> image_decoder_warmup_;
@@ -925,6 +937,7 @@ namespace lfs::training {
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
+        std::optional<EvalMetrics> latest_evaluation_;
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};

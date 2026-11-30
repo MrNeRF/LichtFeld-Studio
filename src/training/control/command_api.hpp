@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -157,6 +158,19 @@ namespace lfs::training {
         std::expected<void, std::string> execute(const Command& cmd);
 
         void drain_enqueued(TrainingSnapshot& view);
+        [[nodiscard]] std::size_t queued_command_count() const;
+
+        enum class SessionControl { Pause,
+                                    Resume,
+                                    Stop };
+        // Between begin and end, per-day colors train after the main run. request_stop ends them through `control`;
+        // other commands are refused, since the run they were meant for has ended. The application pauses and
+        // resumes the day with control_session_colors, beside its own training state. Since no step of the ended
+        // run updates the snapshot any more, a resume and the end of the days clear the snapshot's pause themselves.
+        void begin_session_colors(std::function<void(SessionControl)> control);
+        void end_session_colors();
+        // Acts on the per-day colors in training; false when none train.
+        bool control_session_colors(SessionControl control);
 
         std::vector<OperationInfo> operations(std::optional<CommandTarget> target = std::nullopt) const;
         std::vector<MutableFieldInfo> mutables(std::optional<CommandTarget> target = std::nullopt) const;
@@ -190,6 +204,10 @@ namespace lfs::training {
         std::vector<LossHistoryPoint> loss_history_;
         int last_recorded_iteration_ = -1;
         std::optional<std::size_t> training_paused_handler_id_;
+        // Held while `session_colors_control_` runs, so end_session_colors waits for a control in flight. Taken
+        // before mutex_, never after it.
+        std::mutex session_colors_mutex_;
+        std::function<void(SessionControl)> session_colors_control_;
     };
 
 } // namespace lfs::training

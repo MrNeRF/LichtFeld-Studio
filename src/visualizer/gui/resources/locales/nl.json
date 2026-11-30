@@ -3315,6 +3315,7 @@
   },
   "toast": {
     "camera_training_next_run": "Camerawijzigingen gelden vanaf de volgende training. De huidige training blijft de bestaande beelden gebruiken.",
+    "session_colors_day": "Kleuren per opnamedag: dag {} van {} ({})",
     "trainer_not_restored": {
       "title": "Trainer niet hersteld",
       "message": "Het projectmodel is beschikbaar om te bekijken, maar training kon niet worden hervat. Controleer het datasetpad en de logboeken."
@@ -4033,6 +4034,8 @@
   },
   "training.save.keep_all_checkpoints": "Keep all checkpoints",
   "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.session_colors": "Kleuren per opnamedag",
+  "training.tooltip.session_colors": "Zijn de foto's op twee of meer opnamedagen gemaakt, dan worden na de training de kleuren van elke dag opnieuw getraind op de foto's van die dag met vaste geometrie. Een dag waarvan de kleuren het hoofdmodel met 97,5 % zekerheid verslaan op de eigen apart gehouden foto's wordt opgeslagen als sessions/YYYY-MM-DD.ply naast de export; de andere dagen, en dagen met minder dan twee apart gehouden foto's, houden het hoofdmodel. Elke dag kost 19 stappen per trainingsfoto.",
   "editor.diagnostic": "Diagnose",
   "editor.loaded": "Geladen: {}",
   "editor.python": "Python",

@@ -3,6 +3,7 @@
 
 #include "command_api.hpp"
 
+#include "core/event_bridge/event_bridge.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
@@ -105,10 +106,14 @@ namespace lfs::training {
     } // namespace
 
     void CommandCenter::set_phase(TrainingPhase phase) {
+        if (lfs::event::DetachedScope::active())
+            return;
         phase_.store(phase, std::memory_order_relaxed);
     }
 
     void CommandCenter::update_snapshot(const HookContext& ctx, int max_iterations, bool is_paused, bool is_running, bool stop_requested, TrainingPhase phase) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_.iteration = ctx.iteration;
         snapshot_.max_iterations = max_iterations;
@@ -185,6 +190,8 @@ namespace lfs::training {
     }
 
     void CommandCenter::overlay_stored_session(std::string strategy, bool hydrated) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_.strategy = std::move(strategy);
         snapshot_.session_hydrated = hydrated;
@@ -197,6 +204,8 @@ namespace lfs::training {
     }
 
     void CommandCenter::clear_snapshot(const Trainer* trainer) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         if (snapshot_.trainer != trainer) {
             return;
@@ -211,6 +220,8 @@ namespace lfs::training {
     }
 
     void CommandCenter::reset_snapshot() {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         reset_snapshot_locked();
     }
@@ -228,6 +239,8 @@ namespace lfs::training {
     }
 
     void CommandCenter::clear_loss_history() {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         loss_history_.clear();
         last_recorded_iteration_ = -1;
@@ -235,6 +248,8 @@ namespace lfs::training {
 
     void CommandCenter::replace_loss_history(
         std::vector<LossHistoryPoint> history) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         loss_history_ = std::move(history);
         last_recorded_iteration_ =
@@ -270,6 +285,8 @@ namespace lfs::training {
     }
 
     void CommandCenter::drain_enqueued(TrainingSnapshot& view) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<Command> local;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -291,6 +308,35 @@ namespace lfs::training {
                 break;
             }
         }
+    }
+
+    std::size_t CommandCenter::queued_command_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pending_commands_.size();
+    }
+
+    void CommandCenter::begin_session_colors(std::function<void(SessionControl)> control) {
+        std::lock_guard lock(session_colors_mutex_);
+        session_colors_control_ = std::move(control);
+    }
+
+    void CommandCenter::end_session_colors() {
+        std::lock_guard lock(session_colors_mutex_);
+        session_colors_control_ = nullptr;
+        const std::lock_guard snapshot_lock(mutex_);
+        snapshot_.is_paused = false;
+    }
+
+    bool CommandCenter::control_session_colors(const SessionControl control) {
+        std::lock_guard lock(session_colors_mutex_);
+        if (!session_colors_control_)
+            return false;
+        session_colors_control_(control);
+        if (control == SessionControl::Resume) {
+            const std::lock_guard snapshot_lock(mutex_);
+            snapshot_.is_paused = false;
+        }
+        return true;
     }
 
     std::expected<core::Tensor*, std::string> CommandCenter::resolve_attribute(lfs::core::SplatData& model, const std::string& name, size_t& row_dim_out) {
@@ -624,6 +670,16 @@ namespace lfs::training {
             if (!is_known_model_attribute(attribute)) {
                 return std::unexpected("Unknown model attribute: " + attribute);
             }
+        }
+
+        if (cmd.target == CommandTarget::Session && cmd.op == "request_stop") {
+            if (control_session_colors(SessionControl::Stop))
+                return {};
+        } else {
+            std::lock_guard lock(session_colors_mutex_);
+            if (session_colors_control_)
+                return std::unexpected("The run has ended and per-day colors are training: only request_stop reaches "
+                                       "them, and the application's pause");
         }
 
         // Snapshot clearing is the Trainer lifetime boundary. Keep this lock while
