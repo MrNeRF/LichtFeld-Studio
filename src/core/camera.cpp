@@ -686,6 +686,11 @@ namespace lfs::core {
         _mask_loaded = false;
     }
 
+    void Camera::release_cached_mask() {
+        _cached_mask = Tensor();
+        _mask_loaded = false;
+    }
+
     void Camera::set_mask_tensor(Tensor mask) {
         _in_memory_mask_raw = std::move(mask);
         ++_mask_revision;
