@@ -262,7 +262,7 @@ add_custom_command(
             -emit-spirv-directly
             -o "${_mesh_mask_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_mesh_mask_raw}" "${_mesh_mask_spv}" "${_mesh_mask_manifest}"
-    DEPENDS "${_mesh_mask_source}"
+    DEPENDS "${_mesh_mask_source}" "${_gpu_address_header}"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/distortion_model.slangh"
             lfs_tensor_spirv_finalize
     COMMENT "slangc training/mesh_mask.spv"
