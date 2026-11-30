@@ -808,6 +808,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Aléatoire",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Effacer",
     "button.switch_edit_mode": "Mode Édition",
     "tooltip": {
@@ -869,7 +870,8 @@
           "color": "Utilise la couleur de fond fixe choisie. Idéal pour un fond connu et cohérent ou un entraînement prévisible.",
           "modulation": "Fait varier un fond RGB uni avec des couleurs sinusoïdales au fil des étapes. Utilisez-le pour éviter qu'une zone vide/transparente se fixe sur une seule couleur, sans bruit complet.",
           "image": "Utilise l'image de fond choisie. Idéal quand l'entraînement doit correspondre à une plaque de fond connue.",
-          "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe."
+          "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe.",
+          "skybox": "Apprend un ciel lisse selon la direction du rayon derrière la scène. Utilisez-le en extérieur pour que le ciel et le fond lointain soient modélisés par le fond plutôt que par des splats flottants."
         },
         "resize_factor": {
           "1": "Entraîner à la résolution originale d'image",

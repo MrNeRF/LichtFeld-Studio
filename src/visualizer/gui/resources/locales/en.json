@@ -817,6 +817,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Random",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Clear",
     "button.switch_edit_mode": "Edit Mode",
     "tooltip": {
@@ -878,7 +879,8 @@
           "color": "Use the selected fixed background color. Best when the dataset has a known, consistent background or you want predictable training.",
           "modulation": "Vary a solid RGB background over training steps using sinusoidal colors. Use when empty or transparent regions should not settle on one fixed color, but full noise would be too aggressive.",
           "image": "Use the selected background image. Best when training should match a known background plate.",
-          "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background."
+          "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background.",
+          "skybox": "Learn a smooth sky from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the background instead of by floating splats."
         },
         "resize_factor": {
           "1": "Train at original image resolution",

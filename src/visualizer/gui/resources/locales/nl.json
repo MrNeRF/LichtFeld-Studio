@@ -808,6 +808,7 @@
     "options.bg.modulation": "Modulatie",
     "options.bg.image": "Afbeelding",
     "options.bg.random": "Willekeurig",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Wissen",
     "button.switch_edit_mode": "Bewerkingsmodus",
     "tooltip": {
@@ -869,7 +870,8 @@
           "color": "Gebruikt de geselecteerde vaste achtergrondkleur. Het beste bij een bekende, consistente achtergrond of voorspelbare training.",
           "modulation": "Varieert een solide RGB-achtergrond met sinusvormige kleuren. Gebruik wanneer lege/transparante gebieden niet op een vaste kleur mogen vastlopen, maar volledige ruis te agressief is.",
           "image": "Gebruikt de geselecteerde achtergrondafbeelding. Het beste wanneer training moet aansluiten op een bekende background plate.",
-          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten."
+          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten.",
+          "skybox": "Leert een gladde lucht uit de straalrichting achter de scène. Gebruik bij buitenopnamen, zodat lucht en verre achtergrond door de achtergrond worden gemodelleerd in plaats van door zwevende splats."
         },
         "resize_factor": {
           "1": "Trainen op originele afbeeldingsresolutie",

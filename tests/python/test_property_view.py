@@ -645,6 +645,7 @@ EXPECTED_SELECT_ROWS = {
             (1, "training.options.bg.modulation"),
             (2, "training.options.bg.image"),
             (3, "training.options.bg.random"),
+            (4, "training.options.bg.skybox"),
         ),
     ),
     "normal_loss_space": (

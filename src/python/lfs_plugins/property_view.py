@@ -425,6 +425,7 @@ _ENUM_OPTION_TOOLTIP_KEYS = {
     ("bg_mode", 1): "training.tooltip.opt.bg_mode.modulation",
     ("bg_mode", 2): "training.tooltip.opt.bg_mode.image",
     ("bg_mode", 3): "training.tooltip.opt.bg_mode.random",
+    ("bg_mode", 4): "training.tooltip.opt.bg_mode.skybox",
 }
 
 _INT_INPUT_RE = re.compile(r"^\s*[+-]?\d[\d,]*\s*$")

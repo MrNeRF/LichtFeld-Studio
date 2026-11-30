@@ -41,6 +41,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/image_kernels.cu
     kernels/mask_preprocess.cu
     kernels/calibration_correction.cu
+    kernels/background_sh.cu
     kernels/camera_pose.cu
 )
 
@@ -116,6 +117,7 @@ set(TRAINING_NEW_SOURCES
     components/ppisp.cpp
     components/calibration_correction.cpp
     components/corner_wedges.cpp
+    components/background_sh.cpp
     components/camera_pose_refinement.cpp
     components/capture_sessions.cpp
     components/ppisp_controller.cu

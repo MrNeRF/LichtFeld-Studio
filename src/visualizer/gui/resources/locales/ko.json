@@ -808,6 +808,7 @@
     "options.bg.modulation": "변조",
     "options.bg.image": "이미지",
     "options.bg.random": "무작위",
+    "options.bg.skybox": "스카이박스",
     "button.clear": "지우기",
     "button.switch_edit_mode": "편집 모드",
     "tooltip": {
@@ -869,7 +870,8 @@
           "color": "선택한 fixed background color 를 사용합니다. known consistent background 가 있거나 predictable training 을 원할 때 적합합니다.",
           "modulation": "sinusoidal colors 로 solid RGB background 를 변화시킵니다. empty/transparent regions 가 하나의 fixed color 에 고정되지 않게 하고 싶지만 full noise 는 너무 강할 때 사용합니다.",
           "image": "선택한 background image 를 사용합니다. training 이 known background plate 와 맞아야 할 때 적합합니다.",
-          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다."
+          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다.",
+          "skybox": "장면 뒤에 광선 방향에 따른 부드러운 하늘을 학습합니다. 야외 촬영에서 하늘과 먼 배경을 떠다니는 splat 대신 배경으로 표현하려면 사용합니다."
         },
         "resize_factor": {
           "1": "원본 이미지 해상도로 훈련",

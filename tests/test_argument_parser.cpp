@@ -2210,6 +2210,28 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeModulation) {
     EXPECT_TRUE((*parsed)->optimization.bg_modulation);
 }
 
+TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
+    const auto data_path = make_test_path("lfs_arg_parser_bg_mode_skybox_data");
+    const auto output_path = make_test_path("lfs_arg_parser_bg_mode_skybox_output");
+
+    const char* argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--bg-mode",
+        "skybox"};
+
+    auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+
+    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+    EXPECT_FALSE((*parsed)->optimization.bg_modulation);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skybox"), std::string::npos);
+}
+
 TEST(ArgumentParserTest, TrainingRejectsFloatBackgroundColor) {
     const auto data_path = make_test_path("lfs_arg_parser_bg_color_data");
     const auto output_path = make_test_path("lfs_arg_parser_bg_color_output");

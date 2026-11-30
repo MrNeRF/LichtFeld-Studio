@@ -1046,7 +1046,8 @@ namespace lfs::python {
             .value("SOLID_COLOR", BackgroundMode::SolidColor)
             .value("MODULATION", BackgroundMode::Modulation)
             .value("IMAGE", BackgroundMode::Image)
-            .value("RANDOM", BackgroundMode::Random);
+            .value("RANDOM", BackgroundMode::Random)
+            .value("SKYBOX", BackgroundMode::Skybox);
 
         nb::class_<PyOptimizationParams>(m, "OptimizationParams")
             .def(nb::init<>())

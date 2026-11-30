@@ -622,6 +622,18 @@ namespace {
         }
     }
 
+    TEST_F(TrainingParametersTest, BackgroundModeSkyboxKeepsItsWireNameAndDefaultStaysSolidColor) {
+        using lfs::core::param::BackgroundMode;
+        EXPECT_EQ(OptimizationParameters::mrnf_defaults().bg_mode, BackgroundMode::SolidColor);
+        EXPECT_EQ(OptimizationParameters::mrnf_defaults().to_json().at("bg_mode").get<std::string>(), "solid_color");
+
+        auto params = OptimizationParameters::mrnf_defaults();
+        params.bg_mode = BackgroundMode::Skybox;
+        const auto json = params.to_json();
+        EXPECT_EQ(json.at("bg_mode").get<std::string>(), "skybox");
+        EXPECT_EQ(OptimizationParameters::from_json(json).bg_mode, BackgroundMode::Skybox);
+    }
+
     TEST_F(TrainingParametersTest, UnknownRegisteredEnumsKeepCurrentDefaultsWhenLoading) {
         const auto defaults = OptimizationParameters::mrnf_defaults();
         auto json = defaults.to_json();

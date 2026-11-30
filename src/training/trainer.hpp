@@ -5,6 +5,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
@@ -429,6 +430,10 @@ namespace lfs::training {
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
+        // The learned sky of --bg-mode skybox; null until a run uses that mode.
+        const BackgroundSH* getSkybox() const { return skybox_.get(); }
+        // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
+        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -609,6 +614,17 @@ namespace lfs::training {
         void release_training_transient_state_at_boundary();
 
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
+
+        BackgroundSH& ensure_skybox();
+        void publish_skybox_snapshot();
+        void clear_skybox_snapshot();
+        // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
+        [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
+            lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
+        // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
+        // `iteration` instead, which keeps the object from turning transparent.
+        lfs::core::Tensor get_skybox_background_for_camera(const lfs::core::Camera& camera, int iteration,
+                                                           const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
@@ -933,6 +949,14 @@ namespace lfs::training {
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
+        std::unique_ptr<BackgroundSH> skybox_;
+        lfs::core::Tensor skybox_bg_buffer_{};
+        lfs::core::Tensor eval_skybox_bg_buffer_{};
+        lfs::core::Tensor skybox_black_bg_{};
+        mutable std::mutex skybox_snapshot_mutex_;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot_;
+        std::uint64_t skybox_snapshot_revision_ = 0;
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
         std::shared_ptr<CameraLossHeatmapState> camera_loss_heatmap_;

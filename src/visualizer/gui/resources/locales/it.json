@@ -821,6 +821,7 @@
     "options.bg.modulation": "Modulazione",
     "options.bg.image": "Immagine",
     "options.bg.random": "Casuale",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Cancella",
     "button.switch_edit_mode": "Modalità Modifica",
     "tooltip": {
@@ -882,7 +883,8 @@
           "color": "Usa il colore di sfondo fisso selezionato. Ideale con uno sfondo noto e coerente o per training prevedibile.",
           "modulation": "Varia uno sfondo RGB solido con colori sinusoidali durante i passi. Usalo per evitare che aree vuote/trasparenti si fissino su un colore, senza rumore completo.",
           "image": "Usa l immagine di sfondo selezionata. Ideale quando il training deve corrispondere a una background plate nota.",
-          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso."
+          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso.",
+          "skybox": "Apprende un cielo liscio dalla direzione del raggio dietro la scena. Usalo per riprese all'aperto, così cielo e sfondo lontano sono modellati dallo sfondo invece che da splat fluttuanti."
         },
         "resize_factor": {
           "1": "Allena alla risoluzione originale dell'immagine",

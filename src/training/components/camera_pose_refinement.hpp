@@ -105,6 +105,8 @@ namespace lfs::training {
         int hold_;
     };
 
+    class BackgroundSH;
+
     // Fits each held-out photograph to the frozen model, cycling through its views for a fixed number of steps, so a model trained
     // with --pose-opt is scored from where its views fit. The fit draws private copies of the cameras and compares them
     // with the pixels training would use (the dataset's masks applied); the cameras themselves move only in apply() and
@@ -121,6 +123,7 @@ namespace lfs::training {
             bool invert_masks = false;
             float mask_threshold = 0.5f;
             bool use_alpha_as_mask = false;
+            const BackgroundSH* skybox = nullptr;
         };
 
         RefittedCameraPoses(std::vector<core::CameraViewGroup> groups,

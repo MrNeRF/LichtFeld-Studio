@@ -808,6 +808,7 @@
     "options.bg.modulation": "変調",
     "options.bg.image": "画像",
     "options.bg.random": "ランダム",
+    "options.bg.skybox": "スカイボックス",
     "button.clear": "クリア",
     "button.switch_edit_mode": "編集モード",
     "tooltip": {
@@ -869,7 +870,8 @@
           "color": "選択した固定背景色を使います。dataset に既知で一貫した背景がある場合、または予測しやすい training にしたい場合に適しています。",
           "modulation": "sinusoidal colors で solid RGB background を training step ごとに変化させます。empty/transparent area が単一色に固定されるのを避けたいが、完全な noise は強すぎる場合に使います。",
           "image": "選択した background image を使います。known background plate に training を合わせたい場合に適しています。",
-          "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。"
+          "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。",
+          "skybox": "シーンの背後に、レイ方向から滑らかな空を学習します。屋外撮影で、空や遠景を浮遊する splat ではなく背景で表現したい場合に使います。"
         },
         "resize_factor": {
           "1": "元の画像解像度で学習",

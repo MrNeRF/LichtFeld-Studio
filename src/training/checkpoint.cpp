@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "checkpoint.hpp"
+#include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
 #include "components/popspa_controller.hpp"
@@ -27,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -185,6 +187,48 @@ namespace lfs::training {
         // tensor, then the tensor. Readers locate the JSON by its header offset and require the state to
         // end there, so builds without the field never read these bytes and load the file unchanged.
         constexpr uint32_t CALIBRATION_CORRECTION_TAG = 0x4C464343; // "LFCC"
+        // The sky background follows the calibration correction field in the same framing: tag, byte length, state.
+        constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
+
+        // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
+        template <typename Write>
+        void write_trailing_block(std::ostream& destination, const uint32_t tag, Write&& write) {
+            destination.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            const auto length_pos = destination.tellp();
+            uint64_t bytes = 0;
+            destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+            write(destination);
+            const auto block_end = destination.tellp();
+            bytes = static_cast<uint64_t>(block_end - length_pos) - sizeof(bytes);
+            destination.seekp(length_pos);
+            destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+            destination.seekp(block_end);
+        }
+
+        // Walks the blocks after the parameter JSON. On true, `file` is positioned after the tag of `wanted`.
+        bool seek_trailing_block(std::istream& file, const CheckpointHeader& header, const uint64_t file_size,
+                                 const uint32_t wanted) {
+            if (header.params_json_size == 0)
+                return false;
+            uint64_t at = header.params_json_offset + header.params_json_size;
+            constexpr uint64_t frame = sizeof(uint32_t) + sizeof(uint64_t);
+            while (at <= file_size && file_size - at >= sizeof(uint32_t)) {
+                uint32_t tag = 0;
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(at));
+                file.read(reinterpret_cast<char*>(&tag), sizeof(tag));
+                if (!file)
+                    return false;
+                if (tag == wanted)
+                    return true;
+                uint64_t bytes = 0;
+                if (file_size - at < frame || !file.read(reinterpret_cast<char*>(&bytes), sizeof(bytes)) ||
+                    bytes > file_size - at - frame)
+                    return false;
+                at += frame + bytes;
+            }
+            return false;
+        }
 
         // On true, `file` is positioned after the tag.
         bool seek_calibration_correction_block(std::istream& file, const CheckpointHeader& header,
@@ -214,12 +258,64 @@ namespace lfs::training {
                 throw std::runtime_error("block length does not match its tensor");
             return field;
         }
+
+        BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
+            constexpr uint64_t kMaxSkyboxBlockBytes = 4096;
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > kMaxSkyboxBlockBytes ||
+                bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("sky background block length is out of bounds");
+            std::string payload(static_cast<size_t>(bytes), '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "sky background");
+            std::istringstream block(payload, std::ios::binary);
+            auto record = BackgroundSH::deserialize_record(block);
+            if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
+                throw std::runtime_error("block length does not match its state");
+            return record;
+        }
+
+        BackgroundSH::State read_skybox_block(std::istream& file, const uint64_t file_size) {
+            return BackgroundSH::state_from_record(read_skybox_record_block(file, file_size));
+        }
+
+        lfs::core::SkyboxSHSnapshot read_skybox_snapshot_block(std::istream& file, const uint64_t file_size) {
+            const auto record = read_skybox_record_block(file, file_size);
+            const auto k = static_cast<size_t>((record.degree + 1) * (record.degree + 1));
+            const float* const src = record.values_cpu.ptr<float>();
+            lfs::core::SkyboxSHSnapshot snapshot{};
+            snapshot.degree = record.degree;
+            snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
+            std::copy_n(src, 3 * k, snapshot.coeffs.begin());
+            snapshot.up_axis = record.up_axis;
+            return snapshot;
+        }
     } // namespace
 
     bool checkpoint_has_calibration_correction(std::istream& source, const uint64_t source_bytes,
                                                const CheckpointHeader& header) {
         return has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) ||
                seek_calibration_correction_block(source, header, source_bytes);
+    }
+
+    bool checkpoint_has_skybox(std::istream& source, const uint64_t source_bytes,
+                               const CheckpointHeader& header) {
+        return seek_trailing_block(source, header, source_bytes, SKYBOX_BACKGROUND_TAG);
+    }
+
+    std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
+        std::istream& source,
+        const std::uint64_t source_bytes,
+        const CheckpointHeader& header) {
+        if (!seek_trailing_block(source, header, source_bytes, SKYBOX_BACKGROUND_TAG))
+            return std::nullopt;
+        try {
+            return read_skybox_snapshot_block(source, source_bytes);
+        } catch (const std::exception& error) {
+            LOG_WARN("Sky background checkpoint block is damaged ({}); ignoring skybox snapshot", error.what());
+            return std::nullopt;
+        }
     }
 
     namespace {
@@ -285,7 +381,7 @@ namespace lfs::training {
                 return;
             }
             if (!((strategy == "mcmc" && magic == 0x4C464D43 && version == 1) ||
-                  (strategy == "mrnf" && magic == 0x4C464252 && version >= 1 && version <= 3) ||
+                  (strategy == "mrnf" && magic == 0x4C464252 && version >= 1 && version <= 4) ||
                   (strategy == "igs+" && magic == 0x4C464947 && version <= 1)))
                 throw std::runtime_error("Unsupported appearance checkpoint strategy");
             if (appearance_read<uint8_t>(source))
@@ -310,6 +406,13 @@ namespace lfs::training {
             }
             if (strategy == "mrnf" && version >= 3)
                 appearance_skip(source, sizeof(double) * 2);
+            if (strategy == "mrnf" && version >= 4) {
+                appearance_skip(source, sizeof(int32_t));
+                if (appearance_read<uint8_t>(source)) {
+                    lfs::core::serialization_detail::skip_serialized_tensor(source);
+                    lfs::core::serialization_detail::skip_serialized_tensor(source);
+                }
+            }
         }
 
         void appearance_skip_grid(std::istream& source) {
@@ -401,7 +504,8 @@ namespace lfs::training {
         const PPISPControllerPool* ppisp_controller_pool,
         const POPSpaController* popspa_controller,
         const AdamOptimizer* popspa_optimizer,
-        const CalibrationCorrection* calibration_correction) {
+        const CalibrationCorrection* calibration_correction,
+        const BackgroundSH* skybox) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -582,17 +686,13 @@ namespace lfs::training {
                 static_cast<std::streamsize>(params_text.size()));
             const auto json_end = destination.tellp();
             if (params.optimization.calibration_correction && calibration_correction) {
-                const uint32_t tag = CALIBRATION_CORRECTION_TAG;
-                destination.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
-                const auto length_pos = destination.tellp();
-                uint64_t bytes = 0;
-                destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
-                destination << calibration_correction->field();
-                const auto block_end = destination.tellp();
-                bytes = static_cast<uint64_t>(block_end - length_pos) - sizeof(bytes);
-                destination.seekp(length_pos);
-                destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
-                destination.seekp(block_end);
+                write_trailing_block(destination, CALIBRATION_CORRECTION_TAG,
+                                     [&](std::ostream& os) { os << calibration_correction->field(); });
+            }
+            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox ||
+                           skybox->step_count() > 0)) {
+                write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
+                                     [&](std::ostream& os) { skybox->serialize(os); });
             }
             const auto end_pos = destination.tellp();
             if (!destination ||
@@ -653,7 +753,8 @@ namespace lfs::training {
         lfs::core::SplatTensorAllocator tensor_allocator,
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
-        CalibrationCorrection* calibration_correction) {
+        CalibrationCorrection* calibration_correction,
+        BackgroundSH* skybox) {
         std::ifstream file;
         if (!lfs::core::open_file_for_read(
                 path, std::ios::binary, file)) {
@@ -675,7 +776,7 @@ namespace lfs::training {
             ppisp, ppisp_controller_pool,
             std::move(tensor_allocator),
             lfs::core::path_to_utf8(path), nullptr,
-            popspa_controller, popspa_optimizer, calibration_correction);
+            popspa_controller, popspa_optimizer, calibration_correction, skybox);
     }
 
     CheckpointLoadResult load_checkpoint(
@@ -691,7 +792,8 @@ namespace lfs::training {
         lfs::core::SplatData* preloaded_model,
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
-        CalibrationCorrection* calibration_correction) {
+        CalibrationCorrection* calibration_correction,
+        BackgroundSH* skybox) {
         try {
             const auto load_started = std::chrono::steady_clock::now();
             if (bool(popspa_controller) != bool(popspa_optimizer))
@@ -1033,6 +1135,17 @@ namespace lfs::training {
             if (loaded_correction.is_valid())
                 loaded_correction = loaded_correction.cuda();
 
+            // The sky only continues a fit as well: a damaged block restarts it from grey.
+            std::optional<BackgroundSH::State> loaded_skybox;
+            if (skybox && seek_trailing_block(file, header, file_size, SKYBOX_BACKGROUND_TAG)) {
+                try {
+                    loaded_skybox = read_skybox_block(file, file_size);
+                } catch (const std::exception& error) {
+                    LOG_WARN("Sky background checkpoint block is damaged ({}); starting from a grey sky", error.what());
+                    loaded_skybox.reset();
+                }
+            }
+
             const size_t max_cap = static_cast<size_t>(loaded_params.optimization.max_cap);
             if (max_cap > loaded_model.size()) {
                 LOG_DEBUG("Reserving capacity: {} (current: {})", max_cap, loaded_model.size());
@@ -1077,6 +1190,14 @@ namespace lfs::training {
                     calibration_correction->field() = std::move(loaded_correction);
                 else
                     calibration_correction->field().zero_();
+            }
+            if (skybox) {
+                if (loaded_skybox) {
+                    skybox->adopt(std::move(*loaded_skybox));
+                    LOG_INFO("Sky background restored (degree {}, step {})", skybox->degree(), skybox->step_count());
+                } else {
+                    skybox->reset();
+                }
             }
             if (popspa_controller && loaded_popspa) {
                 popspa_controller->adopt_checkpoint_state(*loaded_popspa);

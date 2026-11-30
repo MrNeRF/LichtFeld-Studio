@@ -1631,20 +1631,22 @@ namespace lfs::training {
         const size_t noise_rows = noise_infill_rows(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
         lfs::core::SplatData* rendered = &splatData_mutable;
-        source.render = [&](lfs::core::Camera&, lfs::core::Camera& render_camera, const float dilation_scale)
+        source.render = [&](lfs::core::Camera& reference, lfs::core::Camera& render_camera, const float dilation_scale)
             -> lfs::Result<EvaluationRenderResult> {
             try {
+                const lfs::core::Tensor bg_image =
+                    background_image_ ? background_image_(reference, render_camera) : lfs::core::Tensor{};
                 RenderOutput output;
                 if (_params.optimization.gut) {
                     output = gsplat_rasterize(
                         render_camera, *rendered, background,
                         1.0f, _params.optimization.mip_filter,
                         render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
-                        true);
+                        true, bg_image);
                 } else {
                     output = fast_rasterize(
                         render_camera, *rendered, background,
-                        _params.optimization.mip_filter, {}, render_normal,
+                        _params.optimization.mip_filter, bg_image, render_normal,
                         dilation_scale);
                 }
                 auto raw_image = output.image;

@@ -808,6 +808,7 @@
     "options.bg.modulation": "Modulacja",
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -869,7 +870,8 @@
           "color": "Uzywa wybranego stalego koloru tla. Najlepsze przy znanym, spojnym tle albo przewidywalnym treningu.",
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
-          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla."
+          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
+          "skybox": "Uczy gladkiego nieba z kierunku promienia za scena. Używaj przy zdjeciach plenerowych, aby niebo i dalekie tlo modelowalo tlo zamiast unoszacych sie splatow."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",

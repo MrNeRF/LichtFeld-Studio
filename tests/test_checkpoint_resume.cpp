@@ -57,6 +57,7 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/components/popspa_controller.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
@@ -5171,6 +5172,115 @@ namespace {
             EXPECT_TRUE(loaded.params.optimization.calibration_correction);
             EXPECT_EQ(restored.field().to_vector(), std::vector<float>(fixture.values.size(), 0.0f));
             EXPECT_EQ(warnings.size(), 1u);
+        }
+    }
+
+    struct SkyboxCheckpoints : CalibrationCorrectionCheckpoints {
+        lfs::training::BackgroundSH sky;
+        std::vector<float> sky_values;
+
+        SkyboxCheckpoints() {
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            sky_values.resize(3 * 16 * 3);
+            for (size_t i = 0; i < sky_values.size(); ++i)
+                sky_values[i] = 0.003f * static_cast<float>(static_cast<int>(i % 41) - 20) + (i >= 96 ? 0.5f : 0.0f);
+            sky.adopt({.degree = 3,
+                       .step = 7,
+                       .values = lfs::core::Tensor::from_vector(sky_values, {3, 16, 3}, lfs::core::Device::CUDA),
+                       .grad = lfs::core::Tensor::zeros({16, 3}, lfs::core::Device::CUDA),
+                       .up_axis = {0.15f, -0.96f, 0.23f}});
+        }
+
+        std::string write_with(const bool correction, const lfs::core::param::BackgroundMode mode,
+                               const lfs::training::BackgroundSH* sky_ptr) {
+            auto run = params;
+            run.optimization.calibration_correction = correction;
+            run.optimization.bg_mode = mode;
+            std::ostringstream out(std::ios::binary);
+            auto serialized = lfs::training::serialize_checkpoint(out, 1500, strategy, run, nullptr, nullptr, nullptr,
+                                                                  nullptr, nullptr, &warp, sky_ptr);
+            EXPECT_TRUE(serialized.has_value()) << lfs::format_for_developer(serialized.error());
+            return out.str();
+        }
+
+        std::string write_with(const bool correction, const lfs::core::param::BackgroundMode mode) {
+            return write_with(correction, mode, &sky);
+        }
+
+        Loaded load_with(const std::string& bytes, lfs::training::CalibrationCorrection* correction,
+                         lfs::training::BackgroundSH* destination) {
+            Loaded loaded{.model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA), .params = params};
+            lfs::training::MCMC target_strategy(*loaded.model);
+            std::istringstream input(bytes, std::ios::binary);
+            loaded.iteration = lfs::training::load_checkpoint(
+                input, bytes.size(), target_strategy, loaded.params, nullptr, nullptr, nullptr, {},
+                "sky background test", nullptr, nullptr, nullptr, correction, destination);
+            return loaded;
+        }
+    };
+
+    TEST(CheckpointSkyboxTest, RoundTripsWithCalibrationAndReadsFastSnapshot) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        for (const bool correction : {false, true}) {
+            const auto bytes = fixture.write_with(correction, BackgroundMode::Skybox);
+            const auto header = checkpoint_header_of(bytes);
+            lfs::training::BackgroundSH restored(0);
+            lfs::training::CalibrationCorrection warp(5);
+            const auto loaded = fixture.load_with(bytes, &warp, &restored);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(*loaded.iteration, 1500);
+            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skybox);
+            EXPECT_EQ(restored.degree(), 3);
+            EXPECT_EQ(restored.step_count(), 7);
+            EXPECT_EQ(restored.values().to_vector(), fixture.sky_values);
+            EXPECT_EQ(warp.field().to_vector(),
+                      correction ? fixture.values : std::vector<float>(fixture.values.size(), 0.0f));
+
+            std::istringstream snap_in(bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, bytes.size(), header);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_EQ(snap->degree, 3);
+            EXPECT_EQ(snap->revision, 8u);
+            EXPECT_EQ(std::memcmp(snap->coeffs.data(), fixture.sky_values.data(), 48 * sizeof(float)), 0);
+            EXPECT_EQ(snap->up_axis, fixture.sky.up_axis());
+        }
+
+        // Unstepped SolidColor writes no sky block; stepped skybox saved under SolidColor is preserved.
+        const auto plain = fixture.write_with(false, BackgroundMode::SolidColor, nullptr);
+        const auto plain_hdr = checkpoint_header_of(plain);
+        EXPECT_EQ(plain_hdr.params_json_offset + plain_hdr.params_json_size, plain.size());
+        std::istringstream plain_in(plain, std::ios::binary);
+        EXPECT_FALSE(lfs::training::load_checkpoint_skybox(plain_in, plain.size(), plain_hdr).has_value());
+
+        const auto solid_trained = fixture.write_with(false, BackgroundMode::SolidColor, &fixture.sky);
+        lfs::training::BackgroundSH preserved(0);
+        ASSERT_TRUE(fixture.load_with(solid_trained, nullptr, &preserved).iteration.has_value());
+        EXPECT_EQ(preserved.step_count(), 7);
+        EXPECT_EQ(preserved.values().to_vector(), fixture.sky_values);
+    }
+
+    TEST(CheckpointSkyboxTest, DamagedSkyBlockFallsBackToNeutralGrey) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        const auto bytes = fixture.write_with(true, BackgroundMode::Skybox);
+        const auto sky_tag_at = bytes.rfind(std::string("BSFL", 4));
+        ASSERT_NE(sky_tag_at, std::string::npos);
+        auto bad_degree = bytes;
+        bad_degree[sky_tag_at + sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint32_t)] = 4;
+
+        for (const auto& damaged : {bytes.substr(0, bytes.size() - 16), bad_degree}) {
+            lfs::training::BackgroundSH restored;
+            lfs::training::CalibrationCorrection warp(5);
+            const auto loaded = fixture.load_with(damaged, &warp, &restored);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(warp.field().to_vector(), fixture.values);
+            EXPECT_EQ(restored.step_count(), 0);
+            EXPECT_EQ(restored.values().to_vector(), std::vector<float>(3 * 16 * 3, 0.0f));
+
+            const auto hdr = checkpoint_header_of(damaged);
+            std::istringstream snap_in(damaged, std::ios::binary);
+            EXPECT_FALSE(lfs::training::load_checkpoint_skybox(snap_in, damaged.size(), hdr).has_value());
         }
     }
 
