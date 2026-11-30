@@ -271,8 +271,8 @@ namespace lfs::training::kernels {
         constexpr BackwardKernel kBackwardKernels[] = {
             background_sh_backward_kernel<0>, background_sh_backward_kernel<1>, background_sh_backward_kernel<2>,
             background_sh_backward_kernel<3>};
-        static_assert(std::size(kForwardKernels) == sky::kMaxDegree + 1);
-        static_assert(std::size(kBackwardKernels) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kForwardKernels) / sizeof(kForwardKernels[0]) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kBackwardKernels) / sizeof(kBackwardKernels[0]) == sky::kMaxDegree + 1);
 
     } // namespace
 
