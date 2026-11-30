@@ -76,6 +76,10 @@ namespace lfs::core {
                                  bool invert_mask = false, float mask_threshold = 0.5f, bool binarize = true,
                                  bool apply_undistortion = true);
 
+        [[nodiscard]] bool has_cached_mask() const noexcept { return _cached_mask.is_valid(); }
+        // The next load_and_get_mask loads and processes the mask again.
+        void release_cached_mask();
+
         // Same processing as load_and_get_mask for an explicit mask file, without caching.
         Tensor load_mask_file(const std::filesystem::path& path, int resize_factor, int max_width,
                               bool invert_mask, float mask_threshold, bool binarize, bool apply_undistortion) const;
