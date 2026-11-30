@@ -10,6 +10,18 @@
 
 /* Training panel theme overrides. */
 
+.training-preparation-status {
+    background-color: @{alpha(primary,0.08)};
+}
+
+.training-preparation-label {
+    color: @{text};
+}
+
+.training-preparation-indicator {
+    background-color: @{primary};
+}
+
 .training-panel-title {
     color: @{text};
     border-top-color: @{primary};
