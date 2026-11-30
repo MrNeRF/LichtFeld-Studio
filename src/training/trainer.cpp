@@ -3732,6 +3732,9 @@ namespace lfs::training {
         LFS_CUDA_LOG_TEARDOWN(cudaDeviceSynchronize(), nullptr, "shutdown: device sync");
 
         finish_project_writer();
+        // Its hooks still queued, such as the end of the save just joined, would otherwise
+        // run later with this trainer gone.
+        ControlBoundary::instance().discard_callbacks(this);
         project_snapshot_service_.reset();
 
         const bool exiting_headless = params_.optimization.headless;
@@ -4464,33 +4467,18 @@ namespace lfs::training {
     }
 
     void Trainer::run_save_hooks() {
-        decltype(save_hooks_) raised;
-        {
-            std::lock_guard lock(project_snapshot_mutex_);
-            raised.swap(save_hooks_);
-        }
         save_hooks_running_.fetch_add(1, std::memory_order_acq_rel);
         const auto running = makeScopeGuard([this] {
             save_hooks_running_.fetch_sub(1, std::memory_order_acq_rel);
         });
-        for (const auto& [hook, ctx] : raised) {
-            ControlBoundary::instance().dispatch(hook, *ctx);
-        }
-    }
-
-    void Trainer::finish_saves() {
-        wait_for_project_writer();
-        run_save_hooks();
-    }
-
-    void Trainer::queue_save_hook(const ControlHook hook, HookContext ctx) {
-        std::lock_guard lock(project_snapshot_mutex_);
-        save_hooks_.emplace_back(hook, std::make_shared<const HookContext>(std::move(ctx)));
+        // The other hooks stay queued for the drain at the end of their step.
+        ControlBoundary::instance().drain_callbacks({ControlHook::SaveStart, ControlHook::SaveEnd});
     }
 
     void Trainer::queue_refused_save(const HookContext& ctx, std::string error) {
-        queue_save_hook(ControlHook::SaveStart, ctx);
-        queue_save_hook(ControlHook::SaveEnd, ended_save(ctx, false, std::move(error), 0, {},
+        auto& boundary = ControlBoundary::instance();
+        boundary.notify(ControlHook::SaveStart, ctx);
+        boundary.notify(ControlHook::SaveEnd, ended_save(ctx, false, std::move(error), 0, {},
                                                          std::chrono::steady_clock::now()));
     }
 
@@ -5072,7 +5060,7 @@ namespace lfs::training {
         // Before the writer starts, which queues the save's end once it is written.
         const auto save_ctx =
             save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind);
-        queue_save_hook(ControlHook::SaveStart, save_ctx);
+        ControlBoundary::instance().notify(ControlHook::SaveStart, save_ctx);
 
         project_writer_done_.store(
             false, std::memory_order_release);
@@ -5845,15 +5833,13 @@ namespace lfs::training {
                         return captured->metrics;
                     }();
 
-                    auto save_end = std::make_shared<const HookContext>(ended_save(
+                    const auto save_end = ended_save(
                         save_ctx, writer_result.has_value(),
                         writer_result ? std::string{} : save_error_text(writer_result.error()),
-                        written_generation, path, save_began));
+                        written_generation, path, save_began);
                     {
                         std::lock_guard lock(
                             project_snapshot_mutex_);
-                        // With the outcome, so whoever sees this save finished finds its end.
-                        save_hooks_.emplace_back(ControlHook::SaveEnd, std::move(save_end));
                         // A standalone file is not the project being trained.
                         if (!chapters->standalone)
                             last_project_snapshot_path_ = path;
@@ -5887,6 +5873,16 @@ namespace lfs::training {
                                 record_project_at_iteration_failure_locked(chapters->iteration, path,
                                                                            last_project_writer_error_);
                         }
+                        // Under the lock that publishes the outcome, and before the flags say the
+                        // writer is done: whoever sees this save finished, or starts the next
+                        // one, finds this save's end already queued.
+                        ControlBoundary::instance().notify(ControlHook::SaveEnd, save_end);
+                        project_writer_in_flight_.store(
+                            false,
+                            std::memory_order_release);
+                        project_writer_done_.store(
+                            true,
+                            std::memory_order_release);
                     }
                     if (!writer_result) {
                         LOG_ERROR(
@@ -5896,26 +5892,20 @@ namespace lfs::training {
                             lfs::format_for_developer(
                                 writer_result.error()));
                     }
-                    project_writer_in_flight_.store(
-                        false,
-                        std::memory_order_release);
-                    project_writer_done_.store(
-                        true,
-                        std::memory_order_release);
                 });
         } catch (const std::exception& error) {
+            // The flags first: they must not stay "in flight" if building the end fails too.
             project_writer_in_flight_.store(
                 false, std::memory_order_release);
             project_writer_done_.store(
                 true, std::memory_order_release);
+            ControlBoundary::instance().notify(
+                ControlHook::SaveEnd,
+                ended_save(save_ctx, false,
+                           std::string("Failed to start .licht project writer: ") + error.what(),
+                           0, path, std::chrono::steady_clock::now()));
             const std::lock_guard lock(
                 project_snapshot_mutex_);
-            save_hooks_.emplace_back(
-                ControlHook::SaveEnd,
-                std::make_shared<const HookContext>(ended_save(
-                    save_ctx, false,
-                    std::string("Failed to start .licht project writer: ") + error.what(),
-                    0, path, std::chrono::steady_clock::now())));
             fail_project_request_locked(
                 request_id, error.what());
             LOG_ERROR(
@@ -9173,8 +9163,6 @@ namespace lfs::training {
     }
 
     lfs::Status Trainer::train(std::stop_token stop_token) {
-        // A save made before this run, between runs or while paused, ends before it starts.
-        finish_saves();
         // A failed evaluation is reported by the run that recorded it.
         deferred_evaluation_error_.reset();
         const std::uint64_t train_start_epoch = mutation_epoch_;
@@ -9749,8 +9737,6 @@ namespace lfs::training {
                 // Transition to safe control phase and execute deferred Python callbacks
                 lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
                 lfs::training::ControlBoundary::instance().drain_callbacks();
-                // After the step's other hooks: its saves were made after they were raised.
-                run_save_hooks();
 
                 if (*step_result == StepDisposition::Stop) {
                     break;
@@ -10126,8 +10112,6 @@ namespace lfs::training {
                 ctx, get_total_iterations(), is_paused_.load(), false, user_stopped,
                 lfs::training::TrainingPhase::SafeControl);
             auto& boundary = lfs::training::ControlBoundary::instance();
-            // The terminal saves' hooks, before training's end.
-            run_save_hooks();
             boundary.notify(lfs::training::ControlHook::TrainingEnd, ctx);
             boundary.drain_callbacks();
         } catch (const std::exception& e) {

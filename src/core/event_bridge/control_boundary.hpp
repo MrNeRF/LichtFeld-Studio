@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -83,9 +84,12 @@ namespace lfs::training {
         void unregister_callback(ControlHook hook, std::size_t handle);
         void notify(ControlHook hook, const HookContext& ctx);
         void drain_callbacks();
-        // Runs the callbacks registered for `hook` now, on this thread, and leaves the queue
-        // to its drain: for hooks raised where the trainer is, not between a step's phases.
-        void dispatch(ControlHook hook, const HookContext& ctx);
+        // Runs only the queued callbacks of these hooks, in the order they were queued, and
+        // leaves the rest queued: for hooks that must also run where no step drains the queue.
+        void drain_callbacks(std::initializer_list<ControlHook> hooks);
+        // Drops the queued callbacks raised for `trainer`, unrun: a trainer that goes away
+        // takes its queued hooks with it.
+        void discard_callbacks(const Trainer* trainer);
         void clear_all();
 
     private:
@@ -99,6 +103,7 @@ namespace lfs::training {
         };
 
         struct PendingCallback {
+            ControlHook hook;
             std::size_t registration_id;
             Callback cb;
             HookContext ctx;

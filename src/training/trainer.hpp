@@ -454,20 +454,16 @@ namespace lfs::training {
             int iteration,
             std::optional<ProjectSnapshotDocumentContext>
                 document_context = std::nullopt);
-        // Runs the save hooks raised since it last ran, in order, on this thread. Training runs
-        // them after each step's other hooks, and while paused; an owner that saves through
-        // the trainer while no training thread runs calls it once the save settles.
-        // Call it with no lock held.
+        // Runs the save hooks waiting in the hook queue, and only those, in order, on this
+        // thread: for where no step drains the queue. Training calls it while paused; an owner
+        // that saves through the trainer while no training thread runs calls it once the save
+        // settles. Call it with no lock held.
         void run_save_hooks();
         // Whether run_save_hooks() is running them now. A hook can ask for the trainer to be
         // released, and the trainer must outlive its hooks: an owner refuses then.
         [[nodiscard]] bool is_running_save_hooks() const {
             return save_hooks_running_.load(std::memory_order_acquire) > 0;
         }
-        // Waits for a save still being written, then runs the save hooks left, its end
-        // included: as training starts, and for an owner about to release the trainer.
-        // Call it with no lock held and no other thread running save hooks.
-        void finish_saves();
         std::expected<int, std::string> load_checkpoint(const std::filesystem::path& checkpoint_path);
         CheckpointLoadResult load_checkpoint(
             std::istream& source,
@@ -790,9 +786,7 @@ namespace lfs::training {
             int iteration, const lfs::core::Uuid& snapshot_uuid,
             const std::filesystem::path& path, bool standalone,
             ProjectSnapshotWriteKind write_kind);
-        // Raise a save hook, for run_save_hooks(). Call them with no lock held.
-        void queue_save_hook(ControlHook hook, HookContext ctx);
-        // A save given up on before its writer started: its start, and its end, not ok.
+        // A save given up on before its writer started: queues its start, and its end, not ok.
         void queue_refused_save(const HookContext& ctx, std::string error);
         // Several --save-project-at-iter iterations with --save-project-path
         // write one standalone project each; a single one keeps saving through
@@ -952,11 +946,6 @@ namespace lfs::training {
         std::atomic<bool> project_writer_done_{true};
         std::atomic<bool> project_writer_in_flight_{false};
         mutable std::mutex project_snapshot_mutex_;
-        // The save hooks raised and not yet run, in the order raised: a save's start before
-        // its writer starts, its end as the writer publishes how it ended. One writer runs at
-        // a time, so each save's end comes before the next one's start. Guarded by
-        // project_snapshot_mutex_.
-        std::vector<std::pair<ControlHook, std::shared_ptr<const HookContext>>> save_hooks_;
         std::atomic<int> save_hooks_running_{0};
         std::optional<std::filesystem::path>
             requested_project_path_;

@@ -15927,7 +15927,11 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             EXPECT_TRUE(std::filesystem::is_regular_file(
                 project_path));
 
-            lifecycle->updateMaintenance();
+            // A frame runs them once the writer has queued the end.
+            ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+                lifecycle->updateMaintenance();
+                return heard.size() >= 2;
+            }));
             ASSERT_EQ(heard.size(), 2u);
             const auto& [start_hook, start] = heard[0];
             const auto& [end_hook, end] = heard[1];

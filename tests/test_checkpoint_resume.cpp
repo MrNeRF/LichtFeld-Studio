@@ -3382,9 +3382,10 @@ namespace {
         EXPECT_FALSE(training_end.save);
     }
 
-    // A save made during a step runs its hooks with that step's other hooks, after them:
-    // after on_training_start, and after the on_iteration_start and on_post_step of its step.
-    TEST_F(ProjectCheckpointTrainerInstall, SaveHooksRunAfterTheirStepsOtherHooks) {
+    // A save made during a step runs its hooks with that step's other hooks, in the order
+    // they were raised: after on_training_start and, for a save taken after its step's
+    // on_post_step, after that step's on_iteration_start and on_post_step.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveHooksRunInTheOrderTheyHappened) {
         using namespace lfs::training;
         using namespace lfs::test::licht;
         TemporaryDirectory temporary;

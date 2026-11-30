@@ -350,19 +350,22 @@ start and its end, `path`, and `type`: `"save"`, `"autosave"`, `"standalone"`,
 failed; the project's `generation`; the file's size in `bytes`; and `seconds`,
 how long the write took. Every `on_save_start` is followed by exactly one
 `on_save_end` with the same `snapshot_id`, with `ok` false when the file was
-not written, unless the app exits while the file is being written. A save the
+not written, unless the trainer goes away before the end is delivered, for
+example when the app exits or another dataset is loaded right after. A save the
 trainer refuses to write, for example because the model is empty, still calls
 both, with `ok` false; a request it drops without trying, for example one with
 no project file to save to, calls neither.
 
 Both are called whether training is running or not. During training they run
-on the training thread with its other hooks: at the end of each step, after
-that step's `on_iteration_start` and `on_post_step`, and also while training is
-paused. A save's end comes before `on_training_end`, except a save still being
-written when training ends: its end comes after, once the file is written.
-Outside training they run on the thread that saves; for a save from the app
-that is its main thread, at the next frame, with a save's end at the frame
-after its file is written.
+on the training thread with its other hooks, at the end of each step in the
+order they happened. While training is paused they run during the pause, so
+they can come before hooks the paused step raised earlier, such as its
+`on_iteration_start`. A save's end comes before `on_training_end`, except a
+save still being written when training ends: its end comes after, once the
+file is written. In the same way, a save still being written when training
+starts ends after `on_training_start`. Outside training they run on the thread
+that saves; for a save from the app that is its main thread, at the next
+frame, with a save's end at the frame after its file is written.
 
 Inside a model read boundary, `SplatData.shN_rows(rows, degree)` copies only the
 requested SH-rest rows and bands into owned Float32 CPU storage with shape

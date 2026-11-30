@@ -32,6 +32,10 @@ namespace lfs::training {
         static void take_requested_save(Trainer& trainer) {
             trainer.consume_requested_project_snapshot(trainer.project_snapshot_iteration());
         }
+
+        static void finish_write(Trainer& trainer) {
+            trainer.wait_for_project_writer();
+        }
     };
 } // namespace lfs::training
 
@@ -282,8 +286,8 @@ namespace {
             ASSERT_FALSE(manager_.hasLiveTrainingThread());
         }
 
-        // Starts a save as the app does, and leaves its hooks for a frame, which these tests
-        // never run: only clearing the trainer can run them.
+        // Starts a save as the app does, and leaves its hooks for the app's next frame, which
+        // these tests stand in for themselves.
         void startSave() {
             auto& trainer = *manager_.getTrainer();
             ASSERT_NE(trainer.request_project_save(params_.dataset.project_file()), 0u);
@@ -297,34 +301,25 @@ namespace {
         lfs::vis::TrainerManager manager_;
     };
 
-    // Fails if clearing the trainer, as a dataset load or a scene reset does, drops a save it is
-    // still writing: with no training thread, only a later frame would run the save's hooks.
-    TEST_F(TrainingManagerSaveHooksTest, ClearingTheTrainerEndsTheSaveItIsWriting) {
+    // Fails if the save hooks queued for a trainer outlive it: clearing it, as a dataset load
+    // does, drops them, so no later drain runs them with the trainer gone.
+    TEST_F(TrainingManagerSaveHooksTest, ClearingTheTrainerDropsItsQueuedSaveHooks) {
+        using lfs::training::ControlBoundary;
         using lfs::training::ControlHook;
         using lfs::training::HookContext;
-        std::vector<std::pair<ControlHook, HookContext>> heard;
+        int heard = 0;
         {
             lfs::event::ScopedHandler hooks;
             for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
-                hooks.subscribe_hook(hook, [&heard, hook](const HookContext& ctx) {
-                    heard.emplace_back(hook, ctx);
-                });
+                hooks.subscribe_hook(hook, [&heard](const HookContext&) { ++heard; });
             }
             ASSERT_NO_FATAL_FAILURE(startSave());
-            EXPECT_TRUE(heard.empty());
             ASSERT_TRUE(manager_.clearTrainer());
+            ControlBoundary::instance().drain_callbacks({ControlHook::SaveStart, ControlHook::SaveEnd});
         }
 
-        ASSERT_EQ(heard.size(), 2u);
-        const auto& [start_hook, start] = heard[0];
-        const auto& [end_hook, end] = heard[1];
-        EXPECT_EQ(start_hook, ControlHook::SaveStart);
-        EXPECT_EQ(end_hook, ControlHook::SaveEnd);
-        ASSERT_TRUE(start.save);
-        ASSERT_TRUE(end.save);
-        EXPECT_EQ(end.save->snapshot_id, start.save->snapshot_id);
-        EXPECT_TRUE(end.save->ok) << end.save->error;
-        EXPECT_EQ(end.save->bytes, std::filesystem::file_size(params_.dataset.project_file()));
+        EXPECT_EQ(heard, 0);
+        EXPECT_TRUE(std::filesystem::is_regular_file(params_.dataset.project_file()));
     }
 
     // Fails if a save hook that asks for its trainer to be cleared, as lf.clear_scene() from
@@ -345,7 +340,9 @@ namespace {
             hooks.subscribe_hook(ControlHook::SaveEnd, [&](const HookContext&) { ++ends; });
             ASSERT_NO_FATAL_FAILURE(startSave());
             // As a frame runs the hooks, once the save is written.
-            manager_.getTrainer()->finish_saves();
+            auto& trainer = *manager_.getTrainer();
+            lfs::training::TrainerSaveHooksTestAccess::finish_write(trainer);
+            trainer.run_save_hooks();
         }
 
         ASSERT_TRUE(cleared_from_hook.has_value());
@@ -355,26 +352,5 @@ namespace {
         // Outside its hooks, the trainer can go.
         EXPECT_TRUE(manager_.clearTrainer());
         EXPECT_EQ(manager_.getTrainer(), nullptr);
-    }
-
-    // Fails if a save made while paused ends after the run that resumes from it starts: a
-    // resume calls train() without initialize(), and train() runs the save's hooks first.
-    TEST_F(TrainingManagerSaveHooksTest, ResumingRunsTheSaveHooksFirst) {
-        using lfs::training::ControlHook;
-        using lfs::training::HookContext;
-        std::vector<ControlHook> heard;
-        {
-            lfs::event::ScopedHandler hooks;
-            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd, ControlHook::TrainingStart}) {
-                hooks.subscribe_hook(hook, [&heard, hook](const HookContext&) { heard.push_back(hook); });
-            }
-            ASSERT_NO_FATAL_FAILURE(startSave());
-            const auto trained = manager_.getTrainer()->train();
-            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
-        }
-        ASSERT_GE(heard.size(), 3u);
-        EXPECT_EQ(heard[0], ControlHook::SaveStart);
-        EXPECT_EQ(heard[1], ControlHook::SaveEnd);
-        EXPECT_EQ(heard[2], ControlHook::TrainingStart);
     }
 } // namespace
