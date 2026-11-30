@@ -19,6 +19,7 @@ body {
 
 .tree-drag-ghost.invalid {
     border-color: @{error};
+    color: @{alpha(error,0.86)};
 }
 
 .tree-insert-line {
@@ -27,6 +28,7 @@ body {
 
 .tree-insert-line-dot {
     border-radius: 3dp;
+    background-color: @{primary};
 }
 
 .tree-row.keyboard-cursor {
@@ -48,6 +50,7 @@ body {
 /* Scene tree theme overrides. */
 
 body {
+    color: @{text};
     border-color: @{border};
 }
 
@@ -97,10 +100,18 @@ body {
     background-color: @{panel.row_hover};
 }
 
+.tree-row.just-moved {
+    background-color: @{alpha(primary,0.35)};
+}
+
 .tree-drag-ghost {
     background-color: @{surface};
     border-color: @{primary};
     color: @{text};
+}
+
+.tree-drag-ghost-badge {
+    color: @{primary};
 }
 
 .tree-insert-line {
@@ -122,6 +133,10 @@ body {
     image-color: @{text};
 }
 
+.row-icon.type-icon {
+    image-color: @{text_dim};
+}
+
 .row-icon.type-icon.splat        { image-color: @{alpha(info,0.90)}; }
 .row-icon.type-icon.group        { image-color: @{alpha(text_dim,0.80)}; }
 .row-icon.type-icon.ply_sequence { image-color: @{alpha(info,0.86)}; }
@@ -133,6 +148,26 @@ body {
 .row-icon.type-icon.ellipsoid    { image-color: @{alpha(info,0.90)}; }
 .row-icon.type-icon.pointcloud   { image-color: @{alpha(secondary,0.80)}; }
 .row-icon.type-icon.mesh         { image-color: @{alpha(success,0.90)}; }
+
+.row-icon.mask-icon {
+    image-color: @{alpha(success,0.78)};
+}
+
+.row-icon.icon-vis-on {
+    image-color: @{alpha(success,0.85)};
+}
+
+.row-icon.icon-vis-on:hover {
+    image-color: @{success};
+}
+
+.row-icon.icon-vis-off {
+    image-color: @{alpha(error,0.70)};
+}
+
+.row-icon.icon-vis-off:hover {
+    image-color: @{alpha(error,0.86)};
+}
 
 .row-icon.trash-icon {
     image-color: @{alpha(error,0.82)};
@@ -173,6 +208,14 @@ body {
 
 .tree-row.selected .row-icon.trash-icon.trash-disabled {
     image-color: @{alpha(text_dim,0.55)};
+}
+
+.node-icon.keyframe_group {
+    color: @{alpha(warning,0.80)};
+}
+
+.node-icon.keyframe {
+    color: @{alpha(warning,0.90)};
 }
 
 .rename-input {
