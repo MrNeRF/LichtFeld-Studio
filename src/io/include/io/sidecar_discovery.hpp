@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -25,6 +26,8 @@ namespace lfs::io {
 
     struct MaskAssociationOptions {
         bool fail_on_ambiguous_mask = true;
+        // Configured images folder; COLMAP mask keys are relative to it.
+        std::string images_folder = {};
         CancelCallback cancel_requested = {};
     };
 

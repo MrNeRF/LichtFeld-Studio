@@ -3568,10 +3568,12 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(state_mutex_);
             dataset_path = dataset_path_;
         }
-        if (dataset_path.empty()) {
-            if (const auto* params = services().paramsOrNull()) {
+        std::string images_folder;
+        if (const auto* params = services().paramsOrNull()) {
+            if (dataset_path.empty()) {
                 dataset_path = params->getDatasetConfig().data_path;
             }
+            images_folder = params->getDatasetConfig().images;
         }
         if (dataset_path.empty()) {
             return 0;
@@ -3585,7 +3587,7 @@ namespace lfs::vis {
         const auto associated = lfs::io::associate_dataset_masks(
             cameras,
             dataset_path,
-            {.fail_on_ambiguous_mask = false},
+            {.fail_on_ambiguous_mask = false, .images_folder = std::move(images_folder)},
             &mask_discovery_cache_);
         if (!associated) {
             LOG_WARN("Mask refresh failed: {}", associated.error().user_message());

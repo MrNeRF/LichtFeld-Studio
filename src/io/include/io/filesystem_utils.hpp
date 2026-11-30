@@ -806,20 +806,25 @@ namespace lfs::io {
         return root;
     }
 
-    // Shared mask lookup key rule: COLMAP preserves subdirectories in image_name
-    // while Transforms/Blender stores only the filename and mirrors relative to root (stripping images/).
+    // Shared mask lookup key rule: COLMAP preserves subdirectories in image_name and keys
+    // relative to the configured images folder (norm_images_dir), while Transforms/Blender
+    // stores only the filename and mirrors relative to root (stripping images/).
     [[nodiscard]] inline std::string dataset_mask_lookup_name(
         const std::filesystem::path& image_path,
         const std::string& image_name,
-        const std::filesystem::path& norm_dataset_root) {
+        const std::filesystem::path& norm_dataset_root,
+        const std::filesystem::path& norm_images_dir = {}) {
         if (!image_name.empty() &&
             (image_name.find('/') != std::string::npos ||
              image_name.find('\\') != std::string::npos)) {
             return image_name;
         }
 
-        auto relative = detail::strictly_relative_to(
-            detail::normalize_absolute_file_path(image_path), norm_dataset_root);
+        const auto norm_image = detail::normalize_absolute_file_path(image_path);
+        if (auto rel = detail::strictly_relative_to(norm_image, norm_images_dir); !rel.empty())
+            return lfs::core::path_to_utf8(rel);
+
+        auto relative = detail::strictly_relative_to(norm_image, norm_dataset_root);
         if (relative.empty()) {
             return !image_name.empty()
                        ? image_name
@@ -835,8 +840,10 @@ namespace lfs::io {
         const MaskDirCache& cache,
         const std::filesystem::path& image_path,
         const std::string& image_name,
-        const std::filesystem::path& norm_dataset_root) {
-        return cache.lookup(dataset_mask_lookup_name(image_path, image_name, norm_dataset_root));
+        const std::filesystem::path& norm_dataset_root,
+        const std::filesystem::path& norm_images_dir = {}) {
+        return cache.lookup(
+            dataset_mask_lookup_name(image_path, image_name, norm_dataset_root, norm_images_dir));
     }
 
     inline bool paths_equivalent_or_lexically_equal(const std::filesystem::path& lhs, const std::filesystem::path& rhs) {

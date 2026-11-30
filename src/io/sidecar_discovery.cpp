@@ -17,6 +17,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace lfs::io {
@@ -44,31 +45,15 @@ namespace lfs::io {
 
         [[nodiscard]] std::vector<std::filesystem::path> build_base_stamp_dirs(
             const std::filesystem::path& norm_root,
-            const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
-            const std::vector<std::filesystem::path>& discovered_dirs) {
+            const std::span<const std::shared_ptr<lfs::core::Camera>> cameras) {
             std::vector<std::filesystem::path> dirs;
-            std::unordered_set<std::string> seen;
-
-            const auto append_dir = [&](const std::filesystem::path& dir) {
-                if (dir.empty()) {
-                    return;
-                }
-                const std::string key = detail::normalize_lookup_key(dir);
-                if (seen.insert(key).second) {
-                    dirs.push_back(dir);
-                }
-            };
-
-            append_dir(norm_root);
+            dirs.push_back(norm_root);
             for (const auto* folder : MASK_SEARCH_FOLDERS) {
-                append_dir(norm_root / folder);
-            }
-            for (const auto& dir : discovered_dirs) {
-                append_dir(dir);
+                dirs.push_back(norm_root / folder);
             }
             for (const auto& cam : cameras) {
                 if (cam && !cam->mask_path().empty()) {
-                    append_dir(cam->mask_path().parent_path());
+                    dirs.push_back(cam->mask_path().parent_path());
                 }
             }
             return dirs;
@@ -177,18 +162,43 @@ namespace lfs::io {
             }
         }
 
-        std::vector<std::filesystem::path> discovered_dirs;
+        // Stamp folders before they are walked so a mask written during the walk
+        // invalidates the cache instead of hiding behind a newer stamp.
+        std::vector<MaskDiscoveryCache::DirStamp> dir_stamps;
+        std::unordered_set<std::string> stamped;
+        const auto stamp_dir = [&](const std::filesystem::path& dir) {
+            if (!cache || dir.empty() || !stamped.insert(detail::normalize_lookup_key(dir)).second) {
+                return;
+            }
+            MaskDiscoveryCache::DirStamp stamp;
+            stamp.path = dir;
+            stamp.exists = safe_is_directory(dir);
+            if (stamp.exists) {
+                std::error_code ec;
+                const auto mtime = lfs::core::native_fs::last_write_time(dir, ec);
+                if (!ec) {
+                    stamp.mtime = mtime;
+                } else {
+                    stamp.exists = false;
+                }
+            }
+            dir_stamps.push_back(std::move(stamp));
+        };
+        for (const auto& dir : build_base_stamp_dirs(dataset_root, cameras)) {
+            stamp_dir(dir);
+        }
+
         if (!missing_indices.empty()) {
-            MaskDirCache mask_cache(
-                dataset_root,
-                options.cancel_requested,
-                [&](const std::filesystem::path& dir) {
-                    if (cache) {
-                        discovered_dirs.push_back(dir);
-                    }
-                });
+            MaskDirCache mask_cache(dataset_root, options.cancel_requested, stamp_dir);
 
             if (mask_cache.has_mask_dirs()) {
+                const std::filesystem::path images_dir =
+                    options.images_folder.empty()
+                        ? std::filesystem::path{}
+                        : normalize_absolute_dir_path(
+                              dataset_root / lfs::core::utf8_to_path(options.images_folder));
+                // Resolve every camera first so a failure leaves all bindings untouched.
+                std::vector<std::pair<size_t, std::filesystem::path>> resolved;
                 bool warned_ambiguous = false;
                 for (size_t step = 0; step < missing_indices.size(); ++step) {
                     if ((step % detail::CANCEL_POLL_INTERVAL) == 0 &&
@@ -206,10 +216,9 @@ namespace lfs::io {
 
                     const auto& cam = cameras[missing_indices[step]];
                     if (auto lookup = lookup_dataset_mask_normalized(
-                            mask_cache, cam->image_path(), cam->image_name(), dataset_root);
+                            mask_cache, cam->image_path(), cam->image_name(), dataset_root, images_dir);
                         lookup.found()) {
-                        cam->set_mask_path(std::move(lookup.path));
-                        ++result.masks_bound;
+                        resolved.emplace_back(missing_indices[step], std::move(lookup.path));
                     } else if (lookup.ambiguous()) {
                         const std::string msg = format_ambiguous_mask_message(*cam, dataset_root);
                         if (options.fail_on_ambiguous_mask) {
@@ -228,28 +237,14 @@ namespace lfs::io {
                         }
                     }
                 }
+                for (auto& [index, mask_path] : resolved) {
+                    cameras[index]->set_mask_path(std::move(mask_path));
+                }
+                result.masks_bound = resolved.size();
             }
         }
 
         if (cache) {
-            const auto stamp_dirs = build_base_stamp_dirs(dataset_root, cameras, discovered_dirs);
-            std::vector<MaskDiscoveryCache::DirStamp> dir_stamps;
-            dir_stamps.reserve(stamp_dirs.size());
-            for (const auto& dir : stamp_dirs) {
-                MaskDiscoveryCache::DirStamp stamp;
-                stamp.path = dir;
-                stamp.exists = safe_is_directory(dir);
-                if (stamp.exists) {
-                    std::error_code ec;
-                    const auto mtime = lfs::core::native_fs::last_write_time(dir, ec);
-                    if (!ec) {
-                        stamp.mtime = mtime;
-                    } else {
-                        stamp.exists = false;
-                    }
-                }
-                dir_stamps.push_back(std::move(stamp));
-            }
             cache->update(dataset_root, std::move(dir_stamps), cameras);
         }
 

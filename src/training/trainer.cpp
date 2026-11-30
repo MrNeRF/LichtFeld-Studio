@@ -2011,7 +2011,7 @@ namespace lfs::training {
         const auto associated = lfs::io::associate_dataset_masks(
             cameras,
             params_.dataset.data_path,
-            {.fail_on_ambiguous_mask = true},
+            {.fail_on_ambiguous_mask = true, .images_folder = params_.dataset.images},
             &mask_discovery_cache_);
         if (!associated) {
             return lfs::Status::failure(associated.error());

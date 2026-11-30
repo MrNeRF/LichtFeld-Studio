@@ -329,6 +329,104 @@ TEST(SidecarDiscoveryTest, MaskDiscoveryCacheSkipsUnchangedFoldersAndInvalidates
     EXPECT_EQ(cam_c->mask_path(), root / "segmentation" / "nested" / "c.png");
 }
 
+TEST(SidecarDiscoveryTest, MaskDiscoveryCacheSeesMaskWrittenDuringDiscovery) {
+    const ScopedTempDir temp("lfs_sidecar_mask_written_during_walk");
+    const fs::path root = temp.path;
+
+    const fs::path img_a = root / "images" / "a.png";
+    const fs::path img_b = root / "images" / "b.png";
+    write_png_file(img_a);
+    write_png_file(img_b);
+    write_png_file(root / "masks" / "a.png");
+    const fs::path late_mask = root / "masks" / "b.png";
+
+    // Count the cancel polls of one discovery so the mask can be written at the last
+    // one, after the mask folders were walked.
+    size_t poll_count = 0;
+    {
+        const std::vector<std::shared_ptr<lfs::core::Camera>> probe{
+            make_camera("a.png", img_a), make_camera("b.png", img_b)};
+        const auto counted = lfs::io::associate_dataset_masks(
+            probe, root, {.cancel_requested = [&] {
+                ++poll_count;
+                return false;
+            }});
+        ASSERT_TRUE(counted.has_value());
+    }
+    ASSERT_GT(poll_count, 0u);
+
+    auto cam_a = make_camera("a.png", img_a);
+    auto cam_b = make_camera("b.png", img_b);
+    const std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam_a, cam_b};
+    bump_dir_mtime(root / "masks", std::chrono::seconds(-60));
+
+    size_t polls = 0;
+    lfs::io::MaskDiscoveryCache cache;
+    const auto first = lfs::io::associate_dataset_masks(
+        cameras, root,
+        {.cancel_requested = [&] {
+            if (++polls == poll_count) {
+                write_png_file(late_mask);
+            }
+            return false;
+        }},
+        &cache);
+    ASSERT_TRUE(first.has_value()) << lfs::format_for_developer(first.error());
+    EXPECT_EQ(first->masks_bound, 1u);
+    ASSERT_TRUE(fs::exists(late_mask));
+    EXPECT_FALSE(cam_b->has_mask());
+
+    const auto second = lfs::io::associate_dataset_masks(cameras, root, {}, &cache);
+    ASSERT_TRUE(second.has_value()) << lfs::format_for_developer(second.error());
+    EXPECT_EQ(second->masks_bound, 1u);
+    EXPECT_EQ(cam_b->mask_path(), late_mask);
+}
+
+TEST(SidecarDiscoveryTest, AmbiguousMaskFailureBindsNoCamera) {
+    const ScopedTempDir temp("lfs_sidecar_ambiguous_binds_none");
+    const fs::path root = temp.path;
+
+    const fs::path img_a = root / "images" / "a.png";
+    const fs::path img_b = root / "images" / "b.png";
+    write_png_file(img_a);
+    write_png_file(img_b);
+    write_png_file(root / "masks" / "a.png");
+    write_png_file(root / "masks" / "cam_a" / "b.png");
+    write_png_file(root / "masks" / "cam_b" / "b.png");
+    auto cam_a = make_camera("a.png", img_a);
+    auto cam_b = make_camera("b.png", img_b);
+    const std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam_a, cam_b};
+
+    const auto failed = lfs::io::associate_dataset_masks(
+        cameras, root, {.fail_on_ambiguous_mask = true});
+    EXPECT_FALSE(failed.has_value());
+    EXPECT_FALSE(cam_a->has_mask());
+    EXPECT_FALSE(cam_b->has_mask());
+}
+
+TEST(SidecarDiscoveryTest, ColmapMaskRefreshMatchesImportForCustomImagesFolder) {
+    const ScopedTempDir temp("lfs_sidecar_colmap_images_folder");
+    const fs::path root = temp.path;
+
+    const fs::path img = root / "images_8" / "x.png";
+    write_png_file(img);
+    write_png_file(root / "masks" / "x.png");
+    write_png_file(root / "masks" / "other" / "x.png");
+
+    // COLMAP import looks masks up by the image name relative to the images folder.
+    const lfs::io::MaskDirCache import_cache(root);
+    const auto imported = import_cache.lookup("x.png");
+    ASSERT_TRUE(imported.found());
+
+    auto cam = make_camera("x.png", img);
+    const std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam};
+    const auto refreshed = lfs::io::associate_dataset_masks(
+        cameras, root, {.images_folder = "images_8"});
+    ASSERT_TRUE(refreshed.has_value()) << lfs::format_for_developer(refreshed.error());
+    EXPECT_EQ(refreshed->masks_bound, 1u);
+    EXPECT_EQ(cam->mask_path(), imported.path);
+}
+
 TEST_F(SceneSidecarSyncGpuTest, SyncCameraAssetPathsUpdatesNodesAndEmitsTransientMaskMutation) {
     const ScopedTempDir temp("lfs_sidecar_scene_sync");
     const fs::path root = temp.path;
