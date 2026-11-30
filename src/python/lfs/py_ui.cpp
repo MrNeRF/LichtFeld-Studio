@@ -7046,7 +7046,7 @@ namespace lfs::python {
                     return "none";
                 switch (rm->getSplitViewMode()) {
                 case vis::SplitViewMode::GTComparison: return "gt_comparison";
-                case vis::SplitViewMode::PLYComparison: return "ply_comparison";
+                case vis::SplitViewMode::NodeComparison: return "ply_comparison";
                 case vis::SplitViewMode::IndependentDual: return "independent_dual";
                 default: return "none";
                 }
