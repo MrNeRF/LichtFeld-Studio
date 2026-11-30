@@ -1292,6 +1292,8 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     loss_getter, loss_setter = model.bound_binds["cropbox_loss_weight"]
     growth_getter, growth_setter = model.bound_binds["cropbox_growth_inside"]
     growth_percent = model.bound_funcs["cropbox_growth_inside_percent"]
+    lr_percent = model.bound_funcs["cropbox_lr_scale_percent"]
+    loss_percent = model.bound_funcs["cropbox_loss_weight_percent"]
 
     assert controller._gizmo.cropbox_toolbar_signature() == (
         "bicycle_cropbox",
@@ -1337,8 +1339,12 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     assert lr_getter() == "0.420"
     assert loss_getter() == "0.730"
     assert growth_percent() == "100%"
+    assert lr_percent() == "42%"
+    assert loss_percent() == "73%"
     assert "cropbox_lr_scale" in model.handle.dirty_calls
     assert "cropbox_loss_weight" in model.handle.dirty_calls
+    assert "cropbox_lr_scale_percent" in model.handle.dirty_calls
+    assert "cropbox_loss_weight_percent" in model.handle.dirty_calls
     assert "cropbox_growth_inside_percent" in model.handle.dirty_calls
     assert crop_getter() is False
     assert "crop_to_cropbox" in model.handle.dirty_calls
