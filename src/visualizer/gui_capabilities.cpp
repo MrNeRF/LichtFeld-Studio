@@ -22,6 +22,7 @@
 #include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
+#include "training/training_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include <algorithm>
 #include <cmath>
@@ -1329,6 +1330,12 @@ namespace lfs::vis::cap {
         if (targets.empty())
             return std::unexpected("No transform targets provided");
 
+        if (const auto* const trainer = scene_manager.getTrainerManager();
+            trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
+            return std::unexpected(
+                "Cannot bake node transforms while training is active or stopping. Stop training and wait for completion first.");
+        }
+
         auto& scene = scene_manager.getScene();
         std::vector<std::string> bake_names;
         bake_names.reserve(targets.size());
@@ -1346,6 +1353,31 @@ namespace lfs::vis::cap {
                 const glm::mat4 dataset_transform = node->local_transform.get();
                 if (is_identity_transform(dataset_transform))
                     continue;
+
+                const auto inspect_descendants = [&](const auto& self,
+                                                     const core::SceneNode& parent) -> std::pair<bool, bool> {
+                    bool has_camera = false;
+                    bool has_locked = false;
+                    for (const core::NodeId child_id : parent.children) {
+                        const auto* const child = scene.getNodeById(child_id);
+                        if (!child)
+                            continue;
+                        has_camera |= child->type == core::NodeType::CAMERA ||
+                                      child->type == core::NodeType::CAMERA_GROUP;
+                        has_locked |= scene.isNodeEffectivelyLocked(child->id);
+                        const auto nested = self(self, *child);
+                        has_camera |= nested.first;
+                        has_locked |= nested.second;
+                    }
+                    return {has_camera, has_locked};
+                };
+                const auto [has_camera, has_locked] = inspect_descendants(inspect_descendants, *node);
+                if (has_camera) {
+                    return std::unexpected(
+                        "Cannot bake a dataset transform while it contains cameras: camera extrinsics are not transformed by this operation");
+                }
+                if (has_locked)
+                    return std::unexpected("Cannot bake a dataset transform while it contains locked children");
 
                 std::vector<std::string> child_names;
                 for (const core::NodeId child_id : node->children) {
@@ -1386,6 +1418,21 @@ namespace lfs::vis::cap {
                 bake_names.push_back(name);
         }
 
+        // Parent transforms must be applied before selected descendants so a
+        // selection order such as [Model, Dataset] still bakes both transforms.
+        const auto depth = [&](const std::string& name) {
+            size_t value = 0;
+            const auto* node = scene.getNode(name);
+            while (node && node->parent_id != core::NULL_NODE) {
+                ++value;
+                node = scene.getNodeById(node->parent_id);
+            }
+            return value;
+        };
+        std::ranges::stable_sort(bake_names, [&](const std::string& lhs, const std::string& rhs) {
+            return depth(lhs) < depth(rhs);
+        });
+
         if (bake_names.empty())
             return std::unexpected("No bakeable node transforms selected");
 
@@ -1396,6 +1443,7 @@ namespace lfs::vis::cap {
         };
         auto before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
 
+        size_t baked_count = 0;
         for (const auto& name : bake_names) {
             auto* const node = scene.getMutableNode(name);
             if (!node)
@@ -1421,6 +1469,7 @@ namespace lfs::vis::cap {
             } else {
                 continue;
             }
+            ++baked_count;
             scene.markPayloadDiverged(node->id);
 
             preserve_child_world_transforms(scene_manager, *node, local_transform);
@@ -1436,7 +1485,7 @@ namespace lfs::vis::cap {
             std::move(before),
             std::move(after)));
 
-        return bake_names.size();
+        return baked_count;
     }
 
     std::expected<void, std::string> writeGaussianField(SceneManager& scene_manager,

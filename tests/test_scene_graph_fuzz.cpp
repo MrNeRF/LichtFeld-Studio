@@ -5,6 +5,7 @@
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/mesh_data.hpp"
 #include "core/scene.hpp"
+#include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "gui/scene_graph_context_actions.hpp"
@@ -12,6 +13,8 @@
 #include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
+#include "training/trainer.hpp"
+#include "training/training_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
 
 #include <algorithm>
@@ -426,6 +429,76 @@ namespace {
         EXPECT_EQ(baked->local_transform.get(), glm::mat4(1.0f));
         EXPECT_EQ(scene.getNodeById(dataset_id)->local_transform.get(), glm::mat4(1.0f));
     }
+
+    TEST_F(SceneGraphRegression, BakeDatasetBeforeSelectedChildRegardlessOfSelectionOrder) {
+        auto& scene = manager_->getScene();
+        const NodeId dataset_id = scene.addDataset("dataset");
+        const NodeId splat_id = scene.addSplat("child", make_cpu_splat(2, 1.0f), dataset_id);
+        ASSERT_NE(splat_id, lfs::core::NULL_NODE);
+        scene.setNodeTransform(dataset_id, glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, -2.0f, 3.0f)));
+        scene.setNodeTransform(splat_id, glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, -1.0f)));
+
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"child", "dataset"}, "Bake Dataset Transform");
+        ASSERT_TRUE(result) << result.error();
+        EXPECT_EQ(*result, 1u);
+        EXPECT_EQ(scene.getNodeById(splat_id)->local_transform.get(), glm::mat4(1.0f));
+        EXPECT_EQ(scene.getNodeById(dataset_id)->local_transform.get(), glm::mat4(1.0f));
+    }
+
+    TEST_F(SceneGraphRegression, BakeDatasetRejectsLockedChildrenWithoutMovingThem) {
+        auto& scene = manager_->getScene();
+        const NodeId dataset_id = scene.addDataset("dataset");
+        const NodeId splat_id = scene.addSplat("child", make_cpu_splat(2, 1.0f), dataset_id);
+        ASSERT_NE(splat_id, lfs::core::NULL_NODE);
+        const auto dataset_transform = glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, -2.0f, 3.0f));
+        scene.setNodeTransform(dataset_id, dataset_transform);
+        scene.setNodeLocked("child", true);
+        const auto child_transform = scene.getNodeById(splat_id)->local_transform.get();
+
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"dataset"}, "Bake Dataset Transform");
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("locked children"), std::string::npos);
+        EXPECT_EQ(scene.getNodeById(dataset_id)->local_transform.get(), dataset_transform);
+        EXPECT_EQ(scene.getNodeById(splat_id)->local_transform.get(), child_transform);
+    }
+
+    TEST_F(SceneGraphRegression, BakeDatasetRejectsCameraExtrinsicsWithoutMutation) {
+        auto& scene = manager_->getScene();
+        const NodeId dataset_id = scene.addDataset("dataset");
+        scene.addSplat("child", make_cpu_splat(2, 1.0f), dataset_id);
+        scene.addCameraGroup("Cameras", dataset_id, 0);
+        const auto dataset_transform = glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, -2.0f, 3.0f));
+        scene.setNodeTransform(dataset_id, dataset_transform);
+
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"dataset"}, "Bake Dataset Transform");
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("camera extrinsics"), std::string::npos);
+        EXPECT_EQ(scene.getNodeById(dataset_id)->local_transform.get(), dataset_transform);
+    }
+
+    TEST_F(SceneGraphRegression, BakeSelectedNodeTransformsRejectsPausedTraining) {
+        auto& scene = manager_->getScene();
+        const NodeId cameras_id = scene.addCameraGroup("Cameras", lfs::core::NULL_NODE, 1);
+        scene.addCamera("train.png", cameras_id, std::make_shared<lfs::core::Camera>());
+        const NodeId model_id = scene.addSplat("training_model", make_cpu_splat(2, 1.0f));
+        ASSERT_NE(model_id, lfs::core::NULL_NODE);
+        scene.setTrainingModelNode("training_model");
+        const auto model_transform = glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, -2.0f, 3.0f));
+        scene.setNodeTransform(model_id, model_transform);
+
+        auto trainer = std::make_unique<lfs::vis::TrainerManager>();
+        trainer->setScene(&scene);
+        trainer->setTrainerFromCheckpoint(std::make_unique<lfs::training::Trainer>(scene), 0);
+        ASSERT_TRUE(trainer->isPaused());
+        lfs::vis::services().set(trainer.get());
+
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"training_model"}, "Bake Transform");
+        lfs::vis::services().set(static_cast<lfs::vis::TrainerManager*>(nullptr));
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("training is active or stopping"), std::string::npos);
+        EXPECT_EQ(scene.getNodeById(model_id)->local_transform.get(), model_transform);
+    }
+
     TEST_F(SceneGraphRegression, BakeTransformUndoRestoresMeans) {
         auto& scene = manager_->getScene();
         const NodeId node_id = scene.addSplat("bake", make_cpu_splat(2, 1.0f));
