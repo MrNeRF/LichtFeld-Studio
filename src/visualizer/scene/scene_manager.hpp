@@ -485,6 +485,8 @@ namespace lfs::vis {
         bool consolidated_compaction_running_ = false;
         bool consolidated_compaction_pending_ = false;
 
+        [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+
         mutable std::shared_ptr<const SceneRenderState> cached_render_state_;
         mutable std::uint64_t cached_render_scene_generation_ = 0;
         mutable std::uint64_t cached_render_selection_generation_ = 0;
@@ -494,6 +496,7 @@ namespace lfs::vis {
         mutable ContentType cached_render_content_type_ = ContentType::Empty;
         mutable bool cached_render_metadata_only_ = false;
         lfs::io::MaskDiscoveryCache mask_discovery_cache_;
+        mutable bool cached_render_use_combined_ = false;
 
         lfs::event::ScopedHandler event_handlers_;
     };

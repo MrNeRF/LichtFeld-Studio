@@ -76,6 +76,9 @@ namespace lfs::vis::gui {
         glm::mat4 point_cloud_transform{1.0f};
         std::vector<VideoExportMeshSnapshot> meshes;
         std::vector<glm::mat4> model_transforms;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         shaders::EffectScene effect_scene; // of the model slots
         std::vector<int> node_active_sh_degrees;
         std::shared_ptr<lfs::core::Tensor> transform_indices;

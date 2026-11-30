@@ -328,7 +328,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> required_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -347,7 +347,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> optional_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -375,7 +375,7 @@ namespace lfs::vis::project {
         }
 
         template <typename Owner>
-        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::*member) {
+        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::* member) {
             return {.name = name,
                     .write = [member](const Owner& source) { return vec3_json(source.*member); },
                     .read = [member](const Json& json, Owner& destination, const std::string_view prefix, const std::string_view field) {
@@ -389,7 +389,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> vec3_field(
             const std::string_view name,
-            glm::vec3 Owner::*member) {
+            glm::vec3 Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return vec3_json(source.*member); },
@@ -413,7 +413,7 @@ namespace lfs::vis::project {
                   typename AfterAssign = std::nullptr_t>
         JsonField<Owner> enum_field(
             const std::string_view name,
-            Enum Owner::*member,
+            Enum Owner::* member,
             const int minimum,
             const int maximum,
             AfterAssign after_assign = nullptr) {
@@ -501,7 +501,7 @@ namespace lfs::vis::project {
         template <typename Owner, std::size_t Size>
         JsonField<Owner> array_field(
             const std::string_view name,
-            std::array<float, Size> Owner::*member) {
+            std::array<float, Size> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -537,7 +537,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> nullable_positive_float_field(
             const std::string_view name,
-            std::optional<float> Owner::*member) {
+            std::optional<float> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -683,7 +683,7 @@ namespace lfs::vis::project {
                     }),
                 vec3_field("background_color", &RenderSettings::background_color),
                 enum_field("environment_mode", &RenderSettings::environment_mode,
-                           0, 1),
+                           0, 2),
                 custom_field<RenderSettings>(
                     "environment_reference_uuid",
                     [](const RenderSettings&) { return Json(nullptr); },
@@ -971,6 +971,16 @@ namespace lfs::vis::project {
             lfs::rendering::isGutBackend(
                 settings.raster_backend);
         return settings;
+    }
+
+    bool isProjectEnvironmentModeExplicit(
+        const SessionJson& render_settings_json,
+        const EnvironmentBackgroundMode mode) {
+        if (const auto explicit_flag =
+                scalar<bool>(render_settings_json, "environment_mode_explicit")) {
+            return *explicit_flag;
+        }
+        return mode != EnvironmentBackgroundMode::SolidColor;
     }
 
     PanelCameraProjectState
@@ -1740,7 +1750,7 @@ namespace lfs::vis::project {
             using Panel = gui::PanelProjectState;
             const auto nullable_float = [](
                                             const std::string_view name,
-                                            float Panel::*member) {
+                                            float Panel::* member) {
                 return custom_field<Panel>(
                     name,
                     [member](const Panel& panel) {
@@ -2055,7 +2065,7 @@ namespace lfs::vis::project {
                 {"VIEW", "render_settings.camera_metrics_mode", integers({0, 1, 2}), static_cast<int>(Metrics::Off)},
                 {"VIEW", "render_settings.transparency_mode", integers({0, 1, 2}), 0},
                 {"VIEW", "render_settings.ppisp_mode", integers({0, 1}), static_cast<int>(PPISP::AUTO)},
-                {"VIEW", "render_settings.environment_mode", integers({0, 1}), static_cast<int>(Environment::SolidColor)},
+                {"VIEW", "render_settings.environment_mode", integers({0, 1, 2}), static_cast<int>(Environment::SolidColor)},
                 {"VIEW", "render_settings.split_view_mode", integers({0, 1, 2, 3}), static_cast<int>(SplitViewMode::Disabled)},
                 {"VIEW", "render_settings.gt_comparison_mode", integers({0, 1, 2, 3}), static_cast<int>(Comparison::RGB)},
                 {"VIEW", "render_settings.depth_visualization_mode", integers({0, 1}), static_cast<int>(Depth::Palette)},
@@ -2749,6 +2759,8 @@ namespace lfs::vis::project {
             gui_manager->getSequencerUIState();
         auto project_render_settings =
             renderSettingsToProjectJson(settings);
+        project_render_settings["environment_mode_explicit"] =
+            rendering_manager->isEnvironmentModeExplicit();
         if (!settings.environment_map_path.empty() &&
             !is_builtin_environment(settings.environment_map_path)) {
             std::optional<lfs::core::Uuid>
@@ -3844,7 +3856,9 @@ namespace lfs::vis::project {
             restored->gut =
                 lfs::rendering::isGutBackend(
                     restored->raster_backend);
-            rendering->restoreSettingsFromProject(*restored);
+            const bool explicit_environment_mode =
+                isProjectEnvironmentModeExplicit(*settings_json, restored->environment_mode);
+            rendering->restoreSettingsFromProject(*restored, explicit_environment_mode);
 
             // The service transition creates/copies secondary panel state;
             // saved cameras therefore apply only after this call.

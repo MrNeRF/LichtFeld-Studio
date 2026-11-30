@@ -1686,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Renderen met effen achtergrondkleur",
-        "equirect": "Renderen met 360° HDR-omgevingskaart"
+        "equirect": "Renderen met 360° HDR-omgevingskaart",
+        "skybox": "Renderen met de tijdens training geleerde sferische-harmonische skybox"
       },
       "environment_map_preset": {
         "kloofendal": "Ingebouwd: Kloofendal Pure Sky",
@@ -3070,6 +3071,7 @@
     "search_annotations": "Annotaties zoeken...",
     "solid_color": "Effen kleur",
     "equirectangular_hdri": "Equirectangulaire HDRI",
+    "skybox": "Skybox",
     "off": "Uit",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

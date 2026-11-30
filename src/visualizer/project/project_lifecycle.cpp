@@ -25,6 +25,7 @@
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/persisted_settings.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/user_paths.hpp"
 #include "core/utc_time.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -816,6 +817,20 @@ namespace lfs::vis::project {
                     .on_stop_or_error = false,
                     .at_step_boundaries = true,
                 });
+                if (auto* rendering = viewer.getRenderingManager()) {
+                    if (auto snap = trainer->skybox_snapshot()) {
+                        const bool has_bg_shell =
+                            scene_manager.getScene().getNode(std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                        const bool auto_enable =
+                            !has_bg_shell &&
+                            trainer->getParams().optimization.bg_mode ==
+                                lfs::core::param::BackgroundMode::Skybox;
+                        rendering->setLearnedSkybox(std::move(snap), auto_enable);
+                        if (has_bg_shell) {
+                            rendering->deactivateAutoSkyboxMode();
+                        }
+                    }
+                }
             }
             LOG_INFO(
                 "Project trainer restored at iteration {} (dataset={})",
@@ -8985,8 +9000,9 @@ namespace lfs::vis::project {
                         return;
                     }
                     // Display correction is needed even while the training session
-                    // remains stored. Read only appearance, on the hydration worker.
+                    // remains stored. Read only appearance and skybox, on the hydration worker.
                     auto appearance = std::make_shared<lfs::training::CheckpointAppearance>();
+                    std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot;
                     const auto& hydration_report = staged->report();
                     if (hydration_report.checkpoint_uuid && hydration_report.checkpoint_header &&
                         lfs::core::has_flag(hydration_report.checkpoint_header->flags,
@@ -9010,6 +9026,26 @@ namespace lfs::vis::project {
                             }
                         }
                     }
+                    if (hydration_report.checkpoint_uuid && hydration_report.checkpoint_header) {
+                        if (const auto* checkpoint = opened_source->find_checkpoint(*hydration_report.checkpoint_uuid)) {
+                            const auto loaded = checkpoint->visit_stream(
+                                [&](std::istream& source, const std::uint64_t bytes) -> lfs::Result<void> {
+                                    if (auto parsed = lfs::training::load_checkpoint_skybox(
+                                            source, bytes, *hydration_report.checkpoint_header)) {
+                                        skybox_snapshot =
+                                            std::make_shared<const lfs::core::SkyboxSHSnapshot>(std::move(*parsed));
+                                    }
+                                    return {};
+                                });
+                            if (!loaded) {
+                                LOG_WARN("Project skybox restore failed: {}", developerError(loaded.error()));
+                            }
+                        }
+                    }
+                    const bool auto_enable_skybox_on_open =
+                        !hydration_report.checkpoint_params ||
+                        hydration_report.checkpoint_params->optimization.bg_mode ==
+                            lfs::core::param::BackgroundMode::Skybox;
                     const auto payload_staged_at =
                         std::chrono::steady_clock::now();
                     if (project_open_job) {
@@ -9034,7 +9070,7 @@ namespace lfs::vis::project {
                                  selection_mutation_serial,
                                  selected_node_uuids,
                                  restore_ticket,
-                                 plan, appearance, hydration_started,
+                                 plan, appearance, skybox_snapshot, auto_enable_skybox_on_open, hydration_started,
                                  source_opened_at,
                                  payload_staged_at,
                                  queued_at, project_open_job] {
@@ -9079,6 +9115,36 @@ namespace lfs::vis::project {
                                     if (appearance->ppisp) {
                                         manager->setAppearanceModel(std::move(appearance->ppisp),
                                                                     std::move(appearance->controller), true);
+                                    }
+                                    bool has_bg_shell =
+                                        manager->getScene().getNode(
+                                            std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                                    if (!has_bg_shell && skybox_snapshot && auto_enable_skybox_on_open &&
+                                        lfs::core::skybox_snapshot_is_non_black(*skybox_snapshot)) {
+                                        const auto view_mode =
+                                            document->view().dom().get<int>("render_settings.environment_mode");
+                                        const auto view_explicit =
+                                            document->view().dom().get<bool>("render_settings.environment_mode_explicit");
+                                        const bool legacy_skybox_project =
+                                            !view_explicit.has_value() ||
+                                            (view_mode && *view_mode == 2 && !*view_explicit);
+                                        if (legacy_skybox_project) {
+                                            has_bg_shell =
+                                                lfs::core::upsert_skybox_background_node(
+                                                    manager->getScene(), *skybox_snapshot) != lfs::core::NULL_NODE;
+                                        }
+                                    }
+                                    if (auto* rendering = viewer_.getRenderingManager()) {
+                                        if (skybox_snapshot) {
+                                            rendering->setLearnedSkybox(
+                                                std::move(skybox_snapshot),
+                                                auto_enable_skybox_on_open && !has_bg_shell);
+                                            if (has_bg_shell) {
+                                                rendering->deactivateAutoSkyboxMode();
+                                            }
+                                        } else {
+                                            rendering->clearLearnedSkybox();
+                                        }
                                     }
                                     manager->changeContentType(
                                         inferContentType(
@@ -9444,6 +9510,7 @@ namespace lfs::vis::project {
         // preset. Preserve the live panel arrangement and desktop geometry.
         viewer_.resetProjectState(/*reset_panel_registry=*/false);
         if (auto* rendering = viewer_.getRenderingManager()) {
+            rendering->clearLearnedSkybox();
             const auto live = rendering->getSettings();
             // Per-project fields are those VIEW.render_settings replaces on open.
             // A default document resets them; fields the chapter does not store stay.

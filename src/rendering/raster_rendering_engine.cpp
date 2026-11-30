@@ -230,7 +230,8 @@ namespace lfs::rendering {
                 focal_y,
                 center_x,
                 center_y,
-                &frame_view.rotation[0][0]);
+                &frame_view.rotation[0][0],
+                frame_view.orthographic);
             return {dir.x, dir.y, dir.z};
         }
 
@@ -250,13 +251,36 @@ namespace lfs::rendering {
                 return image;
             }
 
+            const float exposure = std::exp2(request.environment.exposure);
+            const float rotation = glm::radians(request.environment.rotation_degrees);
+            if (request.environment.skybox_sh) {
+                const auto& snapshot = *request.environment.skybox_sh;
+                const glm::mat3& world_to_data = request.environment.skybox_world_to_data;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const glm::vec3 world_dir = environmentDirectionForPixel(
+                            request.frame_view, x, y, request.environment.equirectangular);
+                        const auto rotated = envmath::rotateAroundY(
+                            {world_dir.x, world_dir.y, world_dir.z}, rotation);
+                        const glm::vec3 data_dir = glm::normalize(
+                            world_to_data * glm::vec3(rotated.x, rotated.y, rotated.z));
+                        const auto rgb = lfs::core::eval_skybox_sh_rgb(
+                            snapshot, data_dir.x, data_dir.y, data_dir.z);
+                        const size_t pixel =
+                            static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+                        image[pixel] = std::max(rgb[0] * exposure, 0.0f);
+                        image[pixel_count + pixel] = std::max(rgb[1] * exposure, 0.0f);
+                        image[2 * pixel_count + pixel] = std::max(rgb[2] * exposure, 0.0f);
+                    }
+                }
+                return image;
+            }
+
             auto environment = loadEnvironmentImageShared(request.environment.map_path);
             if (!environment) {
                 return std::unexpected(environment.error());
             }
 
-            const float exposure = std::exp2(request.environment.exposure);
-            const float rotation = glm::radians(request.environment.rotation_degrees);
             for (int y = 0; y < height; ++y) {
                 for (int x = 0; x < width; ++x) {
                     glm::vec3 world_dir = environmentDirectionForPixel(

@@ -707,7 +707,8 @@ namespace lfs::vis {
 
             const auto load_environment = [&params](const VulkanEnvironmentParams& environment) {
                 std::shared_ptr<const lfs::rendering::EnvironmentImage> image;
-                if (!params.loss_visualization && environment.enabled && environment.map_path) {
+                if (!params.loss_visualization && environment.enabled && !environment.skybox_sh &&
+                    environment.map_path && !environment.map_path->empty()) {
                     auto loaded = lfs::rendering::loadEnvironmentImageShared(*environment.map_path);
                     if (loaded) {
                         image = *loaded;
@@ -830,7 +831,7 @@ namespace lfs::vis {
                     const auto& environment = panel.environment;
                     const auto& image = environment_image;
                     glm::vec3 background{0.0f};
-                    if (image) {
+                    if (environment.skybox_sh || image) {
                         namespace math = lfs::rendering::envmath;
                         auto direction = math::environmentWorldDirection(
                             panel_u * environment.viewport_size.x - 0.5f,
@@ -839,17 +840,30 @@ namespace lfs::vis {
                             environment.equirectangular_view,
                             environment.intrinsics.x, environment.intrinsics.y,
                             environment.intrinsics.z, environment.intrinsics.w,
-                            &environment.camera_to_world[0][0]);
+                            &environment.camera_to_world[0][0],
+                            environment.orthographic);
                         direction = math::rotateAroundY(direction, environment.rotation_radians);
-                        const auto uv = math::equirectUvForDirection(direction);
-                        const auto radiance = math::sampleEnvironmentBilinear(
-                            [&](const int sx, const int sy) {
-                                const auto offset = (static_cast<std::size_t>(sy) * image->width + sx) * 3;
-                                return math::Vec3{image->pixels[offset], image->pixels[offset + 1], image->pixels[offset + 2]};
-                            },
-                            uv.u, uv.v, image->width, image->height);
-                        const auto shaded = math::shadeEnvironmentRadiance(radiance, std::exp2(environment.exposure));
-                        background = {shaded.x, shaded.y, shaded.z};
+                        if (environment.skybox_sh) {
+                            const glm::vec3 data_dir = glm::normalize(
+                                environment.skybox_world_to_data *
+                                glm::vec3(direction.x, direction.y, direction.z));
+                            const auto rgb = lfs::core::eval_skybox_sh_rgb(
+                                *environment.skybox_sh, data_dir.x, data_dir.y, data_dir.z);
+                            const float exposure_scale = std::exp2(environment.exposure);
+                            background = glm::max(
+                                glm::vec3(rgb[0], rgb[1], rgb[2]) * exposure_scale,
+                                glm::vec3(0.0f));
+                        } else {
+                            const auto uv = math::equirectUvForDirection(direction);
+                            const auto radiance = math::sampleEnvironmentBilinear(
+                                [&](const int sx, const int sy) {
+                                    const auto offset = (static_cast<std::size_t>(sy) * image->width + sx) * 3;
+                                    return math::Vec3{image->pixels[offset], image->pixels[offset + 1], image->pixels[offset + 2]};
+                                },
+                                uv.u, uv.v, image->width, image->height);
+                            const auto shaded = math::shadeEnvironmentRadiance(radiance, std::exp2(environment.exposure));
+                            background = {shaded.x, shaded.y, shaded.z};
+                        }
                     }
                     const float alpha = std::get<3>(data) >= 4
                                             ? std::clamp(sample(std::get<0>(data), std::get<1>(data), std::get<2>(data),
@@ -1003,12 +1017,23 @@ namespace lfs::vis {
             return metadata;
         }
 
+        [[nodiscard]] glm::mat3 skyboxWorldToData(const SceneRenderState& scene_state) {
+            return scene_state.skybox_world_to_data;
+        }
+
         [[nodiscard]] VulkanEnvironmentParams makeEnvironmentParams(
             const lfs::rendering::FrameView& frame_view, const RenderSettings& settings,
-            const std::shared_ptr<const std::filesystem::path>& environment_map_path) {
+            const std::shared_ptr<const std::filesystem::path>& environment_map_path,
+            const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox,
+            const glm::mat3& skybox_world_to_data) {
             VulkanEnvironmentParams environment;
-            environment.enabled = environmentBackgroundEnabled(settings);
-            environment.map_path = environment_map_path;
+            const bool has_skybox = learned_skybox != nullptr;
+            const bool use_skybox =
+                settings.environment_mode == EnvironmentBackgroundMode::Skybox && has_skybox;
+            environment.enabled = environmentBackgroundEnabled(settings, has_skybox);
+            environment.map_path = use_skybox ? nullptr : environment_map_path;
+            environment.skybox_sh = use_skybox ? learned_skybox : nullptr;
+            environment.skybox_world_to_data = skybox_world_to_data;
             environment.camera_to_world = frame_view.rotation;
             environment.viewport_size =
                 glm::vec2(static_cast<float>(frame_view.size.x), static_cast<float>(frame_view.size.y));
@@ -1025,6 +1050,7 @@ namespace lfs::vis {
             environment.exposure = settings.environment_exposure;
             environment.rotation_radians = glm::radians(settings.environment_rotation_degrees);
             environment.equirectangular_view = settings.equirectangular;
+            environment.orthographic = frame_view.orthographic;
             return environment;
         }
 
@@ -1035,7 +1061,8 @@ namespace lfs::vis {
             const FrameContext& frame_ctx,
             const RenderSettings& settings,
             const VulkanSplitViewParams& split_view_params,
-            const std::shared_ptr<const std::filesystem::path>& environment_map_path) {
+            const std::shared_ptr<const std::filesystem::path>& environment_map_path,
+            const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox) {
             RenderingManager::VulkanMeshFrame frame;
             const auto vp_data = frame_ctx.makeViewportData();
             frame.view_projection = vp_data.getProjectionMatrix() * vp_data.getViewMatrix();
@@ -1050,7 +1077,9 @@ namespace lfs::vis {
             }
 
             const auto frame_view = frame_ctx.makeFrameView();
-            frame.environment = makeEnvironmentParams(frame_view, settings, environment_map_path);
+            frame.environment = makeEnvironmentParams(
+                frame_view, settings, environment_map_path, learned_skybox,
+                skyboxWorldToData(frame_ctx.scene_state));
 
             frame.split_view = split_view_params;
 
@@ -1943,12 +1972,67 @@ namespace lfs::vis {
             lfs::core::GlobalArenaManager::instance().clear_external_backing();
             vksplat_viewport_renderer_->releaseScratchOnIdle(true);
         }
+        SceneManager* const scene_manager = context.scene_manager;
+        auto* const trainer_manager = scene_manager ? scene_manager->getTrainerManager() : nullptr;
+        if (trainer_manager) {
+            if (const auto* trainer = trainer_manager->getTrainer()) {
+                bool skybox_changed = false;
+                bool mode_changed = false;
+                if (auto live_snap = trainer->skybox_snapshot()) {
+                    const bool trainer_uses_skybox =
+                        trainer->getParams().optimization.bg_mode ==
+                        lfs::core::param::BackgroundMode::Skybox;
+                    std::lock_guard lock(settings_mutex_);
+                    const bool snap_differs =
+                        learned_skybox_trainer_ != trainer || !learned_skybox_ ||
+                        learned_skybox_->revision != live_snap->revision ||
+                        learned_skybox_->degree != live_snap->degree ||
+                        learned_skybox_->coeffs != live_snap->coeffs;
+                    if (snap_differs) {
+                        learned_skybox_ = std::move(live_snap);
+                        learned_skybox_trainer_ = trainer;
+                        skybox_changed = true;
+                    }
+                    if (auto_enabled_skybox_trainer_ != trainer && trainer_uses_skybox) {
+                        auto_enabled_skybox_trainer_ = trainer;
+                        if (settings_.environment_mode == EnvironmentBackgroundMode::SolidColor &&
+                            !project_environment_mode_explicit_) {
+                            settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                            skybox_changed = true;
+                            mode_changed = true;
+                        }
+                    }
+                } else {
+                    std::lock_guard lock(settings_mutex_);
+                    if (learned_skybox_trainer_ != nullptr || learned_skybox_ != nullptr) {
+                        learned_skybox_.reset();
+                        learned_skybox_trainer_ = nullptr;
+                        auto_enabled_skybox_trainer_ = nullptr;
+                        skybox_changed = true;
+                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                            settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                            mode_changed = true;
+                        }
+                    }
+                }
+                if (mode_changed) {
+                    markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+                    auto& generation = app_store().render_settings_generation;
+                    generation.set(generation.get() + 1);
+                } else if (skybox_changed) {
+                    markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+                }
+            }
+        }
         std::shared_ptr<const std::filesystem::path> environment_map_path;
-        RenderSettings frame_settings = [this, &environment_map_path] {
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
+        RenderSettings frame_settings = [this, &environment_map_path, &learned_skybox] {
             std::lock_guard lock(settings_mutex_);
             environment_map_path = environment_map_path_;
+            learned_skybox = learned_skybox_;
             return settings_;
         }();
+        const bool has_learned_skybox = learned_skybox != nullptr;
         if (context.preparing_import && splitViewUsesNodeComparison(frame_settings.split_view_mode) && context.scene_manager) {
             const auto nodes = nodeComparisonNodes(context.scene_manager->getScene());
             for (size_t index = 0; index < nodes.size(); ++index) {
@@ -1962,8 +2046,6 @@ namespace lfs::vis {
             }
         }
 
-        SceneManager* const scene_manager = context.scene_manager;
-        auto* const trainer_manager = scene_manager ? scene_manager->getTrainerManager() : nullptr;
         const bool is_training = scene_manager && scene_manager->hasDataset() &&
                                  trainer_manager && trainer_manager->isTrainingActive();
         const bool training_initializing = trainer_manager &&
@@ -2385,7 +2467,7 @@ namespace lfs::vis {
             has_meshes = std::any_of(scene_state.meshes.begin(),
                                      scene_state.meshes.end(),
                                      [](const auto& mesh) { return mesh.mesh || mesh.collision; });
-            has_environment = environmentBackgroundEnabled(frame_settings);
+            has_environment = environmentBackgroundEnabled(frame_settings, has_learned_skybox);
             has_render_content =
                 has_visible_gaussian_model || has_point_cloud || has_comparison_point_cloud || has_meshes || has_environment;
         };
@@ -2722,6 +2804,7 @@ namespace lfs::vis {
             .viewport_pos = {0, 0},
             .frame_dirty = frame_dirty,
             .training_active = is_training,
+            .has_learned_skybox = has_learned_skybox,
             .deterministic_export = context.deterministic_export,
             .gaussian_selection_visible = gaussian_selection_visible_,
             .cursor_preview = viewport_overlay_service_.cursorPreview(),
@@ -3003,7 +3086,7 @@ namespace lfs::vis {
         const auto mesh_background_panel = [&]() -> RenderedPanel {
             const glm::vec4 color{
                 frame_settings.background_color,
-                environmentBackgroundUsesTransparentViewerCompositing(frame_settings) ? 0.0f : 1.0f};
+                environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox) ? 0.0f : 1.0f};
             if (!mesh_only_split_background_ ||
                 glm::any(glm::notEqual(mesh_only_split_background_color_, color))) {
                 auto image = lfs::core::Tensor::from_vector(
@@ -3051,7 +3134,8 @@ namespace lfs::vis {
                          .node_visibility_mask = {}},
                     .filters = state.filters,
                     .overlay = state.overlay,
-                    .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(frame_settings)};
+                    .transparent_background =
+                        environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox)};
                 auto auxiliary_engine = ensure_auxiliary_rendering_engine();
                 if (!auxiliary_engine) {
                     return std::unexpected(auxiliary_engine.error());
@@ -3103,7 +3187,8 @@ namespace lfs::vis {
                     .scene = scene,
                     .filters = state.filters,
                     .overlay = state.overlay,
-                    .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(frame_settings)};
+                    .transparent_background =
+                        environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox)};
                 if (comparison_node && comparison_node->node && scene_manager &&
                     splitViewUsesNodeComparison(frame_settings.split_view_mode)) {
                     // Each panel draws one owned model. Scope selection,
@@ -4233,8 +4318,9 @@ namespace lfs::vis {
             // reduced scene resolution changes its size after presentation scaling.
             pending_split_view.coordinate_extent =
                 rendered_image_contains_ground_truth ? gt_comparison_size : render_size;
-            if (environmentBackgroundUsesTransparentViewerCompositing(frame_settings)) {
+            if (environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox)) {
                 const bool independent = splitViewUsesIndependentPanels(frame_settings.split_view_mode) && !isSplitWipeActive();
+                const glm::mat3 world_to_data = skyboxWorldToData(frame_ctx.scene_state);
                 const auto panel_environment = [&](const Viewport& viewport, const VulkanSplitViewPanel& panel) {
                     const glm::ivec2 size = independent
                                                 ? glm::ivec2{std::max(static_cast<int>(std::lround(
@@ -4242,7 +4328,9 @@ namespace lfs::vis {
                                                                       1),
                                                              render_size.y}
                                                 : render_size;
-                    return makeEnvironmentParams(frame_ctx.makeFrameView(viewport, size), frame_settings, environment_map_path);
+                    return makeEnvironmentParams(
+                        frame_ctx.makeFrameView(viewport, size), frame_settings, environment_map_path,
+                        learned_skybox, world_to_data);
                 };
                 pending_split_view.left.environment = panel_environment(context.viewport, pending_split_view.left);
                 pending_split_view.right.environment = panel_environment(
@@ -4403,8 +4491,9 @@ namespace lfs::vis {
                 split_view_service_.updateInfo(FrameResources{});
 
                 if (!frame_ctx.scene_state.meshes.empty() ||
-                    environmentBackgroundEnabled(frame_settings)) {
-                    auto mesh_frame = populateMeshFrame(frame_ctx, frame_settings, pending_split_view, environment_map_path);
+                    environmentBackgroundEnabled(frame_settings, has_learned_skybox)) {
+                    auto mesh_frame = populateMeshFrame(
+                        frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
                     populate_split_mesh_panels(mesh_frame);
                     if (render_result->depth_image_view != VK_NULL_HANDLE) {
                         // Hardware depth attachment stores Vulkan-native NDC z; the
@@ -4676,7 +4765,7 @@ namespace lfs::vis {
                         note_lod_page_generation(render_result.lod_page_generation);
                         note_vksplat_render_progress(render_result);
                         const bool transparent_viewer_compositing =
-                            environmentBackgroundUsesTransparentViewerCompositing(frame_settings);
+                            environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
                         lfs::rendering::FrameMetadata metadata{};
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
@@ -4687,10 +4776,12 @@ namespace lfs::vis {
                             // the current camera and splat depth view.
                             const bool publish_mesh_frame =
                                 !frame_ctx.scene_state.meshes.empty() ||
-                                environmentBackgroundEnabled(frame_settings) ||
+                                environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
                                 render_result.depth_image_view != VK_NULL_HANDLE;
                             if (publish_mesh_frame) {
-                                auto mesh_frame = populateMeshFrame(frame_ctx, frame_settings, pending_split_view, environment_map_path);
+                                auto mesh_frame = populateMeshFrame(
+                                    frame_ctx, frame_settings, pending_split_view, environment_map_path,
+                                    learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
@@ -4719,6 +4810,11 @@ namespace lfs::vis {
                         };
 
                         const lfs::rendering::FrameView capture_frame_view = request.frame_view;
+                        const bool use_skybox_capture =
+                            transparent_viewer_compositing &&
+                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skybox &&
+                            has_learned_skybox;
+                        const glm::mat3 capture_skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
                         const auto make_capture_composite_request =
                             [&]() -> lfs::rendering::VideoCompositeFrameRequest {
                             return {
@@ -4733,9 +4829,11 @@ namespace lfs::vis {
                                 .background_color = frame_settings.background_color,
                                 .environment =
                                     {.enabled = transparent_viewer_compositing,
-                                     .map_path = transparent_viewer_compositing
+                                     .map_path = (transparent_viewer_compositing && !use_skybox_capture)
                                                      ? lfs::core::utf8_to_path(frame_settings.environment_map_path)
                                                      : std::filesystem::path{},
+                                     .skybox_sh = use_skybox_capture ? learned_skybox : nullptr,
+                                     .skybox_world_to_data = capture_skybox_world_to_data,
                                      .exposure = frame_settings.environment_exposure,
                                      .rotation_degrees = frame_settings.environment_rotation_degrees,
                                      .equirectangular = frame_settings.equirectangular},
@@ -4807,6 +4905,8 @@ namespace lfs::vis {
                                                     // Never expose straight-alpha RGB as an opaque capture.
                                                     auto fallback_request = capture_composite_request;
                                                     fallback_request.environment.enabled = false;
+                                                    fallback_request.environment.skybox_sh.reset();
+                                                    fallback_request.environment.map_path.clear();
                                                     fallback_request.background_color = glm::vec3(0.0f);
                                                     composited = engine->renderVideoCompositeFrame(*materialized, fallback_request);
                                                     if (!composited) {
@@ -4895,6 +4995,8 @@ namespace lfs::vis {
                                         // Never expose straight-alpha RGB as an opaque capture.
                                         auto fallback_request = capture_composite_request;
                                         fallback_request.environment.enabled = false;
+                                        fallback_request.environment.skybox_sh.reset();
+                                        fallback_request.environment.map_path.clear();
                                         fallback_request.background_color = glm::vec3(0.0f);
                                         composited = engine->renderVideoCompositeFrame(*materialized, fallback_request);
                                         if (!composited) {
@@ -5051,10 +5153,12 @@ namespace lfs::vis {
 
         const bool publish_gpu_pass =
             (rendered_image || render_error.empty() || pending_split_view.enabled) &&
-            (environmentBackgroundEnabled(frame_settings) || !frame_ctx.scene_state.meshes.empty() ||
+            (environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
+             !frame_ctx.scene_state.meshes.empty() ||
              pending_split_view.enabled);
         if (publish_gpu_pass) {
-            VulkanMeshFrame gpu_mesh_frame = populateMeshFrame(frame_ctx, frame_settings, pending_split_view, environment_map_path);
+            VulkanMeshFrame gpu_mesh_frame = populateMeshFrame(
+                frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
             gpu_mesh_frame.gt_camera = rendered_gt_camera;
             populate_split_mesh_panels(gpu_mesh_frame);
 

@@ -13,8 +13,11 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "io/selection_chapter.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/environment_image.hpp"
+#include "rendering/environment_math.hpp"
 #include "rendering/rendering_types.hpp"
+#include "training/checkpoint.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,6 +41,24 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] bool isEncodedSplatKind(const std::string_view kind) noexcept {
             return kind == "ply" || kind == "sog" || kind == "ssog" || kind == "spz";
+        }
+
+        // Inverse of ACES filmic + gamma 1/2.2 so baked skybox equirect maps round-trip through HDR viewers.
+        [[nodiscard]] float inverseAcesSrgb(const float srgb_in) noexcept {
+            const float srgb = std::clamp(srgb_in, 0.0f, 0.995f);
+            if (!(srgb > 0.0f))
+                return 0.0f;
+            const double y = std::pow(static_cast<double>(srgb), 2.2);
+            constexpr double kA = 2.51;
+            constexpr double kB = 0.03;
+            constexpr double kC = 2.43;
+            constexpr double kD = 0.59;
+            constexpr double kE = 0.14;
+            const double qa = kA - kC * y;
+            const double qb = kB - kD * y;
+            const double qc = -kE * y;
+            const double disc = std::max(qb * qb - 4.0 * qa * qc, 0.0);
+            return static_cast<float>(std::max((-qb + std::sqrt(disc)) / (2.0 * qa), 0.0));
         }
 
         [[nodiscard]] const char* requestedFallbackExtension(const ExportFormat format) noexcept {
@@ -378,6 +399,39 @@ namespace lfs::vis::gui {
             }
             if (publication.environment_source.empty())
                 throw std::runtime_error("gallery_project_hdr_unavailable: The HDR background file is missing.");
+        } else if (settings->environment_mode == EnvironmentBackgroundMode::Skybox) {
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+            if (const auto ckpt_uuid = document->bound_checkpoint_uuid(); ckpt_uuid && *ckpt_uuid) {
+                if (const auto* checkpoint = document->find_checkpoint(**ckpt_uuid)) {
+                    (void)checkpoint->visit_stream(
+                        [&](std::istream& input, const std::uint64_t bytes) -> lfs::Result<void> {
+                            if (auto header = core::load_checkpoint_header(input, bytes)) {
+                                if (auto parsed = lfs::training::load_checkpoint_skybox(input, bytes, *header)) {
+                                    skybox =
+                                        std::make_shared<const lfs::core::SkyboxSHSnapshot>(std::move(*parsed));
+                                }
+                            }
+                            return {};
+                        });
+                }
+            }
+            if (skybox) {
+                publication.skybox_sh = std::move(skybox);
+                publication.skybox_exposure = settings->environment_exposure;
+                publication.skybox_rotation_degrees = settings->environment_rotation_degrees;
+                if (publication.nodes.size() == 1) {
+                    const glm::mat4 vis_transform =
+                        rendering::dataWorldTransformToVisualizerWorld(
+                            publication.nodes.front().snapshot.world_transform);
+                    publication.skybox_world_to_data =
+                        glm::transpose(rendering::orthonormalizedRotation(vis_transform));
+                } else {
+                    publication.skybox_world_to_data = rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+                }
+            } else {
+                publication.published_render["environment_mode"] =
+                    static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+            }
         }
         verifyGalleryProjectCommit(source.source_path, commit_uuid);
     }
@@ -447,6 +501,12 @@ namespace lfs::vis::gui {
         checked(document.edit_sequencer().dom().set_json("playback_speed", request.published_playback_speed));
         auto render = request.published_render.is_null() ? project::SessionJson::object() : request.published_render;
         render["environment_reference_uuid"] = nullptr;
+        if (request.skybox_sh) {
+            // Exposure, rotation, and basis are baked into environment.lfsenv for gallery HDR playback.
+            render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::Equirectangular);
+            render["environment_exposure"] = 0.0;
+            render["environment_rotation_degrees"] = 0.0;
+        }
         checked(document.edit_view().dom().set_json("render_settings", render));
         auto published_camera =
             request.published_camera.is_null() ? project::SessionJson{{"panel", "primary"}} : request.published_camera;
@@ -468,7 +528,8 @@ namespace lfs::vis::gui {
             return id;
         };
         const auto node_count = request.nodes.size();
-        const float geometry_span = request.environment_source.empty() ? 1.0f : 0.9f;
+        const bool has_environment = !request.environment_source.empty() || request.skybox_sh != nullptr;
+        const float geometry_span = has_environment ? 0.9f : 1.0f;
         for (size_t i = 0; i < node_count; ++i) {
             if (report && !report(static_cast<float>(i) / static_cast<float>(node_count) * geometry_span,
                                   "Preparing scene for upload"))
@@ -593,7 +654,45 @@ namespace lfs::vis::gui {
             throw std::runtime_error("There are no visible splats to upload.");
         throwIfCanceled(canceled, "Scene preparation canceled.");
         auto metadata = nlohmann::json{{"version", 1}, {"nodes", nodes}};
-        if (!request.environment_source.empty()) {
+        if (request.skybox_sh) {
+            if (report && !report(0.95f, "Preparing skybox background"))
+                throw std::runtime_error("Scene preparation canceled.");
+            constexpr uint32_t kWidth = 256;
+            constexpr uint32_t kHeight = 128;
+            static_assert(std::endian::native == std::endian::little);
+            std::ofstream background(lfs::core::native_fs::native_path(request.path / "environment.lfsenv"),
+                                     std::ios::binary);
+            background.exceptions(std::ios::badbit | std::ios::failbit);
+            background.write("LFSENV1\0", 8);
+            background.write(reinterpret_cast<const char*>(&kWidth), 4);
+            background.write(reinterpret_cast<const char*>(&kHeight), 4);
+            const float exposure_scale = std::exp2(request.skybox_exposure);
+            const float rot_rad = glm::radians(request.skybox_rotation_degrees);
+            std::vector<float> row_pixels(static_cast<size_t>(kWidth) * 3u);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                throwIfCanceled(canceled, "Scene preparation canceled.");
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kHeight);
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kWidth);
+                    const auto vis_dir = rendering::envmath::equirectDirectionForUv(u, v);
+                    const auto rotated = rendering::envmath::rotateAroundY(vis_dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        request.skybox_world_to_data * glm::vec3(rotated.x, rotated.y, rotated.z));
+                    const auto rgb = core::eval_skybox_sh_rgb(*request.skybox_sh, data_dir.x, data_dir.y, data_dir.z);
+                    row_pixels[x * 3u + 0u] = inverseAcesSrgb(std::max(rgb[0] * exposure_scale, 0.0f));
+                    row_pixels[x * 3u + 1u] = inverseAcesSrgb(std::max(rgb[1] * exposure_scale, 0.0f));
+                    row_pixels[x * 3u + 2u] = inverseAcesSrgb(std::max(rgb[2] * exposure_scale, 0.0f));
+                }
+                background.write(reinterpret_cast<const char*>(row_pixels.data()),
+                                 static_cast<std::streamsize>(row_pixels.size() * sizeof(float)));
+            }
+            background.close();
+            metadata["environment"] = "environment.lfsenv";
+            const auto environment_id = add_reference("environment.lfsenv", "environment_map");
+            embedded_files.emplace_back(environment_id, request.path / "environment.lfsenv");
+            checked(document.edit_view().dom().set_json("render_settings.environment_reference_uuid",
+                                                        environment_id.to_string()));
+        } else if (!request.environment_source.empty()) {
             if (report && !report(0.95f, "Preparing HDR background"))
                 throw std::runtime_error("Scene preparation canceled.");
             const auto loaded = rendering::loadEnvironmentImageShared(request.environment_source);

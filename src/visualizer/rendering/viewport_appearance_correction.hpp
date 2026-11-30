@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "rendering_types.hpp"
 #include <expected>
@@ -32,6 +33,11 @@ namespace lfs::vis {
         glm::mat3 rotation{1.0f};
         float focal_length_mm = 0.0f;
         bool equirectangular_view = false;
+        bool orthographic = false;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_sh;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         // Live viewport size; the AUTO-mode controller predicts from a thumbnail of
         // this size so exports match the on-screen appearance at every resolution.
         glm::ivec2 controller_predict_size{0, 0};

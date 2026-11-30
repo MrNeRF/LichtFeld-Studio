@@ -370,13 +370,21 @@ namespace lfs::vis {
         }
 
         std::shared_ptr<const lfs::rendering::CudaEnvironmentMap> env_map;
+        const bool use_skybox_env =
+            needs_env && settings.environment_mode == EnvironmentBackgroundMode::Skybox;
         lfs::rendering::EnvironmentCompositeBandParams env_params;
         if (needs_env) {
-            auto loaded = lfs::rendering::getOrLoadCudaEnvironmentMap(settings.environment_map_path);
-            if (!loaded) {
-                return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+            if (use_skybox_env) {
+                if (!view.skybox_sh) {
+                    return std::unexpected("export learned skybox is unavailable");
+                }
+            } else {
+                auto loaded = lfs::rendering::getOrLoadCudaEnvironmentMap(settings.environment_map_path);
+                if (!loaded) {
+                    return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+                }
+                env_map = std::move(*loaded);
             }
-            env_map = std::move(*loaded);
             const auto [focal_x, focal_y] =
                 lfs::rendering::computePixelFocalLengths({width, height}, view.focal_length_mm);
             env_params.camera_rotation = view.rotation;
@@ -386,8 +394,10 @@ namespace lfs::vis {
             env_params.center_x = static_cast<float>(width) * 0.5f;
             env_params.center_y = static_cast<float>(height) * 0.5f;
             env_params.equirectangular_view = view.equirectangular_view;
+            env_params.orthographic = view.orthographic;
             env_params.exposure = settings.environment_exposure;
             env_params.rotation_degrees = settings.environment_rotation_degrees;
+            env_params.skybox_world_to_data = view.skybox_world_to_data;
         }
 
         try {
@@ -453,9 +463,13 @@ namespace lfs::vis {
                 lfs::core::Tensor band_u8;
                 if (needs_env) {
                     env_params.y_offset = y0;
-                    if (auto composited = lfs::rendering::compositeEnvironmentBand(
-                            *env_map, env_params, corrected, alpha, band_u8);
-                        !composited) {
+                    const auto composited =
+                        use_skybox_env
+                            ? lfs::rendering::compositeSkyboxBand(
+                                  *view.skybox_sh, env_params, corrected, alpha, band_u8)
+                            : lfs::rendering::compositeEnvironmentBand(
+                                  *env_map, env_params, corrected, alpha, band_u8);
+                    if (!composited) {
                         return std::unexpected(
                             std::format("export environment composite failed: {}", composited.error()));
                     }

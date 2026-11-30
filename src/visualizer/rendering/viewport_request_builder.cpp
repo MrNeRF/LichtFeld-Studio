@@ -653,7 +653,8 @@ namespace lfs::vis {
                                                  : -1},
                  // Same FrameContext snapshot as emphasis.mask — no cross-frame lag.
                  .has_selection = gaussian_selection_visible && ctx.scene_state.has_selection},
-            .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(ctx.settings),
+            .transparent_background =
+                environmentBackgroundUsesTransparentViewerCompositing(ctx.settings, ctx.has_learned_skybox),
             .depth_view = ctx.settings.depth_view &&
                           !(splitViewUsesGTComparison(ctx.settings.split_view_mode) &&
                             gtComparisonShowsLoss(ctx.settings.gt_comparison_mode)),
@@ -754,7 +755,8 @@ namespace lfs::vis {
                  .node_visibility_mask = ctx.scene_state.node_visibility_mask},
             .filters = {},
             .overlay = {},
-            .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(ctx.settings)};
+            .transparent_background =
+                environmentBackgroundUsesTransparentViewerCompositing(ctx.settings, ctx.has_learned_skybox)};
 
         if (!ctx.training_active) {
             if (ctx.gaussian_selection_visible)

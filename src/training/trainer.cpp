@@ -35,6 +35,7 @@
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
 #include "core/scene.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
@@ -47,6 +48,7 @@
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
 #include "io/scene_chapter_adapter.hpp"
+#include "io/splat_chapter.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "lfs/kernels/ssim.cuh"
@@ -2429,6 +2431,91 @@ namespace lfs::training {
             return {.vertices = region.polygon.data(),
                     .count = static_cast<int>(region.polygon.size()),
                     .half_depth = region.max.z};
+        }
+
+        lfs::Status stage_headless_skybox_view_default(lfs::io::project::ProjectDocument& document) {
+            const auto existing_mode = document.view().dom().get<int>("render_settings.environment_mode");
+            const auto existing_explicit = document.view().dom().get<bool>("render_settings.environment_mode_explicit");
+            if ((existing_mode && *existing_mode != 0) || (existing_explicit && *existing_explicit))
+                return {};
+            if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 2); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage default headless skybox view mode", LFS_SOURCE_SITE_CURRENT()));
+            if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", false); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage default headless skybox view mode explicitness", LFS_SOURCE_SITE_CURRENT()));
+            return {};
+        }
+
+        lfs::Status stage_skybox_background_node(lfs::io::project::ProjectDocument& document,
+                                                 const lfs::io::project::SplatChapterPayload& payload) {
+            const auto nodes = document.scene_graph().nodes();
+            const auto train_uuid = document.scene_graph().training_model_uuid();
+            if (!nodes || !train_uuid || !*train_uuid)
+                return {};
+            const lfs::io::project::SceneNodeRecord* model_rec = nullptr;
+            const lfs::io::project::SceneNodeRecord* existing_bg = nullptr;
+            for (const auto& rec : *nodes) {
+                if (rec.uuid == **train_uuid)
+                    model_rec = &rec;
+                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName)
+                    existing_bg = &rec;
+            }
+            if (!model_rec)
+                return {};
+            std::uint32_t sibling_count = 0;
+            for (const auto& rec : *nodes)
+                sibling_count += static_cast<std::uint32_t>(rec.parent_uuid == model_rec->parent_uuid);
+
+            lfs::io::project::SceneNodeRecord bg_rec = existing_bg ? *existing_bg : lfs::io::project::SceneNodeRecord{};
+            if (!existing_bg) {
+                bg_rec.uuid = lfs::core::generate_uuid_v4();
+                bg_rec.type = "splat";
+                bg_rec.name = std::string(lfs::core::kSkyboxBackgroundNodeName);
+                bg_rec.parent_uuid = model_rec->parent_uuid;
+                bg_rec.child_order = sibling_count;
+                bg_rec.local_transform = model_rec->local_transform;
+                bg_rec.visible = true;
+                bg_rec.locked = false;
+            }
+            bg_rec.payload = lfs::io::project::PayloadBinding{
+                .fourcc = "SPLT",
+                .instance_uuid = bg_rec.uuid,
+                .reference_uuid = std::nullopt,
+                .source_kind = "generated",
+            };
+            if (auto s = document.edit_scene_graph().upsert_node(bg_rec); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background scene node", LFS_SOURCE_SITE_CURRENT()));
+            if (auto s = document.set_splat(bg_rec.uuid, payload); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background splat payload", LFS_SOURCE_SITE_CURRENT()));
+            auto& project = document.edit_project();
+            if (auto s = project.upsert_embed_decision({
+                    .uuid = bg_rec.uuid,
+                    .node_uuid = bg_rec.uuid,
+                    .payload_fourcc = "SPLT",
+                    .decision = "embedded",
+                    .reference_uuid = std::nullopt,
+                    .reason = "generated skybox background shell",
+                });
+                !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background embed decision", LFS_SOURCE_SITE_CURRENT()));
+            if (auto s = project.upsert_embedded_payload_provenance({
+                    .uuid = bg_rec.uuid,
+                    .node_uuid = bg_rec.uuid,
+                    .fourcc = "SPLT",
+                    .import_locator = {.preferred = std::format("generated:{}", bg_rec.uuid.to_string()),
+                                       .base = lfs::io::project::LocatorBase::Absolute,
+                                       .absolute_fallback = std::nullopt},
+                    .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                    .content_xxh3_128 = {},
+                });
+                !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background provenance", LFS_SOURCE_SITE_CURRENT()));
+            return {};
         }
     } // namespace
 
@@ -5688,6 +5775,27 @@ namespace lfs::training {
         // The saved cameras are the ones the splats are fitted to.
         if (pose_refinement_)
             pose_refinement_->commit();
+        const bool headless_default_skybox_view =
+            checkpoint_params.optimization.bg_mode ==
+                lfs::core::param::BackgroundMode::Skybox &&
+            skybox_ && !skybox_->is_closed_black();
+        std::shared_ptr<lfs::io::project::SplatChapterPayload> skybox_shell_payload;
+        if (headless_default_skybox_view && !chapters->document_context && strategy_) {
+            if (const auto snap = skybox_snapshot();
+                snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
+                if (auto shell = lfs::core::build_skybox_shell_splat_data(
+                        *snap, &strategy_->get_model())) {
+                    if (auto captured = lfs::io::project::SplatChapterPayload::capture(
+                            *shell, lfs::io::project::SplatSourceKind::Generated, false)) {
+                        skybox_shell_payload =
+                            std::make_shared<lfs::io::project::SplatChapterPayload>(std::move(*captured));
+                    } else {
+                        LOG_WARN("Skybox background shell capture failed: {}",
+                                 lfs::format_for_developer(captured.error()));
+                    }
+                }
+            }
+        }
         auto prepared =
             std::move(*prepared_project_snapshot_);
         prepared_project_snapshot_.reset();
@@ -5834,6 +5942,8 @@ namespace lfs::training {
                  autosave_sequence,
                  retained_source,
                  keep_all_checkpoints = checkpoint_params.optimization.keep_all_checkpoints,
+                 headless_default_skybox_view,
+                 skybox_shell_payload,
                  recovery_session =
                      recovery_session_,
                  preview_png =
@@ -6214,6 +6324,9 @@ namespace lfs::training {
                                 document->edit_metrics() =
                                     document_context
                                         ->metrics;
+                            } else if (headless_default_skybox_view && !skybox_shell_payload) {
+                                if (auto s = stage_headless_skybox_view_default(*document); !s)
+                                    return s;
                             }
                             if (previous) {
                                 document->edit_scene_graph() =
@@ -6233,6 +6346,10 @@ namespace lfs::training {
                                     std::move(
                                         chapters
                                             ->selection);
+                            }
+                            if (skybox_shell_payload) {
+                                if (auto s = stage_skybox_background_node(*document, *skybox_shell_payload); !s)
+                                    return s;
                             }
                             document
                                 ->remove_geometry_payloads_not_bound_by_scene();

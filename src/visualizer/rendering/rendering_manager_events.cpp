@@ -350,6 +350,14 @@ namespace lfs::vis {
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             settings_.raster_backend_before_equirectangular.reset();
+            learned_skybox_.reset();
+            learned_skybox_trainer_ = nullptr;
+            auto_enabled_skybox_trainer_ = nullptr;
+            skybox_auto_enabled_on_open_ = false;
+            project_environment_mode_explicit_ = false;
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+            }
             result = split_view_service_.handleSceneCleared(settings_);
             syncGridPlanesLocked(settings_.grid_plane);
         }

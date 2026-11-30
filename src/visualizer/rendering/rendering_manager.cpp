@@ -739,6 +739,13 @@ namespace lfs::vis {
             if (const auto result = validateEnvironmentMapForUser(path); !result)
                 return result;
         }
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            if (settings_.environment_mode != new_settings.environment_mode) {
+                project_environment_mode_explicit_ = true;
+            }
+            skybox_auto_enabled_on_open_ = false;
+        }
         if (new_settings.orthographic && new_settings.equirectangular) {
             auto projection_settings = new_settings;
             // Select the newly enabled projection. Ambiguous requests retain
@@ -755,12 +762,126 @@ namespace lfs::vis {
         return {};
     }
 
-    void RenderingManager::restoreSettingsFromProject(const RenderSettings& settings) {
-        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
-            (void)validateEnvironmentMapForUser(
-                core::utf8_to_path(settings.environment_map_path));
+    void RenderingManager::restoreSettingsFromProject(const RenderSettings& settings,
+                                                      const bool explicit_environment_mode) {
+        RenderSettings restored = settings;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            project_environment_mode_explicit_ = explicit_environment_mode;
+            if (!explicit_environment_mode &&
+                restored.environment_mode == EnvironmentBackgroundMode::SolidColor &&
+                skybox_auto_enabled_on_open_ && learned_skybox_ != nullptr) {
+                restored.environment_mode = EnvironmentBackgroundMode::Skybox;
+            }
+            skybox_auto_enabled_on_open_ = false;
         }
-        updateSettings(settings);
+        if (restored.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            (void)validateEnvironmentMapForUser(
+                core::utf8_to_path(restored.environment_map_path));
+        }
+        updateSettings(restored);
+    }
+
+    void RenderingManager::setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
+                                            const bool auto_enable_from_solid) {
+        bool changed = false;
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            learned_skybox_trainer_ = nullptr;
+            if (learned_skybox_ != snapshot &&
+                (!learned_skybox_ || !snapshot || learned_skybox_->revision != snapshot->revision ||
+                 learned_skybox_->degree != snapshot->degree || learned_skybox_->coeffs != snapshot->coeffs)) {
+                learned_skybox_ = std::move(snapshot);
+                changed = true;
+            }
+            if (auto_enable_from_solid && learned_skybox_) {
+                skybox_auto_enabled_on_open_ = true;
+                if (!project_environment_mode_explicit_ &&
+                    settings_.environment_mode == EnvironmentBackgroundMode::SolidColor) {
+                    settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                    changed = true;
+                    mode_changed = true;
+                }
+            } else if (!learned_skybox_) {
+                skybox_auto_enabled_on_open_ = false;
+                if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                    settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                    changed = true;
+                    mode_changed = true;
+                }
+            } else {
+                skybox_auto_enabled_on_open_ = false;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        } else if (changed) {
+            markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+        }
+    }
+
+    void RenderingManager::deactivateAutoSkyboxMode() {
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            skybox_auto_enabled_on_open_ = false;
+            if (!project_environment_mode_explicit_ &&
+                settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                mode_changed = true;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        }
+    }
+
+    void RenderingManager::clearLearnedSkybox() {
+        bool changed = false;
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            if (learned_skybox_ != nullptr) {
+                learned_skybox_.reset();
+                changed = true;
+            }
+            learned_skybox_trainer_ = nullptr;
+            auto_enabled_skybox_trainer_ = nullptr;
+            skybox_auto_enabled_on_open_ = false;
+            project_environment_mode_explicit_ = false;
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                changed = true;
+                mode_changed = true;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        } else if (changed) {
+            markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+        }
+    }
+
+    bool RenderingManager::isEnvironmentModeExplicit() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return project_environment_mode_explicit_;
+    }
+
+    bool RenderingManager::hasLearnedSkybox() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return learned_skybox_ != nullptr;
+    }
+
+    std::shared_ptr<const lfs::core::SkyboxSHSnapshot> RenderingManager::learnedSkyboxSnapshot() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return learned_skybox_;
     }
 
     bool RenderingManager::setViewportRenderMode(std::string_view mode) {

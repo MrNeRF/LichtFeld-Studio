@@ -1267,10 +1267,17 @@ namespace lfs::vis {
             }
         }
 
+        const glm::mat3 skybox_world_to_data =
+            scene_manager
+                ? scene_manager->buildRenderState({.metadata_only = true}).skybox_world_to_data
+                : lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
         const ExportPostProcessView view{
             .rotation = request.rotation,
             .focal_length_mm = request.focal_length_mm,
             .equirectangular_view = settings.equirectangular,
+            .orthographic = request.orthographic_override.value_or(settings.orthographic),
+            .skybox_sh = learnedSkyboxSnapshot(),
+            .skybox_world_to_data = skybox_world_to_data,
             .controller_predict_size = frame_lifecycle_service_.lastViewportSize(),
         };
         auto processed = applyExportPostProcess(
@@ -1326,10 +1333,17 @@ namespace lfs::vis {
             out[dst + 3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
         }
         const auto settings = getSettings();
+        const glm::mat3 skybox_world_to_data =
+            scene_manager
+                ? scene_manager->buildRenderState({.metadata_only = true}).skybox_world_to_data
+                : lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
         const ExportPostProcessView view{
             .rotation = request.rotation,
             .focal_length_mm = request.focal_length_mm,
             .equirectangular_view = settings.equirectangular,
+            .orthographic = request.orthographic_override.value_or(settings.orthographic),
+            .skybox_sh = learnedSkyboxSnapshot(),
+            .skybox_world_to_data = skybox_world_to_data,
             .controller_predict_size = frame_lifecycle_service_.lastViewportSize(),
         };
         return from_legacy_expected(

@@ -74,6 +74,7 @@ namespace lfs::vis {
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
         Equirectangular = 1,
+        Skybox = 2,
     };
 
     inline constexpr std::string_view kDefaultEnvironmentMapPath =
@@ -530,14 +531,22 @@ namespace lfs::vis {
                !splitViewUsesGTComparison(settings.split_view_mode);
     }
 
-    [[nodiscard]] inline bool environmentBackgroundEnabled(const RenderSettings& settings) {
-        return settings.environment_mode == EnvironmentBackgroundMode::Equirectangular &&
-               !settings.environment_map_path.empty();
+    [[nodiscard]] inline bool environmentBackgroundEnabled(
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            return !settings.environment_map_path.empty();
+        }
+        if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+            return has_learned_skybox;
+        }
+        return false;
     }
 
     [[nodiscard]] inline bool environmentBackgroundUsesTransparentViewerCompositing(
-        const RenderSettings& settings) {
-        return environmentBackgroundEnabled(settings) && !normalViewEnabled(settings) &&
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        return environmentBackgroundEnabled(settings, has_learned_skybox) && !normalViewEnabled(settings) &&
                !splitViewUsesGTComparison(settings.split_view_mode);
     }
 

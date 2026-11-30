@@ -106,6 +106,7 @@ set(CORE_SOURCES
         provenance.cpp
         reactive_store.cpp
         scene.cpp
+        skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp
         splat_simplify.cpp

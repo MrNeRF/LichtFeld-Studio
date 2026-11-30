@@ -16,9 +16,12 @@
 #include "gui/volume_guide_visibility.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/loader.hpp"
+#include "io/session_chapters.hpp"
 #include "operation/undo_history.hpp"
 #include "project/session_state.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/environment_math.hpp"
+#include "rendering/passes/vulkan_environment_pass.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/vulkan_external_tensor.hpp"
 #include "tools/unified_tool_registry.hpp"
@@ -37,8 +40,11 @@
 #include "visualizer/rendering/vksplat_overlay_params.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
+#include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_context.hpp"
 #include "window/window_manager.hpp"
+
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -50,6 +56,7 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <limits>
@@ -191,6 +198,401 @@ namespace lfs::vis {
             }
         }
         std::filesystem::remove(path);
+    }
+
+    TEST(EnvironmentCompositingTest, SkyboxModeRequiresLearnedSnapshotAndCompositesDisplaySrgb) {
+        RenderSettings settings;
+        settings.environment_mode = EnvironmentBackgroundMode::Skybox;
+        EXPECT_FALSE(environmentBackgroundEnabled(settings, false));
+        EXPECT_TRUE(environmentBackgroundEnabled(settings, true));
+        for (const auto mode : {SplitViewMode::Disabled, SplitViewMode::IndependentDual, SplitViewMode::NodeComparison}) {
+            settings.split_view_mode = mode;
+            EXPECT_TRUE(environmentBackgroundUsesTransparentViewerCompositing(settings, true));
+        }
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        EXPECT_FALSE(environmentBackgroundUsesTransparentViewerCompositing(settings, true));
+
+        // Directional SH1 skybox: zenith=(0.75,0.80,0.85), nadir=(0,0,0.05).
+        auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        snapshot->degree = 1;
+        snapshot->revision = 42;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        snapshot->coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        snapshot->coeffs[1] = (0.40f - 0.5f) * inv_c0;
+        snapshot->coeffs[2] = (0.45f - 0.5f) * inv_c0;
+        snapshot->coeffs[3] = snapshot->coeffs[4] = snapshot->coeffs[5] = 0.40f * inv_c1;
+
+        const glm::mat3 eff = computeSkyboxEffectiveRotation(
+            lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES, 0.0f, glm::mat3(1.0f));
+        const glm::vec3 up = eff * glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 dn = eff * glm::vec3(0.0f, -1.0f, 0.0f);
+        const auto zenith = lfs::core::eval_skybox_sh_rgb(*snapshot, up.x, up.y, up.z);
+        const auto nadir = lfs::core::eval_skybox_sh_rgb(*snapshot, dn.x, dn.y, dn.z);
+        EXPECT_NEAR(zenith[0], 0.75f, 1e-4f);
+        EXPECT_NEAR(zenith[2], 0.85f, 1e-4f);
+        EXPECT_NEAR(nadir[0], 0.0f, 1e-4f);
+        EXPECT_NEAR(nadir[2], 0.05f, 1e-4f);
+
+        // Ortho parallel rays + off-center top-origin cy=20 optical axis.
+        const glm::mat3 eye(1.0f);
+        const auto ortho = lfs::rendering::envmath::environmentWorldDirection(
+            0.0f, 0.0f, 100.0f, 100.0f, false, 50.0f, 50.0f, 50.0f, 20.0f, &eye[0][0], true);
+        EXPECT_NEAR(ortho.z, -1.0f, 1e-6f);
+        const auto at_cy = lfs::rendering::envmath::environmentWorldDirection(
+            49.5f, 19.5f, 100.0f, 100.0f, false, 50.0f, 50.0f, 50.0f, 20.0f, &eye[0][0], false);
+        EXPECT_NEAR(at_cy.z, -1.0f, 1e-6f);
+
+        // Split-view CPU composite evaluates SH skybox directly in display sRGB.
+        constexpr int W = 16, H = 16;
+        std::vector<float> pixels(4 * W * H, 0.2f);
+        std::fill(pixels.begin() + 3 * W * H, pixels.end(), 0.25f);
+        auto img = std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(pixels, {4, H, W}, lfs::core::Device::CPU));
+        const glm::mat3 look_up(glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), glm::vec3(0, -1, 0));
+        VulkanSplitViewParams sp;
+        sp.content_rect = {0, 0, W, H};
+        sp.left.image = sp.right.image = img;
+        sp.left.end_position = sp.right.start_position = 0.5f;
+        for (auto* panel : {&sp.left, &sp.right}) {
+            panel->environment.enabled = true;
+            panel->environment.skybox_sh = snapshot;
+            panel->environment.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+            panel->environment.camera_to_world = look_up;
+            panel->environment.viewport_size = {W, H};
+            panel->environment.intrinsics = {1000.0f, 1000.0f, W * 0.5f, H * 0.5f};
+        }
+        const auto capture = RenderingManager::composeSplitViewCpu(sp, {W, H});
+        ASSERT_TRUE(capture);
+        const float* p = capture->ptr<float>();
+        const size_t c_idx = (static_cast<size_t>(H / 2) * W + 2) * 3;
+        EXPECT_NEAR(p[c_idx + 0], 0.2f * 0.25f + 0.75f * 0.75f, 1e-2f);
+        EXPECT_NEAR(p[c_idx + 2], 0.2f * 0.25f + 0.85f * 0.75f, 1e-2f);
+
+        RenderingManager mgr;
+        EXPECT_FALSE(mgr.hasLearnedSkybox());
+        mgr.setLearnedSkybox(snapshot);
+        EXPECT_EQ(mgr.learnedSkyboxSnapshot()->revision, 42u);
+        mgr.clearLearnedSkybox();
+        EXPECT_FALSE(mgr.hasLearnedSkybox());
+    }
+
+    TEST(EnvironmentCompositingTest, ProjectViewAutoEnablesSkyboxAndRespectsExplicitMode) {
+        auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        snapshot->degree = 3;
+        snapshot->revision = 202;
+        snapshot->coeffs[0] = 0.6f;
+
+        const auto view_dom = lfs::io::project::default_session_chapter_dom(lfs::io::project::SessionJsonChapterKind::View);
+        const auto settings_json = view_dom.get_json("render_settings");
+        ASSERT_TRUE(settings_json.has_value());
+        const auto parsed = project::renderSettingsFromProjectJson(*settings_json);
+        ASSERT_TRUE(parsed);
+        EXPECT_FALSE(project::isProjectEnvironmentModeExplicit(*settings_json, parsed->environment_mode));
+
+        // Both restore orders auto-enable Skybox for non-explicit SolidColor VIEW.
+        for (const bool view_first : {true, false}) {
+            RenderingManager mgr;
+            if (view_first) {
+                mgr.restoreSettingsFromProject(*parsed, false);
+                mgr.setLearnedSkybox(snapshot, true);
+            } else {
+                mgr.setLearnedSkybox(snapshot, true);
+                mgr.restoreSettingsFromProject(*parsed, false);
+            }
+            EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::Skybox);
+            EXPECT_FALSE(mgr.isEnvironmentModeExplicit());
+
+            // User switch back to SolidColor marks mode explicit and survives round-trip in both orders.
+            auto user_solid = mgr.getSettings();
+            user_solid.environment_mode = EnvironmentBackgroundMode::SolidColor;
+            ASSERT_TRUE(mgr.updateSettingsFromUser(user_solid));
+            EXPECT_TRUE(mgr.isEnvironmentModeExplicit());
+
+            auto saved_json = project::renderSettingsToProjectJson(mgr.getSettings());
+            saved_json["environment_mode_explicit"] = mgr.isEnvironmentModeExplicit();
+            auto saved_dom = view_dom;
+            ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+                saved_dom, lfs::io::JsonChapterDom::Json{{"render_settings", saved_json}}));
+            EXPECT_TRUE(lfs::io::project::validate_session_chapter_dom(
+                lfs::io::project::SessionJsonChapterKind::View, saved_dom));
+
+            const auto reloaded_json = saved_dom.get_json("render_settings");
+            const auto reloaded = project::renderSettingsFromProjectJson(*reloaded_json);
+            ASSERT_TRUE(reloaded && project::isProjectEnvironmentModeExplicit(*reloaded_json, reloaded->environment_mode));
+
+            RenderingManager reopen;
+            if (view_first) {
+                reopen.restoreSettingsFromProject(*reloaded, true);
+                reopen.setLearnedSkybox(snapshot, true);
+            } else {
+                reopen.setLearnedSkybox(snapshot, true);
+                reopen.restoreSettingsFromProject(*reloaded, true);
+            }
+            EXPECT_EQ(reopen.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+            EXPECT_TRUE(reopen.isEnvironmentModeExplicit());
+        }
+
+        // Non-SolidColor modes (e.g. Equirectangular) without explicit flag are always explicit.
+        auto hdri_dom = view_dom;
+        ASSERT_TRUE(hdri_dom.set("render_settings.environment_mode", 1));
+        EXPECT_TRUE(project::isProjectEnvironmentModeExplicit(
+            *hdri_dom.get_json("render_settings"), EnvironmentBackgroundMode::Equirectangular));
+    }
+
+    TEST(EnvironmentCompositingTest, SkyboxBasisFollowsOwningTrainingNodeAndVideoCompositeSupportsSkybox) {
+        SceneManager scene_manager;
+        auto& scene = scene_manager.getScene();
+        auto make_splat = [] {
+            auto s = std::make_unique<lfs::core::SplatData>();
+            s->means() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+            s->sh0() = lfs::core::Tensor::zeros({1, 1, 3}, lfs::core::Device::CUDA);
+            s->scaling_raw() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+            s->rotation_raw() = lfs::core::Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, lfs::core::Device::CUDA);
+            s->opacity_raw() = lfs::core::Tensor::zeros({1, 1}, lfs::core::Device::CUDA);
+            return s;
+        };
+        const auto other_id = scene.addSplat("extra_ply", make_splat());
+        const auto train_id = scene.addSplat("training_model", make_splat());
+        scene.setTrainingModelNode(scene.getNodeById(train_id)->uuid);
+
+        const glm::mat4 rot_y = glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(0, 1, 0));
+        const glm::mat4 rot_x = glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(1, 0, 0));
+        scene.setNodeTransform("extra_ply", rot_y);
+        scene.setNodeTransform("training_model", rot_x);
+        scene_manager.changeContentType(SceneManager::ContentType::SplatFiles);
+
+        const glm::mat3 expected = glm::transpose(lfs::rendering::orthonormalizedRotation(
+            lfs::rendering::dataWorldTransformToVisualizerWorld(rot_x)));
+        for (const bool hide_other : {false, true}) {
+            if (hide_other)
+                scene.setNodeVisibility(other_id, false);
+            const auto state = scene_manager.buildRenderState({.metadata_only = true});
+            for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < 3; ++r)
+                    EXPECT_NEAR(state.skybox_world_to_data[c][r], expected[c][r], 1e-5f);
+        }
+
+        // Video composite evaluates SH skybox directly without loading map_path.
+        auto engine = lfs::rendering::RenderingEngine::create();
+        ASSERT_NE(engine, nullptr);
+        auto sky = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        sky->degree = 1;
+        sky->revision = 7;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        sky->coeffs[0] = (0.20f - 0.5f) * inv_c0;
+        sky->coeffs[1] = (0.40f - 0.5f) * inv_c0;
+        sky->coeffs[2] = (0.80f - 0.5f) * inv_c0;
+        lfs::rendering::VideoCompositeFrameRequest req;
+        req.viewport.size = req.frame_view.size = {8, 8};
+        req.frame_view.orthographic = true;
+        req.environment.enabled = true;
+        req.environment.map_path = "/nonexistent/stale_hdri_must_not_be_loaded.hdr";
+        req.environment.skybox_sh = sky;
+        req.environment.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+        const auto composited = engine->renderVideoCompositeFrame(std::nullopt, req);
+        ASSERT_TRUE(composited) << composited.error();
+        const auto host = composited->cpu().contiguous();
+        const float* ptr = host.ptr<float>();
+        EXPECT_NEAR(ptr[0], 0.20f, 1e-3f);
+        EXPECT_NEAR(ptr[64], 0.40f, 1e-3f);
+        EXPECT_NEAR(ptr[128], 0.80f, 1e-3f);
+    }
+
+    TEST(EnvironmentCompositingTest, VulkanEnvironmentPassAnalyticSkyboxIgnoresQuadFlipY) {
+        if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+            GTEST_SKIP() << SDL_GetError();
+        struct VideoGuard {
+            ~VideoGuard() { SDL_QuitSubSystem(SDL_INIT_VIDEO); }
+        } video_guard;
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+            SDL_CreateWindow("Env pass test", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN), SDL_DestroyWindow);
+        if (!window)
+            GTEST_SKIP() << SDL_GetError();
+        VulkanContext context;
+        if (!context.init(window.get(), 64, 64))
+            GTEST_SKIP() << context.lastError();
+
+        constexpr std::uint32_t kW = 64, kH = 64;
+        const VkDevice dev = context.device();
+        const VmaAllocator alloc = context.allocator();
+
+        auto make_quad = [&](const bool flip_y) {
+            const float tv = flip_y ? 1.0f : 0.0f, bv = flip_y ? 0.0f : 1.0f;
+            const float verts[24] = {-1, -1, 0, tv, 1, -1, 1, tv, 1, 1, 1, bv, -1, -1, 0, tv, 1, 1, 1, bv, -1, 1, 0, bv};
+            VkBuffer buf = VK_NULL_HANDLE;
+            VmaAllocation ba = VK_NULL_HANDLE;
+            const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                        .size = sizeof(verts),
+                                        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+            const VmaAllocationCreateInfo ai{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                                             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+            EXPECT_EQ(vmaCreateBuffer(alloc, &bi, &ai, &buf, &ba, nullptr), VK_SUCCESS);
+            void* p = nullptr;
+            EXPECT_EQ(vmaMapMemory(alloc, ba, &p), VK_SUCCESS);
+            std::memcpy(p, verts, sizeof(verts));
+            EXPECT_EQ(vmaFlushAllocation(alloc, ba, 0, sizeof(verts)), VK_SUCCESS);
+            vmaUnmapMemory(alloc, ba);
+            return std::pair{buf, ba};
+        };
+        auto [q_norm, q_norm_a] = make_quad(false);
+        auto [q_flip, q_flip_a] = make_quad(true);
+
+        VkImage img = VK_NULL_HANDLE;
+        VmaAllocation img_a = VK_NULL_HANDLE;
+        const VkImageCreateInfo ici{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                    .imageType = VK_IMAGE_TYPE_2D,
+                                    .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                    .extent = {kW, kH, 1},
+                                    .mipLevels = 1,
+                                    .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT,
+                                    .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                    .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        const VmaAllocationCreateInfo img_ai{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        ASSERT_EQ(vmaCreateImage(alloc, &ici, &img_ai, &img, &img_a, nullptr), VK_SUCCESS);
+
+        VkImageView view = VK_NULL_HANDLE;
+        const VkImageViewCreateInfo ivci{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = img,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                         .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        ASSERT_EQ(vkCreateImageView(dev, &ivci, nullptr, &view), VK_SUCCESS);
+
+        VkBuffer rb = VK_NULL_HANDLE;
+        VmaAllocation rb_a = VK_NULL_HANDLE;
+        const VkBufferCreateInfo rbi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                     .size = kW * kH * 4,
+                                     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        const VmaAllocationCreateInfo rbai{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                                           .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        ASSERT_EQ(vmaCreateBuffer(alloc, &rbi, &rbai, &rb, &rb_a, nullptr), VK_SUCCESS);
+
+        VkCommandPool pool = VK_NULL_HANDLE;
+        const VkCommandPoolCreateInfo cpci{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                           .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                           .queueFamilyIndex = context.graphicsQueueFamily()};
+        ASSERT_EQ(vkCreateCommandPool(dev, &cpci, nullptr, &pool), VK_SUCCESS);
+
+        VulkanEnvironmentPass pass_n, pass_f;
+        ASSERT_TRUE(pass_n.init(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, q_norm));
+        ASSERT_TRUE(pass_f.init(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, q_flip));
+
+        const VkRect2D rect{{6, 4}, {52, 56}};
+        const auto render_with = [&](VulkanEnvironmentPass& pass, const VulkanEnvironmentParams& params) {
+            pass.prepare(params, 0);
+            EXPECT_TRUE(pass.hasTexture(0));
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            const VkCommandBufferAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                 .commandPool = pool,
+                                                 .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                 .commandBufferCount = 1};
+            EXPECT_EQ(vkAllocateCommandBuffers(dev, &ai, &cb), VK_SUCCESS);
+            const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            EXPECT_EQ(vkBeginCommandBuffer(cb, &bi), VK_SUCCESS);
+            cmdImageBarrier2(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                             VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            const VkRenderingAttachmentInfo att{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                                .imageView = view,
+                                                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+            const VkRenderingInfo ri{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                     .renderArea = {{0, 0}, {kW, kH}},
+                                     .layerCount = 1,
+                                     .colorAttachmentCount = 1,
+                                     .pColorAttachments = &att};
+            vkCmdBeginRendering(cb, &ri);
+            pass.record(cb, rect, params, 0);
+            vkCmdEndRendering(cb);
+            cmdImageBarrier2(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             VK_ACCESS_2_TRANSFER_READ_BIT);
+            const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                           .imageExtent = {kW, kH, 1}};
+            vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &region);
+            EXPECT_EQ(vkEndCommandBuffer(cb), VK_SUCCESS);
+            const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+            EXPECT_EQ(vkQueueSubmit(context.graphicsQueue(), 1, &si, VK_NULL_HANDLE), VK_SUCCESS);
+            EXPECT_EQ(vkQueueWaitIdle(context.graphicsQueue()), VK_SUCCESS);
+            vkFreeCommandBuffers(dev, pool, 1, &cb);
+            void* p = nullptr;
+            EXPECT_EQ(vmaMapMemory(alloc, rb_a, &p), VK_SUCCESS);
+            EXPECT_EQ(vmaInvalidateAllocation(alloc, rb_a, 0, kW * kH * 4), VK_SUCCESS);
+            std::vector<std::uint8_t> out(kW * kH * 4);
+            std::memcpy(out.data(), p, out.size());
+            vmaUnmapMemory(alloc, rb_a);
+            return out;
+        };
+
+        auto make_snap = [](const std::uint64_t rev, const float s) {
+            auto snap = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+            snap->degree = 3;
+            snap->revision = rev;
+            snap->coeffs[0] = 0.05f * s;
+            snap->coeffs[1] = 0.10f;
+            snap->coeffs[2] = 0.25f;
+            snap->coeffs[3] = -0.35f * s;
+            snap->coeffs[4] = 0.15f;
+            snap->coeffs[5] = 0.45f;
+            snap->coeffs[9] = 0.22f;
+            snap->coeffs[16] = -0.18f;
+            snap->coeffs[32] = 0.16f;
+            snap->coeffs[36] = 0.14f;
+            snap->coeffs[46] = -0.12f;
+            return snap;
+        };
+
+        VulkanEnvironmentParams params;
+        params.enabled = true;
+        params.skybox_sh = make_snap(1, 1.0f);
+        params.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+        params.camera_to_world = glm::mat3(glm::rotate(glm::mat4(1.0f), 0.28f, glm::normalize(glm::vec3(0.4f, 0.7f, -0.3f))));
+        params.rotation_radians = 0.35f;
+        params.viewport_size = {static_cast<float>(rect.extent.width), static_cast<float>(rect.extent.height)};
+        params.intrinsics = {40.0f, 40.0f, 24.0f, 20.0f};
+
+        const auto px_n = render_with(pass_n, params);
+        EXPECT_EQ(render_with(pass_f, params), px_n);
+
+        const glm::mat3 eff = computeSkyboxEffectiveRotation(
+            params.skybox_world_to_data, params.rotation_radians, params.camera_to_world);
+        auto check_px = [&](const std::vector<std::uint8_t>& px, const int x, const int y) {
+            const auto d = lfs::rendering::envmath::environmentWorldDirection(
+                static_cast<float>(x), static_cast<float>(y), params.viewport_size.x, params.viewport_size.y, false,
+                params.intrinsics.x, params.intrinsics.y, params.intrinsics.z, params.intrinsics.w, &eff[0][0], false);
+            const auto exp = lfs::core::eval_skybox_sh_rgb(*params.skybox_sh, d.x, d.y, d.z);
+            const size_t idx = (static_cast<size_t>(rect.offset.y + y) * kW + static_cast<size_t>(rect.offset.x + x)) * 4u;
+            for (int c = 0; c < 3; ++c)
+                EXPECT_NEAR(static_cast<float>(px[idx + c]) / 255.0f, std::clamp(exp[c], 0.0f, 1.0f), 2.0f / 255.0f);
+            EXPECT_EQ(px[idx + 3], 255u);
+        };
+        for (int y = 0; y < static_cast<int>(rect.extent.height); y += 4)
+            for (int x = 0; x < static_cast<int>(rect.extent.width); x += 4)
+                check_px(px_n, x, y);
+
+        params.skybox_sh = make_snap(2, -1.0f);
+        const auto px_u = render_with(pass_n, params);
+        EXPECT_NE(px_u, px_n);
+        check_px(px_u, 26, 10);
+
+        params.enabled = false;
+        pass_n.prepare(params, 0);
+        EXPECT_FALSE(pass_n.hasTexture(0));
+
+        pass_n.shutdown();
+        pass_f.shutdown();
+        vkDestroyCommandPool(dev, pool, nullptr);
+        vmaDestroyBuffer(alloc, rb, rb_a);
+        vkDestroyImageView(dev, view, nullptr);
+        vmaDestroyImage(alloc, img, img_a);
+        vmaDestroyBuffer(alloc, q_norm, q_norm_a);
+        vmaDestroyBuffer(alloc, q_flip, q_flip_a);
+        context.shutdown();
     }
 
     TEST(StaleFrameGuardTest, DeferralsBelowBoundKeepCachedThenEscalateOnce) {

@@ -1686,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Renderuj z jednolitym kolorem tła",
-        "equirect": "Renderuj z mapą środowiska HDR 360°"
+        "equirect": "Renderuj z mapą środowiska HDR 360°",
+        "skybox": "Renderuj z wyuczonym podczas treningu skyboxem harmonik sferycznych"
       },
       "environment_map_preset": {
         "kloofendal": "Wbudowany: Kloofendal Pure Sky",
@@ -3070,6 +3071,7 @@
     "search_annotations": "Szukaj adnotacji...",
     "solid_color": "Jednolity kolor",
     "equirectangular_hdri": "HDRI ekwiprostokątne",
+    "skybox": "Skybox",
     "off": "Wył.",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

@@ -18,6 +18,7 @@
 #include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "gui/error_event_bridge.hpp"
 #include "gui/native_panels.hpp"
 #include "gui/panel_registry.hpp"
@@ -5205,6 +5206,25 @@ namespace lfs::vis {
             if (const auto* model_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
                 model_node && !model_node->visible) {
                 scene.setNodeVisibility(model_node->id, true);
+            }
+            if ((event.success || event.user_stopped) && trainer_manager_) {
+                if (const auto* trainer = trainer_manager_->getTrainer();
+                    trainer &&
+                    trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                    if (const auto snap = trainer->skybox_snapshot();
+                        snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
+                        if (lfs::core::upsert_skybox_background_node(scene, *snap) != lfs::core::NULL_NODE) {
+                            lfs::core::events::state::SceneChanged{
+                                .mutation_flags = static_cast<std::uint32_t>(
+                                    lfs::core::Scene::MutationType::MODEL_CHANGED)}
+                                .emit();
+                            if (rendering_manager_) {
+                                rendering_manager_->setLearnedSkybox(snap, false);
+                                rendering_manager_->deactivateAutoSkyboxMode();
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -949,6 +949,7 @@ set(TEST_FILES
     test_fastgs_kernels.cpp
     test_calibration_correction.cpp
     test_background_sh.cpp
+    test_skybox_shell.cpp
     test_camera_pose_gradient.cpp
     test_ray_depth_step.cpp
     test_color_variance.cpp

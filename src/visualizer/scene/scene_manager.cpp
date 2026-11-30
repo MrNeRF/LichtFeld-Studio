@@ -17,6 +17,7 @@
 #include "core/scene_merge.hpp"
 #include "core/services.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "geometry/bounding_box.hpp"
 #include "geometry/euclidean_transform.hpp"
@@ -3781,8 +3782,10 @@ namespace lfs::vis {
 
         std::unique_ptr<lfs::training::PPISP> ppisp;
         std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
+        const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
         if (trainer_mgr) {
             if (trainer_mgr->isPaused()) {
                 if (auto* active_trainer = trainer_mgr->getTrainer()) {
@@ -3800,6 +3803,10 @@ namespace lfs::vis {
             if (trainer && trainer->hasPPISP()) {
                 ppisp = trainer->takePPISP();
                 controller_pool = trainer->takePPISPControllerPool();
+            }
+            if (trainer && !trainer_was_finished &&
+                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                early_stop_skybox = trainer->skybox_snapshot();
             }
         }
 
@@ -3826,6 +3833,31 @@ namespace lfs::vis {
         const glm::mat4 old_model_world =
             scene_.getWorldTransform(model_node->id);
 
+        struct PreservedSplatNode {
+            std::string name;
+            std::unique_ptr<lfs::core::SplatData> model;
+            glm::mat4 world_transform{1.0f};
+            bool visible = true;
+            bool locked = false;
+        };
+        std::vector<PreservedSplatNode> preserved_extra_splats;
+        bool has_preserved_background = false;
+        for (const auto* node : scene_.getNodes()) {
+            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT || !node->model) {
+                continue;
+            }
+            if (node->name == lfs::core::kSkyboxBackgroundNodeName) {
+                has_preserved_background = true;
+            }
+            preserved_extra_splats.push_back({
+                .name = node->name,
+                .model = nullptr,
+                .world_transform = scene_.getWorldTransform(node->id),
+                .visible = node->visible,
+                .locked = node->locked,
+            });
+        }
+
         if (trainer_mgr) {
             if (!trainer_mgr->clearTrainer()) {
                 LOG_ERROR("switchToEditMode deferred while the training worker still owns the trainer");
@@ -3836,6 +3868,11 @@ namespace lfs::vis {
         // Keep the model owned by the scene until trainer teardown succeeds:
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
+        for (auto& extra : preserved_extra_splats) {
+            if (auto* node = scene_.getMutableNode(extra.name)) {
+                extra.model = std::move(node->model);
+            }
+        }
         // Edit mode has no training left to guide: the noise infill ends here, as in every export.
         try {
             if (auto without_noise = lfs::training::without_noise_infill(*splat_data)) {
@@ -3849,7 +3886,30 @@ namespace lfs::vis {
         } catch (const std::exception& e) {
             LOG_ERROR("Edit mode keeps the noise infill: {}", e.what());
         }
-        const size_t num_gaussians = splat_data->size();
+
+        // If the user switched to edit mode before training completed (e.g. from a paused skybox run),
+        // materialize the learned skybox as the separate Background shell node so it is not lost.
+        if (!has_preserved_background && early_stop_skybox &&
+            lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
+            if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get())) {
+                const auto splat_allocator = makeViewerSplatTensorAllocator();
+                if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
+                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
+                        LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+                    }
+                }
+                preserved_extra_splats.push_back({
+                    .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+                    .model = std::move(bg_shell),
+                    .world_transform = old_model_world,
+                    .visible = true,
+                    .locked = false,
+                });
+                has_preserved_background = true;
+            }
+        }
+
+        size_t num_gaussians = splat_data->size();
 
         scene_.clear();
         {
@@ -3865,6 +3925,28 @@ namespace lfs::vis {
 
         // Restore the world transform
         scene_.setNodeTransform(edit_model_id, old_model_world);
+
+        for (auto& extra : preserved_extra_splats) {
+            if (!extra.model) {
+                continue;
+            }
+            const size_t extra_size = extra.model->size();
+            const core::NodeId extra_id = scene_.addSplat(extra.name, std::move(extra.model));
+            if (extra_id != core::NULL_NODE) {
+                scene_.markPayloadDiverged(extra_id);
+                scene_.setNodeTransform(extra_id, extra.world_transform);
+                scene_.setNodeVisibility(extra_id, extra.visible);
+                scene_.setNodeLocked(extra.name, extra.locked);
+                if (extra.visible) {
+                    num_gaussians += extra_size;
+                }
+            }
+        }
+        if (has_preserved_background) {
+            if (auto* rm = services().renderingOrNull()) {
+                rm->deactivateAutoSkyboxMode();
+            }
+        }
 
         if (ppisp) {
             setAppearanceModel(std::move(ppisp), std::move(controller_pool));
@@ -3887,6 +3969,25 @@ namespace lfs::vis {
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
     }
 
+    bool SceneManager::shouldUseCombinedModelForDataset() const {
+        if (const auto* const trainer = services().trainerOrNull()) {
+            const auto state = trainer->getState();
+            if (state == TrainingState::Starting || state == TrainingState::Running ||
+                state == TrainingState::Stopping) {
+                return false;
+            }
+        }
+        size_t splat_node_count = 0;
+        for (const auto* node : scene_.getNodes()) {
+            if (node && node->type == core::NodeType::SPLAT && node->model && node->model->size() > 0) {
+                if (++splat_node_count > 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     const lfs::core::SplatData* SceneManager::getModelForRendering() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -3894,7 +3995,7 @@ namespace lfs::vis {
         case ContentType::SplatFiles:
             return scene_.getCombinedModel();
         case ContentType::Dataset:
-            return scene_.getTrainingModel();
+            return shouldUseCombinedModelForDataset() ? scene_.getCombinedModel() : scene_.getTrainingModel();
         case ContentType::Empty:
             return scene_.hasNodes() ? scene_.getCombinedModel() : nullptr;
         }
@@ -3911,17 +4012,21 @@ namespace lfs::vis {
         const auto selection_generation = static_cast<std::uint64_t>(selection_.generation());
         const auto gaussian_selection_generation = scene_.selectionGeneration();
         const auto local_scene_generation = scene_.renderGeneration();
+        const bool use_combined_model =
+            content_type_ == ContentType::SplatFiles ||
+            (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
         const auto* current_model = options.metadata_only
                                         ? nullptr
-                                        : (content_type_ == ContentType::Dataset
-                                               ? scene_.getTrainingModel()
+                                        : (!use_combined_model
+                                               ? (content_type_ == ContentType::Dataset ? scene_.getTrainingModel()
+                                                                                        : nullptr)
                                                : (options.current_geometry ? scene_.getCurrentCombinedModel()
                                                                            : scene_.getCombinedModel()));
         // PointCloud tensors are public and can be edited in place without a Scene mutation
         // notification. Keep the small node scan, but do not reuse a state that owns a merged
         // point cloud unless those tensors acquire an explicit generation in the future.
         const auto visible_point_cloud_nodes = collectVisiblePointCloudNodes(scene_);
-        const auto node_active_sh_degrees = content_type_ == ContentType::SplatFiles
+        const auto node_active_sh_degrees = use_combined_model
                                                 ? scene_.getVisibleNodeActiveShDegrees()
                                                 : std::vector<int>{};
         const bool point_cloud_fallback = !options.metadata_only &&
@@ -3940,9 +4045,10 @@ namespace lfs::vis {
             cached_render_model_ == current_model &&
             cached_render_content_type_ == content_type_ &&
             cached_render_metadata_only_ == options.metadata_only &&
+            cached_render_use_combined_ == use_combined_model &&
             cached_render_state_->node_active_sh_degrees == node_active_sh_degrees) {
             SceneRenderState cached = *cached_render_state_;
-            if (cached.combined_model && !options.metadata_only && content_type_ == ContentType::SplatFiles) {
+            if (cached.combined_model && !options.metadata_only && use_combined_model) {
                 cached.owned_combined_model = scene_.sharePreparedCombinedModel();
                 if (cached.owned_combined_model.get() != cached.combined_model)
                     cached.owned_combined_model.reset();
@@ -3956,7 +4062,7 @@ namespace lfs::vis {
         // Get combined model or point cloud. Comparison and GUI overlays pass
         // metadata_only so this snapshot cannot start a combined-model worker.
         bool hidden_dataset_training_model = false;
-        if (!options.metadata_only && content_type_ == ContentType::SplatFiles) {
+        if (!options.metadata_only && use_combined_model) {
             state.combined_model = current_model;
             if (current_model) {
                 state.owned_combined_model = scene_.sharePreparedCombinedModel();
@@ -4026,6 +4132,24 @@ namespace lfs::vis {
         state.camera_scene_transforms = scene_.getVisibleCameraSceneTransforms();
         for (auto& transform : state.camera_scene_transforms) {
             transform = rendering::dataWorldTransformToVisualizerWorld(transform);
+        }
+
+        // Bind learned skybox orientation to the owning training/checkpoint node, not model_transforms.front().
+        {
+            std::optional<glm::mat4> owner_world;
+            if (const auto* const training_node = scene_.getNodeByUuid(scene_.getTrainingModelNodeUuid())) {
+                owner_world = scene_.getWorldTransform(training_node->id);
+            } else if (const auto visible_slots = scene_.getVisibleSplatNodeSlots();
+                       visible_slots.size() == 1 && visible_slots.front().node) {
+                owner_world = scene_.getWorldTransform(visible_slots.front().node->id);
+            }
+            if (owner_world) {
+                const glm::mat4 vis_transform = rendering::dataWorldTransformToVisualizerWorld(*owner_world);
+                state.skybox_world_to_data =
+                    glm::transpose(rendering::orthonormalizedRotation(vis_transform));
+            } else {
+                state.skybox_world_to_data = rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+            }
         }
 
         // Renderers consume masks in visible-model order. Scene selection state remains full-scene
@@ -4102,6 +4226,7 @@ namespace lfs::vis {
         cached_render_model_ = current_model;
         cached_render_content_type_ = content_type_;
         cached_render_metadata_only_ = options.metadata_only;
+        cached_render_use_combined_ = use_combined_model;
         SceneRenderState result = *cached_render_state_;
         result.owned_combined_model = std::move(owned_combined_model);
         return result;
@@ -4153,7 +4278,9 @@ namespace lfs::vis {
             // For dataset mode, get info from scene directly (Scene owns the model)
             info.has_model = scene_.hasNodes();
             if (info.has_model) {
-                info.num_gaussians = scene_.getTrainingModelGaussianCount();
+                info.num_gaussians = shouldUseCombinedModelForDataset()
+                                         ? scene_.getVisibleGaussianCount()
+                                         : scene_.getTrainingModelGaussianCount();
             }
             info.num_nodes = scene_.getNodeCount();
             info.source_type = "Dataset";

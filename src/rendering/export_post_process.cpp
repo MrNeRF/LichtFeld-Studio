@@ -267,8 +267,11 @@ namespace lfs::rendering {
         device_params.center_x = params.center_x;
         device_params.center_y = params.center_y;
         device_params.equirect_view = params.equirectangular_view;
+        device_params.orthographic = params.orthographic;
+        const float env_rot_rad = glm::radians(params.rotation_degrees);
         device_params.exposure_factor = std::exp2(params.exposure);
-        device_params.env_rotation_radians = glm::radians(params.rotation_degrees);
+        device_params.env_rot_cos = std::cos(env_rot_rad);
+        device_params.env_rot_sin = std::sin(env_rot_rad);
         device_params.env_width = env.width;
         device_params.env_height = env.height;
 
@@ -288,6 +291,73 @@ namespace lfs::rendering {
                                                      alpha.ptr<float>(),
                                                      band_u8_hwc_out.ptr<unsigned char>(),
                                                      execution_stream));
+    }
+
+    ExportResult<void> compositeSkyboxBand(const lfs::core::SkyboxSHSnapshot& skybox,
+                                           const EnvironmentCompositeBandParams& params,
+                                           const lfs::core::Tensor& rgb_chw,
+                                           const lfs::core::Tensor& alpha,
+                                           lfs::core::Tensor& band_u8_hwc_out,
+                                           const cudaStream_t stream) {
+        if (auto valid = validateRgbChw(rgb_chw, "composite source"); !valid) {
+            return valid;
+        }
+        const auto height = rgb_chw.size(1);
+        const auto width = rgb_chw.size(2);
+        const int num_pixels = static_cast<int>(height * width);
+        if (!alpha.is_valid() || alpha.device() != lfs::core::Device::CUDA ||
+            alpha.dtype() != lfs::core::DataType::Float32 || !alpha.is_contiguous() ||
+            alpha.numel() != static_cast<size_t>(num_pixels)) {
+            return std::unexpected("composite alpha must be a contiguous CUDA float tensor matching the band");
+        }
+        if (params.full_size.x != static_cast<int>(width) || params.y_offset < 0 ||
+            params.y_offset + static_cast<int>(height) > params.full_size.y) {
+            return std::unexpected("composite band region does not match the full image size");
+        }
+
+        band_u8_hwc_out = lfs::core::Tensor::empty(
+            {static_cast<size_t>(height), static_cast<size_t>(width), size_t{3}},
+            lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+        if (!band_u8_hwc_out.is_valid()) {
+            return std::unexpected("failed to allocate composited u8 band");
+        }
+
+        exportpp::SkyboxCompositeParams device_params;
+        static_assert(sizeof(device_params.rotation) == sizeof(params.camera_rotation));
+        static_assert(sizeof(device_params.skybox_world_to_data) == sizeof(params.skybox_world_to_data));
+        static_assert(sizeof(device_params.coeffs) == sizeof(skybox.coeffs));
+        std::memcpy(device_params.rotation, &params.camera_rotation[0][0], sizeof(device_params.rotation));
+        std::memcpy(device_params.skybox_world_to_data, &params.skybox_world_to_data[0][0],
+                    sizeof(device_params.skybox_world_to_data));
+        std::memcpy(device_params.coeffs, skybox.coeffs.data(), sizeof(device_params.coeffs));
+        device_params.degree = skybox.degree;
+        device_params.full_width = params.full_size.x;
+        device_params.full_height = params.full_size.y;
+        device_params.band_width = static_cast<int>(width);
+        device_params.band_height = static_cast<int>(height);
+        device_params.y_offset = params.y_offset;
+        device_params.focal_x = params.focal_x;
+        device_params.focal_y = params.focal_y;
+        device_params.center_x = params.center_x;
+        device_params.center_y = params.center_y;
+        device_params.equirect_view = params.equirectangular_view;
+        device_params.orthographic = params.orthographic;
+        const float env_rot_rad = glm::radians(params.rotation_degrees);
+        device_params.exposure_factor = std::exp2(params.exposure);
+        device_params.env_rot_cos = std::cos(env_rot_rad);
+        device_params.env_rot_sin = std::sin(env_rot_rad);
+
+        const cudaStream_t execution_stream = resolveExportStream(stream);
+        rgb_chw.sync_to_stream(execution_stream);
+        alpha.sync_to_stream(execution_stream);
+        band_u8_hwc_out.set_stream(execution_stream);
+        return launchStatus(
+            "composite_skybox_band_kernel",
+            exportpp::launchCompositeSkyboxBand(device_params,
+                                                rgb_chw.ptr<float>(),
+                                                alpha.ptr<float>(),
+                                                band_u8_hwc_out.ptr<unsigned char>(),
+                                                execution_stream));
     }
 
 } // namespace lfs::rendering

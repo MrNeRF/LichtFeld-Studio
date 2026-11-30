@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/skybox_sh_snapshot.hpp"
 #include "environment_math.hpp"
 #include "export_post_process_kernels.cuh"
 
@@ -69,8 +70,9 @@ namespace lfs::rendering::exportpp {
             envmath::Vec3 dir = envmath::environmentWorldDirection(
                 static_cast<float>(x), static_cast<float>(p.y_offset + y),
                 static_cast<float>(p.full_width), static_cast<float>(p.full_height),
-                p.equirect_view, p.focal_x, p.focal_y, p.center_x, p.center_y, p.rotation);
-            dir = envmath::normalized(envmath::rotateAroundY(dir, p.env_rotation_radians));
+                p.equirect_view, p.focal_x, p.focal_y, p.center_x, p.center_y, p.rotation,
+                p.orthographic);
+            dir = envmath::normalized(envmath::rotateAroundYCosSin(dir, p.env_rot_cos, p.env_rot_sin));
             const envmath::EquirectUv uv = envmath::equirectUvForDirection(dir);
 
             const auto fetch = [&](const int px, const int py) -> envmath::Vec3 {
@@ -80,6 +82,48 @@ namespace lfs::rendering::exportpp {
             };
             const envmath::Vec3 hdr = envmath::sampleEnvironmentBilinear(fetch, uv.u, uv.v, p.env_width, p.env_height);
             const envmath::Vec3 background = envmath::shadeEnvironmentRadiance(hdr, p.exposure_factor);
+
+            const size_t np = static_cast<size_t>(num_pixels);
+            const envmath::Vec3 rgb{rgb_chw[idx], rgb_chw[np + idx], rgb_chw[2 * np + idx]};
+            const envmath::Vec3 out = envmath::mix(background, rgb, alpha[idx]);
+
+            unsigned char* const px_out = dst + static_cast<size_t>(idx) * 3u;
+            px_out[0] = floatToU8(out.x);
+            px_out[1] = floatToU8(out.y);
+            px_out[2] = floatToU8(out.z);
+        }
+
+        __global__ void composite_skybox_band_kernel(const SkyboxCompositeParams p,
+                                                     const float* __restrict__ rgb_chw,
+                                                     const float* __restrict__ alpha,
+                                                     unsigned char* __restrict__ dst) {
+            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            const int num_pixels = p.band_width * p.band_height;
+            if (idx >= num_pixels)
+                return;
+
+            const int x = idx % p.band_width;
+            const int y = idx / p.band_width;
+
+            envmath::Vec3 dir = envmath::environmentWorldDirection(
+                static_cast<float>(x), static_cast<float>(p.y_offset + y),
+                static_cast<float>(p.full_width), static_cast<float>(p.full_height),
+                p.equirect_view, p.focal_x, p.focal_y, p.center_x, p.center_y, p.rotation,
+                p.orthographic);
+            dir = envmath::rotateAroundYCosSin(dir, p.env_rot_cos, p.env_rot_sin);
+            const float* const m = p.skybox_world_to_data;
+            const envmath::Vec3 data_dir = envmath::normalized({
+                m[0] * dir.x + m[3] * dir.y + m[6] * dir.z,
+                m[1] * dir.x + m[4] * dir.y + m[7] * dir.z,
+                m[2] * dir.x + m[5] * dir.y + m[8] * dir.z,
+            });
+            float sky_rgb[3];
+            lfs::core::eval_skybox_sh_rgb_raw(p.coeffs, p.degree, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
+            const envmath::Vec3 background{
+                fmaxf(sky_rgb[0] * p.exposure_factor, 0.0f),
+                fmaxf(sky_rgb[1] * p.exposure_factor, 0.0f),
+                fmaxf(sky_rgb[2] * p.exposure_factor, 0.0f),
+            };
 
             const size_t np = static_cast<size_t>(num_pixels);
             const envmath::Vec3 rgb{rgb_chw[idx], rgb_chw[np + idx], rgb_chw[2 * np + idx]};
@@ -113,6 +157,15 @@ namespace lfs::rendering::exportpp {
         const int num_pixels = params.band_width * params.band_height;
         composite_environment_band_kernel<<<divUp(num_pixels, kBlockSize), kBlockSize, 0, stream>>>(
             params, env_pixels, rgb_chw, alpha, dst);
+        return cudaPeekAtLastError();
+    }
+
+    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* const rgb_chw,
+                                          const float* const alpha, unsigned char* const dst,
+                                          const cudaStream_t stream) {
+        const int num_pixels = params.band_width * params.band_height;
+        composite_skybox_band_kernel<<<divUp(num_pixels, kBlockSize), kBlockSize, 0, stream>>>(
+            params, rgb_chw, alpha, dst);
         return cudaPeekAtLastError();
     }
 

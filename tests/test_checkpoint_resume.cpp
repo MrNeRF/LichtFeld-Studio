@@ -2639,6 +2639,96 @@ namespace {
         std::filesystem::remove_all(output, ignored);
     }
 
+    TEST_F(ProjectCheckpointTrainerInstall, HeadlessSkyboxProjectSaveEmbedsBackgroundShellAndRespectsExplicitSolidColor) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_headless_skybox_view_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto project_path = output / "project.licht";
+
+        auto run_headless_skybox = [&] {
+            lfs::core::param::TrainingParameters params;
+            params.dataset.data_path = dataset;
+            params.dataset.images = TEST_IMAGES;
+            params.dataset.max_width = 64;
+            params.dataset.output_path = output;
+            params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.iterations = 2;
+            params.optimization.sh_degree = 0;
+            params.optimization.headless = true;
+            params.optimization.max_cap = 1000;
+            params.optimization.start_refine = 0;
+            params.optimization.stop_refine = 0;
+            params.optimization.save_steps = {2};
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            lfs::training::grant_headless_project_saves(trainer, params);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            trainer.shutdown();
+        };
+
+        auto count_background_nodes = [](const lfs::io::project::ProjectDocument& doc) {
+            const auto nodes = doc.scene_graph().nodes();
+            EXPECT_TRUE(nodes.has_value());
+            int count = 0;
+            if (nodes) {
+                for (const auto& rec : *nodes) {
+                    if (rec.type == "splat" && rec.name == "Background") {
+                        ++count;
+                        EXPECT_TRUE(rec.payload.has_value() && rec.payload->fourcc == "SPLT");
+                        EXPECT_NE(doc.find_splat(rec.uuid), nullptr);
+                    }
+                }
+            }
+            return count;
+        };
+
+        // 1. Fresh headless skybox run embeds a separate Background SPLT node and leaves VIEW at SolidColor (0).
+        ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
+        ASSERT_TRUE(std::filesystem::is_regular_file(project_path));
+        {
+            auto doc = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
+            const auto env_mode = doc->view().dom().get<int>("render_settings.environment_mode");
+            EXPECT_TRUE(!env_mode || *env_mode == 0);
+            EXPECT_EQ(count_background_nodes(*doc), 1);
+
+            const auto ids = doc->checkpoint_uuids();
+            ASSERT_EQ(ids.size(), 1u);
+            bool has_skybox = false;
+            ASSERT_TRUE(doc->find_checkpoint(ids.front())->visit_stream([&](std::istream& s, uint64_t bytes) -> lfs::Result<void> {
+                if (const auto h = lfs::core::load_checkpoint_header(s, bytes))
+                    has_skybox = lfs::training::load_checkpoint_skybox(s, bytes, *h).has_value();
+                return {};
+            }));
+            EXPECT_TRUE(has_skybox);
+
+            ASSERT_TRUE(doc->edit_view().dom().set("render_settings.environment_mode", 0));
+            ASSERT_TRUE(doc->edit_view().dom().set("render_settings.environment_mode_explicit", true));
+            ASSERT_TRUE(doc->save(project_path));
+        }
+
+        // 2. Subsequent headless save preserves explicit SolidColor and refreshes Background without duplicates.
+        ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
+        {
+            auto doc = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
+            EXPECT_EQ(doc->view().dom().get<int>("render_settings.environment_mode"), 0);
+            EXPECT_EQ(doc->view().dom().get<bool>("render_settings.environment_mode_explicit"), true);
+            EXPECT_EQ(count_background_nodes(*doc), 1);
+        }
+
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall, POPSpaExplicitRequestAndCLISnapshotBothCaptureTargetIteration) {
         const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
         if (!std::filesystem::is_directory(dataset / TEST_IMAGES))

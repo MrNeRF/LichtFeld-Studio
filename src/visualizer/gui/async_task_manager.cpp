@@ -508,7 +508,8 @@ namespace lfs::vis::gui {
 
     rendering::MeshRenderOptions makeVideoExportMeshOptions(const RenderSettings& render_settings,
                                                             const bool any_selected,
-                                                            const bool is_selected) {
+                                                            const bool is_selected,
+                                                            const bool has_learned_skybox) {
         return rendering::MeshRenderOptions{
             .wireframe_overlay = render_settings.mesh_wireframe,
             .wireframe_color = render_settings.mesh_wireframe_color,
@@ -522,7 +523,7 @@ namespace lfs::vis::gui {
             .is_emphasized = is_selected,
             .dim_non_emphasized = render_settings.desaturate_unselected && any_selected,
             .background_color = render_settings.background_color,
-            .transparent_background = environmentBackgroundEnabled(render_settings)};
+            .transparent_background = environmentBackgroundEnabled(render_settings, has_learned_skybox)};
     }
 
     SceneRenderState makeVideoExportGaussianSceneState(const VideoExportSceneSnapshot& snapshot,
@@ -632,6 +633,7 @@ namespace lfs::vis::gui {
         VulkanContext* vulkan_context,
         const VideoExportSceneSnapshot& snapshot,
         const RenderSettings& render_settings,
+        const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox,
         const std::optional<lfs::sequencer::RevealClip>& reveal_clip,
         const shaders::ShaderFrameSnapshot* const shader_snapshot,
         const float time,
@@ -640,7 +642,10 @@ namespace lfs::vis::gui {
         const int height) {
         const auto viewport = makeVideoExportViewport(cam_state, render_settings, width, height);
         const auto frame_view = makeVideoExportFrameView(cam_state, render_settings, width, height);
-        const bool render_environment = environmentBackgroundEnabled(render_settings);
+        const bool has_skybox = learned_skybox != nullptr;
+        const bool render_environment = environmentBackgroundEnabled(render_settings, has_skybox);
+        const bool use_skybox =
+            render_environment && render_settings.environment_mode == EnvironmentBackgroundMode::Skybox;
         const bool requires_composite_pass = render_environment || !snapshot.meshes.empty();
 
         std::optional<rendering::GpuFrame> primary_frame;
@@ -817,7 +822,7 @@ namespace lfs::vis::gui {
                     }
 
                     const auto options = makeVideoExportMeshOptions(
-                        render_settings, any_selected, mesh_snapshot.is_selected);
+                        render_settings, any_selected, mesh_snapshot.is_selected, has_skybox);
                     mesh_params.items.push_back(VulkanMeshDrawItem{
                         .mesh = mesh_snapshot.meshData(),
                         .model = mesh_snapshot.transform,
@@ -861,10 +866,12 @@ namespace lfs::vis::gui {
             .background_color = render_settings.background_color,
             .environment =
                 {.enabled = render_environment,
-                 .map_path = render_environment
+                 .map_path = (render_environment && !use_skybox)
                                  ? resolveVideoExportEnvironmentPath(
                                        environment_state, render_settings.environment_map_path)
                                  : std::filesystem::path{},
+                 .skybox_sh = use_skybox ? learned_skybox : nullptr,
+                 .skybox_world_to_data = snapshot.skybox_world_to_data,
                  .exposure = render_settings.environment_exposure,
                  .rotation_degrees = render_settings.environment_rotation_degrees,
                  .equirectangular = render_settings.equirectangular},
@@ -2529,10 +2536,23 @@ namespace lfs::vis::gui {
             std::optional<float> fallback_ortho_scale;
             if (auto* rendering = viewer_->getRenderingManager()) {
                 const auto settings = rendering->getSettings();
+                const auto learned_skybox = rendering->learnedSkyboxSnapshot();
                 publication.published_render = project::renderSettingsToProjectJson(settings);
                 fallback_ortho_scale = settings.ortho_scale;
-                if (environmentBackgroundEnabled(settings))
+                if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                    if (learned_skybox) {
+                        publication.skybox_sh = learned_skybox;
+                        publication.skybox_world_to_data =
+                            manager->buildRenderState({.metadata_only = true}).skybox_world_to_data;
+                        publication.skybox_exposure = settings.environment_exposure;
+                        publication.skybox_rotation_degrees = settings.environment_rotation_degrees;
+                    } else {
+                        publication.published_render["environment_mode"] =
+                            static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                    }
+                } else if (environmentBackgroundEnabled(settings)) {
                     publication.environment_source = core::utf8_to_path(settings.environment_map_path);
+                }
             }
             publication.published_camera = project::panelCameraProjectStateToJson(
                 "primary", project::capturePanelCameraProjectState(viewer_->getViewport(), fallback_ortho_scale));
@@ -3771,6 +3791,7 @@ namespace lfs::vis::gui {
 
         const auto export_options = *validated_options;
         auto render_settings = rendering_manager->getSettings();
+        const auto learned_skybox = rendering_manager->learnedSkyboxSnapshot();
         const float duration = timeline.clipDuration();
         const int total_frames = lfs::io::video::videoExportFrameCount(duration, export_options.framerate, export_options.framerate_denominator);
         const int width = export_options.width;
@@ -3821,7 +3842,7 @@ namespace lfs::vis::gui {
         const auto job = video_export_state_.job;
         video_export_state_.thread.emplace(
             [this, job, viewer = viewer_, path = path, export_options = export_options, total_frames, width, height, render_size,
-             engine, scene_manager, rendering_manager, render_settings,
+             engine, scene_manager, rendering_manager, render_settings, learned_skybox,
              sequence_uuid, sequence_frames = std::move(sequence_frames), reveal_clip,
              encoder = std::move(encoder),
              environment_state = video_export_environment_state_.get(),
@@ -3917,7 +3938,7 @@ namespace lfs::vis::gui {
                             &shader_lease,
                             [viewer](auto draw) { return postToViewerAndWait(viewer, std::move(draw)); },
                             [viewer, engine, rendering_manager, environment_state,
-                             mesh_renderer_state, &frame_snapshot, render_settings, render_size,
+                             mesh_renderer_state, &frame_snapshot, render_settings, learned_skybox, render_size,
                              cam_state = frame_states[frame], reveal_clip, &shader_lease,
                              clip_time]()
                                 -> std::expected<lfs::core::Tensor, std::string> {
@@ -3932,6 +3953,7 @@ namespace lfs::vis::gui {
                                     vulkan_context,
                                     *frame_snapshot,
                                     render_settings,
+                                    learned_skybox,
                                     reveal_clip,
                                     shader_lease.snapshot.get(),
                                     clip_time,

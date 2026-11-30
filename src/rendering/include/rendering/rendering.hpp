@@ -5,6 +5,7 @@
 #pragma once
 #include "rendering/program_set_handle.hpp"
 
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "frame_contract.hpp"
 #include "render_constants.hpp"
@@ -467,6 +468,10 @@ namespace lfs::rendering {
     struct EnvironmentRenderOptions {
         bool enabled = false;
         std::filesystem::path map_path;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_sh;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         float exposure = 0.0f;
         float rotation_degrees = 0.0f;
         bool equirectangular = false;

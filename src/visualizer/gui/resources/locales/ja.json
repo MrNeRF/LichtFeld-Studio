@@ -1686,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "単色背景でレンダリング",
-        "equirect": "360° HDR 環境マップでレンダリング"
+        "equirect": "360° HDR 環境マップでレンダリング",
+        "skybox": "トレーニングで学習した球面調和スカイボックスを背景に描画します"
       },
       "environment_map_preset": {
         "kloofendal": "組み込み：Kloofendal Pure Sky",
@@ -3070,6 +3071,7 @@
     "search_annotations": "注釈を検索...",
     "solid_color": "単色",
     "equirectangular_hdri": "正距円筒HDRI",
+    "skybox": "スカイボックス",
     "off": "オフ",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

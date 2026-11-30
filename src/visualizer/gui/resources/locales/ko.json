@@ -1686,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "단색 배경으로 렌더링",
-        "equirect": "360° HDR 환경 맵으로 렌더링"
+        "equirect": "360° HDR 환경 맵으로 렌더링",
+        "skybox": "학습된 구면 조화 스카이박스를 배경으로 렌더링합니다"
       },
       "environment_map_preset": {
         "kloofendal": "내장: Kloofendal Pure Sky",
@@ -3070,6 +3071,7 @@
     "search_annotations": "주석 검색...",
     "solid_color": "단색",
     "equirectangular_hdri": "등각원통 HDRI",
+    "skybox": "스카이박스",
     "off": "끔",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",
