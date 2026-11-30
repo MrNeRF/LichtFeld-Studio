@@ -220,8 +220,7 @@ namespace lfs::io {
                 shN = decoded.contiguous().to_pageable_host();
             }
 
-            // Sizes in size_t: at SH 3 the SH values pass 2^31 at 47.7M points, which the 30M export limit keeps out
-            // of reach but must not depend on.
+            // Sizes in size_t: at SH 3 the SH values pass 2^31 at 47.7M points.
             const size_t point_count = means.size(0);
             const auto num_points = static_cast<int>(point_count);
 

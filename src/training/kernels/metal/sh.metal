@@ -321,14 +321,13 @@ struct ShFillParams {
     uint value;
 };
 
-// One piece of a fill: the host splits a fill past 2^31 bytes into pieces, each from its own 64-bit address.
+// One piece of a fill that the host splits past 2^31 bytes.
 kernel void sh_fill_bytes(constant ShFillParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (ulong(i) < p.count)
         p.destination[i] = uchar(p.value);
 }
 
-// Copies `rows` rows of `width` bytes between pitched buffers: bytes [first, first + count) of the row-major
-// sequence, one piece of a copy that the host splits past 2^31 bytes.
+// Copies bytes [first, first + count) of `rows` rows of `width` bytes between pitched buffers.
 struct ShCopyParams {
     device const uchar* source;
     device uchar* destination;

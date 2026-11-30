@@ -55,8 +55,7 @@ namespace lfs::core::internal {
             return ((m + 63) / 64) * ((n + 63) / 64) * batch >= kWideTiles ? 64 : 32;
         }
 
-        // A kernel's grid position is a 32-bit uint, so a 1D grid past 2^32 - 1 threads would wrap it: refuse one
-        // loudly, whatever kernel it is for.
+        // A kernel's grid position is a 32-bit uint: refuse a 1D grid it cannot address.
         MTLSize threads(const size_t count) {
             LFS_ASSERT_MSG(count <= std::numeric_limits<uint32_t>::max(),
                            std::format("Metal dispatch of {} threads exceeds the 32-bit grid position", count));
@@ -998,8 +997,7 @@ namespace lfs::core::internal {
                 .padding = 0,
             };
             const size_t tile = gemm_tile(program.m, program.n, program.batch);
-            // The tiles start from 64-bit offsets; inside one, the int32 views span its rows of A and C, and all of a
-            // B that is not transposed.
+            // Tiles start from 64-bit offsets; the int32 views inside one must fit.
             const size_t band = std::min(program.m, tile);
             LFS_ASSERT_MSG(band * program.k <= size_t(std::numeric_limits<int32_t>::max()) &&
                                band * program.n <= size_t(std::numeric_limits<int32_t>::max()) &&
