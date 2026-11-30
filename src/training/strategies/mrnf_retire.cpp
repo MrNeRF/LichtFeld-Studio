@@ -70,11 +70,13 @@ namespace lfs::training {
             return;
         }
         flush_blend_peak_scale();
+        const auto dev = _splat_data->means().device();
+        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         for (auto* row : {&_blend_peak, &_step_blend_peak, &_renders}) {
             if (!row->is_valid() || row->ndim() != 1 || row->numel() > n) {
-                *row = zero_splat_vector(n, _splat_data->means().device());
-            } else if (const size_t rows = row->numel(); rows < n) {
-                *row = Tensor::cat(std::vector<Tensor>{*row, zero_splat_vector(n - rows, row->device())}, 0);
+                *row = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : zero_splat_vector(n, dev);
+            } else {
+                extend_splat_vector_with_zeros(*row, n, cap);
             }
         }
     }

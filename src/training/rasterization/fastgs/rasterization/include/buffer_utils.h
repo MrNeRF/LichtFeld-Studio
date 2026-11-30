@@ -315,6 +315,10 @@ namespace fast_lfs::rasterization {
             };
         }
 
+        [[nodiscard]] size_t available_phase_bytes() const noexcept {
+            return capacity_ > cursor_ ? capacity_ - cursor_ : 0;
+        }
+
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
                                  "FastGS retained prefix requires the forward phase");

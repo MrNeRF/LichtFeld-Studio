@@ -170,7 +170,8 @@ namespace lfs::vis {
 
         [[nodiscard]] std::uint64_t viewInputFingerprint(const Viewport& viewport,
                                                          const SceneManager* scene_manager,
-                                                         const RenderingManager* rendering_manager) {
+                                                         const RenderingManager* rendering_manager,
+                                                         const bool is_training) {
             std::uint64_t hash = 1469598103934665603ULL;
             const auto append = [&hash](const std::uint64_t value) {
                 hash ^= value;
@@ -195,7 +196,13 @@ namespace lfs::vis {
             append(store.selection_generation.get());
             append(store.render_settings_generation.get());
             if (scene_manager) {
-                append(scene_manager->getScene().renderGeneration());
+                // During live training, silent topology syncs advance renderGeneration()
+                // on every refine step; preview cadence is driven by pollTrainingRefresh().
+                // User-initiated scene edits still publish explicit markDirty() events
+                // and advance store.scene_generation.
+                if (!is_training) {
+                    append(scene_manager->getScene().renderGeneration());
+                }
                 append(scene_manager->getScene().selectionGeneration());
                 append(scene_manager->selectionState().generation());
             }
@@ -3086,7 +3093,7 @@ namespace lfs::vis {
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
         const std::uint64_t current_view_fingerprint =
-            viewInputFingerprint(viewport_, scene_manager_.get(), rendering_manager_.get());
+            viewInputFingerprint(viewport_, scene_manager_.get(), rendering_manager_.get(), is_training);
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.

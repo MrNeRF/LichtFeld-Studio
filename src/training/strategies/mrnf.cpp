@@ -1134,6 +1134,9 @@ namespace lfs::training {
             _refine_weight_max = Tensor();
             _densify_n_scratch.release();
             reset_exchange_state();
+            _blend_peak = Tensor();
+            _step_blend_peak = Tensor();
+            _renders = Tensor();
             _topology_frozen = true;
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
@@ -1281,6 +1284,10 @@ namespace lfs::training {
         LFS_VRAM_SCOPE("MRNF::refine");
         const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
         using namespace lfs::core;
+        // Return cached per-step image buffers to cudaMemPool (stream-ordered,
+        // no host sync) so refine's densification scratch reuses the same pool
+        // footprint instead of growing another OS chunk.
+        SizeBucketedPool::instance().trim_exact_cache();
         flush_blend_peak_scale();
         const cudaStream_t cur_stream = getCurrentCUDAStream();
         if (_refine_weight_max.is_valid())
@@ -1340,10 +1347,12 @@ namespace lfs::training {
             }
             LFS_COUNTER_ADD("strategy.mrnf.pruned", pruned_count);
         }
+        // Release prune_mask before grow_and_split allocates candidate/child buffers.
+        prune_mask = Tensor();
 
         // Every reader below (candidates, growth draw, NEED, refill) sees the window mean.
         average_refine_error_over_views();
-        const Tensor refine_candidates = compute_refine_candidates();
+        Tensor refine_candidates = compute_refine_candidates();
         const bool exchanging = growth_exchange_active(iter);
         bool exchange_ready = false;
         size_t quota = 0;
@@ -1363,15 +1372,17 @@ namespace lfs::training {
         }
 
         auto growth = grow_and_split(
-            iter, pruned_count, refine_candidates,
+            iter, pruned_count, std::move(refine_candidates),
             exchanging && exchange_ready ? quota : 0);
         const size_t victims_deleted = growth.exchange_victims;
+        bool blob_seeds_appended = false;
         if (iter >= static_cast<int>(_params->grow_until_iter)) {
             cancel_blob_seeding();
         } else if (_blob_seeds.valid()) {
             if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
                 append_blob_seeds(_blob_seeds.get());
+                blob_seeds_appended = true;
             }
         } else if (_blob_seeder && (_blob_seeder->budget_exhausted() ||
                                     iter > static_cast<int>(_views ? _views->size() : 0))) {
@@ -1431,8 +1442,21 @@ namespace lfs::training {
         const bool morton_next = reorder_interval > 0 &&
                                  static_cast<size_t>(iter) % reorder_interval == 0 &&
                                  !_splat_data->has_frozen_ranges();
-        if (!morton_next) {
+        const bool just_reached_cap = _params && _params->max_cap > 0 &&
+                                      n < static_cast<size_t>(_params->max_cap) &&
+                                      new_n >= static_cast<size_t>(_params->max_cap);
+        const bool first_exchange_refine =
+            exchange_ready && _exchange_windows == exchange_warmup_windows() + 1;
+        if (blob_seeds_appended || just_reached_cap || first_exchange_refine) {
+            // One-shot trims right after background blob-seed ingestion, when
+            // growth first hits max_cap, and on the first growth-exchange refine
+            // so transient startup/growth OS chunks do not stay pinned through
+            // steady state.
             lfs::core::Tensor::trim_memory_pool();
+        } else if (!morton_next) {
+            constexpr std::size_t REFINE_TRIM_UNUSED_THRESHOLD = 32ULL << 20;
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+                REFINE_TRIM_UNUSED_THRESHOLD);
         }
     }
 
@@ -1781,6 +1805,16 @@ namespace lfs::training {
         };
         split_indices = assemble_split_indices();
 
+        // Release per-splat sampling intermediates before exchange ranking and child staging.
+        active_mask = Tensor();
+        trainable_mask = Tensor();
+        refine_candidates = Tensor();
+        above_threshold = Tensor();
+        replace_weights = Tensor();
+        replace_mask = Tensor();
+        _precomputed_edge_scores = Tensor();
+        _edge_precompute_valid = false;
+
         if (exchange_quota > 0 && split_indices.is_valid() && split_indices.numel() > 0) {
             const size_t sampled = split_indices.numel();
             const size_t over_cap = sampled > static_cast<size_t>(physical_budget)
@@ -1812,6 +1846,8 @@ namespace lfs::training {
                 }
             }
         }
+        replace_inds = Tensor();
+        growth_inds = Tensor();
 
         if (_exchange_importance_sum.is_valid() && _exchange_importance_sum.numel() == n) {
             _exchange_free_before_growth = _free_mask.is_valid()
@@ -1864,7 +1900,7 @@ namespace lfs::training {
         // re-encode batch stay bounded instead of scaling with every new child.
         // A q16 SH block touched by several chunks is re-encoded once per chunk,
         // so its values may differ from a single pass by one quantization step.
-        constexpr std::size_t CHILD_CHUNK_BYTES = 256ull << 20;
+        constexpr std::size_t CHILD_CHUNK_BYTES = 16ull << 20;
         const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float);
         // One rule per refine: refills and growth alike split at the cap. Retirees freed by
         // this refine count as present: their slots are refilled now.
@@ -3069,13 +3105,12 @@ namespace lfs::training {
         os.write(reinterpret_cast<const char*>(&has_peak_rows), sizeof(has_peak_rows));
         if (has_peak_rows) {
             if (_blend_peak_scale != 1.0) {
-                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
-                _blend_peak.sync_to_stream(cur_stream);
-                const auto scaled_peak = _blend_peak * static_cast<float>(_blend_peak_scale);
-                os << scaled_peak;
-            } else {
-                os << _blend_peak;
+                // Flush the deferred scale in-place so the represented peaks stay
+                // identical without allocating a transient tensor whose address
+                // changes between snapshot prepare and capture.
+                const_cast<MRNF*>(this)->flush_blend_peak_scale();
             }
+            os << _blend_peak;
             os << _renders;
         }
     }

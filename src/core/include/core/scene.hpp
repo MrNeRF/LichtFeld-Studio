@@ -836,7 +836,7 @@ namespace lfs::core {
         [[nodiscard]] NodeId getTrainingModelNodeId() const;
 
         void setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name);
-        void syncTrainingModelTopology(size_t gaussian_count);
+        void syncTrainingModelTopology(size_t gaussian_count, bool notify_viewport = true);
 
         size_t getNodeCount() const { return nodes_.size(); }
         size_t getTotalGaussianCount() const;
@@ -855,14 +855,18 @@ namespace lfs::core {
         [[nodiscard]] std::vector<glm::mat4> getVisibleCameraSceneTransforms() const;
         [[nodiscard]] std::optional<glm::mat4> getCameraSceneTransformByUid(int uid) const;
 
-        void invalidateCache() {
+        void invalidateCache(const bool notify_viewport = true) {
             // Visibility rebuilds caches too; only geometry writers advance collision content.
             bounds_generation_.fetch_add(1, std::memory_order_release);
             model_cache_valid_.store(false, std::memory_order_release);
             transform_cache_valid_.store(false, std::memory_order_release);
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
-            publishRenderInvalidation();
+            if (notify_viewport) {
+                publishRenderInvalidation();
+            } else {
+                render_generation_.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
         void invalidateTransformCache() {
             transform_cache_valid_.store(false, std::memory_order_release);

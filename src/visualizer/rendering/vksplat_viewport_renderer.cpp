@@ -951,6 +951,27 @@ namespace lfs::vis {
                 _CEIL_DIV(tile_instances, static_cast<std::size_t>(RASTER_BATCH_SIZE)) + max_dense_tiles);
         }
 
+        // Size the depth-wave budget to scene/viewport demand instead of pinning
+        // the 4M offline maximum (~80-125 MiB lighter at <=1.5M splats).
+        [[nodiscard]] std::size_t depthWaveCapacity(const std::size_t num_splats,
+                                                    const std::size_t num_tiles,
+                                                    const bool conditional_rendering) {
+            if (!conditional_rendering) {
+                return std::size_t{HIGS_DEPTH_WAVE_INSTANCES};
+            }
+            const std::size_t floor_cap =
+                num_splats > 5'000'000u
+                    ? std::size_t{2097152u}
+                    : ((num_splats > 1'500'000u || num_tiles > 4096u)
+                           ? std::size_t{1048576u}
+                           : std::size_t{524288u});
+            const std::size_t min_for_tiles = std::max(floor_cap, num_tiles * 4u);
+            return std::clamp<std::size_t>(
+                std::bit_ceil(min_for_tiles),
+                floor_cap,
+                std::size_t{HIGS_DEPTH_WAVE_INSTANCES});
+        }
+
         template <typename T>
         [[nodiscard]] std::size_t viewBytes(const Buffer<T>& buffer) {
             return buffer.deviceBuffer.size;
@@ -1110,7 +1131,7 @@ namespace lfs::vis {
         }
 
         constexpr std::size_t kSharedScratchPageBytes = std::size_t{2} << 20;
-        constexpr std::size_t kSharedScratchMinBytes = std::size_t{128} << 20;
+        constexpr std::size_t kSharedScratchMinBytes = std::size_t{32} << 20;
         constexpr uint32_t kSharedScratchIdleReservationTimeoutMs = 15;
 
         enum InputRegion : std::size_t {
@@ -2521,7 +2542,8 @@ namespace lfs::vis {
             if (auto ready = ensureLodPageInputStorage(context, model, degree); !ready)
                 return std::unexpected(ready.error());
         } else {
-            const auto slot = acquireRingSlot();
+            const auto slot =
+                synchronize_input_upload ? acquireTrainingRingSlot() : acquireRingSlot();
             if (auto ready = waitForRingSlot(slot, "shader preparation"); !ready)
                 return std::unexpected(legacyErrorString(ready.error()));
             if (auto ready = prepareInputs(context, model, slot, false, degree); !ready)
@@ -3594,11 +3616,13 @@ namespace lfs::vis {
         const auto add_count = [&](const std::size_t count, const std::size_t elem_size) {
             add(count * elem_size);
         };
+        const std::size_t wave_capacity =
+            std::clamp<std::size_t>(sort_capacity, 1u, std::size_t{HIGS_DEPTH_WAVE_INSTANCES});
         const std::size_t dense_batch_capacity =
-            denseTileBatchCapacity(HIGS_DEPTH_WAVE_INSTANCES, alloc_tiles);
+            denseTileBatchCapacity(wave_capacity, alloc_tiles);
         // CUDA training can require N-wide sort scratch while the Vulkan wave
-        // chain is fixed at K. Both consumers share this arena layout.
-        const std::size_t sort_region_elems = std::max(num_splats, sort_capacity);
+        // chain runs in wave_capacity chunks. Both consumers share this arena.
+        const std::size_t sort_region_elems = std::max(num_splats, wave_capacity);
         // Macro chain: per-splat outputs live at compact slots (visible
         // capacity), and the legacy-only buffers are not part of the frame.
         const std::size_t per_visible = macro_chain ? visible_capacity : num_splats;
@@ -3671,11 +3695,9 @@ namespace lfs::vis {
         // trainer to trim below the viewer's tracked high-water.
         shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
 
-        // 12.5% headroom on the first allocation; 50% when growing an existing
-        // block so the lowered floor cannot cause per-frame regrow churn while
-        // instance demand ramps with N.
-        const std::size_t slack =
-            shared_scratch_.block ? required_bytes / 2 : required_bytes / 8;
+        // 12.5% headroom keeps sparse chunk regrows infrequent without
+        // over-committing 50% dead tail above the live requirement.
+        const std::size_t slack = required_bytes / 8;
         const std::size_t target_bytes = alignUp(
             std::max(required_bytes + slack, kSharedScratchMinBytes),
             kSharedScratchPageBytes);
@@ -3913,18 +3935,21 @@ namespace lfs::vis {
         }
 
         auto backing = make_external_backing(*block_result);
-        if (!lfs::core::GlobalArenaManager::instance().try_install_external_backing(
-                std::move(backing), kSharedScratchIdleReservationTimeoutMs)) {
-            context.destroyExternalBuffer(imported);
-            return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
-        }
+        const bool installed = lfs::core::GlobalArenaManager::instance().try_install_external_backing(
+            std::move(backing), kSharedScratchIdleReservationTimeoutMs);
 
+        // Retain the allocated block + Vulkan import even if the training arena
+        // is busy right now so the next retry installs it directly without
+        // destroying and reallocating VMM + VkDeviceMemory on every frame.
         releaseSharedScratchImportOnly();
         shared_scratch_.block = std::move(*block_result);
         shared_scratch_.imported_buffer = imported;
         shared_scratch_.bytes = shared_scratch_.block->committedPrefixBytes();
-        shared_scratch_.installed_in_training_arena = true;
+        shared_scratch_.installed_in_training_arena = installed;
         ++shared_scratch_.generation;
+        if (!installed) {
+            return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
+        }
 
         publish_capacity();
 
@@ -4003,13 +4028,15 @@ namespace lfs::vis {
             return std::unexpected("VkSplat training shared-scratch prime viewport size overflows size_t");
         }
         // estimateSharedScratchBytes buckets pixel/tile rows from logical extents.
-        const std::size_t sort_capacity =
-            std::max(num_splats, std::size_t{HIGS_DEPTH_WAVE_INSTANCES});
+        const std::size_t grid_w = _CEIL_DIV(width, std::size_t{TILE_WIDTH});
+        const std::size_t grid_h = _CEIL_DIV(height, std::size_t{TILE_HEIGHT});
+        const std::size_t wave_capacity = depthWaveCapacity(
+            num_splats, grid_w * grid_h, renderer_.supportsConditionalRendering());
         const std::size_t required_shared_scratch =
             estimateSharedScratchBytes(num_splats,
                                        num_splats,
                                        false,
-                                       sort_capacity,
+                                       wave_capacity,
                                        width,
                                        height);
 
@@ -4104,7 +4131,9 @@ namespace lfs::vis {
                    indirect::VisibleSortDispatch::kLayout.word_count);
         bind_count(buffers_.index_buffer_offset, per_visible);
         const std::size_t per_splat_end = cursor;
-        const std::size_t sort_region_elems = std::max(num_splats, sort_capacity);
+        const std::size_t wave_capacity =
+            std::clamp<std::size_t>(sort_capacity, 1u, std::size_t{HIGS_DEPTH_WAVE_INSTANCES});
+        const std::size_t sort_region_elems = std::max(num_splats, wave_capacity);
         bind_count(buffers_.sorting_keys_1, sort_region_elems);
         bind_count(buffers_.sorting_keys_2, sort_region_elems);
         bind_count(buffers_.sorting_gauss_idx_1, sort_region_elems);
@@ -4113,7 +4142,7 @@ namespace lfs::vis {
         bind_count(buffers_.tile_sort_count, 1);
         bind_count(buffers_.tile_ranges, alloc_tiles + 1);
         const std::size_t dense_batch_capacity =
-            denseTileBatchCapacity(HIGS_DEPTH_WAVE_INSTANCES, alloc_tiles);
+            denseTileBatchCapacity(wave_capacity, alloc_tiles);
         bind_count(buffers_.tile_batch_counts, alloc_tiles);
         bind_count(buffers_.tile_batch_offsets, alloc_tiles);
         bind_count(buffers_.tile_batch_dispatch_args,
@@ -4133,22 +4162,13 @@ namespace lfs::vis {
         bind_count(buffers_._sorting_histogram_cumsum,
                    _CEIL_DIV(sort_region_elems, std::size_t{512 * 8}) * 256);
 
-        // The viewer is the first occupant of the shared block in this epoch.
-        // Its high-water starts at the same byte zero where a FastGS frame
-        // starts; it must never be appended after the arena's high-water.
-        std::size_t viewer_high_water =
-            shared_scratch_.viewer_high_water_bytes.load(std::memory_order_relaxed);
-        while (viewer_high_water < cursor &&
-               !shared_scratch_.viewer_high_water_bytes.compare_exchange_weak(
-                   viewer_high_water, cursor,
-                   std::memory_order_release,
-                   std::memory_order_relaxed)) {
-        }
-        viewer_high_water =
-            shared_scratch_.viewer_high_water_bytes.load(std::memory_order_acquire);
+        // Track the current frame's scratch requirement (not a forever-monotonic
+        // high-water mark) so boundary shrinks can reclaim VRAM when splat count
+        // or viewport size drops.
+        shared_scratch_.viewer_high_water_bytes.store(cursor, std::memory_order_release);
         LFS_DEBUG_ASSERT_MSG(
-            viewer_high_water <= shared_scratch_.bytes,
-            "viewer shared-scratch high-water exceeds the committed shared block");
+            cursor <= shared_scratch_.bytes,
+            "viewer shared-scratch binding exceeds the committed shared block");
 
         // Attribute the committed arena exactly: each region's span comes straight from
         // the bind cursor, and reserve_unbound is the committed-but-unbound remainder.
@@ -8509,7 +8529,8 @@ namespace lfs::vis {
         } retirement_reconcile{this};
         const lfs::core::CUDAStreamGuard stream_guard(render_stream_);
 
-        const std::size_t ring_slot = acquireRingSlot();
+        const std::size_t ring_slot =
+            synchronize_input_read ? acquireTrainingRingSlot() : acquireRingSlot();
         if (auto ok = waitForRingSlot(ring_slot, "selection overlay"); !ok) {
             return std::unexpected(legacyErrorString(ok.error()));
         }
@@ -8593,7 +8614,8 @@ namespace lfs::vis {
             uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
             uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
             uniforms.step = static_cast<std::uint32_t>(modelTransformCount(request.scene.model_transforms));
-            uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
+            uniforms.sort_capacity = static_cast<std::uint32_t>(
+                resident_depth_wave_capacity_ > 0 ? resident_depth_wave_capacity_ : HIGS_DEPTH_WAVE_INSTANCES);
             if (request.depth_view || request.normal_view || request.require_exact_depth)
                 uniforms.mip_filter |= 2u;
         }
@@ -8788,7 +8810,8 @@ namespace lfs::vis {
         drainOutputImagePool(false);
         trimOutputImagePoolAged();
 
-        const std::size_t ring_slot = acquireRingSlot();
+        const std::size_t ring_slot =
+            synchronize_input_upload ? acquireTrainingRingSlot() : acquireRingSlot();
         if (auto ok = waitForRingSlot(ring_slot, "render"); !ok) {
             return std::unexpected(legacyErrorString(ok.error()));
         }
@@ -9418,8 +9441,9 @@ namespace lfs::vis {
         const std::size_t num_tiles =
             static_cast<std::size_t>(uniforms.grid_width) *
             static_cast<std::size_t>(uniforms.grid_height);
-        const std::size_t sort_region_elems =
-            std::max(active_splat_count, std::size_t{HIGS_DEPTH_WAVE_INSTANCES});
+        const std::size_t wave_capacity = depthWaveCapacity(
+            active_splat_count, num_tiles, renderer_.supportsConditionalRendering());
+        const std::size_t sort_region_elems = std::max(active_splat_count, wave_capacity);
         // Logical image extents for shared-scratch estimate/bind (bucketed inside).
         const std::size_t image_width = static_cast<std::size_t>(uniforms.image_width);
         const std::size_t image_height = static_cast<std::size_t>(uniforms.image_height);
@@ -9427,13 +9451,14 @@ namespace lfs::vis {
         std::uint64_t shared_scratch_attempt_id = 0;
         const auto shared_scratch_context = [&]() {
             return std::format(
-                "attempt_id={}, required={}MiB, capacity={}MiB, generation={}, sort_region_elems={}, last_indices={}, splats={}, viewport={}x{}, grid={}x{}, ring={}, next_render_value={}",
+                "attempt_id={}, required={}MiB, capacity={}MiB, generation={}, wave_capacity={}, sort_region_elems={}, last_indices={}, splats={}, viewport={}x{}, grid={}x{}, ring={}, next_render_value={}",
                 shared_scratch_attempt_id,
                 estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
-                                           sort_region_elems, image_width, image_height) >>
+                                           wave_capacity, image_width, image_height) >>
                     20,
                 shared_scratch_.bytes >> 20,
                 shared_scratch_.generation,
+                wave_capacity,
                 sort_region_elems,
                 buffers_.num_indices,
                 active_splat_count,
@@ -9451,7 +9476,7 @@ namespace lfs::vis {
             releasePrivateScratchBuffers();
             const std::size_t required_shared_scratch =
                 estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
-                                           sort_region_elems, image_width, image_height);
+                                           wave_capacity, image_width, image_height);
             shared_scratch_attempt_id = ++shared_scratch_attempt_serial_;
             // Refresh an owned lease at the actual admission point. Frame
             // preparation can be variable, while the trainer pause remains
@@ -9479,11 +9504,12 @@ namespace lfs::vis {
                         return std::unexpected(rok.error());
                     }
                     bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
-                                             sort_region_elems, image_width, image_height);
+                                             wave_capacity, image_width, image_height);
                     shared_scratch_bound = true;
-                    LOG_PERF("vksplat.memory.shared_scratch required={}MiB capacity={}MiB sort_region_elems={} splats={}",
+                    LOG_PERF("vksplat.memory.shared_scratch required={}MiB capacity={}MiB wave_capacity={} sort_region_elems={} splats={}",
                              required_shared_scratch >> 20,
                              shared_scratch_.bytes >> 20,
+                             wave_capacity,
                              sort_region_elems,
                              active_splat_count);
                 } catch (const std::exception& e) {
@@ -9716,7 +9742,7 @@ namespace lfs::vis {
                     // The HiGS chain runs the same stages bounded by the GPU-resident
                     // visible count: the survivor projection already appended the
                     // depth-sort input at compact slots.
-                    uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
+                    uniforms.sort_capacity = static_cast<std::uint32_t>(wave_capacity);
                     if (higs_active) {
                         {
                             LOG_TIMER("vksplat.render.record.executeSortPrimitivesByDepth");
@@ -9748,7 +9774,7 @@ namespace lfs::vis {
                         }
                     }
                 }
-                uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
+                uniforms.sort_capacity = static_cast<std::uint32_t>(wave_capacity);
                 // Stage-2 sort bits cover the tile-id sentinel as well as all
                 // real ids. The same id count bounds one rank's emission.
                 std::size_t id_count = num_tiles;
@@ -9776,17 +9802,17 @@ namespace lfs::vis {
                             "export tile-instance prefix sum overflowed signed 32-bit capacity");
                     }
                     buffers_.num_indices = gate.raw_count;
-                    if (id_count > HIGS_DEPTH_WAVE_INSTANCES / 2u) {
+                    if (id_count > wave_capacity / 2u) {
                         throw std::runtime_error(std::format(
                             "export requires subdivision: K={} is less than twice max_rank_emission={} (chain={})",
-                            HIGS_DEPTH_WAVE_INSTANCES,
+                            wave_capacity,
                             id_count,
                             higs_active ? "macro" : "legacy"));
                     }
                     armed_depth_waves = indirect::depthWaveRecordUpperBound(
                         gate.raw_count,
                         id_count,
-                        HIGS_DEPTH_WAVE_INSTANCES);
+                        wave_capacity);
                     if (armed_depth_waves == 0) {
                         throw std::runtime_error(
                             "export could not derive a non-zero depth-wave record bound");
@@ -9794,7 +9820,7 @@ namespace lfs::vis {
                     LOG_PERF("vksplat.render.export_gate raw_instances={} wave_records={} K={} max_rank_emission={}",
                              gate.raw_count,
                              armed_depth_waves,
-                             HIGS_DEPTH_WAVE_INSTANCES,
+                             wave_capacity,
                              id_count);
                 } else {
                     armed_depth_waves = reuse_stochastic_projection && projection_cache.wave_count != 0u
@@ -9917,6 +9943,7 @@ namespace lfs::vis {
         last_submitted_render_value_ = completion_value;
         last_render_used_macro_chain_ = higs_active;
         resident_depth_wave_armed_ = armed_depth_waves;
+        resident_depth_wave_capacity_ = wave_capacity;
         resident_sort_bits_ = depth_wave_sort_bits;
         resident_projection_custom_ = custom.active;
         if (shared_arena_guard) {

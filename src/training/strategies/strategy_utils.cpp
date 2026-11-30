@@ -994,7 +994,13 @@ namespace lfs::training {
             // Release the old buffer first so both never hold VRAM at once.
             info = Tensor();
         }
-        Tensor resized = error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        Tensor resized = [&]() {
+            if (device == Device::CUDA && n > 0) {
+                return error_row_only ? Tensor::zeros_direct({n}, n, device)
+                                      : Tensor::zeros_direct({rows, n}, rows, device);
+            }
+            return error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        }();
         if (error_row != nullptr) {
             const auto stream = resized.stream();
             info.sync_to_stream(stream);
@@ -1013,6 +1019,36 @@ namespace lfs::training {
         auto tensor = lfs::core::Tensor::empty_exact({n}, lfs::core::DataType::Float32);
         tensor.zero_();
         return tensor;
+    }
+
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, const size_t new_n, const size_t capacity) {
+        using namespace lfs::core;
+        if (!tensor.is_valid()) {
+            return;
+        }
+        const size_t rows = tensor.numel();
+        if (rows >= new_n) {
+            return;
+        }
+        if (tensor.device() != Device::CUDA) {
+            tensor = Tensor::cat(std::vector<Tensor>{tensor, zero_splat_vector(new_n - rows, tensor.device())}, 0);
+            return;
+        }
+        if (tensor.capacity() >= new_n) {
+            tensor.append_zeros(new_n - rows);
+            return;
+        }
+        const size_t cap = std::max(capacity, new_n);
+        Tensor grown = Tensor::zeros_direct({new_n}, cap, Device::CUDA, tensor.dtype());
+        if (rows > 0) {
+            const cudaStream_t copy_stream = grown.stream();
+            tensor.sync_to_stream(copy_stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                grown.data_ptr(), tensor.data_ptr(), tensor.bytes(),
+                cudaMemcpyDeviceToDevice, copy_stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        }
+        tensor = std::move(grown);
     }
 
     void ensure_score_buffer_inplace(

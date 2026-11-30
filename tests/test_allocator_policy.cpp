@@ -268,3 +268,38 @@ TEST(AllocatorPolicyTest, TrimKeepsBlocksFreedDuringItsSyncOnTheirStream) {
         EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
 }
+
+TEST(AllocatorPolicyTest, TrainingExactCacheReusesWithoutRoundingWaste) {
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count == 0) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr size_t kRequest = 3 * 1024 * 1024 + 12345; // >2 MiB training bucket cap, <=16 MiB
+    auto& pool = CudaMemoryPool::instance();
+    auto& bucket_pool = SizeBucketedPool::instance();
+    bucket_pool.trim_cache();
+    bucket_pool.set_training_active(true);
+
+    const auto waste_before = bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed);
+    const auto hits_before = bucket_pool.stats().cache_hits.load(std::memory_order_relaxed);
+
+    void* first = pool.allocate(kRequest, nullptr);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed), waste_before);
+    pool.deallocate(first, nullptr);
+    EXPECT_GE(bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed), kRequest);
+
+    void* second = pool.allocate(kRequest, nullptr);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second, first);
+    EXPECT_GT(bucket_pool.stats().cache_hits.load(std::memory_order_relaxed), hits_before);
+    EXPECT_EQ(bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed), waste_before);
+    pool.deallocate(second, nullptr);
+
+    bucket_pool.trim_exact_cache();
+    EXPECT_EQ(bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed), 0u);
+    bucket_pool.set_training_active(false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}

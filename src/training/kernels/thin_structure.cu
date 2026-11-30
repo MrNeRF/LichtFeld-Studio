@@ -273,21 +273,33 @@ namespace lfs::training::kernels {
         return 3.0f * pixels + 1e-8f;
     }
 
+    namespace {
+        size_t band_rows_for_budget(const size_t height, const size_t width, const size_t budget_bytes) {
+            LFS_ASSERT(height > 0 && width > 0);
+            const size_t budget_rows = budget_bytes / (3 * width * sizeof(float));
+            const size_t rows = budget_rows > 2 * MAX_FILTER_RADIUS ? budget_rows - 2 * MAX_FILTER_RADIUS : 0;
+            const size_t aligned = std::max<size_t>(VERTICAL_TILE_HEIGHT, rows / VERTICAL_TILE_HEIGHT * VERTICAL_TILE_HEIGHT);
+            const size_t padded_height = (height + VERTICAL_TILE_HEIGHT - 1) / VERTICAL_TILE_HEIGHT * VERTICAL_TILE_HEIGHT;
+            return std::min(aligned, padded_height);
+        }
+
+        void ensure_reduction_buffer(lfs::core::Tensor& reduction, const bool masked) {
+            const size_t min_elems = masked ? 4096u : 3072u;
+            if (!reduction.is_valid() || reduction.numel() < min_elems) {
+                reduction = lfs::core::Tensor::empty({min_elems}, lfs::core::Device::CUDA);
+            }
+        }
+    } // namespace
+
     size_t RidgeWorkspace::band_rows(const size_t height, const size_t width) const {
-        LFS_ASSERT(height > 0 && width > 0);
-        const size_t budget_rows = band_bytes / (3 * width * sizeof(float));
-        const size_t rows = budget_rows > 2 * MAX_FILTER_RADIUS ? budget_rows - 2 * MAX_FILTER_RADIUS : 0;
-        const size_t aligned = std::max<size_t>(VERTICAL_TILE_HEIGHT, rows / VERTICAL_TILE_HEIGHT * VERTICAL_TILE_HEIGHT);
-        const size_t padded_height = (height + VERTICAL_TILE_HEIGHT - 1) / VERTICAL_TILE_HEIGHT * VERTICAL_TILE_HEIGHT;
-        return std::min(aligned, padded_height);
+        return band_rows_for_budget(height, width, band_bytes);
     }
 
     void RidgeWorkspace::ensure_size(const size_t band_rows, const size_t width, const bool masked) {
         const lfs::core::TensorShape shape{3, band_rows + 2 * MAX_FILTER_RADIUS, width};
         if (!horizontal.is_valid() || horizontal.shape() != shape)
             horizontal = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
-        if (!reduction.is_valid() || reduction.numel() < (masked ? 4096 : 3072))
-            reduction = lfs::core::Tensor::empty({masked ? 4096u : 3072u}, lfs::core::Device::CUDA);
+        ensure_reduction_buffer(reduction, masked);
     }
 
     void ridge_structure_map(const lfs::core::Tensor& image, lfs::core::Tensor& output,
@@ -310,15 +322,42 @@ namespace lfs::training::kernels {
             LFS_ASSERT(mask.dtype() == DataType::Float32 || mask.dtype() == DataType::UInt8 || mask.dtype() == DataType::Bool);
         }
         const int n = height * width;
-        const int band_rows = static_cast<int>(workspace.band_rows(static_cast<size_t>(height), static_cast<size_t>(width)));
-        workspace.ensure_size(static_cast<size_t>(band_rows), static_cast<size_t>(width), masked);
-        const size_t band_stride = workspace.horizontal.numel() / 3;
+        const size_t min_band_bytes =
+            3 * (static_cast<size_t>(VERTICAL_TILE_HEIGHT) + 2 * MAX_FILTER_RADIUS) *
+            static_cast<size_t>(width) * sizeof(float);
+        int band_rows = 0;
+        size_t band_stride = 0;
+        float* horizontal_ptr = nullptr;
+        if (workspace.step_scratch && workspace.step_scratch_bytes >= min_band_bytes) {
+            const size_t effective_budget = std::min(workspace.band_bytes, workspace.step_scratch_bytes);
+            const size_t rows = band_rows_for_budget(
+                static_cast<size_t>(height), static_cast<size_t>(width), effective_budget);
+            const size_t stride = (rows + 2 * MAX_FILTER_RADIUS) * static_cast<size_t>(width);
+            const size_t needed_bytes = 3 * stride * sizeof(float);
+            if (needed_bytes <= workspace.step_scratch_bytes) {
+                if (char* const borrowed = workspace.step_scratch(needed_bytes)) {
+                    horizontal_ptr = reinterpret_cast<float*>(borrowed);
+                    band_rows = static_cast<int>(rows);
+                    band_stride = stride;
+                    // Drop any owned pool backing now that the arena covers this step.
+                    workspace.horizontal = {};
+                    ensure_reduction_buffer(workspace.reduction, masked);
+                }
+            }
+        }
+        if (horizontal_ptr == nullptr) {
+            band_rows = static_cast<int>(workspace.band_rows(static_cast<size_t>(height), static_cast<size_t>(width)));
+            workspace.ensure_size(static_cast<size_t>(band_rows), static_cast<size_t>(width), masked);
+            band_stride = workspace.horizontal.numel() / 3;
+            horizontal_ptr = workspace.horizontal.ptr<float>();
+        }
         LFS_ASSERT((output.shape() == TensorShape{static_cast<size_t>(height), static_cast<size_t>(width)}));
         LFS_ASSERT(output.dtype() == DataType::Float32 && output.device() == Device::CUDA);
         const auto stream = image.stream();
         if (masked)
             mask.sync_to_stream(stream);
-        workspace.horizontal.set_stream(stream);
+        if (workspace.horizontal.is_valid())
+            workspace.horizontal.set_stream(stream);
         workspace.reduction.set_stream(stream);
         output.set_stream(stream);
         nvtxRangePushA("structure_map");
@@ -348,45 +387,45 @@ namespace lfs::training::kernels {
                 if (image.dtype() == DataType::UInt8) {
                     if (!masked) {
                         hessian_horizontal<uint8_t, void><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<uint8_t>(), nullptr, workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<uint8_t>(), nullptr, horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_u8");
                     } else if (mask.dtype() == DataType::Float32) {
                         hessian_horizontal<uint8_t, float><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<uint8_t>(), mask.ptr<float>(), workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<uint8_t>(), mask.ptr<float>(), horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_u8");
                     } else {
                         hessian_horizontal<uint8_t, uint8_t><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<uint8_t>(), mask.ptr<uint8_t>(), workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<uint8_t>(), mask.ptr<uint8_t>(), horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_u8");
                     }
                 } else {
                     if (!masked) {
                         hessian_horizontal<float, void><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<float>(), nullptr, workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<float>(), nullptr, horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_f32");
                     } else if (mask.dtype() == DataType::Float32) {
                         hessian_horizontal<float, float><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<float>(), mask.ptr<float>(), workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<float>(), mask.ptr<float>(), horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_f32");
                     } else {
                         hessian_horizontal<float, uint8_t><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, stream>>>(
-                            image.ptr<float>(), mask.ptr<uint8_t>(), workspace.horizontal.ptr<float>(), height, width,
+                            image.ptr<float>(), mask.ptr<uint8_t>(), horizontal_ptr, height, width,
                             first_row - filter.radius, band_stride, filter, mask_mode);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_horizontal_f32");
                     }
                 }
                 if (masked) {
                     hessian_vertical<true><<<vertical_tiles*(rows / VERTICAL_TILE_HEIGHT), vertical_threads, 0, stream>>>(
-                        workspace.horizontal.ptr<float>(), output.ptr<float>(), height, width, first_row, band_stride, filter, first_scale);
+                        horizontal_ptr, output.ptr<float>(), height, width, first_row, band_stride, filter, first_scale);
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_vertical");
                 } else {
                     hessian_vertical<false><<<vertical_tiles*(rows / VERTICAL_TILE_HEIGHT), vertical_threads, 0, stream>>>(
-                        workspace.horizontal.ptr<float>(), output.ptr<float>(), height, width, first_row, band_stride, filter, first_scale);
+                        horizontal_ptr, output.ptr<float>(), height, width, first_row, band_stride, filter, first_scale);
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.hessian_vertical");
                 }
             }

@@ -530,6 +530,13 @@ namespace fast_lfs::rasterization {
         return forward_ctx.phase_arena->allocator(FastGSPhaseArena::Phase::Loss);
     }
 
+    size_t loss_phase_available_bytes(const ForwardContext& forward_ctx) {
+        if (!forward_ctx.success || !forward_ctx.phase_arena) {
+            return 0;
+        }
+        return forward_ctx.phase_arena->available_phase_bytes();
+    }
+
     ForwardCaptureView forward_capture_view(const ForwardContext& context, const int width, const int height) {
         if (!context.success || !context.per_tile_buffers || width <= 0 || height <= 0)
             throw std::invalid_argument("Invalid context for forward capture");

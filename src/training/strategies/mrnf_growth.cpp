@@ -136,10 +136,19 @@ namespace lfs::training {
                                         ? _exchange_window_views
                                         : Tensor::zeros({n}, Device::CUDA);
         reset_exchange_window_outputs();
+        const auto dev = _splat_data->means().device();
+        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        const auto make_direct_copy = [&](const Tensor& src) {
+            Tensor dst = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
+            if (n > 0) {
+                dst.copy_from(src);
+            }
+            return dst;
+        };
         if (!_exchange_importance_sum.is_valid()) {
-            _exchange_importance_sum = window_coverage.clone();
-            _exchange_view_count = window_views;
-            _exchange_birth = Tensor::zeros({n}, Device::CUDA);
+            _exchange_importance_sum = make_direct_copy(window_coverage);
+            _exchange_view_count = make_direct_copy(window_views);
+            _exchange_birth = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
             _exchange_windows = 1;
             return;
         }
@@ -149,11 +158,11 @@ namespace lfs::training {
         const float keep = views == 0 ? 0.0f
                                       : std::max(0.0f, 1.0f - static_cast<float>(_params->refine_every) /
                                                                   static_cast<float>(views));
-        _exchange_importance_sum = _exchange_importance_sum.mul(keep).add(window_coverage);
+        _exchange_importance_sum.mul_(keep).add_(window_coverage);
         if (_exchange_view_count.is_valid() && _exchange_view_count.numel() == n) {
-            _exchange_view_count = _exchange_view_count.mul(keep).add(window_views);
+            _exchange_view_count.mul_(keep).add_(window_views);
         } else {
-            _exchange_view_count = window_views;
+            _exchange_view_count = make_direct_copy(window_views);
         }
         ++_exchange_windows;
     }
@@ -227,11 +236,7 @@ namespace lfs::training {
         Tensor born = _free_mask.is_valid()
                           ? _exchange_free_before_growth.logical_and(_free_mask.slice(0, 0, before).logical_not())
                           : Tensor::zeros_bool({before}, Device::CUDA);
-        const auto extend = [&](Tensor& t) {
-            if (t.is_valid() && n > before) {
-                t = Tensor::cat(std::vector<Tensor>{t, Tensor::zeros({n - before}, Device::CUDA)}, 0);
-            }
-        };
+        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         if (n > before) {
             born = Tensor::cat(std::vector<Tensor>{born, Tensor::ones_bool({n - before}, Device::CUDA)}, 0);
         }
@@ -239,14 +244,14 @@ namespace lfs::training {
             mrnf_strategy::launch_fill_index_mask(
                 split_parents.ptr<int64_t>(), split_parents.numel(), born.ptr<bool>());
         }
-        extend(_exchange_importance_sum);
-        extend(_exchange_view_count);
-        extend(_exchange_birth);
-        _exchange_importance_sum = _exchange_importance_sum.masked_fill(born, 0.0f);
+        extend_splat_vector_with_zeros(_exchange_importance_sum, n, cap);
+        extend_splat_vector_with_zeros(_exchange_view_count, n, cap);
+        extend_splat_vector_with_zeros(_exchange_birth, n, cap);
+        _exchange_importance_sum.masked_fill_(born, 0.0f);
         if (_exchange_view_count.is_valid()) {
-            _exchange_view_count = _exchange_view_count.masked_fill(born, 0.0f);
+            _exchange_view_count.masked_fill_(born, 0.0f);
         }
-        _exchange_birth = _exchange_birth.masked_fill(born, static_cast<float>(_exchange_windows));
+        _exchange_birth.masked_fill_(born, static_cast<float>(_exchange_windows));
         _exchange_free_before_growth = Tensor();
     }
 

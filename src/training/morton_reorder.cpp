@@ -454,6 +454,45 @@ namespace lfs::training::morton {
             return bytes;
         }
 
+        // Minimum scratch that guarantees zero private allocations during the
+        // permutation phase. Quantized SH values and joint SH moments stream in
+        // cell/slot groups when the borrowed idle arena is smaller than a full
+        // copy, so they only require one group unit instead of the full SH size.
+        [[nodiscard]] std::size_t morton_required_scratch_bytes(const core::SplatData& splat,
+                                                                const AdamOptimizer* optimizer,
+                                                                const std::size_t row_bytes) {
+            const auto n = static_cast<std::size_t>(splat.size());
+            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
+            constexpr std::size_t R = core::kShReorderSize;
+            std::size_t bytes = std::max(row_bytes, kernels::morton_permutation_scratch_bytes(n));
+            if (rest > 0 && splat.shN().is_valid() && splat.shN().numel() > 0) {
+                if (splat.shN_value_quantized() && splat.shN().dtype() == DataType::Float16) {
+                    const std::size_t tiles = core::sh_swizzled_padded_n(n) / R;
+                    bytes = std::max(bytes, tiles * R * sizeof(std::uint16_t));
+                } else {
+                    bytes = std::max(bytes, core::sh_swizzled_float_count(n, rest) * sizeof(float));
+                }
+            }
+            if (optimizer != nullptr && rest > 0) {
+                const auto* state = optimizer->get_state(ParamType::ShN);
+                if (state != nullptr && state->is_joint() && state->exp_avg.is_valid() &&
+                    state->joint_bounds.is_valid()) {
+                    if (state->grad.is_valid() && state->grad.dtype() == DataType::Float32 &&
+                        state->grad.numel() > 0) {
+                        bytes = std::max(bytes, core::sh_swizzled_float_count(n, rest) * sizeof(float));
+                    }
+                    if (core::sh_float4_slots_for_rest(rest) > 0) {
+                        const std::size_t tiles = (n + R - 1) / R;
+                        const std::size_t slot_bytes =
+                            tiles * R * 4 *
+                            static_cast<std::size_t>(joint_adam::bytes_per_cell(state->joint_bits));
+                        bytes = std::max(bytes, slot_bytes);
+                    }
+                }
+            }
+            return bytes;
+        }
+
         // Applies `visit(tensor, through_borrow)` to every row tensor the
         // reorder copies whole, mirroring the permute calls below.
         template <typename Visit>
@@ -554,10 +593,15 @@ namespace lfs::training::morton {
         }
         // Sort buffers and row copies live in the idle rasterizer arena when
         // it is committed, so the reorder fits beside a model at the VRAM limit.
-        const std::size_t scratch_bytes = std::max({morton_scratch_bytes(splat, optimizer),
-                                                    kernels::morton_permutation_scratch_bytes(n),
-                                                    *row_bytes});
-        IdleArenaScratch scratch(scratch_bytes, std::min(scratch_bytes, MIN_MORTON_ARENA_BYTES), stream);
+        // Borrow up to the single-pass SH size when the arena is already large
+        // enough, but only require the grouped-SH minimum before falling back
+        // to a private pool allocation.
+        const std::size_t required_scratch_bytes =
+            morton_required_scratch_bytes(splat, optimizer, *row_bytes);
+        const std::size_t wanted_scratch_bytes =
+            std::max(morton_scratch_bytes(splat, optimizer), required_scratch_bytes);
+        IdleArenaScratch scratch(wanted_scratch_bytes,
+                                 std::min(required_scratch_bytes, MIN_MORTON_ARENA_BYTES), stream);
 
         // Everything the reorder needs is taken before the first row moves: one
         // that ran out of VRAM halfway would leave the model and its optimizer
@@ -581,9 +625,9 @@ namespace lfs::training::morton {
             // A device barrier, not a stream one: the last step's fused Adam reads
             // the screen-share rows through a raw pointer on its own stream.
             LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(), "morton permutation");
-            if (!scratch.cover(scratch_bytes)) {
+            if (!scratch.cover(required_scratch_bytes)) {
                 LOG_INFO("Skipping Morton reorder at {} Gaussians: its {} MiB scratch does not fit in VRAM",
-                         n, scratch_bytes >> 20);
+                         n, required_scratch_bytes >> 20);
                 result.permutation = {};
                 return result;
             }

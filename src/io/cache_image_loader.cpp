@@ -11,6 +11,7 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "cuda/masked_image_fill.hpp"
@@ -23,6 +24,7 @@
 #include <cassert>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <fstream>
 #include <iomanip>
@@ -278,11 +280,33 @@ namespace lfs::io {
         lfs::core::Tensor upload_hwc(const T* data, const int width, const int height, const int channels,
                                      const cudaStream_t stream) {
             using namespace lfs::core;
-            const auto cpu = Tensor::from_blob(
-                const_cast<T*>(data),
-                TensorShape({static_cast<size_t>(height), static_cast<size_t>(width), static_cast<size_t>(channels)}),
-                Device::CPU, std::is_same_v<T, uint16_t> ? DataType::Float16 : DataType::UInt8);
+            const TensorShape shape({static_cast<size_t>(height), static_cast<size_t>(width), static_cast<size_t>(channels)});
+            const DataType dtype = std::is_same_v<T, uint16_t> ? DataType::Float16 : DataType::UInt8;
+            const size_t bytes = shape.elements() * sizeof(T);
+            // Stage pageable decoder buffers through pinned host memory so H2D stays
+            // truly async on `stream` without stalling stream 0 or Vulkan interop.
+            if (bytes > 0) {
+                if (void* pinned = PinnedMemoryAllocator::instance().allocate(bytes)) {
+                    std::memcpy(pinned, data, bytes);
+                    const CUDAStreamGuard stream_guard(stream);
+                    auto gpu = Tensor::empty(shape, Device::CUDA, dtype);
+                    const cudaStream_t copy_stream = stream ? stream : gpu.stream();
+                    gpu.set_stream(copy_stream);
+                    const cudaError_t status = cudaMemcpyAsync(
+                        gpu.data_ptr(), pinned, bytes, cudaMemcpyHostToDevice, copy_stream);
+                    PinnedMemoryAllocator::instance().deallocate(pinned, copy_stream);
+                    if (status == cudaSuccess) {
+                        gpu.set_name("io.image.gpu_staging");
+                        return gpu;
+                    }
+                    throw std::runtime_error(std::string("Pinned image upload failed: ") + cudaGetErrorString(status));
+                }
+            }
+            const auto cpu = Tensor::from_blob(const_cast<T*>(data), shape, Device::CPU, dtype);
             auto gpu = cpu.to(Device::CUDA, stream);
+            // Pageable fallback reads directly from `data`; wait before returning so
+            // callers can free the host buffer without requiring hwc_to_chw to sync.
+            synchronize_decode_stream(gpu.stream());
             gpu.set_name("io.image.gpu_staging");
             return gpu;
         }
@@ -307,8 +331,9 @@ namespace lfs::io {
             return resized;
         }
 
-        // Runs on the staging tensor's stream when the caller passed none, and synchronizes
-        // before returning so every staging buffer outlives the kernels reading it.
+        // Runs on `requested_stream` asynchronously when the caller supplies one
+        // (pinned upload + pool-tracked staging stay stream-ordered with no host
+        // stall). Synchronizes only when no explicit stream was requested.
         lfs::core::Tensor hwc_to_chw(const lfs::core::Tensor& hwc, const int resize_factor, const int max_width,
                                      const bool output_uint8, const cudaStream_t requested_stream, const bool exact_mask_alpha = false) {
             using namespace lfs::core;
@@ -319,6 +344,8 @@ namespace lfs::io {
             const auto [target_width, target_height] = resized_image_dimensions(
                 static_cast<int>(W), static_cast<int>(H), resize_factor, max_width);
             const cudaStream_t stream = requested_stream ? requested_stream : hwc.stream();
+            const cudaStream_t caller_stream = getCurrentCUDAStream();
+            const CUDAStreamGuard stream_guard(stream);
             hwc.sync_to_stream(stream);
             Tensor output;
             if (static_cast<size_t>(target_width) != W || static_cast<size_t>(target_height) != H) {
@@ -347,8 +374,10 @@ namespace lfs::io {
                     cuda::launch_uint8_hwc_to_float32_chw(hwc.ptr<uint8_t>(), output.ptr<float>(), H, W, C, stream, exact_mask_alpha);
                 }
             }
-            synchronize_decode_stream(stream);
-            output.set_stream(getCurrentCUDAStream());
+            if (!requested_stream) {
+                synchronize_decode_stream(stream);
+                output.set_stream(caller_stream);
+            }
             return output;
         }
 
