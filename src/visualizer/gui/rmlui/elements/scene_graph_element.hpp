@@ -50,7 +50,7 @@ namespace lfs::vis::gui {
             bool all_delete_enabled = false;
         };
 
-        explicit SceneGraphElement(const Rml::String& tag);
+        LFS_VIS_API explicit SceneGraphElement(const Rml::String& tag);
         ~SceneGraphElement() override;
 
         void setPanelScreenOffset(float x, float y);
