@@ -19,7 +19,9 @@
 #include <nlohmann/json.hpp>
 #include <numbers>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/camera_types.h"
@@ -56,11 +58,8 @@ protected:
 
     const fs::path data_dir = fs::path(PROJECT_ROOT_PATH) / "data";
     const fs::path bicycle_dir = data_dir / "bicycle";
-    const fs::path temp_dir = fs::temp_directory_path() / "lfs_py_io_test";
-
-    void SetUp() override {
-        fs::create_directories(temp_dir);
-    }
+    const lfs::test::licht::TemporaryDirectory scratch_{"lfs-py-io-test"};
+    const fs::path temp_dir = scratch_.path;
 
     void TearDown() override {
         fs::remove_all(temp_dir);
@@ -486,9 +485,9 @@ protected:
 
 class SimplePlyPointCloudTest : public ::testing::Test {
 protected:
-    const fs::path temp_dir = fs::temp_directory_path() / "lfs_simple_ply_test";
+    const lfs::test::licht::TemporaryDirectory scratch_{"lfs-simple-ply-test"};
+    const fs::path temp_dir = scratch_.path;
 
-    void SetUp() override { fs::create_directories(temp_dir); }
     void TearDown() override { fs::remove_all(temp_dir); }
 
     template <typename T>
@@ -2690,6 +2689,44 @@ TEST_F(PythonIOTest, PipelinedLoaderStatsRemainResponsiveDuringCompletions) {
     ASSERT_EQ(poller.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     poller.get();
     EXPECT_EQ(loader.get_stats().total_images_loaded, request_count);
+}
+
+TEST_F(PythonIOTest, PipelinedLoaderCountsEachImageBeforeHandingItOut) {
+    const auto image_path = temp_dir / "counted_source.png";
+    write_png(image_path);
+
+    PipelinedLoaderConfig config;
+    config.jpeg_batch_size = 1;
+    config.decoder_pool_size = 1;
+    config.prefetch_count = 1;
+    config.output_queue_size = 1;
+    config.io_threads = 1;
+    config.cold_process_threads = 1;
+
+    PipelinedImageLoader loader(config);
+    LoadParams params{.resize_factor = 1, .max_width = 0};
+
+    // The pollers keep the stats lock busy, so a loader that counts after the hand-out falls behind the consumer.
+    std::vector<std::jthread> pollers;
+    for (int i = 0; i < 2; ++i) {
+        pollers.emplace_back([&loader](const std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                (void)loader.get_stats();
+            }
+        });
+    }
+
+    constexpr size_t request_count = 128;
+    size_t handed_out_uncounted = 0;
+    for (size_t i = 0; i < request_count; ++i) {
+        loader.prefetch(i, image_path, params);
+        const auto ready = loader.get();
+        EXPECT_TRUE(ready.tensor.is_valid());
+        if (loader.get_stats().total_images_loaded < i + 1) {
+            ++handed_out_uncounted;
+        }
+    }
+    EXPECT_EQ(handed_out_uncounted, 0u) << "images were handed out before the stats counted them";
 }
 
 TEST_F(PythonIOTest, PipelinedLoaderReportsPrimaryImageFailure) {
