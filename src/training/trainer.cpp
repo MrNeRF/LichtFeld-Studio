@@ -1443,6 +1443,10 @@ namespace lfs::training {
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
             const bool exposure_correction = params_.optimization.use_exposure_correction;
             if (exposure_correction) {
+                if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+                    config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
+                    config.warmup_steps = std::min(config.warmup_steps, 100);
+                }
                 config.train_crf = false;
                 config.exposure_mean = 0.0f;
                 config.color_mean = 0.0f;
@@ -7869,6 +7873,47 @@ namespace lfs::training {
                         fused_extra_gradients.erank_reg_weight = step_params.erank_reg;
                         fused_extra_gradients.dc_reg_weight = step_params.dc_reg;
                         fused_extra_gradients.sh_rest_reg_weight = step_params.sh_rest_reg;
+                        if (fastgs_path && !in_popspa && !in_sparsification &&
+                            core::param::is_mrnf_strategy(step_params.strategy) &&
+                            iter < static_cast<int>(step_params.stop_refine)) {
+                            constexpr int kVisRegStartIter = 3000;
+                            constexpr int kVisRegEndIter = 7000;
+                            float vis_ramp = 0.0f;
+                            if (iter >= kVisRegEndIter) {
+                                vis_ramp = 1.0f;
+                            } else if (iter > kVisRegStartIter) {
+                                vis_ramp = static_cast<float>(iter - kVisRegStartIter) /
+                                           static_cast<float>(kVisRegEndIter - kVisRegStartIter);
+                            }
+                            if (vis_ramp > 0.0f) {
+                                fused_extra_gradients.vis_opacity_entropy_reg_weight =
+                                    step_params.vis_opacity_entropy_reg * vis_ramp;
+                                if (skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                                    skybox_->values().is_valid()) {
+                                    fused_extra_gradients.sky_nullspace_reg_weight =
+                                        step_params.sky_nullspace_reg * vis_ramp;
+                                    fused_extra_gradients.sky_sh_coeffs = skybox_->values().ptr<float>();
+                                    fused_extra_gradients.sky_sh_degree = skybox_->degree();
+                                    const auto& sky_up = skybox_->up_axis();
+                                    fused_extra_gradients.sky_up_x = sky_up[0];
+                                    fused_extra_gradients.sky_up_y = sky_up[1];
+                                    fused_extra_gradients.sky_up_z = sky_up[2];
+                                }
+                            }
+                        }
+                        constexpr int kDepthCoherenceStartIter = 3000;
+                        constexpr int kDepthCoherenceStride = 4;
+                        const bool depth_coherence_active =
+                            fastgs_path && !in_popspa && !in_sparsification &&
+                            step_params.depth_coherence_reg > 0.0f &&
+                            iter >= kDepthCoherenceStartIter &&
+                            (iter % kDepthCoherenceStride == 0);
+                        if (depth_coherence_active) {
+                            // Runs every kDepthCoherenceStride steps; scale by stride so the
+                            // step-averaged depth gradient matches depth_coherence_reg.
+                            fused_extra_gradients.depth_coherence_reg_weight =
+                                step_params.depth_coherence_reg * static_cast<float>(kDepthCoherenceStride);
+                        }
                         // Fused path shares the configured opacity_reg weight between gradient and loss accumulation.
                         fused_extra_gradients.opacity_reg_weight =
                             step_params.opacity_reg;
@@ -8069,6 +8114,7 @@ namespace lfs::training {
                                  step_params.normal_consistency_weight > 0.0f);
                             const bool render_depth =
                                 render_normal || roi_surface_weights ||
+                                (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) ||
                                 (step_params.use_depth_loss &&
                                  step_params.depth_loss_weight > 0.0f);
                             const MutationStamp forward_stamp{
@@ -8562,7 +8608,8 @@ namespace lfs::training {
                             }
                         }
                         // For decoupled D-SSIM, the active appearance model provides the corrected image
-                        // for the L1/luminance terms, while contrast/structure still use the raw render.
+                        // for the L1/luminance terms, while contrast/structure still use the raw render
+                        // (pinning bare-PLY exposure to 1.0x without keeping an extra PPISP buffer live).
                         const lfs::core::Tensor raw_loss_input =
                             (grid_on || ppisp_on) ? output.image : lfs::core::Tensor{};
 

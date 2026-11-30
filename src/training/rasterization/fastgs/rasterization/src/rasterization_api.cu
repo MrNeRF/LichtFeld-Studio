@@ -581,7 +581,8 @@ namespace fast_lfs::rasterization {
         const float* edge_weight_map,
         float* edge_score_out,
         const ColorVarianceLoss& color_variance,
-        PostBackwardVisibleHook post_backward_hook) {
+        PostBackwardVisibleHook post_backward_hook,
+        const DepthCoherenceLoss& depth_coherence) {
 
         // The forward chose the stream and chained the arena frame on it; the
         // backward shares the same context/arena frame and must match.
@@ -649,6 +650,7 @@ namespace fast_lfs::rasterization {
                 throw std::runtime_error("grad_w2c_ptr and grad_cam_position_ptr must be given together");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_weight_map, "edge_weight_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_score_out, "edge_score_out");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.depth_map, "depth_coherence.depth_map");
         } catch (const std::exception& e) {
             release_forward_context(forward_ctx);
             last_backward_error = e.what();
@@ -697,7 +699,8 @@ namespace fast_lfs::rasterization {
                 };
                 grad_mean2d_helper = reinterpret_cast<float*>(take(sizeof(float2)));
                 grad_conic_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
-                if (grad_depth_ptr != nullptr)
+                if (grad_depth_ptr != nullptr ||
+                    (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr))
                     grad_depth_helper = reinterpret_cast<float*>(take(sizeof(float)));
                 grad_opacity_helper = reinterpret_cast<float*>(take(sizeof(float)));
                 grad_color_helper = reinterpret_cast<float*>(take(3 * sizeof(float)));
@@ -817,7 +820,8 @@ namespace fast_lfs::rasterization {
                 edge_weight_map,
                 edge_score_out,
                 stream,
-                color_variance);
+                color_variance,
+                depth_coherence);
 
             if (post_backward_hook.fn != nullptr) {
                 post_backward_hook.fn(

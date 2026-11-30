@@ -140,6 +140,14 @@ namespace lfs::training {
         float erank_reg_weight = 0.0f;
         float dc_reg_weight = 0.0f;
         float sh_rest_reg_weight = 0.0f;
+        float vis_opacity_entropy_reg_weight = 0.0f;
+        float sky_nullspace_reg_weight = 0.0f;
+        const float* sky_sh_coeffs = nullptr;
+        int sky_sh_degree = 3;
+        float sky_up_x = 0.0f;
+        float sky_up_y = -1.0f;
+        float sky_up_z = 0.0f;
+        float depth_coherence_reg_weight = 0.0f;
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;

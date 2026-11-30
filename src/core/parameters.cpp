@@ -1095,6 +1095,9 @@ namespace lfs::core {
                 std::pair{"erank_reg", erank_reg},
                 std::pair{"dc_reg", dc_reg},
                 std::pair{"sh_rest_reg", sh_rest_reg},
+                std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
+                std::pair{"sky_nullspace_reg", sky_nullspace_reg},
+                std::pair{"depth_coherence_reg", depth_coherence_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
@@ -1422,6 +1425,9 @@ namespace lfs::core {
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
+            p.vis_opacity_entropy_reg = 0.9f;
+            p.sky_nullspace_reg = 0.025f;
+            p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
             p.sh_degree_interval = 1; // every SH degree from the first steps

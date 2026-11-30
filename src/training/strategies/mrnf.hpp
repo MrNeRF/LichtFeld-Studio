@@ -63,6 +63,8 @@ class MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
 class MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
 class MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
 class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
@@ -180,6 +182,8 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
         friend class ::MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
         friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+        friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+        friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -220,6 +224,8 @@ namespace lfs::training {
         size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
         [[nodiscard]] lfs::core::Tensor covered_factor() const;
+        [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
+        void prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {

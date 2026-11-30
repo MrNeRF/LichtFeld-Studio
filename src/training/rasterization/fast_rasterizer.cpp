@@ -80,6 +80,13 @@ namespace lfs::training {
         fused_adam.erank_reg_weight = fused_extra_gradients.erank_reg_weight;
         fused_adam.dc_reg_weight = fused_extra_gradients.dc_reg_weight;
         fused_adam.sh_rest_reg_weight = fused_extra_gradients.sh_rest_reg_weight;
+        fused_adam.vis_opacity_entropy_reg_weight = fused_extra_gradients.vis_opacity_entropy_reg_weight;
+        fused_adam.sky_nullspace_reg_weight = fused_extra_gradients.sky_nullspace_reg_weight;
+        fused_adam.sky_sh_coeffs = fused_extra_gradients.sky_sh_coeffs;
+        fused_adam.sky_sh_degree = fused_extra_gradients.sky_sh_degree;
+        fused_adam.sky_up_x = fused_extra_gradients.sky_up_x;
+        fused_adam.sky_up_y = fused_extra_gradients.sky_up_y;
+        fused_adam.sky_up_z = fused_extra_gradients.sky_up_z;
         fused_adam.flatten_reg_weight = fused_extra_gradients.flatten_reg_weight;
         fused_adam.opacity_reg_weight = fused_extra_gradients.opacity_reg_weight;
         fused_adam.scale_reg_loss_out = fused_extra_gradients.scale_reg_loss_out;
@@ -934,6 +941,20 @@ namespace lfs::training {
         if (defer_optimizer_step)
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
+        fast_lfs::rasterization::DepthCoherenceLoss depth_coherence;
+        if (!std::isfinite(fused_extra_gradients.depth_coherence_reg_weight) ||
+            fused_extra_gradients.depth_coherence_reg_weight < 0.0f) {
+            throw std::runtime_error("Depth coherence weight must be finite and nonnegative");
+        }
+        if (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) {
+            if (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W)) {
+                throw std::runtime_error("Depth coherence requires forward render_depth=true");
+            }
+            core::pin_operands({&grad_image, &ctx.depth, &ctx.alpha});
+            depth_coherence.depth_map = ctx.depth.ptr<float>();
+            depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
+        }
+
         const auto shN = backward_shN_bind(gaussian_model, ctx);
         auto backward_result = fast_lfs::rasterization::backward_raw(
             densification_rows.weight,
@@ -974,7 +995,8 @@ namespace lfs::training {
             fused_extra_gradients.edge_weight_map,
             fused_extra_gradients.edge_score_out,
             variance,
-            fused_extra_gradients.post_backward_hook);
+            fused_extra_gradients.post_backward_hook,
+            depth_coherence);
 
         ctx.mark_forward_context_released();
         for (size_t i = 0; i < captured_count; ++i)

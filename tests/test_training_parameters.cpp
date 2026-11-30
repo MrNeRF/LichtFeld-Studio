@@ -634,6 +634,28 @@ namespace {
         EXPECT_EQ(OptimizationParameters::from_json(json).bg_mode, BackgroundMode::Skybox);
     }
 
+    TEST_F(TrainingParametersTest, MrnfFloaterRegularizerDefaultsAndNonMrnfZero) {
+        const auto mrnf = OptimizationParameters::mrnf_defaults();
+        EXPECT_FLOAT_EQ(mrnf.vis_opacity_entropy_reg, 0.9f);
+        EXPECT_FLOAT_EQ(mrnf.sky_nullspace_reg, 0.025f);
+        EXPECT_FLOAT_EQ(mrnf.depth_coherence_reg, 0.05f);
+
+        const OptimizationParameters base{};
+        EXPECT_FLOAT_EQ(base.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(base.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(base.depth_coherence_reg, 0.0f);
+
+        const auto mcmc = OptimizationParameters::mcmc_defaults();
+        EXPECT_FLOAT_EQ(mcmc.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(mcmc.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(mcmc.depth_coherence_reg, 0.0f);
+
+        const auto igs = OptimizationParameters::igs_plus_defaults();
+        EXPECT_FLOAT_EQ(igs.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(igs.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(igs.depth_coherence_reg, 0.0f);
+    }
+
     TEST_F(TrainingParametersTest, UnknownRegisteredEnumsKeepCurrentDefaultsWhenLoading) {
         const auto defaults = OptimizationParameters::mrnf_defaults();
         auto json = defaults.to_json();

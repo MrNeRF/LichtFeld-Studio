@@ -4,6 +4,7 @@
 #include "backward.h"
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "forward.h"
@@ -820,5 +821,403 @@ namespace {
                 }
             }
         }
+    }
+
+    struct GenericPreprocessGuard {
+        const bool prev = fast_lfs::rasterization::force_generic_preprocess_for_testing();
+        explicit GenericPreprocessGuard(const bool g) {
+            fast_lfs::rasterization::set_force_generic_preprocess_for_testing(g);
+        }
+        ~GenericPreprocessGuard() { fast_lfs::rasterization::set_force_generic_preprocess_for_testing(prev); }
+    };
+
+    float logit_f(const float p) { return std::log(p / (1.0f - p)); }
+
+    struct CapturedGrads {
+        Tensor means, opacity, scaling, rotation, sh0, vis_w, alpha, depth;
+    };
+
+    CapturedGrads run_capture_backward(Camera& camera, SplatData& model, const FastGSFusedExtraGradients& extra,
+                                       const bool mip_filter = false, const bool render_depth = false) {
+        const size_t h = static_cast<size_t>(camera.image_height());
+        const size_t w = static_cast<size_t>(camera.image_width());
+        model._densification_info = Tensor::zeros({4, model.size()}, Device::CUDA);
+        Tensor bg = Tensor::zeros({3}, Device::CUDA);
+        auto fwd = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, mip_filter, {}, false, render_depth);
+        if (!fwd)
+            throw std::runtime_error(lfs::format_for_developer(fwd.error()));
+        AdamOptimizer opt(model, {.lr = 1e-2f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .sh_warmup = false});
+        opt.allocate_gradients();
+        for (const auto type : AdamOptimizer::all_param_types())
+            (void)opt.get_grad(type);
+        opt.zero_grad(0);
+        fast_rasterize_backward(fwd->second, Tensor::zeros({3, h, w}, Device::CUDA), model, opt, {},
+                                Tensor::ones({h, w}, Device::CUDA), DensificationType::MRNF, 1, extra, {}, {}, true);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return {
+            opt.get_grad(ParamType::Means).to(Device::CPU).contiguous(),
+            opt.get_grad(ParamType::Opacity).to(Device::CPU).contiguous(),
+            opt.get_grad(ParamType::Scaling).to(Device::CPU).contiguous(),
+            opt.get_grad(ParamType::Rotation).to(Device::CPU).contiguous(),
+            opt.get_grad(ParamType::Sh0).to(Device::CPU).contiguous(),
+            model._densification_info.slice(0, 0, 1).squeeze(0).to(Device::CPU).contiguous(),
+            fwd->first.alpha.is_valid() ? fwd->first.alpha.to(Device::CPU).contiguous() : Tensor{},
+            fwd->first.depth.is_valid() ? fwd->first.depth.to(Device::CPU).contiguous() : Tensor{},
+        };
+    }
+
+    SplatData run_fused_step(Camera& camera, SplatData model, const Tensor& grad_img, FastGSFusedExtraGradients extra,
+                             const bool force_generic, const bool with_mrnf_fold, const bool render_depth = false) {
+        const GenericPreprocessGuard guard(force_generic);
+        const size_t n = model.size();
+        const size_t h = static_cast<size_t>(camera.image_height());
+        const size_t w = static_cast<size_t>(camera.image_width());
+        model._densification_info = Tensor::zeros({4, n}, Device::CUDA);
+        Tensor refine_weight = Tensor::zeros({n}, Device::CUDA);
+        AdamOptimizer opt(model, {.lr = 5e-3f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-15, .sh_warmup = false});
+        opt.allocate_gradients();
+        Tensor bg = Tensor::zeros({3}, Device::CUDA);
+        auto fwd = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, false, render_depth);
+        if (!fwd)
+            throw std::runtime_error(lfs::format_for_developer(fwd.error()));
+        extra.reg_rendered_only = true;
+        if (with_mrnf_fold) {
+            extra.mrnf_fold.densification_info = model._densification_info.ptr<float>();
+            extra.mrnf_fold.refine_weight = refine_weight.ptr<float>();
+            extra.mrnf_fold.n_primitives = n;
+        }
+        fast_rasterize_backward(fwd->second, grad_img, model, opt, {}, Tensor::ones({h, w}, Device::CUDA),
+                                DensificationType::MRNF, 1, extra, {}, {}, false);
+        if (!force_generic)
+            fast_rasterize_flush_lazy_adam(model, opt, 1, 0.0f, extra.sh_rest_reg_weight);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return model;
+    }
+
+    SplatData make_test_splats(const std::vector<std::array<float, 3>>& pos, const std::vector<float>& log_s,
+                               const std::vector<float>& raw_op, const std::vector<std::array<float, 3>>& sh0_vals,
+                               const bool with_shn = false) {
+        const size_t n = pos.size();
+        auto means = Tensor::zeros({n, 3}, Device::CPU);
+        auto scales = Tensor::zeros({n, 3}, Device::CPU);
+        auto rots = Tensor::zeros({n, 4}, Device::CPU);
+        auto sh0 = Tensor::zeros({n, 1, 3}, Device::CPU);
+        auto shN = Tensor::zeros({n, 15, 3}, Device::CPU);
+        auto op = Tensor::zeros({n}, Device::CPU);
+        for (size_t i = 0; i < n; ++i) {
+            for (int d = 0; d < 3; ++d) {
+                means.ptr<float>()[3 * i + d] = pos[i][d];
+                scales.ptr<float>()[3 * i + d] = log_s[i];
+                sh0.ptr<float>()[3 * i + d] = sh0_vals[i][d];
+            }
+            rots.ptr<float>()[4 * i] = 1.0f;
+            op.ptr<float>()[i] = raw_op[i];
+            if (with_shn)
+                for (size_t c = 0; c < 45; ++c)
+                    shN.ptr<float>()[i * 45 + c] = 0.06f * std::sin(static_cast<float>(i * 19 + c * 7 + 1));
+        }
+        return SplatData(3, means.cuda(), sh0.cuda(), shN.cuda(), scales.cuda(), rots.cuda(), op.cuda(), 1.0f);
+    }
+
+    TEST(FastGSForwardMask, VisibleFootprintOpacityEntropyExactAndDenseSparseParity) {
+        constexpr int W = 64, H = 64;
+        constexpr float fx = 64.0f, tz = 4.0f, inv_hw = 1.0f / (W * H);
+        // 0: o=0.15, 1: o=0.50, 2: o=0.85, 3..5: opaque walls occluding 6, 7: o=0.99, 8: behind camera.
+        const std::vector<std::array<float, 3>> pos = {
+            {-1.2f, -1.0f, 0},
+            {0, -1.0f, 0},
+            {1.2f, -1.0f, 0},
+            {0, 0, 0},
+            {0, 0, 0.05f},
+            {0, 0, 0.10f},
+            {0, 0, 0.6f},
+            {1.2f, 1.0f, 0},
+            {0, 0, -5.0f}};
+        const std::vector<float> log_s = {-1.8f, -1.8f, -1.8f, -0.3f, -0.3f, -0.3f, -3.0f, -1.8f, -1.8f};
+        const std::vector<float> raw_op = {logit_f(0.15f), logit_f(0.50f), logit_f(0.85f), 12, 12, 12,
+                                           logit_f(0.20f), logit_f(0.99f), logit_f(0.20f)};
+        std::vector<std::array<float, 3>> sh0(pos.size(), {0.5f, 0.5f, 0.5f});
+        Camera cam(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, tz}, {3}, Device::CUDA),
+                   fx, fx, W * 0.5f, H * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "ve", "", {}, W, H, 0);
+
+        for (const bool mip : {false, true}) {
+            auto m0 = make_test_splats(pos, log_s, raw_op, sh0);
+            const auto g0 = run_capture_backward(cam, m0, {}, mip);
+            for (size_t i = 0; i < pos.size(); ++i)
+                EXPECT_EQ(g0.opacity.ptr<float>()[i], 0.0f);
+
+            FastGSFusedExtraGradients ex;
+            ex.vis_opacity_entropy_reg_weight = 5.0f;
+            auto m = make_test_splats(pos, log_s, raw_op, sh0);
+            const auto g = run_capture_backward(cam, m, ex, mip);
+            EXPECT_EQ(g.vis_w.ptr<float>()[6], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[6], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[8], 0.0f);
+
+            const double var2d = std::pow(fx * std::exp(-1.8) / tz, 2.0);
+            for (const size_t i : {size_t{0}, size_t{1}, size_t{2}, size_t{7}}) {
+                double comp = 1.0;
+                if (mip) {
+                    const double tx = pos[i][0] / tz, ty = pos[i][1] / tz;
+                    const double a = var2d * (1 + tx * tx), b = var2d * tx * ty, c = var2d * (1 + ty * ty);
+                    comp = std::sqrt((a * c - b * b) / ((a + 0.1) * (c + 0.1) - b * b));
+                }
+                const double w_norm = g.vis_w.ptr<float>()[i] * inv_hw;
+                const double x = raw_op[i], op = 1.0 / (1.0 + std::exp(-x)), oe = comp * op;
+                const double va = std::min(w_norm / std::max(oe, 1.0 / 255.0), 1.0);
+                const auto loss = [&](const double rx) {
+                    const double o = 1.0 / (1.0 + std::exp(-rx)), om = std::max(1.0 - comp * o, 0.0);
+                    return 5.0 * (va * va * (1.0 - om * om * om) / 3.0 +
+                                  6000.0 * va * va * va * (1.0 - om * om * om * om) / 4.0);
+                };
+                const double fd = (loss(x + 1e-6) - loss(x - 1e-6)) / 2e-6;
+                EXPECT_NEAR(g.opacity.ptr<float>()[i], fd, std::max(std::abs(fd) * 2e-4, 2e-6));
+            }
+            // Solid-wall brake: opaque row 7 gets <1e-3x the pull of translucent row 0.
+            EXPECT_LT(g.opacity.ptr<float>()[7], g.opacity.ptr<float>()[0] * 1e-3f);
+        }
+
+        // Large-veil cubic boost vs small-edge splat + sub-1/255 safety.
+        Camera cam128(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, tz}, {3}, Device::CUDA),
+                      128.0f, 128.0f, 64.0f, 64.0f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "ve128", "", {}, 128, 128, 0);
+        auto run1 = [&](const float ls, const float op_v) {
+            auto m = make_test_splats({{0, 0, 0}}, {ls}, {logit_f(op_v)}, {{0.5f, 0.5f, 0.5f}});
+            FastGSFusedExtraGradients ex;
+            ex.vis_opacity_entropy_reg_weight = 5.0f;
+            const auto g = run_capture_backward(cam128, m, ex);
+            return std::pair{double(g.opacity.ptr<float>()[0]), double(g.vis_w.ptr<float>()[0])};
+        };
+        const auto [gs, ws] = run1(-3.25f, 0.15f);
+        const auto [gb, wb] = run1(-0.05f, 0.15f);
+        EXPECT_GT((gb / wb) / (gs / ws), 450.0);
+        const auto [gt, wt] = run1(2.0f, 0.002f);
+        EXPECT_TRUE(std::isfinite(gt) && gt >= 0.0);
+
+        // Dense == Sparse == Sparse+MRNF-fold fused joint Adam parity.
+        auto grad_cpu = Tensor::empty({3, H, W}, Device::CPU);
+        for (size_t i = 0; i < grad_cpu.numel(); ++i)
+            grad_cpu.ptr<float>()[i] = 0.02f * std::sin(static_cast<float>(i) * 0.17f);
+        FastGSFusedExtraGradients ex;
+        ex.vis_opacity_entropy_reg_weight = 5.0f;
+        const auto dense = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, true, false);
+        const auto sparse = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, false, false);
+        const auto folded = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, false, true);
+        const auto d_op = dense.opacity_raw().cpu(), s_op = sparse.opacity_raw().cpu(), f_op = folded.opacity_raw().cpu();
+        for (size_t i = 0; i < pos.size(); ++i) {
+            EXPECT_NEAR(s_op.ptr<float>()[i], d_op.ptr<float>()[i], 1e-5f);
+            EXPECT_NEAR(f_op.ptr<float>()[i], d_op.ptr<float>()[i], 1e-5f);
+        }
+    }
+
+    TEST(FastGSForwardMask, SkyNullspaceTieBreakerExactAndDenseSparseParity) {
+        constexpr int W = 64, H = 64;
+        constexpr float fx = 64.0f, tz = 4.0f, inv_hw = 1.0f / (W * H), kY0 = 0.28209479177387814f;
+        std::array<float, kSkyboxShMaxCoeffs * 3> sky{};
+        sky[0] = sky[1] = sky[2] = 0.05f / kY0;
+        sky[3] = 3.8f;
+        sky[4] = 4.0f;
+        sky[5] = 4.2f;
+        sky[12] = 0.15f;
+        sky[30] = -0.12f;
+        auto sky_gpu = Tensor::from_vector(std::vector<float>(sky.begin(), sky.end()), {kSkyboxShMaxCoeffs, 3}, Device::CUDA);
+
+        // 0: exact match, 1: partial match, 2: dark twig, 3: super-bright clamped, 4: below-horizon dark, 5..7: walls, 8: occluded.
+        const std::vector<std::array<float, 3>> pos = {
+            {-1.3f, -0.5f, 0},
+            {0, -0.7f, 0},
+            {1.3f, -0.5f, 0},
+            {-1.2f, -1.5f, 0},
+            {1.2f, 1.5f, 0},
+            {0, 0.5f, 0},
+            {0, 0.5f, 0.05f},
+            {0, 0.5f, 0.10f},
+            {0, 0.575f, 0.6f}};
+        auto bg_at = [&](const size_t i) {
+            const float inv = 1.0f / std::sqrt(pos[i][0] * pos[i][0] + pos[i][1] * pos[i][1] + (pos[i][2] + tz) * (pos[i][2] + tz));
+            float rgb[3];
+            eval_skybox_sh_rgb_raw(sky.data(), 3, pos[i][0] * inv, pos[i][1] * inv, (pos[i][2] + tz) * inv, rgb);
+            return std::array<float, 3>{rgb[0], rgb[1], rgb[2]};
+        };
+        const auto bg0 = bg_at(0), bg1 = bg_at(1);
+        const std::vector<std::array<float, 3>> target_rgb = {
+            bg0,
+            {bg1[0] - 0.08f, bg1[1] - 0.06f, bg1[2] - 0.05f},
+            {0.05f, 0.05f, 0.05f},
+            {1.45f, 1.35f, 1.25f},
+            {0.02f, 0.02f, 0.02f},
+            {0.3f, 0.3f, 0.3f},
+            {0.3f, 0.3f, 0.3f},
+            {0.3f, 0.3f, 0.3f},
+            bg0};
+        std::vector<std::array<float, 3>> sh0(pos.size());
+        for (size_t i = 0; i < pos.size(); ++i)
+            for (int c = 0; c < 3; ++c)
+                sh0[i][c] = (target_rgb[i][c] - 0.5f) / kY0;
+        const std::vector<float> log_s = {-2, -2, -2, -2, -2, -1, -1, -1, -4};
+        const std::vector<float> raw_op = {logit_f(0.45f), logit_f(0.50f), logit_f(0.70f), logit_f(0.60f),
+                                           logit_f(0.50f), 12, 12, 12, logit_f(0.30f)};
+        Camera cam(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, tz}, {3}, Device::CUDA),
+                   fx, fx, W * 0.5f, H * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "sn", "", {}, W, H, 0);
+
+        for (const auto [lam, ptr] : std::array<std::pair<float, const float*>, 2>{{{0.0015f, nullptr}, {0.0f, sky_gpu.ptr<float>()}}}) {
+            FastGSFusedExtraGradients ex;
+            ex.sky_nullspace_reg_weight = lam;
+            ex.sky_sh_coeffs = ptr;
+            auto m = make_test_splats(pos, log_s, raw_op, sh0);
+            const auto g = run_capture_backward(cam, m, ex);
+            for (size_t i = 0; i < pos.size(); ++i)
+                EXPECT_EQ(g.opacity.ptr<float>()[i], 0.0f);
+        }
+
+        constexpr float lam_sky = 0.0015f;
+        FastGSFusedExtraGradients ex;
+        ex.sky_nullspace_reg_weight = lam_sky;
+        ex.sky_sh_coeffs = sky_gpu.ptr<float>();
+        ex.sky_sh_degree = 3;
+        auto m = make_test_splats(pos, log_s, raw_op, sh0);
+        const auto g = run_capture_backward(cam, m, ex);
+        auto op_of = [&](size_t i) { return 1.0 / (1.0 + std::exp(-double(raw_op[i]))); };
+        EXPECT_NEAR(g.opacity.ptr<float>()[0], lam_sky * g.vis_w.ptr<float>()[0] * inv_hw * (1.0 - op_of(0)), 2e-7);
+        const double m1 = std::exp(-(0.08 * 0.08 + 0.06 * 0.06 + 0.05 * 0.05) / (2.0 * 0.12 * 0.12));
+        EXPECT_NEAR(g.opacity.ptr<float>()[1], lam_sky * g.vis_w.ptr<float>()[1] * inv_hw * m1 * (1.0 - op_of(1)), 2e-7);
+        EXPECT_LT(g.opacity.ptr<float>()[2] / (lam_sky * g.vis_w.ptr<float>()[2] * inv_hw * (1.0 - op_of(2))), 1e-6);
+        EXPECT_NEAR(g.opacity.ptr<float>()[3], lam_sky * g.vis_w.ptr<float>()[3] * inv_hw * (1.0 - op_of(3)), 2e-7);
+        EXPECT_EQ(g.opacity.ptr<float>()[4], 0.0f);
+        EXPECT_EQ(g.opacity.ptr<float>()[8], 0.0f);
+
+        // Horizon hemisphere guard on bright uniform 4pi skybox: flipping sky_up swaps active hemisphere.
+        std::vector<float> uni(kSkyboxShMaxCoeffs * 3, 0.0f);
+        uni[0] = uni[1] = uni[2] = (0.60f - 0.50f) / kY0;
+        const Tensor uni_gpu = Tensor::from_vector(uni, {kSkyboxShMaxCoeffs, 3}, Device::CUDA);
+        for (const float up_y : {-1.0f, 1.0f}) {
+            auto hm = make_test_splats({{-1.3f, -0.5f, 0}, {0, 0.2f, 0}, {1.2f, 1.5f, 0}}, {-2, -2, -2},
+                                       {0, 0, 0}, std::vector<std::array<float, 3>>(3, {uni[0], uni[0], uni[0]}));
+            FastGSFusedExtraGradients hex;
+            hex.sky_nullspace_reg_weight = lam_sky;
+            hex.sky_sh_coeffs = uni_gpu.ptr<float>();
+            hex.sky_up_y = up_y;
+            const auto hg = run_capture_backward(cam, hm, hex);
+            EXPECT_EQ(hg.opacity.ptr<float>()[0] > 0.0f, up_y < 0.0f);
+            EXPECT_EQ(hg.opacity.ptr<float>()[2] > 0.0f, up_y > 0.0f);
+        }
+
+        // Dense == Sparse == MRNF-fold combined parity.
+        auto grad_cpu = Tensor::empty({3, H, W}, Device::CPU);
+        for (size_t i = 0; i < grad_cpu.numel(); ++i)
+            grad_cpu.ptr<float>()[i] = 0.02f * std::sin(static_cast<float>(i) * 0.13f);
+        ex.vis_opacity_entropy_reg_weight = 0.9f;
+        const auto dense = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, true, false);
+        const auto sparse = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, false, false);
+        const auto folded = run_fused_step(cam, make_test_splats(pos, log_s, raw_op, sh0, true), grad_cpu.cuda(), ex, false, true);
+        const auto d_op = dense.opacity_raw().cpu(), s_op = sparse.opacity_raw().cpu(), f_op = folded.opacity_raw().cpu();
+        for (size_t i = 0; i < pos.size(); ++i) {
+            EXPECT_NEAR(s_op.ptr<float>()[i], d_op.ptr<float>()[i], 1e-5f);
+            EXPECT_NEAR(f_op.ptr<float>()[i], d_op.ptr<float>()[i], 1e-5f);
+        }
+    }
+
+    TEST(FastGSForwardMask, DepthCoherenceConcentrationExactAndBoundaryGuards) {
+        constexpr int W = 32, H = 32;
+        constexpr float fx = 32.0f;
+        const double cy = std::cos(0.45), sy = std::sin(0.45), cp = std::cos(-0.35), sp = std::sin(-0.35);
+        const std::array<double, 9> r_d = {cy, 0, sy, sp * sy, cp, -sp * cy, -cp * sy, sp, cp * cy};
+        const std::array<double, 3> t_d = {0.2, -0.15, 0.4};
+        Camera cam(Tensor::from_vector(std::vector<float>(r_d.begin(), r_d.end()), {3, 3}, Device::CUDA),
+                   Tensor::from_vector(std::vector<float>(t_d.begin(), t_d.end()), {3}, Device::CUDA),
+                   fx, fx, W * 0.5f, H * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "zc", "", {}, W, H, 0);
+
+        auto make_wall = [&](const std::vector<std::array<float, 3>>& cpts, const std::vector<float>& ls,
+                             const std::vector<float>& ops) {
+            std::vector<std::array<float, 3>> wpts(cpts.size());
+            std::vector<float> rop(cpts.size());
+            for (size_t i = 0; i < cpts.size(); ++i) {
+                const double dx = cpts[i][0] - t_d[0], dy = cpts[i][1] - t_d[1], dz = cpts[i][2] - t_d[2];
+                wpts[i] = {float(r_d[0] * dx + r_d[3] * dy + r_d[6] * dz),
+                           float(r_d[1] * dx + r_d[4] * dy + r_d[7] * dz),
+                           float(r_d[2] * dx + r_d[5] * dy + r_d[8] * dz)};
+                rop[i] = logit_f(ops[i]);
+            }
+            return make_test_splats(wpts, ls, rop, std::vector<std::array<float, 3>>(cpts.size(), {0, 0, 0}));
+        };
+        auto z_proj = [&](const Tensor& gm, const size_t row) {
+            return gm.ptr<float>()[3 * row] * r_d[6] + gm.ptr<float>()[3 * row + 1] * r_d[7] +
+                   gm.ptr<float>()[3 * row + 2] * r_d[8];
+        };
+
+        // 1. Two-layer wall: exact FD on dL/dmeans, zero non-mean grads, restoring pull signs, dense == sparse parity.
+        {
+            constexpr float lam = 0.25f, z0 = 5.88f, z1 = 6.00f;
+            FastGSFusedExtraGradients ex;
+            ex.depth_coherence_reg_weight = lam;
+            auto model = make_wall({{0, 0, z0}, {0, 0, z1}}, {3.5f, 3.5f}, {0.25f, 0.96f});
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            for (const Tensor* non_m : {&g.opacity, &g.scaling, &g.rotation, &g.sh0})
+                for (size_t i = 0; i < non_m->numel(); ++i)
+                    EXPECT_EQ(non_m->ptr<float>()[i], 0.0f);
+
+            const float *ap = g.alpha.ptr<float>(), *dp = g.depth.ptr<float>();
+            const auto m_cpu = model.means().cpu();
+            std::array<std::array<double, 3>, 2> base_m{};
+            for (int i = 0; i < 2; ++i)
+                for (int d = 0; d < 3; ++d)
+                    base_m[i][d] = m_cpu.ptr<float>()[3 * i + d];
+            auto loss = [&](const std::array<std::array<double, 3>, 2>& m) {
+                const double z[2] = {r_d[6] * m[0][0] + r_d[7] * m[0][1] + r_d[8] * m[0][2] + t_d[2],
+                                     r_d[6] * m[1][0] + r_d[7] * m[1][1] + r_d[8] * m[1][2] + t_d[2]};
+                double tot = 0.0;
+                for (int y = 1; y < H - 1; ++y)
+                    for (int x = 1; x < W - 1; ++x) {
+                        const size_t p = static_cast<size_t>(y * W + x);
+                        const double E = dp[p] / ap[p], tau = 0.035 * E;
+                        const double w0 = (ap[p] * z1 - dp[p]) / (z1 - z0), w1 = (dp[p] - ap[p] * z0) / (z1 - z0);
+                        const double u0 = (z[0] - E) / tau, u1 = (z[1] - E) / tau;
+                        tot += w0 * 0.5 * u0 * u0 / (1 + u0 * u0) + w1 * 0.5 * u1 * u1 / (1 + u1 * u1);
+                    }
+                return lam * tot / (W * H);
+            };
+            for (int i = 0; i < 2; ++i)
+                for (int d = 0; d < 3; ++d) {
+                    auto p_m = base_m, n_m = base_m;
+                    p_m[i][d] += 1e-5;
+                    n_m[i][d] -= 1e-5;
+                    const double fd = (loss(p_m) - loss(n_m)) / 2e-5;
+                    EXPECT_NEAR(g.means.ptr<float>()[3 * i + d], fd, 1e-4 * std::abs(fd) + 1e-7);
+                }
+            EXPECT_LT(z_proj(g.means, 0), -1e-2);
+            EXPECT_GT(z_proj(g.means, 1), 1e-2);
+
+            const Tensor zg = Tensor::zeros({3, H, W}, Device::CUDA);
+            const auto dm = run_fused_step(cam, make_wall({{0, 0, z0}, {0, 0, z1}}, {3.5f, 3.5f}, {0.25f, 0.96f}), zg, ex, true, false, true).means().cpu();
+            const auto sm = run_fused_step(cam, make_wall({{0, 0, z0}, {0, 0, z1}}, {3.5f, 3.5f}, {0.25f, 0.96f}), zg, ex, false, false, true).means().cpu();
+            for (size_t i = 0; i < dm.numel(); ++i)
+                EXPECT_NEAR(sm.ptr<float>()[i], dm.ptr<float>()[i], 1e-5f);
+        }
+
+        // 2. Coplanar -> ~0; 3. Cauchy 50*tau/80*tau truncation; 4. Low-alpha & silhouette edge guards -> exact 0.
+        FastGSFusedExtraGradients ex1;
+        ex1.depth_coherence_reg_weight = 1.0f;
+        auto coplanar = make_wall({{0, 0, 6}, {0, 0, 6}}, {3.5f, 3.5f}, {0.35f, 0.95f});
+        const auto gc = run_capture_backward(cam, coplanar, ex1, false, true);
+        for (size_t i = 0; i < gc.means.numel(); ++i)
+            EXPECT_NEAR(gc.means.ptr<float>()[i], 0.0f, 2e-6f);
+
+        auto pull_behind = [&](const float zb) {
+            auto m = make_wall({{0, 0, 10.0f}, {0, 0, zb}}, {3.5f, 3.5f}, {0.90f, 0.02f});
+            return std::abs(z_proj(run_capture_backward(cam, m, ex1, false, true).means, 1));
+        };
+        const double g_near = pull_behind(10.2f);
+        EXPECT_LT(pull_behind(10.0f + 50.0f * 0.35f) / g_near, 4e-5);
+        EXPECT_LT(pull_behind(10.0f + 80.0f * 0.35f) / g_near, 1e-5);
+
+        auto low_a = make_wall({{0, 0, 5.8f}, {0, 0, 6.0f}}, {3.5f, 3.5f}, {0.20f, 0.20f});
+        const auto gla = run_capture_backward(cam, low_a, ex1, false, true);
+        for (size_t i = 0; i < gla.means.numel(); ++i)
+            EXPECT_EQ(gla.means.ptr<float>()[i], 0.0f);
+
+        auto twig = make_wall({{-0.5f * 3.0f / fx, -0.5f * 3.0f / fx, 3.0f}, {0, 0, 6.0f}}, {-5.0f, 3.5f}, {0.99f, 0.96f});
+        const auto gt = run_capture_backward(cam, twig, ex1, false, true);
+        EXPECT_EQ(gt.means.ptr<float>()[0], 0.0f);
+        EXPECT_EQ(gt.means.ptr<float>()[1], 0.0f);
+        EXPECT_EQ(gt.means.ptr<float>()[2], 0.0f);
     }
 } // namespace

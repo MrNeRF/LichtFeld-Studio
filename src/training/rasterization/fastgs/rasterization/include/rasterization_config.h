@@ -38,6 +38,14 @@ namespace fast_lfs::rasterization {
         const float* pixel_weight_sum = nullptr; // device scalar, required with pixel_weight
         float* loss_out = nullptr;
     };
+
+    // Local truncated per-ray depth concentration on smooth solid interiors.
+    // Consumes the forward unnormalized depth sum (sum_i w_i z_i) alongside
+    // alpha in a standalone backward kernel without leaving blend_backward_subtile_cu.
+    struct DepthCoherenceLoss {
+        const float* depth_map = nullptr;
+        float weight = 0.0f;
+    };
 } // namespace fast_lfs::rasterization
 
 namespace fast_lfs::rasterization::config {

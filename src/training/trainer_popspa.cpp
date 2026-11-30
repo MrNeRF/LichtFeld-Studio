@@ -128,6 +128,7 @@ namespace lfs::training {
         opt.normal_loss_weight = 0.0f;
         opt.normal_consistency_weight = 0.0f;
         opt.normal_flatten_weight = 0.0f;
+        opt.depth_coherence_reg = 0.0f;
         opt.ppisp_use_controller = false;
         opt.ppisp_freeze_gaussians_on_distill = false;
         return opt;

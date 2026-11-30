@@ -187,7 +187,8 @@ namespace fast_lfs::rasterization {
         const float* edge_weight_map = nullptr,
         float* edge_score_out = nullptr,
         const ColorVarianceLoss& color_variance = {},
-        PostBackwardVisibleHook post_backward_hook = {});
+        PostBackwardVisibleHook post_backward_hook = {},
+        const DepthCoherenceLoss& depth_coherence = {});
 
     // Pre-compile all CUDA kernels to avoid JIT delays during rendering
     void warmup_kernels();

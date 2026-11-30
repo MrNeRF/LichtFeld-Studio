@@ -91,7 +91,8 @@ bool fast_lfs::rasterization::backward(
     const float* edge_weight_map,
     float* edge_score_out,
     cudaStream_t stream,
-    const ColorVarianceLoss& color_variance) {
+    const ColorVarianceLoss& color_variance,
+    const DepthCoherenceLoss& depth_coherence) {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
     const int n_tiles = checked_to_int(n_tiles_u64, "n_tiles exceeds int range");
@@ -288,6 +289,27 @@ bool fast_lfs::rasterization::backward(
         }
         check_cuda_with_fastgs_status(cudaGetLastError(), "blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
         sync_fastgs_phase_if_requested("blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
+
+        if (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr &&
+            grad_depth_helper != nullptr && alpha != nullptr) {
+            kernels::backward::zconc_backward_cu<<<static_cast<uint>(n_tiles) * 4u, 64u, 0, stream>>>(
+                per_tile_buffers.instance_ranges,
+                (n_tiles > 1) ? per_tile_buffers.tile_order : nullptr,
+                sorted_primitive_indices,
+                contributor_masks,
+                primitive_work_indices,
+                per_primitive_buffers.projected,
+                per_primitive_buffers.depths,
+                depth_coherence.depth_map,
+                alpha,
+                grad_depth_helper,
+                primitive_touched,
+                depth_coherence.weight,
+                static_cast<uint>(width),
+                static_cast<uint>(height),
+                grid.x);
+            LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.zconc_backward");
+        }
     }
 
     // Backward preprocess over all primitives: visible rows get their backward and
@@ -296,6 +318,10 @@ bool fast_lfs::rasterization::backward(
     // one full-N preprocess_backward_cu handles both.
     const float w_f = static_cast<float>(width);
     const float h_f = static_cast<float>(height);
+    const float inv_hw = (w_f > 0.0f && h_f > 0.0f) ? (1.0f / (w_f * h_f)) : 0.0f;
+    const float* mrnf_vis_weight = (densification_type == DensificationType::MRNF) ? densification_weight : nullptr;
+    fused_adam.vis_weight = mrnf_vis_weight;
+    fused_adam.inv_hw = inv_hw;
     float clip_left, clip_right, clip_top, clip_bottom;
     ewa_clip_bounds(w_f, h_f, fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom);
     if (n_primitives > 0) {
@@ -438,6 +464,15 @@ bool fast_lfs::rasterization::backward(
                 geom_adam.scale_reg_normalizer = fused_adam.scale_reg_normalizer;
                 geom_adam.erank_reg_weight = fused_adam.erank_reg_weight;
                 geom_adam.flatten_reg_weight = fused_adam.flatten_reg_weight;
+                geom_adam.vis_weight = mrnf_vis_weight;
+                geom_adam.inv_hw = inv_hw;
+                geom_adam.vis_opacity_entropy_reg_weight = fused_adam.vis_opacity_entropy_reg_weight;
+                geom_adam.sky_nullspace_reg_weight = fused_adam.sky_nullspace_reg_weight;
+                geom_adam.sky_sh_coeffs = fused_adam.sky_sh_coeffs;
+                geom_adam.sky_sh_degree = fused_adam.sky_sh_degree;
+                geom_adam.sky_up_x = fused_adam.sky_up_x;
+                geom_adam.sky_up_y = fused_adam.sky_up_y;
+                geom_adam.sky_up_z = fused_adam.sky_up_z;
                 geom_adam.rendered_count = fused_adam.rendered_count;
                 geom_adam.dc_reg_loss_out = fused_adam.dc_reg_loss_out;
                 geom_adam.scale_reg_loss_out = fused_adam.scale_reg_loss_out;
@@ -613,6 +648,8 @@ bool fast_lfs::rasterization::backward(
         const bool disabled_features = fused_adam.erank_reg_weight <= 0.0f &&
                                        fused_adam.dc_reg_weight <= 0.0f &&
                                        fused_adam.sh_rest_reg_weight <= 0.0f &&
+                                       fused_adam.vis_opacity_entropy_reg_weight <= 0.0f &&
+                                       fused_adam.sky_nullspace_reg_weight <= 0.0f &&
                                        fused_adam.flatten_reg_weight <= 0.0f &&
                                        !fused_adam.scale_reg_log &&
                                        !fused_adam.per_splat_mean_step &&

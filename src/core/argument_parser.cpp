@@ -843,6 +843,9 @@ namespace {
                     {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(training_group, "max_screen_share", lfs::core::args::optimization_cli_help("--max-screen-share"), {"max-screen-share"});
             ::args::ValueFlag<float> screen_share_penalty(training_group, "screen_share_penalty", lfs::core::args::optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
+            ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
+            ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
@@ -1750,6 +1753,15 @@ namespace {
                                         screen_share_penalty_val = cli_option_present({"--screen-share-penalty"})
                                                                        ? std::optional<float>(::args::get(screen_share_penalty))
                                                                        : std::optional<float>(),
+                                        vis_opacity_entropy_reg_val = cli_option_present({"--vis-opacity-entropy-reg"})
+                                                                          ? std::optional<float>(::args::get(vis_opacity_entropy_reg))
+                                                                          : std::optional<float>(),
+                                        sky_nullspace_reg_val = cli_option_present({"--sky-nullspace-reg"})
+                                                                    ? std::optional<float>(::args::get(sky_nullspace_reg))
+                                                                    : std::optional<float>(),
+                                        depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
+                                                                      ? std::optional<float>(::args::get(depth_coherence_reg))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1943,6 +1955,9 @@ namespace {
                 setVal(densify_error_map_val, opt.densify_error_map);
                 setVal(max_screen_share_val, opt.max_screen_share);
                 setVal(screen_share_penalty_val, opt.screen_share_penalty);
+                setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
+                setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
+                setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -2281,6 +2296,15 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         return std::unexpected("ERROR: " + *error);
     if (auto error = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
                                               params->optimization.normal_flatten_weight))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
+                                              params->optimization.vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
+                                              params->optimization.sky_nullspace_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
+                                              params->optimization.depth_coherence_reg))
         return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||

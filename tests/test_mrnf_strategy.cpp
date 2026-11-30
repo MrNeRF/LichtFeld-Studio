@@ -35,6 +35,7 @@ class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
 
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -57,6 +58,7 @@ class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/background_sh.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
@@ -3001,12 +3003,14 @@ TEST(MRNFStrategyTest, ConservingSplitCompositesToTheParentOpacity) {
     }
 }
 
-// The retire key ranks dead rows (peak < 0.01) first, by peak, then every other row by its reach
-// clamp(peak / opacity, 0, 1).
+// The retire key ranks dead rows (peak < 0.01) first, by peak, then every other row by
+// clamp(peak / max(opacity, 0.35), 0, 1): rows with opacity >= 0.35 rank by pure reach while
+// fainter front-floating haze cannot outrank an occluded opaque surface behind it.
 TEST(MRNFStrategyTest, RetireKeyRanksDeadRowsFirstThenByReach) {
     const auto raw_of = [](const float alpha) { return std::log(alpha / (1.0f - alpha)); };
-    const std::vector<float> peak{0.0f, 0.009f, 0.01f, 0.05f, 0.03f, 0.6f};
-    const std::vector<float> raw{raw_of(0.9f), raw_of(0.01f), raw_of(0.04f), raw_of(0.9f), raw_of(0.03f), raw_of(0.5f)};
+    const std::vector<float> peak{0.0f, 0.009f, 0.01f, 0.05f, 0.10f, 0.40f, 0.6f};
+    const std::vector<float> raw{raw_of(0.9f), raw_of(0.01f), raw_of(0.04f), raw_of(0.9f),
+                                 raw_of(0.10f), raw_of(0.40f), raw_of(0.5f)};
     const size_t n = peak.size();
     const auto peak_rows = Tensor::from_vector(peak, TensorShape({n}), Device::CUDA);
     const auto raw_rows = Tensor::from_vector(raw, TensorShape({n}), Device::CUDA);
@@ -3015,10 +3019,11 @@ TEST(MRNFStrategyTest, RetireKeyRanksDeadRowsFirstThenByReach) {
     const auto got = key.cpu().to_vector();
     EXPECT_EQ(got[0], -1.0f);
     EXPECT_NEAR(got[1], 0.009f - 1.0f, 1e-7f); // dead although its peak nearly matches its opacity
-    EXPECT_NEAR(got[2], 0.25f, 1e-5f);
-    EXPECT_NEAR(got[3], 0.05f / 0.9f, 1e-5f);
-    EXPECT_NEAR(got[4], 1.0f, 1e-5f); // faint and fully visible
-    EXPECT_EQ(got[5], 1.0f);
+    EXPECT_NEAR(got[2], 0.01f / 0.35f, 1e-5f); // faint (<0.35) floored at 0.35
+    EXPECT_NEAR(got[3], 0.05f / 0.9f, 1e-5f);  // opaque occluded surface ranks by reach
+    EXPECT_NEAR(got[4], 0.10f / 0.35f, 1e-5f); // faint unoccluded haze (<0.35) stays below solid wall
+    EXPECT_EQ(got[5], 1.0f);                   // semi-opaque (>=0.35) and fully visible keeps reach 1
+    EXPECT_EQ(got[6], 1.0f);
 }
 
 // From the first refine at the cap, 1.5 % of the live splats retire, tapering to 0 at grow_until_iter:
@@ -3077,14 +3082,19 @@ TEST(MRNFStrategyTest, RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSp
     EXPECT_EQ(retire_rows(rising, {}, {55}, grace, &factor), (std::vector<int64_t>{56, 57, 58}));
     EXPECT_LT(factor[55], 0.5f);
     EXPECT_EQ(factor[56], 1.0f);
-    // Past the dead row 10, the lowest reach goes (12: 0.05 of 0.9, 11: 0.02 of 0.04); the faint row 13 shows all of
-    // its opacity and stays, although its peak is below both.
-    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.015f}}, {{11, 0.04f}, {12, 0.9f}, {13, 0.015f}},
+    // Past the dead row 10, the lowest key goes (12: 0.05/0.9=0.0556, 11: 0.02/0.35=0.0571);
+    // a visible row at or above the 0.35 floor (13: 0.35 of 0.35 -> key 1.0) stays.
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.35f}}, {{11, 0.04f}, {12, 0.9f}, {13, 0.35f}},
                           {}, {}, &factor),
               (std::vector<int64_t>{10, 11, 12}));
-    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.015f}, {14, 0.04f}},
-                          {{11, 0.04f}, {12, 0.9f}, {13, 0.015f}, {14, 0.9f}}, {}, {}, &factor),
-              (std::vector<int64_t>{10, 12, 14}));
+    // Faint front haze (13: peak=0.10, op=0.10 -> key 0.286) retires ahead of a partially occluded
+    // opaque surface behind it (14: peak=0.72, op=0.90 -> reach 0.80).
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.10f}, {14, 0.72f}},
+                          {{11, 0.04f}, {12, 0.9f}, {13, 0.10f}, {14, 0.9f}}, {}, {}, &factor),
+              (std::vector<int64_t>{10, 11, 12}));
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {12, 0.05f}, {13, 0.10f}, {14, 0.72f}},
+                          {{12, 0.9f}, {13, 0.10f}, {14, 0.9f}}, {}, {}, &factor),
+              (std::vector<int64_t>{10, 12, 13}));
 }
 
 // MRNF asks for rendered-only shape regularizers.
@@ -3333,4 +3343,181 @@ TEST(MRNFStrategyTest, NoiseInjectionEarlyExitMatchesThreshold) {
     for (float v : out_zero) {
         EXPECT_EQ(v, 1.0f);
     }
+}
+
+TEST(MRNFStrategyTest, KeepCoveredRequiresOpaqueBackingFloor) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    // Row 0: large translucent (op=0.20 < 0.35) -> NOT protected (1.0).
+    // Row 1: large opaque covered backing (op=0.60 >= 0.35, reach < 0.5) -> protected (0.01/0.60).
+    // Row 2: large opaque high reach -> 1.0.  Row 3: small opaque covered -> 1.0.
+    const auto peak = Tensor::from_vector(std::vector<float>{0.01f, 0.01f, 0.50f, 0.01f}, {4}, Device::CUDA);
+    const auto renders = Tensor::full({4}, 100.0f, Device::CUDA);
+    const auto raw_op = Tensor::from_vector(
+        std::vector<float>{raw_of(0.20f), raw_of(0.60f), raw_of(0.60f), raw_of(0.60f)}, {4}, Device::CUDA);
+    const auto scales = Tensor::from_vector(
+        std::vector<float>{std::log(7.0f), 0, 0, std::log(7.0f), 0, 0, std::log(7.0f), 0, 0, std::log(2.0f), 0, 0},
+        {4, 3}, Device::CUDA);
+    auto factor = Tensor::empty({4}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_covered_factor(
+        peak.ptr<float>(), renders.ptr<float>(), raw_op.ptr<float>(), scales.ptr<float>(),
+        30.0f, 0.5f, std::log(6.0f), 4, factor.ptr<float>());
+    const auto f = factor.cpu().to_vector();
+    EXPECT_FLOAT_EQ(f[0], 1.0f);
+    EXPECT_NEAR(f[1], 0.01f / 0.60f, 1e-5f);
+    EXPECT_FLOAT_EQ(f[2], 1.0f);
+    EXPECT_FLOAT_EQ(f[3], 1.0f);
+}
+
+TEST(MRNFStrategyTest, StopRefineAndFinalIterationPruneSweeps) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(8, 0);
+    std::vector<float> o_host(8, raw_of(0.50f));
+    o_host[0] = raw_of(0.002f); // < 1/255: pruned at stop_refine
+    o_host[1] = raw_of(0.03f);  // in [1/255, 0.04): kept at stop_refine (renders=0), pruned at final polish iter
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {8, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = 32;
+    strategy.initialize(opt);
+    splat_data._densification_info.zero_();
+
+    RenderOutput unused;
+    strategy.post_backward(3500, unused);
+    auto del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_TRUE(del[0]);
+    for (size_t i = 1; i < 8; ++i)
+        EXPECT_FALSE(del[i]);
+
+    EXPECT_TRUE(strategy.is_refining(4000));
+    strategy.post_backward(4000, unused);
+    del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_TRUE(del[0]);
+    EXPECT_TRUE(del[1]);
+    for (size_t i = 2; i < 8; ++i)
+        EXPECT_FALSE(del[i]);
+}
+
+TEST(MRNFStrategyTest, CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid) {
+    constexpr int n = 8;
+    auto splat = create_mrnf_test_splat_data(n, 0);
+    param::TrainingParameters params;
+    params.optimization = vanilla_mrnf_params();
+    params.optimization.iterations = 3000;
+    params.optimization.max_cap = 32;
+    params.optimization.bg_mode = param::BackgroundMode::SolidColor;
+
+    MRNF strategy(splat);
+    strategy.initialize(params.optimization);
+    strategy.ensure_peak_rows();
+    const std::vector<float> raw_peaks = {0.10f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f};
+    const std::vector<float> renders = {1.0f, 5.0f, 12.0f, 35.0f, 40.0f, 60.0f, 0.0f, 100.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {size_t{n}}, Device::CUDA));
+    strategy._renders.copy_(Tensor::from_vector(renders, {size_t{n}}, Device::CUDA));
+    strategy._blend_peak_scale = 0.5;
+    strategy._retire_first_iter = 1200;
+
+    BackgroundSH skybox(3);
+    std::vector<float> coeffs(48, 0.0f);
+    coeffs[0] = 0.42f;
+    coeffs[1] = -0.17f;
+    coeffs[2] = 0.31f;
+    skybox.set_coefficient_values(coeffs);
+    skybox.step();
+    skybox.step();
+    const auto saved_sky_values = skybox.values().to_vector();
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    const auto saved = serialize_checkpoint(
+        stream, 1500, strategy, params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &skybox);
+    ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+    // Appearance fast-skip cursor and fast skybox peek accept MRNF v4 checkpoints even under SolidColor.
+    stream.clear();
+    stream.seekg(0);
+    ASSERT_TRUE(load_checkpoint_appearance(stream, saved->bytes));
+    stream.clear();
+    stream.seekg(0);
+    const auto header = load_checkpoint_header(stream, saved->bytes);
+    ASSERT_TRUE(header);
+    const auto sky_snap = load_checkpoint_skybox(stream, saved->bytes, *header);
+    ASSERT_TRUE(sky_snap.has_value());
+    EXPECT_FLOAT_EQ(sky_snap->coeffs[0], saved_sky_values[0]);
+
+    // Full load restores flushed _blend_peak, _renders, _retire_first_iter, and skybox.
+    auto restored_splat = create_mrnf_test_splat_data(n, 0);
+    MRNF restored(restored_splat);
+    restored.initialize(params.optimization);
+    param::TrainingParameters restored_params = params;
+    BackgroundSH restored_sky(0);
+    stream.clear();
+    stream.seekg(0);
+    const auto loaded_iter = load_checkpoint(stream, saved->bytes, restored, restored_params, nullptr, nullptr, nullptr,
+                                             {}, "mem_ckpt", nullptr, nullptr, nullptr, nullptr, &restored_sky);
+    ASSERT_TRUE(loaded_iter);
+    EXPECT_EQ(*loaded_iter, 1500);
+    EXPECT_EQ(restored._retire_first_iter, 1200);
+    EXPECT_DOUBLE_EQ(restored._blend_peak_scale, 1.0);
+    const auto r_peaks = restored._blend_peak.cpu().to_vector();
+    const auto r_renders = restored._renders.cpu().to_vector();
+    for (size_t i = 0; i < size_t{n}; ++i) {
+        EXPECT_NEAR(r_peaks[i], raw_peaks[i] * 0.5f, 1e-6f);
+        EXPECT_FLOAT_EQ(r_renders[i], renders[i]);
+    }
+    EXPECT_EQ(restored_sky.step_count(), 2);
+    EXPECT_EQ(restored_sky.values().to_vector(), saved_sky_values);
+
+    // Oversized (>4096 B) trailing skybox block length is rejected safely.
+    const uint64_t trail = header->params_json_offset + header->params_json_size;
+    std::string oversized = stream.str();
+    const uint64_t bogus_len = 8192;
+    oversized.resize(trail + sizeof(uint32_t) + sizeof(uint64_t) + bogus_len, '\0');
+    std::memcpy(oversized.data() + trail + sizeof(uint32_t), &bogus_len, sizeof(bogus_len));
+    std::istringstream bad_stream(oversized, std::ios::binary);
+    EXPECT_FALSE(load_checkpoint_skybox(bad_stream, oversized.size(), *header).has_value());
+}
+
+TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    // 0,1: dead ghosts (op<0.04, eff_peak<0.04, renders>=30); 2,3: newborn/unrendered;
+    // 4: faint AA twig (eff_peak=0.05>=0.04); 5,6: >=0.04 backing/wall; 7: <1/255 always pruned.
+    splat_data.opacity_raw().copy_(Tensor::from_vector(
+        std::vector<float>{raw_of(0.025f), raw_of(0.03f), raw_of(0.02f), raw_of(0.02f),
+                           raw_of(0.03f), raw_of(0.05f), raw_of(0.80f), raw_of(0.002f)},
+        {n, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = 32;
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+
+    const std::vector<float> raw_peaks{0.02f, 0.06f, 0.01f, 0.0f, 0.10f, 0.002f, 0.80f, 0.0f};
+    const std::vector<float> renders{35.0f, 30.0f, 29.0f, 0.0f, 80.0f, 80.0f, 80.0f, 0.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {n}, Device::CUDA));
+    strategy._renders.copy_(Tensor::from_vector(renders, {n}, Device::CUDA));
+    strategy._blend_peak_scale = 0.5;
+
+    EXPECT_EQ(strategy.build_prune_mask(2999).cpu().to_vector_bool(),
+              (std::vector<bool>{false, false, false, false, false, false, false, true}));
+    EXPECT_EQ(strategy.build_prune_mask(3000).cpu().to_vector_bool(),
+              (std::vector<bool>{true, true, false, false, false, false, false, true}));
+    EXPECT_DOUBLE_EQ(strategy._blend_peak_scale, 1.0);
+
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {n}, Device::CUDA));
+    strategy._blend_peak_scale = 0.5;
+    RenderOutput dummy_out;
+    strategy.post_backward(static_cast<int>(opt.stop_refine), dummy_out);
+    EXPECT_EQ(splat_data.deleted().cpu().to_vector_bool(),
+              (std::vector<bool>{true, true, false, false, false, false, false, true}));
 }

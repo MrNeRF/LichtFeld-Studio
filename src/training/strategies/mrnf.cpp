@@ -45,7 +45,11 @@ namespace lfs::training {
         constexpr float MRNF_EDGE_SCORE_WEIGHT = 0.25f;
         constexpr int MRNF_BOUNDS_RECOMPUTE_INTERVAL_REFINES = 5;
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
-        constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f;     // log(1e-10)
+        constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
+        constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
+        constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
+        constexpr int MRNF_GHOST_PRUNE_START_ITER = 3000;
+        constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
 
         [[nodiscard]] lfs::core::Tensor compact_bool_indices(
@@ -1111,6 +1115,7 @@ namespace lfs::training {
         const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
         if (iter == static_cast<int>(_params->stop_refine)) {
+            prune_at_step(iter, /*flush_peaks=*/true);
             _splat_data->_densification_info = Tensor::empty({0});
             _splat_data->_max_screen_share = Tensor::empty({0});
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
@@ -1137,6 +1142,10 @@ namespace lfs::training {
         }
 
         if (iter >= static_cast<int>(_params->stop_refine)) {
+            if (iter == static_cast<int>(_params->iterations) &&
+                iter > static_cast<int>(_params->stop_refine)) {
+                prune_at_step(iter, /*flush_peaks=*/false);
+            }
             // Still honor a late degree schedule after topology freeze (no-op
             // once at max). Metadata-only on q16.
             if (degree_bump_due) {
@@ -1197,12 +1206,73 @@ namespace lfs::training {
 
     bool MRNF::is_refining(int iter) const {
         const int stop_refine = static_cast<int>(_params->stop_refine);
-        if (iter == stop_refine) {
+        if (iter == stop_refine ||
+            (iter == static_cast<int>(_params->iterations) && iter > stop_refine)) {
             return true;
         }
         return (iter < stop_refine &&
                 iter > static_cast<int>(_params->start_refine) &&
                 iter % _params->refine_every == 0);
+    }
+
+    void MRNF::prune_at_step(const int iter, const bool flush_peaks) {
+        if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
+            return;
+        if (flush_peaks)
+            flush_blend_peak_scale();
+        const lfs::core::Tensor prune_mask = build_prune_mask(iter);
+        const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
+        if (pruned_count > 0) {
+            soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
+            LFS_COUNTER_ADD("strategy.mrnf.pruned", static_cast<int64_t>(pruned_count));
+        }
+    }
+
+    lfs::core::Tensor MRNF::build_prune_mask(const int iter) {
+        using namespace lfs::core;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        auto raw_opacities = _splat_data->opacity_raw();
+        if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
+            raw_opacities = raw_opacities.squeeze(-1);
+        const auto& log_scales = _splat_data->scaling_raw();
+        assert(raw_opacities.numel() == n);
+        assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
+
+        auto scale_max = log_scales.max(1);
+
+        // Normal regularization intentionally flattens one axis. A thin
+        // surface still has useful extent; prune only if every axis collapses.
+        auto prune_mask = (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
+                          compute_near_zero_rotation_mask(_splat_data->rotation_raw()) |
+                          (scale_max < MRNF_LOG_MIN_SCALE_THRESHOLD);
+
+        // Recycle dead low-importance ghosts whose running peak blend weight stayed below
+        // MRNF_GHOST_PEAK_THRESHOLD after enough rendered views (sparing newborns, occluded
+        // backing with renders < grace, and real high-peak edges/twigs). On the final polish
+        // iteration (when peak rows are freed and no newborns exist), prune any remaining
+        // sub-4% opacity ghosts directly.
+        if (iter >= MRNF_GHOST_PRUNE_START_ITER) {
+            if (peak_rows_on() &&
+                _blend_peak.is_valid() && _blend_peak.numel() == n &&
+                _renders.is_valid() && _renders.numel() == n) {
+                flush_blend_peak_scale();
+                const Tensor dead_ghost = (raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD)
+                                              .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
+                                              .logical_and(_renders >= MRNF_GHOST_MIN_RENDERS);
+                prune_mask = prune_mask.logical_or(dead_ghost);
+            } else if (iter == static_cast<int>(_params->iterations) &&
+                       iter > static_cast<int>(_params->stop_refine)) {
+                prune_mask = prune_mask.logical_or(raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD);
+            }
+        }
+
+        Tensor active_mask;
+        if (_free_mask.is_valid() && n > 0) {
+            active_mask = _free_mask.slice(0, 0, n).logical_not();
+            prune_mask = prune_mask.logical_and(active_mask);
+        }
+        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
+        return prune_mask;
     }
 
     void MRNF::refine(int iter) {
@@ -1237,28 +1307,10 @@ namespace lfs::training {
                                "wait fused adam before screen-share mutate");
         }
 
-        auto raw_opacities = _splat_data->opacity_raw();
-        if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
-            raw_opacities = raw_opacities.squeeze(-1);
-        const auto& log_scales = _splat_data->scaling_raw();
         const auto& means = _splat_data->means();
-        assert(raw_opacities.numel() == n);
-        assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
         assert(means.shape()[0] == n && means.shape()[1] == 3);
 
-        auto scale_max = log_scales.max(1);
-
-        // Normal regularization intentionally flattens one axis. A thin
-        // surface still has useful extent; prune only if every axis collapses.
-        auto prune_mask = (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
-                          compute_near_zero_rotation_mask(_splat_data->rotation_raw()) |
-                          (scale_max < MRNF_LOG_MIN_SCALE_THRESHOLD);
-
-        if (_free_mask.is_valid() && n > 0) {
-            auto active_mask = _free_mask.slice(0, 0, n).logical_not();
-            prune_mask = prune_mask.logical_and(active_mask);
-        }
-        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
+        auto prune_mask = build_prune_mask(iter);
         // Retirees join the pruned rows: freed now, refilled by this refine.
         retire_lowest_reach(iter, prune_mask);
 
@@ -2970,7 +3022,7 @@ namespace lfs::training {
 
     namespace {
         constexpr uint32_t LFS_MAGIC = 0x4C464252; // "LFBR"
-        constexpr uint32_t LFS_VERSION = 3;
+        constexpr uint32_t LFS_VERSION = 4;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3003,12 +3055,39 @@ namespace lfs::training {
 
         os.write(reinterpret_cast<const char*>(&_mean_lr_unscaled), sizeof(_mean_lr_unscaled));
         os.write(reinterpret_cast<const char*>(&_scale_lr_current), sizeof(_scale_lr_current));
+
+        const int32_t retire_first_iter = static_cast<int32_t>(_retire_first_iter);
+        os.write(reinterpret_cast<const char*>(&retire_first_iter), sizeof(retire_first_iter));
+
+        const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const uint8_t has_peak_rows = (_blend_peak.is_valid() && _renders.is_valid() &&
+                                       _blend_peak.ndim() == 1 && _renders.ndim() == 1 &&
+                                       _blend_peak.numel() == model_size &&
+                                       _renders.numel() == model_size)
+                                          ? 1
+                                          : 0;
+        os.write(reinterpret_cast<const char*>(&has_peak_rows), sizeof(has_peak_rows));
+        if (has_peak_rows) {
+            if (_blend_peak_scale != 1.0) {
+                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+                _blend_peak.sync_to_stream(cur_stream);
+                const auto scaled_peak = _blend_peak * static_cast<float>(_blend_peak_scale);
+                os << scaled_peak;
+            } else {
+                os << _blend_peak;
+            }
+            os << _renders;
+        }
     }
 
     void MRNF::deserialize(std::istream& is) {
         cancel_blob_seeding();
         _ray_depth_state = lfs::core::Tensor();
+        _blend_peak = lfs::core::Tensor();
+        _step_blend_peak = lfs::core::Tensor();
+        _renders = lfs::core::Tensor();
         _blend_peak_scale = 1.0;
+        _retire_first_iter = -1;
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;
         _edge_view_scores_clean = false;
@@ -3085,6 +3164,40 @@ namespace lfs::training {
                                     : (_params ? _params->scaling_lr : _scale_lr_current);
         }
 
+        if (version >= 4) {
+            int32_t retire_first_iter = -1;
+            lfs::core::serialization_detail::read_exact(
+                is, &retire_first_iter, sizeof(retire_first_iter), "MRNF retire first iter");
+            if (retire_first_iter < -1)
+                throw std::runtime_error("Invalid MRNF checkpoint: retire first iter is invalid");
+            _retire_first_iter = static_cast<int>(retire_first_iter);
+
+            uint8_t has_peak_rows = 0;
+            lfs::core::serialization_detail::read_exact(
+                is, &has_peak_rows, sizeof(has_peak_rows), "MRNF peak-rows flag");
+            if (has_peak_rows > 1)
+                throw std::runtime_error("Invalid MRNF checkpoint: peak-rows flag must be boolean");
+            if (has_peak_rows) {
+                lfs::core::Tensor blend_peak;
+                lfs::core::Tensor renders;
+                is >> blend_peak;
+                is >> renders;
+                const size_t model_size = static_cast<size_t>(_splat_data->size());
+                if (!blend_peak.is_valid() || blend_peak.dtype() != lfs::core::DataType::Float32 ||
+                    blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
+                    !renders.is_valid() || renders.dtype() != lfs::core::DataType::Float32 ||
+                    renders.ndim() != 1 || renders.numel() != model_size) {
+                    throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
+                }
+                if (peak_rows_on()) {
+                    const auto dev = _splat_data->means().device();
+                    _blend_peak = blend_peak.device() == dev ? std::move(blend_peak) : blend_peak.to(dev);
+                    _renders = renders.device() == dev ? std::move(renders) : renders.to(dev);
+                    _step_blend_peak = zero_splat_vector(model_size, dev);
+                }
+            }
+        }
+
         if (!_free_mask.is_valid()) {
             const size_t capacity = splat_reserved_capacity(*_splat_data);
             _free_mask = lfs::core::Tensor::zeros_direct(
@@ -3147,13 +3260,13 @@ namespace lfs::training {
         }
         std::swap(_refine_weight_max, source._refine_weight_max);
         std::swap(_rendered_count, source._rendered_count);
-        _blend_peak = lfs::core::Tensor();
-        _step_blend_peak = lfs::core::Tensor();
-        _renders = lfs::core::Tensor();
-        _blend_peak_scale = 1.0;
+        std::swap(_blend_peak, source._blend_peak);
+        std::swap(_step_blend_peak, source._step_blend_peak);
+        std::swap(_renders, source._renders);
+        std::swap(_blend_peak_scale, source._blend_peak_scale);
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;
-        _retire_first_iter = -1;
+        std::swap(_retire_first_iter, source._retire_first_iter);
         std::swap(_precomputed_edge_scores, source._precomputed_edge_scores);
         std::swap(_edge_precompute_valid, source._edge_precompute_valid);
         std::swap(_edge_score_sum, source._edge_score_sum);

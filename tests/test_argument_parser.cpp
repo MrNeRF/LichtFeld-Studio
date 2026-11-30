@@ -2232,6 +2232,58 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
     EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skybox"), std::string::npos);
 }
 
+TEST(ArgumentParserTest, TrainingDepthCoherenceRegDefaultOverrideAndValidation) {
+    const auto data_path = make_test_path("lfs_arg_parser_depth_coh_data");
+    const auto output_path = make_test_path("lfs_arg_parser_depth_coh_output");
+
+    // MRNF default is 0.05
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mrnf"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.05f);
+        EXPECT_FLOAT_EQ((*parsed)->optimization.vis_opacity_entropy_reg, 0.9f);
+        EXPECT_FLOAT_EQ((*parsed)->optimization.sky_nullspace_reg, 0.025f);
+    }
+    // Explicit 0 disables
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mrnf",
+            "--depth-coherence-reg", "0"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.0f);
+    }
+    // Non-MRNF default stays 0
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mcmc"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.0f);
+    }
+    // Negative rejected
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--depth-coherence-reg", "-0.01"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed.has_value());
+    }
+}
+
 TEST(ArgumentParserTest, TrainingRejectsFloatBackgroundColor) {
     const auto data_path = make_test_path("lfs_arg_parser_bg_color_data");
     const auto output_path = make_test_path("lfs_arg_parser_bg_color_output");
