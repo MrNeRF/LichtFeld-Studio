@@ -183,7 +183,8 @@ namespace lfs::io::project {
     [[nodiscard]] LFS_IO_API lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress progress = {},
-                       ProjectOperationCancel cancel = {});
+                       ProjectOperationCancel cancel = {},
+                       const std::filesystem::path& explicit_dataset_path = {});
 
     [[nodiscard]] LFS_IO_API lfs::Result<DatasetReferenceResult>
     set_dataset_reference(const std::filesystem::path& path,

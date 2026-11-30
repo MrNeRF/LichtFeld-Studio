@@ -404,16 +404,24 @@ namespace lfs::io::project {
             if (!*record || (*record)->kind != "dataset") {
                 return status;
             }
-            const auto root = resolve_path_reference(
+            auto root = resolve_path_reference(
                 document.references(),
                 document.source_path() ? document.source_path()->parent_path()
                                        : std::filesystem::path{},
                 **dataset_uuid);
-            if (!root || !lfs::core::native_fs::is_directory(*root)) {
+            if (!root) {
                 return status;
             }
+            const bool is_dataset_file =
+                lfs::core::native_fs::is_regular_file(*root) && lfs::io::Loader::isDatasetPath(*root);
             auto directory_check = check_fingerprint(*root, (*record)->fingerprint);
             if (!directory_check || !directory_check->matches()) {
+                return status;
+            }
+            if (is_dataset_file) {
+                root = lfs::io::resolve_dataset_root(*root);
+            }
+            if (!lfs::core::native_fs::is_directory(*root)) {
                 return status;
             }
             for (const auto& entry : manifest.entries) {
@@ -575,10 +583,22 @@ namespace lfs::io::project {
         std::vector<std::pair<std::filesystem::path, std::string>>
         discover_dataset_files(const std::filesystem::path& root,
                                const std::string& configured_images,
-                               std::string& images_folder) {
+                               std::string& images_folder,
+                               const std::filesystem::path& explicit_dataset_path = {}) {
             auto info = lfs::io::detect_dataset_info(root);
-            const bool transforms_dataset =
-                lfs::io::Loader::getDatasetType(root) == DatasetType::Transforms;
+            std::filesystem::path explicit_opf_manifest;
+            if (!explicit_dataset_path.empty() &&
+                lfs::io::detail::has_opf_extension(explicit_dataset_path)) {
+                if (const auto anchored = root / explicit_dataset_path.filename();
+                    lfs::core::native_fs::is_regular_file(anchored)) {
+                    explicit_opf_manifest = anchored;
+                }
+            }
+            const auto dataset_type = !explicit_opf_manifest.empty()
+                                          ? DatasetType::OPF
+                                          : lfs::io::Loader::getDatasetType(root);
+            const bool transforms_dataset = dataset_type == DatasetType::Transforms;
+            const bool opf_dataset = dataset_type == DatasetType::OPF;
             if (!configured_images.empty() && configured_images != ".") {
                 const auto configured = root / lfs::core::utf8_to_path(configured_images);
                 if (lfs::core::native_fs::is_directory(configured)) {
@@ -603,7 +623,7 @@ namespace lfs::io::project {
             };
             append(info.images_path, "image");
             if (info.has_masks) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : MASK_SEARCH_FOLDERS)
                         append(root / folder, "mask");
                 } else {
@@ -611,7 +631,7 @@ namespace lfs::io::project {
                 }
             }
             if (info.has_depths) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : DEPTH_SEARCH_FOLDERS)
                         append(root / folder, "depth");
                 } else {
@@ -619,17 +639,22 @@ namespace lfs::io::project {
                 }
             }
             if (info.has_normals) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : NORMAL_SEARCH_FOLDERS)
                         append(root / folder, "normal");
                 } else {
                     append(info.normals_path, "normal");
                 }
             }
-            append(info.sparse_path, "sparse");
+            if (!opf_dataset) {
+                append(info.sparse_path, "sparse");
+            }
             for (const auto name : {"project.ini", "transforms.json",
                                     "transforms_train.json", "transforms_test.json",
                                     "transforms_val.json"}) {
+                if (opf_dataset && std::string_view(name) != "project.ini") {
+                    continue;
+                }
                 const auto file = root / name;
                 if (lfs::core::native_fs::is_regular_file(file)) {
                     result.emplace_back(file, "meta");
@@ -674,6 +699,14 @@ namespace lfs::io::project {
                 const auto fallback_point_cloud = root / "pointcloud.ply";
                 if (lfs::core::native_fs::is_regular_file(fallback_point_cloud))
                     result.emplace_back(fallback_point_cloud, "sparse");
+            }
+            if (opf_dataset) {
+                auto opf_files = lfs::io::collect_opf_embeddable_files(
+                    !explicit_opf_manifest.empty() ? explicit_opf_manifest : root,
+                    configured_images);
+                for (auto& entry : opf_files) {
+                    result.push_back(std::move(entry));
+                }
             }
             std::set<std::string> seen;
             std::erase_if(result, [&](const auto& item) {
@@ -2331,7 +2364,8 @@ namespace lfs::io::project {
     lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress,
-                       ProjectOperationCancel) {
+                       ProjectOperationCancel,
+                       const std::filesystem::path&) {
         return fail<DatasetEmbedResult>(
             lfs::ErrorCode::Unsupported, path,
             "Dataset embedding is unavailable in the CPU format-test composition.",
@@ -2360,6 +2394,7 @@ namespace lfs::io::project {
                              const std::filesystem::path& path,
                              const WriterLockLease& lease,
                              const std::string& images,
+                             const std::filesystem::path& explicit_dataset_path,
                              ProjectOperationProgress progress,
                              ProjectOperationCancel cancel) {
         auto dataset_uuid = document.project().dataset_reference();
@@ -2374,6 +2409,14 @@ namespace lfs::io::project {
         }
         auto root = resolve_path_reference(
             document.references(), path.parent_path(), **dataset_uuid);
+        std::filesystem::path explicit_manifest = explicit_dataset_path;
+        if (root && lfs::core::native_fs::is_regular_file(*root) &&
+            lfs::io::Loader::isDatasetPath(*root)) {
+            if (explicit_manifest.empty()) {
+                explicit_manifest = *root;
+            }
+            root = lfs::io::resolve_dataset_root(*root);
+        }
         if (!root || !lfs::core::native_fs::is_directory(*root)) {
             return fail<DatasetEmbedResult>(
                 lfs::ErrorCode::NotFound, path,
@@ -2382,7 +2425,7 @@ namespace lfs::io::project {
         }
         std::string images_folder;
         auto files = discover_dataset_files(
-            *root, images, images_folder);
+            *root, images, images_folder, explicit_manifest);
         if (progress) {
             progress(0.02F, "Scanning dataset");
         }
@@ -2487,7 +2530,8 @@ namespace lfs::io::project {
     lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress progress,
-                       ProjectOperationCancel cancel) {
+                       ProjectOperationCancel cancel,
+                       const std::filesystem::path& explicit_dataset_path) {
         auto lease = acquire_operation_lock(path);
         if (!lease) {
             return std::move(lease).error();
@@ -2500,7 +2544,10 @@ namespace lfs::io::project {
         if (!snapshot) {
             return std::move(snapshot).error();
         }
+        const auto& effective_explicit_path =
+            !explicit_dataset_path.empty() ? explicit_dataset_path : snapshot->dataset.data_path;
         return embed_referenced_dataset(*document, path, *lease, snapshot->dataset.images,
+                                        effective_explicit_path,
                                         std::move(progress), std::move(cancel));
     }
 
@@ -2520,8 +2567,18 @@ namespace lfs::io::project {
                 lfs::ErrorCode::InvalidArgument, requested_destination,
                 "The destination path is invalid.", destination_error.message(), "training_project.destination");
         }
+        std::filesystem::path effective_dataset_root = dataset_root;
+        std::filesystem::path explicit_dataset_path = parameters.dataset.data_path;
+        if (lfs::core::native_fs::is_regular_file(dataset_root) &&
+            lfs::io::Loader::isDatasetPath(dataset_root)) {
+            if (lfs::io::detail::has_opf_extension(dataset_root) || explicit_dataset_path.empty()) {
+                explicit_dataset_path = dataset_root;
+            }
+            effective_dataset_root = lfs::io::resolve_dataset_root(dataset_root);
+        }
         std::error_code dataset_error;
-        if (dataset_root.empty() || !lfs::core::native_fs::is_directory(dataset_root, dataset_error)) {
+        if (effective_dataset_root.empty() ||
+            !lfs::core::native_fs::is_directory(effective_dataset_root, dataset_error)) {
             return fail<DatasetEmbedResult>(
                 lfs::ErrorCode::NotFound, dataset_root,
                 "The dataset folder could not be found.",
@@ -2572,7 +2629,7 @@ namespace lfs::io::project {
                     return std::move(set).error();
             }
             auto reference = upsert_path_reference(
-                document->edit_references(), project_root, dataset_root, "dataset", "dataset");
+                document->edit_references(), project_root, effective_dataset_root, "dataset", "dataset");
             if (!reference)
                 return std::move(reference).error();
             if (auto set = document->edit_project().set_dataset_reference(*reference); !set)
@@ -2586,6 +2643,7 @@ namespace lfs::io::project {
             // The saved document is bound to the new file; embed into it
             // without opening the file again.
             embedded.emplace(embed_referenced_dataset(*document, destination, *lease, parameters.dataset.images,
+                                                      explicit_dataset_path,
                                                       std::move(progress), std::move(cancel)));
         }
         // The document is closed here, so the file can be removed.
@@ -2605,11 +2663,14 @@ namespace lfs::io::project {
 
     lfs::Result<DatasetReferenceResult>
     set_dataset_reference(const std::filesystem::path& path,
-                          const std::filesystem::path& dataset_dir,
+                          const std::filesystem::path& requested_dataset_dir,
                           const bool accept_content_change) {
+        const auto dataset_dir = lfs::io::is_dataset_manifest_file(requested_dataset_dir)
+                                     ? lfs::io::resolve_dataset_root(requested_dataset_dir)
+                                     : requested_dataset_dir;
         if (dataset_dir.empty() || !lfs::core::native_fs::is_directory(dataset_dir)) {
             return fail<DatasetReferenceResult>(
-                lfs::ErrorCode::NotFound, dataset_dir,
+                lfs::ErrorCode::NotFound, requested_dataset_dir,
                 "The dataset folder could not be found.",
                 "set_dataset_reference requires an existing directory", "dataset.path");
         }
@@ -2635,11 +2696,20 @@ namespace lfs::io::project {
             if (*existing) {
                 const auto resolved = resolve_path_reference(
                     document->references(), path.parent_path(), **current);
-                if (resolved && same_path(*resolved, dataset_dir)) {
-                    auto check = check_fingerprint(dataset_dir, (*existing)->fingerprint);
+                const auto resolved_dir =
+                    resolved && lfs::io::is_dataset_manifest_file(*resolved)
+                        ? std::optional<std::filesystem::path>{lfs::io::resolve_dataset_root(*resolved)}
+                        : resolved;
+                bool allow_manifest_upgrade = false;
+                if (resolved_dir && same_path(*resolved_dir, dataset_dir)) {
+                    const bool upgrading_manifest_ref =
+                        resolved && !same_path(*resolved, dataset_dir);
+                    const auto check_target = upgrading_manifest_ref ? *resolved : dataset_dir;
+                    auto check = check_fingerprint(check_target, (*existing)->fingerprint);
                     if (check && check->matches()) {
                         content_replaced = false;
-                        unchanged_reference = true;
+                        unchanged_reference = !upgrading_manifest_ref;
+                        allow_manifest_upgrade = upgrading_manifest_ref;
                     }
                 } else {
                     content_replaced = true;
@@ -2658,7 +2728,8 @@ namespace lfs::io::project {
                 };
                 if (!unchanged_reference) {
                     auto relinked = document->edit_references().relink(
-                        **current, locator, dataset_dir, accept_content_change);
+                        **current, locator, dataset_dir,
+                        accept_content_change || allow_manifest_upgrade);
                     if (!relinked) {
                         return std::move(relinked).error();
                     }

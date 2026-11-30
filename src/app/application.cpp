@@ -40,6 +40,7 @@
 
 #include "app/mcp_gui_tools.hpp"
 #include "gui/gpu_memory_query.hpp"
+#include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
 #include "io/loaders/missing_dataset_images.hpp"
 #include "io/video/video_encoder.hpp"
@@ -223,6 +224,10 @@ namespace lfs::app {
                 auto external = io::project::resolve_path_reference(
                     document->references(), path.parent_path(),
                     **dataset_ref);
+                if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                    io::Loader::isDatasetPath(*external)) {
+                    external = io::resolve_dataset_root(*external);
+                }
                 if (external && lfs::core::native_fs::is_directory(*external)) {
                     dataset_root = std::move(*external);
                 }
@@ -278,11 +283,45 @@ namespace lfs::app {
                 }
             }
 
+            // Preserve an explicit manifest file (.opf / .json) when the resolved
+            // directory contains multiple manifests or dual format markers.
+            const auto resolve_dataset_load_target =
+                [&](const std::filesystem::path& root,
+                    const std::filesystem::path& saved_data_path) -> std::filesystem::path {
+                if (!saved_data_path.empty()) {
+                    const auto ext = io::detail::normalize_lookup_key(saved_data_path.extension());
+                    if (ext == ".opf" || ext == ".json") {
+                        if (const auto manifest = root / saved_data_path.filename();
+                            core::native_fs::is_regular_file(manifest)) {
+                            return manifest;
+                        }
+                    }
+                }
+                if (const auto manifest = document->parameters().embedded_dataset();
+                    manifest && *manifest) {
+                    std::filesystem::path unique_opf;
+                    size_t opf_count = 0;
+                    for (const auto& entry : (*manifest)->entries) {
+                        const auto rel = core::utf8_to_path(entry.rel_path);
+                        if (rel.parent_path().empty() && io::detail::has_opf_extension(rel)) {
+                            unique_opf = root / rel;
+                            ++opf_count;
+                        }
+                    }
+                    if (opf_count == 1 && core::native_fs::is_regular_file(unique_opf)) {
+                        return unique_opf;
+                    }
+                }
+                return root;
+            };
+            const auto dataset_load_target =
+                resolve_dataset_load_target(*dataset_root, snapshot->dataset.data_path);
+
             // Without -o, exports land beside the project.
             if (!params.dataset.output_path_explicit)
                 params.dataset.output_path = path.parent_path();
             io::project::adopt_project_training_parameters(
-                params, std::move(*snapshot), std::move(*dataset_root),
+                params, std::move(*snapshot), dataset_load_target,
                 std::move(images_folder), document->references(), path.parent_path());
             // The dataset load disables these cameras again, matched by uid
             // as for a checkpoint's disabled cameras.
@@ -531,8 +570,10 @@ namespace lfs::app {
                 std::move(**parsed_params);
             const auto checkpoint_dataset_path =
                 checkpoint_params.dataset.data_path;
+            const auto checkpoint_dataset_root =
+                io::resolve_dataset_root(checkpoint_dataset_path);
             checkpoint_params.dataset.images = core::path_to_generic_utf8(core::path_from_source_format(
-                core::utf8_to_path(checkpoint_params.dataset.images), checkpoint_dataset_path));
+                core::utf8_to_path(checkpoint_params.dataset.images), checkpoint_dataset_root));
             const auto checkpoint_images_folder =
                 checkpoint_params.dataset.images;
 
@@ -541,8 +582,8 @@ namespace lfs::app {
             std::error_code dataset_error;
             const bool same_dataset = cli_params.dataset.data_path.empty() ||
                                       lfs::core::native_fs::equivalent(
-                                          cli_params.dataset.data_path,
-                                          checkpoint_params.dataset.data_path, dataset_error);
+                                          io::resolve_dataset_root(cli_params.dataset.data_path),
+                                          checkpoint_dataset_root, dataset_error);
             const auto snapshot_source_path = same_dataset
                                                   ? recovery_document.document().source_path()
                                                   : std::nullopt;
@@ -555,12 +596,17 @@ namespace lfs::app {
                     dataset_ref && *dataset_ref) {
                     auto external = io::project::resolve_path_reference(
                         recovery_document.document().references(), path.parent_path(), **dataset_ref);
+                    if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                        io::Loader::isDatasetPath(*external)) {
+                        external = io::resolve_dataset_root(*external);
+                    }
                     if (external && lfs::core::native_fs::is_directory(*external)) {
                         resolved_dataset = std::move(*external);
                     }
                 }
-                if (!resolved_dataset && lfs::core::native_fs::is_directory(checkpoint_dataset_path)) {
-                    resolved_dataset = checkpoint_dataset_path;
+                if (!resolved_dataset && !checkpoint_dataset_root.empty() &&
+                    lfs::core::native_fs::is_directory(checkpoint_dataset_root)) {
+                    resolved_dataset = checkpoint_dataset_root;
                 }
                 if (!resolved_dataset) {
                     const auto manifest = recovery_document.document().parameters().embedded_dataset();
@@ -587,7 +633,17 @@ namespace lfs::app {
                         "The project's dataset is neither reachable nor completely embedded",
                         LFS_SOURCE_SITE_CURRENT());
                 }
-                checkpoint_params.dataset.data_path = std::move(*resolved_dataset);
+                auto load_target = std::move(*resolved_dataset);
+                if (!checkpoint_dataset_path.empty()) {
+                    const auto ext = io::detail::normalize_lookup_key(checkpoint_dataset_path.extension());
+                    if (ext == ".opf" || ext == ".json") {
+                        if (const auto manifest = load_target / checkpoint_dataset_path.filename();
+                            core::native_fs::is_regular_file(manifest)) {
+                            load_target = manifest;
+                        }
+                    }
+                }
+                checkpoint_params.dataset.data_path = std::move(load_target);
             }
             if (!cli_params.dataset.output_path.empty()) {
                 checkpoint_params.dataset.output_path =
@@ -650,18 +706,20 @@ namespace lfs::app {
                     LFS_SOURCE_SITE_CURRENT());
             }
 
+            const auto effective_dataset_root =
+                io::resolve_dataset_root(checkpoint_params.dataset.data_path);
             const bool dataset_root_changed =
-                checkpoint_params.dataset.data_path != checkpoint_dataset_path;
+                effective_dataset_root != checkpoint_dataset_root;
             const bool images_folder_changed =
                 checkpoint_params.dataset.images != checkpoint_images_folder;
             if (dataset_root_changed) {
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_dataset_path, checkpoint_params.dataset.data_path);
+                    checkpoint_dataset_root, effective_dataset_root);
             }
             if (images_folder_changed) {
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_params.dataset.data_path / core::utf8_to_path(checkpoint_images_folder),
-                    checkpoint_params.dataset.data_path / core::utf8_to_path(checkpoint_params.dataset.images));
+                    effective_dataset_root / core::utf8_to_path(checkpoint_images_folder),
+                    effective_dataset_root / core::utf8_to_path(checkpoint_params.dataset.images));
             }
             if (dataset_root_changed || images_folder_changed) {
                 const auto missing_images = scene.revalidateCameraImagePresence();
@@ -723,8 +781,8 @@ namespace lfs::app {
                     }
                 }
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_params.dataset.data_path,
-                    checkpoint_params.dataset.data_path);
+                    effective_dataset_root,
+                    effective_dataset_root);
                 LOG_DEBUG("Bound {} sidecar masks to resumed project cameras", bound_mask_count);
             }
             if (hydration->checkpoint_header->iteration < 0) {

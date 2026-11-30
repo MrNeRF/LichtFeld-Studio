@@ -3441,6 +3441,13 @@ namespace lfs::vis {
                 continue;
             } else if (lfs::io::is_ssog_path(filepath)) {
                 splat_files.push_back(filepath);
+            } else if (ext == ".opf") {
+                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                    dataset_path = filepath;
+                } else {
+                    skipped_files.push_back(path_str);
+                    has_unrecognized_files = true;
+                }
             } else if (ext == ".json") {
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;

@@ -6,6 +6,7 @@
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "formats/opf.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/splat_path.hpp"
 #include "loader_service.hpp"
@@ -97,7 +98,12 @@ namespace lfs::io {
                     return true;
                 }
 
-                // Check for COLMAP dataset
+                if (!safe_is_directory(path) && ext == ".opf") {
+                    LOG_TRACE("OPF project file detected: {}", lfs::core::path_to_utf8(path));
+                    return true;
+                }
+
+                // Check for dataset directories
                 if (safe_is_directory(path)) {
                     auto colmap_paths = get_colmap_search_paths(path);
                     const std::vector<std::string> colmap_markers = {
@@ -114,6 +120,13 @@ namespace lfs::io {
                     if (safe_exists(path / "transforms.json") ||
                         safe_exists(path / "transforms_train.json")) {
                         LOG_TRACE("Blender/NeRF dataset detected: {}", lfs::core::path_to_utf8(path));
+                        return true;
+                    }
+
+                    // Check for OPF dataset
+                    if (const auto opf_lookup = find_opf_project_file(path);
+                        opf_lookup.found() || opf_lookup.ambiguous()) {
+                        LOG_TRACE("OPF dataset detected: {}", lfs::core::path_to_utf8(path));
                         return true;
                     }
                 }
@@ -156,6 +169,12 @@ namespace lfs::io {
             // JSON files might be datasets (transforms.json)
             if (ext == ".json") {
                 LOG_TRACE("JSON file detected, treating as potential dataset: {}", lfs::core::path_to_utf8(path));
+                return true;
+            }
+
+            // OPF project files (.opf) are datasets
+            if (ext == ".opf") {
+                LOG_TRACE("OPF project file detected as dataset: {}", lfs::core::path_to_utf8(path));
                 return true;
             }
 
@@ -217,6 +236,13 @@ namespace lfs::io {
             return true;
         }
 
+        // OPF project file
+        if (const auto opf_lookup = find_opf_project_file(path);
+            opf_lookup.found() || opf_lookup.ambiguous()) {
+            LOG_TRACE("OPF dataset detected at: {}", lfs::core::path_to_utf8(path));
+            return true;
+        }
+
         LOG_TRACE("No dataset markers found in directory: {}", lfs::core::path_to_utf8(path));
         return false;
     }
@@ -245,6 +271,9 @@ namespace lfs::io {
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
             if (ext == ".json") {
                 return DatasetType::Transforms;
+            }
+            if (ext == ".opf") {
+                return DatasetType::OPF;
             }
             // SOG files are not datasets
             if (ext == ".sog" || ext == ".ssog") {
@@ -283,7 +312,19 @@ namespace lfs::io {
             return DatasetType::Transforms;
         }
 
+        // Check for OPF project file
+        if (const auto opf_lookup = find_opf_project_file(path);
+            opf_lookup.found() || opf_lookup.ambiguous()) {
+            return DatasetType::OPF;
+        }
+
         return DatasetType::Unknown;
+    }
+
+    std::vector<std::pair<std::filesystem::path, std::string>>
+    collect_opf_embeddable_files(const std::filesystem::path& path,
+                                 const std::string& images_folder) {
+        return opf::collect_embeddable_files(path, images_folder);
     }
 
 } // namespace lfs::io
