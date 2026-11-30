@@ -1001,6 +1001,11 @@ namespace lfs::core {
         id_to_index_.clear();
         name_to_id_.clear();
         uuid_to_id_.clear();
+        {
+            std::lock_guard lock(camera_cache_mutex_);
+            cached_all_cameras_.reset();
+            cached_visible_cameras_.reset();
+        }
 
         cached_combined_.reset();
         cached_combined_includes_hidden_ = false;

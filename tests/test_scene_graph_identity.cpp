@@ -1386,3 +1386,23 @@ TEST(SceneCameraCache, ConcurrentReadersSurviveRenderInvalidation) {
     invalidator.join();
     EXPECT_EQ(mismatches.load(), 0);
 }
+
+TEST(SceneCameraCache, ClearReleasesTheCachedCameras) {
+    lfs::core::Scene scene;
+    const auto group = scene.addCameraGroup("Training", scene.addGroup("Cameras"), 1);
+    std::weak_ptr<lfs::core::Camera> watched;
+    {
+        auto camera = std::make_shared<lfs::core::Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            100.f, 110.f, 32.f, 24.f, Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE,
+            "image.png", std::filesystem::path{}, std::filesystem::path{}, 64, 48, 7);
+        watched = camera;
+        ASSERT_NE(scene.addCamera("camera", group, camera), lfs::core::NULL_NODE);
+    }
+    ASSERT_EQ(scene.getAllCameras().size(), 1u);
+    ASSERT_EQ(scene.getVisibleCameras().size(), 1u);
+    scene.clear();
+    EXPECT_TRUE(watched.expired()) << "the scene's camera lists keep a cleared camera alive";
+    EXPECT_TRUE(scene.getAllCameras().empty());
+    EXPECT_TRUE(scene.getVisibleCameras().empty());
+}
