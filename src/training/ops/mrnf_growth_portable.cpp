@@ -5,6 +5,7 @@
 // GpuKernelModule programs; see ops/mrnf_cuda.cpp for the reference behaviour.
 
 #include "core/assert.hpp"
+#include "core/crash_handler.hpp"
 #include "core/error.hpp"
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
@@ -15,6 +16,9 @@
 #include <cstddef>
 #include <format>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 
 namespace lfs::training {
     namespace {
@@ -50,22 +54,39 @@ namespace lfs::training {
             }
         };
 
+        // One loaded program per backend for the process, released before the backends shut down: every load
+        // compiles all entries and starts with an empty pipeline cache.
+        std::mutex g_programs_mutex;
+        std::map<core::GpuBackend, std::unique_ptr<GpuKernelModule>> g_programs;
+        const bool g_programs_release_hook_registered = [] {
+            core::register_gpu_pre_shutdown_hook([]() noexcept {
+                std::lock_guard lock(g_programs_mutex);
+                g_programs.clear();
+            });
+            return true;
+        }();
+
         void run(const char* function, const Tensor& anchor, const Parameters& p, const Tensors& tensors) {
             if (p.count == 0)
                 return;
             const auto backend = core::gpu_backend_of(anchor).value_or(core::default_gpu_backend());
             const core::GpuBackendScope scope(backend);
-            auto program = GpuKernelModule::load(mrnf_growth_program_entries(), backend);
-            if (!program)
-                throw lfs::Exception(std::move(program).error());
+            std::lock_guard lock(g_programs_mutex);
+            auto& program = g_programs[backend];
+            if (!program) {
+                auto loaded = GpuKernelModule::load(mrnf_growth_program_entries(), backend);
+                if (!loaded)
+                    throw lfs::Exception(std::move(loaded).error());
+                program = std::move(*loaded);
+            }
             std::array<GpuKernelModule::Binding, SlotCount> bindings;
             for (uint32_t s = 0; s < SlotCount; ++s)
                 bindings[s] = {s * 8, tensors.slots[s],
                                tensors.writes & (1u << s) ? GpuKernelModule::Access::ReadWrite : GpuKernelModule::Access::Read};
-            auto result = (*program)->dispatch({.function = function,
-                                                .arguments = {std::as_bytes(std::span(&p, 1)), bindings},
-                                                .groups = {GpuKernelModule::groups_for(p.count, 256), 1, 1},
-                                                .group = {256, 1, 1}});
+            auto result = program->dispatch({.function = function,
+                                             .arguments = {std::as_bytes(std::span(&p, 1)), bindings},
+                                             .groups = {GpuKernelModule::groups_for(p.count, 256), 1, 1},
+                                             .group = {256, 1, 1}});
             if (!result)
                 throw lfs::Exception(std::move(result).error());
         }
