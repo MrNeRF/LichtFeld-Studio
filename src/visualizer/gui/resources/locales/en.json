@@ -330,6 +330,7 @@
     "file.browse_projects": "Browse Projects…",
     "file.export_menu": "Export",
     "file.export_scene": "Scene…",
+    "file.export_collision": "Collision…",
     "file.open_gallery": "Open Gallery",
     "file.project_maintenance": "Project Maintenance",
     "view.split_view": "Split View",

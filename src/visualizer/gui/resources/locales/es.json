@@ -321,6 +321,7 @@
     "file.browse_projects": "Explorar proyectos…",
     "file.export_menu": "Exportar",
     "file.export_scene": "Escena…",
+    "file.export_collision": "Colisión…",
     "file.open_gallery": "Abrir galería",
     "file.project_maintenance": "Mantenimiento del proyecto",
     "view.split_view": "Vista dividida",

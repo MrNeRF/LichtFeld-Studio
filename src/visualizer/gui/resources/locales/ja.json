@@ -321,6 +321,7 @@
     "file.browse_projects": "プロジェクトを参照…",
     "file.export_menu": "エクスポート",
     "file.export_scene": "シーン…",
+    "file.export_collision": "衝突判定…",
     "file.open_gallery": "ギャラリーを開く",
     "file.project_maintenance": "プロジェクトのメンテナンス",
     "view.split_view": "分割表示",
