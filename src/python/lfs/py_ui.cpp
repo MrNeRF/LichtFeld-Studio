@@ -35,6 +35,7 @@
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "py_command.hpp"
+#include "py_error.hpp"
 #include "py_gizmo.hpp"
 #include "py_keymap.hpp"
 #include "py_params.hpp"
@@ -7097,9 +7098,9 @@ namespace lfs::python {
                 auto left_spec = parse_spec(left, "left");
                 auto right_spec = parse_spec(right, "right");
 
-                const auto result = invoke_on_viewer(
+                auto result = invoke_on_viewer(
                     [left_spec = std::move(left_spec), right_spec = std::move(right_spec), enter_mode]()
-                        -> std::expected<bool, std::string> {
+                        -> lfs::Result<bool> {
                         auto* rm = get_rendering_manager();
                         auto* sm = get_scene_manager();
                         if (!rm || !sm) {
@@ -7107,7 +7108,7 @@ namespace lfs::python {
                         }
                         const auto resolve_spec =
                             [sm](const NodeSpec& spec, const char* arg_name)
-                            -> std::expected<std::optional<core::NodeId>, std::string> {
+                            -> lfs::Result<std::optional<core::NodeId>> {
                             if (std::holds_alternative<std::monostate>(spec)) {
                                 return std::optional<core::NodeId>{std::nullopt};
                             }
@@ -7117,19 +7118,23 @@ namespace lfs::python {
                             const auto& name = std::get<std::string>(spec);
                             const auto* node = sm->getScene().getNode(name);
                             if (!node) {
-                                return std::unexpected(
-                                    std::format("Scene node '{}' not found for '{}'", name, arg_name));
+                                return lfs::make_error(lfs::ErrorInit{
+                                    .code = lfs::ErrorCode::InvalidArgument,
+                                    .domain = lfs::ErrorDomain::Python,
+                                    .detail = std::format("Scene node '{}' not found for '{}'", name, arg_name),
+                                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                                });
                             }
                             return std::optional<core::NodeId>{node->id};
                         };
 
                         const auto left_id = resolve_spec(left_spec, "left");
                         if (!left_id) {
-                            return std::unexpected(left_id.error());
+                            return left_id.error();
                         }
                         const auto right_id = resolve_spec(right_spec, "right");
                         if (!right_id) {
-                            return std::unexpected(right_id.error());
+                            return right_id.error();
                         }
                         if (!rm->setSplitViewNodes(*left_id, *right_id, enter_mode)) {
                             return false;
@@ -7137,11 +7142,8 @@ namespace lfs::python {
                         markProjectSessionChapterCommitted("VIEW");
                         return true;
                     },
-                    std::expected<bool, std::string>{false});
-                if (!result) {
-                    throw nb::value_error(result.error().c_str());
-                }
-                return *result;
+                    lfs::Result<bool>{false});
+                return lfs::python::unwrap(std::move(result));
             },
             nb::arg("left") = nb::none(),
             nb::arg("right") = nb::none(),
