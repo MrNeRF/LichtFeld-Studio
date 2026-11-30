@@ -6,6 +6,7 @@
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -1227,6 +1228,7 @@ namespace lfs::training {
         pose_refinement_.reset();
         calibration_correction_.reset();
         ppisp_exif_exposure_mean_.reset();
+        latest_evaluation_.reset();
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
@@ -2045,6 +2047,16 @@ namespace lfs::training {
             return {};
         }
 
+        // A day of a masked capture can have no masked photo; it trains unmasked, as it did in the run over all days.
+        if (params_.dataset.capture_day && scene_ &&
+            std::ranges::any_of(scene_->getAllCameras(), [&](const auto& cam) {
+                return cam && (cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha()));
+            })) {
+            LOG_INFO("No photo of {} has a mask; they train unmasked, as in the run over all days",
+                     format_capture_day(*params_.dataset.capture_day));
+            return {};
+        }
+
         const auto path_str = lfs::core::path_to_utf8(params_.dataset.data_path);
         if (opt.use_alpha_as_mask) {
             return std::unexpected(std::format(
@@ -2545,14 +2557,13 @@ namespace lfs::training {
         std::map<int, ExposureFit> fits;
         int64_t fitted_step = -1;
 
-        void build(const Trainer& trainer, const std::filesystem::path& root) {
+        void build(const Trainer& trainer) {
             model = trainer.ppisp_.get();
             model_frames = model->num_frames();
             training_exif.clear();
             fits.clear();
             fitted_step = -1;
             std::vector<HoldoutAppearanceFrame> frames;
-            std::unordered_map<std::filesystem::path, core::PhotoExif> photos;
             const auto add = [&](const auto& dataset, bool training) {
                 if (!dataset)
                     return;
@@ -2560,17 +2571,10 @@ namespace lfs::training {
                     if (training && (!model->is_known_frame(camera->uid()) ||
                                      model->camera_for_frame(camera->uid()) != camera->camera_id()))
                         continue;
-                    const auto name = camera->is_undistort_prepared() && core::is_view(camera->undistort_params())
-                                          ? core::photograph_image_name(camera->image_name())
-                                          : camera->image_name();
-                    const auto relative = core::utf8_to_path(name);
-                    const auto key = camera->image_path().empty() ? root / "images" / relative : camera->image_path();
-                    auto [it, inserted] = photos.try_emplace(key);
-                    if (inserted)
-                        it->second = core::photo_exif_for_training_image(camera->image_path(), root, relative);
-                    frames.push_back({camera.get(), training, it->second});
-                    if (training && it->second.complete_exposure)
-                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *it->second.exposure_ev});
+                    const auto exif = trainer.photograph_exif(*camera);
+                    frames.push_back({camera.get(), training, exif});
+                    if (training && exif.complete_exposure)
+                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *exif.exposure_ev});
                 }
             };
             add(trainer.train_dataset_, true);
@@ -2610,13 +2614,13 @@ namespace lfs::training {
         }
 
         std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
-            const Trainer& trainer, const core::Camera& camera, const std::filesystem::path& root, bool use_exif_exposure) {
+            const Trainer& trainer, const core::Camera& camera, bool use_exif_exposure) {
             std::lock_guard lock(mutex);
             if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
-                build(trainer, root);
+                build(trainer);
             auto selection = index->lookup(camera.uid());
             if (selection && (!model->is_known_frame(selection->left_uid) || !model->is_known_frame(selection->right_uid))) {
-                build(trainer, root);
+                build(trainer);
                 selection = index->lookup(camera.uid());
             }
             float delta = 0.0f;
@@ -3400,6 +3404,46 @@ namespace lfs::training {
         ++heatmap->published_generation;
     }
 
+    lfs::core::PhotoExif Trainer::photograph_exif(const lfs::core::Camera& camera) const {
+        if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
+            return found->second;
+        return read_photograph_exif(camera, params_.dataset.data_path);
+    }
+
+    std::vector<CaptureSession> Trainer::capture_sessions() const {
+        const auto heatmap = getCameraLossHeatmap();
+        std::vector<float> latest_loss;
+        if (heatmap && heatmap->latest_loss_gpu.is_valid())
+            latest_loss = heatmap->latest_loss_gpu.cpu().to_vector();
+        std::vector<SessionImage> images;
+        const auto add = [&](const std::shared_ptr<CameraDataset>& dataset, const bool training) {
+            if (!dataset)
+                return;
+            for (const auto& camera : dataset->get_cameras()) {
+                const auto day = capture_day(photograph_exif(*camera));
+                if (!day)
+                    continue;
+                std::optional<float> loss;
+                if (training && heatmap) {
+                    const auto slot = heatmap->uid_to_slot.find(camera->uid());
+                    if (slot != heatmap->uid_to_slot.end() && latest_loss[slot->second] >= 0.0f)
+                        loss = latest_loss[slot->second];
+                }
+                images.push_back({*day, training, loss});
+            }
+        };
+        add(train_dataset_, true);
+        if (params_.optimization.holds_out_eval_images())
+            add(val_dataset_, false);
+        return rank_capture_sessions(images);
+    }
+
+    lfs::Status Trainer::write_capture_sessions_report() const {
+        if (params_.dataset.output_path.empty())
+            return {};
+        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
+    }
+
     void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
         const auto heatmap = getCameraLossHeatmap();
         if (!heatmap) {
@@ -3472,6 +3516,33 @@ namespace lfs::training {
         }
     }
 
+    namespace {
+        lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
+            if (params.optimization.colors_only)
+                params.optimization.freeze_all_but_colors();
+            return params;
+        }
+
+        // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
+        std::expected<void, std::string> keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                                          const std::unordered_map<int, lfs::core::PhotoExif>& exif,
+                                                          const std::chrono::local_days day) {
+            const size_t photos = cameras.size();
+            std::erase_if(cameras, [&](const auto& camera) {
+                const auto found = exif.find(camera->photograph_uid());
+                return found == exif.end() || capture_day(found->second) != day;
+            });
+            if (cameras.empty())
+                return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
+                                                   photos, format_capture_day(day)));
+            LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
+                     format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
+                         return camera->split() == lfs::core::CameraSplit::Eval;
+                     }));
+            return {};
+        }
+    } // namespace
+
     std::expected<void, std::string> Trainer::initialize(const lfs::core::param::TrainingParameters& params) {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
@@ -3504,7 +3575,10 @@ namespace lfs::training {
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
         try {
-            params_ = params;
+            params_ = with_colors_only(params);
+            if (params_.optimization.colors_only)
+                LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
+                         params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
 
             // Wire CLI instruments (replaces former env flags).
@@ -3579,6 +3653,19 @@ namespace lfs::training {
                 if (params.optimization.enable_eval && params.optimization.eval_all) {
                     for (const auto& camera : source_cameras)
                         camera->set_split(lfs::core::CameraSplit::Train);
+                }
+
+                photograph_exif_.clear();
+                const auto exif_start = std::chrono::steady_clock::now();
+                auto exif = read_photograph_exif(source_cameras, params.dataset.data_path);
+                for (size_t i = 0; i < source_cameras.size(); ++i)
+                    photograph_exif_.emplace(source_cameras[i]->photograph_uid(), std::move(exif[i]));
+                LOG_DEBUG("Read the EXIF of {} photographs in {:.1f} ms", photograph_exif_.size(),
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exif_start).count());
+
+                if (params.dataset.capture_day) {
+                    if (auto kept = keep_capture_day(source_cameras, photograph_exif_, *params.dataset.capture_day); !kept)
+                        return std::unexpected(std::move(kept).error());
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
@@ -4422,12 +4509,12 @@ namespace lfs::training {
             return;
         }
 
-        auto accepted = params;
+        auto accepted = with_colors_only(params);
         bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (is_running_.load(std::memory_order_acquire)) {
-                pending_params_ = params;
+                pending_params_ = accepted;
                 return;
             }
             preserve_active_popspa_parameters(accepted);
@@ -9595,6 +9682,8 @@ namespace lfs::training {
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
                             bilateral_grid_->log_eval_diagnostics();
                         }
+                        if (!metrics.cancelled)
+                            latest_evaluation_ = std::move(metrics);
                         // B2: retain only the current active shape after evaluation.
                         photometric_loss_.arena().shrink_to_required();
                     }
@@ -9927,6 +10016,7 @@ namespace lfs::training {
         LOG_INFO("{}", metrics.to_string());
         for (const auto& line : metrics.mask_set_summaries())
             LOG_INFO("{}", line);
+        latest_evaluation_ = std::move(metrics);
         photometric_loss_.arena().shrink_to_required();
     }
 
@@ -9992,6 +10082,21 @@ namespace lfs::training {
 
         if (const auto warning = params_.mrnf_iteration_warning())
             LOG_WARN("{}", *warning);
+
+        // Session colors park a finished run's moments on the host, and a failed return leaves them there.
+        if (auto& optimizer = strategy_->get_optimizer(); optimizer.moments_on_host()) {
+            try {
+                optimizer.move_moments_to(lfs::core::Device::CUDA);
+            } catch (const std::exception& e) {
+                return lfs::Status::failure(attach_train_stamp(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "The optimizer's moments are on the host and could not return to the device.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                })));
+            }
+        }
 
         // An existing --save-project-at-iter file fails the run before it trains.
         if (saves_standalone_projects()) {
@@ -10881,6 +10986,8 @@ namespace lfs::training {
                                  lfs::format_for_developer(written.error()));
                 }
             }
+            if (auto written = write_capture_sessions_report(); !written)
+                LOG_WARN("Capture sessions not written: {}", lfs::format_for_developer(written.error()));
             if (progress_ && strategy_) {
                 progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
                                                terminal_iteration, user_stopped);
@@ -11240,7 +11347,7 @@ namespace lfs::training {
             std::optional<HoldoutAppearanceCache> temporary;
             if (!cache)
                 cache = &temporary.emplace();
-            const auto [selection, delta] = cache->select(*this, cam, params.dataset.data_path, params.optimization.ppisp_exposure_from_exif);
+            const auto [selection, delta] = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
             if (selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
                 return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,

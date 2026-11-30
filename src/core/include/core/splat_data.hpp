@@ -235,6 +235,9 @@ namespace lfs::core {
         // synchronously because they do not participate in CUDA transfers.
         [[nodiscard]] SplatData clone_async(cudaStream_t stream) const;
 
+        // clone() onto another device.
+        [[nodiscard]] SplatData to(Device device) const;
+
         // ========== Computed getters ==========
         Tensor get_means() const;
         Tensor get_opacity() const;  // Returns sigmoid(opacity_raw)
@@ -519,6 +522,9 @@ namespace lfs::core {
         std::unique_ptr<SplatLodTree> lod_tree;
 
     private:
+        template <typename CopyTensor>
+        [[nodiscard]] SplatData copy_with(const CopyTensor& copy_tensor) const;
+
         int _active_sh_degree = 0;
         int _max_sh_degree = 0;
         float _scene_scale = 0.f;

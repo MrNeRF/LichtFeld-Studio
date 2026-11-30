@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -562,6 +563,10 @@ namespace lfs::training {
         for (const auto type : all_param_types()) {
             auto& param = get_param(type);
             const auto name = param_name(type);
+            if (is_fixed(type)) {
+                states_.erase(name);
+                continue;
+            }
             auto& state = states_[name];
 
             if (!param.is_valid()) {
@@ -790,6 +795,11 @@ namespace lfs::training {
             }
         }
 
+        if (is_fixed(type)) {
+            state.capacity = std::max(initial_cap, logical_size);
+            state.size = logical_size;
+            return;
+        }
         const size_t prim_capacity = (type == ParamType::ShN)
                                          ? std::max(static_cast<size_t>(splat_data_.size()), config_.initial_capacity)
                                          : std::max(initial_cap, param_size);
@@ -1258,7 +1268,7 @@ namespace lfs::training {
             return out;
         };
 
-        fused.means = prepare_param(ParamType::Means, 3, true);
+        fused.means = prepare_param(ParamType::Means, 3, !is_fixed(ParamType::Means));
         fused.sh0 = prepare_param(ParamType::Sh0, 3, true);
         // shN is laid out in swizzled float4 order (vksplat shAt). The fused-backward kernel
         // indexes it via shAt(p, k) float4-slot reads/writes, not via
@@ -1284,14 +1294,14 @@ namespace lfs::training {
             fused.shN.sh_value_bounds = nullptr;
             fused.shN.sh_value_n_cells = 0;
         }
-        fused.scaling = prepare_param(ParamType::Scaling, 3, true);
+        fused.scaling = prepare_param(ParamType::Scaling, 3, !is_fixed(ParamType::Scaling));
         refresh_screen_share_buffer();
         fused.scaling.screen_share_max = screen_share_max_;
         fused.scaling.screen_share_n = screen_share_n_;
         fused.scaling.screen_share_limit = screen_share_limit_;
         fused.scaling.screen_share_penalty = screen_share_penalty_;
-        fused.rotation = prepare_param(ParamType::Rotation, 4, true);
-        fused.opacity = prepare_param(ParamType::Opacity, 1, true);
+        fused.rotation = prepare_param(ParamType::Rotation, 4, !is_fixed(ParamType::Rotation));
+        fused.opacity = prepare_param(ParamType::Opacity, 1, !is_fixed(ParamType::Opacity));
         fused.per_splat_mean_step = per_splat_mean_step_;
         fused.mean_step_median_extent = mean_step_median_extent_;
         fused.mean_step_far_mask = mean_step_far_mask_;
@@ -2190,6 +2200,44 @@ namespace lfs::training {
         // v3: per-state joint_bits marker; joint packs (exp_avg + joint_bounds), legacy keeps v2 tensors.
         constexpr uint32_t ADAM_STATE_VERSION = 3;
     } // namespace
+
+    namespace {
+        std::atomic<int64_t> moment_moves_fail_after{-1};
+        std::atomic<lfs::core::Device> moment_moves_fail_to{lfs::core::Device::CPU};
+    } // namespace
+
+    void AdamOptimizer::fail_moment_moves_for_testing(const lfs::core::Device to,
+                                                      const std::optional<size_t> after_moments) {
+        moment_moves_fail_to.store(to);
+        moment_moves_fail_after.store(after_moments ? static_cast<int64_t>(*after_moments) : -1);
+    }
+
+    bool AdamOptimizer::moments_on_host() const noexcept {
+        for (const auto& [_, state] : states_)
+            for (const auto* moments : {&state.exp_avg, &state.joint_bounds})
+                if (moments->is_valid() && moments->device() == lfs::core::Device::CPU)
+                    return true;
+        return false;
+    }
+
+    size_t AdamOptimizer::move_moments_to(const lfs::core::Device device) {
+        const int64_t fail_after = device == moment_moves_fail_to.load() ? moment_moves_fail_after.load() : -1;
+        size_t bytes = 0;
+        int64_t moved = 0;
+        for (auto& [_, state] : states_) {
+            state.grad = {};
+            for (auto* moments : {&state.exp_avg, &state.joint_bounds}) {
+                if (!moments->is_valid() || moments->device() == device)
+                    continue;
+                if (moved == fail_after)
+                    throw std::bad_alloc();
+                *moments = moments->to(device);
+                bytes += moments->bytes();
+                ++moved;
+            }
+        }
+        return bytes;
+    }
 
     void AdamOptimizer::serialize(std::ostream& os) const {
         os.write(reinterpret_cast<const char*>(&ADAM_STATE_MAGIC), sizeof(ADAM_STATE_MAGIC));

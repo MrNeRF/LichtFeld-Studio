@@ -1066,6 +1066,8 @@ set(TEST_FILES
     test_ppisp_cuda_vs_torch.cpp
     test_ppisp_banded_region.cpp
     test_ppisp_exposure_seed.cpp
+    test_capture_sessions.cpp
+    test_session_colors.cpp
     test_metrics_evaluator_appearance.cpp
     test_export_env_composite.cpp
     test_image_io.cpp

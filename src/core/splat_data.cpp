@@ -902,14 +902,14 @@ namespace lfs::core {
         return {};
     }
 
-    SplatData SplatData::clone() const {
-        // Tensor::clone() copies neither the name nor the row capacity.
-        const auto cloned = [](const Tensor& src, const char* name = nullptr) {
+    template <typename CopyTensor>
+    SplatData SplatData::copy_with(const CopyTensor& copy_tensor) const {
+        // Tensor copies carry neither the name nor the row capacity.
+        const auto copied = [&](const Tensor& src, const char* name) {
             if (!src.is_valid())
                 return Tensor{};
-            Tensor t = src.clone();
-            if (name)
-                t.set_name(name);
+            Tensor t = copy_tensor(src);
+            t.set_name(name);
             return t;
         };
 
@@ -917,16 +917,16 @@ namespace lfs::core {
         copy._max_sh_degree = _max_sh_degree;
         copy._active_sh_degree = _active_sh_degree;
         copy._scene_scale = _scene_scale;
-        copy._means = cloned(_means, "splat.positions");
-        copy._sh0 = cloned(_sh0, "splat.sh0");
-        copy._shN = cloned(_shN, "splat.shN");
-        copy._shN_value_bounds = cloned(_shN_value_bounds, "splat.shN_value_bounds");
-        copy._scaling = cloned(_scaling, "splat.scaling");
-        copy._rotation = cloned(_rotation, "splat.rotation");
-        copy._opacity = cloned(_opacity, "splat.opacity");
-        copy._densification_info = cloned(_densification_info, "splat.densification_info");
-        copy._max_screen_share = cloned(_max_screen_share, "splat.max_screen_share");
-        copy._deleted = cloned(_deleted, "splat.deleted_mask");
+        copy._means = copied(_means, "splat.positions");
+        copy._sh0 = copied(_sh0, "splat.sh0");
+        copy._shN = copied(_shN, "splat.shN");
+        copy._shN_value_bounds = copied(_shN_value_bounds, "splat.shN_value_bounds");
+        copy._scaling = copied(_scaling, "splat.scaling");
+        copy._rotation = copied(_rotation, "splat.rotation");
+        copy._opacity = copied(_opacity, "splat.opacity");
+        copy._densification_info = copied(_densification_info, "splat.densification_info");
+        copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
+        copy._deleted = copied(_deleted, "splat.deleted_mask");
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         // q16 degree validation requires shN row capacity >= its reserved row count.
@@ -935,6 +935,14 @@ namespace lfs::core {
             copy._shN.reserve(copy._shN.shape()[0]);
         }
         return copy;
+    }
+
+    SplatData SplatData::clone() const {
+        return copy_with([](const Tensor& src) { return src.clone(); });
+    }
+
+    SplatData SplatData::to(const Device device) const {
+        return copy_with([device](const Tensor& src) { return src.device() == device ? src.clone() : src.to(device); });
     }
 
     SplatData SplatData::clone_async(const cudaStream_t stream) const {

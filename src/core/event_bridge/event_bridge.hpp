@@ -52,6 +52,19 @@ namespace lfs::event {
         std::atomic<HandlerId> next_id_{1};
     };
 
+    // While one lives on a thread, nothing that thread emits, notifies or drains reaches the application: no events,
+    // control hooks, training snapshot or queued commands. A run the application did not start, like a session colors
+    // child, holds one, so it cannot reach plugins, MCP or commands meant for the main run.
+    class LFS_BRIDGE_API DetachedScope {
+    public:
+        DetachedScope();
+        ~DetachedScope();
+        DetachedScope(const DetachedScope&) = delete;
+        DetachedScope& operator=(const DetachedScope&) = delete;
+
+        [[nodiscard]] static bool active();
+    };
+
     template <typename E>
     HandlerId when(std::function<void(const E&)> handler) {
         return EventBridge::instance().subscribe(

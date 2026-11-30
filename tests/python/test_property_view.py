@@ -540,6 +540,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training.save.keep_all_checkpoints",
         "training.tooltip.keep_all_checkpoints",
     ),
+    "session_colors": (
+        "training.save.session_colors",
+        "training.tooltip.session_colors",
+    ),
     "use_exposure_correction": (
         "training_params.exposure_correction",
         "training.tooltip.exposure_correction",
@@ -737,13 +741,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 86
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 86
+    assert len(property_view.MIGRATED_PROP_IDS) == 87
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 87
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 118
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 119
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 

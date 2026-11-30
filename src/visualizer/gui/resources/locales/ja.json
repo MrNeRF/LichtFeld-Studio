@@ -3315,6 +3315,7 @@
   },
   "toast": {
     "camera_training_next_run": "カメラの変更は次の学習から適用されます。現在の学習ではこれまでの画像が使われます。",
+    "session_colors_day": "撮影日ごとの色: {} 日目 / {} 日 ({})",
     "trainer_not_restored": {
       "title": "トレーナーを復元できませんでした",
       "message": "プロジェクトモデルは表示できますが、学習を再開できませんでした。データセットのパスとログを確認してください。"
@@ -4033,6 +4034,8 @@
   },
   "training.save.keep_all_checkpoints": "Keep all checkpoints",
   "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.session_colors": "撮影日ごとの色",
+  "training.tooltip.session_colors": "写真が2日以上の撮影日にわたる場合、学習後にジオメトリを固定したまま各撮影日の写真だけでその日の色を再学習します。その日の保留写真でメインモデルを信頼度97.5%で上回った日だけを、エクスポートの横に sessions/YYYY-MM-DD.ply として書き出します。それ以外の日と保留写真が2枚未満の日はメインモデルのままです。1日につき学習用写真1枚あたり19ステップかかります。",
   "editor.diagnostic": "診断",
   "editor.loaded": "読み込み完了: {}",
   "editor.python": "Python",

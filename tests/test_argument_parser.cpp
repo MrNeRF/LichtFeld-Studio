@@ -3456,3 +3456,18 @@ TEST(ArgumentParserTest, CalibrationCorrectionIsOnByDefaultAndTurnsOff) {
     EXPECT_FALSE(mode->params->optimization.calibration_correction);
     EXPECT_TRUE(mode->params->overrides.has_optimization_key("calibration_correction"));
 }
+
+TEST(ArgumentParserTest, SessionColorsIsOffByDefaultAndTurnsOn) {
+    const auto data = make_test_path("session_colors_args");
+    const char* plain[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str()};
+    auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(plain)), plain);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_FALSE((*parsed)->optimization.session_colors);
+    EXPECT_FALSE((*parsed)->overrides.has_optimization_key("session_colors"));
+
+    const char* on[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str(), "--session-colors"};
+    parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(on)), on);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->optimization.session_colors);
+    EXPECT_TRUE((*parsed)->overrides.has_optimization_key("session_colors"));
+}

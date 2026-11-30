@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime_api.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -45,6 +46,9 @@ namespace lfs::training {
         // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
         // the first step. A property of the strategy, not stored in checkpoints.
         bool sh_warmup = true;
+
+        // Colors-only runs: positions, scales, rotations and opacities hold no moments and take no step.
+        bool fixed_geometry = false;
     };
 
     struct AdamParamState {
@@ -238,6 +242,13 @@ namespace lfs::training {
         void deserialize(std::istream& is);
         void adopt_checkpoint_state(AdamOptimizer& loaded) noexcept;
         void reserve_capacity(size_t capacity);
+        // A finished run keeps its moments for a later project save, but nothing reads them on the device until
+        // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
+        // bytes moved. A failure part way leaves each moment whole on one device or the other.
+        size_t move_moments_to(lfs::core::Device device);
+        [[nodiscard]] bool moments_on_host() const noexcept;
+        // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
+        static void fail_moment_moves_for_testing(lfs::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
@@ -250,6 +261,9 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
+        [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
+            return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
+        }
         static void note_slow_path_grow(const char* site, const std::string& name);
         AdamConfig config_;
         lfs::core::SplatData& splat_data_;

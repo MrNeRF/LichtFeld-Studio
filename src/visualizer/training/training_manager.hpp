@@ -272,6 +272,8 @@ namespace lfs::vis {
         // Training initialization and execution thread functions
         void trainingInitializationThreadFunc(std::stop_token stop_token);
         void trainingThreadFunc(std::stop_token stop_token);
+        // After a completed run, on the training thread, with the viewer keeping the main splat.
+        [[nodiscard]] lfs::Status refitSessionColors(std::stop_token stop_token);
         [[nodiscard]] lfs::Result<void>
         initializeTrainingOnWorker(std::stop_token stop_token);
         void runOnSceneOwnerThread(std::function<void()> run, std::function<void()> cancel);

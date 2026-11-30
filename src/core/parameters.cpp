@@ -647,6 +647,23 @@ namespace lfs::core {
             scale_steps(steps_scaler);
         }
 
+        void OptimizationParameters::freeze_all_but_colors() {
+            enable_sparsity = false;
+            means_lr = means_lr_end = 0.0f;
+            scaling_lr = scaling_lr_end = 0.0f;
+            rotation_lr = 0.0f;
+            opacity_lr = 0.0f;
+            start_refine = stop_refine = grow_until_iter = 0;
+            reset_every = iterations + 1;
+            opacity_decay = scale_decay = 0.0f;
+            opacity_reg = scale_reg = 0.0f;
+            const auto share = [this](const double fraction) {
+                return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
+            };
+            ppisp_warmup_steps = share(1.0 / 3.0);
+            exposure_correction_grid_start_iter = share(2.0 / 3.0);
+        }
+
         void OptimizationParameters::remove_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;

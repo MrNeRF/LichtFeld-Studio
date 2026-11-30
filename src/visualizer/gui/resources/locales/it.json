@@ -3328,6 +3328,7 @@
   },
   "toast": {
     "camera_training_next_run": "Le modifiche alle camere si applicheranno al prossimo addestramento. Quello in corso continuerà a usare le immagini attuali.",
+    "session_colors_day": "Colori per giorno: giorno {} di {} ({})",
     "trainer_not_restored": {
       "title": "Trainer non ripristinato",
       "message": "Il modello del progetto è disponibile per la visualizzazione, ma non è stato possibile riprendere l'addestramento. Controlla il percorso del dataset e i log."
@@ -4033,6 +4034,8 @@
   },
   "training.save.keep_all_checkpoints": "Keep all checkpoints",
   "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.session_colors": "Colori per giorno",
+  "training.tooltip.session_colors": "Se le foto coprono due o più giorni di ripresa, dopo l'addestramento i colori di ogni giorno vengono riaddestrati sulle foto di quel giorno con la geometria fissa. Un giorno i cui colori superano il modello principale sulle proprie foto tenute da parte con una confidenza del 97,5 % viene salvato come sessions/YYYY-MM-DD.ply accanto all'esportazione; gli altri giorni, e i giorni con meno di due foto tenute da parte, restano sul modello principale. Ogni giorno costa 19 passi per foto di addestramento.",
   "editor.diagnostic": "Diagnostica",
   "editor.loaded": "Caricato: {}",
   "editor.python": "Python",

@@ -67,6 +67,8 @@ namespace lfs::training {
     }
 
     void ControlBoundary::notify(ControlHook hook, const HookContext& ctx) {
+        if (lfs::event::DetachedScope::active())
+            return;
         // One lock, and no copy of a callback outside the queue: an unregister cannot slip in
         // between, and no callback, which may own a Python object, is dropped on the thread
         // that raised the hook, such as a project writer.
@@ -83,6 +85,8 @@ namespace lfs::training {
     }
 
     void ControlBoundary::drain_callbacks() {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<PendingCallback> local;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -102,6 +106,8 @@ namespace lfs::training {
     }
 
     void ControlBoundary::drain_callbacks(const std::initializer_list<ControlHook> hooks) {
+        if (lfs::event::DetachedScope::active())
+            return;
         std::vector<PendingCallback> due;
         {
             std::lock_guard<std::mutex> lock(mutex_);
