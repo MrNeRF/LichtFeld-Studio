@@ -21,6 +21,7 @@
 #include "gui/gallery_scene_publication.hpp"
 #include "io/loader.hpp"
 #include "io/video/video_export_options.hpp"
+#include "preprocessing/preprocess.hpp"
 #include "scene/external_preview.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "visualizer/apriltag_calibration.hpp"
@@ -39,6 +40,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +67,24 @@ namespace lfs::vis {
 
             void shutdown();
             AssistedMasking& assistedMasking() { return *assisted_masking_; }
+            enum class ModelCacheAction { Download,
+                                          Verify,
+                                          Remove };
+            struct ModelCacheEntry {
+                preprocessing::ModelDescriptor descriptor;
+                preprocessing::ModelCacheState cache;
+                std::string status, message, error, error_code;
+                bool running = false, canceling = false, show_progress = false;
+                float progress = 0;
+                bool can_download = false, can_verify = false, can_remove = false;
+            };
+            [[nodiscard]] std::vector<ModelCacheEntry> modelCacheEntries() const;
+            [[nodiscard]] std::string_view modelCacheActionName() const;
+            bool startModelCache(preprocessing::CachedModel model, ModelCacheAction action);
+            void cancelModelCache(uint64_t expected_job = 0);
+            [[nodiscard]] std::optional<JobSnapshot> modelCacheJob() const { return jobs_.peek(model_cache_job_); }
+            [[nodiscard]] preprocessing::CachedModel modelCacheModel() const { return model_cache_model_; }
+            [[nodiscard]] ModelCacheAction modelCacheAction() const { return model_cache_action_; }
             bool uploadExternalPreview(std::shared_ptr<ExternalPreviewUpdate> update);
             void cancelExternalPreviewUpload();
             void removeExternalPreview(const core::Uuid& uuid);
@@ -274,6 +294,7 @@ namespace lfs::vis {
                 EveryN,
                 Distinct,
                 CropBoxVisibility,
+                Blurry,
             };
             struct CameraSelectionOptions {
                 CameraSelectionOperation operation = CameraSelectionOperation::Random;
@@ -281,6 +302,7 @@ namespace lfs::vis {
                 int every_n = 2;
                 float overlap = 65.0F;
                 float coverage = 40.0F;
+                double sharpness_threshold = 10.0;
                 core::NodeId camera_group_id = core::NULL_NODE;
                 core::NodeId cropbox_id = core::NULL_NODE;
             };
@@ -415,6 +437,10 @@ namespace lfs::vis {
             AprilTagScanState apriltag_state_;
 
             JobRegistry& jobs_;
+            JobHandle model_cache_job_;
+            preprocessing::CachedModel model_cache_model_ = preprocessing::CachedModel::Sam2;
+            ModelCacheAction model_cache_action_ = ModelCacheAction::Download;
+            std::optional<std::jthread> model_cache_thread_;
             std::unique_ptr<AssistedMasking> assisted_masking_;
             JobHandle collision_job_;
             std::future<void> collision_worker_;
@@ -509,6 +535,9 @@ namespace lfs::vis {
                 };
                 struct CameraSnapshot {
                     core::Uuid uuid;
+                    std::filesystem::path image_path;
+                    bool has_image = true;
+                    bool training_enabled = false;
                     glm::vec3 center{0.0f};
                     glm::vec3 forward{0.0f, 0.0f, 1.0f};
                     float fov = 0.0f;
@@ -522,6 +551,19 @@ namespace lfs::vis {
                     glm::mat4 world_to_camera{1.0f};
                     bool pose_valid = false;
                 };
+                struct SharpnessStamp {
+                    std::uintmax_t size;
+                    std::filesystem::file_time_type modified;
+                    bool operator==(const SharpnessStamp&) const = default;
+                };
+                struct SharpnessEntry {
+                    std::filesystem::path image_path;
+                    SharpnessStamp stamp;
+                    double score;
+                };
+                // Accessed by one selection worker at a time, and reset at job start after join.
+                std::unordered_map<core::Uuid, SharpnessEntry> sharpness_scores;
+                uint64_t sharpness_epoch = 0;
                 JobHandle job;
                 std::atomic<Completion> completion{Completion::Idle};
                 mutable std::mutex mutex;
@@ -536,6 +578,7 @@ namespace lfs::vis {
                 glm::vec3 cropbox_min{0.0F};
                 glm::vec3 cropbox_max{0.0F};
                 bool has_cropbox = false;
+                bool select_nodes = false;
                 std::vector<size_t> selected_indices;
                 std::optional<std::jthread> thread;
             };

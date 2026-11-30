@@ -16,6 +16,7 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
+#include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
 #include <algorithm>
 #include <atomic>
@@ -323,6 +324,41 @@ namespace lfs::training {
         }
     }
 
+    void AdamOptimizer::set_ray_depth(lfs::core::Tensor state, const float lr) {
+        if (!state.is_valid() || state.numel() == 0 || !(lr > 0.0f)) {
+            ray_depth_state_ = {};
+            ray_depth_lr_ = 0.0f;
+            return;
+        }
+        LFS_ASSERT_MSG(state.device() == lfs::core::Device::CUDA &&
+                           state.dtype() == lfs::core::DataType::Float32 && state.ndim() == 2 &&
+                           state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride) &&
+                           state.is_contiguous(),
+                       "AdamOptimizer ray-depth state must be contiguous CUDA float32 [N, 6]");
+        ray_depth_state_ = std::move(state);
+        ray_depth_lr_ = lr;
+    }
+
+    void AdamOptimizer::set_ray_depth_view(const float* camera_position, const float far_limit) noexcept {
+        ray_depth_camera_ = camera_position;
+        ray_depth_far_limit_ = far_limit;
+    }
+
+    bool AdamOptimizer::ray_depth_bound() {
+        if (!ray_depth_state_.is_valid())
+            return false;
+        const auto& means = splat_data_.means();
+        const size_t n = means.is_valid() && means.ndim() > 0 ? means.shape()[0] : 0;
+        if (ray_depth_state_.shape()[0] != n) {
+            LOG_WARN("AdamOptimizer: ray-depth rows ({}) do not match the splats ({}); "
+                     "skipping the coordinate until the strategy republishes them",
+                     ray_depth_state_.shape()[0], n);
+            set_ray_depth({}, 0.0f);
+            return false;
+        }
+        return n > 0;
+    }
+
     void AdamOptimizer::set_screen_share_cap(const float* max_share, const int n,
                                              const float limit, const float penalty) {
         screen_share_max_ = max_share;
@@ -348,6 +384,8 @@ namespace lfs::training {
         LFS_TRACE("kernel.adam.step");
         validate_mean_step_far_mask();
         refresh_screen_share_buffer();
+        const float* const ray_depth_camera = std::exchange(ray_depth_camera_, nullptr);
+        const bool ray_depth_skipped = std::exchange(ray_depth_skip_, false);
         if (fused_step_iteration_ == iteration) {
             last_step_zeroed_gradients_ = true;
             return;
@@ -445,6 +483,44 @@ namespace lfs::training {
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
+            fast_lfs::optimizer::RayDepthStepArgs ray_depth;
+            bool ray_depth_proposed = false;
+            const auto* means_state = get_state(ParamType::Means);
+            if (ray_depth_camera != nullptr && !ray_depth_skipped && ray_depth_bound() && means_state != nullptr &&
+                means_state->grad.is_valid() && means_state->grad.numel() > 0) {
+                auto& rotations = splat_data_.rotation_raw();
+                const auto n = ray_depth_state_.shape()[0];
+                // One float per row between the two halves: the proposed dt.
+                if (!ray_depth_scratch_.is_valid() || ray_depth_scratch_.numel() != n)
+                    ray_depth_scratch_ = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
+                ray_depth_state_.sync_to_stream(batch_stream);
+                rotations.sync_to_stream(batch_stream);
+                ray_depth_scratch_.sync_to_stream(batch_stream);
+                ray_depth.state = ray_depth_state_.ptr<float>();
+                ray_depth.means = splat_data_.means().ptr<float>();
+                ray_depth.log_scales = splat_data_.scaling_raw().ptr<float>();
+                ray_depth.rotations = rotations.ptr<float>();
+                ray_depth.means_grad = means_state->grad.ptr<float>();
+                ray_depth.camera = ray_depth_camera;
+                ray_depth.far_limit = ray_depth_far_limit_;
+                ray_depth.proposals = ray_depth_scratch_.ptr<float>();
+                ray_depth.n = static_cast<int>(n);
+                ray_depth.lr = ray_depth_lr_;
+                ray_depth.mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
+                ray_depth.frozen_mask = frozen_mask_ptr();
+                ray_depth.frozen_mask_size = frozen_mask_size();
+                ray_depth.frozen_lr_scale = frozen_lr_scale_;
+                ray_depth.crop_damping_mask = crop_damping_mask_ptr();
+                ray_depth.crop_damping_mask_size = crop_damping_mask_size();
+                ray_depth.cropbox_lr_scale = cropbox_lr_scale_;
+                if (per_splat_mean_step_) {
+                    ray_depth.mean_step_far_mask = mean_step_far_mask_;
+                    ray_depth.mean_step_far_mask_n = mean_step_far_mask_n_;
+                    ray_depth.mean_step_median_extent = mean_step_median_extent_;
+                }
+                fast_lfs::optimizer::ray_depth_propose(ray_depth, batch_stream);
+                ray_depth_proposed = true;
+            }
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
                 frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
@@ -456,6 +532,8 @@ namespace lfs::training {
                 batch_mean_step_scale_raw, batch_mean_step_scale_n,
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                 screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_);
+            if (ray_depth_proposed)
+                fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
         step_param(ParamType::ShN, iteration, apply_sh_warmup);
     }
@@ -779,7 +857,8 @@ namespace lfs::training {
             return;
         }
         if (type == ParamType::ShN &&
-            ((apply_sh_warmup && iteration <= SH_WARMUP_ITERATIONS) || splat_data_.active_sh_coeffs_rest() == 0)) {
+            ((apply_sh_warmup && config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS) ||
+             splat_data_.active_sh_coeffs_rest() == 0)) {
             return;
         }
 
@@ -946,6 +1025,64 @@ namespace lfs::training {
             "(joint (u,log_s) is the only Adam codec)");
     }
 
+    std::uint16_t* AdamOptimizer::ensure_lazy_step_buffer(
+        lfs::core::Tensor& buf,
+        const size_t n_live,
+        const std::uint32_t init_committed_step,
+        const cudaStream_t stream) {
+        if (n_live == 0)
+            return nullptr;
+        const size_t cap = std::max({lazy_reserved_capacity_, n_live, splat_data_.means().capacity()});
+        const std::uint16_t init_step = encode_lazy_step_host(init_committed_step);
+        if (!buf.is_valid() || buf.ndim() != 2 ||
+            buf.shape()[1] != 2 || buf.dtype() != lfs::core::DataType::UInt8 ||
+            buf.shape()[0] > n_live || buf.capacity() < n_live) {
+            auto fresh = lfs::core::Tensor::zeros_direct(
+                lfs::core::TensorShape({n_live, size_t{2}}), cap,
+                lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+            const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
+            size_t copied = 0;
+            if (buf.is_valid() && buf.ndim() == 2 &&
+                buf.shape()[1] == 2 &&
+                buf.dtype() == lfs::core::DataType::UInt8 &&
+                buf.shape()[0] > 0 && buf.shape()[0] < n_live) {
+                lfs::core::waitForCUDAStream(s, buf.stream());
+                copied = buf.shape()[0];
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    fresh.ptr<uint8_t>(), buf.ptr<uint8_t>(),
+                    copied * size_t{2},
+                    cudaMemcpyDeviceToDevice, s));
+            }
+            if (init_step != 0u && copied < n_live) {
+                fast_lfs::optimizer::fill_u16_range(
+                    reinterpret_cast<std::uint16_t*>(fresh.ptr<uint8_t>()),
+                    static_cast<int>(copied), static_cast<int>(n_live - copied), init_step, s);
+            }
+            fresh.set_stream(s);
+            buf = std::move(fresh);
+        } else if (buf.shape()[0] < n_live) {
+            const size_t old_n = buf.shape()[0];
+            buf.commit_rows(n_live);
+            const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
+            lfs::core::waitForCUDAStream(s, buf.stream());
+            fast_lfs::optimizer::fill_u16_range(
+                reinterpret_cast<std::uint16_t*>(buf.ptr<uint8_t>()),
+                static_cast<int>(old_n), static_cast<int>(n_live - old_n), init_step, s);
+            buf.set_stream(s);
+        }
+        if (stream)
+            buf.sync_to_stream(stream);
+        return reinterpret_cast<std::uint16_t*>(buf.ptr<uint8_t>());
+    }
+
+    std::uint16_t* AdamOptimizer::ensure_lazy_last_step(const size_t n_live, const cudaStream_t stream) {
+        return ensure_lazy_step_buffer(lazy_last_step_, n_live, last_shn_committed_step_, stream);
+    }
+
+    std::uint16_t* AdamOptimizer::ensure_geom_last_step(const size_t n_live, const cudaStream_t stream) {
+        return ensure_lazy_step_buffer(geom_last_step_, n_live, last_geom_committed_step_, stream);
+    }
+
     FastGSFusedAdamState AdamOptimizer::prepare_fastgs_fused_adam(
         const int iteration,
         const cudaStream_t execution_stream) {
@@ -959,6 +1096,7 @@ namespace lfs::training {
 
         FastGSFusedAdamState fused;
         fused.enabled = true;
+        fused.step_seed = static_cast<std::uint32_t>(iteration);
         fused.beta1 = static_cast<float>(config_.beta1);
         fused.beta2 = static_cast<float>(config_.beta2);
         fused.eps = static_cast<float>(config_.eps);
@@ -1129,7 +1267,7 @@ namespace lfs::training {
         const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
         fused.shN = prepare_param(ParamType::ShN,
                                   static_cast<int>(lfs::core::sh_float4_slots_for_rest(layout_rest) * 4u),
-                                  active_rest > 0 && iteration > SH_WARMUP_ITERATIONS);
+                                  active_rest > 0 && !(config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS));
         // Generation-checked q16 fetch — never bake a pre-grow exportable pointer.
         if (fused.shN.enabled && splat_data_.shN_value_quantized() &&
             splat_data_.shN_value_bounds().is_valid()) {
@@ -1158,9 +1296,42 @@ namespace lfs::training {
         fused.mean_step_median_extent = mean_step_median_extent_;
         fused.mean_step_far_mask = mean_step_far_mask_;
         fused.mean_step_far_mask_n = mean_step_far_mask_n_;
+        if (fused.means.enabled && !ray_depth_skip_ && ray_depth_bound()) {
+            ray_depth_state_.sync_to_stream(execution_stream);
+            fused.ray_depth_state = ray_depth_state_.ptr<float>();
+            fused.ray_depth_n = static_cast<int>(ray_depth_state_.shape()[0]);
+            fused.ray_depth_lr = ray_depth_lr_;
+            fused.ray_depth_mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
+        }
 
         fused.enabled = fused.means.enabled || fused.sh0.enabled || fused.shN.enabled ||
                         fused.scaling.enabled || fused.rotation.enabled || fused.opacity.enabled;
+        if (fused.enabled && splat_data_.size() > 0) {
+            const size_t n_live = static_cast<size_t>(splat_data_.size());
+            fused.lazy_last_step = ensure_lazy_last_step(n_live, execution_stream);
+            fused.lazy_last_step_n = static_cast<int>(n_live);
+            // Rotation and sh0 rows of non-contributing splats coast lazily once the
+            // second-moment bias correction has flattened; they are caught up in closed
+            // form when the splat contributes again or before any full-model consumer.
+            constexpr int64_t kMinLazyGeomStep = 2000;
+            const auto rot_it = states_.find(param_name(ParamType::Rotation));
+            const auto sh0_it = states_.find(param_name(ParamType::Sh0));
+            const bool lazy_geom_ready =
+                fused.rotation.enabled && fused.sh0.enabled &&
+                fused.rotation.joint_bits == 16 && fused.sh0.joint_bits == 16 &&
+                rot_it != states_.end() && sh0_it != states_.end() &&
+                rot_it->second.step_count >= kMinLazyGeomStep &&
+                sh0_it->second.step_count >= kMinLazyGeomStep &&
+                static_cast<int64_t>(iteration) > fused_step_iteration_;
+            if (lazy_geom_ready || geom_last_step_.is_valid()) {
+                // A fresh buffer starts with every row current as of the previous step.
+                if (!geom_last_step_.is_valid() && iteration > 0)
+                    last_geom_committed_step_ = static_cast<std::uint32_t>(iteration - 1);
+                fused.geom_last_step = ensure_geom_last_step(n_live, execution_stream);
+                fused.geom_last_step_n = static_cast<int>(n_live);
+                fused.last_geom_committed_step = last_geom_committed_step_;
+            }
+        }
         return fused;
     }
 
@@ -1175,7 +1346,7 @@ namespace lfs::training {
             if (!param.is_valid() || param.numel() == 0)
                 continue;
             if (type == ParamType::ShN &&
-                (iteration <= SH_WARMUP_ITERATIONS || active_rest == 0)) {
+                ((config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS) || active_rest == 0)) {
                 continue;
             }
             const auto name = param_name(type);
@@ -1185,6 +1356,11 @@ namespace lfs::training {
             auto& state = states_[name];
             if (state.exp_avg.is_valid() && state.is_joint()) {
                 state.step_count++;
+                if (type == ParamType::ShN && iteration > 0) {
+                    last_shn_committed_step_ = static_cast<std::uint32_t>(iteration);
+                } else if (type == ParamType::Means && iteration > 0) {
+                    last_geom_committed_step_ = static_cast<std::uint32_t>(iteration);
+                }
             }
         }
         fused_step_iteration_ = iteration;
@@ -1235,6 +1411,16 @@ namespace lfs::training {
                     state.joint_bits,
                     static_cast<int>(splat_data_.size()),
                     stream);
+                if (lazy_last_step_.is_valid() &&
+                    lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
+                    lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
+                    fast_lfs::optimizer::fill_u16_at_indices(
+                        reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
+                        d_indices, static_cast<int>(indices.size()),
+                        static_cast<int>(splat_data_.size()),
+                        encode_lazy_step_host(last_shn_committed_step_), stream);
+                    lazy_last_step_.set_stream(stream);
+                }
             }
         } else {
             const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
@@ -1250,6 +1436,16 @@ namespace lfs::training {
                     state.joint_bits,
                     static_cast<int>(splat_data_.size()),
                     stream);
+                if (type == ParamType::Means && geom_last_step_.is_valid() &&
+                    geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
+                    lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
+                    fast_lfs::optimizer::fill_u16_at_indices(
+                        reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
+                        d_indices, static_cast<int>(indices.size()),
+                        static_cast<int>(splat_data_.size()),
+                        encode_lazy_step_host(last_geom_committed_step_), stream);
+                    geom_last_step_.set_stream(stream);
+                }
             }
         }
         state.exp_avg.set_stream(stream);
@@ -1945,6 +2141,16 @@ namespace lfs::training {
                         state.joint_bits,
                         static_cast<int>(splat_data_.size()),
                         stream);
+                    if (lazy_last_step_.is_valid() &&
+                        lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
+                        lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
+                        fast_lfs::optimizer::fill_u16_at_indices(
+                            reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
+                            indices_device, static_cast<int>(n_indices),
+                            static_cast<int>(splat_data_.size()),
+                            encode_lazy_step_host(last_shn_committed_step_), stream);
+                        lazy_last_step_.set_stream(stream);
+                    }
                 }
             } else {
                 const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
@@ -1960,6 +2166,16 @@ namespace lfs::training {
                         state.joint_bits,
                         static_cast<int>(splat_data_.size()),
                         stream);
+                    if (type == ParamType::Means && geom_last_step_.is_valid() &&
+                        geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
+                        lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
+                        fast_lfs::optimizer::fill_u16_at_indices(
+                            reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
+                            indices_device, static_cast<int>(n_indices),
+                            static_cast<int>(splat_data_.size()),
+                            encode_lazy_step_host(last_geom_committed_step_), stream);
+                        geom_last_step_.set_stream(stream);
+                    }
                 }
             }
             state.exp_avg.set_stream(stream);
@@ -2227,8 +2443,13 @@ namespace lfs::training {
         }
         const auto gpu_upload_finished = std::chrono::steady_clock::now();
 
+        loaded_config.sh_warmup = config_.sh_warmup;
         config_ = std::move(loaded_config);
         states_ = std::move(loaded_states);
+        lazy_last_step_ = {};
+        geom_last_step_ = {};
+        last_shn_committed_step_ = 0u;
+        last_geom_committed_step_ = 0u;
 
         // Gradient buffers are transient and allocated lazily by get_grad().
         const auto milliseconds = [](const auto begin, const auto end) {
@@ -2249,10 +2470,21 @@ namespace lfs::training {
         config_ = std::move(loaded.config_);
         states_ = std::move(loaded.states_);
         frozen_lr_scale_ = loaded.frozen_lr_scale_;
+        lazy_last_step_ = {};
+        geom_last_step_ = {};
+        last_shn_committed_step_ = 0u;
+        last_geom_committed_step_ = 0u;
     }
 
     void AdamOptimizer::reserve_capacity(const size_t capacity) {
         using namespace joint_adam;
+        lazy_reserved_capacity_ = std::max(lazy_reserved_capacity_, capacity);
+        if (lazy_last_step_.is_valid() && capacity > lazy_last_step_.capacity()) {
+            reserve_tensor_rows(lazy_last_step_, capacity);
+        }
+        if (geom_last_step_.is_valid() && capacity > geom_last_step_.capacity()) {
+            reserve_tensor_rows(geom_last_step_, capacity);
+        }
 
         for (auto& [name, state] : states_) {
             const bool is_shN = (name == "shN");
@@ -2304,6 +2536,15 @@ namespace lfs::training {
         if (state->joint_bounds.is_valid())
             state->joint_bounds.zero_();
         state->step_count = 0;
+        if (type == ParamType::ShN) {
+            if (lazy_last_step_.is_valid())
+                lazy_last_step_.zero_();
+            last_shn_committed_step_ = 0u;
+        } else if (type == ParamType::Means) {
+            if (geom_last_step_.is_valid())
+                geom_last_step_.zero_();
+            last_geom_committed_step_ = 0u;
+        }
     }
 
 } // namespace lfs::training

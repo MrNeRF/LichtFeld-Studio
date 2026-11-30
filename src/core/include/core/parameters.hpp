@@ -249,6 +249,9 @@ namespace lfs::core {
             size_t sh_degree_interval = 1'000;
             float means_lr = 0.000016f;
             float means_lr_end = 0.00000016f;
+            // Bound of the per-step ray-depth move (fraction of the distance to the observing cameras),
+            // decaying with the position learning rate; 0 turns it off.
+            float ray_depth_lr = 0.01f;
             float shs_lr = 0.0025f;
             float opacity_lr = 0.025f;
             float scaling_lr = 0.005f;
@@ -362,6 +365,15 @@ namespace lfs::core {
                 return use_ppisp || use_exposure_correction;
             }
 
+            // Refines every training camera's pose with the model (training/components/camera_pose_refinement.hpp).
+            bool pose_opt = false;
+
+            // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
+            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            bool calibration_correction = true;
+            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
+            [[nodiscard]] int calibration_correction_start_iteration() const;
+
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
             bool ppisp_exposure_from_exif = true;
@@ -385,12 +397,8 @@ namespace lfs::core {
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
 
             // MRNF strategy specific parameters
-            float growth_grad_threshold = 0.003f;
             float grow_fraction = 0.07f;
             size_t grow_until_iter = 15000;
-            // At the cap, frees the splats whose removal changes the image least so error-guided
-            // growth keeps working until grow_until_iter.
-            bool growth_exchange = false;
             float opacity_decay = 0.004f;
             float scale_decay = 0.002f;
             float means_noise_weight = 50.0f;
@@ -442,6 +450,7 @@ namespace lfs::core {
             std::string config_file = "";
 
             void scale_steps(float ratio);
+            [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
             [[nodiscard]] int resolved_total_iterations() const;
@@ -454,6 +463,8 @@ namespace lfs::core {
             [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
+            // Reads stored parameters: a key left out takes the strategy's default, except that calibration
+            // correction stays off, since such parameters were saved before the option existed.
             static OptimizationParameters from_json(const nlohmann::json& j);
 
             [[nodiscard]] std::string validate() const;
@@ -623,6 +634,9 @@ namespace lfs::core {
             bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
 
+            // Internal checkpoint metadata. Hash of the original depth-anchor geometry.
+            std::optional<std::uint64_t> depth_anchor_seed_v1;
+
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
 
@@ -679,6 +693,7 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -769,8 +784,9 @@ namespace lfs::core {
             std::filesystem::path output_path;
             std::filesystem::path colmap_path; // Cameras of a reference folder that is no COLMAP dataset
             // The eval_* options and enable_save_eval_images as in training; undistort says that test images
-            // without cameras of their own were rendered with the undistorted reference cameras.
-            OptimizationParameters evaluation{.enable_save_eval_images = false};
+            // without cameras of their own were rendered with the undistorted reference cameras. The test images
+            // are scored as given, without calibration correction's aligned scores.
+            OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
             bool no_download = false;
         };
 

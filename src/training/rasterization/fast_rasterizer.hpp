@@ -143,6 +143,9 @@ namespace lfs::training {
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;
+        // Optional [N] peak blend weight row (see FusedAdamSettings).
+        float* blend_peak = nullptr;
+        bool reg_rendered_only = false;
         // Optional persistent device scalars (caller zeros each step). Accumulated in
         // preprocess_backward so loss-only reg kernels can be skipped on the FastGS path.
         float* scale_reg_loss_out = nullptr;
@@ -155,8 +158,26 @@ namespace lfs::training {
         // is a zeroed float32 [N] per-view scratch vector.
         const float* edge_weight_map = nullptr;
         float* edge_score_out = nullptr;
-        float* impact_sum_out = nullptr;
-        float* impact_peak_out = nullptr;
+        // Optional camera gradient, set together (zeroed by the backward): dL/d(w2c) float32 [4*4], rows 0-2, and
+        // dL/d(camera position) float32 [3], the two taken as independent inputs.
+        float* grad_w2c = nullptr;
+        float* grad_cam_position = nullptr;
+        fast_lfs::rasterization::PostBackwardVisibleHook post_backward_hook{};
+        // Optional MRNF step-stat fold and mean noise fused into the sparse backward.
+        fast_lfs::rasterization::MrnfFoldArgs mrnf_fold{};
+        fast_lfs::rasterization::MrnfNoiseArgs mrnf_noise{};
+    };
+
+    // MRNF per-step work the strategy hands to the sparse FastGS backward. Prepared
+    // before the backward without touching strategy state; committed only when the
+    // backward took the sparse path that consumed it.
+    struct FastGSFusedMrnfHooks {
+        fast_lfs::rasterization::MrnfFoldArgs fold{};
+        fast_lfs::rasterization::MrnfNoiseArgs noise{};
+        core::Tensor frozen_mask_keepalive;
+        double next_blend_peak_scale = 1.0;
+        bool fold_prepared = false;
+        bool noise_prepared = false;
     };
 
     // SteadySplats color variance against each pixel's expected splat color, which the
@@ -211,6 +232,25 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_normal = {},
         bool defer_optimizer_step = false,
         const FastGSColorVarianceLoss& color_variance = {});
+
+    // Flush deferred closed-form lazy Adam updates for all pending rows up to `iteration`.
+    // No-op when the sparse lazy step buffer has not been initialized.
+    void fast_rasterize_flush_lazy_adam(
+        lfs::core::SplatData& gaussian_model,
+        AdamOptimizer& optimizer,
+        int iteration,
+        float dc_reg_weight = 0.0f,
+        float sh_rest_reg_weight = 0.0f,
+        cudaStream_t stream = nullptr);
+
+    // The camera gradient (as in FastGSFusedExtraGradients) of a forward against a frozen model: nothing in
+    // gaussian_model or its optimizer changes.
+    void fast_rasterize_camera_backward(
+        FastRasterizeContext& ctx,
+        const lfs::core::Tensor& grad_image,
+        lfs::core::SplatData& gaussian_model,
+        float* grad_w2c,
+        float* grad_cam_position);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_fast_rasterizer_thread_local_caches() noexcept;

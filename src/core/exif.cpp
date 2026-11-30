@@ -5,11 +5,14 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <limits>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace lfs::core {
@@ -197,6 +200,47 @@ namespace lfs::core {
             }
         }
 
+        std::string_view exif_ascii(const std::span<const std::uint8_t> tiff, const IfdEntry& entry,
+                                    const std::size_t entry_offset) {
+            if (entry.type != 2 || entry.count > 64)
+                return {};
+            const auto off = entry_value_offset(entry, entry_offset);
+            if (!off || !fits(tiff, *off, entry.count))
+                return {};
+            const std::string_view str(reinterpret_cast<const char*>(tiff.data() + *off), entry.count);
+            return str.substr(0, str.find('\0'));
+        }
+
+        std::optional<std::chrono::local_time<std::chrono::milliseconds>> capture_timestamp(
+            const std::string_view date, const std::string_view subsecond) {
+            using namespace std::chrono;
+            if (date.size() != 19 || date[4] != ':' || date[7] != ':' || date[10] != ' ' ||
+                date[13] != ':' || date[16] != ':')
+                return std::nullopt;
+            const auto number = [&](const size_t at, const size_t count) {
+                unsigned value = 0;
+                const auto* end = date.data() + at + count;
+                const auto parsed = std::from_chars(date.data() + at, end, value);
+                return parsed.ec == std::errc{} && parsed.ptr == end ? value : 10000u;
+            };
+            const auto y = number(0, 4), m = number(5, 2), d = number(8, 2);
+            const auto h = number(11, 2), min = number(14, 2), sec = number(17, 2);
+            if (y == 0 || y > 9999 || m > 12 || d > 31 || h > 23 || min > 59 || sec > 59)
+                return std::nullopt;
+            const year_month_day day{year{static_cast<int>(y)}, month{m}, std::chrono::day{d}};
+            if (!day.ok())
+                return std::nullopt;
+            int ms = 0;
+            if (std::ranges::all_of(subsecond, [](char c) { return c >= '0' && c <= '9'; })) {
+                int scale = 100;
+                for (char c : subsecond.substr(0, 3)) {
+                    ms += (c - '0') * scale;
+                    scale /= 10;
+                }
+            }
+            return local_days{day} + hours{h} + minutes{min} + seconds{sec} + milliseconds{ms};
+        }
+
         struct ExposureTags {
             std::optional<double> exposure_time;
             std::optional<double> f_number;
@@ -207,11 +251,19 @@ namespace lfs::core {
             std::optional<double> shutter_speed_apex;
             std::optional<double> aperture_apex;
             std::optional<std::uint32_t> exif_ifd_offset;
+            std::string_view date_original;
+            std::string_view subsec_original;
         };
 
         void ingest_entry(ExposureTags& tags, const std::span<const std::uint8_t> tiff, const IfdEntry& entry,
                           const std::size_t entry_offset, const bool little) {
             switch (entry.tag) {
+            case 0x9003: // DateTimeOriginal
+                tags.date_original = exif_ascii(tiff, entry, entry_offset);
+                break;
+            case 0x9291: // SubSecTimeOriginal
+                tags.subsec_original = exif_ascii(tiff, entry, entry_offset);
+                break;
             case kTagExifIfd: {
                 if (entry.type == kTypeLong || entry.type == kTypeShort) {
                     const auto off = read_unsigned_number(tiff, entry, entry_offset, little);
@@ -275,7 +327,7 @@ namespace lfs::core {
             return true;
         }
 
-        [[nodiscard]] std::optional<double> ev_from_tags(const ExposureTags& tags) {
+        [[nodiscard]] std::optional<double> ev_from_tags(const ExposureTags& tags, bool& complete) {
             std::optional<double> t;
             if (usable_positive(tags.exposure_time.value_or(0.0))) {
                 t = tags.exposure_time;
@@ -304,6 +356,7 @@ namespace lfs::core {
                 }
             }
 
+            complete = t && n && iso;
             if (!t && !n && !iso) {
                 return std::nullopt;
             }
@@ -317,95 +370,124 @@ namespace lfs::core {
             return ev;
         }
 
-        [[nodiscard]] std::optional<double> parse_tiff_ev(const std::span<const std::uint8_t> tiff) {
+        [[nodiscard]] PhotoExif parse_tiff(const std::span<const std::uint8_t> tiff) {
             if (tiff.size() < 8) {
-                return std::nullopt;
+                return {};
             }
             const bool little = tiff[0] == 'I' && tiff[1] == 'I';
             const bool big = tiff[0] == 'M' && tiff[1] == 'M';
             if (!little && !big) {
-                return std::nullopt;
+                return {};
             }
             const auto magic = read_u16(tiff, 2, little);
             if (!magic || *magic != 42) {
-                return std::nullopt;
+                return {};
             }
             const auto ifd0 = read_u32(tiff, 4, little);
             if (!ifd0) {
-                return std::nullopt;
+                return {};
             }
 
             ExposureTags tags;
             if (!parse_ifd(tiff, *ifd0, little, tags)) {
-                return std::nullopt;
+                return {};
             }
             if (tags.exif_ifd_offset) {
                 if (!parse_ifd(tiff, *tags.exif_ifd_offset, little, tags)) {
-                    return std::nullopt;
+                    return {};
                 }
             }
-            return ev_from_tags(tags);
+            PhotoExif result;
+            result.exposure_ev = ev_from_tags(tags, result.complete_exposure);
+            result.capture_time = capture_timestamp(tags.date_original, tags.subsec_original);
+            return result;
         }
 
-        [[nodiscard]] std::optional<double> parse_jpeg_ev(const std::span<const std::uint8_t> jpeg) {
+        [[nodiscard]] PhotoExif parse_jpeg(const std::span<const std::uint8_t> jpeg) {
             if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
-                return std::nullopt;
+                return {};
             }
 
             std::size_t i = 2;
             while (i < jpeg.size()) {
                 if (jpeg[i] != 0xFF) {
-                    return std::nullopt;
+                    return {};
                 }
                 while (i < jpeg.size() && jpeg[i] == 0xFF) {
                     ++i;
                 }
                 if (i >= jpeg.size()) {
-                    return std::nullopt;
+                    return {};
                 }
                 const std::uint8_t marker = jpeg[i++];
                 if (marker == 0xD9 || marker == 0xDA) {
-                    return std::nullopt;
+                    return {};
                 }
                 if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
                     continue;
                 }
                 const auto length = read_u16(jpeg, i, false);
                 if (!length || *length < 2) {
-                    return std::nullopt;
+                    return {};
                 }
                 const std::size_t payload_off = i + 2;
                 const std::size_t payload_len = static_cast<std::size_t>(*length) - 2;
                 if (!fits(jpeg, payload_off, payload_len)) {
-                    return std::nullopt;
+                    return {};
                 }
                 if (marker == 0xE1 && payload_len >= 8) {
                     const auto payload = jpeg.subspan(payload_off, payload_len);
                     if (payload[0] == 'E' && payload[1] == 'x' && payload[2] == 'i' && payload[3] == 'f' &&
                         payload[4] == 0 && payload[5] == 0) {
-                        return parse_tiff_ev(payload.subspan(6));
+                        return parse_tiff(payload.subspan(6));
                     }
                 }
                 i = payload_off + payload_len;
             }
-            return std::nullopt;
+            return {};
+        }
+
+        PhotoExif read_photo_exif(const std::filesystem::path& image) {
+            std::ifstream file;
+            if (!open_file_for_read(image, std::ios::in | std::ios::binary, file)) {
+                return {};
+            }
+            std::vector<std::uint8_t> buffer(kMaxScanBytes);
+            file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+            const auto nread = static_cast<std::size_t>(file.gcount());
+            if (nread < 2) {
+                return {};
+            }
+            buffer.resize(nread);
+            return parse_jpeg(buffer);
         }
 
     } // namespace
 
     std::optional<double> exif_exposure_ev(const std::filesystem::path& image) {
-        std::ifstream file;
-        if (!open_file_for_read(image, std::ios::in | std::ios::binary, file)) {
-            return std::nullopt;
+        return read_photo_exif(image).exposure_ev;
+    }
+
+    PhotoExif photo_exif_for_training_image(const std::filesystem::path& image,
+                                            const std::filesystem::path& dataset_root,
+                                            const std::filesystem::path& relative_image_name) {
+        auto result = read_photo_exif(image);
+        if ((result.capture_time && result.complete_exposure) || relative_image_name.empty() ||
+            relative_image_name.is_absolute() ||
+            std::ranges::find(relative_image_name, "..") != relative_image_name.end())
+            return result;
+        const auto original = dataset_root / "images" / relative_image_name;
+        std::error_code ec;
+        if (original == image || lfs::core::native_fs::equivalent(original, image, ec))
+            return result;
+        const auto fallback = read_photo_exif(original);
+        if (!result.capture_time)
+            result.capture_time = fallback.capture_time;
+        if (fallback.complete_exposure || !result.exposure_ev) {
+            result.exposure_ev = fallback.exposure_ev;
+            result.complete_exposure = fallback.complete_exposure;
         }
-        std::vector<std::uint8_t> buffer(kMaxScanBytes);
-        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-        const auto nread = static_cast<std::size_t>(file.gcount());
-        if (nread < 2) {
-            return std::nullopt;
-        }
-        buffer.resize(nread);
-        return parse_jpeg_ev(buffer);
+        return result;
     }
 
     std::optional<double> exif_exposure_ev_for_training_image(const std::filesystem::path& image_path,

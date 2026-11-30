@@ -41,6 +41,10 @@ namespace lfs::training {
 
         float growth_factor = 1.5f;  // Capacity growth factor
         size_t initial_capacity = 0; // Pre-allocation size (0 = auto)
+
+        // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
+        // the first step. A property of the strategy, not stored in checkpoints.
+        bool sh_warmup = true;
     };
 
     struct AdamParamState {
@@ -103,6 +107,12 @@ namespace lfs::training {
 
     struct FastGSFusedAdamState {
         bool enabled = false;
+        std::uint32_t step_seed = 0u;
+        std::uint16_t* lazy_last_step = nullptr;
+        int lazy_last_step_n = 0;
+        std::uint16_t* geom_last_step = nullptr;
+        int geom_last_step_n = 0;
+        std::uint32_t last_geom_committed_step = 0u;
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float eps = 1e-15f;
@@ -118,6 +128,11 @@ namespace lfs::training {
         FastGSFusedAdamParam opacity;
         const bool* mean_step_far_mask = nullptr;
         int mean_step_far_mask_n = 0;
+        // Ray-depth rows (lfs/training/ray_depth_step.cuh); null when the coordinate is off.
+        float* ray_depth_state = nullptr;
+        int ray_depth_n = 0;
+        float ray_depth_lr = 0.0f;
+        float ray_depth_mean_lr = 0.0f;
     };
 
     class AdamOptimizer {
@@ -140,6 +155,15 @@ namespace lfs::training {
         void set_per_splat_mean_step(bool enabled, float median_extent);
         // Retain the allocation for both explicit and fused Adam; CPU inputs are uploaded.
         void set_mean_step_far_mask(lfs::core::Tensor mask);
+        // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
+        // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
+        void set_ray_depth(lfs::core::Tensor state, float lr);
+        // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
+        void set_ray_depth_view(const float* camera_position, float far_limit) noexcept;
+        // The next step's loss compares rendered depth with an external depth target, which a move along the
+        // coordinate changes: that step leaves the coordinate and its statistics alone.
+        void skip_ray_depth_step() noexcept { ray_depth_skip_ = true; }
+        [[nodiscard]] const lfs::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
         void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
         // Collection is independent of the hinge: refinement can still consume
@@ -217,6 +241,8 @@ namespace lfs::training {
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
+        [[nodiscard]] lfs::core::Tensor& lazy_last_step_mutable() noexcept { return lazy_last_step_; }
+        [[nodiscard]] lfs::core::Tensor& geom_last_step_mutable() noexcept { return geom_last_step_; }
 
         /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
         /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
@@ -240,6 +266,13 @@ namespace lfs::training {
         lfs::core::Tensor mean_step_far_mask_storage_;
         const bool* mean_step_far_mask_ = nullptr;
         int mean_step_far_mask_n_ = 0;
+        lfs::core::Tensor ray_depth_state_;
+        float ray_depth_lr_ = 0.0f;
+        const float* ray_depth_camera_ = nullptr;
+        float ray_depth_far_limit_ = 0.0f;
+        bool ray_depth_skip_ = false;
+        // [N] between the halves of an unfused step: the proposed dt.
+        lfs::core::Tensor ray_depth_scratch_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
@@ -247,6 +280,22 @@ namespace lfs::training {
         bool collect_projected_screen_share_ = false;
         int64_t fused_step_iteration_ = -1;
         bool last_step_zeroed_gradients_ = false;
+        // Per-primitive [N, 2] uint8 storage holding uint16_t last-update step
+        // for exact closed-form lazy Adam catch-up on sparse updates.
+        lfs::core::Tensor lazy_last_step_;
+        lfs::core::Tensor geom_last_step_;
+        size_t lazy_reserved_capacity_ = 0;
+        std::uint32_t last_shn_committed_step_ = 0u;
+        std::uint32_t last_geom_committed_step_ = 0u;
+
+        static constexpr std::uint16_t encode_lazy_step_host(const std::uint32_t step) noexcept {
+            return step == 0u ? 0u : static_cast<std::uint16_t>(1u + ((step - 1u) % 65535u));
+        }
+
+        std::uint16_t* ensure_lazy_step_buffer(
+            lfs::core::Tensor& buf, size_t n_live, std::uint32_t init_committed_step, cudaStream_t stream);
+        std::uint16_t* ensure_lazy_last_step(size_t n_live, cudaStream_t stream);
+        std::uint16_t* ensure_geom_last_step(size_t n_live, cudaStream_t stream);
 
         lfs::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;
@@ -254,6 +303,7 @@ namespace lfs::training {
         void ensure_grad(ParamType type);
         void step_param(ParamType type, int iteration, bool apply_sh_warmup);
         void validate_mean_step_far_mask();
+        [[nodiscard]] bool ray_depth_bound();
         size_t compute_new_capacity(size_t current_capacity, size_t required_size) const;
 
         // Quantized-moment helpers. Moments are uint8 (m signed @ zero-point 128, v as

@@ -31,7 +31,9 @@
 #include "io/exporter.hpp"
 #include "io/video/video_export_options.hpp"
 #include "mcp/mcp_http_server.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
+#include "preprocessing/preprocess.hpp"
 #include "py_command.hpp"
 #include "py_gizmo.hpp"
 #include "py_keymap.hpp"
@@ -56,6 +58,7 @@
 #include "visualizer/gui/gizmo_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
+#include "visualizer/gui_capabilities.hpp"
 #include "visualizer/input/sdl_coordinate_utils.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_history.hpp"
@@ -69,6 +72,8 @@
 #include "visualizer/tools/unified_tool_registry.hpp"
 #include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
+#include "vr/openxr_runtimes.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
@@ -129,6 +134,7 @@ namespace lfs::python {
             event.type = vis::op::ModalEvent::Type::NONE;
             return vis::op::operators().dispatchModalEvent(event);
         }
+
     } // namespace
 
     using lfs::training::CommandCenter;
@@ -170,6 +176,16 @@ namespace lfs::python {
                     return viewer->postWork(std::move(work));
                 },
                 std::forward<F>(fn), [] {});
+        }
+
+        std::optional<vis::op::OperatorResult> dispatchModelAlignmentUiAction(vis::PointPickState::UiAction action) {
+            return invoke_on_viewer([action]() -> std::optional<vis::op::OperatorResult> {
+                auto* alignment = vis::op::ModelAlignmentOperator::active();
+                if (!alignment)
+                    return std::nullopt;
+                return dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(), action);
+            },
+                                    std::nullopt);
         }
 
         std::string get_class_id(nb::object cls) {
@@ -2809,6 +2825,77 @@ namespace lfs::python {
 
     // Register UI classes with nanobind module
     void register_ui(nb::module_& m) {
+        m.def("model_cache_snapshot", [] {
+            require_ui_texture_creation_thread();
+            nb::dict result;
+            nb::list models;
+            auto* gui = get_gui_manager();
+            if (gui)
+                for (const auto& entry : gui->asyncTasks().modelCacheEntries()) {
+                    const auto& descriptor = entry.descriptor;
+                    nb::dict row;
+                    row["id"] = static_cast<int>(descriptor.id);
+                    row["name"] = std::string(descriptor.name);
+                    row["category_key"] = std::string(descriptor.category_key);
+                    row["source"] = std::string(descriptor.url);
+                    row["sha256"] = std::string(descriptor.sha256);
+                    row["path"] = core::path_to_utf8(entry.cache.path);
+                    row["bytes"] = entry.cache.bytes;
+                    row["present"] = entry.cache.present;
+                    row["busy"] = entry.cache.busy;
+                    row["status"] = entry.status;
+                    row["message"] = entry.message;
+                    row["error"] = entry.error;
+                    row["error_code"] = entry.error_code;
+                    row["running"] = entry.running;
+                    row["canceling"] = entry.canceling;
+                    row["show_progress"] = entry.show_progress;
+                    row["progress"] = entry.progress;
+                    row["can_download"] = entry.can_download;
+                    row["can_verify"] = entry.can_verify;
+                    row["can_remove"] = entry.can_remove;
+                    models.append(row);
+                }
+            result["models"] = models;
+            nb::dict job;
+            if (auto* gui = get_gui_manager()) {
+                auto& tasks = gui->asyncTasks();
+                if (const auto state = tasks.modelCacheJob()) {
+                    job["id"] = state->handle.id;
+                    job["model"] = static_cast<int>(tasks.modelCacheModel());
+                    job["action"] = std::string(tasks.modelCacheActionName());
+                    job["stage"] = state->stage;
+                    job["progress"] = state->progress;
+                    job["running"] = state->running();
+                    job["cancel_requested"] = state->cancel_requested;
+                    job["canceled"] = state->status == vis::JobStatus::Canceled;
+                    job["completed"] = state->status == vis::JobStatus::Completed;
+                    job["error"] = state->error;
+                    job["error_code"] = state->error_code ? lfs::to_string(*state->error_code) : "";
+                }
+            }
+            result["job"] = job;
+            return result; }, "UI thread: inspect managed model files and the current Preferences operation; no hashing or downloads.");
+        m.def("model_cache_start", [](const int model, const std::string& action) {
+            require_ui_texture_creation_thread();
+            if (model < 0 || static_cast<size_t>(model) >= preprocessing::model_catalog().size())
+                throw nb::value_error("Unknown cached model");
+            using Action = vis::gui::AsyncTaskManager::ModelCacheAction;
+            Action operation;
+            if (action == "download")
+                operation = Action::Download;
+            else if (action == "verify")
+                operation = Action::Verify;
+            else if (action == "remove")
+                operation = Action::Remove;
+            else
+                throw nb::value_error("Unknown model cache action");
+            auto* gui = get_gui_manager();
+            return gui && gui->asyncTasks().startModelCache(static_cast<preprocessing::CachedModel>(model), operation); }, nb::arg("model"), nb::arg("action"), "UI thread: queue download, verification or removal through the shared model cache.");
+        m.def("model_cache_cancel", [](const uint64_t job) {
+            require_ui_texture_creation_thread();
+            if (auto* gui = get_gui_manager())
+                gui->asyncTasks().cancelModelCache(job); }, nb::arg("job"), "UI thread: cancel only the matching Preferences model operation; on-demand callers keep their own cancellation.");
         lfs::python::set_graphics_thread_id(std::this_thread::get_id());
         g_texture_service_alive = true;
 
@@ -3375,6 +3462,14 @@ namespace lfs::python {
             "title is accepted for compatibility and currently ignored.");
 
         m.def(
+            "open_file_dialog",
+            [](const std::string& start_dir) {
+                const auto path = vis::gui::OpenFileDialog(core::utf8_to_path(start_dir));
+                return path.empty() ? std::string{} : core::path_to_utf8(path);
+            },
+            nb::arg("start_dir") = "", "Open a native file picker. Returns an empty string on cancellation.");
+
+        m.def(
             "open_project_file_dialog",
             [](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
@@ -3668,7 +3763,8 @@ namespace lfs::python {
             "open_url",
             [](const std::string& url) {
 #ifdef _WIN32
-                ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                const auto wide_url = core::utf8_to_wstring(url);
+                ShellExecuteW(nullptr, L"open", wide_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
                 std::thread([url] {
                     pid_t child = -1;
@@ -4166,6 +4262,23 @@ namespace lfs::python {
             nb::arg("id"), "Set the active tool via C++ event");
 
         m.def(
+            "activate_crop_tool", [](const std::string& role) -> bool {
+                if (role != "roi" && role != "crop")
+                    return false;
+                return invoke_on_viewer([role] {
+                    const std::string id = "builtin." + role;
+                    auto& registry = vis::UnifiedToolRegistry::instance();
+                    auto* gui = get_gui_manager();
+                    if (!gui || !registry.poll(id) || !gui->gizmo().activateCropTool(id))
+                        return false;
+                    markProjectSessionChapterCommitted("VIEW");
+                    return true;
+                },
+                                        false);
+            },
+            nb::arg("role"), "Activate the pre-training roi or crop tool and select its volume, creating a box when there is none");
+
+        m.def(
             "set_active_operator",
             [](const std::string& id, const std::string& gizmo_type) {
                 invoke_on_viewer([id, gizmo_type] {
@@ -4395,11 +4508,12 @@ namespace lfs::python {
                 switch (rm->getGTComparisonMode()) {
                 case vis::GTComparisonMode::Normal: return "normal";
                 case vis::GTComparisonMode::Depth: return "depth";
+                case vis::GTComparisonMode::Loss: return "loss";
                 case vis::GTComparisonMode::RGB:
                 default: return "rgb";
                 }
             },
-            "Get ground-truth comparison mode: rgb, normal, or depth.");
+            "Get ground-truth comparison mode: rgb, normal, depth, or loss.");
 
         m.def(
             "set_gt_comparison_mode",
@@ -4414,8 +4528,10 @@ namespace lfs::python {
                     settings.gt_comparison_mode = vis::GTComparisonMode::Normal;
                 } else if (mode == "depth") {
                     settings.gt_comparison_mode = vis::GTComparisonMode::Depth;
+                } else if (mode == "loss") {
+                    settings.gt_comparison_mode = vis::GTComparisonMode::Loss;
                 } else {
-                    throw nb::value_error("GT comparison mode must be 'rgb', 'normal', or 'depth'");
+                    throw nb::value_error("GT comparison mode must be 'rgb', 'normal', 'depth', or 'loss'");
                 }
                 rm->updateSettings(settings, vis::DirtyFlag::ALL);
                 markProjectSessionChapterCommitted("VIEW");
@@ -4437,6 +4553,9 @@ namespace lfs::python {
                     settings.gt_comparison_mode = vis::GTComparisonMode::Depth;
                     break;
                 case vis::GTComparisonMode::Depth:
+                    settings.gt_comparison_mode = vis::GTComparisonMode::Loss;
+                    break;
+                case vis::GTComparisonMode::Loss:
                 default:
                     settings.gt_comparison_mode = vis::GTComparisonMode::RGB;
                     break;
@@ -4446,11 +4565,12 @@ namespace lfs::python {
                 switch (settings.gt_comparison_mode) {
                 case vis::GTComparisonMode::Normal: return "normal";
                 case vis::GTComparisonMode::Depth: return "depth";
+                case vis::GTComparisonMode::Loss: return "loss";
                 case vis::GTComparisonMode::RGB:
                 default: return "rgb";
                 }
             },
-            "Cycle ground-truth comparison mode: rgb -> normal -> depth -> rgb.");
+            "Cycle ground-truth comparison mode: rgb -> normal -> depth -> loss -> rgb.");
 
         m.def(
             "reveal_in_file_manager",
@@ -4524,6 +4644,36 @@ namespace lfs::python {
             "Apply the active crop tool primitive through the node-backed crop command path");
 
         m.def(
+            "set_crop_polygon_outline", [](const std::string& uuid, const std::vector<std::array<float, 2>>& points) {
+                const auto parsed = core::Uuid::from_string(uuid);
+                if (!parsed)
+                    return false;
+                return invoke_on_viewer([uuid = *parsed, points] {
+                    auto* manager = get_scene_manager();
+                    const auto* node = manager ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+                    if (!node || !node->crop_polygon)
+                        return false;
+                    // Same availability as the crop tool: no edits while locked, tools are disabled or a
+                    // modal runs, and the retained training ROI stays fixed while training is active.
+                    auto& scene = manager->getScene();
+                    const auto* editor = vis::services().editorOrNull();
+                    const auto* trainer = vis::services().trainerOrNull();
+                    if (scene.isNodeEffectivelyLocked(node->id) || (editor && editor->isToolsDisabled()) ||
+                        vis::op::operators().hasModalOperator() ||
+                        (vis::isTrainingRoi(scene, *node) && trainer && trainer->isTrainingActive()))
+                        return false;
+                    std::vector<glm::vec2> vertices;
+                    vertices.reserve(points.size());
+                    for (const auto& p : points)
+                        vertices.emplace_back(p[0], p[1]);
+                    return static_cast<bool>(vis::cap::setCropPolygonOutline(
+                        *manager, get_rendering_manager(), node->id, std::move(vertices)));
+                },
+                                        false);
+            },
+            nb::arg("uuid"), nb::arg("vertices"), "Update a crop polygon outline in one undo step");
+
+        m.def(
             "start_crop_polygon",
             []() {
                 if (auto* const gui = lfs::python::get_gui_manager()) {
@@ -4531,6 +4681,63 @@ namespace lfs::python {
                 }
             },
             "Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane");
+
+        nb::enum_<vis::op::ModelAlignmentDisplayMode>(m, "ModelAlignmentDisplayMode")
+            .value("SEPARATE", vis::op::ModelAlignmentDisplayMode::Separate)
+            .value("OVERLAY_LEFT", vis::op::ModelAlignmentDisplayMode::OverlayLeft)
+            .value("OVERLAY_RIGHT", vis::op::ModelAlignmentDisplayMode::OverlayRight)
+            .value("WIPE", vis::op::ModelAlignmentDisplayMode::Wipe);
+        nb::class_<vis::op::ModelAlignmentState>(m, "ModelAlignmentState")
+            .def_ro("active", &vis::op::ModelAlignmentState::active)
+            .def_ro("preview", &vis::op::ModelAlignmentState::preview)
+            .def_ro("can_apply", &vis::op::ModelAlignmentState::can_apply)
+            .def_ro("linked", &vis::op::ModelAlignmentState::linked)
+            .def_ro("display_mode", &vis::op::ModelAlignmentState::display_mode)
+            .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
+            .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
+            .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
+        m.def("get_model_alignment_state", [] {
+            if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment)) return vis::op::ModelAlignmentState{};
+            return invoke_on_viewer([] {
+                const auto* alignment = vis::op::ModelAlignmentOperator::active();
+                return alignment ? alignment->state() : vis::op::ModelAlignmentState{};
+            }, vis::op::ModelAlignmentState{}); }, "Current model alignment controls with named fields");
+        m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
+                                                     auto* alignment = vis::op::ModelAlignmentOperator::active();
+                                                     const auto* scene = vis::services().sceneOrNull();
+                                                     if (alignment && scene && alignment->state().can_swap_roles)
+                                                         alignment->swapRoles(scene->getScene());
+                                                 }); }, "Swap reference and moving model before picking points");
+        m.def("set_model_alignment_display", [](vis::op::ModelAlignmentDisplayMode mode) { invoke_on_viewer([mode] {
+                                                                                               if (auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                                                                   alignment->setDisplayMode(mode);
+                                                                                               }
+                                                                                           }); }, nb::arg("mode"), "Choose separate views, an overlay in either panel, or a shared-camera wipe");
+        m.def("set_model_alignment_camera_link", [](bool linked) { invoke_on_viewer([linked] {
+                                                                       if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && alignment->state().linked != linked)
+                                                                           alignment->toggleCameraLink();
+                                                                   }); }, nb::arg("linked"), "Link or unlink navigation in the alignment preview");
+        m.def("cancel_model_alignment", [] { invoke_on_viewer([] {
+                                                 if (vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                     vis::op::operators().cancelModalOperator();
+                                             }); }, "Cancel model alignment and restore the previous views");
+        m.def("undo_model_alignment", [] { invoke_on_viewer([] {
+                                               if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                   return;
+                                               vis::op::ModalEvent event{};
+                                               event.type = vis::op::ModalEvent::Type::ACTION;
+                                               event.data = vis::op::ActionEvent{vis::input::Action::UNDO, 0, {0, 0}};
+                                               (void)vis::op::operators().dispatchModalEvent(event);
+                                           }); }, "Undo the last point edit or exit alignment preview");
+        m.def("delete_model_alignment_pair", [] { invoke_on_viewer([] {
+                                                      if (auto* alignment = vis::op::ModelAlignmentOperator::active())
+                                                          (void)dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(),
+                                                                                          vis::PointPickState::UiAction::DeleteSelected);
+                                                  }); }, "Delete the selected matching point pair");
+
+        m.def("apply_model_alignment", [] { return dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Apply) == vis::op::OperatorResult::FINISHED; }, "Apply the matching-point alignment and end the session");
+        m.def("clear_model_alignment_points", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Clear); }, "Clear matching points while keeping them available to Undo");
+        m.def("toggle_model_alignment_preview", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::TogglePreview); }, "Switch between picking matching points and previewing model alignment");
 
         m.def(
             "can_apply_align",
@@ -4933,7 +5140,7 @@ namespace lfs::python {
                 }
             }); }, nb::arg("callback"), nb::arg("include_sequence") = false, "Register the preview callback for extracted images; optionally receive extraction-run metadata as a third argument.");
 
-        m.def("sam_preview_submit", [](const std::string& path, const std::string& revision, int64_t mtime_ns, uint64_t size_bytes, std::vector<std::array<float, 3>> points, std::optional<std::array<float, 4>> box, uint64_t refine_request, int refine_candidate, const std::string& weights, int export_candidate, bool exclude, nb::object sequence) {
+        m.def("sam_preview_submit", [](const std::string& path, const std::string& revision, int64_t mtime_ns, uint64_t size_bytes, std::vector<std::array<float, 3>> points, std::optional<std::array<float, 4>> box, uint64_t refine_request, int refine_candidate, const std::string& weights, int export_candidate, bool exclude, nb::object sequence, nb::object semantic) {
             require_ui_texture_creation_thread();
             auto* gui = get_gui_manager();
             if (!gui)
@@ -4966,7 +5173,27 @@ namespace lfs::python {
                     };
                 }
             }
-            return gui->asyncTasks().assistedMasking().submit(std::move(input)); }, nb::arg("path"), nb::arg("revision"), nb::arg("mtime_ns"), nb::arg("size_bytes"), nb::arg("points"), nb::arg("box") = nb::none(), nb::arg("refine_request") = 0, nb::arg("refine_candidate") = -1, nb::arg("weights") = "", nb::arg("export_candidate") = -1, nb::arg("exclude") = false, nb::arg("sequence") = nb::none(), "UI thread: queue native SAM inference, sequence tracking/inspection, or render a selected original-resolution mask. Apply is a separate explicit action.");
+            if (!semantic.is_none()) {
+                const auto context = nb::cast<nb::dict>(semantic);
+                if (!context.contains("descriptions"))
+                    throw std::invalid_argument(LOC("image_preview.sam_semantic_invalid"));
+                vis::gui::AssistedMaskSemantic selection;
+                selection.prepare_weights = [](const std::function<bool()>& cancelled) {
+                    return preprocessing::ensure_llmdet_weights(true, cancelled);
+                };
+                const auto rows = nb::cast<nb::list>(context["descriptions"]);
+                if (rows.empty() || rows.size() > 16)
+                    throw std::invalid_argument(LOC("image_preview.sam_semantic_invalid"));
+                for (const auto row : rows) {
+                    if (nb::len(row) > 256)
+                        throw std::invalid_argument(LOC("image_preview.sam_semantic_invalid"));
+                    selection.descriptions.push_back(nb::cast<std::vector<int>>(row));
+                }
+                if (context.contains("confidence"))
+                    selection.confidence = nb::cast<float>(context["confidence"]);
+                input.semantic = std::move(selection);
+            }
+            return gui->asyncTasks().assistedMasking().submit(std::move(input)); }, nb::arg("path"), nb::arg("revision"), nb::arg("mtime_ns"), nb::arg("size_bytes"), nb::arg("points"), nb::arg("box") = nb::none(), nb::arg("refine_request") = 0, nb::arg("refine_candidate") = -1, nb::arg("weights") = "", nb::arg("export_candidate") = -1, nb::arg("exclude") = false, nb::arg("sequence") = nb::none(), nb::arg("semantic") = nb::none(), "UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; the shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.");
         m.def("sam_preview_sequence_frames", [](const std::string& run, size_t first, size_t count) {
             require_ui_texture_creation_thread();
             nb::list result;
@@ -4981,6 +5208,8 @@ namespace lfs::python {
                     item["approved"] = frame.approved;
                     item["mask_path"] = core::path_to_utf8(frame.mask_path);
                     item["keyframe"] = frame.keyframe;
+                    item["matched_objects"] = frame.matched_objects;
+                    item["semantic_limited"] = frame.semantic_limited;
                     result.append(std::move(item));
                 }
             }
@@ -5022,6 +5251,9 @@ namespace lfs::python {
             result["completed"] = state.completed;
             result["total"] = state.total;
             result["approved"] = state.approved;
+            result["empty_approved"] = state.empty_approved;
+            result["matched_objects"] = state.matched_objects;
+            result["semantic_limited"] = state.semantic_limited;
             nb::list overlays;
             for (const auto& mask : state.overlays)
                 overlays.append(nb::cast(PyTensor(mask)));
@@ -5910,7 +6142,7 @@ namespace lfs::python {
                         modes.push_back(gamepad_binding_contexts[m]);
                 catalog["actions"].push_back({{"id", gamepad_actions[a]}, {"continuous", continuousAction(a)}, {"modes", modes}});
             }
-            for (int c = -1; c < SDL_GAMEPAD_AXIS_COUNT + SDL_GAMEPAD_BUTTON_COUNT; ++c)
+            for (int c = -1; c < static_cast<int>(SDL_GAMEPAD_AXIS_COUNT) + static_cast<int>(SDL_GAMEPAD_BUTTON_COUNT); ++c)
                 catalog["controls"].push_back({{"id", controlName(c)}, {"axis", c >= 0 && c < SDL_GAMEPAD_AXIS_COUNT}, {"signed", c >= 0 && c < SDL_GAMEPAD_AXIS_LEFT_TRIGGER}, {"index", c < SDL_GAMEPAD_AXIS_COUNT ? c : c - SDL_GAMEPAD_AXIS_COUNT}});
             return catalog.dump();
         });
@@ -6134,6 +6366,7 @@ namespace lfs::python {
                 result["resolution_scale"] = preferences.resolution_scale;
                 result["scene_units_per_meter"] = preferences.scene_units_per_meter;
                 result["move_speed"] = preferences.move_speed;
+                result["show_hands"] = preferences.show_hands;
                 return result;
             },
             "Get the VR preferences");
@@ -6141,18 +6374,47 @@ namespace lfs::python {
         m.def(
             "set_vr_preferences",
             [](const bool enabled, const float resolution_scale, const float scene_units_per_meter,
-               const float move_speed, const bool persist) {
+               const float move_speed, const bool show_hands, const bool persist) {
                 invoke_on_viewer([=] {
                     lfs::core::events::cmd::SetVrPreferences{.enabled = enabled,
                                                              .resolution_scale = resolution_scale,
                                                              .scene_units_per_meter = scene_units_per_meter,
                                                              .move_speed = move_speed,
+                                                             .show_hands = show_hands,
                                                              .persist = persist}
                         .emit();
                 });
             },
             nb::arg("enabled"), nb::arg("resolution_scale"), nb::arg("scene_units_per_meter"), nb::arg("move_speed"),
-            nb::arg("persist") = true, "Set the VR preferences; VR support takes effect after restart");
+            nb::arg("show_hands") = true, nb::arg("persist") = true,
+            "Set the VR preferences; VR support takes effect after restart");
+
+        m.def(
+            "get_vr_runtimes",
+            [] {
+                const auto runtimes = vis::vr::installedOpenXrRuntimes();
+                nb::dict result;
+                result["active"] = runtimes.active;
+                result["selected"] = vis::UserPreferences::instance().vrRuntime();
+                nb::list installed;
+                for (const auto& runtime : runtimes.installed) {
+                    nb::dict entry;
+                    entry["name"] = runtime.name;
+                    entry["manifest"] = runtime.manifest;
+                    installed.append(entry);
+                }
+                result["installed"] = installed;
+                return result;
+            },
+            "Get the OpenXR runtimes installed on this computer, the name of the system's active one, and the "
+            "manifest of the one chosen for VR (empty: the active one)");
+
+        m.def(
+            "set_vr_runtime",
+            [](const std::string& manifest) { vis::UserPreferences::instance().setVrRuntime(manifest); },
+            nb::arg("manifest"),
+            "Choose the OpenXR runtime VR uses by its manifest path; empty follows the system's active runtime. "
+            "Takes effect after restart");
 
         m.def(
             "get_mcp_port_override",
@@ -6315,6 +6577,9 @@ namespace lfs::python {
                 return path;
             },
             "Return the MCP per-session log directory");
+
+        m.def("open_preferences", &vis::gui::openPreferencesPanel,
+              nb::arg("section") = "", "Open Preferences at the requested section");
 
         m.def(
             "take_preferences_section_request",

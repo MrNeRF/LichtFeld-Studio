@@ -194,6 +194,7 @@ namespace lfs::vis::gui {
         virtual void setPollVisibility(bool visible) { (void)visible; }
         virtual bool isVisibleForAnimation() const { return true; }
         virtual void on_visibility_changed(bool visible) { (void)visible; }
+        virtual void suspendInput() {}
         // GUI-thread notifications. Retained panels schedule work only when
         // their host geometry or an external data producer changes.
         virtual void on_layout_changed() {}
@@ -245,6 +246,8 @@ namespace lfs::vis::gui {
         PollDependency poll_dependencies = PollDependency::ALL;
         bool is_native = true;
         bool tab_closeable = false;
+        // Session-only choice; retained when a desktop host is recreated.
+        bool native_window_pinned = false;
         int consecutive_errors = 0;
         bool error_disabled = false;
         float initial_width = 0;
@@ -436,7 +439,8 @@ namespace lfs::vis::gui {
         [[nodiscard]] uint64_t visibility_revision() const;
         [[nodiscard]] bool has_active_floating_drag() const;
         void cancel_floating_interactions();
-        bool isPositionOverFloatingPanel(double x, double y) const;
+        void suspend_input(PanelSpace space);
+        bool isPositionOverFloatingPanel(double x, double y, std::string_view above_panel = {}) const;
         void set_panel_enabled(const std::string& id, bool enabled);
         bool bring_panel_to_front(const std::string& id);
         [[nodiscard]] std::optional<FloatingWindowState> floating_window_state(const std::string& id) const;
@@ -461,6 +465,8 @@ namespace lfs::vis::gui {
         std::optional<double> nextScheduledAnimationDelayForVisiblePanels(
             PanelAnimationVisibility visibility) const;
         bool set_panel_label(const std::string& id, const std::string& new_label);
+        [[nodiscard]] bool native_window_pinned(std::string_view id) const;
+        bool set_native_window_pinned(std::string_view id, bool pinned);
         void refresh_localized_labels();
         bool set_panel_order(const std::string& id, int new_order);
         bool set_panel_space(const std::string& id, PanelSpace new_space);
@@ -506,6 +512,7 @@ namespace lfs::vis::gui {
         std::unordered_map<std::string, std::string>
             requested_panel_payloads_;
         uint64_t next_float_stack_order_ = 1;
+        bool explicit_floating_raise_pending_ = false;
         uint64_t registration_revision_ = 0;
         uint64_t visibility_revision_ = 0;
         uint64_t localized_label_generation_ = 0;

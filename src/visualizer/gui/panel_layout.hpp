@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "core/side_dock.hpp"
 #include "gui/layout_state.hpp"
 #include "gui/panel_registry.hpp"
 #include "gui/resize_geometry.hpp"
@@ -28,6 +29,10 @@ namespace lfs::vis::gui {
     struct DockHorizontalLayout {
         float x = 0.0f;
         float width = 0.0f;
+
+        [[nodiscard]] bool containsResizePointer(float mouse_x, float mouse_y, float edge, float scale) const {
+            return mouse_x >= x && mouse_x < x + width && resizeHitZone(edge, scale).contains(mouse_y);
+        }
     };
 
     struct LeftDockLayout {
@@ -36,6 +41,11 @@ namespace lfs::vis::gui {
         float toolbar_x = 0.0f;
         float edge_min_x = 0.0f;
         float edge_max_x = 0.0f;
+
+        [[nodiscard]] bool containsResizePointer(float x, float y, float top, float height) const {
+            return panel_width > 0.0f && x >= edge_min_x && x < edge_max_x &&
+                   y >= top && y < top + height;
+        }
     };
 
     enum class CursorRequest : uint8_t { None,
@@ -84,6 +94,9 @@ namespace lfs::vis::gui {
         float python_console_width = -1.0f;
         float bottom_dock_height = 320.0f;
         float left_dock_width = 320.0f;
+        bool left_dock_collapsed = false;
+        bool right_dock_collapsed = false;
+        bool bottom_dock_collapsed = false;
         bool show_sequencer = false;
         std::string active_tab_id;
         std::string bottom_dock_active_tab_id;
@@ -150,25 +163,39 @@ namespace lfs::vis::gui {
         void enforceWidthConstraints(bool show_main_panel, bool ui_hidden,
                                      const ScreenState& screen);
 
-        float getRightPanelWidth() const { return right_panel_width_; }
+        float getRightPanelWidth() const { return right_dock_collapsed_ ? 0.0f : right_panel_width_; }
+        bool isLeftDockCollapsed() const { return left_dock_collapsed_; }
+        bool isRightDockCollapsed() const { return right_dock_collapsed_; }
+        void setSideDockCollapsed(lfs::core::SideDock side, bool collapsed);
         float getScenePanelRatio() const { return scene_panel_ratio_; }
         [[nodiscard]] float scenePanelHeight(float avail_h, float dpi) const;
         void setScenePanelHeight(float height, float panel_height);
         float getPythonConsoleWidth() const { return python_console_width_; }
+        float resolvePythonConsoleWidth(const ScreenState& screen) const;
+        void setPythonConsoleWidth(float width) { python_console_width_ = width; }
+        float computeBottomDockReservedHeight(bool show_main_panel, bool ui_hidden,
+                                              const ScreenState& screen) const;
         float getBottomDockHeight() const { return bottom_dock_height_; }
+        bool isLeftDockResizing() const { return left_dock_resizing_; }
+        bool isBottomDockCollapsed() const { return bottom_dock_collapsed_; }
         bool isBottomDockVisible() const { return bottom_dock_visible_; }
+        bool isBottomDockExpanded() const { return bottom_dock_visible_ && !bottom_dock_collapsed_; }
         float bottomDockTopY() const { return bottom_dock_top_y_; }
         const std::vector<PanelSummary>& bottomDockTabs() const { return bottom_dock_tabs_; }
         const std::string& getBottomDockActiveTab() const { return bottom_dock_active_tab_id_; }
         bool isBottomDockHoveringEdge() const { return bottom_dock_hovering_edge_; }
         bool isBottomDockResizing() const { return bottom_dock_resizing_; }
         void setBottomDockActiveTab(const std::string& id);
+        static bool leftDockResizeHovered(const LeftDockLayout& layout, const PanelInputState& input,
+                                          float top, float height);
         bool bottomDockActiveTabChanged() const { return bottom_dock_active_tab_changed_; }
         PanelDrawBounds bottomDockTabBarRect() const { return bottom_dock_tab_bar_rect_; }
         float getLeftDockWidth() const { return left_dock_width_; }
         float getLeftDockPreferredWidth() const { return left_dock_preferred_width_; }
         void setLeftDockWidth(float width);
         bool isLeftDockVisible() const { return left_dock_visible_; }
+        [[nodiscard]] bool willRenderLeftDock(bool show_main_panel, bool ui_hidden,
+                                              const ScreenState& screen) const;
         bool isShowSequencer() const { return show_sequencer_; }
         void setShowSequencer(bool v);
 
@@ -181,7 +208,8 @@ namespace lfs::vis::gui {
         // Scene tabs, filter chips, search and footer take about 130 dp; this keeps
         // three tree rows visible under them.
         static constexpr float SCENE_PANEL_MIN_HEIGHT = 200.0f;
-        static constexpr float DOCK_GRIP_H = 8.0f;
+        // Visual strip height. The pointer band is defined by resizeHitZone.
+        static constexpr float DOCK_GRIP_H = 4.0f;
         static constexpr float TAB_BAR_H = 28.0f;
         static constexpr float RIGHT_TAB_BAR_W = 28.0f;
         static constexpr float RIGHT_PANEL_SECTION_GAP = 4.0f;
@@ -196,13 +224,9 @@ namespace lfs::vis::gui {
         float computeViewportWidth(bool show_main_panel, bool ui_hidden,
                                    bool python_console_visible,
                                    const ScreenState& screen) const;
-        float computeBottomDockReservedHeight(bool show_main_panel, bool ui_hidden,
-                                              const ScreenState& screen) const;
         float computeLeftDockReservedWidth(bool show_main_panel, bool ui_hidden,
                                            const ScreenState& screen) const;
         [[nodiscard]] bool shouldReserveLeftDockWidth() const;
-        [[nodiscard]] bool willRenderLeftDock(bool show_main_panel, bool ui_hidden,
-                                              const ScreenState& screen) const;
         [[nodiscard]] float maxLeftDockPanelWidth(bool show_main_panel, bool ui_hidden,
                                                   const ScreenState& screen) const;
         [[nodiscard]] float maxRightPanelWidth(bool show_main_panel, bool ui_hidden,
@@ -210,6 +234,8 @@ namespace lfs::vis::gui {
 
         // Effective widths are clamped to the window every frame; preferred widths
         // hold the user's choice so the panels grow back when the window does.
+        bool left_dock_collapsed_ = false;
+        bool right_dock_collapsed_ = false;
         float right_panel_width_ = 360.0f;
         float right_panel_preferred_width_ = 360.0f;
         float scene_panel_ratio_ = 0.4f;
@@ -223,6 +249,7 @@ namespace lfs::vis::gui {
         bool bottom_dock_hovering_edge_ = false;
         ResizeDrag bottom_dock_drag_{};
         bool bottom_dock_visible_ = false;
+        bool bottom_dock_collapsed_ = false;
         float bottom_dock_top_y_ = -1.0f;
 
         float left_dock_width_ = 320.0f;

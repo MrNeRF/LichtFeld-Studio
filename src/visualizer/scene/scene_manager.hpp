@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/export.hpp"
@@ -148,6 +149,8 @@ namespace lfs::vis {
                                                                    bool keep_children = false);
         [[nodiscard]] BatchNodeRemovalResult removeNodesByIdsWithResult(const std::vector<core::NodeId>& ids,
                                                                         bool keep_children = false);
+        using DisabledCameraRemovalResult = lfs::Result<size_t>;
+        [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);
@@ -393,7 +396,7 @@ namespace lfs::vis {
         void handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
         void handleCropByPolygon(const glm::mat4& world_transform, const core::CropPolygonData& polygon, core::NodeId target_node_id);
         void cropPointCloudByPolygon(core::NodeId node_id, const glm::mat4& world_transform,
-                                     const core::CropPolygonData& polygon);
+                                     const core::CropPolygonData& polygon, core::NodeId source_volume_id);
         void handleRenamePly(const lfs::core::events::cmd::RenamePLY& event);
         void handleAddCropBox(std::string node_name);
         void handleAddCropBox(core::NodeId node_id);

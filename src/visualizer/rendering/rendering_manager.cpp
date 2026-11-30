@@ -147,6 +147,10 @@ namespace lfs::vis {
         panel_grid_planes_.fill(clampGridPlane(plane));
     }
 
+    SplitViewPanelId RenderingManager::focusedGridPanelLocked() const {
+        return isSplitWipeActive() ? SplitViewPanelId::Left : split_view_service_.focusedPanel();
+    }
+
     // RenderingManager Implementation
     RenderingManager::RenderingManager() {
         (void)applyRenderingDefaults(settings_, UserPreferences::instance().renderingDefaults());
@@ -256,6 +260,13 @@ namespace lfs::vis {
     }
 
     void RenderingManager::markDirty(const DirtyMask flags, const FrameReason reason, std::string detail) {
+        // Splat data or selection may have changed in place unless the reason is SettingsChange.
+        if (reason != FrameReason::SettingsChange) {
+            if ((flags & DirtyFlag::SPLATS) != 0)
+                point_cloud_data_revision_.fetch_add(1, std::memory_order_relaxed);
+            if ((flags & DirtyFlag::SELECTION) != 0)
+                point_cloud_preview_selection_revision_.fetch_add(1, std::memory_order_relaxed);
+        }
         frame_demand_ledger_.request(FrameRequest{.reason = reason,
                                                   .scope = FrameScope::View,
                                                   .views = 1,
@@ -615,7 +626,6 @@ namespace lfs::vis {
         vulkan_viewport_image_size_ = size;
         vulkan_viewport_image_alloc_size_ = alloc_size.x > 0 && alloc_size.y > 0 ? alloc_size : size;
         vulkan_viewport_image_flip_y_ = flip_y;
-        vulkan_gt_comparison_content_size_ = {0, 0};
     }
 
     void RenderingManager::releaseSceneRenderResources() {
@@ -799,8 +809,7 @@ namespace lfs::vis {
                 split_view_service_.isGTComparisonActive(sanitized_settings)) {
                 sanitized_settings.show_camera_frustums = false;
             }
-            const int focused_panel_index =
-                static_cast<int>(splitViewPanelIndex(split_view_service_.focusedPanel()));
+            const auto focused_panel_index = splitViewPanelIndex(focusedGridPanelLocked());
             const bool grid_plane_changed = settings_.grid_plane != sanitized_settings.grid_plane;
             lod_enabled_turned_on = !settings_.lod_enabled && sanitized_settings.lod_enabled;
             lod_request_changed =
@@ -859,7 +868,7 @@ namespace lfs::vis {
             } else {
                 syncGridPlanesLocked(settings_.grid_plane);
             }
-            markDirty(dirty_flags, lfs::vis::FrameReason::SceneChange);
+            markDirty(dirty_flags, lfs::vis::FrameReason::SettingsChange);
         }
 
         if (lod_request_changed && lod_controller_) {
@@ -1022,7 +1031,17 @@ namespace lfs::vis {
 
     bool RenderingManager::isIndependentSplitViewActive() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        return split_view_service_.isIndependentDualActive(settings_);
+        return split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive();
+    }
+
+    void RenderingManager::setIndependentPanelOverrides(std::optional<IndependentSplitOverrides> overrides) {
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            independent_panel_overrides_ = std::move(overrides);
+            if (split_view_service_.isIndependentDualActive(settings_))
+                settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())];
+        }
+        markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
     }
 
     float RenderingManager::getSplitPosition() const {
@@ -1034,7 +1053,7 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         split_view_service_.setFocusedPanel(panel);
         if (split_view_service_.isIndependentDualActive(settings_)) {
-            settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(panel)];
+            settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())];
         }
     }
 
@@ -1047,12 +1066,13 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         const int clamped_plane = clampGridPlane(plane);
         const bool independent_split_active = split_view_service_.isIndependentDualActive(settings_);
+        const auto grid_panel = isSplitWipeActive() ? SplitViewPanelId::Left : panel;
         if (independent_split_active) {
-            panel_grid_planes_[splitViewPanelIndex(panel)] = clamped_plane;
+            panel_grid_planes_[splitViewPanelIndex(grid_panel)] = clamped_plane;
         } else {
             syncGridPlanesLocked(clamped_plane);
         }
-        if (!independent_split_active || split_view_service_.focusedPanel() == panel) {
+        if (!independent_split_active || focusedGridPanelLocked() == grid_panel) {
             settings_.grid_plane = clamped_plane;
         }
         markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -1286,7 +1306,9 @@ namespace lfs::vis {
     std::optional<float> RenderingManager::getSplitDividerScreenX(const glm::vec2& viewport_pos,
                                                                   const glm::vec2& viewport_size) const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        if (!split_view_service_.isActive(settings_)) {
+        if (!split_view_service_.isActive(settings_) ||
+            (splitViewUsesGTComparison(settings_.split_view_mode) &&
+             gtComparisonShowsLoss(settings_.gt_comparison_mode))) {
             return std::nullopt;
         }
 
@@ -1304,7 +1326,7 @@ namespace lfs::vis {
 
     Viewport& RenderingManager::resolvePanelViewport(Viewport& primary_viewport, const SplitViewPanelId panel) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        if (split_view_service_.isIndependentDualActive(settings_) &&
+        if (split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive() &&
             panel == SplitViewPanelId::Right) {
             return split_view_service_.secondaryViewport();
         }
@@ -1315,7 +1337,7 @@ namespace lfs::vis {
         const Viewport& primary_viewport,
         const SplitViewPanelId panel) const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        if (split_view_service_.isIndependentDualActive(settings_) &&
+        if (split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive() &&
             panel == SplitViewPanelId::Right) {
             return split_view_service_.secondaryViewport();
         }

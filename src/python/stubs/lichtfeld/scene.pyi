@@ -242,6 +242,10 @@ class SelectionGroup:
 
 class CropBox:
     @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
+    @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
 
@@ -263,6 +267,10 @@ class CropBox:
 
 class Ellipsoid:
     @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
+    @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
 
@@ -283,6 +291,10 @@ class Ellipsoid:
         """List available attributes"""
 
 class CropPolygon:
+    @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
     @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
@@ -401,6 +413,10 @@ class SceneNode:
     @property
     def parent_id(self) -> int:
         """Parent node identifier (-1 for root)"""
+
+    @property
+    def crop_role(self) -> str | None:
+        """Point-cloud crop role: roi or crop, or None"""
 
     @property
     def children(self) -> list[int]:
@@ -759,6 +775,10 @@ class Scene:
     @property
     def selection_mask(self) -> lichtfeld.Tensor | None:
         """Current selection mask tensor [N] uint8 (None if no selection)"""
+
+    @property
+    def visible_selection_mask(self) -> lichtfeld.Tensor | None:
+        """Selection mask in combined_model() row order (None if unavailable)"""
 
     def set_selection(self, indices: Sequence[int]) -> None:
         """Set selection from index tensor"""

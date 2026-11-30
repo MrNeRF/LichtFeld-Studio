@@ -16,7 +16,7 @@ namespace fast_lfs::rasterization {
     void set_force_generic_preprocess_for_testing(bool force) noexcept;
     [[nodiscard]] bool force_generic_preprocess_for_testing() noexcept;
 
-    void backward(
+    bool backward(
         const float* densification_error_map,
         const float* grad_image,
         const BackgroundAlphaGradient& background_grad,
@@ -37,20 +37,28 @@ namespace fast_lfs::rasterization {
         const uint* sorted_primitive_indices,
         const unsigned char* contributor_masks,
         const uint* contributor_positions,
-        uint* primitive_touched,
+        std::uint8_t* primitive_touched,
         const uint* primitive_work_indices,
+        const uint* visible_indices,
+        const std::uint8_t* active_block_flag,
+        const uint* active_block_ids,
+        const int n_active_blocks,
+        char* sparse_rebound_blob,
         float* grad_opacity_helper,
         float3* grad_color_helper,
+        float3* grad_color_mean_helper,
         float2* grad_mean2d_helper,
         float3* grad_conic_helper,
         float* grad_depth_helper,
-        float3* grad_normal_helper, // [N] or nullptr, required when grad_normal != nullptr
-        float4* grad_w2c,
+        float3* grad_normal_helper,  // [N] or nullptr, required when grad_normal != nullptr
+        float4* grad_w2c,            // [4] rows or nullptr; dL/d(w2c) rows 0-2 are added
+        float3* grad_cam_position,   // [1] or nullptr, required with grad_w2c; dL/d(cam_position) is added
         float* densification_weight, // [N] or nullptr
         float* densification_error,  // [N] or nullptr
         const int n_primitives,
         const int n_instances,
         const int n_visible,
+        const int visible_capacity,
         const int active_sh_bases,
         const int sh_layout_bases,
         const int width,
@@ -60,6 +68,7 @@ namespace fast_lfs::rasterization {
         const float cx,
         const float cy,
         bool mip_filter,
+        float dilation_scale,
         DensificationType densification_type,
         FusedAdamSettings fused_adam,
         // model-truth shN-rest decode binds (fused Adam's copy is
@@ -69,9 +78,14 @@ namespace fast_lfs::rasterization {
         const uint shN_value_bits,
         const float* edge_weight_map,
         float* edge_score_out,
-        float* impact_sum_out,
-        float* impact_peak_out,
         cudaStream_t stream,
         const ColorVarianceLoss& color_variance = {});
+
+    void flush_lazy_adam(
+        const FusedAdamSettings& fused_adam,
+        const int n_primitives,
+        const int active_sh_bases,
+        const int sh_layout_bases,
+        cudaStream_t stream);
 
 } // namespace fast_lfs::rasterization

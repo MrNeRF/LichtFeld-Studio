@@ -5,6 +5,7 @@
 
 #include "project/session_state.hpp"
 #include "core/native_fs.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
@@ -817,6 +818,7 @@ namespace lfs::vis::project {
                 required_field("orthographic", &RenderSettings::orthographic),
                 required_field("ortho_scale", &RenderSettings::ortho_scale),
                 required_field("depth_view", &RenderSettings::depth_view),
+                optional_field("normal_view", &RenderSettings::normal_view),
                 required_field("depth_view_min", &RenderSettings::depth_view_min),
                 required_field("depth_view_max", &RenderSettings::depth_view_max),
                 enum_field("depth_visualization_mode", &RenderSettings::depth_visualization_mode,
@@ -1723,6 +1725,9 @@ namespace lfs::vis::project {
                     optional_field("python_console_width", &gui::PanelLayoutProjectState::python_console_width),
                     optional_field("bottom_dock_height", &gui::PanelLayoutProjectState::bottom_dock_height),
                     optional_field("left_dock_width", &gui::PanelLayoutProjectState::left_dock_width),
+                    optional_field("left_dock_collapsed", &gui::PanelLayoutProjectState::left_dock_collapsed),
+                    optional_field("right_dock_collapsed", &gui::PanelLayoutProjectState::right_dock_collapsed),
+                    optional_field("bottom_dock_collapsed", &gui::PanelLayoutProjectState::bottom_dock_collapsed),
                     optional_field("sequencer_visible", &gui::PanelLayoutProjectState::show_sequencer),
                     optional_field("bottom_dock_active_tab", &gui::PanelLayoutProjectState::bottom_dock_active_tab_id),
                     optional_field("tab_scroll_offset", &gui::PanelLayoutProjectState::tab_scroll_offset),
@@ -2051,7 +2056,7 @@ namespace lfs::vis::project {
                 {"VIEW", "render_settings.ppisp_mode", integers({0, 1}), static_cast<int>(PPISP::AUTO)},
                 {"VIEW", "render_settings.environment_mode", integers({0, 1}), static_cast<int>(Environment::SolidColor)},
                 {"VIEW", "render_settings.split_view_mode", integers({0, 1, 2, 3}), static_cast<int>(SplitViewMode::Disabled)},
-                {"VIEW", "render_settings.gt_comparison_mode", integers({0, 1, 2}), static_cast<int>(Comparison::RGB)},
+                {"VIEW", "render_settings.gt_comparison_mode", integers({0, 1, 2, 3}), static_cast<int>(Comparison::RGB)},
                 {"VIEW", "render_settings.depth_visualization_mode", integers({0, 1}), static_cast<int>(Depth::Palette)},
                 {"VIEW", "tools.selection_submode", string_parser([](const std::string_view value) {
                      return selection_submode_from_name(value).has_value();
@@ -2060,7 +2065,7 @@ namespace lfs::vis::project {
                 {"VIEW", "tools.active_tool_id", string_parser([](const std::string_view value) {
                      static constexpr std::array builtins{
                          "builtin.select", "builtin.translate", "builtin.rotate",
-                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox"};
+                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox", "builtin.crop", "builtin.roi"};
                      const auto tools = UnifiedToolRegistry::instance().getAllTools();
                      return std::ranges::find(builtins, value) != builtins.end() ||
                             std::ranges::any_of(tools, [&](const auto* tool) {
@@ -2695,8 +2700,13 @@ namespace lfs::vis::project {
             }
         }
 
-        const auto settings =
-            rendering_manager->getSettings();
+        auto settings = rendering_manager->getSettings();
+        const auto alignment = op::ModelAlignmentOperator::savedViewSession();
+        if (alignment) {
+            settings.split_view_mode = alignment->previous_mode;
+            settings.split_position = alignment->previous_position;
+            settings.split_view_offset = alignment->previous_offset;
+        }
         Json bookmarks_json = Json::array();
         for (const auto& bookmark : bookmarks) {
             auto item =
@@ -2711,11 +2721,10 @@ namespace lfs::vis::project {
 
         const auto primary =
             capturePanelCameraProjectState(
-                viewer.getViewport(), settings.ortho_scale);
+                alignment ? alignment->previous_primary : viewer.getViewport(), settings.ortho_scale);
         const auto secondary =
             capturePanelCameraProjectState(
-                rendering_manager
-                    ->projectSecondaryViewport(),
+                alignment ? alignment->previous_secondary : rendering_manager->projectSecondaryViewport(),
                 settings.ortho_scale);
         const auto& tool_registry =
             UnifiedToolRegistry::instance();
@@ -3365,6 +3374,10 @@ namespace lfs::vis::project {
             gui::PanelLayoutProjectState layout =
                 gui_manager->panelLayout()
                     .captureProjectState();
+            // Older projects have no collapse flags: start their docks expanded.
+            layout.left_dock_collapsed = false;
+            layout.right_dock_collapsed = false;
+            layout.bottom_dock_collapsed = false;
             (void)read_fields(
                 fixed,
                 layout,
@@ -4015,7 +4028,7 @@ namespace lfs::vis::project {
                                     "active_tool_id")
                     .value_or(std::string{});
 
-            if (active_tool == "builtin.cropbox") {
+            if (active_tool == "builtin.cropbox" || active_tool == "builtin.crop" || active_tool == "builtin.roi") {
                 const auto operation =
                     scalar<std::string>(*tools,
                                         "crop_operation")
@@ -4023,10 +4036,8 @@ namespace lfs::vis::project {
                 const auto gizmo_type =
                     operation == "rotate" ? "rotate" : operation == "scale" ? "scale"
                                                                             : "translate";
-                editor.setActiveOperator(
-                    "builtin.cropbox", gizmo_type);
-                registry.setActiveTool(
-                    "builtin.cropbox");
+                editor.setActiveOperator(active_tool, gizmo_type);
+                registry.setActiveTool(active_tool);
                 gui_manager->gizmo()
                     .setCropToolShape(
                         scalar<std::string>(

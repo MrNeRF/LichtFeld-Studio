@@ -45,6 +45,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <unordered_set>
 #include <variant>
 
 namespace lfs::training {
@@ -460,6 +461,7 @@ namespace lfs::training {
             install.parent_id = context.parent_id;
             install.point_cloud_node_id = context.point_cloud_node_id;
             install.node_transform = context.node_transform;
+            install.roi_identity = context.roi_identity;
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
@@ -1089,6 +1091,15 @@ namespace lfs::training {
                     }
                 }
 
+                const std::unordered_set<int> disabled_uids(params.disabled_camera_uids.begin(),
+                                                            params.disabled_camera_uids.end());
+                for (const auto* node : scene.getNodes()) {
+                    if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
+                        disabled_uids.contains(node->camera->uid())) {
+                        scene.setCameraTrainingEnabled(node->id, false);
+                    }
+                }
+
                 LOG_INFO("Loaded dataset '{}' into scene: {} train{} cameras{}",
                          dataset_name, train_count,
                          hold_out ? std::format(" + {} val", val_count) : "",
@@ -1172,13 +1183,14 @@ namespace lfs::training {
                        : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
                              scene.getWorldTransform(volume.id);
         };
-        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(context.point_cloud_node_id));
+        if (const auto* polygon_node = scene.getNodeById(scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON));
             polygon_node && polygon_node->crop_polygon) {
+            context.roi_identity = PreservedRoiIdentity{polygon_node->uuid, polygon_node->name, polygon_node->visible, polygon_node->locked};
             context.preserved_crop_polygon = *polygon_node->crop_polygon;
             context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
         }
 
-        const lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(context.point_cloud_node_id);
+        const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return context;
         }
@@ -1186,6 +1198,7 @@ namespace lfs::training {
         if (!cropbox_node || !cropbox_node->cropbox) {
             return context;
         }
+        context.roi_identity = PreservedRoiIdentity{cropbox_node->uuid, cropbox_node->name, cropbox_node->visible, cropbox_node->locked};
         context.preserved_cropbox_data = *cropbox_node->cropbox;
         context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
         context.has_preserved_cropbox = true;
@@ -1379,6 +1392,26 @@ namespace lfs::training {
             scene.setNodeTransform(model_id, install.node_transform);
         }
         scene.setTrainingModelNode(model_id);
+        if (install.roi_identity && (install.has_preserved_cropbox || install.preserved_crop_polygon)) {
+            lfs::core::Scene::RestoreNodeDesc desc;
+            desc.uuid = install.roi_identity->uuid;
+            desc.name = install.roi_identity->name;
+            desc.parent = model_id;
+            desc.visible = install.roi_identity->visible;
+            desc.locked = install.roi_identity->locked;
+            if (install.has_preserved_cropbox) {
+                desc.type = lfs::core::NodeType::CROPBOX;
+                desc.local_transform = install.preserved_cropbox_transform;
+                desc.cropbox = std::make_unique<lfs::core::CropBoxData>(install.preserved_cropbox_data);
+            } else {
+                desc.type = lfs::core::NodeType::CROP_POLYGON;
+                desc.local_transform = install.preserved_crop_polygon_transform;
+                desc.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*install.preserved_crop_polygon);
+            }
+            if (scene.restoreNodeWithUuid(std::move(desc)) == lfs::core::NULL_NODE)
+                return std::unexpected("Failed to preserve the training ROI in the scene");
+            return {};
+        }
         if (install.has_preserved_cropbox) {
             const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
             if (model_cropbox_id != lfs::core::NULL_NODE) {
@@ -1408,7 +1441,7 @@ namespace lfs::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(model->id);
+        lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             cropbox_id = scene.addCropBox("Model_cropbox", model->id);
         }
@@ -1684,14 +1717,16 @@ namespace lfs::training {
         // A metadata save can change PRMS after the last CKPT was captured.
         // Explicit command-line overrides still take precedence on resume.
         auto resumed_params = trainer->getParams();
+        // Retain the effective folder used to hydrate cameras and load sidecar masks.
+        resumed_params.dataset.images = params.dataset.images;
         if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
             auto retention = document.parameters().checkpoint_retention(
                 resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);
             if (!retention)
                 return std::unexpected(lfs::format_for_developer(retention.error()));
             resumed_params.optimization.keep_all_checkpoints = *retention;
-            trainer->setParams(resumed_params);
         }
+        trainer->setParams(resumed_params);
         const int restored_iteration = **restored;
         if (restored_iteration != expected_iteration ||
             trainer->get_current_iteration() !=
