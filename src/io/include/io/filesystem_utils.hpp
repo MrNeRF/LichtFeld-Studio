@@ -133,6 +133,58 @@ namespace lfs::io {
         return lfs::core::native_fs::is_regular_file(path, ec);
     }
 
+    struct OpfProjectLookup {
+        std::filesystem::path path;
+        size_t match_count = 0;
+
+        [[nodiscard]] bool found() const noexcept { return !path.empty() && match_count == 1; }
+        [[nodiscard]] bool ambiguous() const noexcept { return match_count > 1; }
+    };
+
+    namespace detail {
+        [[nodiscard]] inline bool has_opf_extension(const std::filesystem::path& path) {
+            return normalize_lookup_key(path.extension()) == ".opf";
+        }
+
+        [[nodiscard]] inline OpfProjectLookup scan_direct_opf_files(const std::filesystem::path& dir) {
+            OpfProjectLookup result;
+            if (!safe_is_directory(dir))
+                return result;
+
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(dir), ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                std::error_code file_ec;
+                if (!it->is_regular_file(file_ec) || file_ec)
+                    continue;
+                const auto entry = lfs::core::native_fs::entry_path(dir, it->path());
+                const auto filename = lfs::core::path_to_utf8(entry.filename());
+                if (filename.starts_with("._"))
+                    continue;
+                if (has_opf_extension(entry)) {
+                    ++result.match_count;
+                    if (result.match_count == 1) {
+                        result.path = entry;
+                    } else {
+                        result.path.clear();
+                    }
+                }
+            }
+            return result;
+        }
+    } // namespace detail
+
+    // Locate an OPF project file from a direct .opf file path or a directory containing a .opf file.
+    [[nodiscard]] inline OpfProjectLookup find_opf_project_file(const std::filesystem::path& path) {
+        if (safe_is_regular_file(path)) {
+            if (detail::has_opf_extension(path)) {
+                return OpfProjectLookup{.path = path, .match_count = 1};
+            }
+            return {};
+        }
+        return detail::scan_direct_opf_files(path);
+    }
+
     // Case-insensitive file finding
     inline std::filesystem::path find_file_ci(const std::filesystem::path& dir, const std::string& target) {
         if (!safe_exists(dir) || !safe_is_directory(dir))
@@ -793,14 +845,22 @@ namespace lfs::io {
             normalize_absolute_dir_path(images_dir));
     }
 
-    // Resolves a dataset directory or manifest file (such as transforms.json) to its root directory.
+    // Returns true for existing regular dataset manifest files (transforms.json, project.opf, etc.).
+    [[nodiscard]] inline bool is_dataset_manifest_file(const std::filesystem::path& path) {
+        if (!safe_is_regular_file(path))
+            return false;
+        const auto ext = detail::normalize_lookup_key(path.extension());
+        return ext == ".json" || ext == ".opf";
+    }
+
+    // Resolves a dataset directory or manifest file (such as transforms.json or project.opf) to its root directory.
     [[nodiscard]] inline std::filesystem::path resolve_dataset_root(const std::filesystem::path& data_path) {
         if (data_path.empty())
             return {};
         auto root = normalize_absolute_dir_path(data_path);
+        const auto ext = detail::normalize_lookup_key(root.extension());
         if (safe_is_regular_file(root) ||
-            (!safe_is_directory(root) &&
-             detail::normalize_lookup_key(root.extension()) == ".json")) {
+            (!safe_is_directory(root) && (ext == ".json" || ext == ".opf"))) {
             root = normalize_dir_path(root.parent_path());
         }
         return root;
@@ -921,47 +981,54 @@ namespace lfs::io {
                                            const std::filesystem::path& images_path = {}) {
         static constexpr const char* const IMAGE_FOLDERS[] = {"images", "images_4", "images_2", "images_8", "input", "rgb"};
 
+        std::filesystem::path search_root = base_path;
+        if (safe_is_regular_file(base_path) && detail::has_opf_extension(base_path)) {
+            search_root = base_path.parent_path();
+            if (search_root.empty())
+                search_root = ".";
+        }
+
         DatasetInfo info;
-        info.base_path = base_path;
+        info.base_path = search_root;
 
         if (!images_path.empty())
-            info.images_path = images_path.is_absolute() ? images_path : base_path / images_path;
+            info.images_path = images_path.is_absolute() ? images_path : search_root / images_path;
         for (const auto* name : IMAGE_FOLDERS) {
             if (!info.images_path.empty())
                 break;
-            if (safe_is_directory(base_path / name))
-                info.images_path = base_path / name;
+            if (safe_is_directory(search_root / name))
+                info.images_path = search_root / name;
         }
         if (info.images_path.empty()) {
-            bool has_colmap_in_root = !find_file_ci(base_path, "cameras.bin").empty() ||
-                                      !find_file_ci(base_path, "cameras.txt").empty();
-            if (has_colmap_in_root && count_image_files(base_path, false) > 0) {
-                info.images_path = base_path;
+            bool has_colmap_in_root = !find_file_ci(search_root, "cameras.bin").empty() ||
+                                      !find_file_ci(search_root, "cameras.txt").empty();
+            if (has_colmap_in_root && count_image_files(search_root, false) > 0) {
+                info.images_path = search_root;
             }
             if (info.images_path.empty()) {
-                info.images_path = base_path / "images";
+                info.images_path = search_root / "images";
             }
         }
 
         if (safe_is_directory(info.images_path)) {
             const bool recursive_image_scan =
-                !paths_equivalent_or_lexically_equal(info.images_path, base_path);
+                !paths_equivalent_or_lexically_equal(info.images_path, search_root);
             info.image_count = count_image_files(info.images_path, recursive_image_scan);
         }
 
-        for (const auto& sp : get_colmap_search_paths(base_path)) {
+        for (const auto& sp : get_colmap_search_paths(search_root)) {
             if (!find_file_ci(sp, "cameras.bin").empty() || !find_file_ci(sp, "cameras.txt").empty()) {
                 info.sparse_path = sp;
                 break;
             }
         }
         if (info.sparse_path.empty()) {
-            info.sparse_path = base_path / "sparse" / "0";
+            info.sparse_path = search_root / "sparse" / "0";
         }
 
         for (const auto* name : MASK_SEARCH_FOLDERS) {
-            if (safe_is_directory(base_path / name)) {
-                info.masks_path = base_path / name;
+            if (safe_is_directory(search_root / name)) {
+                info.masks_path = search_root / name;
                 info.has_masks = true;
                 info.mask_count = count_image_files(info.masks_path, true);
                 break;
@@ -969,8 +1036,8 @@ namespace lfs::io {
         }
 
         for (const auto* name : DEPTH_SEARCH_FOLDERS) {
-            if (safe_is_directory(base_path / name)) {
-                info.depths_path = base_path / name;
+            if (safe_is_directory(search_root / name)) {
+                info.depths_path = search_root / name;
                 info.has_depths = true;
                 info.depth_count = count_image_files(info.depths_path, true);
                 break;
@@ -978,8 +1045,8 @@ namespace lfs::io {
         }
 
         for (const auto* name : NORMAL_SEARCH_FOLDERS) {
-            if (safe_is_directory(base_path / name)) {
-                info.normals_path = base_path / name;
+            if (safe_is_directory(search_root / name)) {
+                info.normals_path = search_root / name;
                 info.has_normals = true;
                 info.normal_count = count_image_files(info.normals_path, true);
                 break;

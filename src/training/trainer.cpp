@@ -6225,9 +6225,13 @@ namespace lfs::training {
                             if (!existing) {
                                 return std::move(existing).error();
                             }
+                            const auto dataset_ref_path =
+                                lfs::io::is_dataset_manifest_file(chapters->parameters.dataset.data_path)
+                                    ? lfs::io::resolve_dataset_root(chapters->parameters.dataset.data_path)
+                                    : chapters->parameters.dataset.data_path;
                             auto reference = lfs::io::project::upsert_path_reference(
                                 document->edit_references(), path.parent_path(),
-                                chapters->parameters.dataset.data_path,
+                                dataset_ref_path,
                                 "dataset", "dataset", *existing);
                             if (!reference) {
                                 return std::move(reference).error();

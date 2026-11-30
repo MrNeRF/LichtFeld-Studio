@@ -49,7 +49,8 @@ namespace lfs::io {
     enum class DatasetType {
         Unknown,
         COLMAP,
-        Transforms
+        Transforms,
+        OPF
     };
 
     // Centralize dataset enum
@@ -231,5 +232,11 @@ namespace lfs::io {
     /// Use this for PLY files that are NOT Gaussian splats
     LFS_IO_API std::expected<PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options = {});
+
+    /// Collect core files referenced by an OPF dataset (manifest, OPF JSONs,
+    /// selected point cloud glTF + buffers, and images) for dataset embedding.
+    [[nodiscard]] LFS_IO_API std::vector<std::pair<std::filesystem::path, std::string>>
+    collect_opf_embeddable_files(const std::filesystem::path& path,
+                                 const std::string& images_folder = {});
 
 } // namespace lfs::io

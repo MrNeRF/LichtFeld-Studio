@@ -43,8 +43,8 @@ namespace lfs::io {
             std::lock_guard lock(mutex_);
             loaders_.push_back(std::move(loader));
 
-            // Sort by priority (highest first)
-            std::ranges::sort(loaders_, [](const auto& a, const auto& b) {
+            // Sort by priority (highest first), preserving registration order on ties.
+            std::ranges::stable_sort(loaders_, [](const auto& a, const auto& b) {
                 return a->priority() > b->priority();
             });
         }
