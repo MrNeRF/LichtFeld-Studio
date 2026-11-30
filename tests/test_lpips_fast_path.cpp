@@ -9,10 +9,10 @@
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "lpips_test_support.hpp"
 
 #include <cmath>
 #include <cstddef>
-#include <cstdlib>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -28,13 +28,7 @@ namespace {
     using lfs::core::nn::models::InputScaling;
     using lfs::core::nn::models::Lpips;
 
-    fs::path weights_path() {
-        if (const char* env = std::getenv("LFS_LPIPS_WEIGHTS"); env && env[0])
-            return env;
-        if (const char* home = std::getenv("HOME"); home && home[0])
-            return fs::path(home) / ".lichtfeld/onnx/lpips-vgg16-v0.1.lfw";
-        return {};
-    }
+    using lfs::test::lpips_weights_path;
 
     Tensor load_rgb(const fs::path& path) {
         auto [data, width, height, channels] = lfs::core::load_image(path);
@@ -56,7 +50,7 @@ namespace {
 // LosslessCropPairMatchesReference lets fp16 differ from fp32 by 5e-4 on CUDA; the fast path must stay within that of
 // the exact path, untiled and tiled, with and without a mask.
 TEST(LpipsFastPath, MatchesTheExactPath) {
-    const auto path = weights_path();
+    const auto path = lpips_weights_path();
     if (path.empty() || !fs::is_regular_file(path))
         GTEST_SKIP() << "LPIPS weights absent: " << path;
     const auto* dispatch = lfs::training::training_ops(lfs::core::default_gpu_backend()).lpips;
@@ -97,7 +91,7 @@ TEST(LpipsFastPath, MatchesTheExactPath) {
 // features with the pool reduce of a call of their own. Its scores must be those two calls give, within the spread
 // of the atomic score sums from run to run (about 1e-7 here): untiled and tiled, with and without a mask.
 TEST(LpipsFastPath, PairMatchesTwoCalls) {
-    const auto path = weights_path();
+    const auto path = lpips_weights_path();
     if (path.empty() || !fs::is_regular_file(path))
         GTEST_SKIP() << "LPIPS weights absent: " << path;
     const auto* dispatch = lfs::training::training_ops(lfs::core::default_gpu_backend()).lpips;

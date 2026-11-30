@@ -6,10 +6,10 @@
 #include "core/nn.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
+#include "lpips_test_support.hpp"
 
 #include <array>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -25,13 +25,7 @@ namespace {
     using lfs::core::nn::models::InputScaling;
     using lfs::core::nn::models::Lpips;
 
-    fs::path weights_path() {
-        if (const char* env = std::getenv("LFS_LPIPS_WEIGHTS"); env && env[0])
-            return env;
-        if (const char* home = std::getenv("HOME"); home && home[0])
-            return fs::path(home) / ".lichtfeld/onnx/lpips-vgg16-v0.1.lfw";
-        return {};
-    }
+    using lfs::test::lpips_weights_path;
 
     // Three different smooth-and-sharp patterns in [0, 1].
     Tensor pattern(const int height, const int width, const int seed) {
@@ -57,7 +51,7 @@ namespace {
 // tiled, where the two predictions share each tile's target features, and in one tile; with and without a mask; in
 // fp32 and fp16.
 TEST(LpipsPair, MatchesTwoCallsBitForBit) {
-    const auto path = weights_path();
+    const auto path = lpips_weights_path();
     if (path.empty() || !fs::is_regular_file(path))
         GTEST_SKIP() << "LPIPS weights absent: " << path;
     constexpr int height = 520, width = 640;
