@@ -3524,22 +3524,18 @@ namespace lfs::training {
         }
 
         // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
-        std::expected<void, std::string> keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                                                          const std::unordered_map<int, lfs::core::PhotoExif>& exif,
-                                                          const std::chrono::local_days day) {
+        void keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                              const std::unordered_map<int, lfs::core::PhotoExif>& exif,
+                              const std::chrono::local_days day) {
             const size_t photos = cameras.size();
             std::erase_if(cameras, [&](const auto& camera) {
                 const auto found = exif.find(camera->photograph_uid());
                 return found == exif.end() || capture_day(found->second) != day;
             });
-            if (cameras.empty())
-                return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
-                                                   photos, format_capture_day(day)));
             LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
                      format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
                          return camera->split() == lfs::core::CameraSplit::Eval;
                      }));
-            return {};
         }
     } // namespace
 
@@ -3663,9 +3659,12 @@ namespace lfs::training {
                 LOG_DEBUG("Read the EXIF of {} photographs in {:.1f} ms", photograph_exif_.size(),
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exif_start).count());
 
-                if (params.dataset.capture_day) {
-                    if (auto kept = keep_capture_day(source_cameras, photograph_exif_, *params.dataset.capture_day); !kept)
-                        return std::unexpected(std::move(kept).error());
+                if (const auto day = params.dataset.capture_day) {
+                    const size_t photos = source_cameras.size();
+                    keep_capture_day(source_cameras, photograph_exif_, *day);
+                    if (source_cameras.empty())
+                        return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
+                                                           photos, format_capture_day(*day)));
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);

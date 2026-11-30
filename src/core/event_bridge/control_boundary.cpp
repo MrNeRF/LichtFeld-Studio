@@ -21,6 +21,17 @@ namespace lfs::training {
             entries.erase(first, entries.end());
             return taken;
         }
+
+        // Runs taken callbacks in order; one that throws is logged and the rest still run.
+        void run_pending(const auto& callbacks) {
+            for (const auto& pending : callbacks) {
+                try {
+                    pending.cb(pending.ctx);
+                } catch (...) {
+                    spdlog::error("Hook callback threw");
+                }
+            }
+        }
     } // namespace
 
     ControlBoundary& ControlBoundary::instance() {
@@ -96,13 +107,7 @@ namespace lfs::training {
             local.swap(pending_callbacks_);
         }
 
-        for (const auto& pending : local) {
-            try {
-                pending.cb(pending.ctx);
-            } catch (...) {
-                spdlog::error("Hook callback threw");
-            }
-        }
+        run_pending(local);
     }
 
     void ControlBoundary::drain_callbacks(const std::initializer_list<ControlHook> hooks) {
@@ -116,13 +121,7 @@ namespace lfs::training {
             });
         }
 
-        for (const auto& pending : due) {
-            try {
-                pending.cb(pending.ctx);
-            } catch (...) {
-                spdlog::error("Hook callback threw");
-            }
-        }
+        run_pending(due);
     }
 
     void ControlBoundary::discard_callbacks(const Trainer* const trainer) {
