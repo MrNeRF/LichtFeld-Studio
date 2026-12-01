@@ -5,6 +5,7 @@
 from __future__ import annotations
 from _lfs_path_io import bounded_sibling_path, native_path, temporary_prefix
 
+import filecmp
 import json
 import logging
 import os
@@ -37,6 +38,9 @@ except ImportError:  # pragma: no cover - Windows uses the process lock only.
 SCHEMA_VERSION = 6
 SUPPORTED_ASSET_EXTENSION = ".licht"
 DEFAULT_FOLDER_ID = "default"
+# Rolling catalog backups kept beside library.json: ".bak" is the newest,
+# ".bak.1" .. ".bak.<N-1>" are progressively older.
+CATALOG_BACKUP_COUNT = 5
 
 
 def read_catalog_preview(library_path: Path) -> Dict[str, Any]:
@@ -924,7 +928,7 @@ class AssetIndex:
                 if _enum_name(classification.state) == "REPAIR_ONLY":
                     return "REPAIR_ONLY", str(classification.diagnostic or exc)
             except Exception:
-                pass
+                _log.debug("Could not classify unreadable project %s", path, exc_info=True)
             return "UNREADABLE", str(exc)
         if str(inspection.project_uuid) != expected_uuid:
             return (
@@ -1784,6 +1788,45 @@ class AssetIndex:
             _log.error("Failed to load Asset Manager library %s: %s", source_path, exc)
             return False
 
+    def _refresh_catalog_backup(self) -> None:
+        """Copy the catalog about to be replaced to ``.bak``, rotating older copies."""
+        backup = bounded_sibling_path(self._library_path.with_suffix(".json"), ".bak")
+        # filecmp memoises by (size, mtime); the catalog can be rewritten within one tick.
+        filecmp.clear_cache()
+        if backup.exists() and filecmp.cmp(
+            native_path(backup), native_path(self._library_path), shallow=False
+        ):
+            # Already backed up; rotating identical content would only evict history.
+            return
+        self._rotate_catalog_backups(backup)
+        backup_temp = bounded_sibling_path(backup, ".tmp")
+        try:
+            shutil.copy2(native_path(self._library_path), native_path(backup_temp))
+            os.replace(native_path(backup_temp), native_path(backup))
+        finally:
+            backup_temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _rotate_catalog_backups(backup: Path) -> None:
+        """Shift ``.bak`` -> ``.bak.1`` -> ... so a save never destroys the only backup.
+
+        Rotation is best effort: a failure is logged and the save proceeds with
+        the single ``.bak`` refresh it always had.
+        """
+        if not backup.exists():
+            return
+        try:
+            older = [
+                bounded_sibling_path(backup, f".{index}")
+                for index in range(1, CATALOG_BACKUP_COUNT)
+            ]
+            for index in range(len(older) - 1, 0, -1):
+                if older[index - 1].exists():
+                    os.replace(native_path(older[index - 1]), native_path(older[index]))
+            os.replace(native_path(backup), native_path(older[0]))
+        except OSError as exc:
+            _log.warning("Could not rotate Asset Manager catalog backups %s: %s", backup, exc)
+
     @_synchronized
     def save(self) -> bool:
         temp_path: Optional[Path] = None
@@ -1814,15 +1857,11 @@ class AssetIndex:
                     stream.flush()
                     os.fsync(stream.fileno())
 
-                if self._library_path.exists():
-                    backup = bounded_sibling_path(self._library_path.with_suffix(".json"), ".bak")
-                    backup_temp = bounded_sibling_path(backup, ".tmp")
-                    try:
-                        shutil.copy2(native_path(self._library_path), native_path(backup_temp))
-                        os.replace(native_path(backup_temp), native_path(backup))
-                    finally:
-                        backup_temp.unlink(missing_ok=True)
+                # Back up only once the write is known to go ahead, so failed
+                # attempts cannot churn the rolling backups.
                 self._check_write_identities()
+                if self._library_path.exists():
+                    self._refresh_catalog_backup()
                 os.replace(native_path(temp_path), native_path(self._library_path))
             self._write_checks.clear()
             self.last_error = ""

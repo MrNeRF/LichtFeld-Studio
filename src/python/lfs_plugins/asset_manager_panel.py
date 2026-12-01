@@ -3500,11 +3500,28 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
     def on_remove_asset(self, _handle, _ev, args):
         asset_id = self._resolve_event_value(args, _ev, "data-asset-id")
-        if asset_id and self._asset_index and self._library_command("delete_asset", asset_id):
+        if not asset_id or not self._asset_index:
+            return
+        asset = self._asset_dict(asset_id) or {}
+        target = str(asset.get("path") or asset.get("name") or asset_id)
+        # Catalog-only removal (the file stays on disk), worded like the menu
+        # item and styled like folder removal rather than the trash dialog.
+        remove_label = tr("projects.action.remove_from_library")
+
+        def confirmed(button: str) -> None:
+            if button != remove_label or not self._library_command("delete_asset", asset_id):
+                return
             selected = self._selected_asset_ids - {asset_id}
             cursor = None if self._selection_cursor_id == asset_id else self._selection_cursor_id
             self._set_asset_selection(selected, cursor=cursor)
             self.refresh_catalog(scan_folders=False)
+
+        lf.ui.confirm_dialog(
+            remove_label,
+            target,
+            [tr("common.cancel"), remove_label],
+            confirmed,
+        )
 
     def _show_shared_context_menu(
         self,
@@ -3790,8 +3807,10 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         folder = self._asset_index_folders().get(folder_id)
         if not folder_id or folder_id == "default" or not self._asset_index or not folder:
             return
+        # Pinned projects survive folder removal (they move to the default
+        # folder), so only count the ones that will actually be removed.
         project_count = sum(
-            asset.get("folder_id") == folder_id
+            asset.get("folder_id") == folder_id and not asset.get("pinned")
             for asset in self._asset_index_assets().values()
         )
         delete_label = tr("projects.action.remove_folder")
@@ -4910,7 +4929,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         try:
             event.stop_propagation()
         except Exception:
-            pass
+            _log.debug("Could not stop Projects event propagation", exc_info=True)
 
     @staticmethod
     def _gallery_review_open() -> bool:
@@ -5173,7 +5192,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             try:
                 unsubscribe()
             except Exception:
-                pass
+                _log.debug("Could not unsubscribe Projects reactive state", exc_info=True)
         self._reactive_unsubscribers = []
 
     def _sync_panel_space_state(self) -> bool:
@@ -5409,7 +5428,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         try:
             doc.remove_data_model("asset_manager")
         except Exception:
-            pass
+            _log.debug("Could not remove the Projects data model", exc_info=True)
         self._handle = None
         self._doc = None
 

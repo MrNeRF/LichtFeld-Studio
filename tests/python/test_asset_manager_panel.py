@@ -2723,6 +2723,48 @@ def test_delete_folder_requires_confirmation_with_project_count(panel_module):
     callback("projects.action.remove_folder")
     assert deleted == ["projects"]
 
+def test_delete_folder_count_skips_pinned_projects(panel_module):
+    pinned = _project(folder_id="projects", pinned=True)
+    ordinary = _project(
+        "44444444-4444-4444-8444-444444444444",
+        folder_id="projects",
+    )
+    panel = panel_module.AssetManagerPanel()
+    panel._asset_index = _index(
+        assets={pinned["id"]: pinned, ordinary["id"]: ordinary},
+        folders={"projects": {"id": "projects", "name": "Work"}},
+        delete_folder=lambda _folder_id: True,
+    )
+    panel.refresh_catalog = lambda **_kwargs: None
+
+    panel.on_delete_folder(None, None, ["projects"])
+
+    # The pinned project moves to the default folder instead of being removed.
+    _title, message, _buttons, _callback = panel_module.lf._test_state.confirm_dialogs[-1]
+    assert message == 'Remove "Work" with 1 projects?'
+
+def test_remove_from_library_requires_confirmation(panel_module):
+    asset = _project()
+    removed = []
+    panel = panel_module.AssetManagerPanel()
+    panel._asset_index = _index(
+        assets={asset["id"]: asset},
+        delete_asset=lambda asset_id: removed.append(asset_id) or True,
+    )
+    panel.refresh_catalog = lambda **_kwargs: None
+
+    panel._handle_asset_context_action("remove", asset["id"])
+
+    assert removed == []
+    title, message, buttons, callback = panel_module.lf._test_state.confirm_dialogs[-1]
+    assert title == "projects.action.remove_from_library"
+    assert message == "/tmp/bicycle project.licht"
+    assert buttons == ["common.cancel", "projects.action.remove_from_library"]
+    callback("common.cancel")
+    assert removed == []
+    callback("projects.action.remove_from_library")
+    assert removed == [asset["id"]]
+
 @pytest.mark.parametrize("status", ["IDENTITY_MISMATCH", "UNREADABLE"])
 def test_gallery_check_rescans_registered_folder_for_identity_mismatch(panel_module, status):
     asset = _project(status=status, exists=True, available=False)
