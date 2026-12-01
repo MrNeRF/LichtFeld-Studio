@@ -3004,6 +3004,11 @@ def property_callback(property_path: str) -> object:
            def on_lr_change(old_val, new_val): ...
     """
 
+def sample_training_preview_pose() -> tuple[Tensor, Tensor, Tensor]:
+    """
+    Sample positions, rotations and opacity logits for the current temporal training hook.
+    """
+
 def get_scene() -> scene.Scene | None:
     """Get the current scene (None if not available)"""
 
