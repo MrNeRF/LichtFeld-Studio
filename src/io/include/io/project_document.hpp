@@ -459,7 +459,8 @@ namespace lfs::io::project {
             lfs::core::Scene& destination,
             const ScenePayloadResolver& external_payloads = {},
             lfs::core::SplatTensorAllocator splat_allocator = {},
-            std::function<void(std::size_t, std::size_t)> payload_progress = {}) const;
+            std::function<void(std::size_t, std::size_t)> payload_progress = {},
+            lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
 
         // Stage only these saved nodes for a partial payload commit after Undo.
         [[nodiscard]] lfs::Result<ProjectHydrationPlan>

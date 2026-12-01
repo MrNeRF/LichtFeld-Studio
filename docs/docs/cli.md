@@ -48,7 +48,8 @@ capture folder then contains a `dataset/` subdirectory.
 
 One optimizer step combines views from a single capture time. The iteration limit counts optimizer
 updates across the sequence. A fresh run saves the animated model in `temporal.ply` and training
-state in `project.licht`. To continue, keep the referenced datasets accessible. The iteration
+state in `project.licht`. Use the headless resume command above to continue from that project
+and keep the referenced datasets accessible. The iteration
 limit on resume is the new total. Request `--export ply` on resume to write the updated model.
 
 The token `temporal-training-v1` from `convert --capabilities` identifies headless FastGS training

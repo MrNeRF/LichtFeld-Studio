@@ -190,6 +190,8 @@ namespace {
         Trainer trainer(scene);
         auto active = scene.getActiveCameras();
         ASSERT_EQ(active.size(), 2u);
+        const auto checkpoint_path = directory.path / "temporal.resume";
+        lfs::test::licht::write_file_bytes(checkpoint_path, std::as_bytes(std::span(checkpoint.view())));
         auto initialized = trainer.initialize(params, active);
         ASSERT_TRUE(initialized) << initialized.error();
         const auto saved_time = active.front()->capture_seconds();
@@ -197,9 +199,8 @@ namespace {
         EXPECT_FALSE(trainer.load_checkpoint(checkpoint, written->bytes));
         EXPECT_FALSE(trainer.temporal_observation_range());
         active.front()->set_capture_seconds(saved_time);
-        checkpoint.clear();
-        checkpoint.seekg(0);
-        auto restored = trainer.load_checkpoint(checkpoint, written->bytes);
+        params.resume_checkpoint = checkpoint_path;
+        auto restored = trainer.initialize(params);
         ASSERT_TRUE(restored) << restored.error();
         auto static_params = params;
         static_params.temporal_training = false;

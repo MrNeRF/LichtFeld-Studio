@@ -3800,9 +3800,10 @@ namespace lfs::training {
             std::vector<std::shared_ptr<lfs::core::Camera>> train_cameras;
             std::vector<std::shared_ptr<lfs::core::Camera>> val_cameras;
             if (scene_) {
-                source_cameras = params.temporal_training || !capture_cameras.empty()
-                                     ? std::move(capture_cameras)
-                                     : scene_->getActiveCameras();
+                // Standalone checkpoint loading has already populated the scene from its dataset.
+                const bool use_scene_cameras = capture_cameras.empty() &&
+                                               (!params.temporal_training || params.resume_checkpoint.has_value());
+                source_cameras = use_scene_cameras ? scene_->getActiveCameras() : std::move(capture_cameras);
                 if (source_cameras.empty()) {
                     return std::unexpected("Scene has no active cameras enabled for training");
                 }

@@ -6166,10 +6166,11 @@ namespace lfs::io::project {
         lfs::core::Scene& destination,
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
-        std::function<void(std::size_t, std::size_t)> payload_progress) const {
+        std::function<void(std::size_t, std::size_t)> payload_progress,
+        const lfs::core::CheckpointModelUse use) const {
         return stage_hydration_filtered(
             destination, external_payloads, std::move(splat_allocator),
-            std::move(payload_progress), std::nullopt);
+            std::move(payload_progress), std::nullopt, use);
     }
 
     lfs::Result<ProjectHydrationPlan>
