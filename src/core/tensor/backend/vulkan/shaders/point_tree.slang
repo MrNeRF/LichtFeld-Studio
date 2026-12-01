@@ -1,4 +1,5 @@
 #include "../../../../include/core/rounded_math.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 
 // Neighbour counts over a point tree; the same counts as internal/point_tree.hpp, walked depth first
 // with only the current level and node as state.
@@ -33,12 +34,6 @@ struct Parameters {
 };
 
 #include "byte_read.slangh"
-
-float3 load3(uint64_t address, uint64_t index) {
-    Ptr<float, Access.Read> data = (Ptr<float, Access.Read>)address;
-    const uint64_t base = index * 3;
-    return float3(data[base], data[base + 1], data[base + 2]);
-}
 
 bool within(float3 a, float3 b, float radius) {
     float3 d = float3(roundedSub(a.x, b.x), roundedSub(a.y, b.y), roundedSub(a.z, b.z));
@@ -101,7 +96,7 @@ int treeCount(Parameters p, float3 q, int rank, float radius) {
                 continue;
             } else {
                 for (uint64_t j = first; j < last; ++j) {
-                    if (int64_t(j) != int64_t(rank) && within(q, load3(p.sorted, j), radius)) {
+                    if (int64_t(j) != int64_t(rank) && within(q, loadFloat3(p.sorted, j), radius)) {
                         ++found;
                         if (found == p.maxCount)
                             return found;
@@ -150,7 +145,7 @@ void joinMutual(Parameters p, uint rank) {
     const float radius = radii[self];
     if (!(radius > 0.0f) || !isfinite(radius))
         return;
-    const float3 q = load3(p.points, uint64_t(self));
+    const float3 q = loadFloat3(p.points, uint64_t(self));
     int mine = componentRoot(parent, self);
     const uint top = p.levels - 1u;
     uint level = top;
@@ -180,7 +175,7 @@ void joinMutual(Parameters p, uint rank) {
             }
             if (open) {
                 for (uint64_t j = max(first, uint64_t(rank) + 1); j < last; ++j) {
-                    const float3 other = load3(p.sorted, j);
+                    const float3 other = loadFloat3(p.sorted, j);
                     if (!within(q, other, radius) || !within(q, other, sortedRadii[j]))
                         continue;
                     int root = componentRoot(parent, visit[j]);
@@ -255,7 +250,7 @@ float treeSpacing(Parameters p, float3 q, int rank, float width) {
                     for (uint64_t j = first; j < last; ++j) {
                         if (int64_t(j) == int64_t(rank))
                             continue;
-                        const float3 other = load3(p.sorted, j);
+                        const float3 other = loadFloat3(p.sorted, j);
                         const int3 offset = int3(spacingCell(other.x, width), spacingCell(other.y, width),
                                                  spacingCell(other.z, width)) - centre;
                         const bool inRange = all(offset >= int3(-extent)) && all(offset <= int3(extent));
@@ -307,7 +302,7 @@ result:
         Ptr<float, Access.ReadWrite> spacing = (Ptr<float, Access.ReadWrite>)p.output;
         for (uint t = dispatchThreadId.x; t < p.count; t += stride) {
             const uint i = uint(order[t]);
-            const float3 q = load3(p.points, i);
+            const float3 q = loadFloat3(p.points, i);
             spacing[i] = all(isfinite(q)) ? treeSpacing(p, q, t < p.references ? int(t) : -1, p.radius) : 0.0f;
         }
         return;
@@ -319,7 +314,7 @@ result:
         const uint i = uint(visit[t]);
         int result = 0;
         if (p.queries == 0 || loadByte(p.queries, i) != 0u) {
-            const float3 q = load3(p.points, i);
+            const float3 q = loadFloat3(p.points, i);
             if (all(isfinite(q)))
                 result = treeCount(p, q, t < p.references ? int(t) : -1, radii[i]);
         }
