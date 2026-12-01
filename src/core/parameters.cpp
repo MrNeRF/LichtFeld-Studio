@@ -564,6 +564,13 @@ namespace lfs::core {
             }
         } // namespace
 
+        lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path) {
+            auto result = read_json_file(path);
+            if (!result)
+                return config_import_error(std::move(result.error()), path);
+            return std::move(*result);
+        }
+
         namespace {
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
@@ -1193,12 +1200,44 @@ namespace lfs::core {
                                opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 
+        void TrainingParameters::apply_temporal_defaults() {
+            if (!overrides.has_optimization_key("calibration_correction"))
+                optimization.calibration_correction = false;
+            if (!overrides.has_optimization_key("use_exposure_correction"))
+                optimization.use_exposure_correction = false;
+        }
+
+        std::string TrainingParameters::validate_temporal_options() const {
+            const auto strategy = canonical_strategy_name(optimization.strategy);
+            if (!is_mrnf_strategy(strategy) || optimization.gut)
+                return "Temporal training requires FastGS with the MRNF strategy";
+            if (dataset_project || init_path || cropbox || optimization.random || !add_splat_paths.empty())
+                return "Temporal training requires observed seed points from the capture manifest without custom initialization or cropbox";
+            if (optimization.enable_eval || optimization.enable_sparsity ||
+                !dataset.timelapse_images.empty())
+                return "Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled";
+            if (optimization.bg_mode == BackgroundMode::Skybox)
+                return "Temporal training does not support a learned skybox background";
+            if (optimization.session_colors || optimization.colors_only || dataset.capture_day)
+                return "Temporal training requires all capture times and joint geometry and appearance optimization";
+            if (optimization.calibration_correction || optimization.pose_opt || optimization.undistort ||
+                optimization.bilateral_grid_active() || optimization.ppisp_active())
+                return "Temporal training requires fixed calibration and appearance settings";
+            if (std::ranges::any_of(export_formats, [](const auto format) { return format != OutputFormat::PLY; }))
+                return "Temporal training supports PLY as its optional splat export format";
+            return {};
+        }
+
         std::string TrainingParameters::validate() const {
             if (auto error = optimization.validate(); !error.empty()) {
                 return error;
             }
             if (auto error = dataset.validate(); !error.empty()) {
                 return error;
+            }
+            if (temporal_training) {
+                if (auto error = validate_temporal_options(); !error.empty())
+                    return error;
             }
             const auto valid_port = [](const int port) { return port == -1 || (port > 0 && port <= 65535); };
             if (!valid_port(server.tcp_server_connection_port))
@@ -1579,9 +1618,9 @@ namespace lfs::core {
         std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& json = *json_result;
@@ -1856,9 +1895,9 @@ namespace lfs::core {
         std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
             const std::filesystem::path& path,
             const BatchTrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& j = *json_result;

@@ -623,6 +623,7 @@ namespace lfs::core {
             // must not make a later normal launch enter safe mode.
             bool safe_mode = false;
             bool no_download = false;
+            bool temporal_training = false;
             bool reset_preferences = false;
             bool reset_layout = false;
             bool reset_all_settings = false;
@@ -716,6 +717,8 @@ namespace lfs::core {
             std::vector<int> disabled_camera_uids;
 
             [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
+            void apply_temporal_defaults();
+            [[nodiscard]] std::string validate_temporal_options() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -876,6 +879,8 @@ namespace lfs::core {
             bool recenter = false, require_operator = false;
             bool overwrite = false, no_download = false, download_only = false;
         };
+
+        [[nodiscard]] LFS_CORE_API lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path);
 
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);

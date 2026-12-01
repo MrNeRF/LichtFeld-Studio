@@ -838,12 +838,15 @@ namespace {
     };
 
     CapturedGrads run_capture_backward(Camera& camera, SplatData& model, const FastGSFusedExtraGradients& extra,
-                                       const bool mip_filter = false, const bool render_depth = false) {
+                                       const bool mip_filter = false, const bool render_depth = false,
+                                       const GsplatTemporalSample* sample = nullptr, float previous_coverage = 0.0f) {
         const size_t h = static_cast<size_t>(camera.image_height());
         const size_t w = static_cast<size_t>(camera.image_width());
         model._densification_info = Tensor::zeros({4, model.size()}, Device::CUDA);
+        if (previous_coverage != 0.0f)
+            model._densification_info.slice(0, 0, 1).fill_(previous_coverage);
         Tensor bg = Tensor::zeros({3}, Device::CUDA);
-        auto fwd = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, mip_filter, {}, false, render_depth);
+        auto fwd = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, mip_filter, {}, false, render_depth, 1.f, true, sample);
         if (!fwd)
             throw std::runtime_error(lfs::format_for_developer(fwd.error()));
         AdamOptimizer opt(model, {.lr = 1e-2f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .sh_warmup = false});
@@ -939,6 +942,26 @@ namespace {
         std::vector<std::array<float, 3>> sh0(pos.size(), {0.5f, 0.5f, 0.5f});
         Camera cam(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, tz}, {3}, Device::CUDA),
                    fx, fx, W * 0.5f, H * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "ve", "", {}, W, H, 0);
+
+        // A previous camera contributes to refinement coverage but must not
+        // change the opacity gradient of this same camera in a temporal batch.
+        {
+            std::vector<TemporalMotion> rows(pos.size());
+            for (auto& row : rows)
+                row.is_static = true;
+            TemporalMotionState state(rows);
+            const auto sample = state.sample(0);
+            FastGSFusedExtraGradients ex;
+            ex.vis_opacity_entropy_reg_weight = 5.f;
+            auto model = make_test_splats(pos, log_s, raw_op, sh0);
+            const auto first = run_capture_backward(cam, model, ex, false, false, &sample);
+            const auto next = run_capture_backward(cam, model, ex, false, false, &sample, 64.f);
+            EXPECT_GT(std::abs(first.opacity.ptr<float>()[0]), 0.f);
+            for (size_t i = 0; i < pos.size(); ++i) {
+                EXPECT_NEAR(next.opacity.ptr<float>()[i], first.opacity.ptr<float>()[i], 1e-6f);
+                EXPECT_NEAR(next.vis_w.ptr<float>()[i], first.vis_w.ptr<float>()[i] + 64.f, 1e-3f);
+            }
+        }
 
         for (const bool mip : {false, true}) {
             auto m0 = make_test_splats(pos, log_s, raw_op, sh0);

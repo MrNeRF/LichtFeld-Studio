@@ -778,6 +778,7 @@ namespace {
             ::args::Group paths_sep(parser, " ");
             ::args::Group paths_group(parser, "TRAINING PATHS:");
             ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)", {'d', "data-path"});
+            ::args::Flag temporal_training(paths_group, "temporal", "Train headless 4D splats from a capture manifest passed to --data-path.", {"temporal"});
             ::args::ValueFlag<std::string> output_path(paths_group, "output_path", "Directory for the project file and --export files", {'o', "output-path"});
             ::args::ValueFlag<std::string> output_name(paths_group, "output_name", "Name of the project file and --export files (default project.licht and splat_ITER)", {"output-name"});
             ::args::ValueFlag<std::string> config_file(paths_group, "config_file", "LichtFeldStudio config file (json)", {"config"});
@@ -1435,8 +1436,14 @@ namespace {
                     return static_cast<char>(std::tolower(character));
                 });
             const bool data_path_is_project = data_extension == ".licht";
+            if (temporal_training) {
+                if (!headless || !has_data_path || !has_output_path || data_extension != ".json" ||
+                    has_resume || init_path || tcp_connection || has_scripts)
+                    return std::unexpected("--temporal requires --headless, a JSON --data-path and --output-path for a fresh training run");
+                params.temporal_training = true;
+            }
             const auto resolved_slam_capture =
-                (has_data_path && !data_path_is_project && !has_resume)
+                (has_data_path && !data_path_is_project && !has_resume && !temporal_training)
                     ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
                     : std::nullopt;
 
@@ -2351,6 +2358,8 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     if (params->optimization.eval_all && flag_given("--test-every"))
         return std::unexpected("--test-every selects held-out images; --eval-all trains on every image and evaluates all of them");
     apply_ppisp_defaults(*params);
+    if (params->temporal_training)
+        params->apply_temporal_defaults();
 
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
@@ -2380,7 +2389,7 @@ namespace {
 
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
-    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\n";
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =

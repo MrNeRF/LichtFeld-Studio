@@ -62,13 +62,13 @@ namespace lfs::io {
         // Check for required COLMAP files in any of the search paths
         auto cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
         auto images_bin = find_file_in_paths(search_paths, "images.bin");
-        auto points_bin = find_file_in_paths(search_paths, "points3D.bin");
+        const auto points_bin = options.load_seed_points ? find_file_in_paths(search_paths, "points3D.bin") : std::filesystem::path{};
 
         auto cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
         auto images_txt = find_file_in_paths(search_paths, "images.txt");
-        auto points_txt = find_file_in_paths(search_paths, "points3D.txt");
+        const auto points_txt = options.load_seed_points ? find_file_in_paths(search_paths, "points3D.txt") : std::filesystem::path{};
 
-        auto points_ply = find_file_in_paths(search_paths, "points3D.ply");
+        const auto points_ply = options.load_seed_points ? find_file_in_paths(search_paths, "points3D.ply") : std::filesystem::path{};
 
         bool has_cameras = !cameras_bin.empty();
         bool has_images = !images_bin.empty();
@@ -201,7 +201,7 @@ namespace lfs::io {
                     .scene_center = Tensor::zeros({3}, Device::CPU),
                     .loader_used = name(),
                     .load_time = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time),
-                    .warnings = (has_points || has_points_text || has_points_ply) ? std::vector<std::string>{} : std::vector<std::string>{"No sparse point cloud found (points3D.bin|txt|ply) - will use random initialization"},
+                    .warnings = (!options.allow_random_seed || has_points || has_points_text || has_points_ply) ? std::vector<std::string>{} : std::vector<std::string>{"No sparse point cloud found (points3D.bin|txt|ply) - will use random initialization"},
                     .georeference = std::nullopt};
             }
 
@@ -260,30 +260,15 @@ namespace lfs::io {
                 options.progress(60.0f, "Loading point cloud...");
             }
 
-            throw_if_load_cancel_requested(options, "COLMAP point cloud load cancelled");
-
-            // Load point cloud: points3D.ply > points3D.bin > points3D.txt.
-            // Track filtering requires COLMAP sparse records, so prefer .bin/.txt when enabled.
             std::shared_ptr<PointCloud> point_cloud;
-            const bool use_colmap_track_filter = options.min_track_length > 0;
-            if (has_points_ply && !use_colmap_track_filter) {
-                LOG_INFO("Loading custom point cloud from points3D.ply");
-                LOG_TIMER_DEBUG("COLMAP load points3D.ply");
-                auto pc_result = load_ply_point_cloud(points_ply, options);
-                if (pc_result) {
-                    point_cloud = std::make_shared<PointCloud>(std::move(*pc_result));
-                    LOG_INFO("Loaded {} points from points3D.ply", point_cloud->size());
-                } else {
-                    if (is_load_cancel_requested(options)) {
-                        return std::unexpected(make_error(ErrorCode::CANCELLED, pc_result.error(), points_ply));
-                    }
-                    LOG_WARN("Failed to load points3D.ply: {}, falling back", pc_result.error());
-                }
-            } else if (has_points_ply && use_colmap_track_filter) {
-                if (has_points || has_points_text) {
-                    LOG_INFO("Skipping points3D.ply because COLMAP min track length filter is enabled");
-                } else {
-                    LOG_WARN("COLMAP min track length filter requested, but only points3D.ply is available; loading unfiltered PLY");
+            if (options.load_seed_points) {
+                throw_if_load_cancel_requested(options, "COLMAP point cloud load cancelled");
+
+                // Load point cloud: points3D.ply > points3D.bin > points3D.txt.
+                // Track filtering requires COLMAP sparse records, so prefer .bin/.txt when enabled.
+                const bool use_colmap_track_filter = options.min_track_length > 0;
+                if (has_points_ply && !use_colmap_track_filter) {
+                    LOG_INFO("Loading custom point cloud from points3D.ply");
                     LOG_TIMER_DEBUG("COLMAP load points3D.ply");
                     auto pc_result = load_ply_point_cloud(points_ply, options);
                     if (pc_result) {
@@ -295,78 +280,95 @@ namespace lfs::io {
                         }
                         LOG_WARN("Failed to load points3D.ply: {}, falling back", pc_result.error());
                     }
-                }
-            }
-            if (!point_cloud && has_points) {
-                LOG_DEBUG("Loading binary point cloud");
-                LOG_TIMER_DEBUG("COLMAP load binary point cloud");
-                if (use_colmap_track_filter) {
-                    auto pc_result = read_colmap_point_cloud_with_stats(
-                        path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
-                    }
-                    auto loaded_pc = std::move(pc_result->value);
-                    point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
-                    const std::string message = std::format(
-                        "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
-                        options.min_track_length,
-                        loaded_pc.total_points,
-                        loaded_pc.points_after_filtering);
-                    LOG_INFO("{}", message);
-                    warnings.push_back(message);
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
-                    }
-                } else {
-                    auto pc_result = read_colmap_point_cloud(path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
-                    }
-                    point_cloud = std::make_shared<PointCloud>(std::move(pc_result->value));
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
+                } else if (has_points_ply && use_colmap_track_filter) {
+                    if (has_points || has_points_text) {
+                        LOG_INFO("Skipping points3D.ply because COLMAP min track length filter is enabled");
+                    } else {
+                        LOG_WARN("COLMAP min track length filter requested, but only points3D.ply is available; loading unfiltered PLY");
+                        LOG_TIMER_DEBUG("COLMAP load points3D.ply");
+                        auto pc_result = load_ply_point_cloud(points_ply, options);
+                        if (pc_result) {
+                            point_cloud = std::make_shared<PointCloud>(std::move(*pc_result));
+                            LOG_INFO("Loaded {} points from points3D.ply", point_cloud->size());
+                        } else {
+                            if (is_load_cancel_requested(options)) {
+                                return std::unexpected(make_error(ErrorCode::CANCELLED, pc_result.error(), points_ply));
+                            }
+                            LOG_WARN("Failed to load points3D.ply: {}, falling back", pc_result.error());
+                        }
                     }
                 }
-                LOG_INFO("Loaded {} points from COLMAP", point_cloud->size());
-            } else if (!point_cloud && has_points_text) {
-                LOG_DEBUG("Loading text point cloud");
-                LOG_TIMER_DEBUG("COLMAP load text point cloud");
-                if (use_colmap_track_filter) {
-                    auto pc_result = read_colmap_point_cloud_text_with_stats(path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
+                if (!point_cloud && has_points) {
+                    LOG_DEBUG("Loading binary point cloud");
+                    LOG_TIMER_DEBUG("COLMAP load binary point cloud");
+                    if (use_colmap_track_filter) {
+                        auto pc_result = read_colmap_point_cloud_with_stats(
+                            path, options, &binary_point_records);
+                        if (!pc_result) {
+                            return std::unexpected(pc_result.error());
+                        }
+                        auto loaded_pc = std::move(pc_result->value);
+                        point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
+                        const std::string message = std::format(
+                            "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
+                            options.min_track_length,
+                            loaded_pc.total_points,
+                            loaded_pc.points_after_filtering);
+                        LOG_INFO("{}", message);
+                        warnings.push_back(message);
+                        for (auto& diagnostic : pc_result->warnings) {
+                            warnings.push_back(diagnostic.message);
+                        }
+                    } else {
+                        auto pc_result = read_colmap_point_cloud(path, options, &binary_point_records);
+                        if (!pc_result) {
+                            return std::unexpected(pc_result.error());
+                        }
+                        point_cloud = std::make_shared<PointCloud>(std::move(pc_result->value));
+                        for (auto& diagnostic : pc_result->warnings) {
+                            warnings.push_back(diagnostic.message);
+                        }
                     }
-                    auto loaded_pc = std::move(pc_result->value);
-                    point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
-                    const std::string message = std::format(
-                        "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
-                        options.min_track_length,
-                        loaded_pc.total_points,
-                        loaded_pc.points_after_filtering);
-                    LOG_INFO("{}", message);
-                    warnings.push_back(message);
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
+                    LOG_INFO("Loaded {} points from COLMAP", point_cloud->size());
+                } else if (!point_cloud && has_points_text) {
+                    LOG_DEBUG("Loading text point cloud");
+                    LOG_TIMER_DEBUG("COLMAP load text point cloud");
+                    if (use_colmap_track_filter) {
+                        auto pc_result = read_colmap_point_cloud_text_with_stats(path, options, &binary_point_records);
+                        if (!pc_result) {
+                            return std::unexpected(pc_result.error());
+                        }
+                        auto loaded_pc = std::move(pc_result->value);
+                        point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
+                        const std::string message = std::format(
+                            "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
+                            options.min_track_length,
+                            loaded_pc.total_points,
+                            loaded_pc.points_after_filtering);
+                        LOG_INFO("{}", message);
+                        warnings.push_back(message);
+                        for (auto& diagnostic : pc_result->warnings) {
+                            warnings.push_back(diagnostic.message);
+                        }
+                    } else {
+                        auto pc_result = read_colmap_point_cloud_text(path, options, &binary_point_records);
+                        if (!pc_result) {
+                            return std::unexpected(pc_result.error());
+                        }
+                        point_cloud = std::make_shared<PointCloud>(std::move(pc_result->value));
+                        for (auto& diagnostic : pc_result->warnings) {
+                            warnings.push_back(diagnostic.message);
+                        }
                     }
-                } else {
-                    auto pc_result = read_colmap_point_cloud_text(path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
-                    }
-                    point_cloud = std::make_shared<PointCloud>(std::move(pc_result->value));
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
-                    }
+                    LOG_INFO("Loaded {} points from COLMAP text file", point_cloud->size());
+                } else if (!point_cloud && options.allow_random_seed) {
+                    LOG_WARN("No point cloud found - will use random initialization");
+                    point_cloud = std::make_shared<PointCloud>();
                 }
-                LOG_INFO("Loaded {} points from COLMAP text file", point_cloud->size());
-            } else if (!point_cloud) {
-                LOG_WARN("No point cloud found - will use random initialization");
-                point_cloud = std::make_shared<PointCloud>();
-            }
 
-            if (point_cloud->size() == 0) {
-                warnings.push_back("No sparse points available - using random initialization");
+                if (options.allow_random_seed && point_cloud && point_cloud->size() == 0) {
+                    warnings.push_back("No sparse points available - using random initialization");
+                }
             }
 
             // Centralize scene

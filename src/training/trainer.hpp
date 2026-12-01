@@ -13,12 +13,15 @@
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
+#include "components/temporal_motion.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
 #include "io/project_recovery.hpp"
@@ -49,6 +52,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <stop_token>
 #include <string_view>
 #include <thread>
@@ -58,6 +62,10 @@
 
 namespace lfs::core {
     class Scene;
+}
+
+namespace lfs::training {
+    struct TemporalMotion;
 }
 
 namespace lfs::vis {
@@ -236,8 +244,17 @@ namespace lfs::training {
 
         ~Trainer();
 
+        struct TemporalInitialization {
+            std::span<const TemporalMotion> motion;
+        };
+
         // Initialize trainer - must be called before training
-        std::expected<void, std::string> initialize(const lfs::core::param::TrainingParameters& params);
+        std::expected<void, std::string> initialize(
+            const lfs::core::param::TrainingParameters& params,
+            std::vector<std::shared_ptr<core::Camera>> capture_cameras = {},
+            std::optional<TemporalInitialization> temporal = std::nullopt);
+
+        [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
@@ -560,7 +577,8 @@ namespace lfs::training {
 
         // Frozen: .codex_tmp/error-architecture-analysis.md Section 7.3.
         enum class StepDisposition : std::uint8_t { Continue,
-                                                    Stop };
+                                                    Stop,
+                                                    AccumulatedView };
         enum class StepPhase : std::uint8_t {
             AcquireData,
             Forward,
@@ -627,11 +645,21 @@ namespace lfs::training {
                                                            const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
+
+        struct CameraBatch {
+            size_t size = 1;
+            size_t completed = 0;
+            bool committed = false;
+            core::Tensor loss;
+            TemporalRasterTensors temporal_pose;
+            TemporalRasterTensors fastgs_temporal_gradients;
+        };
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
             int iter,
             lfs::core::Camera* cam,
             lfs::core::Tensor gt_image,
-            std::stop_token stop_token = {});
+            CameraBatch& batch,
+            std::stop_token stop_token);
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
             const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
@@ -770,6 +798,8 @@ namespace lfs::training {
 
         // Cleanup method for re-initialization
         void cleanup();
+        [[nodiscard]] lfs::Result<core::TemporalSplatTimeRange> compute_temporal_range() const;
+        [[nodiscard]] lfs::Status initialize_temporal_state(TemporalInitialization input);
 
         lfs::Result<int> camera_slot_count() const;
         // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
@@ -921,6 +951,7 @@ namespace lfs::training {
 
         lfs::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
+        std::optional<core::TemporalSplatTimeRange> temporal_range_;
         std::shared_ptr<CameraDataset> val_dataset_;
         std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;

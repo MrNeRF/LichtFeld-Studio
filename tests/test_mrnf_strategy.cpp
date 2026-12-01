@@ -59,6 +59,8 @@ class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSol
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/background_sh.hpp"
+
+#include "training/components/temporal_motion_state.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
@@ -1350,6 +1352,15 @@ TEST(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     opt_params.grow_fraction = 1.0f;
     opt_params.grow_until_iter = 10'000;
     strategy.initialize(opt_params);
+    std::vector<TemporalMotion> initial(splat_data.size());
+    initial[0].center_seconds = 0.75;
+    strategy.initialize_temporal_motion(initial);
+    auto& motion = *strategy.temporal_motion();
+    const auto* parameters = motion.sample(0).motion.ptr<std::int32_t>();
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            rows.slice(0, 0, 1).fill_(7);
+    });
 
     const auto free_indices = Tensor::from_vector(std::vector<int>{8, 9}, TensorShape({2}), Device::CUDA).to(DataType::Int64);
     strategy.mark_as_free(free_indices);
@@ -1370,6 +1381,92 @@ TEST(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     EXPECT_EQ(splat_data.size(), initial_size);
     EXPECT_EQ(strategy.active_count(), initial_size - 1);
     EXPECT_EQ(strategy.free_count(), 1u);
+    const auto host_motion = motion.sample(0).motion.cpu();
+    TemporalMotion parent;
+    std::memcpy(&parent, host_motion.ptr<std::int32_t>(), sizeof(parent));
+    EXPECT_EQ(parent.center_seconds, initial[0].center_seconds);
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            EXPECT_EQ(rows.slice(0, 0, 1).count_nonzero(), 0u);
+    });
+}
+
+TEST(MRNFStrategyTest, TemporalMotionFollowsReusedAppendedAndCompactedRows) {
+    auto splats = create_mrnf_test_splat_data();
+    MRNF strategy(splats);
+    auto params = vanilla_mrnf_params();
+    params.max_cap = 32;
+    strategy.initialize(params);
+
+    const auto initial_size = static_cast<size_t>(splats.size());
+    ASSERT_GE(initial_size, 3u);
+    std::vector<lfs::training::TemporalMotion> initial(initial_size);
+    for (size_t row = 0; row < initial.size(); ++row)
+        initial[row].center_seconds = static_cast<double>(row + 1);
+    strategy.initialize_temporal_motion(initial);
+
+    const auto rows = [](std::vector<int> indices) {
+        const auto count = indices.size();
+        return Tensor::from_vector(indices, TensorShape({count}), Device::CUDA).to(DataType::Int64);
+    };
+    auto* motion_state = strategy.temporal_motion();
+    strategy.soft_delete_rows(rows({2}));
+    const auto motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+    motion_state->for_each_row_tensor([&](Tensor& buffer) {
+        if (buffer.ptr<std::int32_t>() != motion_data) {
+            for (size_t row = 0; row < initial_size; ++row)
+                buffer.slice(0, row, row + 1).fill_(static_cast<float>(row + 1));
+        }
+    });
+
+    const auto [reused, appended] = strategy.split_parents_into_children(rows({0, 1}), 2, false);
+    ASSERT_EQ(reused, 1u);
+    ASSERT_EQ(appended, 1u);
+
+    const auto verify_motion = [&](const std::vector<double>& expected) {
+        const auto motion = strategy.temporal_motion()->sample(0).motion.cpu();
+        ASSERT_EQ(motion.size(0), expected.size());
+        ASSERT_EQ(motion.size(0), static_cast<size_t>(splats.size()));
+        const auto* values = motion.ptr<std::int32_t>();
+        for (size_t row = 0; row < expected.size(); ++row) {
+            lfs::training::TemporalMotion value;
+            std::memcpy(&value, values + row * motion.size(1), sizeof(value));
+            EXPECT_EQ(value.center_seconds, expected[row]) << row;
+        }
+    };
+
+    std::vector<double> expected;
+    for (const auto& row : initial)
+        expected.push_back(row.center_seconds);
+    expected[2] = expected[0];
+    expected.push_back(expected[1]);
+    verify_motion(expected);
+
+    const auto verify_optimizer_rows = [&](const std::vector<int>& expected_rows) {
+        const auto* motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+        motion_state->for_each_row_tensor([&](Tensor& buffer) {
+            if (buffer.ptr<std::int32_t>() == motion_data)
+                return;
+            const auto host = buffer.cpu();
+            ASSERT_EQ(host.size(0), expected_rows.size());
+            for (size_t row = 0; row < expected_rows.size(); ++row)
+                EXPECT_EQ(host.ptr<std::int32_t>()[row * host.size(1)], expected_rows[row]) << row;
+        });
+    };
+    std::vector<int> optimizer_rows;
+    for (size_t row = 0; row < initial_size; ++row)
+        optimizer_rows.push_back(static_cast<int>(row + 1));
+    optimizer_rows[2] = 0;
+    optimizer_rows.push_back(0);
+    verify_optimizer_rows(optimizer_rows);
+
+    auto prune = Tensor::zeros_bool({initial_size + 1}, Device::CUDA);
+    prune.index_put_(rows({0}), Tensor::ones_bool({1}, Device::CUDA));
+    strategy.remove_gaussians(prune);
+    expected.erase(expected.begin());
+    verify_motion(expected);
+    optimizer_rows.erase(optimizer_rows.begin());
+    verify_optimizer_rows(optimizer_rows);
 }
 
 TEST(MRNFStrategyTest, FreeSlotCountIsExactPastFloat32Precision) {
@@ -1409,6 +1506,8 @@ TEST(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         EXPECT_TRUE(!splat.has_deleted_mask() || splat.deleted_mask_matches_size());
         // The free mask spans the reserved capacity, not just the live rows.
         EXPECT_GE(strategy._free_mask.numel(), n);
+        if (auto* motion = strategy.temporal_motion())
+            motion->for_each_row_tensor([&](Tensor& rows) { EXPECT_EQ(rows.size(0), n); });
         for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation,
                                 ParamType::Opacity}) {
             const auto* state = strategy.get_optimizer().get_state(type);
@@ -1417,59 +1516,66 @@ TEST(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         }
     };
 
-    bool completed = false;
-    int undone = 0;
-    for (int allowed = 0; !completed && allowed < 256; ++allowed) {
-        SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
-        auto splat = create_mrnf_test_splat_data(300);
-        MRNF strategy(splat);
-        auto params = vanilla_mrnf_params();
-        params.iterations = 10'000;
-        params.sh_degree_interval = 10'000;
-        params.max_cap = 1000;
-        params.grow_fraction = 1.0f;
-        params.grow_until_iter = 10'000;
-        strategy.initialize(params);
-        prepare(strategy, splat);
-        const size_t before = splat.size();
-        const auto shN_before = splat.shN().numel();
-        const RefineRowSnapshot rows_before(
-            splat, strategy.get_optimizer(),
-            [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
+    for (const bool temporal : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "temporal: " << temporal);
+        bool completed = false;
+        int undone = 0;
+        for (int allowed = 0; !completed && allowed < 256; ++allowed) {
+            SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
+            auto splat = create_mrnf_test_splat_data(300);
+            MRNF strategy(splat);
+            auto params = vanilla_mrnf_params();
+            params.iterations = 10'000;
+            params.sh_degree_interval = 10'000;
+            params.max_cap = 1000;
+            params.grow_fraction = 1.0f;
+            params.grow_until_iter = 10'000;
+            strategy.initialize(params);
+            if (temporal) {
+                const std::vector<lfs::training::TemporalMotion> initial_motion(splat.size());
+                strategy.initialize_temporal_motion(initial_motion);
+            }
+            prepare(strategy, splat);
+            const size_t before = splat.size();
+            const auto shN_before = splat.shN().numel();
+            const RefineRowSnapshot rows_before(
+                splat, strategy.get_optimizer(),
+                [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
 
-        int calls = 0;
-        pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
-            return domain == lfs::core::MemoryDomain::CudaDevice && ++calls > allowed;
-        });
-        bool failed = false;
-        try {
-            strategy.grow_and_split(1, 0);
-        } catch (const lfs::core::MemoryAllocationError&) {
-            failed = true;
+            int calls = 0;
+            pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
+                return domain == lfs::core::MemoryDomain::CudaDevice && ++calls > allowed;
+            });
+            bool failed = false;
+            try {
+                strategy.grow_and_split(1, 0);
+            } catch (const lfs::core::MemoryAllocationError&) {
+                failed = true;
+            }
+            pressure.set_allocation_probe(nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            if (failed) {
+                ++undone;
+                ASSERT_TRUE(rows_before.restore());
+                EXPECT_EQ(splat.size(), before);
+                EXPECT_EQ(splat.shN().numel(), shN_before);
+            } else {
+                completed = true;
+                EXPECT_GT(splat.size(), before);
+            }
+            expect_whole(strategy, splat);
+
+            const size_t grown_from = splat.size();
+            prepare(strategy, splat);
+            ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_GT(splat.size(), grown_from);
+            expect_whole(strategy, splat);
         }
-        pressure.set_allocation_probe(nullptr);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-        if (failed) {
-            ++undone;
-            ASSERT_TRUE(rows_before.restore());
-            EXPECT_EQ(splat.size(), before);
-            EXPECT_EQ(splat.shN().numel(), shN_before);
-        } else {
-            completed = true;
-            EXPECT_GT(splat.size(), before);
-        }
-        expect_whole(strategy, splat);
-
-        const size_t grown_from = splat.size();
-        prepare(strategy, splat);
-        ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        EXPECT_GT(splat.size(), grown_from);
-        expect_whole(strategy, splat);
+        EXPECT_TRUE(completed);
+        EXPECT_GT(undone, 0);
     }
-    EXPECT_TRUE(completed);
-    EXPECT_GT(undone, 0);
 }
 
 TEST(MRNFStrategyTest, SerializeRoundTripPreservesFreeMask) {

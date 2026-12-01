@@ -89,6 +89,10 @@ namespace lfs::io {
         // When true, and splat_tensor_allocator is set, PLY SH-rest is encoded to
         // q16 on the way in (no float32 SplatData.shN GPU workspace).
         bool shN_q16 = false;
+        // A temporal initializer needs observed seed points or an explicit
+        // external seed. Synthetic fallback points do not belong to a capture.
+        bool allow_random_seed = true;
+        bool load_seed_points = true;
     };
 
     class LoadCancelledError : public std::runtime_error {

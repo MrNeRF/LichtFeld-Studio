@@ -1,0 +1,305 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/checkpoint_format.hpp"
+#include "core/splat_data.hpp"
+#include "core/temporal_splat_row.hpp"
+#include "core/tensor.hpp"
+#include "core/tensor/internal/tensor_serialization.hpp"
+#include "temporal_motion_cuda.hpp"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+
+namespace lfs::training {
+    template <typename Scalar>
+    [[nodiscard]] TemporalMotion decode_temporal_motion_row(const std::array<Scalar, 30>& values) {
+        const auto vector = [&](const size_t offset) {
+            return glm::dvec3(values[offset], values[offset + 1], values[offset + 2]);
+        };
+        TemporalMotion motion;
+        motion.center_seconds = values[0];
+        motion.log_duration = values[1];
+        motion.is_static = values[2] == 1;
+        motion.anchor = vector(3);
+        motion.base = {vector(6), vector(9)};
+        for (size_t i = 0; i < motion.residuals.size(); ++i)
+            motion.residuals[i] = {vector(12 + i * 6), vector(15 + i * 6)};
+        return motion;
+    }
+
+    inline core::TemporalSplatRow encode_temporal_motion_row(const std::int32_t* source, const size_t i) {
+        TemporalMotion row;
+        std::memcpy(&row, source + i * (sizeof(row) / sizeof(std::int32_t)), sizeof(row));
+        core::TemporalSplatRow values;
+        auto out = values.begin();
+        *out++ = row.center_seconds;
+        *out++ = row.log_duration;
+        *out++ = row.is_static ? 1.0 : 0.0;
+        const auto write_vector = [&out](const glm::dvec3& v) {
+            *out++ = v.x;
+            *out++ = v.y;
+            *out++ = v.z;
+        };
+        write_vector(row.anchor);
+        write_vector(row.base.angular);
+        write_vector(row.base.linear);
+        for (const auto& residual : row.residuals) {
+            write_vector(residual.angular);
+            write_vector(residual.linear);
+        }
+        return values;
+    }
+
+    struct TemporalRasterTensors {
+        lfs::core::Tensor means, rotations, logits;
+    };
+
+    struct GsplatTemporalSample {
+        // Contiguous CUDA Int32 buffers with one aligned TemporalMotion per Gaussian.
+        lfs::core::Tensor motion;
+        lfs::core::Tensor gradient;
+        double seconds = 0.0;
+        // Optional forward storage owned by the synchronized training batch.
+        TemporalRasterTensors* batch_pose = nullptr;
+    };
+
+    inline TemporalRasterTensors deform_temporal_tensors(
+        const lfs::core::Tensor& means, const lfs::core::Tensor& rotations,
+        const lfs::core::Tensor& logits, const GsplatTemporalSample& sample, cudaStream_t stream,
+        const lfs::core::SplatTensorAllocator& allocate = {}) {
+        using namespace lfs::core;
+        const auto count = means.size(0);
+        const auto valid_buffer = [count](const Tensor& buffer) {
+            return buffer.is_valid() && buffer.is_contiguous() &&
+                   buffer.device() == Device::CUDA && buffer.dtype() == DataType::Int32 &&
+                   buffer.numel() == count * (sizeof(TemporalMotion) / sizeof(std::int32_t)) &&
+                   reinterpret_cast<std::uintptr_t>(buffer.ptr<std::int32_t>()) % alignof(TemporalMotion) == 0;
+        };
+        if (!std::isfinite(sample.seconds) || !valid_buffer(sample.motion) ||
+            (sample.gradient.is_valid() && !valid_buffer(sample.gradient)))
+            throw std::invalid_argument("Invalid temporal rasterizer sample");
+
+        const auto output = [&](const Tensor& source, const std::string_view name) {
+            return allocate ? allocate(source.shape(), count, DataType::Float32, name)
+                            : Tensor::empty(source.shape(), Device::CUDA);
+        };
+        TemporalRasterTensors result{output(means, "splat.positions"),
+                                     output(rotations, "splat.rotation"),
+                                     output(logits, "splat.opacity")};
+        for (const auto* tensor : {&means, &rotations, &logits, &sample.motion})
+            tensor->sync_to_stream(stream);
+        for (auto* tensor : {&result.means, &result.rotations, &result.logits})
+            tensor->set_stream(stream);
+        deform_temporal_rows({means.ptr<float>(), rotations.ptr<float>(), logits.ptr<float>()},
+                             reinterpret_cast<const TemporalMotion*>(sample.motion.ptr<std::int32_t>()),
+                             count, sample.seconds,
+                             {result.means.ptr<float>(), result.rotations.ptr<float>(), result.logits.ptr<float>()},
+                             stream);
+        return result;
+    }
+
+    inline TemporalRasterTensors temporal_forward_pose(
+        const lfs::core::Tensor& means, const lfs::core::Tensor& rotations,
+        const lfs::core::Tensor& logits, const GsplatTemporalSample& sample, cudaStream_t stream) {
+        if (!sample.batch_pose)
+            return deform_temporal_tensors(means, rotations, logits, sample, stream);
+        auto& pose = *sample.batch_pose;
+        if (!pose.means.is_valid()) {
+            pose = deform_temporal_tensors(means, rotations, logits, sample, stream);
+        } else {
+            for (const auto* tensor : {&pose.means, &pose.rotations, &pose.logits})
+                tensor->sync_to_stream(stream);
+        }
+        return pose;
+    }
+
+    class TemporalMotionState {
+    public:
+        explicit TemporalMotionState(std::span<const TemporalMotion> initial) {
+            static_assert(std::is_trivially_copyable_v<TemporalMotion>);
+            using namespace lfs::core;
+            auto host = Tensor::empty({initial.size(), row_words}, Device::CPU, DataType::Int32);
+            if (!initial.empty())
+                std::memcpy(host.ptr<std::int32_t>(), initial.data(), initial.size_bytes());
+            motion_ = host.cuda();
+            gradient_ = Tensor::zeros_like(motion_);
+            first_ = Tensor::zeros_like(motion_);
+            second_ = Tensor::zeros_like(motion_);
+        }
+
+        static constexpr size_t bytes_per_gaussian = 4 * sizeof(TemporalMotion);
+
+        void serialize(std::ostream& stream) const {
+            static_assert(std::endian::native == std::endian::little && sizeof(double) == 8 &&
+                          std::numeric_limits<double>::is_iec559);
+            for (const auto* tensor : {&motion_, &first_, &second_}) {
+                const auto host = tensor->cpu();
+                const auto* source = host.ptr<std::int32_t>();
+                for (size_t start = 0; start < host.size(0); start += block_rows) {
+                    std::array<core::TemporalSplatRow, block_rows> block;
+                    const size_t n = std::min(block_rows, host.size(0) - start);
+                    for (size_t i = 0; i < n; ++i) {
+                        block[i] = encode_temporal_motion_row(source, start + i);
+                        if (!core::valid_temporal_splat_row(block[i]))
+                            throw std::runtime_error("Invalid temporal checkpoint row " + std::to_string(start + i));
+                    }
+                    stream.write(reinterpret_cast<const char*>(block.data()), n * sizeof(block.front()));
+                    if (!stream)
+                        throw std::runtime_error("Failed to write temporal checkpoint rows");
+                }
+            }
+        }
+
+        [[nodiscard]] static std::unique_ptr<TemporalMotionState> deserialize(std::istream& stream,
+                                                                              size_t count, uint32_t version) {
+            using namespace lfs::core;
+            auto state = std::unique_ptr<TemporalMotionState>(new TemporalMotionState());
+            if (version >= CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS)
+                serialization_detail::require_remaining_bytes(stream, uint64_t{3} * count * sizeof(TemporalSplatRow), "temporal checkpoint rows");
+            for (auto* tensor : {&state->motion_, &state->first_, &state->second_}) {
+                auto host = Tensor::empty({count, row_words}, Device::CPU, DataType::Int32);
+                // The v5 Windows/Linux draft stored 29 doubles followed by a one-byte
+                // flag and seven padding bytes inside the ordinary tensor envelope.
+                Tensor legacy;
+                if (version == CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION) {
+                    stream >> legacy;
+                    if (!legacy.is_valid() || legacy.shape() != TensorShape{count, 60} ||
+                        legacy.dtype() != DataType::Int32)
+                        throw std::runtime_error("Invalid v5 temporal checkpoint tensor");
+                    legacy = legacy.cpu();
+                }
+                for (size_t start = 0; start < count; start += block_rows) {
+                    std::array<TemporalSplatRow, block_rows> block;
+                    const size_t n = std::min(block_rows, count - start);
+                    if (legacy.is_valid()) {
+                        for (size_t i = 0; i < n; ++i) {
+                            const auto* raw = reinterpret_cast<const unsigned char*>(legacy.ptr<int32_t>() + (start + i) * 60);
+                            auto& row = block[i];
+                            std::memcpy(row.data() + 3, raw, 27 * sizeof(double));
+                            std::memcpy(row.data(), raw + 27 * sizeof(double), 2 * sizeof(double));
+                            row[2] = raw[29 * sizeof(double)];
+                        }
+                    } else {
+                        serialization_detail::read_exact(stream, block.data(), n * sizeof(block.front()), "temporal checkpoint rows");
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        if (!valid_temporal_splat_row(block[i]))
+                            throw std::runtime_error("Invalid temporal checkpoint row " + std::to_string(start + i));
+                        const auto value = decode_temporal_motion_row(block[i]);
+                        std::memcpy(host.ptr<int32_t>() + (start + i) * row_words, &value, sizeof(value));
+                    }
+                }
+                *tensor = host.cuda();
+            }
+            state->gradient_ = Tensor::zeros_like(state->motion_);
+            return state;
+        }
+
+        [[nodiscard]] GsplatTemporalSample sample(double seconds) const {
+            return {motion_, gradient_, seconds};
+        }
+
+        void step(const TemporalAdamStep& options, cudaStream_t stream) {
+            for (auto* tensor : {&motion_, &gradient_, &first_, &second_})
+                tensor->sync_to_stream(stream);
+            step_temporal_motion(rows(motion_), rows(gradient_), rows(first_), rows(second_),
+                                 motion_.size(0), options, stream);
+            for (auto* tensor : {&motion_, &gradient_, &first_, &second_})
+                tensor->set_stream(stream);
+        }
+
+        // Reuse the canonical model's relocation map. Source gradients and
+        // moments belong to its previous opacity/scale and are reset as well.
+        void relocate(const lfs::core::Tensor& source, const lfs::core::Tensor& destination,
+                      const lfs::core::Tensor& inherited, const lfs::core::Tensor& zeros) {
+            replace_rows(destination, inherited, zeros);
+            reset_rows(source, zeros);
+        }
+
+        void replace_rows(const lfs::core::Tensor& destination, const lfs::core::Tensor& inherited,
+                          const lfs::core::Tensor& zeros) {
+            motion_.index_put_(destination, inherited);
+            reset_rows(destination, zeros);
+        }
+
+        [[nodiscard]] static lfs::core::Tensor zero_rows(std::size_t count) {
+            using namespace lfs::core;
+            return Tensor::zeros({count, row_words}, Device::CUDA, DataType::Int32);
+        }
+
+        void reserve_for_append(std::size_t count) {
+            const auto required = motion_.size(0) + count;
+            if (required <= motion_.capacity() && required <= gradient_.capacity() &&
+                required <= first_.capacity() && required <= second_.capacity())
+                return;
+            // MRNF budgets the four motion tensors for the admitted row count.
+            const auto capacity = required;
+            for_each_row_tensor([capacity](lfs::core::Tensor& tensor) {
+                if (tensor.capacity() >= capacity)
+                    return;
+                // cuda.direct storage may append within capacity, but only its owner can replace it.
+                auto grown = lfs::core::Tensor::zeros_direct(tensor.shape(), capacity, tensor.device(), tensor.dtype());
+                grown.copy_from(tensor);
+                tensor = std::move(grown);
+            });
+        }
+
+        // Newly appended rows inherit motion while starting with fresh Adam state.
+        void append_copies(const lfs::core::Tensor& inherited) {
+            const auto first = motion_.size(0);
+            const auto count = inherited.size(0);
+            for_each_row_tensor([count](lfs::core::Tensor& tensor) { tensor.append_zeros(count); });
+            motion_.slice(0, first, first + count).copy_from(inherited);
+        }
+
+        [[nodiscard]] lfs::core::Tensor gather_motion(const lfs::core::Tensor& source) const {
+            return motion_.index_select(0, source);
+        }
+
+        void reset_rows(const lfs::core::Tensor& indices) {
+            reset_rows(indices, zero_rows(indices.numel()));
+        }
+
+        void reset_rows(const lfs::core::Tensor& indices, const lfs::core::Tensor& zeros) {
+            gradient_.index_put_(indices, zeros);
+            first_.index_put_(indices, zeros);
+            second_.index_put_(indices, zeros);
+        }
+
+        [[nodiscard]] TemporalMotionState select_rows(const lfs::core::Tensor& indices) const {
+            auto selected = *this;
+            selected.for_each_row_tensor([&](lfs::core::Tensor& rows) {
+                rows = rows.index_select(0, indices);
+            });
+            return selected;
+        }
+
+        void for_each_row_tensor(const std::function<void(lfs::core::Tensor&)>& visit) {
+            for (auto* tensor : {&motion_, &gradient_, &first_, &second_})
+                visit(*tensor);
+        }
+
+    private:
+        TemporalMotionState() = default;
+        static constexpr size_t block_rows = 128;
+
+        static_assert(sizeof(TemporalMotion) % sizeof(std::int32_t) == 0);
+        static constexpr auto row_words = sizeof(TemporalMotion) / sizeof(std::int32_t);
+        static TemporalMotion* rows(lfs::core::Tensor& tensor) {
+            return reinterpret_cast<TemporalMotion*>(tensor.ptr<std::int32_t>());
+        }
+
+        lfs::core::Tensor motion_, gradient_, first_, second_;
+    };
+} // namespace lfs::training

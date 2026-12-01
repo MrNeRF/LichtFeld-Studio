@@ -2611,6 +2611,7 @@ namespace lfs::io::project {
             auto has_image =
                 optional<bool>(value, "has_image", "SCNG", field);
             auto split = required<std::string>(value, "split", "SCNG", field);
+            auto capture_seconds = optional<double>(value, "capture_seconds", "SCNG", field);
             std::uint64_t sfm_observation_count = 0;
             if (const auto found = value.find("sfm_observations"); found != value.end()) {
                 if (!found->is_number_unsigned()) {
@@ -2638,13 +2639,14 @@ namespace lfs::io::project {
                                 model, camera_width, camera_height, image_width,
                                 image_height, image_name, image_path, mask_path, mask_asset_uuid,
                                 depth_path, normal_path, has_alpha, has_image,
-                                split)) {
+                                split, capture_seconds)) {
                 return std::move(*error);
             }
             if (*camera_width < 0 || *camera_height < 0 || *image_width < 0 ||
                 *image_height < 0 || (*split != "train" && *split != "eval") ||
                 !std::isfinite(*focal_x) || !std::isfinite(*focal_y) ||
-                !std::isfinite(*center_x) || !std::isfinite(*center_y)) {
+                !std::isfinite(*center_x) || !std::isfinite(*center_y) ||
+                (*capture_seconds && (!std::isfinite(**capture_seconds) || **capture_seconds < 0.0))) {
                 return fail<CameraRecord>(
                     lfs::ErrorCode::DataLoss, "A scene camera record is invalid.",
                     std::format("SCNG.{} contains invalid dimensions, split, or intrinsics",
@@ -2677,6 +2679,7 @@ namespace lfs::io::project {
                 .has_image = has_image->value_or(true),
                 .split = std::move(*split),
                 .sfm_observation_count = sfm_observation_count,
+                .capture_seconds = *capture_seconds,
             };
         }
 
@@ -2706,6 +2709,8 @@ namespace lfs::io::project {
             fields.emplace_back("has_alpha", value.has_alpha);
             fields.emplace_back("has_image", value.has_image);
             fields.emplace_back("split", value.split);
+            if (value.capture_seconds)
+                fields.emplace_back("capture_seconds", *value.capture_seconds);
             if (value.sfm_observation_count > 0)
                 fields.emplace_back("sfm_observations", value.sfm_observation_count);
             if (value.mask_asset_uuid)

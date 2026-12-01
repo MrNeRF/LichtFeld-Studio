@@ -32,6 +32,29 @@ LichtFeld-Studio convert scene.licht scene.spz --sh-degree 2
 Referenced RAD data is loaded at full detail; unrelated checkpoints and Undo history are excluded.
 `LichtFeld-Studio convert --capabilities` prints `visible-project-splats-v1` when this export is supported.
 
+## Train a synchronized multiview capture
+
+```sh
+LichtFeld-Studio --headless --temporal --strategy mrnf -d capture/sequence.json -o run --iter 8000
+LichtFeld-Studio --headless --resume run/project.licht -o continued --iter 9000 --export ply
+```
+
+Use calibrated per-frame COLMAP or Blender datasets in a common coordinate system with observed
+seed points. The manifest contains a `frames` array with at least two entries, for example
+`{"frame": 12, "seconds": 0.5, "dataset": "frame_0012"}`. Frame numbers and capture times
+must increase together. Paths are relative to the manifest. For a capture plan use `capture`
+instead of `dataset` and supply a consecutive, zero-based `ordinal` on every entry. Each
+capture folder then contains a `dataset/` subdirectory.
+
+One optimizer step combines views from a single capture time. The iteration limit counts optimizer
+updates across the sequence. A fresh run saves the animated model in `temporal.ply` and training
+state in `project.licht`. To continue, keep the referenced datasets accessible. The iteration
+limit on resume is the new total. Request `--export ply` on resume to write the updated model.
+
+The token `temporal-training-v1` from `convert --capabilities` identifies headless FastGS training
+with MRNF. Supply the calibrated pose for each observation, including when a camera moves. Evaluation, random initialization, appearance
+correction and timelapse are unsupported for this mode.
+
 ## Embed a dataset in a project
 
 `LichtFeld-Studio licht <project.licht> --embed` embeds the dataset currently referenced by a project. To select a

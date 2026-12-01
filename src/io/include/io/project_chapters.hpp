@@ -432,6 +432,8 @@ namespace lfs::io::project {
         // Observations of this camera node in the project's SFMO chapter.
         std::uint64_t sfm_observation_count = 0;
 
+        std::optional<double> capture_seconds;
+
         friend bool operator==(const CameraRecord&, const CameraRecord&) = default;
     };
 

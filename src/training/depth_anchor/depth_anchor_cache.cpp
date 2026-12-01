@@ -122,6 +122,12 @@ namespace lfs::training {
         return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};
     }
 
+    std::string depthAnchorCameraKey(const lfs::core::Camera& camera) {
+        if (const auto seconds = camera.capture_seconds())
+            return std::format("{}:{}", *seconds, camera.image_name());
+        return camera.image_name();
+    }
+
     RawDepthAnchorMap computeRawDepthAnchors(
         const lfs::core::Tensor& means_in,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
@@ -329,7 +335,7 @@ namespace lfs::training {
             {
                 std::unique_lock<std::mutex> lock(queue_mutex);
                 queue_cv.wait(lock, [&] { return job_queue.size() < queue_capacity; });
-                job_queue.push_back({cam->image_name(), std::move(samples)});
+                job_queue.push_back({depthAnchorCameraKey(*cam), std::move(samples)});
             }
             queue_cv.notify_one();
         }
@@ -373,6 +379,8 @@ namespace lfs::training {
         }
         std::sort(depth_cameras.begin(), depth_cameras.end(),
                   [](const lfs::core::Camera* a, const lfs::core::Camera* b) {
+                      if (a->capture_seconds() != b->capture_seconds())
+                          return a->capture_seconds() < b->capture_seconds();
                       return a->image_name() < b->image_name();
                   });
 
@@ -380,7 +388,7 @@ namespace lfs::training {
         for (const auto* cam : depth_cameras) {
             if (progress)
                 progress(++checked, depth_cameras.size());
-            const std::string& name = cam->image_name();
+            const std::string name = depthAnchorCameraKey(*cam);
             hash_bytes(hash, name.data(), name.size());
             hash_scalar(hash, cam->focal_x());
             hash_scalar(hash, cam->focal_y());
@@ -447,7 +455,8 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
         for (const auto& cam : cameras) {
             if (cam && cam->has_depth()) {
-                return cam->depth_path().parent_path() / "depth_anchors.json";
+                return cam->depth_path().parent_path() /
+                       (cam->capture_seconds() ? "temporal_depth_anchors.json" : "depth_anchors.json");
             }
         }
         return {};

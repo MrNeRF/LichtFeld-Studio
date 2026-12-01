@@ -138,6 +138,7 @@ namespace lfs::training {
         }
 
         size_t size() const { return size_; }
+        bool grouped() const { return false; }
 
     protected:
         size_t current_index() const { return index_; }
@@ -161,12 +162,23 @@ namespace lfs::training {
             skip(start_offset);
         }
 
+        explicit InfiniteRandomSampler(std::shared_ptr<const std::vector<std::vector<size_t>>> groups,
+                                       std::optional<std::uint64_t> seed,
+                                       size_t start_offset)
+            : InfiniteRandomSampler(groups->size(), seed, start_offset) {
+            groups_ = std::move(groups);
+        }
+
+        bool grouped() const { return static_cast<bool>(groups_); }
+
         std::optional<std::vector<size_t>> next(size_t batch_size) {
             auto batch = RandomSampler::next(batch_size);
             if (!batch) {
                 reset();
                 batch = RandomSampler::next(batch_size);
             }
+            if (groups_ && batch)
+                return (*groups_)[batch->front()];
             return batch;
         }
 
@@ -181,6 +193,9 @@ namespace lfs::training {
                 reset();
             }
         }
+
+    private:
+        std::shared_ptr<const std::vector<std::vector<size_t>>> groups_;
     };
 
     /// Camera with loaded image
@@ -192,6 +207,7 @@ namespace lfs::training {
     /// Dataset example type
     struct CameraExample {
         CameraWithImage data;
+        size_t camera_batch_size = 1;
         lfs::core::Tensor target;                     // Empty tensor, not used
         std::optional<lfs::core::Tensor> mask = {};   // Optional mask [H,W], float32
         std::optional<lfs::core::Tensor> depth = {};  // Optional depth [H,W], float32
@@ -496,6 +512,7 @@ namespace lfs::training {
 
                 CameraExample example{
                     .data = {cam.get(), std::move(ready.tensor)},
+                    .camera_batch_size = prefetch_group_.size(),
                     .target = lfs::core::Tensor(),
                     .depth_ready_event = ready.depth_ready_event,
                     .normal_ready_event = ready.normal_ready_event,
@@ -552,6 +569,8 @@ namespace lfs::training {
             loader_->clear();
             sampler_.reset();
             sequence_to_camera_.clear();
+            prefetch_group_.clear();
+            prefetch_group_index_ = 0;
             next_sequence_id_ = 0;
             prefetch_next_batch();
         }
@@ -562,6 +581,8 @@ namespace lfs::training {
             loader_->clear();
             sampler_ = std::move(sampler);
             sequence_to_camera_.clear();
+            prefetch_group_.clear();
+            prefetch_group_index_ = 0;
             prefetch_next_batch();
         }
 
@@ -648,11 +669,19 @@ namespace lfs::training {
 
         void prefetch_next_batch() {
             while (loader_->in_flight_count() < loader_->adaptive_prefetch_target()) {
-                const auto indices = sampler_.next(1);
-                if (!indices || indices->empty())
-                    break;
+                if (prefetch_group_index_ == prefetch_group_.size()) {
+                    // Decode completions can arrive out of order. Keep each
+                    // synchronized group isolated while respecting the slot budget.
+                    if (sampler_.grouped() && !sequence_to_camera_.empty())
+                        break;
+                    auto indices = sampler_.next(1);
+                    if (!indices || indices->empty())
+                        break;
+                    prefetch_group_ = std::move(*indices);
+                    prefetch_group_index_ = 0;
+                }
 
-                const size_t local_idx = (*indices)[0];
+                const size_t local_idx = prefetch_group_[prefetch_group_index_++];
                 const size_t camera_idx = dataset_->local_to_source(local_idx);
                 const size_t seq_id = next_sequence_id_++;
                 sequence_to_camera_[seq_id] = camera_idx;
@@ -663,6 +692,8 @@ namespace lfs::training {
 
         std::shared_ptr<CameraDataset> dataset_;
         Sampler sampler_;
+        std::vector<size_t> prefetch_group_;
+        size_t prefetch_group_index_ = 0;
         lfs::io::PipelinedLoaderConfig config_;
         PipelinedAuxiliaryImageConfig aux_config_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> loader_;
@@ -687,11 +718,13 @@ namespace lfs::training {
                                                      lfs::io::PipelinedLoaderConfig config = {},
                                                      PipelinedAuxiliaryImageConfig aux_config = {},
                                                      std::optional<std::uint64_t> sampler_seed = std::nullopt,
-                                                     size_t sampler_offset = 0) {
+                                                     size_t sampler_offset = 0,
+                                                     std::shared_ptr<const std::vector<std::vector<size_t>>> groups = {}) {
         const size_t dataset_size = dataset->size();
         return std::make_unique<PipelinedDataLoader<InfiniteRandomSampler>>(
             dataset,
-            InfiniteRandomSampler(dataset_size, sampler_seed, sampler_offset),
+            groups ? InfiniteRandomSampler(std::move(groups), sampler_seed, sampler_offset)
+                   : InfiniteRandomSampler(dataset_size, sampler_seed, sampler_offset),
             config,
             aux_config);
     }

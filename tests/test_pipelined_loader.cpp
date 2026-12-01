@@ -442,6 +442,47 @@ TEST_F(PipelinedImageLoaderTest, TrainingStartupOnlyPrefetchesBoundedBatch) {
     }
 }
 
+TEST(PipelinedLoaderSampler, SynchronizedGroupsStayIntactWithBoundedPrefetch) {
+    const lfs::test::licht::TemporaryDirectory directory("lfs-synchronized-camera-batch");
+    const auto image_path = directory.path / "view.jpg";
+    save_image(image_path, Tensor::full({3, 32, 32}, 0.5f, Device::CPU));
+    PipelinedLoaderConfig loader_config;
+    loader_config.prefetch_count = 2;
+    const auto empty = Tensor::zeros({0}, Device::CPU);
+    std::vector<std::shared_ptr<Camera>> cameras;
+    for (int i = 0; i < 7; ++i) {
+        cameras.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            1.f, 1.f, .5f, .5f, empty, empty, CameraModelType::PINHOLE,
+            image_path.filename().string(), image_path, std::filesystem::path{}, 32, 32, i));
+    }
+    auto dataset = std::make_shared<lfs::training::CameraDataset>(
+        cameras, lfs::training::DatasetConfig{});
+    auto groups = std::make_shared<const std::vector<std::vector<size_t>>>(
+        std::vector<std::vector<size_t>>{{0, 1, 2, 3, 4, 5}, {6}});
+    constexpr uint64_t seed = 42;
+    using Sampler = lfs::training::InfiniteRandomSampler;
+    lfs::training::PipelinedDataLoader<Sampler> loader(
+        dataset, Sampler(groups, seed, 0), loader_config);
+    Sampler expected(groups->size(), seed, 0);
+    for (int batch = 0; batch < 4; ++batch) {
+        const auto sampled = expected.next(1);
+        ASSERT_TRUE(sampled);
+        const auto& group = (*groups)[sampled->front()];
+        std::vector<Camera*> expected_cameras;
+        for (const auto index : group)
+            expected_cameras.push_back(cameras[index].get());
+        std::vector<Camera*> observed;
+        for (size_t view = 0; view < group.size(); ++view) {
+            const auto example = loader.next();
+            ASSERT_TRUE(example);
+            EXPECT_EQ(example->camera_batch_size, group.size());
+            observed.push_back(example->data.camera);
+        }
+        EXPECT_TRUE(std::is_permutation(observed.begin(), observed.end(), expected_cameras.begin()));
+    }
+}
+
 // Catches a CPU-decoded PNG still being downscaled by the host bilinear resampler
 // instead of the GPU Lanczos filter the JPEG path uses.
 TEST_F(PipelinedImageLoaderTest, PngMaxWidthUsesOneDecodeAndGpuLanczos) {

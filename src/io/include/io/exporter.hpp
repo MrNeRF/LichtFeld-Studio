@@ -8,6 +8,7 @@
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "io/error.hpp"
 #include "io/export_progress.hpp"
 #include <cmath>
@@ -49,6 +50,7 @@ namespace lfs::io {
         ExportProgressCallback progress_callback = nullptr;
         // Additional per-vertex float properties appended after the built-in PLY schema.
         std::vector<PlyAttributeBlock> extra_attributes = {};
+        std::optional<core::TemporalSplatTimeRange> temporal_time_range;
         std::optional<core::ProvenanceStamp> provenance{}; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
     };
 

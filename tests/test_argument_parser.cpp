@@ -62,6 +62,64 @@ TEST(ArgumentParserTest, HeadlessStillRequiresSourceWithoutScriptsOrWithTcp) {
     }
 }
 
+TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
+    const auto directory = make_test_path("lfs_temporal_cli");
+    const auto manifest = (std::filesystem::path(directory) / "sequence.json").string();
+    std::ofstream(manifest) << "{}";
+    const char* argv[]{"LichtFeld-Studio", "--headless", "--temporal", "-d", manifest.c_str(),
+                       "-o", directory.c_str(), "--strategy", "mrnf", "--no-download"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->temporal_training);
+    EXPECT_FALSE((*parsed)->optimization.calibration_correction);
+    EXPECT_FALSE((*parsed)->optimization.use_exposure_correction);
+
+    auto skybox = **parsed;
+    skybox.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+    EXPECT_NE(skybox.validate().find("skybox"), std::string::npos);
+
+    auto per_day = **parsed;
+    per_day.optimization.session_colors = true;
+    EXPECT_NE(per_day.validate().find("all capture times"), std::string::npos);
+
+    auto incompatible = **parsed;
+    incompatible.optimization.use_exposure_correction = true;
+    EXPECT_NE(incompatible.validate().find("fixed calibration and appearance"), std::string::npos);
+    incompatible.optimization.use_exposure_correction = false;
+    incompatible.optimization.enable_eval = true;
+    EXPECT_NE(incompatible.validate().find("evaluation"), std::string::npos);
+
+    auto unsupported = **parsed;
+    unsupported.optimization.gut = true;
+    EXPECT_NE(unsupported.validate().find("FastGS"), std::string::npos);
+    unsupported.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+    unsupported.optimization.gut = false;
+    EXPECT_NE(unsupported.validate().find("MRNF"), std::string::npos);
+    argv[1] = "--no-download";
+    const auto without_headless = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(without_headless);
+    EXPECT_NE(without_headless.error().find("--temporal requires --headless"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, TemporalTrainingAcceptsOnlyPlyExport) {
+    const auto directory = make_test_path("lfs_temporal_export_format");
+    const auto manifest = (std::filesystem::path(directory) / "sequence.json").string();
+    std::ofstream(manifest) << "{}";
+    const char* argv[]{"LichtFeld-Studio", "--headless", "--temporal", "-d", manifest.c_str(),
+                       "-o", directory.c_str(), "--strategy", "mrnf", "--no-download", "--export", "ply"};
+    const auto parse = [&] {
+        return lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    };
+    const auto ply = parse();
+    ASSERT_TRUE(ply) << ply.error();
+    for (const char* formats : {"spz", "ply,spz"}) {
+        argv[std::size(argv) - 1] = formats;
+        const auto result = parse();
+        ASSERT_FALSE(result) << formats;
+        EXPECT_NE(result.error().find("Temporal training supports PLY as its optional splat export format"), std::string::npos);
+    }
+}
+
 // An untrained .licht on --data-path is its own destination, so
 // --output-path is optional and the project stays bound for the run.
 TEST(ArgumentParserTest, DataPathLichtWithoutOutputPathBindsProject) {
@@ -1469,7 +1527,7 @@ TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput)
 
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_TRUE(std::holds_alternative<lfs::core::args::HelpMode>(*parsed));
-    EXPECT_EQ(output, "visible-project-splats-v1\n");
+    EXPECT_EQ(output, "visible-project-splats-v1\ntemporal-training-v1\n");
 }
 
 TEST(ArgumentParserTest, TrainingParsesAddSplats) {

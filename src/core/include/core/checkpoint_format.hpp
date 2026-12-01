@@ -20,7 +20,9 @@ namespace lfs::core {
     constexpr uint32_t CHECKPOINT_VERSION_HAS_SPARSITY = 2;
     constexpr uint32_t CHECKPOINT_VERSION_FIELDWISE_CONFIGS = 3;
     constexpr uint32_t CHECKPOINT_VERSION_HAS_POPSPA = 4;
-    constexpr uint32_t CHECKPOINT_VERSION = CHECKPOINT_VERSION_HAS_POPSPA;
+    constexpr uint32_t CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION = 5;
+    constexpr uint32_t CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS = 6;
+    constexpr uint32_t CHECKPOINT_VERSION = CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS;
     constexpr uint64_t MAX_CHECKPOINT_FILE_BYTES = 256ULL * 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t MAX_CHECKPOINT_JSON_BYTES = 16ULL * 1024ULL * 1024ULL;
     constexpr uint32_t MAX_CHECKPOINT_STRATEGY_NAME_BYTES = 64;
@@ -37,6 +39,7 @@ namespace lfs::core {
         // it; writers never set it, because builds that do not know the bit refuse the whole file.
         // Writers store the field as an optional tagged block after the JSON (training/checkpoint.cpp).
         HAS_CALIBRATION_CORRECTION = 1 << 5,
+        HAS_TEMPORAL_MOTION = 1 << 6,
     };
 
     constexpr CheckpointFlags operator|(const CheckpointFlags a, const CheckpointFlags b) {
@@ -74,16 +77,22 @@ namespace lfs::core {
         std::istream& stream,
         uint64_t file_size);
 
+    // Only a trainer restoring the motion block can use the canonical component on its own.
+    enum class CheckpointModelUse { StaticAsset,
+                                    RestoreTraining };
+
     LFS_CORE_API std::expected<SplatData, std::string> load_checkpoint_splat_data(
         const std::filesystem::path& path,
-        SplatTensorAllocator tensor_allocator = {});
+        SplatTensorAllocator tensor_allocator = {},
+        CheckpointModelUse use = CheckpointModelUse::StaticAsset);
     using CheckpointSplatDataLoadResult =
         decltype(load_checkpoint_splat_data(std::filesystem::path{}));
 
     LFS_CORE_API CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
         uint64_t file_size,
-        SplatTensorAllocator tensor_allocator = {});
+        SplatTensorAllocator tensor_allocator = {},
+        CheckpointModelUse use = CheckpointModelUse::StaticAsset);
 
     LFS_CORE_API std::expected<param::TrainingParameters, std::string> load_checkpoint_params(
         const std::filesystem::path& path);

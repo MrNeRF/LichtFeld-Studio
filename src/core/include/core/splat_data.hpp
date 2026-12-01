@@ -18,6 +18,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -581,5 +582,11 @@ namespace lfs::core {
         const PointCloud& point_cloud,
         int capacity = 0,
         SplatTensorAllocator tensor_allocator = {});
+
+    // Each end identifies a contiguous seed cohort for spatial nearest-neighbor initialization.
+    LFS_CORE_API std::expected<SplatData, lfs::Error> init_model_from_pointcloud(
+        const param::TrainingParameters& params, Tensor scene_center,
+        const PointCloud& point_cloud, int capacity, SplatTensorAllocator tensor_allocator,
+        std::span<const std::size_t> cohort_ends);
 
 } // namespace lfs::core

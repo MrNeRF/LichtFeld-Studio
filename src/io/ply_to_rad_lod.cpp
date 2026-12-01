@@ -13,6 +13,7 @@
 #include "core/tensor.hpp"
 #include "formats/rad.hpp"
 #include "formats/rad_dequant_math.hpp"
+#include "io/temporal_ply.hpp"
 
 #include <tbb/blocked_range.h>
 #include <tbb/enumerable_thread_specific.h>
@@ -124,6 +125,7 @@ namespace lfs::io {
                 std::uint32_t offset;
             };
             std::vector<FloatProp> float_props;
+            TemporalPlySignature temporal_signature;
             bool in_vertex_element = false;
             bool seen_vertex_element = false;
             bool little_endian = false;
@@ -176,6 +178,7 @@ namespace lfs::io {
                     }
                     const std::string_view type = line.substr(type_start, type_end - type_start);
                     const std::string_view name = line.substr(type_end + 1);
+                    temporal_signature.observe(name);
                     const std::size_t type_size = ply_type_size(type);
                     if (type_size == 0) {
                         return std::unexpected(std::format("unsupported property type '{}'", type));
@@ -192,6 +195,9 @@ namespace lfs::io {
             }
             if (!seen_vertex_element) {
                 return std::unexpected("PLY file has no vertex element");
+            }
+            if (temporal_signature.is_temporal()) {
+                return std::unexpected("RAD cannot represent temporal PLY motion");
             }
             layout.stride = offset;
 

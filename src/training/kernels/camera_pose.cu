@@ -5,6 +5,7 @@
 #include "camera_pose_math.hpp"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
+#include "lfs/training/adam_scalar.cuh"
 
 namespace lfs::training::kernels {
     namespace {
@@ -37,12 +38,9 @@ namespace lfs::training::kernels {
                 const float bias2 = 1.0f - powf(step.beta2, t);
                 for (int k = 0; k < 6; ++k) {
                     const int i = row * 6 + k;
-                    const float m = step.beta1 * adam_m[i] + (1.0f - step.beta1) * grad[k];
-                    const float v = step.beta2 * adam_v[i] + (1.0f - step.beta2) * grad[k] * grad[k];
-                    adam_m[i] = m;
-                    adam_v[i] = v;
                     const float lr = k < 3 ? step.lr_rotation : step.lr_translation;
-                    off[k] -= lr * (m / bias1) / (sqrtf(v / bias2) + step.eps);
+                    adam_update_scalar(off[k], adam_m[i], adam_v[i], grad[k],
+                                       lr, step.beta1, step.beta2, bias1, bias2, step.eps);
                 }
                 steps[row] = t;
             }

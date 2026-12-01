@@ -12,6 +12,7 @@
 #include <istream>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <utility>
 
 namespace lfs::io {
@@ -124,6 +125,18 @@ namespace lfs::training {
         virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
         // FastGS: the scale, rank and flatten regularizers skip splats that did not contribute to the view.
         virtual bool regularize_rendered_only() const { return false; }
+    };
+
+    struct TemporalMotion;
+    class TemporalMotionState;
+
+    // Strategies implementing this interface keep motion rows aligned with their model.
+    class ITemporalTrainingStrategy {
+    public:
+        virtual ~ITemporalTrainingStrategy() = default;
+        virtual void initialize_temporal_motion(std::span<const TemporalMotion> motion) = 0;
+        [[nodiscard]] virtual TemporalMotionState* temporal_motion() const = 0;
+        virtual void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) = 0;
     };
 
     class ICheckpointStateAdopter {

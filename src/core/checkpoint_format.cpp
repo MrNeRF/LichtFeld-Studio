@@ -36,9 +36,10 @@ namespace lfs::core {
             return header;
         }
 
-        std::expected<void, std::string> skip_strategy_name(
-            std::istream& file,
-            const CheckpointHeader& header) {
+        std::expected<void, std::string> position_model_stream(
+            std::istream& file, const CheckpointHeader& header, const CheckpointModelUse use) {
+            if (use == CheckpointModelUse::StaticAsset && has_flag(header.flags, CheckpointFlags::HAS_TEMPORAL_MOTION))
+                return std::unexpected("Temporal checkpoints require a trainer that restores motion");
             uint32_t type_len = 0;
             file.read(reinterpret_cast<char*>(&type_len), sizeof(type_len));
             if (!file)
@@ -105,10 +106,17 @@ namespace lfs::core {
             known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_POPSPA);
         if (header.version >= CHECKPOINT_VERSION_FIELDWISE_CONFIGS)
             known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_CALIBRATION_CORRECTION);
+        if (header.version >= CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION)
+            known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_TEMPORAL_MOTION);
         if ((static_cast<uint32_t>(header.flags) & ~known_flags) != 0)
             return std::unexpected("Invalid checkpoint: unknown feature flags");
         if (has_flag(header.flags, CheckpointFlags::HAS_SPARSITY) && has_flag(header.flags, CheckpointFlags::HAS_POPSPA))
             return std::unexpected("Invalid checkpoint: mutually exclusive sparsity features");
+
+        if (has_flag(header.flags, CheckpointFlags::HAS_TEMPORAL_MOTION) &&
+            header.flags != CheckpointFlags::HAS_TEMPORAL_MOTION) {
+            return std::unexpected("Invalid checkpoint: temporal motion has incompatible feature flags");
+        }
 
         if (header.params_json_size > MAX_CHECKPOINT_JSON_BYTES)
             return std::unexpected("Invalid checkpoint: parameter JSON exceeds byte budget");
@@ -145,7 +153,7 @@ namespace lfs::core {
 
     std::expected<SplatData, std::string> load_checkpoint_splat_data(
         const std::filesystem::path& path,
-        SplatTensorAllocator tensor_allocator) {
+        SplatTensorAllocator tensor_allocator, const CheckpointModelUse use) {
 
         try {
             std::ifstream file;
@@ -154,7 +162,7 @@ namespace lfs::core {
                 return std::unexpected(header.error());
             }
 
-            if (auto skip_result = skip_strategy_name(file, *header); !skip_result)
+            if (auto skip_result = position_model_stream(file, *header, use); !skip_result)
                 return std::unexpected(skip_result.error());
 
             SplatData splat;
@@ -175,13 +183,13 @@ namespace lfs::core {
     CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
         const uint64_t file_size,
-        SplatTensorAllocator tensor_allocator) {
+        SplatTensorAllocator tensor_allocator, const CheckpointModelUse use) {
         try {
             auto header = read_and_validate(stream, file_size);
             if (!header) {
                 return std::unexpected(header.error());
             }
-            if (auto skip_result = skip_strategy_name(stream, *header);
+            if (auto skip_result = position_model_stream(stream, *header, use);
                 !skip_result) {
                 return std::unexpected(skip_result.error());
             }
@@ -222,6 +230,7 @@ namespace lfs::core {
                 params = parse_checkpoint_params_json(params_str);
             }
 
+            params.temporal_training = has_flag(header->flags, CheckpointFlags::HAS_TEMPORAL_MOTION);
             if (params.optimization.max_cap < 0)
                 return std::unexpected("Invalid checkpoint parameters: max_cap must be nonnegative");
             if (static_cast<uint64_t>(params.optimization.max_cap) > MAX_CHECKPOINT_GAUSSIANS)
@@ -260,6 +269,7 @@ namespace lfs::core {
                 params = parse_checkpoint_params_json(params_str);
             }
 
+            params.temporal_training = has_flag(header->flags, CheckpointFlags::HAS_TEMPORAL_MOTION);
             if (params.optimization.max_cap < 0)
                 return std::unexpected("Invalid checkpoint parameters: max_cap must be nonnegative");
             if (static_cast<uint64_t>(params.optimization.max_cap) > MAX_CHECKPOINT_GAUSSIANS)

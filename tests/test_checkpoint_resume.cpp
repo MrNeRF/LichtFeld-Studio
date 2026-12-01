@@ -61,9 +61,11 @@
 #include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/components/popspa_controller.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
 #include "training/strategies/mcmc.hpp"
+#include "training/strategies/mrnf.hpp"
 #include "training/strategies/strategy_factory.hpp"
 #include "training/strategies/strategy_utils.hpp"
 #include "training/trainer.hpp"
@@ -99,6 +101,52 @@ namespace lfs::training {
                                  const bool refine_undone = false) {
             return Trainer::classify_step_oom(
                 error, Trainer::MutationStamp{.iteration = 7, .epoch = 3, .phase = phase, .persistent_commit = committed, .refine_undone = refine_undone});
+        }
+
+        static void check_temporal_view_retry(Trainer& trainer, core::Camera* first, core::Camera* second, bool inject) {
+            Trainer::CameraBatch batch;
+            batch.size = 2;
+            // Break image symmetry so the first Adam update has a defined direction on both axes.
+            std::vector<float> pixels(3 * 32 * 32);
+            for (size_t i = 0; i < pixels.size(); ++i)
+                pixels[i] = static_cast<float>(i % 32 + 2 * (i / 32 % 32)) / 93.f;
+            const auto image = core::Tensor::from_vector(pixels, {3, 32, 32}, core::Device::CUDA);
+            auto first_view = trainer.train_step(1, first, image, batch, {});
+            ASSERT_TRUE(first_view) << lfs::format_for_developer(first_view.error());
+            ASSERT_EQ(*first_view, Trainer::StepDisposition::AccumulatedView);
+            const auto first_contribution = batch.loss.item<float>();
+            ASSERT_GT(first_contribution, 0.f);
+            ++batch.completed;
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            auto& arena = core::GlobalArenaManager::instance();
+            bool recovered = false;
+            if (inject) {
+                core::RasterizerMemoryArena::Config small;
+                small.enable_vmm = false;
+                small.max_physical = 1024;
+                small.virtual_size = 1024;
+                arena.reconfigure_for_testing(small);
+                trainer.recovery_sync_for_testing_ = [&] {
+                    const auto status = cudaDeviceSynchronize();
+                    // Release the injected cap after recovery has drained the failed forward.
+                    if (!recovered && status == cudaSuccess) {
+                        recovered = true;
+                        arena.reset();
+                    }
+                    return status;
+                };
+            }
+            auto second_view = trainer.train_step(1, second, image, batch, {});
+            trainer.recovery_sync_for_testing_ = {};
+            const auto drained = cudaDeviceSynchronize();
+            arena.reset();
+            EXPECT_EQ(drained, cudaSuccess);
+            ASSERT_TRUE(second_view) << lfs::format_for_developer(second_view.error());
+            EXPECT_EQ(recovered, inject);
+            EXPECT_TRUE(batch.committed);
+            // Both cameras have the same pose, image and weight in this fixture.
+            EXPECT_NEAR(batch.loss.item<float>(), 2 * first_contribution, 1.e-5f);
         }
 
         static lfs::Status recover_with_sync_status(
@@ -564,6 +612,221 @@ namespace {
         EXPECT_EQ(target_strategy.get_model().size(), 3);
 
         std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    TEST(CheckpointVersionTest, TemporalCheckpointRestoresMotionAndOptimizerMoments) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_temporal_motion";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+
+        lfs::core::param::TrainingParameters params;
+        params.temporal_training = true;
+        params.apply_temporal_defaults();
+        params.dataset.output_path = temp_dir;
+        params.optimization.strategy = "mrnf";
+        params.optimization.iterations = 20;
+        params.optimization.sh_degree = 0;
+        params.optimization.max_cap = 16;
+        auto source_model = make_checkpoint_test_splat(3);
+        lfs::training::MRNF source(*source_model);
+        std::array<lfs::training::TemporalMotion, 3> rows{};
+        rows[1].center_seconds = 1.5;
+        source.initialize_temporal_motion(rows);
+
+        // The scratch gradient is not persisted. Use distinct nonzero values in
+        // both Adam moments, including bits that would be lost through float32.
+        size_t index = 0;
+        source.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+            if (index >= 2) {
+                auto moment = rows;
+                moment[0].anchor.x = 1.0 + std::ldexp(1.0, -40) * index;
+                lfs::training::TemporalMotionState values(moment);
+                tensor.copy_from(values.sample(0).motion);
+            }
+            ++index;
+        });
+        const auto values_of = [](lfs::training::TemporalMotionState& state) {
+            std::vector<lfs::core::TemporalSplatRow> result;
+            state.for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+                const auto host = tensor.cpu();
+                for (size_t i = 0; i < host.size(0); ++i)
+                    result.push_back(lfs::training::encode_temporal_motion_row(host.ptr<int32_t>(), i));
+            });
+            return result;
+        };
+        const auto expected = values_of(*source.temporal_motion());
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
+                        temp_dir, 4, source, params, nullptr, nullptr, nullptr)
+                        .has_value());
+        const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
+        const auto saved_params = lfs::core::load_checkpoint_params(checkpoint);
+        ASSERT_TRUE(saved_params.has_value());
+        EXPECT_TRUE(saved_params->temporal_training);
+        const auto static_model = lfs::core::load_checkpoint_splat_data(checkpoint);
+        ASSERT_FALSE(static_model.has_value());
+        EXPECT_NE(static_model.error().find("motion"), std::string::npos);
+        EXPECT_TRUE(lfs::core::load_checkpoint_splat_data(
+            checkpoint, {}, lfs::core::CheckpointModelUse::RestoreTraining));
+
+        auto target_model = make_checkpoint_test_splat(1);
+        lfs::training::MRNF target(*target_model);
+        const auto loaded = lfs::training::load_checkpoint(
+            checkpoint, target, params, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(*loaded, 4);
+        ASSERT_NE(target.temporal_motion(), nullptr);
+        EXPECT_EQ(values_of(*target.temporal_motion()), expected);
+        std::ostringstream stream(std::ios::binary);
+        source.temporal_motion()->serialize(stream);
+        const auto wire = stream.str();
+        ASSERT_EQ(wire.size(), 3 * rows.size() * sizeof(lfs::core::TemporalSplatRow));
+        for (const auto invalid : {2.0, std::numeric_limits<double>::quiet_NaN()}) {
+            auto corrupted = wire;
+            std::memcpy(corrupted.data() + (invalid == 2.0 ? 2 : 0) * sizeof(double), &invalid, sizeof(double));
+            std::istringstream input(corrupted, std::ios::binary);
+            EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(
+                             input, rows.size(), lfs::core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS),
+                         std::runtime_error);
+        }
+        std::istringstream truncated(wire.substr(0, wire.size() - 1), std::ios::binary);
+        EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(
+                         truncated, rows.size(), lfs::core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS),
+                     std::runtime_error);
+        std::ostringstream legacy(std::ios::binary);
+        size_t tensor_index = 0;
+        source.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+            if (tensor_index++ != 1) // v5 wrote the three native tensors, excluding the gradient.
+                legacy << tensor;
+        });
+        std::istringstream old_checkpoint(legacy.str(), std::ios::binary);
+        const auto restored = lfs::training::TemporalMotionState::deserialize(
+            old_checkpoint, rows.size(), lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION);
+        EXPECT_EQ(values_of(*restored), expected);
+        rows[0].base.angular.x = std::numeric_limits<double>::quiet_NaN();
+        source.initialize_temporal_motion(rows);
+        const auto invalid_write = lfs::test::write_checkpoint_fixture(
+            temp_dir / "invalid", 5, source, params, nullptr, nullptr, nullptr);
+        ASSERT_FALSE(invalid_write);
+        EXPECT_NE(invalid_write.error().find("Invalid temporal checkpoint row"), std::string::npos);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    TEST(TrainerRetrySemantics, TemporalGroupKeepsFirstViewThroughSecondViewForwardOom) {
+        using namespace lfs;
+        const test::licht::TemporaryDirectory directory("lfs-temporal-forward-retry");
+        const auto path = directory.path / "camera.png";
+        test::licht::write_file_bytes(path, test::licht::one_pixel_png());
+        std::vector<double> reference;
+        for (const bool inject : {false, true}) {
+            core::Scene scene;
+            const auto group = scene.addGroup("Cameras");
+            std::vector<std::shared_ptr<core::Camera>> cameras;
+            for (int i = 0; i < 3; ++i) {
+                auto camera = std::make_shared<core::Camera>(
+                    core::Tensor::eye(3, core::Device::CPU),
+                    core::Tensor::from_vector(std::vector<float>{0.07f, 0.11f, 3}, {3}, core::Device::CPU),
+                    16.f, 16.f, 16.f, 16.f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                    std::to_string(i), path, std::filesystem::path{}, 32, 32, i);
+                camera->set_capture_seconds(i / 2);
+                scene.addCamera(std::to_string(i), group, camera);
+                cameras.push_back(std::move(camera));
+            }
+            scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(3, core::Device::CUDA)));
+            core::param::TrainingParameters params;
+            params.temporal_training = true;
+            params.apply_temporal_defaults();
+            params.optimization.strategy = "mrnf";
+            params.optimization.iterations = 2;
+            params.optimization.sh_degree = 0;
+            params.optimization.max_cap = 3;
+            params.dataset.output_path = directory.path;
+            training::Trainer trainer(scene);
+            auto initialized = trainer.initialize(params, cameras, training::Trainer::TemporalInitialization{std::vector<training::TemporalMotion>(3)});
+            ASSERT_TRUE(initialized) << initialized.error();
+            training::TrainerRetryTestAccess::check_temporal_view_retry(trainer, cameras[0].get(), cameras[1].get(), inject);
+            auto& strategy = dynamic_cast<training::MRNF&>(trainer.get_strategy_mutable());
+            auto& model = strategy.get_model();
+            std::vector<double> values;
+            const auto append_floats = [&](const core::Tensor& tensor) {
+                if (tensor.is_valid() && tensor.numel() && tensor.dtype() == core::DataType::Float32) {
+                    const auto host = tensor.cpu().contiguous();
+                    const auto* f = host.ptr<float>();
+                    values.insert(values.end(), f, f + host.numel());
+                }
+            };
+            for (const auto* t : {&model.means_raw(), &model.sh0(), &model.rotation_raw(), &model.scaling_raw(),
+                                  &model.opacity_raw(), &model._densification_info})
+                append_floats(*t);
+            strategy.for_each_gaussian_row(append_floats);
+            strategy.temporal_motion()->for_each_row_tensor([&](core::Tensor& tensor) {
+                const auto host = tensor.cpu();
+                for (size_t i = 0; i < host.size(0); ++i) {
+                    const auto row = training::encode_temporal_motion_row(host.ptr<int32_t>(), i);
+                    values.insert(values.end(), row.begin(), row.end());
+                }
+            });
+            if (!inject) {
+                reference = std::move(values);
+            } else {
+                ASSERT_EQ(values.size(), reference.size());
+                for (size_t i = 0; i < values.size(); ++i)
+                    EXPECT_NEAR(values[i], reference[i],
+                                std::max(1.e-8, 8. * std::numeric_limits<float>::epsilon() * std::abs(reference[i])))
+                        << "state entry " << i;
+            }
+        }
+    }
+
+    TEST(CheckpointVersionTest, StaticCheckpointCannotReplaceTemporalTrainerState) {
+        using namespace lfs;
+        const test::licht::TemporaryDirectory directory("lfs-static-to-temporal-checkpoint");
+        std::filesystem::create_directories(directory.path / "checkpoints");
+        core::param::TrainingParameters params;
+        params.dataset.output_path = directory.path;
+        params.optimization.strategy = "mrnf";
+        params.optimization.iterations = 20;
+        params.optimization.sh_degree = 0;
+        params.optimization.max_cap = 16;
+        auto model = make_checkpoint_test_splat(3);
+        training::MRNF source(*model);
+        ASSERT_TRUE(test::write_checkpoint_fixture(directory.path, 4, source, params, nullptr, nullptr, nullptr));
+        const auto checkpoint = test::checkpoint_fixture_path(directory.path);
+        std::array<training::TemporalMotion, 3> motion{};
+        source.initialize_temporal_motion(motion);
+        const auto direct_load = training::load_checkpoint(checkpoint, source, params, nullptr, nullptr, nullptr);
+        ASSERT_FALSE(direct_load);
+        EXPECT_NE(direct_load.error().find("A static checkpoint cannot resume temporal training"), std::string::npos);
+        ASSERT_NE(source.temporal_motion(), nullptr);
+
+        const auto image = directory.path / "camera.png";
+        test::licht::write_file_bytes(image, test::licht::one_pixel_png());
+        core::Scene scene;
+        const auto group = scene.addGroup("Cameras");
+        std::vector<std::shared_ptr<core::Camera>> cameras;
+        for (int frame = 0; frame < 2; ++frame) {
+            auto camera = std::make_shared<core::Camera>(
+                core::Tensor::eye(3, core::Device::CPU), core::Tensor::zeros({3}, core::Device::CPU),
+                1.f, 1.f, 0.5f, 0.5f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                "camera.png", image, std::filesystem::path{}, 1, 1, frame);
+            camera->set_capture_seconds(frame);
+            scene.addCamera("camera.png", group, camera);
+            cameras.push_back(std::move(camera));
+        }
+        scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(3)));
+        params.temporal_training = true;
+        params.apply_temporal_defaults();
+        training::Trainer trainer(scene);
+        const auto initialized = trainer.initialize(params, std::move(cameras),
+                                                    training::Trainer::TemporalInitialization{motion});
+        ASSERT_TRUE(initialized) << initialized.error();
+
+        const auto rejected = trainer.load_checkpoint(checkpoint);
+        ASSERT_FALSE(rejected);
+        EXPECT_NE(rejected.error().find("A static checkpoint cannot resume temporal training"), std::string::npos);
+        EXPECT_EQ(trainer.get_current_iteration(), 0);
+        const auto& temporal = dynamic_cast<const training::ITemporalTrainingStrategy&>(trainer.get_strategy_mutable());
+        EXPECT_NE(temporal.temporal_motion(), nullptr);
     }
 
     TEST(CheckpointVersionTest, VersionOneRejectsSparsityFlag) {

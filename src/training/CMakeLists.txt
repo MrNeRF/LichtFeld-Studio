@@ -10,6 +10,7 @@ add_subdirectory(rasterization/gsplat)
 
 # LibTorch-free CUDA kernels
 set(LFS_TRAINING_KERNEL_SOURCES
+    components/temporal_motion_cuda.cu
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu

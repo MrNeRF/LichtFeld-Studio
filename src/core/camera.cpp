@@ -205,6 +205,7 @@ namespace lfs::core {
             CameraModelType::PINHOLE, image_name, _image_path, mask_path(),
             params.dst_width, params.dst_height, uid, _camera_id, _depth_path, _normal_path);
         view->_photograph_uid = _uid;
+        view->_capture_seconds = _capture_seconds;
         view->_split = _split;
         view->_has_alpha = _has_alpha;
         view->_has_image = _has_image;
@@ -240,6 +241,7 @@ namespace lfs::core {
           _uid(other._uid),
           _camera_id(other._camera_id),
           _photograph_uid(other._photograph_uid),
+          _capture_seconds(other._capture_seconds),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),
@@ -318,6 +320,7 @@ namespace lfs::core {
             _uid = other._uid;
             _camera_id = other._camera_id;
             _photograph_uid = other._photograph_uid;
+            _capture_seconds = other._capture_seconds;
             _focal_x = other._focal_x;
             _focal_y = other._focal_y;
             _center_x = other._center_x;
@@ -389,6 +392,7 @@ namespace lfs::core {
         : _uid(other._uid),
           _camera_id(other._camera_id),
           _photograph_uid(other._photograph_uid),
+          _capture_seconds(other._capture_seconds),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),

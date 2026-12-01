@@ -22,6 +22,7 @@ namespace lfs::training::sh_value {
     class ShNMutationBatch;
 }
 
+class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -79,10 +80,14 @@ namespace lfs::training {
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
     lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
 
-    class MRNF : public IStrategy, public ICheckpointStateAdopter {
+    class MRNF : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         MRNF() = delete;
         explicit MRNF(lfs::core::SplatData& splat_data);
+        ~MRNF() override;
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         MRNF(const MRNF&) = delete;
         MRNF& operator=(const MRNF&) = delete;
@@ -142,6 +147,8 @@ namespace lfs::training {
         bool regularize_rendered_only() const override { return true; }
 
     private:
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
+        friend class ::MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
         friend class ::MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
         friend class ::MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
         friend class ::MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
