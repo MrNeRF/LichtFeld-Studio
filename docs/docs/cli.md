@@ -74,6 +74,10 @@ schema and the capture time range. PLY-to-project conversion records the source 
 Temporal PLY export supports a single visible model in its original coordinate system with
 no active crop. The embedded temporal asset requires a reader with the temporal SPLT capability.
 
+### Sample a temporal model as numbered PLY files
+
+`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat in the source coordinates. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
+
 ## Embed a dataset in a project
 
 Temporal capture datasets remain external. Keep the capture manifest and the per-frame dataset directories together when moving a training project.

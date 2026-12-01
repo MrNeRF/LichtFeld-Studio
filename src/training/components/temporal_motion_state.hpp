@@ -61,6 +61,20 @@ namespace lfs::training {
         return values;
     }
 
+    inline constexpr size_t temporal_motion_words = sizeof(TemporalMotion) / sizeof(std::int32_t);
+    static_assert(sizeof(TemporalMotion) % sizeof(std::int32_t) == 0);
+
+    inline void pack_temporal_motion_rows(const core::SplatData& source, std::int32_t* destination) {
+        const bool temporal = source.has_temporal_motion();
+        for (size_t i = 0; i < source.size(); ++i) {
+            TemporalMotion motion;
+            motion.is_static = true;
+            if (temporal)
+                motion = decode_temporal_motion_row((*source.temporal_rows)[i]);
+            std::memcpy(destination + i * temporal_motion_words, &motion, sizeof(motion));
+        }
+    }
+
     struct TemporalRasterTensors {
         lfs::core::Tensor means, rotations, logits;
     };
