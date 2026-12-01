@@ -1,3 +1,4 @@
+#include "../../../../include/core/gpu_address.slangh"
 // Ray-crossing parity over a triangle tree; the same test as internal/triangle_tree.hpp, walked depth
 // first with only the current level and node as state.
 static const uint LFS_LOCAL_SIZE_X = 256;
@@ -19,12 +20,6 @@ struct Parameters {
     uint levelOffset[kMaxLevels];
     uint levelCount[kMaxLevels];
 };
-
-float3 load3(uint64_t address, uint64_t index) {
-    Ptr<float, Access.Read> data = (Ptr<float, Access.Read>)address;
-    const uint64_t base = index * 3;
-    return float3(data[base], data[base + 1], data[base + 2]);
-}
 
 bool rayCrossesTriangle(float3 p, uint64_t triangle) {
     Ptr<float, Access.Read> t = (Ptr<float, Access.Read>)triangle;
@@ -105,7 +100,7 @@ result:
     Ptr<int, Access.ReadWrite> output = (Ptr<int, Access.ReadWrite>)p.output;
     for (uint t = dispatchThreadId.x; t < p.count; t += stride) {
         const uint i = uint(visit[t]);
-        const float3 point = load3(p.points, i);
+        const float3 point = loadFloat3(p.points, i);
         output[i] = all(isfinite(point)) ? treeParity(p, point) : 0;
     }
 }

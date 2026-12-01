@@ -14,15 +14,10 @@ struct Parameters
 };
 
 #include "../../../../include/core/rounded_math.slangh"
+#include "../../../../include/core/gpu_address.slangh"
 #include "../../../../include/core/device/point_filter_flags.hpp"
 
 #include "byte_read.slangh"
-float3 loadPoint(uint64_t a, uint i)
-{
-    Ptr<float, Access.Read> f = (Ptr<float, Access.Read>)a;
-    const uint64_t b = uint64_t(i) * 3;
-    return float3(f[b], f[b + 1], f[b + 2]);
-}
 float3 localPoint(float3 pos, uint64_t matrix)
 {
     Ptr<float, Access.Read> m = (Ptr<float, Access.Read>)matrix;
@@ -44,7 +39,7 @@ bool keep(Parameters p, uint i)
     }
     if ((kFlags & LFS_FILTER_GEOMETRY) == 0u)
         return true;
-    float3 pos = loadPoint(p.points, i);
+    float3 pos = loadFloat3(p.points, i);
     if (p.transforms != 0 && p.transformCount > 0)
     {
         node = clamp(node, 0, int(p.transformCount - 1));
@@ -56,13 +51,13 @@ bool keep(Parameters p, uint i)
     if ((kFlags & LFS_FILTER_BOX) != 0u)
     {
         const float3 local = localPoint(pos, p.boxTransform);
-        const bool inside = all(local >= loadPoint(p.boxMin, 0)) && all(local <= loadPoint(p.boxMax, 0));
+        const bool inside = all(local >= loadFloat3(p.boxMin, 0)) && all(local <= loadFloat3(p.boxMax, 0));
         if (inside == ((kFlags & LFS_FILTER_INVERSE_BOX) != 0u))
             return false;
     }
     if ((kFlags & LFS_FILTER_ELLIPSOID) != 0u)
     {
-        const float3 local = localPoint(pos, p.ellipsoidTransform), r = loadPoint(p.radii, 0);
+        const float3 local = localPoint(pos, p.ellipsoidTransform), r = loadFloat3(p.radii, 0);
         const float norm = roundedAdd(roundedAdd(roundedDiv(roundedMul(local.x, local.x), roundedMul(r.x, r.x)),
                                                  roundedDiv(roundedMul(local.y, local.y), roundedMul(r.y, r.y))),
                                       roundedDiv(roundedMul(local.z, local.z), roundedMul(r.z, r.z)));
