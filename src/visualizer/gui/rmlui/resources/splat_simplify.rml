@@ -63,6 +63,7 @@
       <div class="rendering-simplify-error" data-if="simplify_show_error">{{simplify_error_text}}</div>
     </div>
     <div class="rendering-simplify-actions">
+      <div data-if="simplify_temporal_blocked" class="text-muted">@tr:scene.temporal_operation_unavailable</div>
       <button class="btn btn--primary" data-tooltip="tooltip.simplify_apply" data-event-click="simplify_apply()" data-attrif-disabled="!simplify_can_apply">{{label_simplify_apply}}</button>
       <button class="btn btn--secondary" data-attr-data-tooltip="simplify_cancel_tooltip" data-event-click="simplify_cancel()">{{label_simplify_cancel}}</button>
     </div>

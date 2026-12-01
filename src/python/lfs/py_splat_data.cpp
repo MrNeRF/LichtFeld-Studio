@@ -224,7 +224,8 @@ namespace lfs::python {
                  "Reserve capacity for Gaussians (for densification). "
                  "Raises if the model is renderer-backed.")
             .def("shN_rows", [](const PySplatData& self, const PyTensor& rows, int degree) { return PyTensor(self.data()->shN_canonical_cpu_rows(rows.tensor(), degree), true); }, nb::arg("rows"), nb::arg("degree"), nb::call_guard<nb::gil_scoped_release>(), "Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. "
-                                                                                                                                                                                                                                                                 "Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.");
+                                                                                                                                                                                                                                                                 "Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.")
+            .def_prop_ro("is_temporal", [](const PySplatData& splat) { return splat.data() && splat.data()->temporal_time_range.has_value(); }, "Whether this splat uses per-Gaussian temporal motion");
     }
 
 } // namespace lfs::python

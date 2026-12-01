@@ -2347,6 +2347,10 @@ namespace lfs::vis::gui {
         }
 
         const auto& scene = scene_manager->getScene();
+        if (scene_manager->isTemporalSplatExportBlocked(format, node_names)) {
+            publishExportFailureState(format, path, LOC("scene.temporal_operation_unavailable"));
+            return;
+        }
         const auto* const trainer_manager = scene_manager->getTrainerManager();
         const auto export_crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt;
         std::vector<ExportSplatSource> splats;
@@ -2514,6 +2518,10 @@ namespace lfs::vis::gui {
         auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr;
         if (!manager) {
             publishExportFailureState(format, path, "No scene is available to upload.");
+            return;
+        }
+        if (manager->isTemporalSplatExportBlocked(format, {})) {
+            publishExportFailureState(format, path, LOC("scene.temporal_operation_unavailable"));
             return;
         }
         GalleryScenePublishRequest publication;
@@ -4553,6 +4561,9 @@ namespace lfs::vis::gui {
                 if (!node || node->type != core::NodeType::SPLAT || !node->model) {
                     return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
                 }
+
+                if (node->model->temporal_time_range.has_value())
+                    return std::unexpected(LOC("scene.temporal_operation_unavailable"));
 
                 const auto input_count = static_cast<int64_t>(node->model->size());
                 const auto target_count = std::clamp<int64_t>(

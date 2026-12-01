@@ -792,26 +792,12 @@ namespace lfs::io::project {
                 if (!loaded) {
                     return std::move(loaded).error();
                 }
-                if (playback && capture_range) {
-                    playback->first_seconds = capture_range->first_seconds;
-                    playback->last_seconds = capture_range->last_seconds;
-                } else if (playback && !playback->rows.empty()) {
-                    // Older checkpoints have only the project camera timestamps.
-                    auto nodes = document.scene_graph().nodes();
-                    if (!nodes)
-                        return std::move(nodes).error();
-                    playback->first_seconds = std::numeric_limits<double>::infinity();
-                    playback->last_seconds = -playback->first_seconds;
-                    for (const auto& item : *nodes) {
-                        if (item.camera && item.camera->capture_seconds) {
-                            const auto seconds = *item.camera->capture_seconds;
-                            playback->first_seconds = std::min(playback->first_seconds, seconds);
-                            playback->last_seconds = std::max(playback->last_seconds, seconds);
-                        }
-                    }
-                    if (!core::TemporalSplatTimeRange{playback->first_seconds, playback->last_seconds}.valid())
-                        return fail<std::shared_ptr<core::SplatData>>(lfs::ErrorCode::DataLoss, {}, "Missing temporal capture range.",
-                                                                      "Expected two distinct camera times", "export.payload");
+                if (playback && (capture_range || !playback->rows.empty())) {
+                    auto range = document.checkpoint_capture_range(capture_range);
+                    if (!range)
+                        return std::move(range).error();
+                    playback->first_seconds = range->first_seconds;
+                    playback->last_seconds = range->last_seconds;
                 }
                 return result;
             }

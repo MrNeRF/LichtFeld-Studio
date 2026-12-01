@@ -1724,6 +1724,7 @@ namespace lfs::python {
                 result["target_uuid"] = collider ? target->uuid.to_string() : "";
                 result["target_name"] = collider ? target->name : "";
                 result["source_name"] = source ? target->name : "";
+                result["temporal_blocked"] = source && target->model && target->model->temporal_time_range.has_value();
                 result["resolved_voxel_size"] = tasks.collisionResolvedSize();
                 result["generation_settings"] = nb::make_tuple(settings.voxel_size, settings.opacity,
                                                                settings.auto_resolution, settings.cleanup, settings.max_gaussian_area);

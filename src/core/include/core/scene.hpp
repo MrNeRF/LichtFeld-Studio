@@ -33,6 +33,7 @@
 
 namespace lfs::core {
 
+    enum class ExportFormat;
     using NodeId = int32_t;
     constexpr NodeId NULL_NODE = -1;
 
@@ -862,6 +863,7 @@ namespace lfs::core {
         bool hasNodes() const { return !nodes_.empty(); }
 
         std::vector<const SceneNode*> getVisibleNodes() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
         [[nodiscard]] std::vector<std::shared_ptr<const lfs::core::Camera>> getVisibleCameras() const;
         // Immutable snapshot; the training thread and the UI read it concurrently.
         [[nodiscard]] std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>>

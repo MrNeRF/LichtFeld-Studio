@@ -64,6 +64,8 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] bool canClearScene() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
 
         bool hasDataset() const {
@@ -500,6 +502,9 @@ namespace lfs::vis {
         bool consolidated_compaction_pending_ = false;
 
         [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
+        mutable std::optional<std::uint64_t> visible_temporal_generation_;
+        mutable bool visible_temporal_model_ = false;
 
         struct MergedPointCloudCachePart {
             core::Uuid node_uuid;

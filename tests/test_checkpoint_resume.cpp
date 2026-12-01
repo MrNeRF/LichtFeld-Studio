@@ -693,6 +693,31 @@ namespace {
         };
         auto indexed_wire = indexed.str();
         EXPECT_TRUE(extract(indexed_wire));
+        {
+            using namespace lfs::io::project;
+            using namespace lfs::test::licht;
+            auto document = require_result_ptr(ProjectDocument::create(fixed_uuid(15), 100));
+            const auto node_id = fixed_uuid(16);
+            const auto checkpoint_id = fixed_uuid(17);
+            require_status(document->edit_scene_graph().upsert_node({.uuid = node_id, .type = "splat", .name = "Training", .payload = PayloadBinding{.fourcc = "CKPT", .instance_uuid = checkpoint_id, .source_kind = "training"}}));
+            require_status(document->edit_scene_graph().set_training_model_uuid(node_id));
+            const auto bytes = std::as_bytes(std::span(indexed_wire));
+            require_status(document->set_checkpoint(checkpoint_id, require_result(LazyChunkValue::from_owned(
+                                                                       std::vector<std::byte>(bytes.begin(), bytes.end()), checkpoint_id))));
+            lfs::core::Scene display;
+            auto hydrated = document->hydrate(display, {}, {}, lfs::core::CheckpointModelUse::RestoreTraining);
+            ASSERT_TRUE(hydrated) << lfs::format_for_developer(hydrated.error());
+            const auto* canonical = display.getTrainingModel();
+            ASSERT_NE(canonical, nullptr);
+            ASSERT_TRUE(canonical->temporal_time_range);
+            EXPECT_DOUBLE_EQ(canonical->temporal_time_range->first_seconds, interval.first_seconds);
+            EXPECT_DOUBLE_EQ(canonical->temporal_time_range->last_seconds, interval.last_seconds);
+            EXPECT_FALSE(canonical->temporal_rows);
+            EXPECT_TRUE(display.hasVisibleTemporalSplats());
+            const auto output = temp_dir / "display.ply";
+            EXPECT_FALSE(lfs::io::save_ply(*canonical, {.output_path = output}));
+            EXPECT_FALSE(std::filesystem::exists(output));
+        }
         const auto offset = indexed_wire.find("\"motion_offset\":", written->header.params_json_offset);
         ASSERT_NE(offset, std::string::npos);
         auto& digit = indexed_wire[offset + std::string_view("\"motion_offset\":").size()];

@@ -22,6 +22,7 @@
 #include "core/splat_data_transform.hpp"
 #include "geometry/bounding_box.hpp"
 #include "geometry/euclidean_transform.hpp"
+#include "gui/gallery_scene_publication.hpp"
 #include "gui/gui_manager.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/formats/colmap.hpp"
@@ -3751,7 +3752,8 @@ namespace lfs::vis {
     bool SceneManager::canDetachTrainingMotion() const {
         if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
             return !manager->getTrainer()->isTemporalTraining() || (manager->getTrainer()->isInitialized() && scene_.getTrainingModel());
-        return !scene_.getTrainingModel() || !hasTemporalCapture();
+        const auto* model = scene_.getTrainingModel();
+        return !model || ((!model->temporal_time_range || model->has_temporal_motion()) && !hasTemporalCapture());
     }
 
     void SceneManager::switchToEditMode() {
@@ -3976,6 +3978,45 @@ namespace lfs::vis {
 
         op::undoHistory().clear();
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
+    }
+
+    const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
+        const auto* manager = getTrainerManager();
+        if (!manager || !manager->getTrainer() || !manager->getTrainer()->isTemporalTraining())
+            return nullptr;
+        return scene_.getNode(scene_.getTrainingModelNodeName());
+    }
+
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names) const {
+        if (gui::isGalleryPublicationFormat(format))
+            return hasVisibleTemporalSplats();
+        if (format == core::ExportFormat::COLMAP)
+            return false;
+        const auto* live = temporalTrainingModelNode();
+        size_t count = 0;
+        bool temporal = false;
+        for (const auto& name : node_names) {
+            const auto* node = scene_.getNode(name);
+            if (node && node->type == core::NodeType::SPLAT && node->model) {
+                if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
+                    return true;
+                ++count;
+                temporal |= node->model->has_temporal_motion();
+            }
+        }
+        return temporal && (format != core::ExportFormat::PLY || count != 1);
+    }
+
+    bool SceneManager::hasVisibleTemporalSplats() const {
+        if (const auto* live = temporalTrainingModelNode(); live && live->model && scene_.isNodeEffectivelyVisible(live->id))
+            return true;
+        std::lock_guard lock(state_mutex_);
+        const auto generation = scene_.renderGeneration();
+        if (visible_temporal_generation_ != generation) {
+            visible_temporal_model_ = scene_.hasVisibleTemporalSplats();
+            visible_temporal_generation_ = generation;
+        }
+        return visible_temporal_model_;
     }
 
     bool SceneManager::shouldUseCombinedModelForDataset() const {

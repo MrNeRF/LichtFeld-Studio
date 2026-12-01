@@ -130,6 +130,7 @@ class SplatSimplifyPanel(Panel):
         model.bind_func("simplify_target_count", lambda: f"{self._compute_simplify_target_count():,}")
         model.bind_func("simplify_output_name", self._simplify_output_name)
         model.bind_func("simplify_can_apply", self._can_run_simplify)
+        model.bind_func("simplify_temporal_blocked", self._temporal_source_selected)
         model.bind_func("simplify_show_progress", lambda: self._simplify_task_active)
         model.bind_func("simplify_progress_value", lambda: self._simplify_progress_value)
         model.bind_func("simplify_progress_pct", self._simplify_progress_pct)
@@ -291,12 +292,18 @@ class SplatSimplifyPanel(Panel):
             return ""
         return f"{self._simplify_source_name}_{self._compute_simplify_target_count()}"
 
+    def _temporal_source_selected(self):
+        scene = lf.get_scene()
+        node = scene.get_node(self._simplify_source_name) if scene and self._simplify_source_name else None
+        return node is not None and getattr(node.splat_data(), "is_temporal", False)
+
     def _can_run_simplify(self) -> bool:
         return bool(
             self._simplify_source_name
             and self._simplify_original_count > 0
             and self._compute_simplify_target_count() > 0
             and not self._simplify_task_active
+            and not self._temporal_source_selected()
         )
 
     def _set_simplify_target_count(self, value):

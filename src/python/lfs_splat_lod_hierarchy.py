@@ -356,6 +356,8 @@ def build_splat_lod_hierarchy(
         raise ValueError("max_levels must be at least 1 when provided")
 
     source, source_node_name, source_node_id = _resolve_scene_source(source)
+    if getattr(source, "is_temporal", False):
+        raise ValueError(lf.ui.tr("scene.temporal_operation_unavailable"))
     source_num_points = int(source.num_points)
     source_visible_count = _visible_count(source)
     if source_visible_count <= 0:

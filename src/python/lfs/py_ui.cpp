@@ -5011,6 +5011,11 @@ namespace lfs::python {
                     LOG_WARN("save_node_to_disk: node not found: '{}'", node_name);
                     return;
                 }
+                if (const auto* manager = get_scene_manager(); manager && &manager->getScene() == scene &&
+                                                               manager->isTemporalSplatExportBlocked(core::ExportFormat::PLY, std::span(&node_name, 1))) {
+                    LOG_WARN("{}", LOC("scene.temporal_operation_unavailable"));
+                    return;
+                }
 
                 std::string default_name = node_name;
                 if (default_name.empty())
@@ -6393,13 +6398,38 @@ namespace lfs::python {
             "Persist and immediately apply MCP HTTP server preferences");
 
         m.def(
+            "is_temporal_splat_export_blocked",
+            [](const int format, const std::vector<std::string>& names) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm && sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names);
+                },
+                                        true);
+            },
+            nb::arg("format"), nb::arg("names"),
+            "Check the native export policy for the selected splat nodes");
+
+        m.def(
             "get_vr_state",
             [] {
                 const auto state = vis::app_store().vr_state.get();
                 nb::dict result;
-                result["available"] = state.available;
+                const auto temporal_blocked = invoke_on_viewer([]() -> std::optional<bool> {
+                    const auto* sm = get_scene_manager();
+                    if (!sm)
+                        return std::nullopt;
+                    return sm->hasVisibleTemporalSplats();
+                },
+                                                               std::nullopt);
+                result["available"] = state.available && !temporal_blocked.value_or(true);
                 result["active"] = state.active;
-                result["status"] = LOCF(state.status_key, state.status_detail);
+                result["temporal_blocked"] = temporal_blocked.value_or(false);
+                if (!temporal_blocked.has_value())
+                    result["status"] = LOC("runtime.scene_manager_unavailable");
+                else if (*temporal_blocked)
+                    result["status"] = LOC("scene.temporal_operation_unavailable");
+                else
+                    result["status"] = LOCF(state.status_key, state.status_detail);
                 return result;
             },
             "Get whether VR can be entered, whether it is active, and the runtime status");
