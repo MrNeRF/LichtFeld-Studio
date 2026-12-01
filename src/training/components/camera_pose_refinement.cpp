@@ -6,6 +6,7 @@
 #include "core/cuda_error_typed.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
@@ -299,6 +300,10 @@ namespace lfs::training {
 
     lfs::Status CameraPoseRefinement::write_table(const std::filesystem::path& path) const {
         const auto state = offsets_.download();
+        if (path.has_parent_path()) {
+            std::error_code dir_ec;
+            lfs::core::native_fs::create_directories(path.parent_path(), dir_ec);
+        }
         std::ofstream out;
         if (!lfs::core::open_file_for_write(path, std::ios::out | std::ios::binary, out))
             return lfs::Status::failure(pose_error(lfs::ErrorCode::PermissionDenied,

@@ -1867,6 +1867,7 @@ namespace lfs::app {
                     .expose_network = mcp_preferences.expose_network,
                     .port = mcp_port_override.value_or(mcp_preferences.port),
                     .request_logging = mcp_preferences.request_logging,
+                    .allow_port_fallback = !mcp_port_override.has_value(),
                 }))
                 LOG_ERROR("Failed to start MCP HTTP server");
 
