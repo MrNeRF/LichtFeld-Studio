@@ -290,13 +290,13 @@ namespace lfs::vis::gui {
             return "";
         }
 
-        [[nodiscard]] const char* typeIconSprite(const core::NodeType type) {
+        [[nodiscard]] const char* typeIconSprite(const core::NodeType type, const bool temporal = false) {
             switch (type) {
-            case core::NodeType::SPLAT: return "icon-splat";
+            case core::NodeType::SPLAT: return temporal ? "icon-splat-temporal" : "icon-splat";
             case core::NodeType::POINTCLOUD: return "icon-pointcloud";
             case core::NodeType::GROUP: return "icon-group";
             case core::NodeType::PLY_SEQUENCE: return "icon-group";
-            case core::NodeType::DATASET: return "icon-dataset";
+            case core::NodeType::DATASET: return temporal ? "icon-dataset-temporal" : "icon-dataset";
             case core::NodeType::CAMERA:
             case core::NodeType::CAMERA_GROUP: return "icon-camera";
             case core::NodeType::CROPBOX:
@@ -1200,6 +1200,7 @@ namespace lfs::vis::gui {
                                                    });
                                         });
             snapshot.name = node->name;
+            snapshot.temporal_splat = node->type == core::NodeType::SPLAT && node->model && node->model->has_temporal_motion();
             snapshot.temporal_observation = node->camera && node->camera->capture_seconds().has_value();
             snapshot.visible = static_cast<bool>(node->visible);
             snapshot.locked = static_cast<bool>(node->locked);
@@ -1372,6 +1373,7 @@ namespace lfs::vis::gui {
             .id = snapshot.id,
             .type = snapshot.type,
             .temporal_dataset = snapshot.temporal_dataset,
+            .temporal_splat = snapshot.temporal_splat,
             .depth = depth,
             .visible = snapshot.visible,
             .has_children = snapshot.has_children,
@@ -1793,7 +1795,7 @@ namespace lfs::vis::gui {
         setCachedClass(slot.training_toggle_icon, "training-mixed", row.training_mixed);
         setCachedProperty(slot.training_mixed_mark, "display", row.training_mixed ? "block" : "none");
 
-        const std::string_view icon_sprite = row.temporal_dataset ? "icon-dataset-temporal" : typeIconSprite(row.type);
+        const std::string_view icon_sprite = typeIconSprite(row.type, row.temporal_dataset || row.temporal_splat);
         const std::string_view unicode = unicodeIcon(row.type);
         setCachedTypeClass(slot.type_icon, typeClass(row.type));
         setCachedTypeClass(slot.unicode_icon, typeClass(row.type));
@@ -2836,7 +2838,7 @@ namespace lfs::vis::gui {
         if (it == node_snapshots_.end())
             return;
         setCachedAttribute(drag_ghost_icon_, "sprite",
-                           it->second.temporal_dataset ? "icon-dataset-temporal" : typeIconSprite(it->second.type));
+                           typeIconSprite(it->second.type, it->second.temporal_dataset || it->second.temporal_splat));
         setCachedInnerRml(drag_ghost_name_, encode(it->second.name));
         setCachedProperty(drag_ghost_badge_, "display", drag_node_ids_.size() > 1 ? "inline" : "none");
         setCachedInnerRml(drag_ghost_badge_, drag_node_ids_.size() > 1

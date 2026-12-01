@@ -962,6 +962,19 @@ namespace {
             auto bytes = saved->bytes();
             EXPECT_FALSE(SplatChapterPayload::from_lfsp(std::vector<std::byte>(bytes.begin(), bytes.end()), &missing));
         }
+        auto animated = require_result(saved->hydrate({}, true));
+        ASSERT_TRUE(animated->has_temporal_motion());
+        EXPECT_EQ(*animated->temporal_rows, playback.rows);
+        animated->soft_delete(Tensor::from_vector(std::vector<bool>{false, true, false}, {3}, animated->means_raw().device()));
+        const auto masked = require_result(SplatChapterPayload::capture(*animated, SplatSourceKind::Generated, false));
+        auto editable = require_result(masked.hydrate({}, true));
+        EXPECT_EQ(editable->visible_count(), 2u);
+        EXPECT_EQ(*editable->temporal_rows, playback.rows);
+        ASSERT_EQ(editable->apply_deleted(), 1);
+        ASSERT_TRUE(editable->has_temporal_motion());
+        EXPECT_EQ(*editable->temporal_rows, (std::vector{playback.rows.front(), playback.rows.back()}));
+        const auto snapshot = require_result(SplatChapterPayload::capture(*animated, SplatSourceKind::Generated, false));
+        EXPECT_TRUE(snapshot.is_temporal());
         auto restored = require_result(saved->hydrate_temporal());
         EXPECT_EQ(restored.playback.rows, playback.rows);
         EXPECT_EQ(restored.playback.first_seconds, playback.first_seconds);

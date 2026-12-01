@@ -360,8 +360,6 @@ namespace lfs::core {
         const auto means_homo = splat_data._means.cat(ones, 1);
         const auto transformed_means = transform_tensor.mm(means_homo.t()).t();
 
-        splat_data._means = transformed_means.slice(1, 0, 3).contiguous();
-
         // 2. Extract rotation from transform matrix
         glm::mat3 rot_mat(transform_matrix);
         glm::vec3 scale;
@@ -382,6 +380,34 @@ namespace lfs::core {
                                 std::abs(glm::dot(rot_mat[0], rot_mat[1])) <= 1e-6f &&
                                 std::abs(glm::dot(rot_mat[0], rot_mat[2])) <= 1e-6f &&
                                 std::abs(glm::dot(rot_mat[1], rot_mat[2])) <= 1e-6f;
+
+        std::shared_ptr<std::vector<TemporalSplatRow>> transformed_motion;
+        if (splat_data.has_temporal_motion() && transform_matrix != glm::mat4(1.0f)) {
+            if (!similarity)
+                throw std::invalid_argument("Applying a non-uniform or reflected transform to temporal splats is unsupported");
+            const glm::dmat3 rotation(rot_mat);
+            const glm::dmat3 linear(transform_matrix);
+            const glm::dvec3 translation(transform_matrix[3]);
+            transformed_motion = std::make_shared<std::vector<TemporalSplatRow>>(splat_data.size());
+            for (size_t i = 0; i < transformed_motion->size(); ++i) {
+                auto& row = (*transformed_motion)[i];
+                row = (*splat_data.temporal_rows)[i];
+                const auto vector = [&row](const size_t offset) {
+                    return glm::dvec3(row[offset], row[offset + 1], row[offset + 2]);
+                };
+                const auto set_vector = [&row](const size_t offset, const glm::dvec3& value) {
+                    row[offset] = value.x;
+                    row[offset + 1] = value.y;
+                    row[offset + 2] = value.z;
+                };
+                set_vector(3, linear * vector(3) + translation);
+                for (size_t offset = 6; offset < row.size(); offset += 6) {
+                    set_vector(offset, rotation * vector(offset));
+                    set_vector(offset + 3, linear * vector(offset + 3));
+                }
+            }
+        }
+        splat_data._means = transformed_means.slice(1, 0, 3).contiguous();
 
         if (!similarity) {
             // Preserve the full affine covariance instead of averaging node
@@ -477,6 +503,9 @@ namespace lfs::core {
             splat_data._scene_scale = new_scene_scale;
         }
 
+        if (transformed_motion) {
+            splat_data.temporal_rows = std::move(transformed_motion);
+        }
         LOG_DEBUG("Transformed {} gaussians", num_points);
         return splat_data;
     }
@@ -674,6 +703,10 @@ namespace lfs::core {
             new_scene_scale);
 
         cropped_splat.set_active_sh_degree(splat_data._active_sh_degree);
+        if (splat_data.has_temporal_motion())
+            cropped_splat.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
+        else if (splat_data.temporal_time_range)
+            cropped_splat.temporal_time_range = splat_data.temporal_time_range;
 
         if (splat_data._densification_info.is_valid() && splat_data._densification_info.size(0) == num_points) {
             cropped_splat._densification_info =
@@ -1268,6 +1301,10 @@ namespace lfs::core {
             splat_data._opacity.index_select(0, indices).contiguous(),
             splat_data._scene_scale);
         result.set_active_sh_degree(splat_data._active_sh_degree);
+        if (splat_data.has_temporal_motion())
+            result.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
+        else if (splat_data.temporal_time_range)
+            result.temporal_time_range = splat_data.temporal_time_range;
 
         // If the mask keeps every gaussian, preserve the LOD tree unchanged.
         if (count == static_cast<int>(splat_data.size()) && splat_data.lod_tree) {

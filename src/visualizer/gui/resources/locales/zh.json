@@ -122,6 +122,7 @@
   "vr.enter_blocked": "无法进入 VR。需要处于编辑模式的高斯场景，且没有正在进行的训练、模态工具或导出。",
   "project.temporal_capture_external": "时序采集数据集必须保存在项目外部。",
   "scene.remove_temporal_camera_group": "请删除相机组以移除其时序观测数据。",
+  "scene.temporal_operation_unavailable": "时序泼溅模型不支持此操作。",
   "vr.enter_failed": "无法进入 VR。{}",
   "vr.stopped": "VR 已停止。{}",
   "preferences.gamepad_controls": "设备与控制",

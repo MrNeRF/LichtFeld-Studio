@@ -659,7 +659,7 @@ namespace lfs::core {
             size_t slot_index = 0;
         };
         [[nodiscard]] std::vector<VisibleSplatNodeSlot> getVisibleSplatNodeSlots() const;
-        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots() const;
+        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots(const SplatData* expected_model = nullptr) const;
 
         struct SplatSnapshot {
             std::shared_ptr<lfs::core::SplatData> data;

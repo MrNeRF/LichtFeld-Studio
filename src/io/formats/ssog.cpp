@@ -619,6 +619,8 @@ namespace lfs::io {
     }
 
     Result<void> save_ssog(const SplatData& input, const SsogSaveOptions& o) {
+        if (input.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", o.output_path);
         try {
             const auto started = Clock::now();
             if (o.output_path.empty() || !o.validate())

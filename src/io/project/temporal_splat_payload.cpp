@@ -16,7 +16,7 @@ namespace lfs::io::project {
         // count, f64 first and last time, canonical SPLT bytes, then f64 rows.
         constexpr std::array magic{std::byte{'L'}, std::byte{'F'}, std::byte{'S'},
                                    std::byte{'T'}, std::byte{'M'}, std::byte{'P'}};
-        constexpr size_t header_bytes = 40;
+        constexpr size_t header_bytes = temporal_splat_header_bytes;
         static_assert(std::endian::native == std::endian::little && std::numeric_limits<double>::is_iec559 &&
                       sizeof(TemporalSplatRow) == 30 * 8);
 
@@ -35,10 +35,10 @@ namespace lfs::io::project {
         return bytes.size() >= magic.size() && std::ranges::equal(bytes.first(magic.size()), magic);
     }
 
-    lfs::Result<TemporalSplatPayloadView>
-    TemporalSplatPayloadView::read_envelope(const std::span<const std::byte> bytes) {
+    lfs::Result<TemporalSplatPayloadHeader>
+    parse_temporal_splat_header(const std::span<const std::byte> bytes, const size_t payload_bytes) {
         using namespace chapter_binary;
-        if (bytes.size() < header_bytes || !has_temporal_splat_prefix(bytes))
+        if (bytes.size() < header_bytes || payload_bytes < header_bytes || !has_temporal_splat_prefix(bytes))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat header");
         if (read_u16(bytes, 6) != 1)
             return temporal_error(lfs::ErrorCode::Unsupported, "Unsupported temporal splat version");
@@ -47,14 +47,27 @@ namespace lfs::io::project {
         const auto count = read_u64(bytes, 16);
         const auto first = std::bit_cast<double>(read_u64(bytes, 24));
         const auto last = std::bit_cast<double>(read_u64(bytes, 32));
-        if (canonical_length == 0 || canonical_length > bytes.size() - header_bytes ||
+        if (canonical_length == 0 || canonical_length > payload_bytes - header_bytes ||
             count == 0 || !core::TemporalSplatTimeRange{first, last}.valid())
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat dimensions or time range");
 
-        const auto motion = bytes.subspan(header_bytes + static_cast<size_t>(canonical_length));
-        if (motion.size() % sizeof(TemporalSplatRow) != 0 || count != motion.size() / sizeof(TemporalSplatRow))
+        const size_t motion_bytes = payload_bytes - header_bytes - static_cast<size_t>(canonical_length);
+        if (motion_bytes % sizeof(TemporalSplatRow) != 0 || count != motion_bytes / sizeof(TemporalSplatRow))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat motion length");
-        return TemporalSplatPayloadView{bytes.subspan(header_bytes, static_cast<size_t>(canonical_length)), motion, first, last};
+        return TemporalSplatPayloadHeader{
+            static_cast<size_t>(canonical_length),
+            static_cast<size_t>(count),
+            {first, last}};
+    }
+
+    lfs::Result<TemporalSplatPayloadView>
+    TemporalSplatPayloadView::read_envelope(const std::span<const std::byte> bytes) {
+        auto header = parse_temporal_splat_header(bytes, bytes.size());
+        if (!header)
+            return std::move(header).error();
+        return TemporalSplatPayloadView{bytes.subspan(header_bytes, header->canonical_bytes),
+                                        bytes.subspan(header_bytes + header->canonical_bytes),
+                                        header->time_range.first_seconds, header->time_range.last_seconds};
     }
 
     lfs::Result<TemporalSplatPayloadView> parse_temporal_splat_payload(const std::span<const std::byte> bytes) {

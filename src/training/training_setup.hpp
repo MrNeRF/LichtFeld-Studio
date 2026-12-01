@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_splat_row.hpp"
 
 #include "components/temporal_capture.hpp"
 #include "components/temporal_motion.hpp"
@@ -169,6 +170,7 @@ namespace lfs::training {
         std::vector<TemporalTrainingFrame>&& captures,
         std::stop_token stop = {});
 
+    [[nodiscard]] lfs::Result<std::vector<core::TemporalSplatRow>> captureTemporalSplatRows(const Trainer& trainer);
     [[nodiscard]] lfs::Status exportTemporalTrainingModel(
         const Trainer& trainer, const std::filesystem::path& path);
 

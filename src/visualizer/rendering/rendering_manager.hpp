@@ -331,6 +331,8 @@ namespace lfs::vis {
         void syncCustomPrograms();
         [[nodiscard]] std::uint64_t customEffectGeneration() const { return custom_effect_generation_; }
         void setSceneTime(float seconds);
+        using TemporalSplatPreviewTimes = std::unordered_map<core::Uuid, double>;
+        void setTemporalSplatTime(std::optional<double> seconds, const TemporalSplatPreviewTimes& previews = {});
         using ExportLease = shaders::ShaderService::ExportLease;
         template <class T>
         static T shaderPreparationValue() {
@@ -1214,6 +1216,15 @@ namespace lfs::vis {
         std::uint64_t custom_effect_generation_ = 0;
         bool custom_frame_drawing_ = false; // the frame being drawn ran a custom effect
         float scene_time_ = 0.0f;
+        std::optional<double> temporal_splat_seconds_;
+        TemporalSplatPreviewTimes temporal_preview_times_;
+        std::vector<std::pair<core::Uuid, size_t>> temporal_motion_ranges_;
+        const core::SplatData* temporal_source_ = nullptr;
+        uint64_t temporal_source_generation_ = 0;
+        core::Tensor temporal_motion_gpu_;
+        std::optional<double> temporal_sample_seconds_;
+        std::optional<std::uint64_t> temporal_sample_live_revision_;
+        std::shared_ptr<const core::SplatData> temporal_sample_;
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
         std::unique_ptr<ViewportInteropService> viewport_interop_;

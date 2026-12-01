@@ -69,8 +69,8 @@ coordinate system of the canonical splat model. The capture range may be
 shorter than the support of individual splats.
 
 Temporal SPLT requires the `TEMPORAL_SPLATS_V1` reader and writer capabilities.
-The format API hydrates the canonical model and motion together. Static scene
-hydration rejects the payload until a playback-aware scene loader is available.
+The project loader hydrates the canonical model and motion together for playback.
+Readers that only accept static splats reject this payload.
 The project contains the model for playback and has no resumable checkpoint.
 Removing the bound temporal checkpoint preserves its model in this envelope.
 New temporal training checkpoints store the training observation interval and motion offset in

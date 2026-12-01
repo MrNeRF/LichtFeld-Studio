@@ -1364,6 +1364,16 @@ namespace lfs::training {
         return temporal->temporal_motion()->sample(0).motion.cpu();
     }
 
+    lfs::Result<std::vector<core::TemporalSplatRow>> captureTemporalSplatRows(const Trainer& trainer) {
+        auto motion = readTemporalMotion(trainer);
+        if (!motion)
+            return std::move(motion.error());
+        std::vector<core::TemporalSplatRow> rows(motion->size(0));
+        for (size_t i = 0; i < rows.size(); ++i)
+            rows[i] = encode_temporal_motion_row(motion->ptr<std::int32_t>(), i);
+        return rows;
+    }
+
     lfs::Status exportTemporalTrainingModel(
         const Trainer& trainer, const std::filesystem::path& path) {
         const auto range = trainer.temporal_observation_range();

@@ -394,6 +394,17 @@ namespace lfs::vis {
         return {};
     }
 
+    void RenderingManager::setTemporalSplatTime(const std::optional<double> seconds, const TemporalSplatPreviewTimes& previews) {
+        if (temporal_splat_seconds_ == seconds && temporal_preview_times_ == previews)
+            return;
+        temporal_splat_seconds_ = seconds;
+        if (temporal_preview_times_ != previews) {
+            temporal_preview_times_ = previews;
+            temporal_sample_seconds_.reset();
+        }
+        markDirty(DirtyFlag::SPLATS, FrameReason::Playback);
+    }
+
     void RenderingManager::setSceneTime(const float seconds) {
         if (scene_time_ == seconds)
             return;

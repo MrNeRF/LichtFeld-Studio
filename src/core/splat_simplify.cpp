@@ -90,6 +90,8 @@ namespace lfs::core {
         }
 
         [[nodiscard]] SplatSimplifyWorkset make_workset_from_input(const SplatData& input, const Device device) {
+            if (input.temporal_time_range.has_value())
+                throw std::invalid_argument("Splat simplification cannot preserve temporal motion");
             const bool has_deleted = input.has_deleted_mask() && input.deleted().count_nonzero() > 0;
             const Tensor keep_mask = has_deleted ? input.deleted().logical_not() : Tensor{};
 

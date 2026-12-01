@@ -3020,13 +3020,14 @@ namespace lfs::training {
         return {};
     }
 
-    void Trainer::beginModelRead(cudaStream_t reader_stream) {
+    std::uint64_t Trainer::beginModelRead(cudaStream_t reader_stream) {
         std::lock_guard<std::mutex> lock(stream_sync_mutex_);
         if (params_ready_event_ && params_ready_recorded_) {
             LFS_CUDA_TRY(cudaStreamWaitEvent(reader_stream, params_ready_event_, 0),
                          reader_stream,
                          "begin model read: wait params-ready event");
         }
+        return params_ready_revision_;
     }
 
     void Trainer::endModelRead(cudaStream_t reader_stream) {
@@ -3114,6 +3115,7 @@ namespace lfs::training {
         // after the legacy-stream rasterizer writes enqueued this step.
         if (cudaEventRecord(params_ready_event_, training_stream_) == cudaSuccess) {
             params_ready_recorded_ = true;
+            ++params_ready_revision_;
         }
     }
 
@@ -4344,6 +4346,7 @@ namespace lfs::training {
             return lfs::Status::failure(std::move(range.error()));
         temporal->initialize_temporal_motion(input.motion);
         temporal_range_ = *range;
+        strategy_->get_model().temporal_time_range = temporal_range_;
         return {};
     }
 
@@ -11365,6 +11368,7 @@ namespace lfs::training {
                 cam = example.data.camera;
                 if (camera_groups && camera_batch.completed == 0) {
                     const auto frame = std::ranges::lower_bound(capture_times, cam->capture_seconds().value());
+                    active_temporal_seconds_.store(*cam->capture_seconds(), std::memory_order_relaxed);
                     active_temporal_frame_.store({static_cast<int>(frame - capture_times.begin()) + 1, static_cast<int>(capture_times.size())}, std::memory_order_relaxed);
                 }
                 gt_image = std::move(example.data.image);
@@ -12500,6 +12504,8 @@ namespace lfs::training {
             depth_anchor_seed_ = params_.depth_anchor_seed_v1;
         }
         temporal_range_ = checkpoint_range;
+        if (checkpoint_range)
+            strategy_->get_model().temporal_time_range = checkpoint_range;
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();

@@ -46,6 +46,9 @@ namespace lfs::core::cuda {
 } // namespace lfs::core::cuda
 namespace lfs::core {
     CollisionSource captureCollisionSource(const SplatData& data, const glm::mat4& transform, size_t begin, size_t count) {
+        if (data.temporal_time_range.has_value())
+            throw collisionError("scene.temporal_operation_unavailable", "Collision generation needs a static splat",
+                                 lfs::ErrorCode::Unsupported);
         struct ReadFence {
             std::set<cudaStream_t> streams;
             cudaError_t finish() noexcept {

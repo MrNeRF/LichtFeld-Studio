@@ -33,6 +33,7 @@
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/scene_tree_session.hpp"
 #include "io/cache_image_loader.hpp"
+#include "training/components/temporal_motion_state.hpp"
 // Python's Windows headers define PLATFORM, also used as a localization key.
 #pragma push_macro("PLATFORM")
 #undef PLATFORM
@@ -2453,6 +2454,32 @@ namespace lfs::vis {
         manager.last_panel_frame_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         EXPECT_FLOAT_EQ(manager.advancePanelClock(), .1f);
         EXPECT_GE(manager.panel_elapsed_time_ - before, 2.f);
+    }
+
+    TEST_F(SequencerFrameDemandTest, TemporalRasterRangesSampleDifferentTimes) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA is unavailable";
+
+        const auto model = lfs::test::licht::make_splat(2);
+        auto means = model->means_raw().cuda();
+        auto rotations = model->rotation_raw().cuda();
+        auto logits = core::Tensor::zeros({2, 1}, core::Device::CUDA);
+        lfs::training::TemporalMotion moving;
+        moving.center_seconds = 1.0;
+        const std::array motion{moving, moving};
+        constexpr auto words = sizeof(lfs::training::TemporalMotion) / sizeof(std::int32_t);
+        auto host = core::Tensor::empty({motion.size(), words}, core::Device::CPU, core::DataType::Int32);
+        std::memcpy(host.ptr<std::int32_t>(), motion.data(), sizeof(motion));
+        const std::array ranges{
+            lfs::training::TemporalRasterRange{1, 1.0},
+            lfs::training::TemporalRasterRange{1, 100.0},
+        };
+        const auto pose = lfs::training::deform_temporal_tensors(
+            means, rotations, logits, {.motion = host.cuda()}, nullptr, {}, ranges);
+        const auto opacity = pose.logits.cpu().to_vector();
+        ASSERT_EQ(opacity.size(), 2u);
+        EXPECT_FLOAT_EQ(opacity[0], 0.0f);
+        EXPECT_FLOAT_EQ(opacity[1], -80.0f);
     }
 
     TEST_F(SequencerFrameDemandTest, ApplyCurrentViewRecordsHistory) {

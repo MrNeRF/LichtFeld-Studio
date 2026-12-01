@@ -624,6 +624,24 @@ namespace lfs::io::project {
     lfs::Result<SplatChapterPayload> SplatChapterPayload::capture(
         const lfs::core::SplatData& model, const SplatSourceKind source_kind,
         const bool is_training_model) {
+        if (is_training_model || must_reference_external(source_kind) ||
+            !model.temporal_rows)
+            return capture_canonical(model, source_kind, is_training_model);
+
+        if (!model.has_temporal_motion() || !model.temporal_time_range || !model.temporal_time_range->valid())
+            return splat_error(lfs::ErrorCode::FailedPrecondition,
+                               "The temporal splat cannot be saved to the project.",
+                               "Temporal splat requires a capture time range and one motion row per Gaussian");
+
+        const auto range = *model.temporal_time_range;
+        TemporalSplatPlayback playback{.first_seconds = range.first_seconds, .last_seconds = range.last_seconds};
+        playback.rows = *model.temporal_rows;
+        return capture_temporal(model, playback);
+    }
+
+    lfs::Result<SplatChapterPayload> SplatChapterPayload::capture_canonical(
+        const lfs::core::SplatData& model, const SplatSourceKind source_kind,
+        const bool is_training_model) {
         const auto started = std::chrono::steady_clock::now();
         if (is_training_model) {
             return splat_error(
@@ -906,7 +924,7 @@ namespace lfs::io::project {
             return splat_error(lfs::ErrorCode::InvalidArgument,
                                "Temporal motion rows do not match the canonical splats.",
                                "SPLT temporal row count differs from means");
-        auto canonical = capture(model, SplatSourceKind::Generated, false);
+        auto canonical = capture_canonical(model, SplatSourceKind::Generated, false);
         if (!canonical)
             return std::move(canonical).error();
         auto bytes = encode_temporal_splat_payload(canonical->bytes(), playback);
@@ -930,9 +948,19 @@ namespace lfs::io::project {
 
     lfs::Result<std::unique_ptr<lfs::core::SplatData>>
     SplatChapterPayload::hydrate(
-        lfs::core::SplatTensorAllocator tensor_allocator) const {
-        if (is_temporal())
-            return temporal_hydration_requires_playback();
+        lfs::core::SplatTensorAllocator tensor_allocator, const bool enable_playback) const {
+        if (is_temporal()) {
+            if (!enable_playback)
+                return temporal_hydration_requires_playback();
+            auto hydrated = hydrate_temporal(std::move(tensor_allocator));
+            if (!hydrated)
+                return std::move(hydrated).error();
+            auto& playback = hydrated->playback;
+            hydrated->canonical->temporal_time_range = core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
+            hydrated->canonical->temporal_rows =
+                std::make_shared<const std::vector<TemporalSplatRow>>(std::move(playback.rows));
+            return std::move(hydrated->canonical);
+        }
         if (bytes_.size() >= RAW_MAGIC.size() &&
             std::equal(RAW_MAGIC.begin(), RAW_MAGIC.end(), bytes_.begin())) {
             return hydrate_raw(bytes_, std::move(tensor_allocator));
@@ -961,7 +989,7 @@ namespace lfs::io::project {
     lfs::Result<HydratedSplatStream> SplatChapterPayload::hydrate_lfsp_stream(
         std::istream& stream, const std::uint64_t size,
         lfs::core::SplatTensorAllocator allocator,
-        std::function<void(std::size_t, std::size_t)> progress) {
+        std::function<void(std::size_t, std::size_t)> progress, const bool enable_playback) {
         try {
             if (size > std::numeric_limits<std::size_t>::max()) {
                 return splat_error(
@@ -993,8 +1021,28 @@ namespace lfs::io::project {
                 !read) {
                 return std::move(read).error();
             }
-            if (has_temporal_splat_prefix(header))
-                return temporal_hydration_requires_playback();
+            std::optional<TemporalSplatPayloadHeader> temporal;
+            std::uint64_t canonical_bytes = size;
+            static_assert(RAW_HEADER_BYTES == temporal_splat_header_bytes);
+            if (has_temporal_splat_prefix(header)) {
+                if (!enable_playback)
+                    return temporal_hydration_requires_playback();
+                auto envelope = parse_temporal_splat_header(header, static_cast<size_t>(size));
+                if (!envelope)
+                    return std::move(envelope).error();
+                temporal = *envelope;
+                canonical_bytes = temporal->canonical_bytes;
+                if (canonical_bytes < RAW_HEADER_BYTES)
+                    return splat_error(lfs::ErrorCode::DataLoss,
+                                       "The raw splat payload header is invalid.",
+                                       "expected LFSPLT2 version 2");
+                if (!hasher.update(header))
+                    return splat_error(lfs::ErrorCode::Internal,
+                                       "The splat content hash could not be computed.",
+                                       "XXH3 streaming update failed");
+                if (auto read = read_exact_stream(stream, header, "temporal canonical SPLT header"); !read)
+                    return std::move(read).error();
+            }
             auto parsed_header = parse_raw_splat_header(header);
             if (!parsed_header) {
                 return std::move(parsed_header).error();
@@ -1002,7 +1050,7 @@ namespace lfs::io::project {
             // prefix_size is the full declared manifest so a header-only buffer
             // does not trip the "prefix shorter than manifest" bound.
             if (auto bounds = validate_raw_splat_manifest_bounds(
-                    *parsed_header, size,
+                    *parsed_header, canonical_bytes,
                     static_cast<std::size_t>(parsed_header->manifest_bytes));
                 !bounds) {
                 return std::move(bounds).error();
@@ -1027,9 +1075,16 @@ namespace lfs::io::project {
                     return std::move(read).error();
                 }
             }
-            auto parsed = parse_raw_splat_manifest(manifest, size);
+            auto parsed = parse_raw_splat_manifest(manifest, canonical_bytes);
             if (!parsed) {
                 return std::move(parsed).error();
+            }
+            if (temporal) {
+                const auto means = std::ranges::find(parsed->descriptors, 0u, &RawTensor::id);
+                if (means == parsed->descriptors.end() || means->shape.empty() || means->shape.front() != temporal->row_count)
+                    return splat_error(lfs::ErrorCode::DataLoss,
+                                       "Temporal motion rows do not match the canonical splats.",
+                                       "SPLT temporal row count differs from means");
             }
             if (!hasher.update(manifest)) {
                 return splat_error(
@@ -1037,7 +1092,7 @@ namespace lfs::io::project {
                     "The splat content hash could not be computed.",
                     "XXH3 streaming update failed");
             }
-            std::uint64_t consumed = manifest_bytes;
+            std::uint64_t consumed = manifest_bytes + (temporal ? temporal_splat_header_bytes : 0);
             report(consumed);
 
             std::vector<lfs::core::Tensor> tensors(8);
@@ -1084,6 +1139,30 @@ namespace lfs::io::project {
                                                 std::move(allocator));
             if (!splat) {
                 return std::move(splat).error();
+            }
+            if (temporal) {
+                auto rows = std::make_shared<std::vector<TemporalSplatRow>>(temporal->row_count);
+                const auto rows_per_window = std::max<size_t>(window / sizeof(TemporalSplatRow), 1);
+                for (size_t offset = 0; offset < rows->size();) {
+                    const auto count = std::min(rows_per_window, rows->size() - offset);
+                    const auto batch = std::span(*rows).subspan(offset, count);
+                    const auto bytes = std::as_writable_bytes(batch);
+                    if (auto read = read_exact_stream(stream, bytes, "temporal SPLT motion rows"); !read)
+                        return std::move(read).error();
+                    if (!std::ranges::all_of(batch, core::valid_temporal_splat_row<double>))
+                        return splat_error(lfs::ErrorCode::DataLoss,
+                                           "Invalid temporal splat motion coefficient.",
+                                           "SPLT motion rows must contain finite values and a binary static flag");
+                    if (!hasher.update(bytes))
+                        return splat_error(lfs::ErrorCode::Internal,
+                                           "The splat content hash could not be computed.",
+                                           "XXH3 streaming update failed");
+                    offset += count;
+                    consumed += bytes.size();
+                    report(consumed);
+                }
+                (*splat)->temporal_time_range = temporal->time_range;
+                (*splat)->temporal_rows = std::move(rows);
             }
             return HydratedSplatStream{
                 .splat = std::move(*splat),

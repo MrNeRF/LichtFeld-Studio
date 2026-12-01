@@ -405,6 +405,8 @@ namespace lfs::core {
         const SplatData& input,
         const OctreeLodBuildOptions& options,
         SplatSimplifyProgressCallback progress) {
+        if (input.temporal_time_range.has_value())
+            return std::unexpected("LOD construction cannot preserve temporal splat motion");
         try {
             const auto t_start = std::chrono::high_resolution_clock::now();
             const auto elapsed_ms = [&t_start] {

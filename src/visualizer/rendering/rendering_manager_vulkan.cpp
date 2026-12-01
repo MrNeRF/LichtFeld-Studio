@@ -26,6 +26,7 @@
 #include "scene/scene_manager.hpp"
 #include "scene_upscaler_registry.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
 #include "viewport_appearance_correction.hpp"
@@ -61,6 +62,41 @@ namespace lfs::vis {
         constexpr double kGpuLodRenderCapacityOverhead = 1.20;
         constexpr float kInteractiveResizeRenderScale = 0.33f;
         constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
+
+        [[nodiscard]] core::Tensor uploadTemporalMotion(const core::Scene& scene, const core::SplatData& model,
+                                                        std::vector<std::pair<core::Uuid, size_t>>& ranges) {
+            ranges.clear();
+            const auto slots = scene.getCombinedSplatNodeSlots(&model);
+            if (!std::ranges::any_of(slots, [](const auto& slot) {
+                    return slot.node && slot.node->model && slot.node->model->has_temporal_motion();
+                }))
+                return {};
+
+            using lfs::training::decode_temporal_motion_row;
+            using lfs::training::TemporalMotion;
+            constexpr auto word_count = sizeof(TemporalMotion) / sizeof(std::int32_t);
+            static_assert(sizeof(TemporalMotion) % sizeof(std::int32_t) == 0);
+            auto host = core::Tensor::empty({model.size(), word_count}, core::Device::CPU, core::DataType::Int32);
+            auto* destination = host.ptr<std::int32_t>();
+            size_t offset = 0;
+            for (const auto& slot : slots) {
+                const auto* source = slot.node ? slot.node->model.get() : nullptr;
+                if (!source || source->size() > model.size() - offset)
+                    return {};
+                ranges.emplace_back(slot.node->uuid, source->size());
+                const bool temporal = source->has_temporal_motion();
+                for (size_t i = 0; i < source->size(); ++i) {
+                    TemporalMotion motion;
+                    motion.is_static = true;
+                    if (temporal) {
+                        motion = decode_temporal_motion_row((*source->temporal_rows)[i]);
+                    }
+                    std::memcpy(destination + (offset + i) * word_count, &motion, sizeof(motion));
+                }
+                offset += source->size();
+            }
+            return offset == model.size() ? host.cuda() : core::Tensor{};
+        }
 
         struct LodObjectFrame {
             glm::mat4 object_to_view{1.0f};
@@ -2758,9 +2794,10 @@ namespace lfs::vis {
             }
             model_read_lock.emplace(std::move(candidate));
         }
+        std::optional<std::uint64_t> live_revision;
         if (live_trainer) {
             live_trainer->setViewerReleaseFence(vksplat_viewport_renderer_->renderCompleteFence());
-            live_trainer->beginModelRead(vksplat_viewport_renderer_->renderStream());
+            live_revision = live_trainer->beginModelRead(vksplat_viewport_renderer_->renderStream());
             lfs::training::Trainer* const trainer = live_trainer;
             vksplat_viewport_renderer_->setLiveSubmitCallback(
                 [trainer](const std::uint64_t value) { trainer->publishViewerBorrow(value); });
@@ -2788,6 +2825,91 @@ namespace lfs::vis {
                 }
             }
         } viewer_borrow_publisher{live_trainer, vksplat_viewport_renderer_.get()};
+
+        auto capture_seconds = scene_manager ? scene_manager->getScene().temporalCameraFrame() : std::nullopt;
+        if (live_trainer) {
+            if (const double seconds = live_trainer->activeTemporalSeconds(); seconds >= 0.0)
+                capture_seconds = seconds;
+        }
+        auto* preview_trainer = live_trainer;
+        if (!is_training && trainer_manager)
+            preview_trainer = trainer_manager->getTrainer();
+        auto* temporal = preview_trainer && preview_trainer->isInitialized() && model && capture_seconds &&
+                                 scene_manager->getScene().getTrainingModel() == model
+                             ? dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&preview_trainer->get_strategy_mutable())
+                             : nullptr;
+        auto* motion = temporal ? temporal->temporal_motion() : nullptr;
+        if (motion && vksplat_viewport_renderer_) {
+            const auto generation = scene_manager->getScene().renderGeneration();
+            // Camera redraws within one trainer revision can reuse the pose.
+            const bool reuse = live_revision && temporal_sample_live_revision_ == live_revision &&
+                               temporal_source_ == model && temporal_source_generation_ == generation &&
+                               temporal_sample_seconds_ == capture_seconds && (frame_dirty & DirtyFlag::SPLATS) == 0;
+            auto sampled = reuse ? temporal_sample_ : nullptr;
+            if (!sampled) {
+                auto sample = motion->sample(*capture_seconds);
+                sample.gradient = {};
+                auto pose = lfs::training::deform_temporal_tensors(
+                    model->means_raw(), model->rotation_raw(), model->opacity_raw(),
+                    sample, vksplat_viewport_renderer_->renderStream(), makeViewerSplatTensorAllocator());
+                sampled = std::make_shared<const core::SplatData>(
+                    model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+            }
+            temporal_source_ = live_revision ? model : nullptr;
+            temporal_source_generation_ = generation;
+            temporal_motion_gpu_ = {};
+            temporal_sample_ = live_revision ? sampled : nullptr;
+            temporal_sample_seconds_ = live_revision ? capture_seconds : std::nullopt;
+            temporal_sample_live_revision_ = live_revision;
+            model = sampled.get();
+            scene_state.combined_model = model;
+            scene_state.owned_combined_model = std::move(sampled);
+        } else if (!scene_manager || !model || is_training || !temporal_splat_seconds_) {
+            temporal_source_ = nullptr;
+            temporal_motion_gpu_ = {};
+            temporal_sample_.reset();
+            temporal_sample_seconds_.reset();
+            temporal_sample_live_revision_.reset();
+        } else {
+            const auto& scene = scene_manager->getScene();
+            const auto generation = scene.renderGeneration();
+            if (temporal_sample_live_revision_ || temporal_source_ != model || temporal_source_generation_ != generation) {
+                temporal_sample_live_revision_.reset();
+                temporal_motion_gpu_ = uploadTemporalMotion(scene, *model, temporal_motion_ranges_);
+                temporal_source_ = model;
+                temporal_source_generation_ = generation;
+                temporal_sample_.reset();
+                temporal_sample_seconds_.reset();
+            }
+            if (temporal_motion_gpu_.is_valid() && vksplat_viewport_renderer_) {
+                if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
+                    std::vector<lfs::training::TemporalRasterRange> ranges;
+                    if (!temporal_preview_times_.empty()) {
+                        ranges.reserve(temporal_motion_ranges_.size());
+                        for (const auto& [uuid, count] : temporal_motion_ranges_) {
+                            const auto preview = temporal_preview_times_.find(uuid);
+                            const double seconds = preview == temporal_preview_times_.end()
+                                                       ? *temporal_splat_seconds_
+                                                       : preview->second;
+                            if (!ranges.empty() && ranges.back().seconds == seconds)
+                                ranges.back().count += count;
+                            else
+                                ranges.push_back({count, seconds});
+                        }
+                    }
+                    auto pose = lfs::training::deform_temporal_tensors(
+                        model->means_raw(), model->rotation_raw(), model->opacity_raw(),
+                        {.motion = temporal_motion_gpu_, .seconds = *temporal_splat_seconds_},
+                        vksplat_viewport_renderer_->renderStream(), makeViewerSplatTensorAllocator(), ranges);
+                    temporal_sample_ = std::make_shared<const core::SplatData>(
+                        model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                    temporal_sample_seconds_ = temporal_splat_seconds_;
+                }
+                model = temporal_sample_.get();
+                scene_state.combined_model = model;
+                scene_state.owned_combined_model = temporal_sample_;
+            }
+        }
 
         // Explicit panel models are rendered without scene-wide meshes or effects.
         if (independent_panel_overrides_) {

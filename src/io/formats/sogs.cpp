@@ -1627,6 +1627,8 @@ namespace lfs::io {
     } // anonymous namespace
 
     Result<void> encode_sog(const SplatData& splat_data, const SogEncodeOptions& options_in, SogSink& archive) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         if (splat_data.has_deleted_mask()) {
             const auto visible_count = static_cast<size_t>(splat_data.visible_count());
             if (visible_count == 0) {
