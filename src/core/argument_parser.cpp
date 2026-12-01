@@ -2514,10 +2514,9 @@ namespace {
         }
 
         if (sequence_fps) {
-            if (params.output_path.empty() || params.format != param::OutputFormat::PLY ||
-                !std::isfinite(::args::get(sequence_fps)) || ::args::get(sequence_fps) < 1 || ::args::get(sequence_fps) > 240)
-                return std::unexpected("--sequence-fps requires 1-240 FPS, PLY output and an explicit new output directory");
             params.sequence_fps = ::args::get(sequence_fps);
+            if (!params.valid_sequence_output())
+                return std::unexpected("--sequence-fps requires 1-240 FPS, PLY output and an explicit new output directory");
         } else if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
             return std::unexpected(*suffix);
         }

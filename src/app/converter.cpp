@@ -638,14 +638,19 @@ namespace lfs::app {
 
     int run_converter(const param::ConvertParameters& params) {
         if (params.sequence_fps) {
-            if (!std::isfinite(*params.sequence_fps) || *params.sequence_fps < 1 || *params.sequence_fps > 240 ||
-                params.format != param::OutputFormat::PLY || params.output_path.empty() ||
+            if (!params.valid_sequence_output() ||
                 (!isPlyExtension(params.input_path) && !isLichtExtension(params.input_path)) ||
                 !core::native_fs::is_regular_file(params.input_path) || core::native_fs::exists(params.output_path)) {
                 std::println(stderr, "Error: sampling requires a temporal PLY or .licht file, 1-240 FPS and a new output directory");
                 return 1;
             }
-            return convertFile(params.input_path, params.output_path, params, false) ? 0 : 1;
+            try {
+                return convertFile(params.input_path, params.output_path, params, false) ? 0 : 1;
+            } catch (const std::exception& error) {
+                LOG_ERROR("Temporal sequence sampling failed: {}", error.what());
+                std::println(stderr, "Error sampling temporal sequence: {}", error.what());
+                return 1;
+            }
         }
         const auto files = getInputFiles(params.input_path, CONVERT_EXTENSIONS);
         if (files.empty()) {

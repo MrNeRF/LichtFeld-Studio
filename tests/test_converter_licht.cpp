@@ -8,6 +8,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -319,7 +320,13 @@ namespace {
         auto params = make_convert_params(input, output);
         params.sequence_fps = 2.0;
         ASSERT_EQ(lfs::app::run_converter(params), 0);
-        ASSERT_TRUE(fs::exists(output / "sequence.json"));
+        std::ifstream manifest;
+        ASSERT_TRUE(lfs::core::open_file_for_read(output / "sequence.json", std::ios::binary, manifest));
+        const auto reference = nlohmann::json::parse(manifest);
+        EXPECT_EQ(reference.at("type"), "lichtfeld.splat_sequence");
+        EXPECT_EQ(reference.at("version"), 1);
+        EXPECT_EQ(reference.at("fps"), 2.0);
+        EXPECT_EQ(reference.at("frames"), nlohmann::json::array({"frame_000000.ply", "frame_000001.ply", "frame_000002.ply"}));
         for (int i = 0; i < 3; ++i) {
             const auto pose = load_ply(output / std::format("frame_{:06}.ply", i));
             ASSERT_TRUE(pose);
