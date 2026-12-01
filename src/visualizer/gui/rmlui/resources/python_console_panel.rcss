@@ -51,7 +51,9 @@ body {
 .toolbar-row {
     display: flex;
     align-items: flex-start;
-    flex: 1;
+    /* Size to the wrapped buttons. With a zero flex basis the shader controls take the
+       toolbar's height and this row collapses out of view. */
+    flex: 0 0 auto;
     min-width: 0;
     padding: 0 4dp 0 2dp;
     gap: 4dp;
