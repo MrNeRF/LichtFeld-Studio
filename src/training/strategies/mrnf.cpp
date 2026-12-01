@@ -3058,7 +3058,12 @@ namespace lfs::training {
 
     namespace {
         constexpr uint32_t LFS_MAGIC = 0x4C464252; // "LFBR"
-        constexpr uint32_t LFS_VERSION = 4;
+        // Sections are written at version 3, the newest layout that builds without the trailing state read.
+        // Version 4 sections end with the retire start and the peak rows; checkpoints that have them still load.
+        constexpr uint32_t LFS_VERSION = 3;
+        constexpr uint32_t LFS_MAX_VERSION = 4;
+        // Later versions may append fields; a reader takes the ones it knows.
+        constexpr uint32_t TRAILING_STATE_VERSION = 1;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3091,7 +3096,22 @@ namespace lfs::training {
 
         os.write(reinterpret_cast<const char*>(&_mean_lr_unscaled), sizeof(_mean_lr_unscaled));
         os.write(reinterpret_cast<const char*>(&_scale_lr_current), sizeof(_scale_lr_current));
+    }
 
+    void MRNF::serialize_trailing_state(std::ostream& os) const {
+        os.write(reinterpret_cast<const char*>(&TRAILING_STATE_VERSION), sizeof(TRAILING_STATE_VERSION));
+        write_peak_state(os);
+    }
+
+    void MRNF::deserialize_trailing_state(std::istream& is) {
+        uint32_t version = 0;
+        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF trailing state version");
+        if (version == 0)
+            throw std::runtime_error("Invalid MRNF trailing state: version 0");
+        read_peak_state(is);
+    }
+
+    void MRNF::write_peak_state(std::ostream& os) const {
         const int32_t retire_first_iter = static_cast<int32_t>(_retire_first_iter);
         os.write(reinterpret_cast<const char*>(&retire_first_iter), sizeof(retire_first_iter));
 
@@ -3115,6 +3135,47 @@ namespace lfs::training {
         }
     }
 
+    void MRNF::read_peak_state(std::istream& is) {
+        int32_t retire_first_iter = -1;
+        lfs::core::serialization_detail::read_exact(
+            is, &retire_first_iter, sizeof(retire_first_iter), "MRNF retire first iter");
+        if (retire_first_iter < -1)
+            throw std::runtime_error("Invalid MRNF checkpoint: retire first iter is invalid");
+
+        uint8_t has_peak_rows = 0;
+        lfs::core::serialization_detail::read_exact(
+            is, &has_peak_rows, sizeof(has_peak_rows), "MRNF peak-rows flag");
+        if (has_peak_rows > 1)
+            throw std::runtime_error("Invalid MRNF checkpoint: peak-rows flag must be boolean");
+        lfs::core::Tensor blend_peak;
+        lfs::core::Tensor renders;
+        if (has_peak_rows) {
+            is >> blend_peak;
+            is >> renders;
+            const size_t model_size = static_cast<size_t>(_splat_data->size());
+            if (!blend_peak.is_valid() || blend_peak.dtype() != lfs::core::DataType::Float32 ||
+                blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
+                !renders.is_valid() || renders.dtype() != lfs::core::DataType::Float32 ||
+                renders.ndim() != 1 || renders.numel() != model_size) {
+                throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
+            }
+        }
+
+        // Nothing changes until everything has been read and placed on the model's device.
+        if (has_peak_rows && peak_rows_on()) {
+            const auto dev = _splat_data->means().device();
+            auto step_blend_peak = zero_splat_vector(blend_peak.numel(), dev);
+            if (blend_peak.device() != dev)
+                blend_peak = blend_peak.to(dev);
+            if (renders.device() != dev)
+                renders = renders.to(dev);
+            _blend_peak = std::move(blend_peak);
+            _renders = std::move(renders);
+            _step_blend_peak = std::move(step_blend_peak);
+        }
+        _retire_first_iter = static_cast<int>(retire_first_iter);
+    }
+
     void MRNF::deserialize(std::istream& is) {
         cancel_blob_seeding();
         _ray_depth_state = lfs::core::Tensor();
@@ -3134,7 +3195,7 @@ namespace lfs::training {
 
         if (magic != LFS_MAGIC)
             throw std::runtime_error("Invalid MRNF checkpoint: wrong magic");
-        if (version == 0 || version > LFS_VERSION)
+        if (version == 0 || version > LFS_MAX_VERSION)
             throw std::runtime_error("Unsupported MRNF checkpoint version: " + std::to_string(version));
 
         uint8_t has_optimizer = 0;
@@ -3199,39 +3260,8 @@ namespace lfs::training {
                                     : (_params ? _params->scaling_lr : _scale_lr_current);
         }
 
-        if (version >= 4) {
-            int32_t retire_first_iter = -1;
-            lfs::core::serialization_detail::read_exact(
-                is, &retire_first_iter, sizeof(retire_first_iter), "MRNF retire first iter");
-            if (retire_first_iter < -1)
-                throw std::runtime_error("Invalid MRNF checkpoint: retire first iter is invalid");
-            _retire_first_iter = static_cast<int>(retire_first_iter);
-
-            uint8_t has_peak_rows = 0;
-            lfs::core::serialization_detail::read_exact(
-                is, &has_peak_rows, sizeof(has_peak_rows), "MRNF peak-rows flag");
-            if (has_peak_rows > 1)
-                throw std::runtime_error("Invalid MRNF checkpoint: peak-rows flag must be boolean");
-            if (has_peak_rows) {
-                lfs::core::Tensor blend_peak;
-                lfs::core::Tensor renders;
-                is >> blend_peak;
-                is >> renders;
-                const size_t model_size = static_cast<size_t>(_splat_data->size());
-                if (!blend_peak.is_valid() || blend_peak.dtype() != lfs::core::DataType::Float32 ||
-                    blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
-                    !renders.is_valid() || renders.dtype() != lfs::core::DataType::Float32 ||
-                    renders.ndim() != 1 || renders.numel() != model_size) {
-                    throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
-                }
-                if (peak_rows_on()) {
-                    const auto dev = _splat_data->means().device();
-                    _blend_peak = blend_peak.device() == dev ? std::move(blend_peak) : blend_peak.to(dev);
-                    _renders = renders.device() == dev ? std::move(renders) : renders.to(dev);
-                    _step_blend_peak = zero_splat_vector(model_size, dev);
-                }
-            }
-        }
+        if (version >= 4)
+            read_peak_state(is);
 
         if (!_free_mask.is_valid()) {
             const size_t capacity = splat_reserved_capacity(*_splat_data);
