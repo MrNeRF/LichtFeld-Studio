@@ -3,14 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/mesh_data.hpp"
-#include <OpenMesh/Core/Mesh/TriMesh_ArrayKernelT.hh>
 #include <cassert>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
 namespace lfs::core {
-
-    using TriMesh = OpenMesh::TriMesh_ArrayKernelT<>;
 
     uint64_t MeshData::next_id() {
         static std::atomic<uint64_t> counter{0};
@@ -34,13 +32,14 @@ namespace lfs::core {
         }
 
         const int64_t vertex_count = vertices.shape()[0];
-        auto cpu_indices = indices.to(Device::CPU).contiguous();
-        auto accessor = cpu_indices.accessor<int32_t, 2>();
-        for (int64_t face = 0; face < cpu_indices.shape()[0]; ++face) {
-            const int32_t i0 = accessor(face, 0);
-            const int32_t i1 = accessor(face, 1);
-            const int32_t i2 = accessor(face, 2);
-            if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count)
+        const Tensor cpu_indices = (indices.device() == Device::CPU && indices.is_contiguous())
+                                       ? indices
+                                       : indices.to(Device::CPU).contiguous();
+        const int32_t* idx_ptr = cpu_indices.ptr<int32_t>();
+        const int64_t total_indices = cpu_indices.shape()[0] * 3;
+        for (int64_t k = 0; k < total_indices; ++k) {
+            const int32_t v = idx_ptr[k];
+            if (v < 0 || v >= vertex_count)
                 throw std::invalid_argument("MeshData face index is outside the vertex range");
         }
     }
@@ -48,37 +47,67 @@ namespace lfs::core {
     void MeshData::compute_normals() {
         validate_indices();
 
-        auto cpu_verts = vertices.to(Device::CPU).contiguous();
-        auto cpu_idx = indices.to(Device::CPU).contiguous();
+        const Tensor cpu_verts = (vertices.device() == Device::CPU && vertices.is_contiguous())
+                                     ? vertices
+                                     : vertices.to(Device::CPU).contiguous();
+        const Tensor cpu_idx = (indices.device() == Device::CPU && indices.is_contiguous())
+                                   ? indices
+                                   : indices.to(Device::CPU).contiguous();
         const int64_t nv = vertex_count();
         const int64_t nf = face_count();
 
-        TriMesh mesh;
-        mesh.request_vertex_normals();
-        mesh.request_face_normals();
+        const float* vptr = cpu_verts.ptr<float>();
+        const int32_t* iptr = cpu_idx.ptr<int32_t>();
 
-        auto vacc = cpu_verts.accessor<float, 2>();
-        std::vector<TriMesh::VertexHandle> vhandles(nv);
-        for (int64_t i = 0; i < nv; ++i) {
-            vhandles[i] = mesh.add_vertex(TriMesh::Point(vacc(i, 0), vacc(i, 1), vacc(i, 2)));
+        normals = Tensor::zeros({static_cast<size_t>(nv), size_t{3}}, Device::CPU, DataType::Float32);
+        float* nptr = normals.ptr<float>();
+
+        for (int64_t f = 0; f < nf; ++f) {
+            const int64_t i0 = iptr[f * 3 + 0];
+            const int64_t i1 = iptr[f * 3 + 1];
+            const int64_t i2 = iptr[f * 3 + 2];
+
+            const float x0 = vptr[i0 * 3 + 0], y0 = vptr[i0 * 3 + 1], z0 = vptr[i0 * 3 + 2];
+            const float e1x = vptr[i1 * 3 + 0] - x0;
+            const float e1y = vptr[i1 * 3 + 1] - y0;
+            const float e1z = vptr[i1 * 3 + 2] - z0;
+            const float e2x = vptr[i2 * 3 + 0] - x0;
+            const float e2y = vptr[i2 * 3 + 1] - y0;
+            const float e2z = vptr[i2 * 3 + 2] - z0;
+
+            float nx = e1y * e2z - e1z * e2y;
+            float ny = e1z * e2x - e1x * e2z;
+            float nz = e1x * e2y - e1y * e2x;
+            const float len_sq = nx * nx + ny * ny + nz * nz;
+            if (len_sq > 0.0f) {
+                const float inv_len = 1.0f / std::sqrt(len_sq);
+                nx *= inv_len;
+                ny *= inv_len;
+                nz *= inv_len;
+                nptr[i0 * 3 + 0] += nx;
+                nptr[i0 * 3 + 1] += ny;
+                nptr[i0 * 3 + 2] += nz;
+                nptr[i1 * 3 + 0] += nx;
+                nptr[i1 * 3 + 1] += ny;
+                nptr[i1 * 3 + 2] += nz;
+                nptr[i2 * 3 + 0] += nx;
+                nptr[i2 * 3 + 1] += ny;
+                nptr[i2 * 3 + 2] += nz;
+            }
         }
 
-        auto iacc = cpu_idx.accessor<int32_t, 2>();
-        for (int64_t i = 0; i < nf; ++i) {
-            const int32_t i0 = iacc(i, 0), i1 = iacc(i, 1), i2 = iacc(i, 2);
-            mesh.add_face(vhandles[i0], vhandles[i1], vhandles[i2]);
-        }
-
-        mesh.update_normals();
-
-        const size_t n = static_cast<size_t>(nv);
-        normals = Tensor::empty({n, 3}, Device::CPU, DataType::Float32);
-        auto nacc = normals.accessor<float, 2>();
+#pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < nv; ++i) {
-            const auto n = mesh.normal(vhandles[i]);
-            nacc(i, 0) = n[0];
-            nacc(i, 1) = n[1];
-            nacc(i, 2) = n[2];
+            float& nx = nptr[i * 3 + 0];
+            float& ny = nptr[i * 3 + 1];
+            float& nz = nptr[i * 3 + 2];
+            const float len_sq = nx * nx + ny * ny + nz * nz;
+            if (len_sq > 0.0f) {
+                const float inv_len = 1.0f / std::sqrt(len_sq);
+                nx *= inv_len;
+                ny *= inv_len;
+                nz *= inv_len;
+            }
         }
 
         if (vertices.device() == Device::CUDA) {
