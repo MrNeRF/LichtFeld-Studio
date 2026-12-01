@@ -85,7 +85,7 @@ namespace {
             }
         }
 
-        StubRenderInterface renderer_;
+        inline static StubRenderInterface renderer_;
         Rml::Context* context_ = nullptr;
         Rml::ElementDocument* document_ = nullptr;
     };
