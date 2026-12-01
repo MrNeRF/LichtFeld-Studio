@@ -62,7 +62,7 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::OptimizationParameters& getActiveParams();
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getActiveParams() const;
 
-        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal);
+        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
         [[nodiscard]] bool temporalAutoManual() const;
         void autoScaleSteps(size_t image_count, const core::Scene* temporal_scene = nullptr, bool resume_manual = false);
 

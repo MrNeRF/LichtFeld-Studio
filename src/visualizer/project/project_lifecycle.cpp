@@ -1042,8 +1042,7 @@ namespace lfs::vis::project {
             }
             data_loader->setParameters(params);
             scene_manager.setDatasetPath(camera_root);
-            parameter_manager->getDatasetConfig()
-                .data_path = params.dataset.data_path;
+            parameter_manager->bindTrainingDataset(params.dataset, params.temporal_training, true);
 
             try {
                 auto trainer = std::make_unique<

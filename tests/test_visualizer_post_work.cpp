@@ -8687,8 +8687,10 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         ASSERT_TRUE(reopened.temporalAutoManual());
         core::param::DatasetConfig original_capture;
         original_capture.data_path = "first/sequence.json";
+        const auto restored_serial = reopened.dirtySerial();
+        reopened.bindTrainingDataset(original_capture, true, true);
         reopened.bindTrainingDataset(original_capture, true);
-        reopened.bindTrainingDataset(original_capture, true);
+        EXPECT_EQ(reopened.dirtySerial(), restored_serial);
         EXPECT_TRUE(reopened.temporalAutoManual());
         reopened.setActiveStrategy("mcmc");
         ASSERT_FALSE(reopened.temporalAutoManual());
@@ -8709,9 +8711,17 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             }
         }
         ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
-        reopened.bindTrainingDataset(original_capture, true);
+        reopened.bindTrainingDataset(original_capture, true, true);
+        const auto before_replacement = reopened.dirtySerial();
         auto replacement = original_capture;
         replacement.data_path = "second/sequence.json";
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(600);
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
         reopened.bindTrainingDataset(replacement, true);
         EXPECT_FALSE(reopened.temporalAutoManual());
         reopened.autoScaleSteps(600);

@@ -9,8 +9,8 @@
 #include "core/scene.hpp"
 #include "io/project_chapters.hpp"
 #include "training/training_setup.hpp"
-#include "io/project_chapters.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -518,15 +518,19 @@ namespace lfs::vis {
         return getCurrentParams(active_strategy_);
     }
 
-    void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal) {
+    void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal, const bool restoring_project) {
         std::lock_guard lock(params_mutex_);
         // Project hydration binds its restored presets to the relocated dataset on first use.
         // Resetting the same trainer retains its manual choices.
-        if (!temporal_auto_dataset_.empty() && (!temporal || temporal_auto_dataset_ != dataset.data_path)) {
+        if ((!temporal || temporal_auto_dataset_ != dataset.data_path) &&
+            !(restoring_project && temporal && temporal_auto_dataset_.empty())) {
             for (size_t i = 0; i < temporal_auto_.size(); ++i) {
-                if (const auto& source = temporal_auto_[i].source)
+                if (const auto& source = temporal_auto_[i].source) {
                     restore_step_schedule(getCurrentParams(io::project::temporal_auto_roles[i]), *source);
+                }
             }
+            if (!restoring_project && temporal_auto_ != io::project::TemporalAutoStates{})
+                markDirty();
             temporal_auto_ = {};
         }
         temporal_auto_dataset_ = temporal ? dataset.data_path : std::filesystem::path{};
