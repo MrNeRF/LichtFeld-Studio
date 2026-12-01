@@ -142,8 +142,18 @@ jobs:
         if: steps.cache-vcpkg-tool.outputs.cache-hit != 'true'
         run: |
           cd ..
-          git clone https://github.com/microsoft/vcpkg.git
-          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          # The vcpkg tool download from GitHub fails now and then; retry it before failing the job.
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($attempt in 1..3) {
+            if (-not (Test-Path vcpkg\.git)) { git clone https://github.com/microsoft/vcpkg.git }
+            if (Test-Path vcpkg\.git) {
+              .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            if ($attempt -eq 3) { exit 1 }
+            Write-Host "vcpkg setup failed; retrying in $($attempt * 30)s ($($attempt + 1)/3)."
+            Start-Sleep -Seconds ($attempt * 30)
+          }
 
       - name: Cache vcpkg_installed
         uses: actions/cache@v6

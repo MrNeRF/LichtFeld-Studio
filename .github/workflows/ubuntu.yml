@@ -106,8 +106,16 @@ jobs:
         if: steps.cache-vcpkg-tool.outputs.cache-hit != 'true'
         run: |
           cd ..
-          git clone https://github.com/microsoft/vcpkg.git
-          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # The vcpkg tool download from GitHub fails now and then; retry it before failing the job.
+          for attempt in 1 2 3; do
+            if { [ -d vcpkg/.git ] || git clone https://github.com/microsoft/vcpkg.git; } &&
+               ./vcpkg/bootstrap-vcpkg.sh -disableMetrics; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "vcpkg setup failed; retrying in $((attempt * 30))s ($((attempt + 1))/3)."
+            sleep $((attempt * 30))
+          done
 
       - name: Configure vcpkg triplet
         run: |

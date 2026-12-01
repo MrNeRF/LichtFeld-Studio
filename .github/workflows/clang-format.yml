@@ -17,14 +17,15 @@ jobs:
     if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
 
     steps:
+      # The push token is only needed to publish a formatting commit, so checking out does not depend on it.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.PAT_TOKEN }}
+          persist-credentials: false
 
       - name: Install clang-format
         run: |
@@ -40,12 +41,15 @@ jobs:
             -exec clang-format -i {} +
 
       - name: Commit and push changes
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
           if [[ -n "$(git status --porcelain)" ]]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .
             git commit -m "style: apply clang-format"
+            git remote set-url origin "https://x-access-token:${PAT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             bash tools/ci_format_push.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
           else
             echo "No formatting changes needed."
