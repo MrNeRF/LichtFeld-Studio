@@ -1769,3 +1769,25 @@ def test_empty_semantic_frame_preserves_review_status_without_low_confidence(tra
     module, panel = tracked_sequence
     panel._sam_frame_summaries = {0: {"revision": 3, "matched_objects": 0, "reliable": False, **flags}}
     assert panel._sam_frame_status(0) == expected
+
+
+@pytest.mark.parametrize("approved, expected_error", [
+    (True, ""),
+    (False, "image_preview.sam_semantic_no_matches"),
+])
+def test_range_approval_ignores_already_approved_empty_frames(tracked_sequence, monkeypatch, approved, expected_error):
+    module, panel = tracked_sequence
+    panel._mask_editor = editor(module)
+    panel._mask_editor.phase = "ready"
+    panel._image_paths = [module.Path("frame-0.png"), module.Path("frame-1.png")]
+    panel._sam_track_first, panel._sam_track_last = 0, 1
+    dialogs = []
+    monkeypatch.setattr(module.lf.ui, "sam_preview_poll", lambda: {"sequence_revision": 5}, raising=False)
+    monkeypatch.setattr(module.lf.ui, "sam_preview_sequence_frames", lambda *a: [
+        {"revision": 3, "approved": approved, "reliable": False, "matched_objects": 0},
+        {"revision": 3, "approved": True, "reliable": True, "matched_objects": 2},
+    ], raising=False)
+    monkeypatch.setattr(module.lf.ui, "form_dialog", lambda *a: dialogs.append(a), raising=False)
+    panel._sam_approve_range()
+    assert not dialogs
+    assert panel._sam_sequence_error == expected_error

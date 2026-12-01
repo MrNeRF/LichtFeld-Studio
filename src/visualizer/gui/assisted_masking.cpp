@@ -10,6 +10,7 @@
 #include "core/native_fs.hpp"
 #include "core/nn/models/llmdet.hpp"
 #include "core/nn/models/sam2.hpp"
+#include "core/nn/models/semantic_mask.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/utc_time.hpp"
@@ -42,66 +43,27 @@ namespace lfs::vis::gui {
             ~FrameDrain() { LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask frame lease drain"); }
         };
 
-        struct SemanticBoxes {
-            std::vector<std::array<float, 4>> boxes;
-            bool limited = false;
+        struct FileIdentity {
+            std::filesystem::file_time_type time{};
+            uint64_t bytes = 0;
+            bool operator==(const FileIdentity&) const = default;
         };
 
-        // Consume the decoder's lease on this worker/stream; no second image
-        // cache, decoder or CPU inference path. Only bounded CPU boxes escape.
-        SemanticBoxes find_semantic_boxes(const LlmDet& detector, const Tensor& rgb,
-                                          const core::nn::models::LlmDetText& text, int width, int height,
-                                          float confidence, cudaStream_t stream) {
-            auto predicted = detector.forward(rgb.to(DataType::Float32), text);
-            if (!predicted)
-                throw lfs::Exception(predicted.error());
-            const auto probabilities = core::nn::sigmoid(predicted->logits).to(Device::CPU, stream).contiguous();
-            const auto boxes = predicted->boxes.to(Device::CPU, stream).contiguous();
-            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-            struct Candidate {
-                std::array<float, 4> box;
-                float score;
-            };
-            std::vector<Candidate> candidates;
-            const auto finite = [](float value) { return std::isfinite(value); };
-            if (!std::ranges::all_of(std::span(probabilities.ptr<float>(), probabilities.numel()), finite) ||
-                !std::ranges::all_of(std::span(boxes.ptr<float>(), boxes.numel()), finite))
-                throw std::runtime_error(LOC("image_preview.sam_semantic_failed"));
-            const auto tokens = probabilities.size(2);
-            for (size_t query = 0; query < boxes.size(1); ++query) {
-                float best = 0;
-                for (const auto& category : text.category_tokens)
-                    for (const int token : category)
-                        best = std::max(best, probabilities.ptr<float>()[query * tokens + size_t(token)]);
-                if (best <= confidence)
-                    continue;
-                const auto* b = boxes.ptr<float>() + query * 4;
-                std::array<float, 4> box{(b[0] - b[2] * .5f) * width, (b[1] - b[3] * .5f) * height,
-                                         (b[0] + b[2] * .5f) * width, (b[1] + b[3] * .5f) * height};
-                for (int axis = 0; axis < 4; ++axis)
-                    box[axis] = std::clamp(box[axis], 0.f, float(axis % 2 ? height : width));
-                if (box[2] > box[0] && box[3] > box[1])
-                    candidates.push_back({box, best});
-            }
-            std::ranges::stable_sort(candidates, std::greater{}, &Candidate::score);
-            SemanticBoxes result;
-            constexpr size_t max_instances = 256;
-            const auto overlap = [](const auto& a, const auto& b) {
-                const float intersection = std::max(0.f, std::min(a[2], b[2]) - std::max(a[0], b[0])) *
-                                           std::max(0.f, std::min(a[3], b[3]) - std::max(a[1], b[1]));
-                const float area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]);
-                return intersection / std::max(area - intersection, 1e-9f);
-            };
-            for (const auto& candidate : candidates) {
-                if (std::ranges::any_of(result.boxes, [&](const auto& box) { return overlap(box, candidate.box) > 0.7f; }))
-                    continue;
-                if (result.boxes.size() == max_instances) {
-                    result.limited = true;
-                    break;
-                }
-                result.boxes.push_back(candidate.box);
-            }
-            return result;
+        std::optional<FileIdentity> try_probe_file_identity(const std::filesystem::path& path) {
+            std::error_code ec;
+            const auto time = fs::last_write_time(path, ec);
+            if (ec)
+                return std::nullopt;
+            const auto bytes = fs::file_size(path, ec);
+            if (ec)
+                return std::nullopt;
+            return FileIdentity{time, uint64_t(bytes)};
+        }
+
+        FileIdentity probe_file_identity(const std::filesystem::path& path) {
+            if (const auto identity = try_probe_file_identity(path))
+                return *identity;
+            throw std::runtime_error(LOC("image_preview.sam_source_changed"));
         }
 
         Tensor decode_mask(const std::vector<std::byte>& bytes, int width, int height) {
@@ -124,68 +86,26 @@ namespace lfs::vis::gui {
             return std::make_shared<const std::vector<std::byte>>(std::move(encoded));
         }
 
-        struct SemanticMask {
-            Tensor low_res, preview;
-            std::shared_ptr<const std::vector<std::byte>> png;
-            float quality = 0;
-        };
+        using EmptyMaskPngCache = std::map<std::pair<int, int>, std::shared_ptr<const std::vector<std::byte>>>;
 
-        // Shared per-frame segmentation for single-image and sequence searches.
-        // Only a complete union escapes; cancellation never publishes a partial frame.
-        std::optional<SemanticMask> segment_semantic_mask(
-            Sam2& model, const SemanticBoxes& detected, int width, int height, cudaStream_t stream,
-            const std::function<bool()>& cancelled, const std::function<void(float)>& progress) {
-            if (cancelled())
-                return std::nullopt;
-            auto low_union = Tensor::full({1, 256, 256}, -10.f, Device::CUDA);
-            auto combined = Tensor::full({1u, size_t(height), size_t(width)}, -10.f, Device::CUDA);
-            float quality = detected.boxes.empty() ? 0.f : 1.f;
-            const auto prediction_quality = [stream](const core::nn::models::Sam2Prediction& prediction) {
-                auto score = prediction.iou.to(Device::CPU, stream).contiguous();
-                LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                if (!score.numel() || !std::isfinite(score.ptr<float>()[0]))
-                    throw std::runtime_error(LOC("image_preview.sam_semantic_failed"));
-                return score.ptr<float>()[0];
-            };
-            for (size_t i = 0; i < detected.boxes.size(); ++i) {
-                if (cancelled())
-                    break;
-                auto prediction = model.predict({}, detected.boxes[i], false, nullptr,
-                                                core::nn::models::Sam2MaskOutput::RawLowResolution);
-                if (!prediction)
-                    throw lfs::Exception(prediction.error());
-                const float initial_quality = prediction_quality(*prediction);
-                if (cancelled())
-                    break;
-                // Refine each detector proposal before combining objects. A
-                // union is not a valid single-object SAM refinement prompt.
-                const auto mask_input = prediction->low_res_logits.clamp(-32.f, 32.f).unsqueeze(1);
-                auto refined = model.predict({}, detected.boxes[i], false, &mask_input,
-                                             core::nn::models::Sam2MaskOutput::RawLowResolution);
-                if (!refined)
-                    throw lfs::Exception(refined.error());
-                const float refined_quality = prediction_quality(*refined);
-                const bool improved = refined_quality > initial_quality;
-                const auto& selected = improved ? *refined : *prediction;
-                auto original = model.postprocess_masks(selected.low_res_logits);
-                if (!original)
-                    throw lfs::Exception(original.error());
-                combined = combined.maximum(*original);
-                low_union = low_union.maximum(selected.low_res_logits);
-                quality = std::min(quality, improved ? refined_quality : initial_quality);
-                progress(float(i + 1) / float(detected.boxes.size()));
-            }
-            if (cancelled())
-                return std::nullopt;
-            // Keep the exact source-resolution union for Apply/export;
-            // the low-resolution union is only a future refinement seed.
-            auto semantic_preview = combined.gt(0).to(DataType::Float32);
-            auto selected = semantic_preview.mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
+        std::shared_ptr<const std::vector<std::byte>> encode_empty_mask(
+            EmptyMaskPngCache& cache, const int width, const int height) {
+            if (const auto it = cache.find({width, height}); it != cache.end())
+                return it->second;
+            const std::vector<uint8_t> zeros(size_t(width) * size_t(height), 0);
+            auto png = encode_mask(zeros, width, height);
+            cache.emplace(std::pair{width, height}, png);
+            return png;
+        }
+
+        std::shared_ptr<const std::vector<std::byte>> encode_semantic_prediction(
+            const core::nn::models::SemanticMaskPrediction& prediction, const int width, const int height,
+            const cudaStream_t stream, EmptyMaskPngCache& empty_cache) {
+            if (prediction.matched_objects == 0 || !prediction.mask.is_valid())
+                return encode_empty_mask(empty_cache, width, height);
+            auto selected = prediction.mask.mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
             LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-            auto png = encode_mask({selected.ptr<uint8_t>(), selected.numel()}, width, height);
-            if (cancelled())
-                return std::nullopt;
-            return SemanticMask{low_union.clamp(-32.f, 32.f), std::move(semantic_preview), std::move(png), quality};
+            return encode_mask({selected.ptr<uint8_t>(), selected.numel()}, width, height);
         }
     } // namespace
 
@@ -374,7 +294,7 @@ namespace lfs::vis::gui {
                             if (obsolete())
                                 break;
                             const auto& source = w.sequence->sources[index];
-                            if (fs::last_write_time(source.path) != frame.time || fs::file_size(source.path) != frame.bytes)
+                            if (probe_file_identity(source.path) != FileIdentity{frame.time, frame.bytes})
                                 throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                             auto png = frame.png;
                             if (w.input.exclude) {
@@ -386,20 +306,27 @@ namespace lfs::vis::gui {
                                 png = encode_mask({pixels, count}, source.width, source.height);
                             }
                             const auto path = preprocessing::video_mask_path(w.sequence->output, source.path.filename());
-                            const bool existed = fs::exists(path);
-                            const auto old_time = existed ? fs::last_write_time(path) : std::filesystem::file_time_type{};
-                            const auto old_bytes = existed ? fs::file_size(path) : 0;
-                            fs::create_directories(path.parent_path());
+                            std::error_code output_ec;
+                            const bool existed = fs::exists(path, output_ec);
+                            if (output_ec)
+                                throw std::runtime_error(LOC("image_preview.sam_output_changed"));
+                            const auto existing_output = existed ? try_probe_file_identity(path) : std::nullopt;
+                            if (existed && !existing_output)
+                                throw std::runtime_error(LOC("image_preview.sam_output_changed"));
+                            fs::create_directories(path.parent_path(), output_ec);
+                            if (output_ec)
+                                throw std::runtime_error(std::string(LOC("image_preview.sam_write_failed")) + ": " + output_ec.message());
                             io::ScopedAtomicOutputFile output(path);
                             std::ofstream file(lfs::core::native_fs::native_path(output.temp_path()), std::ios::binary | std::ios::trunc);
                             file.write(reinterpret_cast<const char*>(png->data()), std::streamsize(png->size()));
                             file.close();
                             if (!file)
                                 throw std::runtime_error(LOC("image_preview.sam_write_failed"));
-                            if (fs::last_write_time(source.path) != frame.time || fs::file_size(source.path) != frame.bytes)
+                            if (probe_file_identity(source.path) != FileIdentity{frame.time, frame.bytes})
                                 throw std::runtime_error(LOC("image_preview.sam_source_changed"));
-                            if (fs::exists(path) != existed ||
-                                (existed && (fs::last_write_time(path) != old_time || fs::file_size(path) != old_bytes)))
+                            const bool still_exists = fs::exists(path, output_ec);
+                            if (output_ec || still_exists != existed ||
+                                (existed && try_probe_file_identity(path) != existing_output))
                                 throw std::runtime_error(LOC("image_preview.sam_output_changed"));
                             {
                                 std::lock_guard lock(mutex);
@@ -430,8 +357,9 @@ namespace lfs::vis::gui {
                             stage("saved", 1.0f);
                         continue;
                     }
-                    const auto current_stamp = fs::last_write_time(w.input.image);
-                    const auto current_bytes = fs::file_size(w.input.image);
+                    const auto current_source = probe_file_identity(w.input.image);
+                    const auto current_stamp = current_source.time;
+                    const auto current_bytes = current_source.bytes;
                     const auto system_stamp = core::file_time_to_system_clock(current_stamp);
                     const auto mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(system_stamp.time_since_epoch()).count();
                     if (mtime_ns != w.input.mtime_ns || current_bytes != w.input.size_bytes)
@@ -439,14 +367,15 @@ namespace lfs::vis::gui {
                     if (!stream)
                         LFS_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
                     const core::CUDAStreamGuard guard(stream);
-                    SemanticBoxes detected;
+                    core::nn::models::SemanticDetections detected;
                     std::optional<core::nn::models::LlmDetText> semantic_text;
                     std::unique_ptr<io::PipelinedImageLoader> loader;
+                    EmptyMaskPngCache empty_png_cache;
                     size_t decode_request = 0;
                     const auto prepare_frame = [&](const std::filesystem::path& source_path,
                                                    std::filesystem::file_time_type source_time, uint64_t source_bytes,
-                                                   const core::ExtractedFrame* expected = nullptr) -> std::optional<SemanticBoxes> {
-                        SemanticBoxes frame_boxes;
+                                                   const core::ExtractedFrame* expected = nullptr) -> std::optional<core::nn::models::SemanticDetections> {
+                        core::nn::models::SemanticDetections frame_boxes;
                         if (model && model_key != w.input.weights) {
                             LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                             clear_previous();
@@ -487,8 +416,11 @@ namespace lfs::vis::gui {
                                 auto weights = w.input.weights;
                                 if (weights.empty()) {
                                     auto cached = preprocessing::ensure_sam2_weights(true, obsolete);
-                                    if (!cached)
+                                    if (!cached) {
+                                        if (obsolete())
+                                            return std::nullopt;
                                         throw std::runtime_error(std::string(cached.error().user_message()));
+                                    }
                                     prepared_weights = std::move(*cached);
                                 }
                                 if (obsolete())
@@ -518,8 +450,6 @@ namespace lfs::vis::gui {
                                 throw std::runtime_error(decoded.error);
                             core::waitForCUDAStream(stream, decoded.stream);
                             decoded.tensor.set_stream(stream);
-                            if (encode_image)
-                                image.clear(); // Detection/cancellation must not leave stale encoder identity.
                             if (w.input.semantic) {
                                 const auto& semantic = *w.input.semantic;
                                 if (decoded.tensor.ndim() != 3 || decoded.tensor.size(0) != 3 ||
@@ -529,9 +459,16 @@ namespace lfs::vis::gui {
                                     stage("loading", 0.35f);
                                     preparation_failure = true;
                                     auto prepared = semantic.prepare_weights(obsolete);
-                                    if (!prepared)
+                                    if (!prepared) {
+                                        if (obsolete()) {
+                                            preparation_failure = false;
+                                            return std::nullopt;
+                                        }
                                         throw lfs::Exception(prepared.error());
+                                    }
                                     preparation_failure = false;
+                                    if (obsolete())
+                                        return std::nullopt;
                                     model_failure = true;
                                     LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                                     const FrameDrain transfer_drain{stream};
@@ -539,10 +476,11 @@ namespace lfs::vis::gui {
                                     if (!loaded)
                                         throw lfs::Exception(loaded.error());
                                     detector.emplace(std::move(*loaded));
+                                    model_failure = false;
                                 }
-                                model_failure = true;
                                 if (obsolete())
                                     return std::nullopt;
+                                model_failure = true;
                                 if (!semantic_text) {
                                     auto text = detector->encode(semantic.descriptions);
                                     if (!text)
@@ -550,12 +488,20 @@ namespace lfs::vis::gui {
                                     semantic_text = std::move(*text);
                                 }
                                 stage("predicting", 0.5f);
-                                frame_boxes = find_semantic_boxes(*detector, decoded.tensor.unsqueeze(0), *semantic_text,
-                                                                  width, height, semantic.confidence, stream);
+                                core::nn::models::SemanticMaskOptions options;
+                                options.confidence = semantic.confidence;
+                                auto found = core::nn::models::detect_semantic_boxes(
+                                    *detector, decoded.tensor.unsqueeze(0), *semantic_text, width, height, stream, options);
+                                if (!found)
+                                    throw lfs::Exception(found.error());
+                                frame_boxes = std::move(*found);
                                 model_failure = false;
                             }
                             if (encode_image && (!w.input.semantic || !frame_boxes.boxes.empty())) {
+                                if (obsolete())
+                                    return std::nullopt;
                                 stage("encoding", w.input.semantic ? 0.6f : 0.3f);
+                                image.clear(); // Encoder overwrites cached embeddings below.
                                 model_failure = true;
                                 const auto encoded = model->set_image(decoded.tensor.unsqueeze(0));
                                 if (!encoded)
@@ -588,34 +534,30 @@ namespace lfs::vis::gui {
                             if (obsolete())
                                 break;
                             const auto& source = w.sequence->sources[index];
-                            const auto source_proof = [&] {
-                                std::error_code ec;
-                                const auto time = fs::last_write_time(source.path, ec);
-                                if (ec)
-                                    throw std::runtime_error(LOC("image_preview.sam_source_changed"));
-                                const auto bytes = fs::file_size(source.path, ec);
-                                if (ec)
-                                    throw std::runtime_error(LOC("image_preview.sam_source_changed"));
-                                return std::pair{time, bytes};
-                            };
-                            const auto [source_time, source_bytes] = source_proof();
-                            auto prepared = prepare_frame(source.path, source_time, source_bytes, &source);
+                            const auto source_identity = probe_file_identity(source.path);
+                            auto prepared = prepare_frame(source.path, source_identity.time, source_identity.bytes, &source);
                             if (!prepared)
                                 break;
                             model_failure = true;
-                            auto mask = segment_semantic_mask(*model, *prepared, source.width, source.height, stream, obsolete,
-                                                              [&](float fraction) { stage("predicting", 0.6f + 0.3f * fraction); });
-                            if (!mask)
-                                break;
+                            auto segmented = core::nn::models::segment_semantic_boxes(
+                                *model, *prepared, source.width, source.height, stream, obsolete,
+                                [&](float fraction) { stage("predicting", 0.6f + 0.3f * fraction); });
+                            if (!segmented)
+                                throw lfs::Exception(segmented.error());
                             model_failure = false;
-                            if (source_proof() != std::pair{source_time, source_bytes})
+                            if (!*segmented)
+                                break;
+                            auto png = encode_semantic_prediction(**segmented, source.width, source.height, stream, empty_png_cache);
+                            if (obsolete())
+                                break;
+                            if (probe_file_identity(source.path) != source_identity)
                                 throw std::runtime_error(LOC("image_preview.sam_source_changed"));
-                            retain(w, index, std::move(mask->png), source_time, source_bytes, mask->quality,
-                                   mask->quality >= core::nn::models::kSam2MinIou && !prepared->limited,
-                                   false, int(prepared->boxes.size()), prepared->limited);
+                            retain(w, index, std::move(png), source_identity.time, source_identity.bytes,
+                                   (*segmented)->quality,
+                                   (*segmented)->quality >= core::nn::models::kSam2MinIou && !(*segmented)->limited,
+                                   false, (*segmented)->matched_objects, (*segmented)->limited);
                         }
                         clear_previous();
-                        image.clear();
                         if (!obsolete())
                             stage("searched", 1.f);
                         continue;
@@ -654,7 +596,6 @@ namespace lfs::vis::gui {
                                            .to(DataType::Float32)
                                            .reshape({oh, ow, 1})
                                            .expand({oh, ow, 4});
-                        image.clear(); // Inspection does not install encoder features.
                         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                         std::lock_guard lock(mutex);
                         if (!release && result.request == w.id) {
@@ -696,17 +637,17 @@ namespace lfs::vis::gui {
                         }
                         const int effective_first = track.direction == preprocessing::VideoMaskDirection::Forward ? track.seed : track.first;
                         const int effective_last = track.direction == preprocessing::VideoMaskDirection::Reverse ? track.seed : track.last;
-                        std::vector<std::pair<std::filesystem::file_time_type, uint64_t>> proofs(size_t(effective_last - effective_first + 1));
+                        std::vector<FileIdentity> proofs(size_t(effective_last - effective_first + 1));
                         const auto proof = [&](size_t index) -> const auto& { return proofs[index - size_t(effective_first)]; };
                         for (int i = effective_first; i <= effective_last; ++i) {
                             if (obsolete())
                                 break;
                             const auto& frame = session->sources[size_t(i)];
-                            proofs[size_t(i - effective_first)] = {fs::last_write_time(frame.path), fs::file_size(frame.path)};
+                            proofs[size_t(i - effective_first)] = probe_file_identity(frame.path);
                         }
                         if (obsolete())
                             continue;
-                        if (proof(size_t(track.seed)) != std::pair{current_stamp, current_bytes})
+                        if (proof(size_t(track.seed)) != current_source)
                             throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                         std::map<int, std::shared_ptr<const std::vector<std::byte>>> anchors;
                         std::vector<std::pair<int, Sequence::Frame>> protected_frames;
@@ -723,8 +664,7 @@ namespace lfs::vis::gui {
                             }
                         }
                         for (const auto& [index, frame] : protected_frames) {
-                            const auto [time, frame_bytes] = proof(size_t(index));
-                            if (frame.time != time || frame.bytes != frame_bytes)
+                            if (FileIdentity{frame.time, frame.bytes} != proof(size_t(index)))
                                 throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                             anchors.emplace(index, frame.png);
                         }
@@ -787,10 +727,10 @@ namespace lfs::vis::gui {
                                 if (original == size_t(track.seed) || anchors.contains(int(original)) || obsolete())
                                     return;
                                 const auto& source = session->sources[original];
-                                if (fs::last_write_time(source.path) != proof(original).first || fs::file_size(source.path) != proof(original).second)
+                                if (try_probe_file_identity(source.path) != proof(original))
                                     throw lfs::Exception(lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition, .domain = lfs::ErrorDomain::Core, .user_message = LOC("image_preview.sam_source_changed"), .detection = LFS_SOURCE_SITE_CURRENT()}));
                                 retain(w, original, encode_mask({output.ptr<uint8_t>(), output.numel()}, source.width, source.height),
-                                       proof(original).first, proof(original).second, score, reliable);
+                                       proof(original).time, proof(original).bytes, score, reliable);
                             };
                             const auto tracked = preprocessing::mask_video_sequence(frames, {}, options, stream, &*model);
                             model->reset_video();
@@ -843,7 +783,7 @@ namespace lfs::vis::gui {
                         }
                         if (obsolete())
                             continue;
-                        if (fs::last_write_time(w.input.image) != current_stamp || fs::file_size(w.input.image) != current_bytes)
+                        if (probe_file_identity(w.input.image) != current_source)
                             throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                         std::vector<uint8_t> pixels(size_t(width) * height);
                         for (size_t p = 0; p < pixels.size(); ++p)
@@ -874,15 +814,27 @@ namespace lfs::vis::gui {
                     Tensor semantic_preview;
                     if (w.input.semantic) {
                         model_failure = true;
-                        auto segmented = segment_semantic_mask(*model, detected, width, height, stream, obsolete,
-                                                               [&](float fraction) { stage("predicting", 0.6f + 0.3f * fraction); });
+                        auto segmented = core::nn::models::segment_semantic_boxes(
+                            *model, detected, width, height, stream, obsolete,
+                            [&](float fraction) { stage("predicting", 0.6f + 0.3f * fraction); });
                         if (!segmented)
-                            continue;
-                        semantic_preview = std::move(segmented->preview);
-                        previous = std::move(segmented->low_res);
-                        previous_png = std::move(segmented->png);
-                        previous_scores = {segmented->quality};
+                            throw lfs::Exception(segmented.error());
                         model_failure = false;
+                        if (!*segmented)
+                            continue;
+                        auto& prediction = **segmented;
+                        if (prediction.matched_objects > 0) {
+                            previous_png = encode_semantic_prediction(
+                                prediction, width, height, stream, empty_png_cache);
+                            if (obsolete())
+                                continue;
+                            semantic_preview = std::move(prediction.mask);
+                            previous = std::move(prediction.low_res_logits);
+                        } else {
+                            previous = Tensor::full({1, 256, 256}, -10.f, Device::CUDA);
+                            previous_png = encode_empty_mask(empty_png_cache, width, height);
+                        }
+                        previous_scores = {prediction.quality};
                     } else {
                         std::vector<core::nn::models::Sam2PointPrompt> points;
                         for (const auto& point : w.input.points)
@@ -936,7 +888,7 @@ namespace lfs::vis::gui {
                                      .to(DataType::Float32);
                     if (obsolete())
                         continue;
-                    if (fs::last_write_time(w.input.image) != current_stamp || fs::file_size(w.input.image) != current_bytes)
+                    if (probe_file_identity(w.input.image) != current_source)
                         throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                     if (w.sequence) {
                         const auto found = std::ranges::find(w.sequence->sources, w.input.image, &core::ExtractedFrame::path);
@@ -975,23 +927,22 @@ namespace lfs::vis::gui {
                 } catch (const std::exception& error) {
                     if (stream)
                         LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask error drain");
-                    // An obsolete preparation is a normal cancellation, not a
-                    // failed model. Atomic staging has already unwound here.
-                    if (preparation_failure && obsolete())
-                        continue;
                     const auto* typed = dynamic_cast<const lfs::Exception*>(&error);
+                    const bool cuda_failure = typed && typed->error().domain() == lfs::ErrorDomain::CUDA;
                     if (w.input.tracking && model) {
                         model->reset_video();
                         image.clear();
                     }
-                    if (model_failure || (typed && typed->error().domain() == lfs::ErrorDomain::CUDA)) {
+                    if (model_failure || cuda_failure) {
                         clear_previous();
                         detector.reset();
                         model.reset();
                         image.clear();
                     }
-                    const bool semantic_failure = w.input.semantic &&
-                                                  (model_failure || (typed && typed->error().domain() == lfs::ErrorDomain::CUDA));
+                    // An obsolete preparation or non-fault cancellation is normal, not a failed request.
+                    if (obsolete() && !model_failure && !cuda_failure)
+                        continue;
+                    const bool semantic_failure = w.input.semantic && (model_failure || cuda_failure);
                     if (semantic_failure || preparation_failure)
                         LOG_ERROR("Semantic mask generation failed: {}", error.what());
                     std::lock_guard lock(mutex);

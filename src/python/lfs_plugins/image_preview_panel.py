@@ -2224,7 +2224,7 @@ class ImagePreviewPanel(Panel):
         previous = [(first + i, frame["revision"], False) for i, frame in enumerate(frames)
                     if frame.get("revision") and not frame["approved"] and frame.get("matched_objects") != 0]
         if not previous:
-            if any(frame.get("matched_objects") == 0 for frame in frames):
+            if any(frame.get("revision") and not frame["approved"] and frame.get("matched_objects") == 0 for frame in frames):
                 self._sam_sequence_error = lf.ui.tr("image_preview.sam_semantic_no_matches")
                 self._mark_dirty()
             return
@@ -2341,6 +2341,7 @@ class ImagePreviewPanel(Panel):
             if state.get("phase") in ("tracked", "searched", "error"):
                 self._sam_sequence_request = 0
                 self._sam_inspect_pending = state.get("phase") in ("tracked", "searched")
+                self._mark_dirty()
         elif self._sam_sequence_request and state.get("phase") == "idle":
             # Native retirement may clear the request before the next panel poll.
             self._sam_sequence_request = 0

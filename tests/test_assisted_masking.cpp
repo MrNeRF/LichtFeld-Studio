@@ -546,6 +546,18 @@ namespace {
         EXPECT_FALSE(jobs.anyRunning(JobType::AssistedMask));
     }
 
+    TEST(AssistedMasking, MissingSourceReportsLocalizedSourceChangedError) {
+        JobRegistry jobs;
+        AssistedMasking service(jobs, [] { return true; });
+        const auto id = service.submit(missing_source());
+        ASSERT_NE(id, 0u);
+        const auto state = wait_for_mask(service, id, "error", std::chrono::seconds(10));
+        ASSERT_EQ(state.phase, "error");
+        EXPECT_EQ(state.error, LOC("image_preview.sam_source_changed"));
+        service.shutdown();
+        EXPECT_FALSE(jobs.anyRunning(JobType::AssistedMask));
+    }
+
     TEST(AssistedMasking, ExtractionIdentityBoundsAndStaleRunsDoNotCrossSequences) {
         JobRegistry jobs;
         AssistedMasking service(jobs, [] { return true; });
