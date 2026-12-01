@@ -3402,6 +3402,8 @@ namespace lfs::vis::gui {
             std::vector<std::shared_ptr<const lfs::core::Camera>> cameras;
             std::vector<int> uids;
             std::vector<int> all_uid_list;
+            std::array<std::unordered_map<std::string, int>, 2> recent_temporal_uids;
+            std::unordered_map<std::string, int> displayed_thumbnail_by_view;
             std::vector<glm::mat4> models;
             std::vector<glm::vec3> positions;
             std::vector<CameraFrustumStyle> styles;
@@ -3796,11 +3798,13 @@ namespace lfs::vis::gui {
             thumbnail_cache.beginFrame();
             const std::uint64_t camera_list_generation = scene.cameraListGeneration();
             const std::uint64_t scene_render_generation = scene.renderGeneration();
-            const bool camera_data_changed =
-                cache.scene != &scene ||
-                cache.camera_list_generation != camera_list_generation ||
-                cache.scene_render_generation != scene_render_generation ||
-                cache.frustum_scale != settings.camera_frustum_scale;
+            const auto temporal_camera_frame = scene.temporalCameraFrame();
+            const bool dataset_changed = cache.scene != &scene ||
+                                         cache.camera_list_generation != camera_list_generation;
+            const bool temporal_frame_changed = cache.key.temporal_camera_frame != temporal_camera_frame;
+            const bool camera_data_changed = dataset_changed || temporal_frame_changed ||
+                                             cache.scene_render_generation != scene_render_generation ||
+                                             cache.frustum_scale != settings.camera_frustum_scale;
             auto& frustum_cache = cameraFrustumCache();
             const int hovered_camera_id = rendering_manager.getHoveredCameraId();
             const auto selection_generation = static_cast<std::uint64_t>(scene_manager.selectionState().generation());
@@ -3809,7 +3813,7 @@ namespace lfs::vis::gui {
                                       : nullptr;
             const std::uint64_t loss_generation = trainer ? trainer->cameraLossColorGeneration() : 0;
 
-            if (camera_data_changed) {
+            if (dataset_changed) {
                 const auto all_cameras_snapshot = scene.getAllCamerasCached();
                 const auto& all_cameras = *all_cameras_snapshot;
                 std::unordered_set<int> scene_camera_uids;
@@ -3819,6 +3823,14 @@ namespace lfs::vis::gui {
                         scene_camera_uids.insert(camera->uid());
                 }
 
+                thumbnail_cache.beginDataset(&scene, camera_list_generation);
+                thumbnail_cache.pruneTo(scene_camera_uids);
+                cache.displayed_thumbnail_by_view.clear();
+                for (auto& recent : cache.recent_temporal_uids)
+                    recent.clear();
+            }
+
+            if (camera_data_changed) {
                 const auto cameras_snapshot = scene.getVisibleCamerasCached();
                 const auto& cameras = *cameras_snapshot;
                 frustum_cache.begin(scene, scene_render_generation, settings.camera_frustum_scale);
@@ -3861,8 +3873,6 @@ namespace lfs::vis::gui {
                 cache.camera_list_generation = camera_list_generation;
                 cache.scene_render_generation = scene_render_generation;
                 cache.frustum_scale = settings.camera_frustum_scale;
-                thumbnail_cache.beginDataset(&scene, camera_list_generation);
-                thumbnail_cache.pruneTo(scene_camera_uids);
             }
 
             const bool priority_changed = camera_data_changed || !cache.valid ||
@@ -3905,6 +3915,38 @@ namespace lfs::vis::gui {
                 thumbnail_cache.resolvePlacements(cache.uids,
                                                   cache.thumbnail_indices,
                                                   cache.thumbnail_placements);
+                if (temporal_camera_frame) {
+                    for (size_t i = 0; i < cache.cameras.size(); ++i) {
+                        const auto& camera = cache.cameras[i];
+                        if (!camera || !camera->capture_seconds())
+                            continue;
+                        if (cache.thumbnail_indices[i] >= 0) {
+                            cache.displayed_thumbnail_by_view.insert_or_assign(camera->image_name(), camera->uid());
+                            continue;
+                        }
+                        // Keep sampling the last uploaded image of this view until
+                        // the current observation is available in the atlas.
+                        const auto use_ready_thumbnail = [&](const int uid) {
+                            if (const auto placement = thumbnail_cache.placement(uid)) {
+                                cache.thumbnail_placements[i] = *placement;
+                                cache.thumbnail_indices[i] = static_cast<int>(i);
+                                cache.displayed_thumbnail_by_view.insert_or_assign(camera->image_name(), uid);
+                                return true;
+                            }
+                            return false;
+                        };
+                        for (const auto& recent : cache.recent_temporal_uids) {
+                            const auto previous = recent.find(camera->image_name());
+                            if (previous != recent.end() && use_ready_thumbnail(previous->second))
+                                break;
+                        }
+                        if (cache.thumbnail_indices[i] < 0) {
+                            const auto previous = cache.displayed_thumbnail_by_view.find(camera->image_name());
+                            if (previous != cache.displayed_thumbnail_by_view.end())
+                                (void)use_ready_thumbnail(previous->second);
+                        }
+                    }
+                }
                 cache.thumbnail_atlas_generation = thumbnail_atlas_generation;
             }
 
@@ -3912,6 +3954,7 @@ namespace lfs::vis::gui {
                 .scene_identity = reinterpret_cast<std::uintptr_t>(&scene),
                 .camera_list_generation = camera_list_generation,
                 .scene_render_generation = scene_render_generation,
+                .temporal_camera_frame = temporal_camera_frame,
                 .view_projection_hash = 0,
                 .hovered_camera_id = hovered_camera_id,
                 .selected_set_generation = selection_generation,
@@ -4336,7 +4379,25 @@ namespace lfs::vis::gui {
                         }
                     }
                 }
-                thumbnail_cache.pruneTo(needed_uids);
+                auto retained_uids = needed_uids;
+                if (temporal_camera_frame) {
+                    for (const auto& [_, uid] : cache.displayed_thumbnail_by_view)
+                        retained_uids.insert(uid);
+                    for (const auto& recent : cache.recent_temporal_uids) {
+                        for (const auto& [_, uid] : recent)
+                            retained_uids.insert(uid);
+                    }
+                    if (temporal_frame_changed) {
+                        cache.recent_temporal_uids[1] = std::move(cache.recent_temporal_uids[0]);
+                        auto& current = cache.recent_temporal_uids[0];
+                        current.clear();
+                        for (const auto& camera : cache.cameras) {
+                            if (camera && camera->capture_seconds())
+                                current.emplace(camera->image_name(), camera->uid());
+                        }
+                    }
+                }
+                thumbnail_cache.pruneTo(retained_uids);
                 const std::vector<int> selected_uid_list(selected_uids.begin(), selected_uids.end());
                 const std::vector<int> needed_uid_list(needed_uids.begin(), needed_uids.end());
                 const auto thumbnail_order = cameraThumbnailRequestOrder(

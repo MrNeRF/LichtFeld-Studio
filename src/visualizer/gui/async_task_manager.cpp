@@ -2091,6 +2091,7 @@ namespace lfs::vis::gui {
             params.init_path = std::nullopt;
             params.resume_checkpoint = std::nullopt;
             params.dataset.output_path = output_path;
+            params.temporal_training = cmd.temporal_capture;
             if (!cmd.images_folder.empty())
                 params.dataset.images = cmd.images_folder;
             if (!cmd.init_path.empty())
@@ -3527,7 +3528,9 @@ namespace lfs::vis::gui {
                         .cancel_requested = [&stop_token]() { return stop_token.stop_requested(); }};
 
                     auto loader = lfs::io::Loader::create();
-                    auto result = loader->load(path, load_options);
+                    auto result = local_params.temporal_training
+                                      ? lfs::training::loadTemporalDatasetPreview(local_params, stop_token)
+                                      : loader->load(path, load_options);
                     if (result && std::holds_alternative<lfs::io::LoadedScene>(result->data) &&
                         !stop_token.stop_requested()) {
                         lfs::training::preloadInitMesh(local_params);
@@ -3658,6 +3661,10 @@ namespace lfs::vis::gui {
         if (result) {
             if (auto* data_loader = viewer_->getDataLoader())
                 data_loader->setParameters(params);
+            if (params.temporal_training) {
+                if (auto* gui = viewer_->getGuiManager())
+                    gui->panelLayout().setShowSequencer(true);
+            }
         }
 
         bool success_val;

@@ -76,6 +76,7 @@ TEST(FrustumOverlayInputKeyTest, RebuildsIffAKeyComponentChanged) {
     check([](auto& key) { ++key.scene_identity; });
     check([](auto& key) { ++key.camera_list_generation; });
     check([](auto& key) { ++key.scene_render_generation; });
+    check([](auto& key) { key.temporal_camera_frame = 0.0; });
     check([](auto& key) { ++key.view_projection_hash; });
     check([](auto& key) { ++key.hovered_camera_id; });
     check([](auto& key) { ++key.selected_set_generation; });

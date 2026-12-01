@@ -775,7 +775,7 @@ namespace lfs::vis {
                 keyframe_elements_.pop_back();
             }
             if (el_hint_) {
-                if (controller_.hasPlySequence() || controller_.timeline().revealClip()) {
+                if (controller_.hasPlayableContent()) {
                     el_hint_->SetInnerRML("");
                 } else {
                     el_hint_->SetInnerRML(LOC(lichtfeld::Strings::Sequencer::EMPTY_HINT));

@@ -482,6 +482,13 @@ namespace lfs::core {
         return id;
     }
 
+    std::optional<std::string_view> Scene::cameraRemovalError(const NodeId id) const {
+        const auto* node = getNodeById(id);
+        if (node && node->camera && node->camera->capture_seconds())
+            return "Remove the camera group to remove its temporal observations.";
+        return std::nullopt;
+    }
+
     void Scene::removeNode(std::string name, const bool keep_children) {
         removeNodeById(getNodeIdByName(name), keep_children);
     }
@@ -1013,6 +1020,7 @@ namespace lfs::core {
             events::state::SceneReplacing{.scene = this}.emit();
         Transaction txn(*this);
         preserve_source_models_ = false;
+        setTemporalCameraFrame(std::nullopt);
 
         for (auto& node : nodes_) {
             if (node && node->model) {
@@ -2863,6 +2871,14 @@ namespace lfs::core {
         return *getVisibleCamerasCached();
     }
 
+    bool Scene::isCameraVisibleInViewport(const SceneNode& node) const {
+        if (node.type != NodeType::CAMERA || !node.camera)
+            return false;
+        const auto seconds = node.camera->capture_seconds();
+        return (!seconds || !temporal_camera_frame_ || seconds == temporal_camera_frame_) &&
+               isNodeEffectivelyVisible(node.id);
+    }
+
     std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>>
     Scene::getVisibleCamerasCached() const {
         const std::uint64_t render_generation = render_generation_.load(std::memory_order_acquire);
@@ -2876,8 +2892,7 @@ namespace lfs::core {
         auto cameras = std::make_shared<std::vector<std::shared_ptr<const lfs::core::Camera>>>();
         cameras->reserve(nodes_.size());
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera &&
-                isNodeEffectivelyVisible(node->id)) {
+            if (isCameraVisibleInViewport(*node)) {
                 cameras->push_back(node->camera);
             }
         }
@@ -2887,11 +2902,24 @@ namespace lfs::core {
         return cached_visible_cameras_;
     }
 
+    void Scene::setTemporalCameraFrame(const std::optional<double> seconds) {
+        std::lock_guard lock(camera_cache_mutex_);
+        if (temporal_camera_frame_ != seconds) {
+            temporal_camera_frame_ = seconds;
+            cached_visible_cameras_.reset();
+        }
+    }
+
+    std::optional<double> Scene::temporalCameraFrame() const {
+        std::lock_guard lock(camera_cache_mutex_);
+        return temporal_camera_frame_;
+    }
+
     std::vector<glm::mat4> Scene::getVisibleCameraSceneTransforms() const {
+        std::lock_guard lock(camera_cache_mutex_);
         std::vector<glm::mat4> result;
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera &&
-                isNodeEffectivelyVisible(node->id)) {
+            if (isCameraVisibleInViewport(*node)) {
                 result.push_back(getWorldTransform(node->id));
             }
         }
@@ -6712,9 +6740,9 @@ namespace lfs::core {
         return result;
     }
 
-    bool Scene::hasTrainingData() const {
+    bool Scene::hasTrainingData(bool include_temporal) const {
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera) {
+            if (node->type == NodeType::CAMERA && node->camera && (include_temporal || !node->camera->capture_seconds())) {
                 return true;
             }
         }
@@ -7196,9 +7224,19 @@ namespace lfs::core {
 
     void Scene::setCameraTrainingEnabled(const NodeId id, const bool enabled) {
         auto* node = getNodeById(id);
-        if (node && node->isExternalPreview())
+        if (!node || node->type != NodeType::CAMERA || node->isExternalPreview())
             return;
-        if (node && node->type == NodeType::CAMERA && node->training_enabled != enabled) {
+        if (node->camera && node->camera->capture_seconds()) {
+            if (const auto* group = getNodeById(node->parent_id); group && group->type == NodeType::CAMERA_GROUP &&
+                                                                  getNodeById(group->parent_id) && getNodeById(group->parent_id)->type == NodeType::DATASET) {
+                std::unordered_set<NodeId> selected;
+                if (enabled)
+                    selected.insert(group->children.begin(), group->children.end());
+                (void)setCameraGroupTrainingSelection(group->id, selected);
+                return;
+            }
+        }
+        if (node->training_enabled != enabled) {
             node->training_enabled = enabled;
             if (!restore_staging_)
                 pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);

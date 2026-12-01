@@ -62,11 +62,11 @@ namespace lfs::vis {
     } // namespace
 
     bool SequencerController::hasPlayableContent() const {
-        return hasTimelineCameraContent(timeline_) || timeline_.revealClip().has_value() || hasPlySequence();
+        return hasTimelineCameraContent(timeline_) || timeline_.revealClip().has_value() || hasPlySequence() || temporal_capture_active_;
     }
 
     float SequencerController::playbackStartTime() const {
-        return (hasPlySequence() || timeline_.hasAnimationClip() || timeline_.revealClip()) ? 0.0f : timeline_.startTime();
+        return (hasPlySequence() || temporal_capture_active_ || timeline_.hasAnimationClip() || timeline_.revealClip()) ? 0.0f : timeline_.startTime();
     }
 
     SequencerController::~SequencerController() { setShaderService(nullptr); }

@@ -2267,6 +2267,46 @@ namespace lfs::python {
         EXPECT_EQ(non_camera_group_counts.total, 0u);
     }
 
+    TEST_F(SceneValidityTest, TemporalViewTrainingSelectionAndViewportTimeAreIndependent) {
+        core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto left = scene.addCameraGroup("Left", dataset, 2);
+        const auto right = scene.addCameraGroup("Right", dataset, 2);
+        const auto add_observation = [&](const auto group, const char* name, const double seconds) {
+            auto camera = make_test_camera();
+            camera->set_capture_seconds(seconds);
+            return scene.addCamera(name, group, std::move(camera));
+        };
+        const auto left_first = add_observation(left, "Left 1", 1.0);
+        add_observation(left, "Left 2", 2.0);
+        add_observation(right, "Right 1", 1.0);
+        add_observation(right, "Right 2", 2.0);
+
+        scene.setCameraTrainingEnabled(left_first, false);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 0u);
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_EQ(scene.getActiveCameras().size(), 2u);
+        EXPECT_TRUE(scene.hasTrainingData());
+        EXPECT_FALSE(scene.hasTrainingData(false));
+
+        scene.setTemporalCameraFrame(1.0);
+        const auto first = scene.getVisibleCamerasCached();
+        ASSERT_EQ(first->size(), 2u);
+        EXPECT_EQ(first->front()->capture_seconds(), 1.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), first->size());
+
+        scene.setNodeVisibility(left, false);
+        scene.setTemporalCameraFrame(2.0);
+        const auto second = scene.getVisibleCamerasCached();
+        ASSERT_EQ(second->size(), 1u);
+        EXPECT_EQ(second->front()->capture_seconds(), 2.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), second->size());
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        scene.setCameraTrainingEnabled(left_first, true);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 2u);
+    }
+
     TEST_F(SceneValidityTest, CameraTrainingToggleIdentifiesEffectiveChanges) {
         lfs::vis::SceneManager sm;
         auto& scene = sm.getScene();

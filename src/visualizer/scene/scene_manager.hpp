@@ -552,6 +552,7 @@ namespace lfs::vis {
         mutable std::uint64_t cached_render_selection_generation_ = 0;
         mutable std::uint64_t cached_render_gaussian_selection_generation_ = 0;
         mutable std::uint64_t cached_render_scene_generation_local_ = 0;
+        mutable std::optional<double> cached_render_temporal_camera_frame_;
         mutable const lfs::core::SplatData* cached_render_model_ = nullptr;
         mutable ContentType cached_render_content_type_ = ContentType::Empty;
         mutable bool cached_render_metadata_only_ = false;

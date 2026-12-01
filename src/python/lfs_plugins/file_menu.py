@@ -81,7 +81,8 @@ def _resolve_slam_capture(path: str) -> str:
 def _open_dataset_import_checked(path: str) -> None:
     from .import_panels import open_new_project_panel
 
-    if lf.is_dataset_path(path):
+    # The import panel validates temporal manifests on its existing worker.
+    if lf._has_temporal_capture_manifest(path) or lf.is_dataset_path(path):
         if not open_new_project_panel(path):
             raise RuntimeError("dataset import dialog is unavailable")
         return

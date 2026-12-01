@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "与 OpenXR 运行时的连接已丢失。请重启 LichtFeld Studio 以重新连接。",
   "vr.status_unavailable": "VR 不可用：{}",
   "vr.enter_blocked": "无法进入 VR。需要处于编辑模式的高斯场景，且没有正在进行的训练、模态工具或导出。",
+  "scene.remove_temporal_camera_group": "请删除相机组以移除其时序观测数据。",
   "vr.enter_failed": "无法进入 VR。{}",
   "vr.stopped": "VR 已停止。{}",
   "preferences.gamepad_controls": "设备与控制",
@@ -1780,6 +1781,9 @@
     "load_without_saving": "不保存并加载"
   },
   "new_project": {
+    "browse_sequence": "序列…",
+    "temporal_dataset": "时序数据集",
+    "temporal_summary": "{frames} 个时间点 · {seconds} 秒",
     "title": "新建项目",
     "name": "项目名称",
     "source": "来源",

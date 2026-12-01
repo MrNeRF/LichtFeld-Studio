@@ -123,6 +123,8 @@ namespace lfs::vis {
                                         sequencer::KeyframeId id, float duration_before);
             bool updateKeyframeFromView(sequencer::KeyframeId id, const sequencer::CameraState& view_state);
             void applyPlySequenceFrame();
+            void synchronizeTemporalCapturePreview();
+            void applyTemporalCaptureFrame();
             [[nodiscard]] std::optional<size_t> requestedPlySequenceFrame() const {
                 return export_ply_frame_ ? export_ply_frame_ : controller_.currentPlySequenceFrameIndex();
             }
@@ -153,6 +155,7 @@ namespace lfs::vis {
             void renderKeyframeEditOverlay(const ViewportLayout& viewport);
             void initPipPreview();
             void renderKeyframePreview(const UIContext& ctx);
+            [[nodiscard]] bool wantsKeyframePreview() const;
             [[nodiscard]] glm::vec2 pipPreviewPosition(const ViewportLayout& viewport,
                                                        float scaled_width, float scaled_height) const;
             void syncPipPreviewWindow(const ViewportLayout& viewport);
@@ -197,6 +200,9 @@ namespace lfs::vis {
             lfs::vis::PanelInputState panel_input_{};
             std::chrono::steady_clock::time_point last_panel_frame_time_ = std::chrono::steady_clock::now();
             std::optional<std::chrono::steady_clock::time_point> last_playback_tick_time_;
+            std::optional<std::uint64_t> temporal_camera_generation_;
+            std::vector<double> temporal_frame_seconds_;
+            int last_temporal_camera_ = -1;
             float last_panel_delta_time_ = 0.0f;
             float panel_elapsed_time_ = 0.0f;
             bool playback_ticked_before_scene_ = false;

@@ -191,6 +191,41 @@ def _run_scheduled(state, timeout=2.0):
     raise AssertionError("worker did not schedule a UI callback")
 
 
+def test_temporal_source_dispatches_the_manifest_to_the_temporal_importer(new_project_module, tmp_path):
+    module, state = new_project_module
+    manifest = tmp_path / "sequence.json"
+    manifest.write_text("{}", encoding="utf-8")
+    state.lf._probe_temporal_capture = lambda path: (
+        {"manifest": str(manifest), "frame_count": 24, "first_seconds": 0.5, "last_seconds": 2.5}
+        if Path(path) == manifest
+        else None
+    )
+    state.lf.ui.tr = lambda key: (
+        "{frames} time samples · {seconds} s" if key == "new_project.temporal_summary" else key
+    )
+    panel = _panel(module)
+    panel._name = "capture"
+    state.lf.ui.open_json_file_dialog = lambda: str(manifest)
+    panel._on_browse_sequence()
+    _run_scheduled(state)
+
+    assert panel._source_path == str(manifest)
+    assert panel._source_kind == "temporal"
+    assert panel._temporal_summary() == "24 time samples · 2.000 s"
+    assert panel._can_create()
+    panel._on_do_create()
+    assert [call[0] for call in state.calls] == ["create", "load"]
+    assert state.calls[-1][2]["path"] == str(manifest)
+    assert state.calls[-1][2]["temporal_capture"]
+
+    panel._apply_source_path(str(state.dataset))
+    panel._start_source_probe()
+    _run_scheduled(state)
+    assert panel._source_kind == "dataset"
+    assert panel._temporal_summary() == ""
+    assert panel._can_create()
+
+
 def _register_lazy_panel(state, name):
     panels = import_module("lfs_plugins.panels")
     panels._register_lazy_panel(state.lf, name)

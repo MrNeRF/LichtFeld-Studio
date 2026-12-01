@@ -938,6 +938,8 @@ namespace lfs::python {
             }
             return;
         }
+        if (const auto error = scene_->cameraRemovalError(scene_->getNodeIdByName(name)))
+            throw std::runtime_error(std::string(*error));
         scene_->removeNode(name, keep_children);
     }
 

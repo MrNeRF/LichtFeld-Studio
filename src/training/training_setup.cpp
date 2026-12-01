@@ -1196,6 +1196,47 @@ namespace lfs::training {
         return camera;
     }
 
+    lfs::io::Result<lfs::io::LoadResult> loadTemporalDatasetPreview(
+        const lfs::core::param::TrainingParameters& params, const std::stop_token stop) {
+        const auto& path = params.dataset.data_path;
+        const auto invalid = [&path](const lfs::Error& error) {
+            return lfs::io::make_error(lfs::io::ErrorCode::INVALID_DATASET,
+                                       lfs::format_for_developer(error), path);
+        };
+        const auto frames = read_temporal_capture(path, path.parent_path());
+        if (!frames)
+            return invalid(frames.error());
+        auto captures = loadTemporalCapture(params, *frames, stop, false);
+        if (!captures) {
+            if (stop.stop_requested())
+                return lfs::io::make_error(lfs::io::ErrorCode::CANCELLED, "Temporal preview load cancelled", path);
+            return invalid(captures.error());
+        }
+
+        lfs::io::LoadedScene dataset;
+        bool images_have_alpha = false;
+        int uid = 0;
+        for (auto& frame : *captures) {
+            if (stop.stop_requested())
+                return lfs::io::make_error(lfs::io::ErrorCode::CANCELLED, "Temporal preview load cancelled", path);
+            images_have_alpha |= frame.images_have_alpha;
+            std::set<std::string> frame_views;
+            for (auto& camera : frame.capture.cameras) {
+                if (!camera || uid == std::numeric_limits<int>::max() ||
+                    !frame_views.insert(camera->image_name()).second)
+                    return lfs::io::make_error(lfs::io::ErrorCode::INVALID_DATASET,
+                                               "A temporal frame has invalid or duplicate views", path);
+                dataset.cameras.push_back(makeTemporalTrainingCamera(std::move(*camera), uid++, frame.seconds));
+            }
+        }
+        return lfs::io::LoadResult{
+            .data = std::move(dataset),
+            .scene_center = core::Tensor::zeros({3}, core::Device::CPU),
+            .images_have_alpha = images_have_alpha,
+            .loader_used = "Temporal capture",
+        };
+    }
+
     std::expected<TemporalTrainingInput, lfs::Error> prepareTemporalTrainingInput(
         const core::param::TrainingParameters& params,
         std::vector<TemporalTrainingFrame>&& captures,

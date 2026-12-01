@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Your OpenXR runtime was lost. Restart LichtFeld Studio to reconnect.",
   "vr.status_unavailable": "VR unavailable: {}",
   "vr.enter_blocked": "Could not enter VR. It needs a Gaussian scene in edit mode, with no training, modal tool or export running.",
+  "scene.remove_temporal_camera_group": "Remove the camera group to remove its temporal observations.",
   "vr.enter_failed": "Could not enter VR. {}",
   "vr.stopped": "VR stopped. {}",
   "preferences.gamepad_controls": "Device and controls",
@@ -1791,6 +1792,9 @@
     "load_without_saving": "Load without saving"
   },
   "new_project": {
+    "browse_sequence": "Sequence…",
+    "temporal_dataset": "Temporal dataset",
+    "temporal_summary": "{frames} time samples · {seconds} s",
     "title": "New Project",
     "name": "Project name",
     "source": "Source",

@@ -149,6 +149,9 @@ namespace lfs::training {
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
         const lfs::core::param::TrainingParameters& params);
 
+    [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTemporalDatasetPreview(
+        const lfs::core::param::TrainingParameters& params, std::stop_token stop = {});
+
     // Keep each camera in the shared capture world and retain its observation time.
     [[nodiscard]] std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalTrainingCapture(
         const lfs::core::param::TrainingParameters& params,

@@ -85,11 +85,13 @@
 
 #include "config.h"
 #include "core/checkpoint_format.hpp"
+#include "core/file_extensions.hpp"
 #include "git_version.h"
 #include "input/input_controller.hpp"
 #include "python/runner.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "theme/theme.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/strategies/istrategy.hpp"
 #include "training/trainer.hpp"
@@ -2088,7 +2090,7 @@ NB_MODULE(lichtfeld, m) {
            bool stop_training,
            bool discard_changes,
            bool replace,
-           const std::string& images_folder) {
+           const std::string& images_folder, bool temporal_capture) {
             nb::gil_scoped_release release;
             lfs::core::events::cmd::LoadFile command{
                 .path = python_utf8_path(path),
@@ -2102,7 +2104,8 @@ NB_MODULE(lichtfeld, m) {
                 .stop_training = stop_training,
                 .discard_changes = discard_changes,
                 .replace = replace,
-                .images_folder = images_folder};
+                .images_folder = images_folder,
+                .temporal_capture = temporal_capture};
             emit_project_cmd_marshaled(
                 "python.load_file",
                 [command = std::move(command)] { command.emit(); });
@@ -2116,7 +2119,7 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("stop_training") = false,
         nb::arg("discard_changes") = false,
         nb::arg("replace") = false,
-        nb::arg("images_folder") = "",
+        nb::arg("images_folder") = "", nb::arg("temporal_capture") = false,
         "Load a file (PLY, checkpoint) or dataset into the scene.");
 
     m.def(
@@ -4324,6 +4327,45 @@ Example:
         },
         nb::arg("path"), nb::arg("images_path") = nb::none(),
         "Detect dataset information from a directory path; images_path replaces the detected images folder");
+    m.def(
+        "_probe_temporal_capture",
+        [](const std::string& path) -> std::optional<nb::dict> {
+            using Capture = lfs::Result<std::vector<lfs::training::TemporalCaptureFrame>>;
+            auto manifest = python_utf8_path(path);
+            const auto frames = [&]() -> std::optional<Capture> {
+                nb::gil_scoped_release release;
+                if (lfs::io::safe_is_directory(manifest)) {
+                    auto source = lfs::training::temporal_capture_manifest_in_directory(manifest);
+                    if (!source)
+                        return std::nullopt;
+                    manifest = std::move(*source);
+                } else if (!lfs::core::has_extension(manifest, ".json") ||
+                           !lfs::io::safe_is_regular_file(manifest)) {
+                    return std::nullopt;
+                }
+                return lfs::training::read_temporal_capture(manifest, manifest.parent_path());
+            }();
+            if (!frames || !*frames)
+                return std::nullopt;
+
+            nb::dict summary;
+            summary["manifest"] = lfs::core::path_to_utf8(manifest);
+            summary["frame_count"] = (*frames)->size();
+            summary["first_seconds"] = (*frames)->front().seconds;
+            summary["last_seconds"] = (*frames)->back().seconds;
+            return summary;
+        },
+        nb::arg("path"));
+
+    m.def(
+        "_has_temporal_capture_manifest",
+        [](const std::string& path) {
+            const auto directory = python_utf8_path(path);
+            nb::gil_scoped_release release;
+            return lfs::training::temporal_capture_manifest_in_directory(directory).has_value();
+        },
+        nb::arg("path"));
+
     m.def(
         "is_dataset_path",
         [](const std::string& path) {

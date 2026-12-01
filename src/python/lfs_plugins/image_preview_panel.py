@@ -3038,13 +3038,24 @@ def open_camera_preview_by_uid(cam_uid: int):
     scene = lf.get_scene()
     if not scene:
         return
-    refresh_scene_sidecars(scene)
+    refreshed = refresh_scene_sidecars(scene)
+    panel = lf.ui.get_panel_object("lfs.image_preview")
+    if not refreshed and panel and lf.ui.is_panel_enabled("lfs.image_preview"):
+        identity = panel._camera_nodes.get(cam_uid)
+        if identity and cam_uid in panel._camera_uids:
+            bound = scene.get_node_by_id(identity[0])
+            if bound and bound.uuid == identity[1] and bound.camera_uid == cam_uid:
+                index = panel._camera_uids.index(cam_uid)
+                mask_path = Path(bound.mask_path) if bound.mask_path else None
+                if (bound.image_path and Path(bound.image_path) == panel._image_paths[index]
+                        and mask_path == panel._mask_paths[index]):
+                    if index != panel._current_index:
+                        panel._go_to_image(index)
+                    return
+
     nodes = scene.get_nodes()
-    target = None
-    for node in nodes:
-        if node.type == lf.scene.NodeType.CAMERA and node.camera_uid == cam_uid:
-            target = node
-            break
+    target = next((node for node in nodes
+                   if node.type == lf.scene.NodeType.CAMERA and node.camera_uid == cam_uid), None)
     if not target or not target.image_path:
         return
 
