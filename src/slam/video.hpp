@@ -1,0 +1,230 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+#include <chrono>
+#include <core/tensor.hpp>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <glm/gtc/quaternion.hpp>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string_view>
+
+namespace lfs::slam {
+    enum class VideoDecoder : uint8_t {
+        Auto,
+        Software,
+        NVDEC,
+        CPU = Software, // Source-compatible spelling for callers that prefer it.
+    };
+
+    // SoftwareDefault is the compatibility recipe: swscale's default YUV
+    // matrix (BT.601) and centred 4:2:0 chroma siting, even when the stream
+    // declares BT.709 or LEFT.  BT.601 / BT.709 are explicit conversion
+    // modes: they keep that matrix and respect frame chroma location, with
+    // codec fallback.  Hardware must not silently replace SoftwareDefault
+    // just because metadata disagrees with the historical CPU result.
+    enum class VideoColorMatrix : uint8_t {
+        SoftwareDefault,
+        BT601,
+        BT709,
+    };
+
+    struct VideoMetadataPacket {
+        std::string_view bytes; // valid only for the synchronous callback call
+        int container_stream_index = -1;
+        int64_t pts = std::numeric_limits<int64_t>::min();
+        int64_t dts = std::numeric_limits<int64_t>::min();
+        int64_t start_pts = std::numeric_limits<int64_t>::min(); // Metadata stream time base.
+        int64_t selected_video_start_pts = std::numeric_limits<int64_t>::min();
+        int32_t time_base_num = 0;
+        int32_t time_base_den = 1;
+        int32_t selected_video_time_base_num = 0;
+        int32_t selected_video_time_base_den = 1;
+    };
+
+    struct VideoOptions {
+        VideoDecoder decoder = VideoDecoder::Auto;
+        VideoColorMatrix color_matrix = VideoColorMatrix::SoftwareDefault;
+        bool allow_cpu_fallback = true;
+        bool retain_cpu_preview = true;
+        int preview_max_width = 640;
+        // Synthetic frame rate used when opening an image-sequence directory.
+        double sequence_fps = 30.0;
+        // When enabled, packets are withheld until their source timestamp is
+        // due.  A zero epoch means immediate replay (useful for diagnostics).
+        bool causal_replay = false;
+        std::chrono::steady_clock::time_point source_epoch{};
+        // An unset selector preserves FFmpeg's best-stream selection. An
+        // explicit index is strict and never falls back to another stream.
+        std::optional<int> video_stream_index{};
+        // An unset selector uses the sole DJI ``djmd`` stream. Multiple such
+        // streams are ambiguous and disable attitude ingestion until one is
+        // selected explicitly.
+        std::optional<int> attitude_stream_index{};
+        std::function<void(const VideoMetadataPacket&)> metadata_callback{};
+    };
+
+    struct VideoDiagnostics {
+        bool hardware_requested = false;
+        bool hardware_active = false;
+        bool cpu_fallback = false;
+        bool source_is_p010 = false;
+        bool source_full_range = false;
+        // Declared colour metadata uses FFmpeg enumerators (libavutil/pixfmt.h).
+        // AVColorSpace: 0 = RGB/GBR, 2 = unspecified. av_color_space_name(2) is
+        // "unknown". AVColorPrimaries/Transfer: 0 = reserved, 2 = unspecified
+        // ("unknown"). AVColorRange: 0 = unspecified ("unknown"); 1 = MPEG/tv;
+        // 2 = JPEG/pc. AVChromaLocation: 0 = unspecified ("unspecified").
+        // Frame values take precedence; codec values are the fallback.
+        int declared_color_space = 2;     // AVCOL_SPC_UNSPECIFIED
+        int declared_color_primaries = 2; // AVCOL_PRI_UNSPECIFIED
+        int declared_color_trc = 2;       // AVCOL_TRC_UNSPECIFIED
+        int declared_color_range = 0;     // AVCOL_RANGE_UNSPECIFIED
+        int declared_chroma_location = 0; // AVCHROMA_LOC_UNSPECIFIED
+        int codec_color_space = 2;
+        int codec_color_range = 0;
+        int codec_chroma_location = 0;
+        int frame_color_space = 2;
+        int frame_color_range = 0;
+        int frame_chroma_location = 0;
+        // selected_color_matrix: 1 = BT.601, 2 = BT.709.
+        int selected_color_matrix = 1;
+        int selected_chroma_location = 2; // FFmpeg CENTER; legacy default.
+        bool chroma_location_from_frame = false;
+        bool chroma_location_unspecified = false;
+        bool chroma_location_legacy_forced = false;
+        const char* declared_color_space_name = "unknown";
+        const char* declared_color_primaries_name = "unknown";
+        const char* declared_color_trc_name = "unknown";
+        const char* declared_color_range_name = "unknown";
+        const char* declared_chroma_location_name = "unspecified";
+        const char* selected_color_matrix_name = "bt601";
+        // Conversion range actually applied: "full"/"limited" for NVDEC and
+        // explicit software matrix modes.  SoftwareDefault CPU conversion
+        // leaves swscale's built-in defaults and reports "swscale_default".
+        const char* selected_color_range_name = "unspecified";
+        const char* selected_chroma_location_name = "center";
+        uint64_t decoded_frames = 0;
+        uint64_t converted_frames = 0;
+        uint64_t hardware_frames = 0;
+        uint64_t cpu_frames = 0;
+        uint64_t preview_frames = 0;
+        double decode_seconds = 0.0;
+        double convert_seconds = 0.0;
+        double preview_seconds = 0.0;
+        uint64_t causal_packets_seen = 0;
+        uint64_t causal_packets_with_pts = 0;
+        uint64_t causal_future_pts_packets = 0;
+        uint64_t causal_early_accesses = 0;
+        int64_t causal_max_early_access_ns = 0;
+        int64_t causal_max_future_pts_ns = 0;
+        double causal_wait_seconds = 0.0;
+        uint64_t metadata_packets = 0;
+        uint64_t metadata_samples = 0;
+        uint64_t metadata_future_batch_packets = 0;
+        bool metadata_future_batch_unverified = false;
+        // avformat_find_stream_info may inspect packets before the caller can
+        // establish an epoch; no decoded pixels are exposed during that probe.
+        bool causal_stream_probe_uncontrolled = false;
+        int video_stream_index = -1;
+        bool video_stream_explicit = false;
+        int attitude_stream_index = -1;
+        bool attitude_stream_explicit = false;
+        uint64_t attitude_stream_candidates = 0;
+        bool attitude_stream_ambiguous = false;
+        uint64_t metadata_callback_packets = 0;
+        double metadata_callback_wait_seconds = 0.0;
+        bool metadata_callback_timing_missing = false;
+        int32_t video_time_base_num = 0;
+        int32_t video_time_base_den = 1;
+        int64_t video_start_pts = std::numeric_limits<int64_t>::min();
+        double video_start_offset = 0.0;
+    };
+
+    struct VideoFrame {
+        core::Tensor rgb;
+        // Optional immutable CPU uint8 [H, W] binary validity mask (255 = valid, 0 = masked out).
+        core::Tensor mask;
+        // Original on-disk paths when decoded from an image sequence directory.
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
+        // A small pageable CPU image for preview/thumbnail consumers.  On a
+        // hardware frame rgb remains CUDA-resident and only this image is
+        // read back.
+        core::Tensor preview_rgb;
+        double timestamp = 0;
+        // Raw timing from the selected video stream. ``timestamp`` remains
+        // the normalized tracking clock; these fields preserve the source
+        // clock and per-stream offset for later multi-camera pairing.
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int64_t source_best_effort_pts = std::numeric_limits<int64_t>::min();
+        int64_t source_dts = std::numeric_limits<int64_t>::min();
+        int32_t source_time_base_num = 0;
+        int32_t source_time_base_den = 1;
+        int64_t source_start_pts = std::numeric_limits<int64_t>::min();
+        double source_start_offset = 0.0;
+        std::optional<glm::dquat> orientation;
+        std::optional<glm::dvec3> gravity_down_optical;
+        std::optional<glm::dvec3> gps_position_enu;
+        bool attitude_is_gimbal = false;
+        size_t orientation_samples = 0;
+        bool hardware = false;
+        double decode_seconds = 0.0;
+        double convert_seconds = 0.0;
+        double preview_seconds = 0.0;
+        VideoDiagnostics counters{};
+    };
+    void setVideoWorkerAffinity(bool enabled);
+    bool videoWorkerAffinityEnabled();
+    void pinVideoWorkerIfConfigured();
+    void pinTrackerThreadIfConfigured();
+    void applyTrackingExtractOptions(int feature_extract_width, int sift_octaves, int sift_filter_max_extrema,
+                                     bool sift_pipeline_overlap, bool tracker_cpu_affinity);
+
+    class Video {
+    public:
+        Video(const std::filesystem::path& path, int max_width, std::stop_token stop,
+              VideoOptions options = {});
+        ~Video();
+        bool next(VideoFrame& frame, double minimum_timestamp);
+        void seek(double timestamp); // Offline image sampling; resets attitude history.
+        int width() const;
+        int height() const;
+        int sourceWidth() const;
+        int sourceHeight() const;
+        double duration() const;
+        bool isImageSequence() const;
+        VideoDiagnostics diagnostics() const;
+
+        // These are intended for a live source schedule that becomes known
+        // after independent vocabulary startup.  They must be called while
+        // no next()/seek() operation is active (the session worker normally
+        // provides that serialization).
+        void setSourceEpoch(std::chrono::steady_clock::time_point epoch);
+        void shiftSourceEpoch(std::chrono::steady_clock::duration delta);
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    struct NativeFrameRequest {
+        uint64_t user_id = 0;
+        double timestamp = 0.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+    };
+
+    // Decode selected timestamps/PTS from a video at its exact native source resolution
+    // (zero downscaling) using hardware NVDEC when available.
+    void extractNativeVideoFrames(
+        const std::filesystem::path& source,
+        std::optional<int> video_stream_index,
+        VideoColorMatrix color_matrix,
+        std::vector<NativeFrameRequest> requests,
+        const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
+        std::stop_token stop = {});
+} // namespace lfs::slam

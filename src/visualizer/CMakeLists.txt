@@ -142,8 +142,10 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
 
         # Scene management
         scene/apriltag_calibration.cpp
+        scene/point_cloud_merge.cpp
         scene/scene_manager.cpp
         scene/selection_state.cpp
+        scene/slam_scene_publisher.cpp
         scene/viewer_splat_quantize.cpp
 
         # Input handling
@@ -257,6 +259,7 @@ target_link_libraries(lfs_visualizer
         lfs_video
         lfs_geometry
         lfs_io
+        lfs_slam
         lfs_rendering_tensor
         lfs_training
         lfs_python_runtime

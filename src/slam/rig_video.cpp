@@ -1,0 +1,392 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "rig_video.hpp"
+#include <core/native_fs.hpp>
+
+extern "C" {
+#include <libavutil/mathematics.h>
+}
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <stdexcept>
+#include <tbb/parallel_invoke.h>
+#include <tbb/task_arena.h>
+#include <utility>
+
+namespace lfs::slam {
+    namespace {
+        constexpr int64_t unknown_timestamp = std::numeric_limits<int64_t>::min();
+
+        int64_t checked_add(const int64_t a, const int64_t b) {
+            if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+                (b < 0 && a < std::numeric_limits<int64_t>::min() - b))
+                throw std::runtime_error("Rig video source clock overflows nanosecond range");
+            return a + b;
+        }
+
+        int64_t checked_difference(const int64_t a, const int64_t b) {
+            if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+                (b > 0 && a < std::numeric_limits<int64_t>::min() + b))
+                throw std::runtime_error("Rig video clock difference overflows nanosecond range");
+            return a - b;
+        }
+
+        int64_t to_nanoseconds(const int64_t pts, const int32_t numerator,
+                               const int32_t denominator) {
+            if (pts == unknown_timestamp || numerator <= 0 || denominator <= 0)
+                throw std::runtime_error("Rig video requires an original presentation timestamp and valid time base");
+            const auto result = av_rescale_q(pts, {numerator, denominator}, {1, 1000000000});
+            if (result == unknown_timestamp)
+                throw std::runtime_error("Rig video presentation timestamp is outside nanosecond range");
+            return result;
+        }
+
+        void validate_time(const double timestamp) {
+            if (!std::isfinite(timestamp) || timestamp < 0)
+                throw std::invalid_argument("Rig video timestamp must be finite and nonnegative");
+        }
+
+        RigMetadataFormat metadata_format(const RigVideoInput& input) {
+            if (input.metadata_format != RigMetadataFormat::Auto)
+                return input.metadata_format;
+            auto extension = input.path.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](unsigned char c) { return char(std::tolower(c)); });
+            if (extension == ".insv")
+                return RigMetadataFormat::Insv;
+            if (extension == ".osv")
+                return RigMetadataFormat::Osmo360;
+            return RigMetadataFormat::None;
+        }
+    } // namespace
+
+    struct RigVideo::Impl {
+        RigVideoOptions options;
+        std::stop_token stop;
+        std::array<std::unique_ptr<Video>, 2> videos;
+        RigVideoDiagnostics counters;
+        RigRecordingMetadata metadata;
+        std::array<int64_t, 2> stream_start_ns{};
+        std::array<std::optional<int64_t>, 2> previous_pts_ns;
+        std::chrono::steady_clock::time_point source_epoch{};
+        tbb::task_arena pair_decode_arena{2};
+
+        void ingest_metadata(const size_t camera, const VideoMetadataPacket& packet) {
+            const auto started = std::chrono::steady_clock::now();
+            auto it = std::find_if(metadata.osmo_streams.begin(), metadata.osmo_streams.end(),
+                                   [&](const auto& stream) {
+                                       return stream.input_camera_index == camera &&
+                                              stream.metadata_stream_index == packet.container_stream_index;
+                                   });
+            auto parsed = osmo::parse(packet.bytes, packet.container_stream_index,
+                                      it == metadata.osmo_streams.end() ? nullptr : &it->current_context);
+            if (it == metadata.osmo_streams.end()) {
+                RigOsmoStream stream;
+                stream.input_camera_index = camera;
+                stream.metadata_stream_index = packet.container_stream_index;
+                stream.first_packet = parsed;
+                metadata.osmo_streams.push_back(std::move(stream));
+                it = std::prev(metadata.osmo_streams.end());
+            }
+            it->current_context = parsed;
+            if (!parsed.dewarp_profiles.empty())
+                it->latest_calibration = parsed;
+            ++it->packets_seen;
+            it->history.push_back({packet.pts, packet.time_base_num, packet.time_base_den,
+                                   std::move(parsed)});
+            while (it->history.size() > options.metadata_history_limit) {
+                it->history.pop_front();
+                ++it->history_evictions;
+            }
+            it->parse_seconds += std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+        }
+
+        double camera_timestamp(const size_t camera, const double timestamp) const {
+            const auto offset = checked_difference(
+                counters.rig_time_origin_ns,
+                checked_add(stream_start_ns[camera], counters.source_to_rig_offsets_ns[camera]));
+            return std::max(0.0, timestamp + double(offset) * 1e-9);
+        }
+    };
+
+    RigVideo::RigVideo(RigVideoOptions options, const std::stop_token stop)
+        : impl_(std::make_unique<Impl>()) {
+        auto& d = *impl_;
+        d.options = std::move(options);
+        d.stop = stop;
+        if (stop.stop_requested())
+            throw std::runtime_error("Rig video opening cancelled");
+        if (d.options.maximum_pair_skew_ns < 0)
+            throw std::invalid_argument("Rig video pair tolerance cannot be negative");
+        if (d.options.processing_width_per_camera < 0)
+            throw std::invalid_argument("Rig video processing width cannot be negative");
+        if (d.options.metadata_history_limit == 0 || d.options.metadata_history_limit > 8192)
+            throw std::invalid_argument("Rig metadata history requires a bounded limit from 1 to 8192 packets per stream");
+        for (const auto& input : d.options.cameras) {
+            if (input.path.empty() || input.video_stream_index < 0)
+                throw std::invalid_argument("Each rig camera requires a video path and explicit stream index");
+        }
+        std::error_code ec;
+        d.counters.shared_container_clock = lfs::core::native_fs::equivalent(
+            d.options.cameras[0].path, d.options.cameras[1].path, ec);
+        if (ec)
+            throw std::runtime_error("Cannot inspect rig video input paths: " + ec.message());
+        if (d.counters.shared_container_clock &&
+            d.options.cameras[0].video_stream_index == d.options.cameras[1].video_stream_index)
+            throw std::invalid_argument("A rig requires two distinct video tracks, not two copies of the same track");
+        if (!d.counters.shared_container_clock &&
+            (!d.options.cameras[0].source_to_rig_offset_ns ||
+             !d.options.cameras[1].source_to_rig_offset_ns))
+            throw std::invalid_argument("Separate rig video files require explicit source-to-rig clock offsets");
+
+        std::array<int64_t, 2> starts_in_rig_clock{};
+        for (size_t i = 0; i < d.videos.size(); ++i) {
+            const auto& input = d.options.cameras[i];
+            d.metadata.formats[i] = metadata_format(input);
+            if (d.metadata.formats[i] == RigMetadataFormat::Insv) {
+                if (i == 1 && d.counters.shared_container_clock && d.metadata.insv[0])
+                    d.metadata.insv[i] = d.metadata.insv[0];
+                else
+                    d.metadata.insv[i] = std::make_shared<const InsvMetadata>(
+                        readInsvMetadata(input.path, {.stop = stop}));
+            }
+            auto decoding = d.options.decoding;
+            decoding.video_stream_index = input.video_stream_index;
+            decoding.attitude_stream_index = input.attitude_stream_index;
+            const bool metadata_owned_by_first_input = i == 1 && d.counters.shared_container_clock &&
+                                                       d.metadata.formats[0] == RigMetadataFormat::Osmo360;
+            if (d.metadata.formats[i] == RigMetadataFormat::Osmo360 && !metadata_owned_by_first_input) {
+                const auto user_callback = decoding.metadata_callback;
+                decoding.metadata_callback = [this, i, user_callback](const VideoMetadataPacket& packet) {
+                    impl_->ingest_metadata(i, packet);
+                    if (user_callback)
+                        user_callback(packet);
+                };
+            }
+            // Establish both stream starts before mapping the common epoch.
+            decoding.source_epoch = {};
+            d.videos[i] = std::make_unique<Video>(input.path,
+                                                  d.options.processing_width_per_camera, stop, decoding);
+            const auto video = d.videos[i]->diagnostics();
+            d.counters.source_to_rig_offsets_ns[i] = input.source_to_rig_offset_ns.value_or(0);
+            if (video.video_start_pts == unknown_timestamp) {
+                if (!d.options.rig_time_origin_ns)
+                    throw std::runtime_error("Rig video with unknown stream start requires an explicit clock origin");
+                // Video uses a zero normalization offset for an absent start.
+                // The caller's explicit common origin still binds raw PTS.
+                d.stream_start_ns[i] = 0;
+            } else {
+                d.stream_start_ns[i] = to_nanoseconds(video.video_start_pts,
+                                                      video.video_time_base_num, video.video_time_base_den);
+            }
+            starts_in_rig_clock[i] = checked_add(d.stream_start_ns[i],
+                                                 d.counters.source_to_rig_offsets_ns[i]);
+            d.counters.source_widths[i] = d.videos[i]->sourceWidth();
+            d.counters.source_heights[i] = d.videos[i]->sourceHeight();
+            d.counters.processing_widths[i] = d.videos[i]->width();
+            d.counters.processing_heights[i] = d.videos[i]->height();
+        }
+        d.counters.rig_time_origin_ns = d.options.rig_time_origin_ns.value_or(
+            std::min(starts_in_rig_clock[0], starts_in_rig_clock[1]));
+        if (d.options.decoding.source_epoch.time_since_epoch().count() != 0)
+            setSourceEpoch(d.options.decoding.source_epoch);
+    }
+
+    RigVideo::~RigVideo() = default;
+
+    bool RigVideo::next(RigVideoFrame& output, const double minimum_timestamp) {
+        output = {};
+        auto& d = *impl_;
+        validate_time(minimum_timestamp);
+        if (d.counters.failed)
+            throw std::runtime_error("Rig video pairing previously failed; reopen the input before continuing");
+        if (d.stop.stop_requested() || d.counters.finished)
+            return false;
+        if (d.options.decoding.causal_replay && d.source_epoch.time_since_epoch().count() == 0)
+            throw std::runtime_error("Set the common rig source epoch before causal decoding");
+        try {
+            RigVideoFrame candidate;
+            std::array<bool, 2> have_frame{};
+            if (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence()) {
+                std::array<std::exception_ptr, 2> decode_errors{};
+                const double t0 = d.camera_timestamp(0, minimum_timestamp);
+                const double t1 = d.camera_timestamp(1, minimum_timestamp);
+                d.pair_decode_arena.execute([&] {
+                    tbb::parallel_invoke(
+                        [&] {
+                            try {
+                                have_frame[0] = d.videos[0]->next(candidate.cameras[0], t0);
+                            } catch (...) {
+                                // LFS-CENSUS-OK(empty-catch): exception captured via std::current_exception() and rethrown below
+                                decode_errors[0] = std::current_exception();
+                            }
+                        },
+                        [&] {
+                            try {
+                                have_frame[1] = d.videos[1]->next(candidate.cameras[1], t1);
+                            } catch (...) {
+                                // LFS-CENSUS-OK(empty-catch): exception captured via std::current_exception() and rethrown below
+                                decode_errors[1] = std::current_exception();
+                            }
+                        });
+                });
+                if (decode_errors[0])
+                    std::rethrow_exception(decode_errors[0]);
+                if (decode_errors[1])
+                    std::rethrow_exception(decode_errors[1]);
+                if (d.stop.stop_requested())
+                    return false;
+            } else {
+                for (size_t i = 0; i < d.videos.size(); ++i) {
+                    have_frame[i] = d.videos[i]->next(candidate.cameras[i],
+                                                      d.camera_timestamp(i, minimum_timestamp));
+                    if (d.stop.stop_requested())
+                        return false;
+                }
+            }
+            if (!have_frame[0] && !have_frame[1]) {
+                d.counters.finished = true;
+                return false;
+            }
+            if (have_frame[0] != have_frame[1]) {
+                d.counters.unequal_end_of_stream = true;
+                d.counters.failed = true;
+                throw std::runtime_error("Rig camera streams ended at different selected frames");
+            }
+            for (size_t i = 0; i < d.videos.size(); ++i) {
+                const auto& camera = candidate.cameras[i];
+                const auto source_ns = to_nanoseconds(camera.source_pts,
+                                                      camera.source_time_base_num, camera.source_time_base_den);
+                if (d.previous_pts_ns[i] && source_ns <= *d.previous_pts_ns[i]) {
+                    d.counters.failed = true;
+                    throw std::runtime_error("Rig video presentation timestamps must increase strictly");
+                }
+                candidate.source_in_rig_clock_ns[i] = checked_add(source_ns,
+                                                                  d.counters.source_to_rig_offsets_ns[i]);
+            }
+            candidate.pair_skew_ns = checked_difference(candidate.source_in_rig_clock_ns[1],
+                                                        candidate.source_in_rig_clock_ns[0]);
+            const auto magnitude = candidate.pair_skew_ns == std::numeric_limits<int64_t>::min()
+                                       ? std::numeric_limits<int64_t>::max()
+                                       : std::abs(candidate.pair_skew_ns);
+            d.counters.maximum_pair_skew_ns = std::max(d.counters.maximum_pair_skew_ns, magnitude);
+            if (candidate.pair_skew_ns == std::numeric_limits<int64_t>::min() ||
+                magnitude > d.options.maximum_pair_skew_ns) {
+                ++d.counters.timestamp_mismatches;
+                d.counters.failed = true;
+                throw std::runtime_error("Rig camera presentation timestamps disagree by " +
+                                         std::to_string(candidate.pair_skew_ns) + " ns; no frame was paired or reused");
+            }
+            const auto rig_ns = checked_difference(
+                std::max(candidate.source_in_rig_clock_ns[0], candidate.source_in_rig_clock_ns[1]),
+                d.counters.rig_time_origin_ns);
+            if (rig_ns < 0)
+                throw std::runtime_error("Rig frame precedes the declared common clock origin");
+            candidate.timestamp = double(rig_ns) * 1e-9;
+            candidate.pair_index = d.counters.emitted_pairs;
+            if (d.stop.stop_requested())
+                return false;
+            for (size_t i = 0; i < d.videos.size(); ++i) {
+                const auto& camera = candidate.cameras[i];
+                d.previous_pts_ns[i] = to_nanoseconds(camera.source_pts,
+                                                      camera.source_time_base_num, camera.source_time_base_den);
+            }
+            ++d.counters.emitted_pairs;
+            output = std::move(candidate);
+            return true;
+        } catch (...) {
+            d.counters.failed = true;
+            throw;
+        }
+    }
+
+    void RigVideo::seek(const double timestamp) {
+        auto& d = *impl_;
+        validate_time(timestamp);
+        if (d.counters.failed)
+            throw std::runtime_error("Rig video pairing previously failed; reopen the input before seeking");
+        if (d.options.decoding.causal_replay)
+            throw std::runtime_error("Rig video seek is unavailable during causal replay");
+        try {
+            // Osmo stores the schema and static clip calibration in its first
+            // metadata packets. Later packets cannot be parsed independently.
+            // For offline seeking only, read a bounded prefix before moving the
+            // demuxer past those headers. These decoded frames remain counted
+            // by Video; none is emitted as a rig pair or used by tracking.
+            for (size_t i = 0; i < d.videos.size(); ++i) {
+                if (d.metadata.formats[i] != RigMetadataFormat::Osmo360 ||
+                    (i == 1 && d.counters.shared_container_clock &&
+                     d.metadata.formats[0] == RigMetadataFormat::Osmo360))
+                    continue;
+                const auto expected = d.videos[i]->diagnostics().attitude_stream_candidates;
+                const auto known = [&] {
+                    return std::count_if(d.metadata.osmo_streams.begin(), d.metadata.osmo_streams.end(),
+                                         [i](const auto& stream) { return stream.input_camera_index == i; });
+                };
+                if (expected == 0)
+                    throw std::runtime_error("Osmo seeking requires source metadata tracks; select metadata format none for a video-only remux");
+                for (unsigned prefix = 0; uint64_t(known()) < expected && prefix < 8; ++prefix) {
+                    VideoFrame header_frame;
+                    if (!d.videos[i]->next(header_frame, 0))
+                        throw std::runtime_error("Cannot read initial Osmo metadata before seeking");
+                }
+                if (uint64_t(known()) != expected)
+                    throw std::runtime_error("Initial Osmo metadata was unavailable within the bounded seek prefix");
+            }
+            for (size_t i = 0; i < d.videos.size(); ++i)
+                d.videos[i]->seek(d.camera_timestamp(i, timestamp));
+            // Keep the validated static headers, but do not expose pre-seek
+            // dynamic history as observations from the new playback position.
+            for (auto& stream : d.metadata.osmo_streams) {
+                stream.history_evictions += stream.history.size();
+                stream.history.clear();
+                stream.current_context = stream.first_packet;
+                stream.latest_calibration.reset();
+                if (!stream.first_packet.dewarp_profiles.empty())
+                    stream.latest_calibration = stream.first_packet;
+            }
+        } catch (...) {
+            d.counters.failed = true;
+            throw;
+        }
+        d.previous_pts_ns = {};
+        d.counters.finished = false;
+        d.counters.unequal_end_of_stream = false;
+    }
+
+    void RigVideo::setSourceEpoch(const std::chrono::steady_clock::time_point epoch) {
+        auto& d = *impl_;
+        for (size_t i = 0; i < d.videos.size(); ++i) {
+            const auto offset = checked_difference(
+                checked_add(d.stream_start_ns[i], d.counters.source_to_rig_offsets_ns[i]),
+                d.counters.rig_time_origin_ns);
+            d.videos[i]->setSourceEpoch(epoch + std::chrono::nanoseconds(offset));
+        }
+        d.source_epoch = epoch;
+    }
+
+    void RigVideo::shiftSourceEpoch(const std::chrono::steady_clock::duration delta) {
+        auto& d = *impl_;
+        for (auto& video : d.videos)
+            video->shiftSourceEpoch(delta);
+        if (d.source_epoch.time_since_epoch().count() != 0)
+            d.source_epoch += delta;
+    }
+
+    RigVideoDiagnostics RigVideo::diagnostics() const {
+        auto result = impl_->counters;
+        for (size_t i = 0; i < impl_->videos.size(); ++i)
+            result.cameras[i] = impl_->videos[i]->diagnostics();
+        return result;
+    }
+
+    const RigRecordingMetadata& RigVideo::metadata() const {
+        return impl_->metadata;
+    }
+} // namespace lfs::slam

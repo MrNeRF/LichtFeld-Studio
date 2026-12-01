@@ -1209,7 +1209,12 @@ namespace lfs::vis {
 
                 Viewport viewport(static_cast<std::size_t>(width), static_cast<std::size_t>(height));
                 viewport.setViewMatrix(request.rotation, request.translation);
-                std::vector<glm::mat4> transforms{render_state.point_cloud_transform};
+                const bool use_multi_pc = render_state.point_cloud_model_transforms.size() > 1;
+                std::vector<glm::mat4> transforms =
+                    use_multi_pc ? render_state.point_cloud_model_transforms
+                                 : std::vector<glm::mat4>{render_state.point_cloud_transform};
+                const auto multi_pc_indices = use_multi_pc ? render_state.point_cloud_transform_indices : nullptr;
+                const auto multi_pc_visibility = use_multi_pc ? render_state.point_cloud_visibility_mask : std::vector<bool>{};
                 FrameContext frame_ctx{
                     .viewport = viewport,
                     .scene_manager = scene_manager,
@@ -1223,6 +1228,10 @@ namespace lfs::vis {
                     .view_panels = {},
                 };
                 auto pc_request = buildPointCloudRenderRequest(frame_ctx, {width, height}, transforms);
+                if (use_multi_pc) {
+                    pc_request.scene.transform_indices = multi_pc_indices;
+                    pc_request.scene.node_visibility_mask = multi_pc_visibility;
+                }
                 PointCloudVulkanRenderer::RenderRequest vk_req{};
                 fillPointCloudVulkanRequest(vk_req, pc_request, preview_settings);
                 vk_req.positions = &cloud->means;

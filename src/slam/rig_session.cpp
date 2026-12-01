@@ -1,0 +1,2538 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "rig_session.hpp"
+#include "depth.hpp"
+#include "engine/camera_model.hpp"
+#include "gravity_estimator.hpp"
+#include "moge_orientation.hpp"
+#include "preview.hpp"
+#include "recording_calibration.hpp"
+#include "rig_depth.hpp"
+#include "rig_depth_schedule.hpp"
+#include "rig_observation_provenance.hpp"
+#include "rig_self_calibration.hpp"
+#include "sparse_point_buffer.hpp"
+#include "tracker.hpp"
+#include <Eigen/Cholesky>
+#include <Eigen/Geometry>
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <core/image_io.hpp>
+#include <core/logger.hpp>
+#include <core/native_fs.hpp>
+#include <cstring>
+#include <deque>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace lfs::slam {
+    bool rigProjectedAnchorInPhysicalDomain(const CameraSample& view, const rig::RigFrontendCamera& lens,
+                                            glm::dvec3 world) {
+        const auto optical = glm::transpose(view.rotation) * (world - view.center);
+        const Eigen::Vector3d sensor = rigDepthFaceRotation(view.depth_view_index % 6) *
+                                       Eigen::Vector3d(optical.x, optical.y, optical.z);
+        return rig::project(lens.calibration, sensor, lens.image, true, lens.inverse_branch).has_value();
+    }
+
+    RigDepthProjectionVisibility rigDepthProjectionVisibility(const CameraSample& view,
+                                                              std::span<const rig::MapPoint> points) {
+        RigDepthProjectionVisibility visibility;
+        visibility.camera = view;
+        const int w = view.image_width;
+        const int h = view.image_height;
+        const size_t pixels = size_t(w) * size_t(h);
+        visibility.nearest_depth.assign(pixels, std::numeric_limits<float>::infinity());
+        visibility.nearest_landmark.assign(pixels, UINT32_MAX);
+        // Hoist R^T (GLM dmat3 is column-major: rotation[col][row], so row r of R^T is column r of rotation).
+        const double r00 = view.rotation[0][0], r01 = view.rotation[0][1], r02 = view.rotation[0][2];
+        const double r10 = view.rotation[1][0], r11 = view.rotation[1][1], r12 = view.rotation[1][2];
+        const double r20 = view.rotation[2][0], r21 = view.rotation[2][1], r22 = view.rotation[2][2];
+        const double cx_w = view.center.x, cy_w = view.center.y, cz_w = view.center.z;
+        const double fx = view.fx, fy = view.fy, cx = view.cx, cy = view.cy;
+        const double max_u = double(w - 1);
+        const double max_v = double(h - 1);
+        float* nearest_depth = visibility.nearest_depth.data();
+        uint32_t* nearest_landmark = visibility.nearest_landmark.data();
+        for (const auto& point : points) {
+            if (point.id > UINT32_MAX)
+                continue;
+            const double dx = double(point.position.x()) - cx_w;
+            const double dy = double(point.position.y()) - cy_w;
+            const double dz = double(point.position.z()) - cz_w;
+            const double pz = r20 * dx + r21 * dy + r22 * dz;
+            if (!(pz > 0.0) || !std::isfinite(pz))
+                continue;
+            const double inv_z = 1.0 / pz;
+            const double px = r00 * dx + r01 * dy + r02 * dz;
+            const double py = r10 * dx + r11 * dy + r12 * dz;
+            const double u = fx * (px * inv_z) + cx;
+            const double v = fy * (py * inv_z) + cy;
+            if (!(u >= 0.0) || !(v >= 0.0) || u >= max_u || v >= max_v)
+                continue;
+            const size_t pixel = size_t(std::lround(v)) * size_t(w) + size_t(std::lround(u));
+            const float zf = float(pz);
+            if (zf < nearest_depth[pixel] ||
+                (zf == nearest_depth[pixel] && point.id < nearest_landmark[pixel])) {
+                nearest_depth[pixel] = zf;
+                nearest_landmark[pixel] = uint32_t(point.id);
+            }
+        }
+        return visibility;
+    }
+
+    std::optional<uint32_t> RigDepthProjectionVisibility::occluder(glm::dvec3 world) const {
+        const auto pc = glm::transpose(camera.rotation) * (world - camera.center);
+        if (!(pc.z > 0) || !std::isfinite(pc.z))
+            return std::nullopt;
+        const double u = camera.fx * pc.x / pc.z + camera.cx, v = camera.fy * pc.y / pc.z + camera.cy;
+        if (!std::isfinite(u) || !std::isfinite(v) || u < 2 || v < 2 ||
+            u >= camera.image_width - 2 || v >= camera.image_height - 2)
+            return std::nullopt;
+        const size_t pixel = size_t(std::lround(v)) * camera.image_width + size_t(std::lround(u));
+        // Only structure on this sampled face ray can veto the projection.
+        // Nearby sparse points on another pixel do not certify occlusion.
+        if (nearest_depth[pixel] < float(pc.z * 0.9))
+            return nearest_landmark[pixel];
+        return std::nullopt;
+    }
+
+    namespace {
+        using Clock = std::chrono::steady_clock;
+        double elapsed(Clock::time_point begin) { return std::chrono::duration<double>(Clock::now() - begin).count(); }
+        uint64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+        CameraSample cameraSample(const rig::FramePose& pose, const rig::RigFrontendCamera& lens, unsigned index, uint32_t id) {
+            CameraSample sample;
+            sample.id = id;
+            sample.timestamp = pose.timestamp;
+            sample.lens_index = index;
+            const Eigen::Matrix3d rotation = pose.rotation.transpose() * lens.R_sr.transpose();
+            const Eigen::Vector3d center = pose.center - rotation * lens.t_sr;
+            for (int row = 0; row < 3; ++row) {
+                sample.center[row] = center[row];
+                for (int col = 0; col < 3; ++col)
+                    sample.rotation[col][row] = rotation(row, col);
+            }
+            sample.pair_index = pose.pair_index;
+            sample.image_width = lens.image.output_width;
+            sample.image_height = lens.image.output_height;
+            sample.fx = lens.calibration.camera_matrix(0, 0) * lens.image.scale_x;
+            sample.fy = lens.calibration.camera_matrix(1, 1) * lens.image.scale_y;
+            const auto principal = lens.image.forward(lens.calibration.camera_matrix.block<2, 1>(0, 2));
+            sample.cx = principal.x();
+            sample.cy = principal.y();
+            return sample;
+        }
+        glm::dmat2 glmCovariance(const Eigen::Matrix2d& m) {
+            return glm::dmat2(m(0, 0), m(1, 0), m(0, 1), m(1, 1));
+        }
+        ObservationLink observationLink(const rig::MapObservationLink& rec) {
+            if (RigDepthProjector::tryViewId(rec.pair_index_a, rec.lens_a, rec.face_a) != rec.depth_view_a ||
+                RigDepthProjector::tryViewId(rec.pair_index_b, rec.lens_b, rec.face_b) != rec.depth_view_b)
+                throw std::logic_error("Rig observation provenance depth-view identity is inconsistent");
+            if (!rec.physical_observation_id_a || !rec.physical_observation_id_b)
+                throw std::logic_error("Rig observation provenance is missing physical endpoint identity");
+            ObservationLink link;
+            link.observation_id = rec.observation_id;
+            link.track_id = rec.track_id;
+            link.chain_id_a = rec.chain_id_a;
+            link.chain_id_b = rec.chain_id_b;
+            link.keyframe_a = rec.depth_view_a;
+            link.keyframe_b = rec.depth_view_b;
+            link.keypoint_a = rec.keypoint_a;
+            link.keypoint_b = rec.keypoint_b;
+            if (rec.origin == 0)
+                link.origin = ObservationOrigin::Sequential;
+            else if (rec.origin == 1)
+                link.origin = ObservationOrigin::Loop;
+            else if (rec.origin == 3)
+                link.origin = ObservationOrigin::LocalGeometry;
+            else
+                throw std::logic_error("Rig observation provenance forwarded an unlabeled origin");
+            link.empirical_weight = rec.empirical_weight;
+            link.image_sigma_px = rec.image_sigma_px;
+            link.quality_flags = rec.quality_flags;
+            link.endpoint_covariance_a = glmCovariance(rec.endpoint_covariance_a);
+            link.endpoint_covariance_b = glmCovariance(rec.endpoint_covariance_b);
+            link.rectified_covariance = glmCovariance(rec.rectified_covariance);
+            return link;
+        }
+        struct ViewEndpointKey {
+            uint32_t keypoint = 0;
+            uint64_t physical = 0;
+            bool operator==(const ViewEndpointKey&) const = default;
+        };
+        struct ViewEndpointHash {
+            size_t operator()(const ViewEndpointKey& key) const noexcept {
+                size_t h = std::hash<uint64_t>{}(key.physical);
+                h ^= std::hash<uint32_t>{}(key.keypoint) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        nlohmann::json provenanceHandoffJson(const rig::MapSnapshot& map, size_t consumer_links,
+                                             size_t absent_depth_view, size_t missing_endpoint) {
+            const auto& h = map.provenance_handoff;
+            return {{"identity_rule",
+                     "exact unique tracked-frame timestamp to pair_index; unique max-z admitted cube face; "
+                     "both original keypoint and physical_observation_id must remain in the immutable view "
+                     "depthObservations after exposure-mask filtering; no timestamp proximity; no endpoint "
+                     "substitution; one budgeted physical pixel pair"},
+                    {"weight_rule",
+                     "octave_sigma and reprojection residual are raw/sensor pixels; "
+                     "endpoint_covariance=(max(0.0625,sigma^2)+0.5*residual^2)*J*J^T with "
+                     "J=d(cube_face_pixel)/d(raw_sensor_pixel) from calibrated 0.5px finite difference "
+                     "through unproject and shared face admission; not a calibrated measurement covariance"},
+                    {"producer_provenance_records", h.provenance_records},
+                    {"producer_links_emitted", h.links_emitted},
+                    {"slam_sequential_records", map.sequential_records},
+                    {"slam_loop_records", map.loop_records},
+                    {"slam_local_geometry_records", map.local_geometry_records},
+                    {"slam_sequential_chains", map.sequential_chains},
+                    {"slam_provenance_schema", map.provenance_schema},
+                    {"slam_provenance_dropped", map.provenance_dropped},
+                    {"slam_sequential_identity_hash", map.sequential_identity_hash},
+                    {"slam_loop_identity_hash", map.loop_identity_hash},
+                    {"slam_local_geometry_identity_hash", map.local_geometry_identity_hash},
+                    {"dropped_missing_observation_id", h.dropped_missing_observation_id},
+                    {"dropped_duplicate_observation", h.dropped_duplicate_observation},
+                    {"dropped_duplicate_physical", h.dropped_duplicate_physical},
+                    {"dropped_unknown_origin", h.dropped_unknown_origin},
+                    {"dropped_missing_keyframe", h.dropped_missing_keyframe},
+                    {"dropped_missing_keypoint", h.dropped_missing_keypoint},
+                    {"dropped_ambiguous_source", h.dropped_ambiguous_source},
+                    {"dropped_missing_source", h.dropped_missing_source},
+                    {"dropped_unmapped_face", h.dropped_unmapped_face},
+                    {"dropped_invalid_jacobian", h.dropped_invalid_jacobian},
+                    {"dropped_invalid_weight", h.dropped_invalid_weight},
+                    {"dropped_same_depth_view", h.dropped_same_depth_view},
+                    {"dropped_absent_depth_view", absent_depth_view},
+                    {"dropped_missing_endpoint_after_mask", missing_endpoint},
+                    {"keyframes_unique_source_frame", h.keyframes_unique_source_frame},
+                    {"keyframes_ambiguous_source_frame", h.keyframes_ambiguous_source_frame},
+                    {"keyframes_missing_source_frame", h.keyframes_missing_source_frame},
+                    {"timestamp_collisions", h.timestamp_collisions},
+                    {"identity_cache_hits", h.identity_cache_hits},
+                    {"identity_cache_builds", h.identity_cache_builds},
+                    {"keyframe_measured_observations", h.keyframe_measured_observations},
+                    {"consumer_observation_links", consumer_links}};
+        }
+
+        struct NativeColmapCamera {
+            int model_id = 0; // 5 = OPENCV_FISHEYE, 10 = THIN_PRISM_FISHEYE
+            int width = 0;
+            int height = 0;
+            std::vector<double> params;
+            double rms_error_px = 0.0;
+            double max_error_px = 0.0;
+            double radial_limit_deg = 0.0;
+        };
+
+        rig::ImageAffine makeNativeAffine(const rig::LensCalibration& cal, int native_w, int native_h) {
+            rig::ImageAffine aff;
+            aff.scale_x = double(native_w) / double(std::max(1, cal.width));
+            aff.scale_y = double(native_h) / double(std::max(1, cal.height));
+            aff.offset_x = 0.5 * aff.scale_x - 0.5;
+            aff.offset_y = 0.5 * aff.scale_y - 0.5;
+            aff.output_width = native_w;
+            aff.output_height = native_h;
+            return aff;
+        }
+
+        double radialSlopeLimit(double k1, double k2, double k3, double k4) {
+            const auto slope = [&](double th) {
+                const double s = th * th;
+                return 1.0 + s * (3.0 * k1 + s * (5.0 * k2 + s * (7.0 * k3 + s * 9.0 * k4)));
+            };
+            constexpr int steps = 2048;
+            for (int i = 1; i <= steps; ++i) {
+                double hi = std::numbers::pi * double(i) / double(steps);
+                if (slope(hi) > 0.0)
+                    continue;
+                double lo = std::numbers::pi * double(i - 1) / double(steps);
+                for (int j = 0; j < 40; ++j) {
+                    const double mid = 0.5 * (lo + hi);
+                    (slope(mid) > 0.0 ? lo : hi) = mid;
+                }
+                return lo;
+            }
+            return std::numbers::pi;
+        }
+
+        NativeColmapCamera rigLensToNativeColmapCamera(const rig::RigFrontendCamera& lens,
+                                                       int native_w, int native_h) {
+            NativeColmapCamera out;
+            if (native_w <= 0 || native_h <= 0)
+                return out;
+            out.width = native_w;
+            out.height = native_h;
+            const auto& cal = lens.calibration;
+            const auto native_affine = makeNativeAffine(cal, native_w, native_h);
+            const double fx0 = cal.camera_matrix(0, 0) * native_affine.scale_x;
+            const double fy0 = cal.camera_matrix(1, 1) * native_affine.scale_y;
+            const Eigen::Vector2d p0 = native_affine.forward(cal.camera_matrix.block<2, 1>(0, 2));
+            const double cx0 = p0.x();
+            const double cy0 = p0.y();
+            if (!(fx0 > 0.0) || !(fy0 > 0.0) || !std::isfinite(cx0) || !std::isfinite(cy0))
+                return out;
+
+            if (cal.model == rig::LensModel::ThetaPolynomial4) {
+                out.model_id = 5; // OPENCV_FISHEYE
+                out.params = {fx0, fy0, cx0 + 0.5, cy0 + 0.5,
+                              cal.theta_polynomial[0], cal.theta_polynomial[1],
+                              cal.theta_polynomial[2], cal.theta_polynomial[3]};
+                out.rms_error_px = 0.0;
+                out.max_error_px = 0.0;
+                out.radial_limit_deg =
+                    radialSlopeLimit(cal.theta_polynomial[0], cal.theta_polynomial[1],
+                                     cal.theta_polynomial[2], cal.theta_polynomial[3]) *
+                    (180.0 / std::numbers::pi);
+                return out;
+            }
+
+            // Fit OPENCV_FISHEYE (5) or THIN_PRISM_FISHEYE (10) directly against rig::project
+            // across the full valid native-resolution ray domain using exact linear least squares.
+            struct RaySample {
+                double uu = 0.0;
+                double vv = 0.0;
+                double theta = 0.0;
+                double target_dx = 0.0;
+                double target_dy = 0.0;
+            };
+            std::vector<RaySample> samples;
+            samples.reserve(96 * 48);
+            const double theta_scan_max =
+                cal.model == rig::LensModel::ThetaPolynomial5Tangential
+                    ? std::min(cal.theta_max, std::numbers::pi - 0.05)
+                    : 2.35;
+            double max_valid_theta = 0.0;
+            for (int ti = 1; ti <= 96; ++ti) {
+                const double theta = theta_scan_max * double(ti) / 96.0;
+                const double st = std::sin(theta);
+                const double ct = std::cos(theta);
+                for (int pi_idx = 0; pi_idx < 48; ++pi_idx) {
+                    const double phi = (2.0 * std::numbers::pi * double(pi_idx)) / 48.0;
+                    const double cp = std::cos(phi);
+                    const double sp = std::sin(phi);
+                    const Eigen::Vector3d ray(st * cp, st * sp, ct);
+                    const auto proj = rig::project(cal, ray, native_affine, true, lens.inverse_branch);
+                    if (!proj)
+                        continue;
+                    if (proj->x() < 0.0 || proj->y() < 0.0 ||
+                        proj->x() > double(native_w - 1) || proj->y() > double(native_h - 1))
+                        continue;
+                    samples.push_back({theta * cp, theta * sp, theta,
+                                       (proj->x() - cx0) / fx0, (proj->y() - cy0) / fy0});
+                    max_valid_theta = std::max(max_valid_theta, theta);
+                }
+            }
+            if (samples.size() < 64)
+                return out;
+
+            bool use_thin_prism = false;
+            if (cal.model == rig::LensModel::ThetaPolynomial5Tangential) {
+                use_thin_prism = std::abs(cal.theta_tangential[0]) > 1e-8 ||
+                                 std::abs(cal.theta_tangential[1]) > 1e-8;
+            } else if (cal.model == rig::LensModel::Insta360Unified) {
+                use_thin_prism = std::abs(cal.insta360_distortion[3]) > 1e-8 ||
+                                 std::abs(cal.insta360_distortion[4]) > 1e-8;
+            }
+
+            const int num_vars = use_thin_prism ? 9 : 5;
+            Eigen::MatrixXd H_base = Eigen::MatrixXd::Zero(num_vars, num_vars);
+            Eigen::VectorXd b_base = Eigen::VectorXd::Zero(num_vars);
+            Eigen::VectorXd row_x(num_vars);
+            Eigen::VectorXd row_y(num_vars);
+
+            for (const auto& smp : samples) {
+                const double r2 = smp.theta * smp.theta;
+                const double r4 = r2 * r2;
+                const double r6 = r4 * r2;
+                const double r8 = r4 * r4;
+                row_x.setZero();
+                row_y.setZero();
+                row_x(0) = smp.uu;
+                row_x(1) = smp.uu * r2;
+                row_x(2) = smp.uu * r4;
+                row_x(3) = smp.uu * r6;
+                row_x(4) = smp.uu * r8;
+                row_y(0) = smp.vv;
+                row_y(1) = smp.vv * r2;
+                row_y(2) = smp.vv * r4;
+                row_y(3) = smp.vv * r6;
+                row_y(4) = smp.vv * r8;
+                if (use_thin_prism) {
+                    const double u2 = smp.uu * smp.uu;
+                    const double uv = smp.uu * smp.vv;
+                    const double v2 = smp.vv * smp.vv;
+                    row_x(5) = 2.0 * uv;
+                    row_x(6) = r2 + 2.0 * u2;
+                    row_x(7) = r2;
+                    row_y(5) = r2 + 2.0 * v2;
+                    row_y(6) = 2.0 * uv;
+                    row_y(8) = r2;
+                }
+                H_base.noalias() += row_x * row_x.transpose() + row_y * row_y.transpose();
+                b_base.noalias() += row_x * smp.target_dx + row_y * smp.target_dy;
+            }
+
+            constexpr std::array<double, 7> ridges = {0.0, 1e-8, 1e-6, 1e-4, 1e-2, 1e-1, 1.0};
+            double best_rms = std::numeric_limits<double>::infinity();
+            for (const double ridge : ridges) {
+                Eigen::MatrixXd H = H_base;
+                for (int d = 3; d < num_vars; ++d)
+                    H(d, d) += ridge * double(samples.size());
+                const Eigen::VectorXd sol = H.ldlt().solve(b_base);
+                if (!sol.allFinite() || !(sol(0) > 0.05))
+                    continue;
+                const double s = sol(0);
+                const double k1 = sol(1) / s;
+                const double k2 = sol(2) / s;
+                const double k3 = sol(3) / s;
+                const double k4 = sol(4) / s;
+                const double p1 = use_thin_prism ? sol(5) / s : 0.0;
+                const double p2 = use_thin_prism ? sol(6) / s : 0.0;
+                const double sx1 = use_thin_prism ? sol(7) / s : 0.0;
+                const double sy1 = use_thin_prism ? sol(8) / s : 0.0;
+                const double limit = radialSlopeLimit(k1, k2, k3, k4);
+                const bool mono_ok = limit >= max_valid_theta * 0.995;
+
+                double sum_sq = 0.0;
+                double max_err = 0.0;
+                const double fx_fit = fx0 * s;
+                const double fy_fit = fy0 * s;
+                for (const auto& smp : samples) {
+                    const double r2 = smp.theta * smp.theta;
+                    const double r4 = r2 * r2;
+                    const double r6 = r4 * r2;
+                    const double r8 = r4 * r4;
+                    const double rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6 + k4 * r8;
+                    double dx = smp.uu * rad;
+                    double dy = smp.vv * rad;
+                    if (use_thin_prism) {
+                        const double u2 = smp.uu * smp.uu;
+                        const double uv = smp.uu * smp.vv;
+                        const double v2 = smp.vv * smp.vv;
+                        dx += 2.0 * p1 * uv + p2 * (r2 + 2.0 * u2) + sx1 * r2;
+                        dy += 2.0 * p2 * uv + p1 * (r2 + 2.0 * v2) + sy1 * r2;
+                    }
+                    const double ex = fx_fit * dx - fx0 * smp.target_dx;
+                    const double ey = fy_fit * dy - fy0 * smp.target_dy;
+                    const double e2 = ex * ex + ey * ey;
+                    sum_sq += e2;
+                    max_err = std::max(max_err, std::sqrt(e2));
+                }
+                const double rms = std::sqrt(sum_sq / double(samples.size()));
+                if (mono_ok || rms < best_rms) {
+                    best_rms = rms;
+                    out.rms_error_px = rms;
+                    out.max_error_px = max_err;
+                    out.radial_limit_deg = limit * (180.0 / std::numbers::pi);
+                    if (use_thin_prism) {
+                        out.model_id = 10; // THIN_PRISM_FISHEYE: fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, sx1, sy1
+                        out.params = {fx_fit, fy_fit, cx0 + 0.5, cy0 + 0.5,
+                                      k1, k2, p1, p2, k3, k4, sx1, sy1};
+                    } else {
+                        out.model_id = 5; // OPENCV_FISHEYE: fx, fy, cx, cy, k1, k2, k3, k4
+                        out.params = {fx_fit, fy_fit, cx0 + 0.5, cy0 + 0.5, k1, k2, k3, k4};
+                    }
+                    if (mono_ok)
+                        break;
+                }
+            }
+            return out;
+        }
+
+        core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
+                                              int native_w, int native_h,
+                                              const core::Tensor& sample_rgb_tracking) {
+            if (native_w <= 0 || native_h <= 0)
+                return {};
+            const auto& cal = lens.calibration;
+            const auto native_affine = makeNativeAffine(cal, native_w, native_h);
+            const Eigen::Vector2d p0 = native_affine.forward(cal.camera_matrix.block<2, 1>(0, 2));
+            const double cx_native = p0.x();
+            const double cy_native = p0.y();
+
+            // Evaluate exact rig::unproject domain on a coarse grid (up to 512x512) so full 4K masks build in < 10ms.
+            const int gw = std::min(native_w, 512);
+            const int gh = std::min(native_h, 512);
+            std::vector<uint8_t> coarse(size_t(gw) * size_t(gh), 0);
+            for (int gy = 0; gy < gh; ++gy) {
+                const double py = (double(gy) + 0.5) * double(native_h) / double(gh) - 0.5;
+                for (int gx = 0; gx < gw; ++gx) {
+                    const double px = (double(gx) + 0.5) * double(native_w) / double(gw) - 0.5;
+                    const auto ray = rig::unproject(cal, Eigen::Vector2d(px, py), native_affine, lens.inverse_branch);
+                    if (!ray)
+                        continue;
+                    const auto back = rig::project(cal, *ray, native_affine, true, lens.inverse_branch);
+                    if (back && (*back - Eigen::Vector2d(px, py)).norm() <= 3.0)
+                        coarse[size_t(gy) * size_t(gw) + size_t(gx)] = 255;
+                }
+            }
+
+            // Detect circular fisheye aperture edge from tracking RGB when all 4 corners are dark.
+            bool clip_circle = false;
+            double circle_r_sq = 0.0;
+            if (sample_rgb_tracking.is_valid() && sample_rgb_tracking.ndim() == 3 &&
+                sample_rgb_tracking.shape()[2] == 3 && sample_rgb_tracking.dtype() == core::DataType::UInt8) {
+                const auto cpu = sample_rgb_tracking.cpu().contiguous();
+                const int tw = int(cpu.shape()[1]);
+                const int th = int(cpu.shape()[0]);
+                const uint8_t* ptr = cpu.ptr<uint8_t>();
+                const auto patch_max = [&](int x0, int y0) {
+                    int mx = 0;
+                    const int x1 = std::min(tw, x0 + 12);
+                    const int y1 = std::min(th, y0 + 12);
+                    for (int y = std::max(0, y0); y < y1; ++y) {
+                        const uint8_t* row = ptr + size_t(y) * size_t(tw) * 3;
+                        for (int x = std::max(0, x0); x < x1; ++x)
+                            mx = std::max({mx, int(row[3 * x]), int(row[3 * x + 1]), int(row[3 * x + 2])});
+                    }
+                    return mx;
+                };
+                const bool corners_dark =
+                    tw >= 48 && th >= 48 &&
+                    patch_max(0, 0) <= 20 &&
+                    patch_max(tw - 12, 0) <= 20 &&
+                    patch_max(0, th - 12) <= 20 &&
+                    patch_max(tw - 12, th - 12) <= 20;
+                if (corners_dark) {
+                    const double cx_trk = cx_native * double(tw) / double(native_w);
+                    const double cy_trk = cy_native * double(th) / double(native_h);
+                    const double r_bound = 0.5 * std::hypot(double(tw), double(th));
+                    std::vector<double> ray_radii;
+                    ray_radii.reserve(72);
+                    for (int ai = 0; ai < 72; ++ai) {
+                        const double phi = (2.0 * std::numbers::pi * double(ai)) / 72.0;
+                        const double dx = std::cos(phi);
+                        const double dy = std::sin(phi);
+                        double outer_bright = 0.0;
+                        for (int step = int(std::ceil(r_bound)); step >= 16; --step) {
+                            const int x = int(std::lround(cx_trk + dx * double(step)));
+                            const int y = int(std::lround(cy_trk + dy * double(step)));
+                            if (x < 0 || y < 0 || x >= tw || y >= th)
+                                continue;
+                            const uint8_t* px = ptr + (size_t(y) * size_t(tw) + size_t(x)) * 3;
+                            if (std::max({px[0], px[1], px[2]}) > 20) {
+                                outer_bright = double(step);
+                                break;
+                            }
+                        }
+                        if (outer_bright > 16.0)
+                            ray_radii.push_back(outer_bright);
+                    }
+                    if (ray_radii.size() >= 24) {
+                        std::sort(ray_radii.begin(), ray_radii.end());
+                        const double r95_trk = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
+                        const double scale = 0.5 * (double(native_w) / double(tw) + double(native_h) / double(th));
+                        const double inset = 0.006 * double(std::min(native_w, native_h));
+                        const double r_nat = r95_trk * scale - inset;
+                        if (r_nat > 32.0 && r_nat < 0.495 * std::hypot(double(native_w), double(native_h))) {
+                            clip_circle = true;
+                            circle_r_sq = r_nat * r_nat;
+                        }
+                    }
+                }
+            }
+
+            auto mask = core::Tensor::empty_unpinned({size_t(native_h), size_t(native_w)}, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            const double gx_scale = double(gw) / double(native_w);
+            const double gy_scale = double(gh) / double(native_h);
+            bool any_invalid = false;
+            for (int y = 0; y < native_h; ++y) {
+                const double dy = double(y) - cy_native;
+                const double gy_f = (double(y) + 0.5) * gy_scale - 0.5;
+                const int gy0 = std::clamp(int(std::floor(gy_f)), 0, gh - 1);
+                const int gy1 = std::clamp(gy0 + 1, 0, gh - 1);
+                const uint8_t* row0 = coarse.data() + size_t(gy0) * size_t(gw);
+                const uint8_t* row1 = coarse.data() + size_t(gy1) * size_t(gw);
+                uint8_t* out_row = dst + size_t(y) * size_t(native_w);
+                for (int x = 0; x < native_w; ++x) {
+                    const double dx = double(x) - cx_native;
+                    bool valid = !clip_circle || (dx * dx + dy * dy <= circle_r_sq);
+                    if (valid) {
+                        const double gx_f = (double(x) + 0.5) * gx_scale - 0.5;
+                        const int gx0 = std::clamp(int(std::floor(gx_f)), 0, gw - 1);
+                        const int gx1 = std::clamp(gx0 + 1, 0, gw - 1);
+                        valid = row0[gx0] && row0[gx1] && row1[gx0] && row1[gx1];
+                    }
+                    out_row[x] = valid ? 255 : 0;
+                    if (!valid)
+                        any_invalid = true;
+                }
+            }
+            if (!any_invalid)
+                return {};
+            return mask;
+        }
+    } // namespace
+    struct RigTrackingPipeline::Impl {
+        Options options;
+        GravityEstimator gravity;
+        std::stop_token stop;
+        rig::RigFrontendOptions cameras;
+        std::unique_ptr<RigVideo> video;
+        std::unique_ptr<rig::RigFrontend> frontend;
+        std::unique_ptr<Tracker> tracker;
+        std::unique_ptr<RigDepthProjector> depth_projector;
+        std::filesystem::path depth_rgb_directory;
+        std::map<uint32_t, CameraSample> depth_views;
+        RigVideoFrame frame;
+        rig::RigTrackingState tracked;
+        std::map<uint64_t, std::array<CameraSample, 2>> keyframes;
+        std::map<uint64_t, CameraSample> trajectory;
+        std::unordered_set<uint64_t> captured_depth_pairs, captured_keyframe_depth_pairs, captured_periodic_depth_pairs;
+        size_t depth_exposures_periodic = 0, depth_exposures_slam_keyframe = 0, depth_exposures_coincident = 0;
+        size_t depth_exposures_skipped_duplicate = 0, display_skipped_duplicate = 0;
+        double next_time = 0, duration = 0, last_keyframe_time = -1, last_depth_time = -1, source_frame_rate = 0;
+        size_t prepared_pairs = 0;
+        size_t depth_anchor_replacements = 0, depth_anchor_removals = 0;
+        std::array<size_t, 6> depth_anchor_erasure_reasons{};
+        size_t depth_anchor_duplicates = 0;
+        size_t delayed_anchor_imported = 0, delayed_anchor_rejected_mask = 0, delayed_anchor_rejected_duplicate = 0,
+               delayed_anchor_rejected_erased = 0, delayed_anchor_rejected_wrong_view = 0;
+        size_t delayed_anchor_imported_total = 0, delayed_anchor_rejected_geometry = 0;
+        size_t depth_anchor_retired_associations = 0;
+        std::map<uint32_t, nlohmann::json> projected_anchor_diagnostics;
+        Clock::time_point last_bulk{};
+        Clock::time_point last_sparse_publish{};
+        Clock::time_point last_depth_sync{};
+        double last_bulk_duration_s = 0.0;
+        uint64_t last_bulk_pair = 0;
+        size_t last_depth_sync_loops = 0;
+        std::string calibration_source;
+        RigSelfCalibrationReport self_calib_report;
+        std::array<int, 2> source_width{0, 0};
+        std::array<int, 2> source_height{0, 0};
+        std::array<NativeColmapCamera, 2> native_colmap;
+        std::array<core::Tensor, 2> native_valid_masks;
+        std::array<core::Tensor, 2> native_mask_sample_rgb;
+        std::array<bool, 2> native_valid_masks_built{false, false};
+        nlohmann::json provenance_handoff;
+        std::ofstream tracking_jsonl;
+        std::atomic<size_t> camera_images_written{0};
+        std::atomic<size_t> jpeg_failures{0};
+        Clock::time_point last_preview{};
+        struct DepthPersistJob {
+            rig::FramePose pose;
+            bool periodic = false;
+            uint64_t map_version = 0;
+            std::vector<rig::DepthObservation> observations;
+            std::array<core::Tensor, 2> rgb;
+            std::array<core::Tensor, 2> mask;
+        };
+        std::mutex inventory_mutex;
+        std::mutex persist_mutex;
+        std::condition_variable_any persist_cv;
+        std::deque<DepthPersistJob> persist_queue;
+        std::jthread persist_worker;
+        bool persist_stop = false;
+        struct JpegJob {
+            std::filesystem::path path;
+            core::Tensor image;
+        };
+        std::mutex jpeg_mutex;
+        std::condition_variable jpeg_cv;
+        std::deque<JpegJob> jpeg_queue;
+        std::jthread jpeg_worker;
+        bool jpeg_stop = false;
+        bool jpeg_busy = false;
+        struct TimingSummary {
+            std::vector<double> sorted;
+            double sum = 0;
+            void add(double value) {
+                sorted.insert(std::upper_bound(sorted.begin(), sorted.end(), value), value);
+                sum += value;
+            }
+            void publish(size_t& count, double& median, double& mean, double& p95) const {
+                count = sorted.size();
+                median = count ? sorted[count / 2] : 0;
+                mean = count ? sum / double(count) : 0;
+                p95 = count ? sorted[size_t(0.95 * (count - 1))] : 0;
+            }
+        };
+        TimingSummary jpeg_encode_ms, jpeg_copy_ms;
+        std::unordered_set<uint64_t> slam_keyframe_pairs;
+        std::shared_ptr<const RevisionedBuffer<CovisibilityRow>> covisibility =
+            std::make_shared<const RevisionedBuffer<CovisibilityRow>>();
+        std::map<double, uint64_t> covisibility_times;
+        std::unordered_set<uint64_t> changed_display_pairs;
+        rig::SparsePointBuffer sparse_points;
+        static constexpr size_t jpeg_queue_limit = 16;
+        static constexpr double preview_retention_seconds = 30.0;
+        static constexpr double preview_publish_interval = 0.05;
+        static constexpr size_t tracking_only_preview_ring = 8;
+        Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token) : options(o), stop(token) {
+            const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
+            std::error_code cal_ec;
+            const bool has_rig_file = !calibration_path.empty() &&
+                                      lfs::core::native_fs::is_regular_file(calibration_path, cal_ec);
+            const bool can_self_calibrate = metadata.report.value("self_calibration_supported", false);
+            if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
+                auto self_cal = selfCalibrateDualFisheyeRig(options, metadata, stop);
+                cameras = std::move(self_cal.cameras);
+                self_calib_report = std::move(self_cal.report);
+                calibration_source = "Self-calibrated dual-fisheye rig (" + self_calib_report.mode + ")";
+            } else {
+                cameras = loadRecordingRigConfiguration(metadata, calibration_path, options.processing_width);
+                calibration_source = "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
+            }
+            gravity.source = "No supported A1 raw accelerometer data";
+            if (metadata.insta360 && metadata.insta360->maker &&
+                metadata.insta360->maker->camera_type == "Antigravity A1" &&
+                metadata.insta360->maker->is_raw_gyro == true &&
+                metadata.insta360->maker->first_frame_timestamp_raw &&
+                metadata.insta360->imu.timestamp_units_verified_by_public_parser &&
+                metadata.insta360->imu.scale_units_verified_by_public_parser &&
+                metadata.insta360->imu.accelerometer_range_g) {
+                const double origin = *metadata.insta360->maker->first_frame_timestamp_raw * 1e-6;
+                for (const auto& sample : metadata.insta360->imu.samples) {
+                    const auto& a = sample.accelerometer_g;
+                    // Production lens0 mapping; primary lens may have a nonidentity extrinsic.
+                    const Eigen::Vector3d down0(-a[0], -a[2], a[1]);
+                    const Eigen::Vector3d down = cameras.cameras[options.diagnostic_single_lens == 1 ? 1 : 0].R_sr * cameras.cameras[0].R_sr.transpose() * down0;
+                    gravity.down_camera.emplace(sample.timestamp_seconds - origin, glm::dvec3(down.x(), down.y(), down.z()));
+                }
+                gravity.source = "A1 raw negative specific force; lens0=[X,Z,-Y]";
+            }
+            cameras.canonical_features = options.canonical_features;
+            if (options.diagnostic_single_lens < -1 || options.diagnostic_single_lens > 1 ||
+                (options.diagnostic_single_lens >= 0 && options.diagnostics_directory.empty()))
+                throw std::invalid_argument("Single-lens ablation requires lens 0 or 1 and a diagnostics directory");
+            cameras.single_lens = options.diagnostic_single_lens;
+            if (cameras.single_lens >= 0) {
+                // Express the same calibrated rays at the chosen camera's
+                // center so the tracker can use its central monocular initializer.
+                const auto& selected = cameras.cameras[cameras.single_lens];
+                const Eigen::Vector3d origin = -selected.R_sr.transpose() * selected.t_sr;
+                for (auto& camera : cameras.cameras)
+                    camera.t_sr += camera.R_sr * origin;
+                cameras.cameras[cameras.single_lens].t_sr.setZero();
+            }
+            RigVideoOptions reader;
+            reader.processing_width_per_camera = options.processing_width;
+            reader.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software : options.decoder == "nvdec" ? VideoDecoder::NVDEC
+                                                                                                                          : VideoDecoder::Auto;
+            reader.decoding.allow_cpu_fallback = options.decoder != "nvdec";
+            reader.decoding.causal_replay = options.realtime;
+            reader.decoding.sequence_fps = options.target_fps;
+            reader.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
+                                                                                                                                       : VideoColorMatrix::SoftwareDefault;
+            duration = std::numeric_limits<double>::infinity();
+            for (unsigned lens = 0; lens < 2; ++lens) {
+                reader.cameras[lens].path = options.video;
+                reader.cameras[lens].video_stream_index = cameras.cameras[lens].video_stream_index;
+                reader.cameras[lens].metadata_format = RigMetadataFormat::None; // The immutable recording report has already been read.
+                source_width[lens] = cameras.cameras[lens].calibration.width;
+                source_height[lens] = cameras.cameras[lens].calibration.height;
+                for (const auto& track : metadata.report.at("video_tracks"))
+                    if (track.at("stream_index") == reader.cameras[lens].video_stream_index) {
+                        duration = std::min(duration, track.at("duration_seconds").get<double>());
+                        if (track.contains("width") && track.contains("height")) {
+                            const int tw = track.at("width").get<int>();
+                            const int th = track.at("height").get<int>();
+                            if (tw > 0 && th > 0) {
+                                source_width[lens] = tw;
+                                source_height[lens] = th;
+                            }
+                        }
+                        const auto& rate = track.at("average_frame_rate");
+                        if (lens == 0 && rate[1].get<double>() > 0.)
+                            source_frame_rate = rate[0].get<double>() / rate[1].get<double>();
+                    }
+                if (cameras.uses_camera(lens)) {
+                    native_colmap[lens] = rigLensToNativeColmapCamera(
+                        cameras.cameras[lens], source_width[lens], source_height[lens]);
+                    LOG_INFO("Rig lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
+                             lens, native_colmap[lens].model_id, native_colmap[lens].width,
+                             native_colmap[lens].height, native_colmap[lens].rms_error_px,
+                             native_colmap[lens].max_error_px, native_colmap[lens].radial_limit_deg);
+                }
+            }
+            if (!std::isfinite(duration) || options.start_timestamp >= duration)
+                throw std::invalid_argument("Rig start time must precede the end of both video streams");
+            video = std::make_unique<RigVideo>(reader, stop);
+            if (options.start_timestamp > 0)
+                video->seek(options.start_timestamp);
+            next_time = options.start_timestamp;
+            frontend = std::make_unique<rig::RigFrontend>(cameras);
+            tracker = std::make_unique<Tracker>(cameras, options, stop, metadata);
+            if (liveDepthInventoryEnabled(options)) {
+                depth_projector = std::make_unique<RigDepthProjector>(cameras, options.rig_face_size);
+                depth_rgb_directory = lfs::core::native_fs::temp_directory_path() /
+                                      std::format("lfs_slam_depth_rgb_{:x}", reinterpret_cast<uintptr_t>(this));
+                lfs::core::native_fs::create_directories(depth_rgb_directory);
+                persist_worker = std::jthread([this] { persistLoop(); });
+            }
+            if (!options.camera_image_directory.empty()) {
+                lfs::core::native_fs::create_directories(options.camera_image_directory);
+                jpeg_worker = std::jthread([this] { jpegLoop(); });
+            }
+        }
+        unsigned primaryLens() const { return cameras.single_lens >= 0 ? unsigned(cameras.single_lens) : 0; }
+        size_t activeLenses() const { return cameras.single_lens >= 0 ? 1 : 2; }
+        void refreshNativeCalibration() {
+            for (unsigned lens = 0; lens < 2; ++lens) {
+                if (!cameras.uses_camera(lens))
+                    continue;
+                native_colmap[lens] = rigLensToNativeColmapCamera(
+                    cameras.cameras[lens], source_width[lens], source_height[lens]);
+                LOG_INFO("Refined rig lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
+                         lens, native_colmap[lens].model_id, native_colmap[lens].width,
+                         native_colmap[lens].height, native_colmap[lens].rms_error_px,
+                         native_colmap[lens].max_error_px, native_colmap[lens].radial_limit_deg);
+                if (native_valid_masks_built[lens]) {
+                    native_valid_masks[lens] = buildNativeLensValidMask(
+                        cameras.cameras[lens], source_width[lens], source_height[lens],
+                        native_mask_sample_rgb[lens]);
+                }
+            }
+            for (auto& [pair_index, pair] : keyframes) {
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    if (!cameras.uses_camera(lens))
+                        continue;
+                    const auto updated = cameraSample({}, cameras.cameras[lens], lens, pair[lens].id);
+                    pair[lens].fx = updated.fx;
+                    pair[lens].fy = updated.fy;
+                    pair[lens].cx = updated.cx;
+                    pair[lens].cy = updated.cy;
+                    if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
+                        pair[lens].colmap_model_id = native_colmap[lens].model_id;
+                        pair[lens].colmap_params = native_colmap[lens].params;
+                        pair[lens].colmap_width = native_colmap[lens].width;
+                        pair[lens].colmap_height = native_colmap[lens].height;
+                    }
+                    if (pair[lens].source_mask_path.empty() && native_valid_masks_built[lens]) {
+                        pair[lens].native_valid_mask = native_valid_masks[lens];
+                    }
+                }
+                changed_display_pairs.insert(pair_index);
+            }
+        }
+        void saveImage(CameraSample& camera, const core::Tensor& image, const std::string& name, double& jpeg_ms) {
+            assert(image.ndim() == 3 && image.shape()[2] == 3);
+            assert(image.dtype() == core::DataType::UInt8);
+            const auto began = Clock::now();
+            // Retained camera pixels use unpinned CPU storage.
+            camera.image_rgb = core::Tensor::empty_unpinned(image.shape(), image.dtype());
+            camera.image_rgb.copy_from(image);
+            const double copy_ms = elapsed(began) * 1000;
+            const double sx = double(image.shape()[1]) / camera.image_width, sy = double(image.shape()[0]) / camera.image_height;
+            camera.fx *= sx;
+            camera.fy *= sy;
+            camera.cx = (camera.cx + 0.5) * sx - 0.5;
+            camera.cy = (camera.cy + 0.5) * sy - 0.5;
+            camera.image_width = image.shape()[1];
+            camera.image_height = image.shape()[0];
+            if (!options.camera_image_directory.empty()) {
+                camera.image_path = options.camera_image_directory / name;
+                jpeg_copy_ms.add(copy_ms);
+                enqueueJpeg(camera.image_path, camera.image_rgb);
+                jpeg_ms += elapsed(began) * 1000;
+            }
+        }
+        void enqueueJpeg(std::filesystem::path path, core::Tensor image) {
+            {
+                std::unique_lock lock(jpeg_mutex);
+                jpeg_cv.wait(lock, [&] { return jpeg_queue.size() < jpeg_queue_limit; });
+                jpeg_queue.push_back({std::move(path), std::move(image)});
+            }
+            jpeg_cv.notify_all();
+        }
+        void jpegLoop() {
+            for (;;) {
+                JpegJob job;
+                {
+                    std::unique_lock lock(jpeg_mutex);
+                    jpeg_cv.wait(lock, [&] { return jpeg_stop || !jpeg_queue.empty(); });
+                    if (jpeg_queue.empty())
+                        break;
+                    job = std::move(jpeg_queue.front());
+                    jpeg_queue.pop_front();
+                    jpeg_busy = true;
+                }
+                jpeg_cv.notify_all();
+                const auto began = Clock::now();
+                try {
+                    core::save_image_u8(job.path, job.image);
+                    ++camera_images_written;
+                } catch (const std::exception& error) {
+                    if (jpeg_failures.fetch_add(1) == 0)
+                        LOG_ERROR("Cannot save camera image {}: {}", job.path.string(), error.what());
+                }
+                const double ms = elapsed(began) * 1000;
+                {
+                    std::lock_guard lock(jpeg_mutex);
+                    jpeg_encode_ms.add(ms);
+                    jpeg_busy = false;
+                }
+                jpeg_cv.notify_all();
+            }
+        }
+        void drainJpeg() {
+            if (!jpeg_worker.joinable())
+                return;
+            {
+                std::unique_lock lock(jpeg_mutex);
+                jpeg_cv.wait(lock, [&] { return jpeg_queue.empty() && !jpeg_busy; });
+                jpeg_stop = true;
+            }
+            jpeg_cv.notify_all();
+            jpeg_worker = {};
+        }
+        void updateJpegStats(Snapshot& state) {
+            std::lock_guard lock(jpeg_mutex);
+            state.camera_images_written = camera_images_written.load();
+            state.jpeg_failures = jpeg_failures.load();
+            jpeg_encode_ms.publish(state.jpeg_encodes, state.jpeg_ms_median, state.jpeg_ms_mean, state.jpeg_ms_p95);
+            jpeg_copy_ms.publish(state.jpeg_copies, state.jpeg_copy_ms_median, state.jpeg_copy_ms_mean, state.jpeg_copy_ms_p95);
+        }
+        size_t retainedPreviewCount() const {
+            size_t count = 0;
+            size_t visited = 0;
+            for (auto it = keyframes.rbegin(); it != keyframes.rend(); ++it) {
+                if (options.no_dense && visited++ == tracking_only_preview_ring)
+                    break;
+                for (const auto& camera : it->second)
+                    if (camera.image_rgb.is_valid())
+                        ++count;
+            }
+            return count;
+        }
+        void evictOldKeyframePreviews() {
+            if (options.no_dense) {
+                if (keyframes.size() > tracking_only_preview_ring) {
+                    auto evicted = keyframes.rbegin();
+                    std::advance(evicted, tracking_only_preview_ring);
+                    for (auto& camera : evicted->second)
+                        camera.image_rgb = {};
+                    changed_display_pairs.insert(evicted->first);
+                }
+                return;
+            }
+            if (last_keyframe_time < preview_retention_seconds)
+                return;
+            const auto cutoff = last_keyframe_time - preview_retention_seconds;
+            for (auto& [pair_index, pair] : keyframes) {
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    auto& camera = pair[lens];
+                    if (!cameras.uses_camera(lens) || camera.timestamp >= cutoff || !camera.image_rgb.is_valid())
+                        continue;
+                    camera.image_rgb = {};
+                }
+            }
+        }
+        void stopPersist() {
+            {
+                std::lock_guard lock(persist_mutex);
+                persist_stop = true;
+            }
+            persist_cv.notify_all();
+            persist_worker = {};
+            drainJpeg();
+        }
+        void persistLoop() {
+            for (;;) {
+                DepthPersistJob job;
+                {
+                    std::unique_lock lock(persist_mutex);
+                    persist_cv.wait(lock, stop, [&] { return persist_stop || !persist_queue.empty(); });
+                    if (stop.stop_requested() || persist_queue.empty())
+                        break;
+                    job = std::move(persist_queue.front());
+                    persist_queue.pop_front();
+                }
+                persist_cv.notify_all();
+                try {
+                    captureDepthExposureBody(job, nullptr);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Rig depth exposure persistence failed: {}", e.what());
+                } catch (...) {
+                    LOG_ERROR("Rig depth exposure persistence failed with unknown error");
+                }
+            }
+        }
+        void captureDepthExposureBody(const DepthPersistJob& job, Snapshot* jpeg_state) {
+            if (!depth_projector)
+                return;
+            const auto& pose = job.pose;
+            const auto& observations = job.observations;
+            const bool periodic_sample = job.periodic;
+            const auto image_up = options.upright_learned_depth ? tracker->rigImageUp(pose.timestamp) : std::nullopt;
+            const Eigen::Vector3d world_up = image_up ? Eigen::Vector3d(pose.rotation.transpose() * *image_up) : Eigen::Vector3d::Zero();
+            std::vector<std::pair<unsigned, unsigned>> tasks;
+            tasks.reserve(12);
+            for (unsigned lens = 0; lens < 2; ++lens) {
+                if (!cameras.uses_camera(lens) || !job.rgb[lens].is_valid())
+                    continue;
+                for (unsigned face = 0; face < 6; ++face) {
+                    if (depth_projector->usable(lens, face))
+                        tasks.emplace_back(lens, face);
+                }
+            }
+            if (tasks.empty())
+                return;
+            std::vector<CameraSample> views(tasks.size());
+            std::vector<double> task_jpeg_ms(tasks.size(), 0.0);
+            tbb::task_arena arena(std::min<int>(6, int(tasks.size())));
+            arena.execute([&] {
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, tasks.size(), 1), [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t idx = range.begin(); idx < range.end(); ++idx) {
+                        const auto [lens, face] = tasks[idx];
+                        const auto& rectification_rgb = job.rgb[lens];
+                        auto view = depth_projector->observe(pose, lens, face, observations);
+                        view.periodic_depth_sample = periodic_sample;
+                        depth_projector->rectify(view, rectification_rgb, job.mask[lens]);
+                        view.depth_image_up_available = bool(image_up);
+                        view.depth_image_up_reason = image_up ? "causal_imu" : options.upright_learned_depth ? "causal_imu_unavailable"
+                                                                                                             : "upright_disabled";
+                        if (image_up)
+                            view.depth_image_up = glm::transpose(view.rotation) * glm::dvec3(world_up.x(), world_up.y(), world_up.z());
+                        if (image_up)
+                            view.depth_image_quarter_turns = mogeUprightQuarterTurn(
+                                glm::transpose(view.rotation) * glm::dvec3(world_up.x(), world_up.y(), world_up.z()));
+                        view.map_version = job.map_version;
+                        // Keep rectified cubemap faces strictly internal to MoGe depth inference;
+                        // COLMAP 3DGS export uses the native full-resolution lens frames directly.
+                        view.depth_image_path = depth_rgb_directory /
+                                                std::format("rig_depth_{:012}_lens{}_face{}.jpg", pose.pair_index, lens + 1, face);
+                        const auto began = Clock::now();
+                        core::save_image_u8(view.depth_image_path, view.image_rgb, 85);
+                        task_jpeg_ms[idx] = elapsed(began) * 1000;
+                        // Retain the shared immutable depth_valid_mask (~256 KB per face
+                        // across the entire recording) for MoGe inference, anchor projection,
+                        // and learned depth refinement; release per-frame RGB pixels once persisted.
+                        view.image_rgb = {};
+                        view.physical_rgb = {};
+                        views[idx] = std::move(view);
+                    }
+                });
+            });
+            if (jpeg_state) {
+                for (const double ms : task_jpeg_ms)
+                    jpeg_state->jpeg_ms += ms;
+            }
+            std::lock_guard lock(inventory_mutex);
+            for (auto& view : views)
+                depth_views.emplace(view.id, std::move(view));
+        }
+        void captureDepthExposure(const rig::FramePose& pose, const rig::MapSnapshot& map, Snapshot& state,
+                                  bool periodic_sample) {
+            if (!depth_projector)
+                return;
+            DepthPersistJob job;
+            job.pose = pose;
+            job.periodic = periodic_sample;
+            job.map_version = state.map_version;
+            job.observations = map.depth_observations;
+            for (unsigned lens = 0; lens < 2; ++lens)
+                if (cameras.uses_camera(lens)) {
+                    job.rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
+                    if (frame.cameras[lens].mask.is_valid())
+                        job.mask[lens] = frame.cameras[lens].mask;
+                }
+            if (persist_worker.joinable()) {
+                {
+                    std::unique_lock lock(persist_mutex);
+                    persist_cv.wait(lock, stop, [&] { return persist_stop || persist_queue.size() < 16; });
+                    if (persist_stop || stop.stop_requested())
+                        return;
+                    persist_queue.push_back(std::move(job));
+                }
+                persist_cv.notify_one();
+                return;
+            }
+            captureDepthExposureBody(job, &state);
+        }
+        bool publishMap(Snapshot& state, bool force = false, FrameTiming* timing = nullptr) {
+            const auto publish_started = Clock::now();
+            const auto capture_plan = rigPlanDepthCapture(
+                {tracked.initialized, tracked.lost, tracked.last_frame_was_keyframe, frame.timestamp,
+                 frame.pair_index, last_keyframe_time, last_depth_time, captured_depth_pairs.contains(frame.pair_index),
+                 keyframes.contains(frame.pair_index), bool(depth_projector), tracked.pose_valid},
+                options.rig_display_interval_s);
+            const double effective_bulk_interval = std::max(options.bulk_publish_interval, 4.0 * last_bulk_duration_s);
+            const bool bulk = force || !state.points.is_valid() ||
+                              (sparseMapPublishDue(false, state.points.is_valid(), elapsed(last_bulk),
+                                                   effective_bulk_interval) &&
+                               frame.pair_index >= last_bulk_pair + 6);
+            const bool loop_changed = state.loop_closures != last_depth_sync_loops;
+            const bool depth_sync_due =
+                force || (bulk && !options.no_dense && depth_projector &&
+                          (last_depth_sync == Clock::time_point{} || loop_changed || elapsed(last_depth_sync) >= 3.0));
+            const bool snapshot_due = force || options.sparse_publish_interval == 0 ||
+                                      last_sparse_publish == Clock::time_point{} ||
+                                      elapsed(last_sparse_publish) >= options.sparse_publish_interval;
+            const bool semantic_work_due = bulk || capture_plan.display_interval_consumed ||
+                                           capture_plan.capture_depth_exposure ||
+                                           options.physical_landmark_consensus;
+            if (!snapshot_due && !semantic_work_due)
+                return false;
+            auto phase_begin = Clock::now();
+            const auto map = tracker->rigMap(
+                bulk, depth_sync_due || (force && !options.diagnostics_directory.empty() && options.diagnostic_depth_outputs),
+                !force);
+            if (timing) {
+                timing->rig_snapshot_ms = map.map_export_ms;
+                timing->rig_map_lock_wait_ms = map.map_lock_wait_ms;
+                timing->rig_covisibility_ms = map.covisibility_ms;
+                timing->rig_provenance_ms = map.provenance_ms;
+            }
+            phase_begin = Clock::now();
+            const auto& recent = map.poses;
+            std::unordered_set<uint64_t> dirty_pose_pairs;
+            if (depth_sync_due && !force)
+                dirty_pose_pairs.reserve(recent.size() * 2 + 8);
+            for (const auto& pose : recent) {
+                if (depth_sync_due && !force)
+                    dirty_pose_pairs.insert(pose.pair_index);
+                if (pose.pair_index == frame.pair_index) {
+                    tracked.rotation = pose.rotation;
+                    tracked.center = pose.center;
+                }
+            }
+            std::unique_lock inventory_lock(inventory_mutex, std::defer_lock);
+            const bool update_inventory_poses = depth_projector && bulk;
+            if (update_inventory_poses)
+                inventory_lock.lock();
+            const bool incremental_poses = bulk && !map.poses_complete;
+            bool pruned_keyframes = false;
+            if (bulk && map.poses_complete) {
+                std::unordered_set<uint64_t> authoritative_pairs;
+                authoritative_pairs.reserve(recent.size() * 2 + 8);
+                for (const auto& pose : recent)
+                    authoritative_pairs.insert(pose.pair_index);
+                if (!options.no_dense) {
+                    std::erase_if(trajectory, [&](const auto& entry) {
+                        return !authoritative_pairs.contains(entry.first);
+                    });
+                }
+                for (auto it = keyframes.begin(); it != keyframes.end();) {
+                    if (!authoritative_pairs.contains(it->first)) {
+                        changed_display_pairs.erase(it->first);
+                        it = keyframes.erase(it);
+                        pruned_keyframes = true;
+                    } else {
+                        ++it;
+                    }
+                }
+                if (update_inventory_poses) {
+                    std::erase_if(depth_views, [&](const auto& entry) {
+                        return !authoritative_pairs.contains(uint64_t(entry.first / 12));
+                    });
+                }
+            }
+            std::shared_ptr<RevisionedBuffer<TrackedCameraPose>> history;
+            if (options.no_dense && bulk) {
+                history = incremental_poses && state.trajectory_history
+                              ? std::make_shared<RevisionedBuffer<TrackedCameraPose>>(*state.trajectory_history)
+                              : std::make_shared<RevisionedBuffer<TrackedCameraPose>>();
+            }
+            for (const auto& pose : recent) {
+                auto primary = cameraSample(pose, cameras.cameras[primaryLens()], primaryLens(), static_cast<uint32_t>(pose.pair_index));
+                if (history) {
+                    const auto* old = history->find(primary.id);
+                    primary.starts_segment = old ? old->starts_segment
+                                                 : primary.id == 0 || !history->find(primary.id - 1);
+                    history->upsert(primary.id, {primary.id, primary.timestamp, primary.rotation, primary.center, primary.starts_segment},
+                                    state.bulk_revision + 1);
+                } else {
+                    if (options.no_dense && state.trajectory_history) {
+                        const auto& published = *state.trajectory_history;
+                        const bool has_previous = !state.trajectory.empty() || !published.empty();
+                        const uint32_t previous_id = !state.trajectory.empty() ? state.trajectory.back().id : !published.empty() ? published.back().id
+                                                                                                                                 : 0;
+                        primary.starts_segment = !has_previous || previous_id + 1 != pose.pair_index;
+                    } else {
+                        const auto previous = trajectory.lower_bound(pose.pair_index);
+                        primary.starts_segment = previous == trajectory.begin() || std::prev(previous)->first + 1 != pose.pair_index;
+                    }
+                    trajectory[pose.pair_index] = primary;
+                }
+                if (const auto it = keyframes.find(pose.pair_index); it != keyframes.end()) {
+                    for (unsigned lens = 0; lens < 2; ++lens) {
+                        if (!cameras.uses_camera(lens))
+                            continue;
+                        const auto corrected = cameraSample(pose, cameras.cameras[lens], lens, it->second[lens].id);
+                        if (it->second[lens].rotation != corrected.rotation || it->second[lens].center != corrected.center) {
+                            changed_display_pairs.insert(pose.pair_index);
+                        }
+                        it->second[lens].rotation = corrected.rotation;
+                        it->second[lens].center = corrected.center;
+                        it->second[lens].pair_index = pose.pair_index;
+                    }
+                }
+                if (update_inventory_poses) {
+                    auto depth_view = depth_views.lower_bound(uint32_t(pose.pair_index * 12));
+                    while (depth_view != depth_views.end() && depth_view->first / 12 == pose.pair_index) {
+                        depth_projector->updatePose(depth_view->second, pose);
+                        ++depth_view;
+                    }
+                }
+            }
+            if (inventory_lock.owns_lock())
+                inventory_lock.unlock();
+            if (bulk) {
+                state.trajectory.clear();
+                if (history) {
+                    state.trajectory_history = std::move(history);
+                } else {
+                    state.trajectory.reserve(trajectory.size());
+                    for (const auto& [id, pose] : trajectory)
+                        state.trajectory.push_back(pose);
+                }
+            } else {
+                // A non-bulk snapshot contains only the current pose. Keep the
+                // complete already-published history and append that sample.
+                for (const auto& pose : recent) {
+                    const auto& sample = trajectory.at(pose.pair_index);
+                    const auto found = std::lower_bound(state.trajectory.begin(), state.trajectory.end(), sample.id,
+                                                        [](const CameraSample& camera, uint32_t id) { return camera.id < id; });
+                    if (found == state.trajectory.end() || found->id != sample.id)
+                        state.trajectory.insert(found, sample);
+                    else
+                        *found = sample;
+                }
+            }
+            if (bulk) {
+                state.tracked_frames = state.trajectory_history ? state.trajectory_history->size() : state.trajectory.size();
+                const auto traj = state.trajectorySamples();
+                const auto imu_est = gravity.estimate(traj);
+                if (imu_est.available) {
+                    state.gravity_alignment = imu_est;
+                } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
+                    const auto visual = estimateVisualGravityFromPoses(traj);
+                    if (visual.available) {
+                        const bool accept_visual =
+                            !state.gravity_alignment.available ||
+                            (visual.samples >= state.gravity_alignment.samples &&
+                             glm::dot(visual.down_map, state.gravity_alignment.down_map) > 0.85);
+                        if (accept_visual)
+                            state.gravity_alignment = visual;
+                    }
+                    // Never overwrite an already-valid visual upright estimate with identity when
+                    // the camera climbs stairs or turns off-plane!
+                }
+            }
+            if (timing)
+                timing->rig_pose_publication_ms = elapsed(phase_begin) * 1000;
+            if (bulk) {
+                phase_begin = Clock::now();
+                if (sparse_points.apply(map.points, map.removed_point_ids, map.points_complete))
+                    sparse_points.publish(state.points, state.colors);
+                const auto& points = sparse_points.points();
+                state.map_points = points.size();
+                if (timing)
+                    timing->rig_point_publication_ms = elapsed(phase_begin) * 1000;
+                phase_begin = Clock::now();
+                delayed_anchor_imported = delayed_anchor_rejected_mask = delayed_anchor_rejected_duplicate =
+                    delayed_anchor_rejected_erased = delayed_anchor_rejected_wrong_view = 0;
+                delayed_anchor_rejected_geometry = 0;
+                if (!options.no_dense && depth_projector && depth_sync_due) {
+                    std::lock_guard lock(inventory_mutex);
+                    if (!depth_views.empty()) {
+                        std::unordered_map<uint64_t, Eigen::Vector3d> positions;
+                        positions.reserve(points.size());
+                        for (const auto& point : points)
+                            positions.emplace(point.id, point.position);
+                        std::unordered_map<uint64_t, std::vector<const rig::DepthObservation*>> delayed_by_pair;
+                        delayed_by_pair.reserve(map.provenance_handoff.live_keyframe_pair_indices.size());
+                        using Bindings = std::unordered_map<ViewEndpointKey, uint64_t, ViewEndpointHash>;
+                        std::unordered_map<uint64_t, Bindings> current_keyframe_bindings;
+                        for (const auto pair : map.provenance_handoff.live_keyframe_pair_indices)
+                            current_keyframe_bindings.try_emplace(pair);
+                        for (const auto& observation : map.keyframe_depth_observations) {
+                            delayed_by_pair[observation.pair_index].push_back(&observation);
+                            const auto physical = rigPhysicalObservationId(observation.pair_index, observation.lens,
+                                                                           observation.physical_keypoint_index);
+                            current_keyframe_bindings[observation.pair_index].emplace(
+                                ViewEndpointKey{observation.keypoint_index, physical}, observation.landmark_id);
+                        }
+                        std::unordered_map<uint64_t, double> pair_time;
+                        pair_time.reserve(depth_views.size());
+                        for (const auto& [vid, camera] : depth_views)
+                            pair_time.emplace(uint64_t(vid / 12), camera.timestamp);
+                        size_t refreshed_views_this_tick = 0;
+                        std::vector<std::pair<uint32_t, CameraSample*>> views_to_project;
+                        for (auto& [id, view] : depth_views) {
+                            const uint64_t view_pair = uint64_t(id / 12);
+                            const bool in_active_window = (view_pair + 150 >= frame.pair_index);
+                            if (!force && !loop_changed && view.projected_depth_anchors &&
+                                !in_active_window && !dirty_pose_pairs.contains(view_pair))
+                                continue;
+                            ++refreshed_views_this_tick;
+                            const auto& measured = view.depthObservations();
+                            std::vector<float> anchors;
+                            std::vector<uint32_t> landmark_ids, retained_indices;
+                            std::unordered_set<uint32_t> used_landmarks;
+                            anchors.reserve(measured.landmark_ids.size() * 3);
+                            landmark_ids.reserve(measured.landmark_ids.size());
+                            retained_indices.reserve(measured.landmark_ids.size());
+                            for (size_t i = 0; i < measured.landmark_ids.size(); ++i) {
+                                auto landmark_id = measured.landmark_ids[i];
+                                if (const auto replacement = map.landmark_replacements.find(landmark_id);
+                                    replacement != map.landmark_replacements.end()) {
+                                    landmark_id = replacement->second;
+                                    ++depth_anchor_replacements;
+                                }
+                                // A rejected KF measurement can disappear while
+                                // its landmark survives in other cameras. Retire
+                                // that association, not just erased landmarks.
+                                // Periodic-only/culled-KF views have no authoritative
+                                // current bindings and keep their original rays.
+                                if (const auto bindings = current_keyframe_bindings.find(uint64_t(id / 12));
+                                    bindings != current_keyframe_bindings.end()) {
+                                    const auto current = bindings->second.find(
+                                        {measured.keypoint_indices.at(i), measured.physical_observation_ids.at(i)});
+                                    if (current == bindings->second.end() || current->second != landmark_id) {
+                                        ++depth_anchor_retired_associations;
+                                        ++depth_anchor_removals;
+                                        continue;
+                                    }
+                                }
+                                const auto found = positions.find(landmark_id);
+                                // Follow SLAM landmark merges while retaining the
+                                // original measured ray. Truly culled points cannot
+                                // support depth; merged duplicates count only once.
+                                if (found == positions.end()) {
+                                    const auto reason = map.landmark_erasures.find(landmark_id);
+                                    ++depth_anchor_erasure_reasons[reason == map.landmark_erasures.end() ? 5 : reason->second];
+                                    ++depth_anchor_removals;
+                                    continue;
+                                }
+                                if (!used_landmarks.insert(landmark_id).second) {
+                                    ++depth_anchor_duplicates;
+                                    ++depth_anchor_removals;
+                                    continue;
+                                }
+                                const auto& world = found->second;
+                                const glm::dvec3 optical = glm::transpose(view.rotation) *
+                                                           (glm::dvec3(world.x(), world.y(), world.z()) - view.center);
+                                for (int axis = 0; axis < 3; ++axis)
+                                    anchors.push_back(float(optical[axis]));
+                                landmark_ids.push_back(landmark_id);
+                                retained_indices.push_back(static_cast<uint32_t>(i));
+                            }
+                            if (!view.depth_anchors.is_valid() || view.depth_anchors.numel() != anchors.size() ||
+                                std::memcmp(view.depth_anchors.ptr<float>(), anchors.data(), anchors.size() * sizeof(float))) {
+                                view.depth_anchors = core::Tensor::empty_unpinned({anchors.size() / 3, 3});
+                                if (!anchors.empty())
+                                    std::copy(anchors.begin(), anchors.end(), view.depth_anchors.ptr<float>());
+                            }
+                            // Pose-only updates change optical XYZ, not measured
+                            // rays or detection identities. Preserve their shared
+                            // allocation until a landmark is removed or replaced.
+                            if (landmark_ids != measured.landmark_ids) {
+                                auto updated = std::make_shared<DepthAnchorObservations>();
+                                updated->landmark_ids = std::move(landmark_ids);
+                                updated->keypoint_indices.reserve(retained_indices.size());
+                                updated->observation_ids.reserve(retained_indices.size());
+                                updated->physical_observation_ids.reserve(retained_indices.size());
+                                updated->observed_bearings.reserve(retained_indices.size());
+                                for (const auto i : retained_indices) {
+                                    updated->keypoint_indices.push_back(measured.keypoint_indices[i]);
+                                    updated->observation_ids.push_back(measured.observation_ids[i]);
+                                    updated->physical_observation_ids.push_back(measured.physical_observation_ids.at(i));
+                                    updated->observed_bearings.push_back(measured.observed_bearings[i]);
+                                }
+                                view.depth_observations = std::move(updated);
+                            }
+                            const uint64_t pair = uint64_t(id / 12);
+                            if (const auto delayed = delayed_by_pair.find(pair); delayed != delayed_by_pair.end()) {
+                                const auto& current = view.depthObservations();
+                                const bool rows_aligned =
+                                    current.landmark_ids.size() == current.keypoint_indices.size() &&
+                                    current.landmark_ids.size() == current.observation_ids.size() &&
+                                    current.landmark_ids.size() == current.physical_observation_ids.size() &&
+                                    current.landmark_ids.size() == current.observed_bearings.size();
+                                const bool anchors_aligned =
+                                    (!current.landmark_ids.empty() && view.depth_anchors.is_valid() &&
+                                     view.depth_anchors.device() == core::Device::CPU &&
+                                     view.depth_anchors.dtype() == core::DataType::Float32 &&
+                                     view.depth_anchors.ndim() == 2 && view.depth_anchors.shape()[1] == 3 &&
+                                     view.depth_anchors.shape()[0] == current.landmark_ids.size()) ||
+                                    (current.landmark_ids.empty() &&
+                                     (!view.depth_anchors.is_valid() || view.depth_anchors.numel() == 0));
+                                const int face_extent = (view.image_width > 0 && view.image_width == view.image_height)
+                                                            ? view.image_width
+                                                            : kRigDepthFaceExtent;
+                                const bool have_mask =
+                                    rows_aligned && anchors_aligned && view.depth_valid_mask.is_valid() &&
+                                    view.depth_valid_mask.device() == core::Device::CPU &&
+                                    view.depth_valid_mask.dtype() == core::DataType::UInt8 &&
+                                    view.depth_valid_mask.numel() ==
+                                        size_t(face_extent) * size_t(face_extent);
+                                if (have_mask) {
+                                    std::unordered_set<uint32_t> used(current.landmark_ids.begin(),
+                                                                      current.landmark_ids.end());
+                                    std::unordered_set<ViewEndpointKey, ViewEndpointHash> held;
+                                    held.reserve(current.keypoint_indices.size());
+                                    for (size_t i = 0; i < current.keypoint_indices.size(); ++i)
+                                        held.insert({current.keypoint_indices[i], current.physical_observation_ids[i]});
+                                    const uint8_t* mask = view.depth_valid_mask.ptr<uint8_t>();
+                                    const Eigen::Matrix3d face_rotation =
+                                        rigDepthFaceRotation(view.depth_view_index % 6);
+                                    std::shared_ptr<DepthAnchorObservations> imported;
+                                    std::vector<float> imported_anchors;
+                                    for (const auto* observation : delayed->second) {
+                                        if (observation->pair_index != pair) {
+                                            ++delayed_anchor_rejected_wrong_view;
+                                            continue;
+                                        }
+                                        if (observation->lens != view.lens_index)
+                                            continue;
+                                        if (observation->physical_keypoint_index == UINT32_MAX ||
+                                            observation->landmark_id > UINT32_MAX ||
+                                            !rigDelayedAnchorMatchesView(observation->pair_index, observation->lens,
+                                                                         observation->bearing, id))
+                                            continue;
+                                        auto landmark_id = static_cast<uint32_t>(observation->landmark_id);
+                                        if (const auto replacement = map.landmark_replacements.find(landmark_id);
+                                            replacement != map.landmark_replacements.end())
+                                            landmark_id = replacement->second;
+                                        const auto found = positions.find(landmark_id);
+                                        if (found == positions.end()) {
+                                            ++delayed_anchor_rejected_erased;
+                                            continue;
+                                        }
+                                        const uint64_t physical = rigPhysicalObservationId(
+                                            pair, observation->lens, observation->physical_keypoint_index);
+                                        const ViewEndpointKey endpoint{observation->keypoint_index, physical};
+                                        const bool landmark_new = used.insert(landmark_id).second;
+                                        const bool endpoint_new = held.insert(endpoint).second;
+                                        if (!landmark_new || !endpoint_new) {
+                                            if (landmark_new)
+                                                used.erase(landmark_id);
+                                            if (endpoint_new)
+                                                held.erase(endpoint);
+                                            ++delayed_anchor_rejected_duplicate;
+                                            continue;
+                                        }
+                                        const Eigen::Vector3d view_bearing = face_rotation.transpose() * observation->bearing;
+                                        if (!rigDelayedAnchorPassesExposureMask(
+                                                view_bearing,
+                                                std::span<const uint8_t>(mask, size_t(face_extent) *
+                                                                                   size_t(face_extent)),
+                                                face_extent)) {
+                                            used.erase(landmark_id);
+                                            held.erase(endpoint);
+                                            ++delayed_anchor_rejected_mask;
+                                            continue;
+                                        }
+                                        const glm::dvec3 world(found->second.x(), found->second.y(), found->second.z());
+                                        const auto optical =
+                                            glm::transpose(view.rotation) * (world - view.center);
+                                        if (!(optical.z > 0) || !std::isfinite(float(optical.x)) ||
+                                            !std::isfinite(float(optical.y)) || !std::isfinite(float(optical.z))) {
+                                            used.erase(landmark_id);
+                                            held.erase(endpoint);
+                                            ++delayed_anchor_rejected_geometry;
+                                            continue;
+                                        }
+                                        if (!imported) {
+                                            imported = std::make_shared<DepthAnchorObservations>();
+                                            imported->landmark_ids = current.landmark_ids;
+                                            imported->keypoint_indices = current.keypoint_indices;
+                                            imported->observation_ids = current.observation_ids;
+                                            imported->physical_observation_ids = current.physical_observation_ids;
+                                            imported->observed_bearings = current.observed_bearings;
+                                        }
+                                        imported->landmark_ids.push_back(landmark_id);
+                                        imported->keypoint_indices.push_back(observation->keypoint_index);
+                                        imported->observation_ids.push_back(
+                                            ((pair * 2 + observation->lens) << 32) |
+                                            (uint64_t(observation->keypoint_index) + 1));
+                                        imported->physical_observation_ids.push_back(physical);
+                                        imported->observed_bearings.push_back(
+                                            {view_bearing.x(), view_bearing.y(), view_bearing.z()});
+                                        imported_anchors.push_back(float(optical.x));
+                                        imported_anchors.push_back(float(optical.y));
+                                        imported_anchors.push_back(float(optical.z));
+                                        ++delayed_anchor_imported;
+                                        ++delayed_anchor_imported_total;
+                                    }
+                                    if (imported) {
+                                        std::vector<float> combined;
+                                        if (view.depth_anchors.is_valid() &&
+                                            view.depth_anchors.device() == core::Device::CPU &&
+                                            view.depth_anchors.ndim() == 2 && view.depth_anchors.shape()[1] == 3)
+                                            combined.assign(view.depth_anchors.ptr<float>(),
+                                                            view.depth_anchors.ptr<float>() + view.depth_anchors.numel());
+                                        combined.insert(combined.end(), imported_anchors.begin(), imported_anchors.end());
+                                        view.depth_anchors = core::Tensor::empty_unpinned({combined.size() / 3, 3});
+                                        if (!combined.empty())
+                                            std::copy(combined.begin(), combined.end(), view.depth_anchors.ptr<float>());
+                                        view.depth_observations = std::move(imported);
+                                    }
+                                }
+                            }
+                            // Projected landmarks are calibration evidence, never
+                            // detections or endpoints in the measured image graph.
+                            constexpr size_t anchor_limit = 512;
+                            const auto& own = view.depthObservations();
+                            std::unordered_set<uint32_t> supplied_landmarks(own.landmark_ids.begin(), own.landmark_ids.end());
+                            std::unordered_set<uint64_t> supplied_physical(own.physical_observation_ids.begin(), own.physical_observation_ids.end());
+                            const size_t own_count = supplied_landmarks.size();
+                            const size_t supplied =
+                                own_count + (view.projected_depth_anchors ? view.projected_depth_anchors->size() : 0);
+                            const bool compute_neighbour_projections =
+                                !view.projected_depth_anchors ||
+                                (view.map_version != map.geometry_version && (force || supplied < 80));
+                            if (!compute_neighbour_projections) {
+                                auto updated = std::make_shared<std::vector<ProjectedDepthAnchor>>();
+                                updated->reserve(view.projected_depth_anchors->size());
+                                bool changed = false;
+                                for (const auto& anchor : *view.projected_depth_anchors) {
+                                    auto landmark_id = anchor.landmark_id;
+                                    if (const auto replacement = map.landmark_replacements.find(landmark_id);
+                                        replacement != map.landmark_replacements.end())
+                                        landmark_id = replacement->second;
+                                    if (supplied_landmarks.contains(landmark_id) ||
+                                        supplied_physical.contains(anchor.source_physical_observation_id)) {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    const auto found = positions.find(landmark_id);
+                                    if (found == positions.end()) {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    const glm::dvec3 world(found->second.x(), found->second.y(), found->second.z());
+                                    if (landmark_id != anchor.landmark_id || world != anchor.world)
+                                        changed = true;
+                                    supplied_landmarks.insert(landmark_id);
+                                    supplied_physical.insert(anchor.source_physical_observation_id);
+                                    updated->push_back({landmark_id, anchor.source_physical_observation_id, world});
+                                }
+                                if (changed)
+                                    view.projected_depth_anchors = std::move(updated);
+                                view.map_version = map.geometry_version;
+                                continue;
+                            }
+                            views_to_project.emplace_back(id, &view);
+                        }
+                        if (!views_to_project.empty()) {
+                            std::mutex diag_mutex;
+                            const auto project_view = [&](size_t idx) {
+                                const uint32_t id = views_to_project[idx].first;
+                                CameraSample& view = *views_to_project[idx].second;
+                                const uint64_t pair = uint64_t(id / 12);
+                                constexpr size_t anchor_limit = 512;
+                                const auto& own = view.depthObservations();
+                                std::unordered_set<uint32_t> supplied_landmarks(own.landmark_ids.begin(), own.landmark_ids.end());
+                                std::unordered_set<uint64_t> supplied_physical(own.physical_observation_ids.begin(), own.physical_observation_ids.end());
+                                const size_t own_count = supplied_landmarks.size();
+                                auto projected = std::make_shared<std::vector<ProjectedDepthAnchor>>();
+                                const size_t capacity = anchor_limit - std::min(anchor_limit, own_count);
+                                projected->reserve(capacity);
+                                size_t projected_out = 0, duplicates = 0, capped = 0, outside_lens = 0;
+                                size_t continuous_domain_out = 0, occluded = 0;
+                                const auto visibility = rigDepthProjectionVisibility(view, points);
+                                nlohmann::json refused = nlohmann::json::array();
+                                std::set<std::pair<uint32_t, uint64_t>> refused_ids;
+                                const auto refuse = [&](uint32_t landmark, uint64_t physical, const char* reason,
+                                                        uint32_t blocker = UINT32_MAX) {
+                                    if (force && options.diagnostic_depth_outputs && !options.diagnostics_directory.empty() &&
+                                        refused_ids.emplace(landmark, physical).second)
+                                        refused.push_back({{"landmark_id", landmark}, {"source_physical_observation_id", physical}, {"reason", reason}, {"blocker_landmark_id", blocker}});
+                                };
+                                nlohmann::json counts = nlohmann::json::array({std::min(anchor_limit, own_count)});
+                                std::vector<uint64_t> source_pairs;
+                                std::unordered_set<uint64_t> source_seen;
+                                source_pairs.push_back(pair);
+                                source_seen.insert(pair);
+                                if (const auto neighbours = map.depth_covisibility_neighbour_pairs.find(pair);
+                                    neighbours != map.depth_covisibility_neighbour_pairs.end()) {
+                                    for (const uint64_t source_pair : neighbours->second) {
+                                        if (!source_seen.insert(source_pair).second)
+                                            continue;
+                                        source_pairs.push_back(source_pair);
+                                        if (source_pairs.size() >= 11)
+                                            break;
+                                    }
+                                }
+                                if (source_pairs.size() < 11) {
+                                    std::vector<std::pair<double, uint64_t>> temporal;
+                                    for (const auto& [source_pair, observations] : delayed_by_pair) {
+                                        if (source_seen.contains(source_pair) || observations.empty())
+                                            continue;
+                                        const auto found = pair_time.find(source_pair);
+                                        if (found == pair_time.end() || !std::isfinite(found->second))
+                                            continue;
+                                        temporal.emplace_back(std::abs(found->second - view.timestamp), source_pair);
+                                    }
+                                    std::sort(temporal.begin(), temporal.end());
+                                    for (const auto& [dt, source_pair] : temporal) {
+                                        source_pairs.push_back(source_pair);
+                                        source_seen.insert(source_pair);
+                                        if (source_pairs.size() >= 11)
+                                            break;
+                                    }
+                                }
+                                const glm::dmat3 view_Rt = glm::transpose(view.rotation);
+                                for (const uint64_t source_pair : source_pairs) {
+                                    if (const auto source = delayed_by_pair.find(source_pair); source != delayed_by_pair.end()) {
+                                        for (const auto* observation : source->second) {
+                                            if (source_pair == pair && observation->lens == view.lens_index)
+                                                continue;
+                                            const auto found = positions.find(observation->landmark_id);
+                                            if (found == positions.end() || observation->landmark_id > UINT32_MAX)
+                                                continue;
+                                            const uint64_t physical = rigPhysicalObservationId(source_pair, observation->lens,
+                                                                                               observation->physical_keypoint_index);
+                                            if (supplied_landmarks.contains(uint32_t(observation->landmark_id)) || supplied_physical.contains(physical)) {
+                                                ++duplicates;
+                                                continue;
+                                            }
+                                            const auto& position = found->second;
+                                            const glm::dvec3 world(position.x(), position.y(), position.z());
+                                            const auto optical = view_Rt * (world - view.center);
+                                            const double x = view.fx * optical.x / optical.z + view.cx;
+                                            const double y = view.fy * optical.y / optical.z + view.cy;
+                                            if (!(optical.z > 0) || !std::isfinite(optical.z) || !std::isfinite(x) || !std::isfinite(y) ||
+                                                x < 2 || y < 2 || x >= view.image_width - 2 || y >= view.image_height - 2) {
+                                                ++projected_out;
+                                                continue;
+                                            }
+                                            const int pixel_x = int(std::lround(x)), pixel_y = int(std::lround(y));
+                                            if (pixel_x < 2 || pixel_y < 2 || pixel_x >= view.image_width - 2 || pixel_y >= view.image_height - 2) {
+                                                ++projected_out;
+                                                continue;
+                                            }
+                                            if (view.depth_valid_mask.is_valid() &&
+                                                !view.depth_valid_mask.ptr<uint8_t>()[size_t(pixel_y) * view.image_width + pixel_x]) {
+                                                ++projected_out;
+                                                ++outside_lens;
+                                                continue;
+                                            }
+                                            if (!rigProjectedAnchorInPhysicalDomain(view, cameras.cameras[view.lens_index], world)) {
+                                                ++projected_out;
+                                                ++continuous_domain_out;
+                                                refuse(uint32_t(observation->landmark_id), physical, "continuous_physical_domain");
+                                                continue;
+                                            }
+                                            if (const auto blocker = visibility.occluder(world)) {
+                                                ++projected_out;
+                                                ++occluded;
+                                                refuse(uint32_t(observation->landmark_id), physical, "nearer_live_map_structure", *blocker);
+                                                continue;
+                                            }
+                                            supplied_landmarks.insert(uint32_t(observation->landmark_id));
+                                            supplied_physical.insert(physical);
+                                            if (projected->size() >= capacity) {
+                                                ++capped;
+                                                continue;
+                                            }
+                                            projected->push_back({uint32_t(observation->landmark_id), physical, world});
+                                        }
+                                    }
+                                    counts.push_back(std::min(anchor_limit, own_count) + projected->size());
+                                }
+                                bool unchanged = view.projected_depth_anchors && view.projected_depth_anchors->size() == projected->size();
+                                for (size_t i = 0; unchanged && i < projected->size(); ++i) {
+                                    const auto& a = view.projected_depth_anchors->at(i);
+                                    const auto& b = projected->at(i);
+                                    unchanged = a.landmark_id == b.landmark_id &&
+                                                a.source_physical_observation_id == b.source_physical_observation_id && a.world == b.world;
+                                }
+                                if (!unchanged)
+                                    view.projected_depth_anchors = std::move(projected);
+                                if (force && options.diagnostic_depth_outputs && !options.diagnostics_directory.empty()) {
+                                    std::lock_guard diag_lock(diag_mutex);
+                                    projected_anchor_diagnostics[id] = {{"id", id}, {"lens", view.lens_index}, {"face", view.depth_view_index % 6}, {"map_version", map.geometry_version}, {"own", own.landmark_ids.size()}, {"own_unique_landmarks", own_count}, {"neighbour", view.projected_depth_anchors->size()}, {"projected_out", projected_out}, {"outside_lens_domain", outside_lens}, {"continuous_domain_out", continuous_domain_out}, {"occluded", occluded}, {"refused_projections", refused}, {"tracker_observability_available", false}, {"deduplicated", duplicates}, {"capped_out", capped}, {"neighbour_pairs", source_pairs}, {"counts_by_neighbours", counts}, {"anchor_limit", anchor_limit}, {"margin_pixels", 2}, {"evidence", "live map projections; source physical IDs; no target detections"}};
+                                }
+                                view.map_version = map.geometry_version;
+                            };
+                            if (views_to_project.size() > 1) {
+                                tbb::parallel_for(tbb::blocked_range<size_t>(0, views_to_project.size()),
+                                                  [&](const tbb::blocked_range<size_t>& r) {
+                                                      for (size_t i = r.begin(); i < r.end(); ++i)
+                                                          project_view(i);
+                                                  });
+                            } else {
+                                project_view(0);
+                            }
+                        }
+                        state.depth_views_refreshed += refreshed_views_this_tick;
+                    }
+                    last_depth_sync = Clock::now();
+                    last_depth_sync_loops = state.loop_closures;
+                }
+                if (timing)
+                    timing->rig_anchor_refresh_ms = elapsed(phase_begin) * 1000;
+                phase_begin = Clock::now();
+                last_bulk = Clock::now();
+                last_bulk_pair = frame.pair_index;
+                ++state.bulk_revision;
+                state.map_version = map.geometry_version;
+                if (map.covisibility_changed) {
+                    const auto mark_nearby = [&](double timestamp) {
+                        const auto right = covisibility_times.lower_bound(timestamp);
+                        const double lower = right == covisibility_times.begin() ? -std::numeric_limits<double>::infinity()
+                                                                                 : std::prev(right)->first;
+                        auto upper_it = right;
+                        if (upper_it != covisibility_times.end() && upper_it->first == timestamp)
+                            ++upper_it;
+                        const double upper = upper_it == covisibility_times.end() ? std::numeric_limits<double>::infinity()
+                                                                                  : upper_it->first;
+                        // Display pairs and source timestamps have the same order.
+                        auto first = lower == -std::numeric_limits<double>::infinity() ? keyframes.begin()
+                                                                                       : keyframes.lower_bound(covisibility_times.at(lower));
+                        for (; first != keyframes.end() && first->second[primaryLens()].timestamp <= upper; ++first)
+                            changed_display_pairs.insert(first->first);
+                    };
+                    std::vector<uint64_t> removed = map.removed_graph_pairs;
+                    if (map.graph_complete)
+                        covisibility->from(0, [&](uint64_t pair, const CovisibilityRow* row, uint64_t) {
+                            if (row && std::none_of(map.graph_changes.begin(), map.graph_changes.end(),
+                                                    [&](const auto& change) { return change.pair_index == pair; }))
+                                removed.push_back(pair);
+                        });
+                    for (const auto pair : removed) {
+                        if (const auto* old = covisibility->find(pair)) {
+                            mark_nearby(old->timestamp);
+                            covisibility_times.erase(old->timestamp);
+                        }
+                        slam_keyframe_pairs.erase(pair);
+                    }
+                    for (const auto& row : map.graph_changes) {
+                        if (!slam_keyframe_pairs.contains(row.pair_index)) {
+                            mark_nearby(row.timestamp);
+                            covisibility_times.emplace(row.timestamp, row.pair_index);
+                            slam_keyframe_pairs.insert(row.pair_index);
+                        }
+                    }
+                    if (map.graph_complete) {
+                        auto rows = map.graph_changes;
+                        for (auto& row : rows)
+                            row.complete = true;
+                        patchCovisibilityEdges(state, rows, removed);
+                    } else {
+                        patchCovisibilityEdges(state, map.graph_changes, removed);
+                    }
+                    if (state.covisibility)
+                        covisibility = state.covisibility;
+                }
+                if (timing)
+                    timing->rig_sparse_publication_ms = elapsed(phase_begin) * 1000;
+            }
+            state.covisibility = covisibility;
+            phase_begin = Clock::now();
+            if (capture_plan.capture_depth_exposure || capture_plan.update_display) {
+                const rig::FramePose pose{frame.pair_index, frame.timestamp, tracked.rotation, tracked.center};
+                const bool capture_depth = capture_plan.capture_depth_exposure && !options.no_dense;
+                if (capture_depth) {
+                    captureDepthExposure(pose, map, state, capture_plan.display_interval_consumed);
+                    last_depth_time = frame.timestamp;
+                    captured_depth_pairs.insert(frame.pair_index);
+                    if (capture_plan.coincident_periodic_and_keyframe) {
+                        captured_periodic_depth_pairs.insert(frame.pair_index);
+                        captured_keyframe_depth_pairs.insert(frame.pair_index);
+                        ++depth_exposures_coincident;
+                    } else if (tracked.last_frame_was_keyframe) {
+                        captured_keyframe_depth_pairs.insert(frame.pair_index);
+                        ++depth_exposures_slam_keyframe;
+                    } else {
+                        captured_periodic_depth_pairs.insert(frame.pair_index);
+                        ++depth_exposures_periodic;
+                    }
+                } else if (capture_plan.skipped_duplicate_depth) {
+                    ++depth_exposures_skipped_duplicate;
+                }
+                if (capture_plan.update_display) {
+                    std::array<CameraSample, 2> pair;
+                    for (unsigned lens = 0; lens < 2; ++lens) {
+                        if (!cameras.uses_camera(lens))
+                            continue;
+                        pair[lens] = cameraSample(pose, cameras.cameras[lens], lens, static_cast<uint32_t>(frame.pair_index * 2 + lens));
+                        pair[lens].source_pts = frame.cameras[lens].source_pts;
+                        pair[lens].video_stream_index = cameras.cameras[lens].video_stream_index;
+                        pair[lens].source_image_path = frame.cameras[lens].source_image_path;
+                        pair[lens].source_mask_path = frame.cameras[lens].source_mask_path;
+                        if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
+                            pair[lens].colmap_model_id = native_colmap[lens].model_id;
+                            pair[lens].colmap_params = native_colmap[lens].params;
+                            pair[lens].colmap_width = native_colmap[lens].width;
+                            pair[lens].colmap_height = native_colmap[lens].height;
+                        }
+                        if (pair[lens].source_mask_path.empty()) {
+                            if (!native_valid_masks_built[lens] && frame.cameras[lens].rgb.is_valid()) {
+                                native_mask_sample_rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
+                                native_valid_masks[lens] = buildNativeLensValidMask(
+                                    cameras.cameras[lens], source_width[lens], source_height[lens],
+                                    native_mask_sample_rgb[lens]);
+                                native_valid_masks_built[lens] = true;
+                            }
+                            pair[lens].native_valid_mask = native_valid_masks[lens];
+                        }
+                        const bool already_native_video =
+                            pair[lens].source_image_path.empty() &&
+                            frame.cameras[lens].rgb.is_valid() &&
+                            int(frame.cameras[lens].rgb.shape()[1]) >= source_width[lens] &&
+                            int(frame.cameras[lens].rgb.shape()[0]) >= source_height[lens];
+                        if (!options.camera_image_directory.empty() && already_native_video) {
+                            saveImage(pair[lens], frame.cameras[lens].rgb,
+                                      std::format("rig_{:012}_lens{}.jpg", frame.pair_index, lens + 1), state.jpeg_ms);
+                        } else {
+                            const auto& preview = frame.cameras[lens].preview_rgb.is_valid()
+                                                      ? frame.cameras[lens].preview_rgb
+                                                      : frame.cameras[lens].rgb;
+                            if (preview.is_valid()) {
+                                pair[lens].image_rgb = core::Tensor::empty_unpinned(preview.shape(), preview.dtype());
+                                pair[lens].image_rgb.copy_from(preview);
+                            }
+                            if (!pair[lens].source_image_path.empty()) {
+                                pair[lens].image_path = pair[lens].source_image_path;
+                            }
+                        }
+                    }
+                    keyframes.emplace(frame.pair_index, std::move(pair));
+                    changed_display_pairs.insert(frame.pair_index);
+                } else if (capture_plan.skipped_duplicate_display) {
+                    ++display_skipped_duplicate;
+                }
+                if (capture_plan.display_interval_consumed) {
+                    last_keyframe_time = frame.timestamp;
+                    evictOldKeyframePreviews();
+                }
+                ++state.bulk_revision;
+            } else {
+                if (capture_plan.skipped_duplicate_depth)
+                    ++depth_exposures_skipped_duplicate;
+                if (capture_plan.skipped_duplicate_display)
+                    ++display_skipped_duplicate;
+                if (capture_plan.display_interval_consumed)
+                    last_keyframe_time = frame.timestamp;
+            }
+            if (timing)
+                timing->rig_image_preparation_ms = elapsed(phase_begin) * 1000;
+            phase_begin = Clock::now();
+            if (bulk) {
+                state.provenance_dropped = map.provenance_dropped;
+                state.provenance_schema = map.provenance_schema;
+                state.sequential_identity_hash = map.sequential_identity_hash;
+                state.loop_identity_hash = map.loop_identity_hash;
+                state.local_geometry_identity_hash = map.local_geometry_identity_hash;
+                state.sequential_records = map.sequential_records;
+                state.loop_records = map.loop_records;
+                state.local_geometry_records = map.local_geometry_records;
+                state.sequential_chains = map.sequential_chains;
+            }
+            const bool publish_depth_inventory = depth_sync_due;
+            if (bulk && publish_depth_inventory) {
+                std::lock_guard lock(inventory_mutex);
+                state.observation_links.clear();
+                state.observation_links.reserve(map.observation_links.size());
+                std::unordered_map<uint32_t, std::unordered_set<ViewEndpointKey, ViewEndpointHash>> held_endpoints;
+                held_endpoints.reserve(depth_views.size());
+                for (const auto& [id, view] : depth_views) {
+                    const auto& measured = view.depthObservations();
+                    auto& held = held_endpoints[id];
+                    if (measured.keypoint_indices.size() != measured.physical_observation_ids.size())
+                        continue;
+                    const auto n = measured.keypoint_indices.size();
+                    held.reserve(n);
+                    for (size_t i = 0; i < n; ++i)
+                        held.insert({measured.keypoint_indices[i], measured.physical_observation_ids[i]});
+                }
+                size_t absent_depth_view = 0, missing_endpoint = 0;
+                for (const auto& rec : map.observation_links) {
+                    if (rec.depth_view_a == rec.depth_view_b) {
+                        ++absent_depth_view;
+                        continue;
+                    }
+                    const auto va = held_endpoints.find(rec.depth_view_a);
+                    const auto vb = held_endpoints.find(rec.depth_view_b);
+                    if (va == held_endpoints.end() || vb == held_endpoints.end()) {
+                        ++absent_depth_view;
+                        continue;
+                    }
+                    if (!va->second.contains({rec.keypoint_a, rec.physical_observation_id_a}) ||
+                        !vb->second.contains({rec.keypoint_b, rec.physical_observation_id_b})) {
+                        ++missing_endpoint;
+                        continue;
+                    }
+                    state.observation_links.push_back(observationLink(rec));
+                }
+                provenance_handoff = provenanceHandoffJson(map, state.observation_links.size(), absent_depth_view,
+                                                           missing_endpoint);
+                provenance_handoff["capture_rule"] =
+                    "display cameras remain 0.5s; depth exposures capture original RGB and measured anchors for "
+                    "periodic display samples and for actual newly inserted SLAM keyframes of the current frame; "
+                    "coincident pair_index is captured once; older init keyframes whose original image is no longer "
+                    "current are not synthesized from current RGB or nearest timestamp";
+                provenance_handoff["admission_rule"] =
+                    "learned worker admits one camera per pop: verified loop revisit endpoint first, then "
+                    "alternating original periodic samples and exact Sequential provenance endpoints with original "
+                    "image+anchors; keyframe-only images never enter the periodic fallback or move its face clock; "
+                    "no nearest-time substitution; capture population is preserved, inference schedule is changed";
+                provenance_handoff["last_frame_was_keyframe"] = tracked.last_frame_was_keyframe;
+                provenance_handoff["depth_exposures_periodic"] = depth_exposures_periodic;
+                provenance_handoff["depth_exposures_slam_keyframe"] = depth_exposures_slam_keyframe;
+                provenance_handoff["depth_exposures_coincident"] = depth_exposures_coincident;
+                provenance_handoff["depth_exposures_skipped_duplicate"] = depth_exposures_skipped_duplicate;
+                provenance_handoff["display_skipped_duplicate"] = display_skipped_duplicate;
+                provenance_handoff["captured_depth_pairs"] = captured_depth_pairs.size();
+                provenance_handoff["captured_slam_depth_pairs"] = captured_keyframe_depth_pairs.size();
+                provenance_handoff["captured_periodic_depth_pairs"] = captured_periodic_depth_pairs.size();
+                provenance_handoff["live_slam_keyframe_pairs"] = map.provenance_handoff.live_keyframe_pair_indices.size();
+                {
+                    nlohmann::json missing = nlohmann::json::array();
+                    for (const auto pair : map.provenance_handoff.live_keyframe_pair_indices)
+                        if (!captured_depth_pairs.contains(pair))
+                            missing.push_back(pair);
+                    provenance_handoff["uncaptured_slam_keyframe_pairs"] = missing.size();
+                    provenance_handoff["uncaptured_slam_keyframe_pair_indices"] = std::move(missing);
+                }
+                provenance_handoff["uncaptured_slam_note"] =
+                    "Live SLAM keyframe source pairs with no original captured depth exposure. Includes an older "
+                    "initializer keyframe whose RGB is no longer current. Not filled from current RGB or nearest time.";
+                provenance_handoff["delayed_anchor_rule"] =
+                    "Bulk refresh may add later SLAM associations of the SAME original keyframe using that "
+                    "keyframe's immutable keypoints/bearings/physical IDs and the already captured exposure mask. "
+                    "No other-frame RGB, no nearest-time substitution, no invented landmarks, no recapture. "
+                    "Counters are diagnostics, not a geometry claim.";
+                provenance_handoff["delayed_anchor_imported"] = delayed_anchor_imported;
+                provenance_handoff["delayed_anchor_imported_total"] = delayed_anchor_imported_total;
+                provenance_handoff["retired_keyframe_associations_total"] = depth_anchor_retired_associations;
+                provenance_handoff["delayed_anchor_rejected_geometry"] = delayed_anchor_rejected_geometry;
+                provenance_handoff["delayed_anchor_counter_scope"] =
+                    "Counters describe the latest bulk refresh; imported_total is cumulative admissions, including "
+                    "any later erasures. Aliased rows retain identity; the depth fitter budgets one physical pixel.";
+                provenance_handoff["delayed_anchor_rejected_mask"] = delayed_anchor_rejected_mask;
+                provenance_handoff["delayed_anchor_rejected_duplicate"] = delayed_anchor_rejected_duplicate;
+                provenance_handoff["delayed_anchor_rejected_erased"] = delayed_anchor_rejected_erased;
+                provenance_handoff["delayed_anchor_rejected_wrong_view"] = delayed_anchor_rejected_wrong_view;
+                provenance_handoff["keyframe_measured_observations"] = map.provenance_handoff.keyframe_measured_observations;
+                provenance_handoff["depth_views"] = depth_views.size();
+                provenance_handoff["display_keyframes"] = keyframes.size();
+                state.depth_cameras.clear();
+                state.depth_cameras.reserve(depth_views.size());
+                for (const auto& [id, view] : depth_views)
+                    state.depth_cameras.push_back(view);
+            }
+            if (pruned_keyframes || !changed_display_pairs.empty() || (bulk && depth_sync_due)) {
+                const auto annotate = [&](CameraSample& sample) {
+                    sample.is_slam_keyframe = slam_keyframe_pairs.contains(sample.pair_index);
+                    sample.nearest_slam_pair_index.reset();
+                    if (covisibility_times.empty())
+                        return;
+                    auto nearest = covisibility_times.lower_bound(sample.timestamp);
+                    if (nearest == covisibility_times.end() ||
+                        (nearest != covisibility_times.begin() &&
+                         sample.timestamp - std::prev(nearest)->first <= nearest->first - sample.timestamp))
+                        --nearest;
+                    sample.nearest_slam_pair_index = nearest->second;
+                };
+                std::vector<CameraSample> samples;
+                const bool rebuild = pruned_keyframes || !state.keyframe_samples || !options.no_dense;
+                if (rebuild) {
+                    samples.reserve(keyframes.size() * activeLenses());
+                    for (const auto& [id, pair] : keyframes)
+                        for (unsigned lens = 0; lens < 2; ++lens)
+                            if (cameras.uses_camera(lens)) {
+                                auto sample = pair[lens];
+                                sample.pair_index = id;
+                                annotate(sample);
+                                samples.push_back(std::move(sample));
+                            }
+                    updateKeyframeSamples(state, std::move(samples));
+                } else {
+                    samples.reserve(changed_display_pairs.size() * activeLenses());
+                    for (const auto id : changed_display_pairs) {
+                        const auto found = keyframes.find(id);
+                        if (found == keyframes.end())
+                            continue;
+                        for (unsigned lens = 0; lens < 2; ++lens)
+                            if (cameras.uses_camera(lens)) {
+                                auto sample = found->second[lens];
+                                sample.pair_index = id;
+                                annotate(sample);
+                                samples.push_back(std::move(sample));
+                            }
+                    }
+                    patchKeyframeSamples(state, std::move(samples));
+                }
+                state.separate_camera_history = options.no_dense;
+                if (state.separate_camera_history)
+                    state.cameras.clear();
+                else
+                    state.cameras = state.keyframe_samples->samples.materialized();
+                state.preview_ring_retained = retainedPreviewCount();
+                std::unordered_set<const void*> preview_owners;
+                state.depth_memory_keyframe_preview_bytes = 0;
+                size_t visited = 0;
+                for (auto it = keyframes.rbegin(); it != keyframes.rend(); ++it) {
+                    if (options.no_dense && visited++ == tracking_only_preview_ring)
+                        break;
+                    for (const auto& camera : it->second)
+                        if (camera.image_rgb.is_valid() && preview_owners.insert(camera.image_rgb.data_ptr()).second)
+                            state.depth_memory_keyframe_preview_bytes += camera.image_rgb.bytes();
+                }
+            } else {
+                // Historical camera poses and depth anchors change only with
+                // bulk geometry. Replace just the two live lens cameras.
+                state.cameras.resize(options.no_dense ? 0 : keyframes.size() * activeLenses());
+            }
+            if (tracked.initialized && tracked.pose_valid) {
+                const rig::FramePose pose{frame.pair_index, frame.timestamp, tracked.rotation, tracked.center};
+                // The primary lens remains last for the existing viewport pose queue.
+                for (int lens = 1; lens >= 0; --lens) {
+                    if (!cameras.uses_camera(lens))
+                        continue;
+                    auto camera = cameraSample(pose, cameras.cameras[lens], lens, UINT32_MAX - lens);
+                    camera.image_rgb = frame.cameras[lens].preview_rgb;
+                    state.cameras.push_back(std::move(camera));
+                }
+            }
+            state.keyframes = keyframes.size();
+            if (bulk) {
+                last_bulk = Clock::now();
+                last_bulk_duration_s = elapsed(publish_started);
+            }
+            if (timing)
+                timing->rig_view_publication_ms = elapsed(phase_begin) * 1000;
+            if (snapshot_due) {
+                last_sparse_publish = Clock::now();
+                changed_display_pairs.clear();
+            }
+            return snapshot_due;
+        }
+    };
+    RigTrackingPipeline::RigTrackingPipeline(const Options& o, const RecordingMetadata& metadata, std::stop_token stop) : impl_(std::make_unique<Impl>(o, metadata, stop)) {}
+    RigTrackingPipeline::~RigTrackingPipeline() {
+        if (impl_)
+            impl_->stopPersist();
+        if (impl_ && !impl_->depth_rgb_directory.empty()) {
+            std::error_code error;
+            lfs::core::native_fs::remove_all(impl_->depth_rgb_directory, error);
+        }
+    }
+    void RigTrackingPipeline::setSourceEpoch(Clock::time_point epoch) { impl_->video->setSourceEpoch(epoch); }
+    void RigTrackingPipeline::shiftSourceEpoch(Clock::duration delta) { impl_->video->shiftSourceEpoch(delta); }
+    bool RigTrackingPipeline::decodeNext(PreparedRigFrame& prepared) {
+        auto& p = *impl_;
+        if (p.options.maximum_frames && p.prepared_pairs >= p.options.maximum_frames)
+            return false;
+        if (!p.video->next(prepared.frame, p.next_time))
+            return false;
+        prepared.timing.decoded_ns = now_ns();
+        p.next_time = prepared.frame.timestamp + 1.0 / p.options.target_fps - 0.001;
+        ++p.prepared_pairs;
+        return true;
+    }
+    void RigTrackingPipeline::extractFeatures(PreparedRigFrame& prepared) {
+        auto& p = *impl_;
+        prepared.timing.feature_started_ns = now_ns();
+        prepared.features = p.frontend->extract(prepared.frame, p.stop);
+        // Cross-lens stereo matching is only physically meaningful when the two lenses
+        // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
+        const Eigen::Vector3d origin0 = -p.cameras.cameras[0].R_sr.transpose() * p.cameras.cameras[0].t_sr;
+        const Eigen::Vector3d origin1 = -p.cameras.cameras[1].R_sr.transpose() * p.cameras.cameras[1].t_sr;
+        if (p.cameras.single_lens < 0 && (origin0 - origin1).norm() > 1e-4) {
+            const auto match_begin = Clock::now();
+            prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
+            prepared.timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
+            prepared.cross_lens_matches_ready = true;
+        }
+        prepared.timing.features_ready_ns = now_ns();
+        prepared.timing.feature_on_decode_worker = true;
+        prepared.features_prepared = true;
+    }
+    bool RigTrackingPipeline::prepareNext(PreparedRigFrame& prepared) {
+        if (!decodeNext(prepared))
+            return false;
+        if (impl_->options.feature_overlap)
+            extractFeatures(prepared);
+        return true;
+    }
+    bool RigTrackingPipeline::process(PreparedRigFrame&& prepared, Snapshot& state, FrameTiming& timing) {
+        auto& p = *impl_;
+        p.frame = std::move(prepared.frame);
+        timing = prepared.timing;
+        state.lens_count = 2;
+        state.duration = p.duration;
+        state.timestamp = p.frame.timestamp;
+        state.calibration_source = p.calibration_source;
+        state.jpeg_ms = 0;
+        if (p.options.depth_weights.empty())
+            state.depth_message = "Surface reconstruction disabled";
+        state.image_width = p.cameras.processing_width_per_camera;
+        state.image_height = p.cameras.processing_height_per_camera;
+        state.source_video_path = p.options.video;
+        state.source_color_matrix = p.options.color_matrix;
+        state.source_image_width = p.source_width[p.primaryLens()];
+        state.source_image_height = p.source_height[p.primaryLens()];
+        state.fisheye = true;
+        const auto primary = cameraSample({}, p.cameras.cameras[p.primaryLens()], p.primaryLens(), 0);
+        state.fx = primary.fx;
+        state.fy = primary.fy;
+        state.cx = primary.cx;
+        state.cy = primary.cy;
+        const auto processing_begin = Clock::now();
+        if (!prepared.features_prepared) {
+            timing.feature_started_ns = now_ns();
+            prepared.features = p.frontend->extract(p.frame, p.stop);
+            timing.features_ready_ns = now_ns();
+        }
+        const auto& features = prepared.features;
+        const auto tracking_begin = Clock::now();
+        timing.tracking_started_ns = now_ns();
+        p.tracked = p.tracker->process(features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr);
+        state.tracking_ms = elapsed(tracking_begin) * 1000;
+        state.feature_ms = features.total_seconds * 1000 + timing.cross_lens_match_ms;
+        ++state.frames;
+        state.inliers = p.tracked.inliers;
+        state.features = features.lenses[0].keypoints.size() + features.lenses[1].keypoints.size();
+        state.state = !p.tracked.initialized ? "Initializing rig" : p.tracked.lost ? "Lost"
+                                                                                   : "Tracking";
+        state.message = p.tracked.reason;
+        if (p.tracked.initialized && !p.tracked.lost)
+            ++state.tracked_frames;
+        else if (p.tracked.initialized)
+            ++state.lost_frames;
+        const auto publish_begin = Clock::now();
+        const bool publish_snapshot = p.publishMap(state, false, &timing);
+        state.publish_ms = elapsed(publish_begin) * 1000;
+        state.decode_ms = state.conversion_ms = 0;
+        state.decoded_source_frames = state.hardware_frames = state.software_frames = 0;
+        state.hardware_decode = true;
+        state.decoder_fallback = false;
+        const bool encode_preview = publish_snapshot &&
+                                    (p.last_preview == Clock::time_point{} || elapsed(p.last_preview) >= Impl::preview_publish_interval);
+        const auto preview_begin = Clock::now();
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const auto& frame = p.frame.cameras[lens];
+            state.source_pts[lens] = frame.source_pts;
+            state.decode_ms += frame.decode_seconds * 1000;
+            state.conversion_ms += frame.convert_seconds * 1000;
+            state.decoded_source_frames += frame.counters.decoded_frames;
+            state.hardware_frames += frame.counters.hardware_frames;
+            state.software_frames += frame.counters.cpu_frames;
+            state.hardware_decode = state.hardware_decode && frame.counters.hardware_active;
+            state.decoder_fallback = state.decoder_fallback || frame.counters.cpu_fallback;
+            if (p.tracked.diagnostics.contains("pose_inliers_per_lens"))
+                state.lens_inliers[lens] = p.tracked.diagnostics.at("pose_inliers_per_lens").at(lens).get<size_t>();
+            if (p.tracker && frame.preview_rgb.is_valid())
+                p.tracker->cacheRigPreview(state.timestamp, lens, frame.preview_rgb);
+            if (!encode_preview)
+                continue;
+            std::vector<DisplayPoint> display;
+            for (const auto& observation : features.lenses[lens].observations)
+                if (observation.calibration_valid)
+                    display.push_back({{observation.pixel.x(), observation.pixel.y()}, false});
+            const auto match_input = p.tracker ? p.tracker->matchPreviewInput(lens) : MatchPreviewInput{};
+            auto preview = match_input.ref_rgb.is_valid()
+                               ? renderSideBySideMatchPreview(frame.preview_rgb, display, match_input, state)
+                               : renderPreview(frame.preview_rgb, display, {}, state);
+            if (lens == 0)
+                state.preview = std::move(preview);
+            else
+                state.preview_right = std::move(preview);
+        }
+        const double preview_ms = encode_preview ? elapsed(preview_begin) * 1000 : 0;
+        if (encode_preview)
+            p.last_preview = Clock::now();
+        const auto jpeg_stats_begin = Clock::now();
+        if (publish_snapshot)
+            p.updateJpegStats(state);
+        timing.rig_jpeg_stats_ms = elapsed(jpeg_stats_begin) * 1000;
+        state.pair_skew_ns = p.frame.pair_skew_ns;
+        timing.foreground_ms = elapsed(processing_begin) * 1000;
+        state.processing_ms = timing.foreground_ms + (timing.feature_on_decode_worker ? state.feature_ms : 0);
+        timing.frame = state.frames;
+        timing.source_timestamp = state.timestamp;
+        timing.decode_ms = state.decode_ms;
+        timing.conversion_ms = state.conversion_ms;
+        timing.decoded_source_frames = state.decoded_source_frames;
+        timing.video_preview_ms = (p.frame.cameras[0].preview_seconds + p.frame.cameras[1].preview_seconds) * 1000;
+        timing.feature_ms = state.feature_ms;
+        timing.tracking_ms = state.tracking_ms;
+        timing.map_lock_wait_ms = state.map_lock_wait_ms;
+        timing.track_lock_hold_ms = state.track_lock_hold_ms;
+        timing.motion_track_ms = state.motion_track_ms;
+        timing.inertial_recovery_ms = state.inertial_recovery_ms;
+        timing.relocalization_ms = state.relocalization_ms;
+        timing.inertial_recovery_interval = state.inertial_recovery_interval;
+        timing.inertial_recovery_attempted = state.inertial_recovery_attempted;
+        timing.inertial_recovery_succeeded = state.inertial_recovery_succeeded;
+        timing.relocalization_candidates = state.relocalization_candidates;
+        timing.bow_track_ms = state.bow_track_ms;
+        timing.robust_track_ms = state.robust_track_ms;
+        timing.local_map_search_ms = state.local_map_search_ms;
+        timing.pose_optimize_ms = state.pose_optimize_ms;
+        timing.update_last_frame_ms = state.update_last_frame_ms;
+        timing.backend_inliers = state.backend_inliers;
+        timing.local_landmarks_considered = state.local_landmarks_considered;
+        timing.bounded_visible_landmarks = state.bounded_visible_landmarks;
+        timing.full_visible_landmarks = state.full_visible_landmarks;
+        timing.bounded_support_ratio = state.bounded_support_ratio;
+        timing.bounded_spatial_ratio = state.bounded_spatial_ratio;
+        timing.bounded_association_used = state.bounded_association_used;
+        timing.association_fell_back = state.association_fell_back;
+        timing.publish_ms = state.publish_ms;
+        timing.jpeg_ms = state.jpeg_ms;
+        timing.preview_ms = preview_ms;
+        timing.processing_ms = state.processing_ms;
+        timing.features = state.features;
+        timing.inliers = state.inliers;
+        timing.hardware = state.hardware_decode;
+        timing.tracked = p.tracked.initialized && !p.tracked.lost;
+        timing.map_version = state.map_version;
+        if (!p.options.diagnostics_directory.empty()) {
+            nlohmann::json row = {{"frame", state.frames}, {"source_timestamp", state.timestamp}, {"source_pts", state.source_pts}, {"pair_skew_ns", state.pair_skew_ns}, {"initialized", p.tracked.initialized}, {"lost", p.tracked.lost}, {"reason", p.tracked.reason}, {"details", p.tracked.diagnostics}};
+            if (!p.tracking_jsonl.is_open()) {
+                p.tracking_jsonl.open(p.options.diagnostics_directory / "rig_tracking.jsonl", std::ios::app);
+                p.tracking_jsonl.exceptions(std::ios::badbit | std::ios::failbit);
+            }
+            p.tracking_jsonl << row.dump() << '\n';
+        }
+        return publish_snapshot;
+    }
+    void RigTrackingPipeline::refreshMap(Snapshot& state) {
+        impl_->publishMap(state, true);
+    }
+    void RigTrackingPipeline::finish(Snapshot& state, const std::function<void()>& publish) {
+        impl_->stopPersist();
+        const auto refine_cb = [&](engine::SlamMap& map, engine::CameraModel& cam) -> bool {
+            if (!impl_->self_calib_report.performed)
+                return false;
+            const bool optimize_intrinsics =
+                impl_->self_calib_report.mode == "image_sequence_fisheye" ||
+                impl_->self_calib_report.mode == "dual_fisheye_video";
+            if (!refineRigCalibrationFromSlamMap(map, impl_->cameras, optimize_intrinsics,
+                                                 &impl_->self_calib_report, impl_->stop))
+                return false;
+            cam = engine::CameraModel::fromRig(impl_->cameras);
+            impl_->refreshNativeCalibration();
+            if (impl_->depth_projector) {
+                impl_->depth_projector =
+                    std::make_unique<RigDepthProjector>(impl_->cameras, impl_->options.rig_face_size);
+            }
+            if (!impl_->self_calib_report.written_rig_json.empty()) {
+                try {
+                    writeSelfCalibratedRigJson(impl_->self_calib_report.written_rig_json,
+                                               impl_->cameras, impl_->self_calib_report);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Failed to update refined self-calibrated rig JSON: {}", e.what());
+                }
+            }
+            return true;
+        };
+        impl_->tracker->finish(
+            state,
+            [&] {
+                if (state.frames)
+                    impl_->publishMap(state, true);
+                if (publish)
+                    publish();
+            },
+            refine_cb);
+        if (state.frames)
+            impl_->publishMap(state, true);
+        impl_->updateJpegStats(state);
+        writeDiagnostics(state);
+        if (publish)
+            publish();
+    }
+    void RigTrackingPipeline::writeDiagnostics(const Snapshot& state) const {
+        if (impl_->options.diagnostics_directory.empty())
+            return;
+        if (impl_->tracking_jsonl.is_open())
+            impl_->tracking_jsonl.flush();
+        std::ofstream file(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_tracking.json"));
+        file << nlohmann::json({{"format", "jsonl"},
+                                {"file", "rig_tracking.jsonl"},
+                                {"frames", state.frames}})
+                    .dump(2)
+             << '\n';
+        nlohmann::json decoder_color = nlohmann::json::array();
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            if (!impl_->cameras.uses_camera(lens))
+                continue;
+            const auto& color = impl_->frame.cameras[lens].counters;
+            decoder_color.push_back({{"lens", lens},
+                                     {"declared_matrix", color.declared_color_space_name},
+                                     {"selected_matrix", color.selected_color_matrix_name},
+                                     {"declared_range", color.declared_color_range_name},
+                                     {"selected_range", color.selected_color_range_name},
+                                     {"declared_chroma_location", color.declared_chroma_location_name},
+                                     {"selected_chroma_location", color.selected_chroma_location_name},
+                                     {"chroma_location_from_frame", color.chroma_location_from_frame},
+                                     {"chroma_location_unspecified", color.chroma_location_unspecified},
+                                     {"chroma_location_legacy_forced", color.chroma_location_legacy_forced}});
+        }
+        std::ofstream color_file(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_decoder_color.json"));
+        color_file << decoder_color.dump(2) << '\n';
+        std::ofstream geometry(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_geometry.json"));
+        geometry << impl_->tracker->rigGeometryDiagnostics().dump(2) << '\n';
+        nlohmann::json provenance = impl_->provenance_handoff.is_null()
+                                        ? nlohmann::json{{"identity_rule",
+                                                          "exact unique tracked-frame timestamp to pair_index; unique max-z admitted cube face; "
+                                                          "both original keypoint and physical_observation_id must remain in the immutable view "
+                                                          "depthObservations after exposure-mask filtering; no timestamp proximity"},
+                                                         {"consumer_observation_links", state.observation_links.size()},
+                                                         {"note", "no bulk provenance handoff has been published yet"}}
+                                        : impl_->provenance_handoff;
+        provenance["snapshot_observation_links"] = state.observation_links.size();
+        provenance["snapshot_sequential_records"] = state.sequential_records;
+        provenance["snapshot_loop_records"] = state.loop_records;
+        provenance["snapshot_local_geometry_records"] = state.local_geometry_records;
+        nlohmann::json published = nlohmann::json::array();
+        for (const auto& link : state.observation_links) {
+            published.push_back({{"observation_id", link.observation_id},
+                                 {"track_id", link.track_id},
+                                 {"chain_id_a", link.chain_id_a},
+                                 {"chain_id_b", link.chain_id_b},
+                                 {"depth_view_a", link.keyframe_a},
+                                 {"depth_view_b", link.keyframe_b},
+                                 {"keypoint_a", link.keypoint_a},
+                                 {"keypoint_b", link.keypoint_b},
+                                 {"origin", int(link.origin)},
+                                 {"empirical_weight", link.empirical_weight},
+                                 {"endpoint_covariance_a_xx", link.endpoint_covariance_a[0][0]},
+                                 {"endpoint_covariance_b_xx", link.endpoint_covariance_b[0][0]},
+                                 {"rectified_covariance_xx", link.rectified_covariance[0][0]},
+                                 {"rectified_covariance_yy", link.rectified_covariance[1][1]}});
+        }
+        provenance["published_links"] = std::move(published);
+        std::ofstream provenance_file(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_observation_provenance.json"));
+        provenance_file << provenance.dump(2) << '\n';
+        if (!provenance_file)
+            throw std::runtime_error("Cannot write rig observation provenance diagnostics");
+        const auto map = impl_->tracker->rigMap();
+        const auto& points = map.points;
+        nlohmann::json camera_poses = nlohmann::json::array();
+        for (const auto& pose : map.poses) {
+            for (unsigned lens = 0; lens < 2; ++lens) {
+                if (!impl_->cameras.uses_camera(lens))
+                    continue;
+                const auto camera = cameraSample(pose, impl_->cameras.cameras[lens], lens, 0);
+                std::array<double, 16> matrix{};
+                matrix[15] = 1.;
+                for (int row = 0; row < 3; ++row) {
+                    for (int column = 0; column < 3; ++column)
+                        matrix[4 * column + row] = camera.rotation[column][row];
+                    matrix[12 + row] = camera.center[row];
+                }
+                camera_poses.push_back({{"source_frame", std::llround(pose.timestamp * impl_->source_frame_rate)},
+                                        {"pair_index", pose.pair_index},
+                                        {"timestamp", pose.timestamp},
+                                        {"lens", lens},
+                                        {"world_from_camera", matrix}});
+            }
+        }
+        std::ofstream cameras(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "cameras.json"));
+        cameras << camera_poses.dump(2) << '\n';
+        nlohmann::json covisibility_json = nlohmann::json::array();
+        for (const auto& row : *impl_->covisibility) {
+            nlohmann::json neighbours = nlohmann::json::array();
+            for (const auto& neighbour : row.materialized().neighbours)
+                neighbours.push_back({{"pair_index", neighbour.pair_index},
+                                      {"shared_landmarks", neighbour.shared_landmarks}});
+            covisibility_json.push_back({{"pair_index", row.pair_index},
+                                         {"timestamp", row.timestamp},
+                                         {"slam_keyframe_id", row.slam_keyframe_id},
+                                         {"neighbours", std::move(neighbours)}});
+        }
+        std::ofstream covisibility_file(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "covisibility.json"));
+        covisibility_file << covisibility_json.dump(2) << '\n';
+        if (!covisibility_file)
+            throw std::runtime_error("Cannot write covisibility diagnostics");
+        std::ofstream cloud(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_map.ply"));
+        cloud << "ply\nformat ascii 1.0\nelement vertex " << points.size()
+              << "\nproperty double x\nproperty double y\nproperty double z\n"
+                 "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+        cloud.precision(17);
+        for (const auto& point : points)
+            cloud << point.position.x() << ' ' << point.position.y() << ' ' << point.position.z() << ' '
+                  << int(std::clamp(point.color[0], 0.f, 1.f) * 255) << ' '
+                  << int(std::clamp(point.color[1], 0.f, 1.f) * 255) << ' '
+                  << int(std::clamp(point.color[2], 0.f, 1.f) * 255) << '\n';
+        if (!file || !geometry || !cloud || !cameras)
+            throw std::runtime_error("Cannot write rig diagnostics");
+        std::unordered_map<uint64_t, std::unordered_set<uint64_t>> physical_endpoints;
+        std::unordered_map<uint64_t, std::unordered_set<uint32_t>> physical_landmarks;
+        for (const auto& view : state.depth_cameras) {
+            const auto& measured = view.depthObservations();
+            for (size_t i = 0; i < measured.observation_ids.size(); ++i) {
+                const auto physical = measured.physical_observation_ids.at(i);
+                physical_endpoints[physical].insert(measured.observation_ids[i]);
+                physical_landmarks[physical].insert(measured.landmark_ids.at(i));
+            }
+        }
+        if (impl_->options.diagnostic_depth_outputs) {
+            std::ofstream views(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_depth_views.json"));
+            views << "[\n";
+            bool first_view = true;
+            for (const auto& view : state.depth_cameras) {
+                nlohmann::json rotation = nlohmann::json::array();
+                for (int row = 0; row < 3; ++row)
+                    rotation.push_back({view.rotation[0][row], view.rotation[1][row], view.rotation[2][row]});
+                // Keep the actual associations for every saved view, including
+                // views rejected by monocular-depth fitting. Existing MVS can
+                // use these observations without inheriting that fit's gate.
+                const auto& measured = view.depthObservations();
+                nlohmann::json bearings = nlohmann::json::array();
+                for (const auto& bearing : measured.observed_bearings)
+                    bearings.push_back({bearing.x, bearing.y, bearing.z});
+                nlohmann::json world_points = nlohmann::json::array();
+                const bool has_anchors = view.depth_anchors.is_valid() &&
+                                         view.depth_anchors.device() == core::Device::CPU &&
+                                         view.depth_anchors.ndim() == 2 && view.depth_anchors.shape()[1] == 3;
+                if (has_anchors) {
+                    const auto* xyz = view.depth_anchors.ptr<float>();
+                    for (size_t i = 0; i < view.depth_anchors.shape()[0]; ++i) {
+                        const auto world = view.rotation * glm::dvec3(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]) + view.center;
+                        world_points.push_back({world.x, world.y, world.z});
+                    }
+                }
+                const bool observations_complete = (has_anchors || measured.landmark_ids.empty()) &&
+                                                   world_points.size() == measured.landmark_ids.size() &&
+                                                   bearings.size() == measured.landmark_ids.size() &&
+                                                   measured.observation_ids.size() == measured.landmark_ids.size() &&
+                                                   measured.physical_observation_ids.size() == measured.landmark_ids.size() &&
+                                                   measured.keypoint_indices.size() == measured.landmark_ids.size();
+                const nlohmann::json entry = {
+                    {"id", view.id},
+                    {"source_timestamp", view.timestamp},
+                    {"lens", view.lens_index},
+                    {"face", view.depth_view_index % 6},
+                    {"world_from_view_rotation", rotation},
+                    {"center", {view.center.x, view.center.y, view.center.z}},
+                    {"intrinsics", {view.fx, view.fy, view.cx, view.cy}},
+                    {"image", view.image_path.string()},
+                    {"anchors", measured.landmark_ids.size()},
+                    {"periodic_depth_sample", view.periodic_depth_sample},
+                    {"image_width", view.image_width},
+                    {"image_height", view.image_height},
+                    {"network_input_quarter_turn_ccw", view.depth_image_quarter_turns},
+                    {"landmark_ids", measured.landmark_ids},
+                    {"observation_ids", measured.observation_ids},
+                    {"physical_observation_ids", measured.physical_observation_ids},
+                    {"keypoint_indices", measured.keypoint_indices},
+                    {"observed_bearings", std::move(bearings)},
+                    {"observed_world_points", std::move(world_points)},
+                    {"observations_complete", observations_complete},
+                    {"observation_note", "Surviving SLAM landmark identities and original measured rectified bearings; no depth-fit acceptance filter"},
+                    {"map_version", view.map_version},
+                    {"rectified", view.depth_rectified}};
+                if (!first_view)
+                    views << ",\n";
+                first_view = false;
+                views << entry.dump();
+            }
+            views << "\n]\n";
+            if (!views)
+                throw std::runtime_error("Cannot write rig depth view diagnostics");
+            std::ofstream supply(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_depth_anchor_supply.json"));
+            supply << "[\n";
+            bool first_supply = true;
+            for (const auto& view : state.depth_cameras) {
+                auto row = impl_->projected_anchor_diagnostics.contains(view.id)
+                               ? impl_->projected_anchor_diagnostics.at(view.id)
+                               : nlohmann::json{{"id", view.id}};
+                row["projected_anchors"] = nlohmann::json::array();
+                if (view.projected_depth_anchors)
+                    for (const auto& anchor : *view.projected_depth_anchors)
+                        row["projected_anchors"].push_back({{"landmark_id", anchor.landmark_id},
+                                                            {"source_physical_observation_id", anchor.source_physical_observation_id},
+                                                            {"world", {anchor.world.x, anchor.world.y, anchor.world.z}}});
+                if (!first_supply)
+                    supply << ",\n";
+                first_supply = false;
+                supply << row.dump();
+            }
+            supply << "\n]\n";
+            if (!supply)
+                throw std::runtime_error("Cannot write projected depth anchor diagnostics");
+        }
+        size_t alias_groups = 0, alias_endpoints = 0, ambiguous_groups = 0;
+        for (const auto& [id, endpoints] : physical_endpoints) {
+            if (endpoints.size() > 1) {
+                ++alias_groups;
+                alias_endpoints += endpoints.size() - 1;
+            }
+            if (physical_landmarks.at(id).size() > 1)
+                ++ambiguous_groups;
+        }
+        std::ofstream anchors(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_depth_anchor_updates.json"));
+        anchors << nlohmann::json{{"followed_landmark_replacements", impl_->depth_anchor_replacements},
+                                  {"physical_observations", physical_endpoints.size()},
+                                  {"physical_alias_groups", alias_groups},
+                                  {"additional_alias_endpoints", alias_endpoints},
+                                  {"physical_groups_with_multiple_landmarks", ambiguous_groups},
+                                  {"validation_split", "mix64(physical_observation_id) modulo 5; shared by all aliases"},
+                                  {"validation_scope", "Held out from dense calibration and shape fitting, not from SLAM tracking or prior landmark optimization"},
+                                  {"removed_missing_or_duplicate_anchors", impl_->depth_anchor_removals},
+                                  {"removed_duplicate_anchors", impl_->depth_anchor_duplicates},
+                                  {"erasure_reasons", {{"tracking_rejection", impl_->depth_anchor_erasure_reasons[0]}, {"bundle_adjustment_rejection", impl_->depth_anchor_erasure_reasons[1]}, {"keyframe_cleanup", impl_->depth_anchor_erasure_reasons[2]}, {"merge_without_live_endpoint", impl_->depth_anchor_erasure_reasons[3]}, {"loop_reassignment", impl_->depth_anchor_erasure_reasons[4]}, {"unknown", impl_->depth_anchor_erasure_reasons[5]}}}}
+                       .dump(2)
+                << '\n';
+        if (!anchors)
+            throw std::runtime_error("Cannot write rig depth anchor diagnostics");
+        std::ofstream revision(lfs::core::native_fs::native_path(impl_->options.diagnostics_directory / "rig_diagnostics_revision.json"));
+        revision << nlohmann::json{
+                        {"map_version", state.map_version},
+                        {"source_timestamp", state.timestamp},
+                        {"camera_count", camera_poses.size()},
+                        {"depth_view_count", state.depth_cameras.size()},
+                        {"final_ba_applied", state.final_ba_applied}}
+                        .dump(2)
+                 << '\n';
+        if (!revision)
+            throw std::runtime_error("Cannot write rig diagnostics revision");
+    }
+    nlohmann::json RigTrackingPipeline::diagnostics() const {
+        const auto d = impl_->video->diagnostics();
+        nlohmann::json result{{"kind", "fixed_two_camera_rig"}, {"emitted_pairs", d.emitted_pairs}, {"timestamp_mismatches", d.timestamp_mismatches}, {"unequal_end_of_stream", d.unequal_end_of_stream}, {"failed", d.failed}, {"camera_streams", {impl_->cameras.cameras[0].video_stream_index, impl_->cameras.cameras[1].video_stream_index}}, {"cameras", nlohmann::json::array()}};
+        result["single_lens"] = impl_->cameras.single_lens;
+        result["tracking_lens_count"] = impl_->activeLenses();
+        result["both_streams_decoded"] = true;
+        if (impl_->self_calib_report.performed)
+            result["self_calibration"] = impl_->self_calib_report.toJson();
+        for (size_t i = 0; i < d.cameras.size(); ++i) {
+            const auto& camera = d.cameras[i];
+            const auto& lens = impl_->cameras.cameras[i];
+            const auto matrix = [](const Eigen::Matrix3d& m) {
+                return nlohmann::json{{m(0, 0), m(0, 1), m(0, 2)}, {m(1, 0), m(1, 1), m(1, 2)}, {m(2, 0), m(2, 1), m(2, 2)}};
+            };
+            const auto model = lens.calibration.model;
+            nlohmann::json calibration{{"model", model == rig::LensModel::Insta360Unified ? "Insta360Unified" : model == rig::LensModel::ThetaPolynomial4 ? "ThetaPolynomial4"
+                                                                                                                                                          : "ThetaPolynomial5Tangential"},
+                                       {"width", lens.calibration.width},
+                                       {"height", lens.calibration.height},
+                                       {"camera_matrix", matrix(lens.calibration.camera_matrix)},
+                                       {"provenance", lens.provenance},
+                                       {"sensor_from_rig_rotation", matrix(lens.R_sr)},
+                                       {"sensor_from_rig_translation", {lens.t_sr.x(), lens.t_sr.y(), lens.t_sr.z()}},
+                                       {"inverse_branch", lens.inverse_branch == rig::InverseBranch::PlusRoot ? "plus" : lens.inverse_branch == rig::InverseBranch::MinusRoot ? "minus"
+                                                                                                                                                                              : "reject_ambiguous"},
+                                       {"processing_affine", {{"scale_x", lens.image.scale_x}, {"scale_y", lens.image.scale_y}, {"offset_x", lens.image.offset_x}, {"offset_y", lens.image.offset_y}, {"width", lens.image.output_width}, {"height", lens.image.output_height}}}};
+            if (model == rig::LensModel::Insta360Unified)
+                calibration["distortion_k1_k2_k3_p1_p2_xi"] = lens.calibration.insta360_distortion;
+            else {
+                calibration["theta_polynomial4"] = lens.calibration.theta_polynomial;
+                calibration["theta_polynomial5"] = lens.calibration.theta_polynomial5;
+                calibration["tangential_p1_p2"] = lens.calibration.theta_tangential;
+                calibration["theta_max"] = lens.calibration.theta_max;
+            }
+            result["cameras"].push_back({{"calibration", calibration}, {"decoded_frames", camera.decoded_frames}, {"hardware_frames", camera.hardware_frames}, {"cpu_frames", camera.cpu_frames}, {"cpu_fallback", camera.cpu_fallback}, {"decode_seconds", camera.decode_seconds}, {"convert_seconds", camera.convert_seconds}, {"preview_seconds", camera.preview_seconds}, {"causal_early_accesses", camera.causal_early_accesses}, {"causal_max_early_access_ns", camera.causal_max_early_access_ns}, {"causal_wait_seconds", camera.causal_wait_seconds}, {"causal_stream_probe_uncontrolled", camera.causal_stream_probe_uncontrolled}});
+        }
+        return result;
+    }
+} // namespace lfs::slam

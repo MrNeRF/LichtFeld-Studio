@@ -43,6 +43,9 @@ namespace lfs::core {
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_from_memory(const uint8_t* data, size_t size);
 
+    LFS_CORE_API std::tuple<unsigned char*, int, int>
+    load_image_grayscale_from_memory(const uint8_t* data, size_t size);
+
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div = -1, int max_width = 0);
 

@@ -103,6 +103,11 @@ namespace lfs::vis::gui {
             else
                 snapshot.borrowed_point_cloud = render_state.point_cloud;
             snapshot.point_cloud_transform = render_state.point_cloud_transform;
+            snapshot.point_cloud_model_transforms = render_state.point_cloud_model_transforms;
+            snapshot.point_cloud_transform_indices =
+                owned ? cloneOptionalTensor(render_state.point_cloud_transform_indices)
+                      : render_state.point_cloud_transform_indices;
+            snapshot.point_cloud_visibility_mask = render_state.point_cloud_visibility_mask;
         }
 
         snapshot.meshes.reserve(render_state.meshes.size());

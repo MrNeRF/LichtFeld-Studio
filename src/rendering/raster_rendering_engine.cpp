@@ -406,6 +406,11 @@ namespace lfs::rendering {
                 glm::vec3(half_width, half_height, -scale),
                 glm::vec3(half_width, -half_height, -scale),
                 glm::vec3(-half_width, -half_height, -scale),
+                glm::vec3(0.0f, 0.0f, -1.7f * scale),
+                glm::vec3(-0.18f * half_width, 0.0f, -1.4f * scale),
+                glm::vec3(0.18f * half_width, 0.0f, -1.4f * scale),
+                glm::vec3(0.0f, -0.18f * half_height, -1.4f * scale),
+                glm::vec3(0.0f, 0.18f * half_height, -1.4f * scale),
             };
             points.reserve(local_points.size());
             for (const glm::vec3& local : local_points) {
@@ -1086,9 +1091,9 @@ namespace lfs::rendering {
                 }
                 return best;
             }
-            if (points.size() < 5)
+            if (points.size() < 10)
                 return best;
-            std::array<std::optional<glm::vec2>, 5> projected;
+            std::array<std::optional<glm::vec2>, 10> projected;
             glm::vec2 low(std::numeric_limits<float>::max());
             glm::vec2 high(std::numeric_limits<float>::lowest());
             for (size_t k = 0; k < projected.size(); ++k) {
@@ -1103,7 +1108,7 @@ namespace lfs::rendering {
             if (mouse.x < low.x - hit_radius || mouse.x > high.x + hit_radius ||
                 mouse.y < low.y - hit_radius || mouse.y > high.y + hit_radius)
                 return best;
-            constexpr std::array<std::pair<int, int>, 8> EDGES{{
+            constexpr std::array<std::pair<int, int>, 13> EDGES{{
                 {0, 1},
                 {0, 2},
                 {0, 3},
@@ -1112,6 +1117,11 @@ namespace lfs::rendering {
                 {2, 3},
                 {3, 4},
                 {4, 1},
+                {0, 5},
+                {5, 6},
+                {5, 7},
+                {5, 8},
+                {5, 9},
             }};
             for (const auto& [a_index, b_index] : EDGES) {
                 const auto& a = projected[static_cast<size_t>(a_index)];

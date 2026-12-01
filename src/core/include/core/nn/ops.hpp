@@ -111,7 +111,7 @@ namespace lfs::core::nn {
     // scale <= 0 selects 1/sqrt(d). mask is additive and broadcastable to [B, H, Nq, Nk].
     [[nodiscard]] LFS_CORE_API Tensor attention(const Tensor& query, const Tensor& key,
                                                 const Tensor& value, const Tensor* mask = nullptr,
-                                                float scale = 0.0f);
+                                                float scale = 0.0f, bool autocast_schedule = false);
 
     // Bilinear, zero-padded sampling with align_corners=false. Value is [B,S,H,D],
     // locations [B,Q,H,L,P,2] in normalized xy coordinates, weights [B,Q,H,L,P].

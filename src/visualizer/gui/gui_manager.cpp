@@ -27,6 +27,7 @@
 #include "gui/vram_hud_sample_policy.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
+#include "rendering/camera_frustum_style.hpp"
 #include "window/vulkan_result.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -2415,6 +2416,12 @@ namespace lfs::vis::gui {
             return alpha;
         }
 
+        [[nodiscard]] float cameraThumbnailOpacity(const glm::vec4& wire_color, const bool disabled) {
+            // Training-disabled wires are faded twice (0.4 * 0.5). Keep the
+            // photograph readable; training state is still shown by the outline.
+            return std::clamp(wire_color.a * (disabled ? 5.0f : 1.0f) * 0.8f, 0.0f, 0.8f);
+        }
+
         [[nodiscard]] std::optional<glm::mat4> cameraFrustumModelMatrix(
             const lfs::core::Camera& camera,
             const glm::mat4& visualizer_camera_to_world,
@@ -2482,7 +2489,8 @@ namespace lfs::vis::gui {
                         cameraVisualizerTransform(camera, scene_transform);
                     if (it->second.visualizer_camera_to_world) {
                         it->second.model = cameraFrustumModelMatrix(
-                            camera, *it->second.visualizer_camera_to_world, scale_);
+                            camera, *it->second.visualizer_camera_to_world,
+                            cameraFrustumStyle(camera).displayScale(scale_));
                     }
                 }
                 return it->second;
@@ -2526,6 +2534,7 @@ namespace lfs::vis::gui {
             std::vector<int> all_uid_list;
             std::vector<glm::mat4> models;
             std::vector<glm::vec3> positions;
+            std::vector<CameraFrustumStyle> styles;
             std::vector<std::uint8_t> valid_cameras;
             std::vector<std::uint8_t> equirectangular_cameras;
             std::vector<std::uint8_t> validation_cameras;
@@ -2694,11 +2703,14 @@ namespace lfs::vis::gui {
                                          RenderingManager& rendering_manager,
                                          const SceneManager& scene_manager,
                                          const SceneRenderState* scene_state) {
-            if (!settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f) {
+            const auto& scene = scene_manager.getScene();
+            if ((!settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f) &&
+                (!scene.getVisibleCamerasCached() ||
+                 std::ranges::none_of(*scene.getVisibleCamerasCached(), [](const auto& camera) {
+                     return camera && cameraFrustumStyle(*camera).always_visible;
+                 }))) {
                 return;
             }
-
-            const auto& scene = scene_manager.getScene();
             auto& cache = cachedFrustumOverlay();
             auto& thumbnail_cache = cameraThumbnailCache();
             thumbnail_cache.beginFrame();
@@ -2738,6 +2750,7 @@ namespace lfs::vis::gui {
                 cache.all_uid_list.reserve(cameras.size());
                 cache.models.resize(cameras.size(), glm::mat4(1.0f));
                 cache.positions.resize(cameras.size(), glm::vec3(0.0f));
+                cache.styles.resize(cameras.size());
                 cache.valid_cameras.assign(cameras.size(), 0);
                 cache.equirectangular_cameras.assign(cameras.size(), 0);
                 cache.validation_cameras.assign(cameras.size(), 0);
@@ -2747,6 +2760,7 @@ namespace lfs::vis::gui {
                     const auto& camera = cameras[i];
                     if (!camera || camera->uid() < 0)
                         continue;
+                    cache.styles[i] = cameraFrustumStyle(*camera);
                     cache.uids[i] = camera->uid();
                     cache.all_uid_list.push_back(cache.uids[i]);
                     cache.equirectangular_cameras[i] =
@@ -2921,17 +2935,24 @@ namespace lfs::vis::gui {
                     const auto project_camera = [&](const size_t camera_index) {
                         if (!cache.valid_cameras[camera_index])
                             return FrustumEmit::None;
-                        const bool disabled = cache.disabled_cameras[camera_index] != 0;
-                        if (settings.hide_disabled_camera_frustums && disabled)
+                        const auto& style = cache.styles[camera_index];
+                        if (!style.visible(settings.show_camera_frustums) ||
+                            style.displayScale(settings.camera_frustum_scale) <= 0.0f) {
                             return FrustumEmit::None;
-                        const float alpha = cameraFrustumVisibilityAlpha(
-                            cache.positions[camera_index], translation,
-                            settings.camera_frustum_scale, disabled);
+                        }
+                        const bool disabled = cache.disabled_cameras[camera_index] != 0 && !style.color;
+                        if (settings.hide_disabled_camera_frustums && !style.always_visible && disabled)
+                            return FrustumEmit::None;
+                        const float alpha = style.always_visible
+                                                ? 1.0f
+                                                : cameraFrustumVisibilityAlpha(
+                                                      cache.positions[camera_index], translation,
+                                                      style.displayScale(settings.camera_frustum_scale), disabled);
                         if (alpha <= 0.01f)
                             return FrustumEmit::None;
                         const bool emphasized = cache.emphasized_cameras[camera_index] != 0;
                         const bool focused = cache.uids[camera_index] == hovered_camera_id;
-                        const glm::vec4 color = cachedCameraFrustumColor(
+                        glm::vec4 color = cachedCameraFrustumColor(
                             cache.validation_cameras[camera_index] != 0,
                             cache.loss_colors,
                             camera_index,
@@ -2940,6 +2961,10 @@ namespace lfs::vis::gui {
                             focused,
                             disabled,
                             emphasized);
+                        if (style.color) {
+                            color = glm::vec4(glm::vec3(*style.color),
+                                              style.color->a * (style.always_visible ? 1.0f : alpha));
+                        }
                         if (color.a <= 0.01f)
                             return FrustumEmit::None;
                         const size_t projected_index = panel_index * camera_count + camera_index;
@@ -3058,9 +3083,10 @@ namespace lfs::vis::gui {
                                 cache.projected_points[projected_index],
                                 placement.uv_min,
                                 placement.uv_max,
-                                {color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)},
+                                {color.r, color.g, color.b,
+                                 cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
                                 {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                                 cache.disabled_cameras[camera_index] != 0 ? 0.5f : 0.0f,
+                                 0.0f,
                                  0.0f,
                                  0.0f},
                                 cache.projected_depths[projected_index]);
@@ -3102,14 +3128,21 @@ namespace lfs::vis::gui {
                     for (size_t camera_index = 0; camera_index < camera_count; ++camera_index) {
                         if (!cache.valid_cameras[camera_index])
                             continue;
-                        const bool disabled = cache.disabled_cameras[camera_index] != 0;
-                        if (settings.hide_disabled_camera_frustums && disabled) {
+                        const auto& style = cache.styles[camera_index];
+                        if (!style.visible(settings.show_camera_frustums) ||
+                            style.displayScale(settings.camera_frustum_scale) <= 0.0f) {
+                            continue;
+                        }
+                        const bool disabled = cache.disabled_cameras[camera_index] != 0 && !style.color;
+                        if (settings.hide_disabled_camera_frustums && !style.always_visible && disabled) {
                             cache.camera_colors[panel_index * camera_count + camera_index] = glm::vec4(0.0f);
                             continue;
                         }
-                        const float alpha = cameraFrustumVisibilityAlpha(
-                            cache.positions[camera_index], view_position,
-                            settings.camera_frustum_scale, disabled);
+                        const float alpha = style.always_visible
+                                                ? 1.0f
+                                                : cameraFrustumVisibilityAlpha(
+                                                      cache.positions[camera_index], view_position,
+                                                      style.displayScale(settings.camera_frustum_scale), disabled);
                         cache.camera_colors[panel_index * camera_count + camera_index] =
                             cachedCameraFrustumColor(
                                 cache.validation_cameras[camera_index] != 0,
@@ -3120,6 +3153,11 @@ namespace lfs::vis::gui {
                                 cache.uids[camera_index] == hovered_camera_id,
                                 disabled,
                                 cache.emphasized_cameras[camera_index] != 0);
+                        if (style.color) {
+                            cache.camera_colors[panel_index * camera_count + camera_index] =
+                                glm::vec4(glm::vec3(*style.color),
+                                          style.color->a * (style.always_visible ? 1.0f : alpha));
+                        }
                     }
                 }
                 for (size_t i = 0; i < cache.data->frustum_instances.size(); ++i)
@@ -3127,7 +3165,9 @@ namespace lfs::vis::gui {
                 for (size_t i = 0; i < cache.data->textured_overlays.size(); ++i) {
                     const glm::vec4 color = cache.camera_colors[cache.textured_camera_indices[i]];
                     cache.data->textured_overlays[i].tint_opacity = {
-                        color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)};
+                        color.r, color.g, color.b,
+                        cameraThumbnailOpacity(
+                            color, cache.disabled_cameras[cache.textured_camera_indices[i] % camera_count] != 0)};
                 }
             }
             if (!geometry_changed && atlas_changed) {
@@ -3149,9 +3189,10 @@ namespace lfs::vis::gui {
                         cache.projected_points[projected_index],
                         placement.uv_min,
                         placement.uv_max,
-                        {color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)},
+                        {color.r, color.g, color.b,
+                         cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
                         {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                         cache.disabled_cameras[camera_index] != 0 ? 0.5f : 0.0f,
+                         0.0f,
                          0.0f,
                          0.0f},
                         cache.projected_depths[projected_index]);

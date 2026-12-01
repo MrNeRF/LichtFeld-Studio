@@ -6,6 +6,7 @@
 
 #include "core/tensor.hpp"
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,12 @@ namespace lfs::core {
         Tensor opacity;  // [N, 1] float32
         Tensor scaling;  // [N, 3] float32
         Tensor rotation; // [N, 4] float32
+
+        // Optional immutable-streaming generation used by the visualizer's
+        // merged point-cloud render cache. Zero keeps the historical mutable
+        // behavior; publishers must change the value whenever they replace
+        // the tensors while opting in.
+        uint64_t render_cache_revision = 0;
 
         // Metadata
         std::vector<std::string> attribute_names;

@@ -150,7 +150,7 @@ namespace lfs::vis {
         // createPipeline checks the actual physical-device limit before creating the layout.
         static_assert(sizeof(FrustumPush) <= 256);
 
-        constexpr std::uint32_t kFrustumVertexCount = 48;
+        constexpr std::uint32_t kFrustumVertexCount = 13 * 6;
         constexpr float kFrustumLineThickness = 1.5f;
 
         [[nodiscard]] VkDescriptorSet descriptorSetFromId(const std::uintptr_t texture_id) {

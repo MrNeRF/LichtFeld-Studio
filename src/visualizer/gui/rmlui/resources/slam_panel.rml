@@ -1,0 +1,144 @@
+<rml>
+<head>
+  <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/rcss" href="slam_panel.rcss"/>
+</head>
+<body template="docked-panel" data-model="slam">
+  <div class="slam-shell">
+    <div class="slam-controls">
+      <div class="slam-row">
+        <button class="btn" data-event-click="choose_video" data-attrif-disabled="running">@tr:slam.choose_video</button>
+        <span class="slam-path text-default" data-attr-title="video_name">{{video_name}}</span>
+        <span class="slam-spacer"></span>
+        <button class="btn btn--secondary" data-event-click="toggle_settings">{{settings_toggle_label}}</button>
+        <button class="btn btn--secondary" data-event-click="toggle_dock_mode">{{dock_toggle_label}}</button>
+      </div>
+
+      <div class="slam-row">
+        <button class="btn btn--primary" data-event-click="start" data-attrif-disabled="!can_start" data-attr-title="tracking_availability">@tr:slam.start_tracking</button>
+        <button class="btn" data-event-click="preview" data-attrif-disabled="!can_preview">@tr:slam.preview_streams</button>
+        <button class="btn" data-event-click="preview_pause" data-if="preview_mode">{{preview_pause_label}}</button>
+        <button class="btn" data-event-click="pause" data-if="!preview_mode" data-attrif-disabled="!running">{{pause_label}}</button>
+        <button class="btn" data-event-click="stop" data-attrif-disabled="!running && !preview_mode">@tr:slam.stop</button>
+        <button class="btn btn--primary" data-event-click="reconstruct_3dgs" data-if="can_reconstruct" data-attrif-disabled="exporting_3dgs"><span>{{reconstruct_label}}</span></button>
+      </div>
+
+      <div class="slam-row">
+        <label for="slam-viewport-mode">@tr:slam.viewport</label>
+        <select id="slam-viewport-mode" data-value="viewport_mode">
+          <option value="birds_eye">@tr:slam.viewport_birds_eye</option>
+          <option value="follow">@tr:slam.viewport_follow</option>
+          <option value="orbit">@tr:slam.viewport_orbit</option>
+          <option value="free">@tr:slam.viewport_free</option>
+        </select>
+        <select id="slam-color-mode" data-value="color_mode">
+          <option value="lidar">@tr:slam.color_lidar</option>
+          <option value="rgb">@tr:slam.color_rgb</option>
+        </select>
+        <button class="btn" data-event-click="focus">@tr:slam.focus_map</button>
+        <span class="slam-spacer"></span>
+        <span class="text-muted slam-mini-hint">@tr:slam.live_camera_legend</span>
+      </div>
+
+      <span class="slam-availability text-muted" data-if="!running &amp;&amp; tracking_availability">{{tracking_availability}}</span>
+      <span class="slam-availability status-error" data-if="has_error">{{error}}</span>
+
+      <div class="slam-settings-drawer" data-if="settings_expanded">
+        <div class="slam-row">
+          <span>@tr:slam.camera_vendor</span>
+          <select data-value="camera_vendor" data-attrif-disabled="running">
+            <option value="auto">@tr:common.auto</option>
+            <option value="dji">DJI</option>
+            <option value="insta360">@tr:slam.vendor_insta360</option>
+          </select>
+          <button class="btn" data-event-click="read_metadata" data-attrif-disabled="running || metadata_busy">@tr:slam.read_metadata</button>
+          <span>@tr:slam.processing_width</span>
+          <select data-value="processing_width" data-attrif-disabled="running">
+            <option value="1280">@tr:slam.width_1280</option>
+            <option value="1920">@tr:slam.width_1920</option>
+            <option value="2560">@tr:slam.width_2560</option>
+          </select>
+        </div>
+        <div class="slam-row">
+          <button class="btn" data-event-click="choose_calibration" data-attrif-disabled="running">@tr:slam.calibration_json</button>
+          <button class="btn" data-event-click="automatic_calibration" data-attrif-disabled="running">@tr:slam.automatic</button>
+          <span class="slam-path text-muted">{{calibration_name}}</span>
+        </div>
+        <span class="slam-detail text-muted" data-attr-title="metadata_detail">{{metadata_detail}}</span>
+        <div class="slam-row">
+          <label><input type="checkbox" data-checked="gravity_leveling" data-attrif-disabled="running"/> <span>@tr:slam.gravity_leveling</span></label>
+          <label><input id="slam-no-dense" type="checkbox" data-checked="no_dense" data-attrif-disabled="running"/> <span>@tr:slam.tracking_only</span></label>
+          <label><input id="slam-save-camera-images" type="checkbox" data-checked="save_camera_images" data-attrif-disabled="running"/> <span>@tr:slam.save_camera_images</span></label>
+          <label data-if="!no_dense"><input type="checkbox" data-checked="live_dense" data-attrif-disabled="running"/> <span>@tr:slam.live_surface</span></label>
+        </div>
+        <div class="slam-row" data-if="!no_dense">
+          <label><span>@tr:slam.surface_policy</span> <select data-value="surface_policy" data-attrif-disabled="running"><option value="complete">@tr:slam.policy_complete</option><option value="balanced">@tr:slam.policy_balanced</option><option value="clean">@tr:slam.policy_clean</option></select></label>
+          <label><span>@tr:slam.depth_tokens</span> <input type="number" min="1" max="20000" step="1" data-value="depth_tokens" data-attrif-disabled="running"/></label>
+        </div>
+        <div class="slam-row" data-if="rig_source &amp;&amp; live_dense &amp;&amp; !no_dense">
+          <label><input type="checkbox" data-checked="learned_depth_refinement" data-attrif-disabled="running"/> <span>@tr:slam.refinement_label</span></label>
+          <label><span>@tr:slam.live_dense_sample_interval</span> <input id="slam-live-dense-sample-interval" type="number" min="0.1" max="10" step="0.1" data-value="live_dense_sample_interval" data-attrif-disabled="running"/></label>
+        </div>
+        <div class="section-header" id="slam-tracking-budget-header" data-event-click="toggle_tracking_budget" data-class-is-expanded="tracking_budget_expanded">
+          <span class="section-arrow" data-class-is-expanded="tracking_budget_expanded">&#x25B6;</span>
+          <span>@tr:slam.tracking_budget</span>
+        </div>
+        <div class="section-content collapsed" id="slam-tracking-budget" data-class-collapsed="!tracking_budget_expanded">
+          <div class="setting-row" data-tooltip="slam.feature_width_tooltip">
+            <label class="prop-label" for="slam-feature-extract-width">@tr:slam.feature_width</label>
+            <select id="slam-feature-extract-width" data-value="feature_extract_width" data-attrif-disabled="running">
+              <option value="0">@tr:common.auto</option>
+              <option value="1920">@tr:slam.width_1920</option>
+              <option value="1440">@tr:slam.width_1440</option>
+              <option value="1280">@tr:slam.width_1280</option>
+            </select>
+          </div>
+          <div class="setting-row" data-tooltip="slam.sift_octaves_tooltip">
+            <label class="prop-label" for="slam-sift-octaves">@tr:slam.sift_octaves</label>
+            <input id="slam-sift-octaves" type="text" class="number-input" data-value="sift_octaves" data-attrif-disabled="running"/>
+          </div>
+          <div class="setting-row" data-tooltip="slam.extrema_budget_tooltip">
+            <label class="prop-label" for="slam-sift-filter-max-extrema">@tr:slam.extrema_budget</label>
+            <input id="slam-sift-filter-max-extrema" type="text" class="number-input" data-value="sift_filter_max_extrema" data-attrif-disabled="running"/>
+          </div>
+          <div class="setting-row">
+            <label class="prop-label" for="slam-sift-pipeline-overlap">@tr:slam.pipeline_overlap</label>
+            <input id="slam-sift-pipeline-overlap" type="checkbox" data-checked="sift_pipeline_overlap" data-attrif-disabled="running"/>
+          </div>
+          <div class="setting-row">
+            <label class="prop-label" for="slam-tracker-cpu-affinity">@tr:slam.tracker_cpu_affinity</label>
+            <input id="slam-tracker-cpu-affinity" type="checkbox" data-checked="tracker_cpu_affinity" data-attrif-disabled="running"/>
+          </div>
+        </div>
+      </div>
+
+      <div class="slam-row slam-status"><span class="text-accent">{{state_label}}</span><span class="slam-status-message" data-attr-title="message">{{message}}</span></div>
+      <div class="slam-stats"><span>{{stats}}</span><span class="text-muted">{{timing}}</span></div>
+      <div class="slam-live-status text-muted" data-if="!preview_mode">{{depth}}</div>
+      <progress max="1" data-attr-value="progress" data-if="!preview_mode"></progress>
+      <input type="range" class="setting-slider slam-preview-slider" data-value="preview_time" data-if="preview_mode" min="0" data-attr-max="preview_duration" step="0.001" />
+      <span class="slam-detail text-muted" data-if="!preview_mode" data-attr-title="orientation">{{orientation}} · {{mapping}}</span>
+      <span class="slam-detail text-muted" data-attr-title="calibration_detail">{{calibration_detail}}</span>
+    </div>
+
+    <div class="slam-visuals">
+      <div class="slam-preview-wrap">
+        <div class="slam-preview-lens">
+          <span class="slam-lens-label">{{preview_lens0}}</span>
+          <div id="slam-preview"></div>
+        </div>
+        <div class="slam-preview-lens" data-if="dual_preview">
+          <span class="slam-lens-label">{{preview_lens1}}</span>
+          <div id="slam-preview-right"></div>
+        </div>
+        <span class="slam-empty text-muted" data-if="!has_preview">@tr:slam.preview_placeholder</span>
+      </div>
+      <div class="slam-row slam-legend" data-if="!preview_mode">
+        <span>@tr:slam.feature_legend</span>
+        <span class="slam-spacer"></span>
+        <span>@tr:slam.navigate_hint</span>
+      </div>
+    </div>
+  </div>
+</body>
+</rml>

@@ -260,6 +260,17 @@ namespace lfs::python {
                 if (t.size(2) != 3 && t.size(2) != 4)
                     throw std::invalid_argument("DynamicTexture channels must be 3 (RGB) or 4 (RGBA)");
 
+                if (t.device() == core::Device::CPU && t.dtype() == core::DataType::UInt8) {
+                    const auto bytes = t.contiguous();
+                    if (!texture_)
+                        texture_ = std::make_unique<lfs::vis::gui::VulkanUiTexture>();
+                    if (!texture_->upload(bytes.ptr<uint8_t>(), t.size(1), t.size(0), t.size(2)) || !texture_->valid())
+                        throw std::runtime_error("Failed to update UI texture");
+                    width_ = t.size(1);
+                    height_ = t.size(0);
+                    return;
+                }
+
                 if (t.device() == core::Device::CPU)
                     t = t.cuda();
                 const auto orig_dtype = t.dtype();
@@ -5836,6 +5847,9 @@ namespace lfs::python {
             .def_prop_ro("width", &PyDynamicTexture::width)
             .def_prop_ro("height", &PyDynamicTexture::height)
             .def_prop_ro("valid", &PyDynamicTexture::valid)
+            .def_prop_ro("rml_source", [](const PyDynamicTexture& texture) {
+                return texture.rml_src_url(0, 0);
+            })
             .def_prop_ro("uv1", &PyDynamicTexture::uv1);
 
         // Scene panel state for Python scene panel

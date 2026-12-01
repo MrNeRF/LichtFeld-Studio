@@ -1,0 +1,11 @@
+{
+  "model_id": "Ruicheng/moge-3-vitl",
+  "model_revision": "184008f877d7ad1ad4c2cd2182a9bd1f63d0e5be",
+  "moge_source_revision": "74fbce054ebed49800de42d0ad0e83495065719a",
+  "checkpoint_sha256": "9b41b7b9f65ad80aab7ad686f5e9cc0d1fd33f1964022618dfbcd52fc1fb7925",
+  "archive_sha256": "ac41d42e7b43de75b83fc0326339fdbdaa2c198418f852ff45c0e5dc31b51f6f",
+  "archive_bytes": 664985344,
+  "licenses": {"moge": "MIT", "dinov2": "Apache-2.0"},
+  "native_map": {"moge.model.v3.MoGeModel.forward": "src/core/nn/models/moge.cpp", "moge.model.modules.dinov2": "src/core/nn/models/moge.cpp and src/core/nn/attention.cu"},
+  "not_shipped": ["FlexGEMM", "utils3d_moge", "sparse refiner"]
+}

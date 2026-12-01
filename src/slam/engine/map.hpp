@@ -1,0 +1,225 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "engine/camera_model.hpp"
+#include "engine/geometry.hpp"
+#include "engine/imu.hpp"
+#include "engine/place_db.hpp"
+#include "features.hpp"
+
+#include <Eigen/Core>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace lfs::slam::engine {
+
+    struct Observation {
+        Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+        Eigen::Vector3d bearing_sensor = Eigen::Vector3d::UnitZ();
+        Eigen::Vector3d rig_origin = Eigen::Vector3d::Zero();
+        Eigen::Vector3d rig_dir = Eigen::Vector3d::UnitZ();
+        float sigma_px = 1.0f;
+        float angle_deg = 0.0f;
+        int octave = 0;
+        uint8_t sensor = 0;
+        uint32_t physical_group = 0;
+        uint32_t raw_index = 0; // index into original extracted keypoints of sensor
+        std::array<float, 3> color{0.65f, 0.65f, 0.65f};
+        int32_t stereo_partner = -1; // optional cross-lens matched obs index in same frame
+    };
+
+    // Flat CSR 2D spatial acceleration grid (2 allocations per sensor, cache-friendly).
+    struct SpatialGrid {
+        static constexpr int kCols = 64;
+        static constexpr int kRows = 48;
+        static constexpr int kCells = kCols * kRows;
+
+        int width = 1;
+        int height = 1;
+        double inv_cell_w = 1.0;
+        double inv_cell_h = 1.0;
+        std::array<uint32_t, kCells + 1> offsets{};
+        std::vector<uint32_t> indices;
+
+        void build(const std::vector<Observation>& obs, unsigned sensor, int img_w, int img_h);
+
+        template <typename Fn>
+        void queryRadius(double u, double v, double radius, Fn&& fn) const {
+            if (indices.empty())
+                return;
+            const int min_cx = std::clamp(int(std::floor((u - radius) * inv_cell_w)), 0, kCols - 1);
+            const int max_cx = std::clamp(int(std::floor((u + radius) * inv_cell_w)), 0, kCols - 1);
+            const int min_cy = std::clamp(int(std::floor((v - radius) * inv_cell_h)), 0, kRows - 1);
+            const int max_cy = std::clamp(int(std::floor((v + radius) * inv_cell_h)), 0, kRows - 1);
+            for (int cy = min_cy; cy <= max_cy; ++cy) {
+                const int row_base = cy * kCols;
+                for (int cx = min_cx; cx <= max_cx; ++cx) {
+                    const uint32_t begin = offsets[row_base + cx];
+                    const uint32_t end = offsets[row_base + cx + 1];
+                    for (uint32_t k = begin; k < end; ++k) {
+                        fn(indices[k]);
+                    }
+                }
+            }
+        }
+    };
+
+    struct FrameData {
+        uint64_t frame_id = 0;
+        double timestamp = 0.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
+        std::vector<Observation> observations;
+        std::vector<uint8_t> descriptors; // observations.size() * 128 quantized RootSIFT
+        std::array<SpatialGrid, 2> grids;
+        std::vector<uint32_t> landmark_ids; // 0 = unmapped
+        SE3 pose_cw;
+        bool pose_valid = false;
+        uint32_t ref_keyframe_id = 0;
+        FrameMotion motion;
+
+        [[nodiscard]] const uint8_t* descRow(size_t i) const {
+            return descriptors.data() + i * kRootSiftDim;
+        }
+    };
+
+    enum class LinkOrigin : uint8_t {
+        Sequential = 0,
+        Loop = 1,
+        LocalGeometry = 3,
+    };
+
+    struct ProvenanceLink {
+        uint64_t observation_id = 0;
+        uint64_t chain_id = 0;
+        uint32_t kf_a = 0;
+        uint32_t kf_b = 0;
+        uint32_t obs_a = 0;
+        uint32_t obs_b = 0;
+        LinkOrigin origin = LinkOrigin::Sequential;
+        float sigma_a = 1.0f;
+        float sigma_b = 1.0f;
+    };
+
+    struct Keyframe {
+        uint32_t id = 0;
+        uint64_t frame_id = 0;
+        double timestamp = 0.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
+        SE3 pose_cw;
+        std::vector<Observation> observations;
+        std::vector<uint8_t> descriptors;
+        std::array<SpatialGrid, 2> grids;
+        std::vector<uint32_t> landmark_ids; // 0 = unmapped
+        PlaceDatabase::Signature place_sig{};
+        FrameMotion motion;
+
+        uint32_t spanning_parent = 0;
+        uint32_t spanning_root = 1;
+        std::unordered_set<uint32_t> spanning_children;
+        std::unordered_set<uint32_t> loop_edges;
+        std::unordered_map<uint32_t, uint32_t> covisibility;
+        std::vector<std::pair<uint32_t, uint32_t>> ordered_covisibles;
+        uint64_t landmark_revision = 0;
+        bool erased = false;
+        bool loop_anchor = false;
+
+        [[nodiscard]] const uint8_t* descRow(size_t i) const {
+            return descriptors.data() + i * kRootSiftDim;
+        }
+        [[nodiscard]] std::vector<uint32_t> topCovisibles(size_t max_count) const;
+    };
+
+    struct Landmark {
+        uint32_t id = 0;
+        Eigen::Vector3d position = Eigen::Vector3d::Zero();
+        Eigen::Vector3d mean_normal = Eigen::Vector3d::UnitZ();
+        QuantizedDesc descriptor{};
+        std::array<float, 3> color{0.65f, 0.65f, 0.65f};
+        double min_dist = 0.0;
+        double max_dist = 1e6;
+        uint32_t visible_count = 1;
+        uint32_t found_count = 1;
+        uint32_t created_kf_id = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> observations; // (kf_id, obs_idx)
+        bool erased = false;
+    };
+
+    struct TrackedPoseRecord {
+        uint64_t frame_id = 0;
+        double timestamp = 0.0;
+        uint32_t ref_kf_id = 0;
+        SE3 rel_pose_from_ref; // T_cw = rel_pose_from_ref * T_ref_cw
+        SE3 cached_pose_cw;    // fallback if ref_kf was erased
+        bool starts_segment = false;
+    };
+
+    class SlamMap {
+    public:
+        mutable std::mutex mutex;
+
+        uint32_t next_kf_id = 1;
+        uint32_t next_lm_id = 1;
+        uint64_t next_prov_id = 1;
+        uint64_t geometry_version = 1;
+        uint64_t warp_epoch = 0;
+
+        std::unordered_map<uint32_t, std::shared_ptr<Keyframe>> keyframes;
+        std::unordered_map<uint32_t, std::shared_ptr<Landmark>> landmarks;
+        std::vector<uint32_t> keyframe_order; // insertion order
+        std::vector<TrackedPoseRecord> trajectory;
+        std::vector<ProvenanceLink> provenance;
+        std::unordered_map<uint32_t, uint32_t> landmark_replacements;
+        std::unordered_map<uint32_t, uint8_t> landmark_erasures;
+        PlaceDatabase place_db;
+
+        // Incremental publication dirty sets (for fast rigMap incremental snapshots).
+        std::unordered_set<uint32_t> dirty_landmarks;
+        std::unordered_set<uint32_t> removed_landmarks;
+        std::unordered_set<uint32_t> dirty_keyframes;
+        std::unordered_set<uint32_t> removed_keyframes;
+        bool publication_reset = false;
+
+        void clear();
+
+        std::shared_ptr<Keyframe> addKeyframe(std::shared_ptr<Keyframe> kf);
+        std::shared_ptr<Landmark> createLandmark(
+            const Eigen::Vector3d& pos,
+            uint32_t creator_kf_id,
+            const std::array<float, 3>& color);
+
+        void addObservation(uint32_t kf_id, uint32_t obs_idx, uint32_t lm_id);
+        void removeObservation(uint32_t kf_id, uint32_t obs_idx);
+        void eraseLandmark(uint32_t lm_id, uint8_t reason = 0);
+        void replaceLandmark(uint32_t old_lm_id, uint32_t new_lm_id);
+        void eraseKeyframe(uint32_t kf_id);
+
+        void updateLandmarkGeometry(Landmark& lm);
+        void updateCovisibility(uint32_t kf_id);
+        void recordProvenance(uint32_t kf_a, uint32_t obs_a, uint32_t kf_b, uint32_t obs_b,
+                              LinkOrigin origin, float sigma_a, float sigma_b);
+
+        void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
+                               const SE3& pose_cw, bool starts_segment);
+        [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
+
+        void bumpGeometryVersion() { ++geometry_version; }
+
+        [[nodiscard]] size_t numKeyframes() const { return keyframes.size(); }
+        [[nodiscard]] size_t numLandmarks() const { return landmarks.size(); }
+        [[nodiscard]] std::shared_ptr<Keyframe> getKeyframe(uint32_t id) const;
+        [[nodiscard]] std::shared_ptr<Landmark> getLandmark(uint32_t id) const;
+    };
+
+} // namespace lfs::slam::engine

@@ -745,7 +745,12 @@ namespace lfs::vis::gui {
                 primary_frame = std::move(*materialized);
             }
         } else if (snapshot.pointCloud() && snapshot.pointCloud()->size() > 0) {
-            const std::vector<glm::mat4> point_cloud_transforms = {snapshot.point_cloud_transform};
+            const bool use_multi_pc = !snapshot.point_cloud_model_transforms.empty() &&
+                                      snapshot.point_cloud_transform_indices != nullptr;
+            const std::vector<glm::mat4> single_pc_transforms = {snapshot.point_cloud_transform};
+            const auto& point_cloud_transforms = use_multi_pc
+                                                     ? snapshot.point_cloud_model_transforms
+                                                     : single_pc_transforms;
             rendering::PointCloudRenderRequest request{
                 .frame_view = frame_view,
                 .render =
@@ -754,8 +759,8 @@ namespace lfs::vis::gui {
                      .equirectangular = render_settings.equirectangular},
                 .scene =
                     {.model_transforms = &point_cloud_transforms,
-                     .transform_indices = nullptr,
-                     .node_visibility_mask = {}},
+                     .transform_indices = use_multi_pc ? snapshot.point_cloud_transform_indices : nullptr,
+                     .node_visibility_mask = use_multi_pc ? snapshot.point_cloud_visibility_mask : std::vector<bool>{}},
                 .filters = {},
                 .overlay = {},
                 .transparent_background = render_environment};

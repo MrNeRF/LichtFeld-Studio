@@ -1,0 +1,169 @@
+"""Native calibrated camera tracking"""
+
+import lichtfeld
+
+
+MOGE_PRODUCTION_TOKENS: int = 1800
+
+def inspect_recording(video: str, vendor: str = 'auto') -> object:
+    """Read embedded vendor calibration and sensor metadata without decoding video."""
+
+class Session:
+    def __init__(self) -> None: ...
+
+    def start(
+        self,
+        video: str,
+        calibration: str = '',
+        width: int = 1920,
+        fps: float = 30.0,
+        realtime: bool = True,
+        use_orientation: bool = True,
+        depth_detail: bool = True,
+        vocabulary: str = '',
+        decoder: str = 'auto',
+        diagnostics: str = '',
+        progressive_depth: bool = True,
+        temporal_association: bool = False,
+        maximum_frames: int = 0,
+        color_matrix: str = 'legacy',
+        feature_overlap: bool = True,
+        camera_vendor: str = 'auto',
+        start_time: float = 0.0,
+        depth_method: str = 'auto',
+        learned_depth_refinement: bool = True,
+        learned_depth_refinement_sources: int = 5,
+        learned_depth_refinement_diverse: bool = True,
+        learned_depth_refinement_pyramid: bool = True,
+        surface_policy: str = 'balanced',
+        final_drain_budget_seconds: float = 20.0,
+        no_dense: bool = False,
+        feature_extract_width: int = 0,
+        sift_octaves: int = 4,
+        sift_filter_max_extrema: int = 4000,
+        sift_pipeline_overlap: bool = False,
+        tracker_cpu_affinity: bool = False,
+        save_camera_images: bool = False,
+        final_sparse_ba_budget_seconds: float = 30.0,
+        rig_display_interval_s: float = 1.0,
+        gravity_leveling: bool = True,
+        depth_calibration: str = 'scale',
+        depth_view_gate: str = 'permissive',
+        depth_tokens: int = 1800,
+        surface_consolidation: str = 'on',
+        rig_face_size: int = 512,
+        diagnostic_depth_outputs: bool = False,
+    ) -> None: ...
+
+    def gravity_alignment(self) -> dict: ...
+
+    def pause(self, paused: bool) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def write_diagnostics(self, path: str) -> None: ...
+
+    def export_colmap(self, output_dir: str, max_points: int = 250000) -> str:
+        """Export tracked keyframes, images, and point cloud as a COLMAP binary dataset."""
+
+    def trajectory(self) -> list:
+        """Final/current camera-to-world poses in processing-frame order"""
+
+    def snapshot(self, since: int = 18446744073709551615) -> object: ...
+
+    def covisibility(self) -> list:
+        """Keyframe covisibility: pair index, timestamp, neighbours (other pair, shared landmarks) sorted descending"""
+
+    def keyframe_samples(self, since_pair_index: int = 0) -> list:
+        """Display samples at or after since_pair_index with latest published poses; OpenCV camera-to-world row-major c2w"""
+
+    def keyframe_sample_changes(self, since_revision: int = 0) -> dict: ...
+
+    def covisibility_changes(self, since_revision: int = 0) -> dict: ...
+
+    @property
+    def pose_revision(self) -> int:
+        """Increments when published keyframe poses change"""
+
+def point_bounds(points: lichtfeld.Tensor) -> list[list[float]]: ...
+
+class ScenePublisher:
+    def __init__(self, record_presentations: bool = False) -> None: ...
+
+    def publish(self, session: Session, publish_dense: bool = True) -> bool: ...
+
+    def viewport_state(self) -> dict: ...
+
+    def presentation_receipts(self) -> list: ...
+
+    def render_cache_stats(self) -> dict: ...
+
+    def set_lidar_color(self, enabled: bool) -> None: ...
+
+    def lidar_color(self) -> bool: ...
+
+    @property
+    def name(self) -> str: ...
+
+class RecordingPlaybackSnapshot:
+    @property
+    def revision(self) -> int: ...
+
+    @property
+    def running(self) -> bool: ...
+
+    @property
+    def loading(self) -> bool: ...
+
+    @property
+    def paused(self) -> bool: ...
+
+    @property
+    def finished(self) -> bool: ...
+
+    @property
+    def lens_count(self) -> int: ...
+
+    @property
+    def timestamp(self) -> float: ...
+
+    @property
+    def duration(self) -> float: ...
+
+    @property
+    def pair_skew_ns(self) -> int: ...
+
+    @property
+    def error(self) -> str: ...
+
+    @property
+    def preview(self) -> list: ...
+
+    @property
+    def source_pts(self) -> list[int]: ...
+
+    @property
+    def stream_indices(self) -> list[int]: ...
+
+    @property
+    def source_time_base_num(self) -> list[int]: ...
+
+    @property
+    def source_time_base_den(self) -> list[int]: ...
+
+class RecordingPlayback:
+    def __init__(self) -> None: ...
+
+    def open(self, video: str, vendor: str = 'auto', width: int = 640) -> None: ...
+
+    def play(self) -> None: ...
+
+    def pause(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def seek(self, arg: float, /) -> None: ...
+
+    def close(self) -> None: ...
+
+    def snapshot(self) -> RecordingPlaybackSnapshot: ...
