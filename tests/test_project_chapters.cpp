@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/optimization_step_schedule.hpp"
+
 #include "core/path_utils.hpp"
 #include "io/project_chapters.hpp"
 #include "licht_test_support.hpp"

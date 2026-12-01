@@ -438,7 +438,7 @@ def test_temporal_auto_uses_training_camera_generation_not_viewport_render_gener
     scene.camera_list_generation += 1
     assert panel._try_auto_scale_steps(params)
     scene.generation += 1
-    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
 
 
 def test_temporal_manual_override_is_per_strategy(training_panel_module, monkeypatch):
@@ -523,6 +523,7 @@ def test_temporal_relock_resumes_manual_schedule_atomically(training_panel_modul
     assert params.auto_scaled_for == 144
     assert not params.temporal_auto_manual
     assert panel._step_scaling_auto_effective()
+    assert panel._auto_scale_steps_locked
 
 
 def test_failed_temporal_relock_keeps_manual_schedule(training_panel_module, monkeypatch):
@@ -534,7 +535,7 @@ def test_failed_temporal_relock_keeps_manual_schedule(training_panel_module, mon
     monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
     monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
     monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
-    monkeypatch.setattr(training_panel_module.lf.ui, "message_dialog", lambda *args, **kwargs: None)
+    monkeypatch.setattr(training_panel_module.lf.ui, "message_dialog", lambda *args, **kwargs: None, raising=False)
 
     def reject(_camera_count, resume_manual=False):
         raise ValueError("bad schedule")
@@ -2778,7 +2779,7 @@ def test_label_reset_uses_iterations_scaling_path(training_panel_module, monkeyp
     panel = module.TrainingPanel()
     panel._auto_scale_steps_locked = True
     calls = []
-    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
+    params = SimpleNamespace(temporal_training=False, has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
 
     def set_scaled_iterations(target):
         calls.append(target)

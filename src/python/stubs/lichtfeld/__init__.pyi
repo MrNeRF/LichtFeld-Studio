@@ -2436,7 +2436,11 @@ class OptimizationParams:
     def temporal_training(self) -> bool:
         """Whether the current trainer uses a temporal capture"""
 
-    def auto_scale_steps(self, image_count: int) -> None:
+    @property
+    def temporal_auto_manual(self) -> bool:
+        """Whether the temporal iteration schedule was set manually"""
+
+    def auto_scale_steps(self, image_count: int, resume_manual: bool = False) -> None:
         """
         Auto-scale schedules using active capture times for temporal training or image count for static training
         """

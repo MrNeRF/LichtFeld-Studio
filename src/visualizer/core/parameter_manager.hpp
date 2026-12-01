@@ -6,6 +6,7 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "io/project_chapters.hpp"
 #include <atomic>

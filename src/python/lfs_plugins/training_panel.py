@@ -1488,7 +1488,10 @@ class TrainingPanel(Panel):
     def _step_scaling_auto_effective(self):
         params = lf.optimization_params()
         return self._auto_scale_steps_locked and not (
-            params and params.has_params() and params.temporal_training and params.temporal_auto_manual
+            params
+            and params.has_params()
+            and getattr(params, "temporal_training", False)
+            and getattr(params, "temporal_auto_manual", False)
         )
 
     def _step_scaling_lock_tooltip(self):
@@ -3170,6 +3173,10 @@ class TrainingPanel(Panel):
         except (AttributeError, TypeError, ValueError):
             return 0
 
+    @staticmethod
+    def _temporal_auto_key(params, scene):
+        return params.strategy, scene.camera_list_generation, scene.camera_training_generation
+
     def _try_auto_scale_steps(self, params):
         self._sync_auto_scale_markers()
         if not self._auto_scale_steps_locked:
@@ -3179,22 +3186,19 @@ class TrainingPanel(Panel):
                 return False
         elif self._auto_scale_user_override:
             return False
-        scene = lf.get_scene()
-        if scene is None:
-            return False
         if params.temporal_training:
-            key = (
-                params.strategy,
-                scene.generation,
-                scene.camera_list_generation,
-                scene.camera_training_generation,
-            )
+            scene = lf.get_scene()
+            if scene is None:
+                return False
+            key = self._temporal_auto_key(params, scene)
             if key == self._auto_scaled_for_cameras:
                 return False
             camera_count = scene.active_camera_count
         else:
             camera_count = self._auto_scale_camera_count(params)
             key = camera_count
+            if key == self._auto_scaled_for_cameras:
+                return False
         if camera_count == 0:
             return False
         params.auto_scale_steps(camera_count)
@@ -3215,20 +3219,23 @@ class TrainingPanel(Panel):
             return
         if locked:
             if params and params.has_params():
-                scene = lf.get_scene()
                 if params.temporal_training:
+                    scene = lf.get_scene()
                     camera_count = max(0, int(scene.active_camera_count)) if scene is not None else 0
                 else:
                     camera_count = self._auto_scale_camera_count(params)
                 if camera_count:
                     try:
-                        params.auto_scale_steps(camera_count, resume_manual=temporal_manual)
+                        if temporal_manual:
+                            params.auto_scale_steps(camera_count, resume_manual=True)
+                        else:
+                            params.auto_scale_steps(camera_count)
                     except ValueError as error:
                         lf.ui.message_dialog(tr("status.error"), str(error), style="error")
                         return
             self._sync_auto_scale_markers()
             self._auto_scaled_for_cameras = (
-                (params.strategy, scene.generation, scene.camera_list_generation, scene.camera_training_generation)
+                self._temporal_auto_key(params, scene)
                 if camera_count and params and params.temporal_training
                 else camera_count
             )
