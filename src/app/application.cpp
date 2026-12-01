@@ -1189,8 +1189,9 @@ namespace lfs::app {
             auto* active_trainer = manager ? manager->getTrainer() : trainer.get();
             const auto updates = active_trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
             const bool interrupted = updates < active_trainer->get_total_iterations() &&
-                                     (coordinator.interrupted() || (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped));
-            const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
+                                     (active_trainer->has_stopped() || coordinator.interrupted() ||
+                                      (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped));
+            const int exit_code = interrupted && coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             const auto& destination = interrupted ? partial_output : output;
             if (interrupted && updates == 0)
                 return exit_code;

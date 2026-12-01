@@ -301,6 +301,17 @@ def test_native_camera_uses_actual_principal_point_and_model_frame():
         geometry.from_native_scene(scene)
 
 
+def test_temporal_preview_preserves_coordinates_when_frustums_exceed_limit():
+    model = np.eye(4)
+    model[1, 3] = 2
+    scene = SimpleNamespace(training_model_node_name="model", get_node=lambda _: SimpleNamespace(world_transform=model),
+                            get_active_cameras=lambda: [object()] * (geometry.MAX_CAMERAS + 1))
+    value = geometry.from_native_scene(scene, {"source_frame": "blender-world"}, temporal=True)
+    assert value["cameras"] == []
+    assert value["source_frame"] == "blender-world"
+    np.testing.assert_array_equal(value["model_to_data"], model)
+
+
 def test_publisher_waits_for_training_start_before_registering(tmp_path, monkeypatch):
     monkeypatch.setattr(transport, "registry_root", lambda: tmp_path)
     prepare = Mock(side_effect=AssertionError("Dependencies prepared before training start"))

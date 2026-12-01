@@ -91,7 +91,7 @@ class TrainingPublisher:
             if not self.publisher.has_clients or time.monotonic() - self.last < self.interval:
                 return
             if self.geometry is None:
-                self.geometry = geometry.from_native_scene(self.lf.get_scene(), self.source_geometry)
+                self.geometry = geometry.from_native_scene(self.lf.get_scene(), self.source_geometry, temporal=temporal is not None)
             started = time.perf_counter()
             arrays = capture(self.lf, limit=self.limit, degree=self.degree, max_bytes=MAX_BYTES, temporal=temporal is not None)
             elapsed = time.perf_counter() - started
