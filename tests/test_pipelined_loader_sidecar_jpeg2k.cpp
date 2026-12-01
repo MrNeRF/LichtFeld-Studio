@@ -157,7 +157,7 @@ TEST(PipelinedImageLoaderSidecarJpeg2k, DepthFirstTouchTranscodesThenHotDecodes)
     const auto stats_after_second = loader.get_stats();
     EXPECT_GT(stats_after_second.hot_path_hits, stats_after_first.hot_path_hits);
 
-    // A bypass request must report the missing source, not reuse the cached prior.
+    // With cache bypass, a missing source yields no depth prior.
     auto bypassed = second;
     bypassed.sequence_id = 3;
     bypassed.params.skip_blob_cache = true;
