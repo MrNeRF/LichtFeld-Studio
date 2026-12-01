@@ -76,8 +76,15 @@ namespace lfs::media {
             const auto header = sub(observation.packets.front().bytes, {1, 1});
             const auto name = header ? wire.last(*header, 1) : std::nullopt;
             const auto version = header ? wire.last(*header, 3) : std::nullopt;
-            if (!name || (!name->text("dvtm_ac203.proto") && !name->text("dvtm_ac204.proto")) || !version || !version->text("2.0.1"))
-                throw Failure{ErrorCode::Unsupported, "DJI interpretation requires dvtm_ac203.proto or dvtm_ac204.proto version 2.0.1 in the first packet"};
+            const bool action = name && version && version->text("2.0.1") &&
+                                (name->text("dvtm_ac203.proto") || name->text("dvtm_ac204.proto"));
+            const bool osmo360 = name && version && name->text("dvtm_oq101.proto") &&
+                                 (version->text("2.0.5") || version->text("2.0.7"));
+            const bool osmo360ii = name && version && name->text("dvtm_OQ102.proto") && version->text("2.1.6");
+            if (!action && !osmo360 && !osmo360ii)
+                throw Failure{ErrorCode::Unsupported, "Unsupported DJI schema or version in the first packet (schema_length=" +
+                                                          (name ? std::to_string(name->bytes.size()) + " bytes" : "<absent>") + ", version_length=" +
+                                                          (version ? std::to_string(version->bytes.size()) + " bytes" : "<absent>") + ")"};
             std::vector<DjiSample> result;
             result.reserve(observation.packets.size());
             for (const auto& packet : observation.packets) {
@@ -94,12 +101,15 @@ namespace lfs::media {
                     sample.exposure_time_ratio = exposure(*value);
                 if (const auto value = sub(packet.bytes, {3, 2, 6}))
                     sample.white_balance_cct = uint(*value, 1);
-                if (const auto value = sub(packet.bytes, {3, 2, 9}))
-                    sample.quaternion_wxyz = std::array{real(*value, 1), real(*value, 2), real(*value, 3), real(*value, 4)};
-                if (const auto value = sub(packet.bytes, {3, 2, 10}))
-                    sample.accelerometer_xyz = std::array{real(*value, 2), real(*value, 3), real(*value, 4)};
-                if (const auto value = sub(packet.bytes, {3, 4, 2}))
-                    sample.gps_status = uint(*value, 3);
+                // OQ102 assigns these field numbers to different camera metadata.
+                if (action || osmo360) {
+                    if (const auto value = sub(packet.bytes, {3, 2, 9}); value && (action || !value->empty()))
+                        sample.quaternion_wxyz = std::array{real(*value, 1), real(*value, 2), real(*value, 3), real(*value, 4)};
+                    if (const auto value = sub(packet.bytes, {3, 2, 10}); value && (action || !value->empty()))
+                        sample.accelerometer_xyz = std::array{real(*value, 2), real(*value, 3), real(*value, 4)};
+                    if (const auto value = sub(packet.bytes, {3, 4, 2}))
+                        sample.gps_status = uint(*value, 3);
+                }
                 result.push_back(std::move(sample));
             }
             return result;

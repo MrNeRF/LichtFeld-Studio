@@ -1186,7 +1186,13 @@ The probe's cooperative timeout applies to collection.
 ### DJI camera telemetry
 
 `interpretDjiMetadata(observation)` reads collected `djmd` packets declaring
-`dvtm_ac203.proto` or `dvtm_ac204.proto` version `2.0.1` (Osmo Action 4/5).
+`dvtm_ac203.proto` or `dvtm_ac204.proto` version `2.0.1` (Osmo Action 4/5),
+`dvtm_oq101.proto` versions `2.0.5` and `2.0.7` (Osmo 360), or
+`dvtm_OQ102.proto` version `2.1.6` (Osmo 360 II). Select each `djmd` track
+independently. Osmo 360 II exposes sequence, camera timestamp, ISO, exposure
+and white balance where present. Osmo 360 also exposes camera attitude,
+acceleration and GPS status where recorded. Empty Osmo 360 attitude and
+acceleration records are omitted.
 It returns one `DjiSample` per packet: sequence, camera timestamp in microseconds
 since power-up, ISO, exposure ratio, white balance, quaternion, acceleration and
 GPS status. Scalars default to zero; optional values indicate message presence.
