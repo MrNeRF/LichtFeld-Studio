@@ -68,10 +68,6 @@ body.docked-panel {
     cursor: pointer;
 }
 
-#close-btn:hover {
-    background-color: rgba(255, 255, 255, 18);
-}
-
 .window-icon {
     position: relative;
     width: 18dp;
@@ -225,38 +221,20 @@ scrollbarvertical {
     width: 4dp;
 }
 
-scrollbarvertical slidertrack {
-    background-color: rgba(30, 30, 46, 128);
-}
-
 scrollbarvertical sliderbar {
-    background-color: rgba(108, 112, 134, 160);
     min-height: 12dp;
 
     transition: background-color 0.12s quadratic-out;
-}
-
-scrollbarvertical sliderbar:hover {
-    background-color: rgba(137, 180, 250, 200);
 }
 
 scrollbarhorizontal {
     height: 4dp;
 }
 
-scrollbarhorizontal slidertrack {
-    background-color: rgba(30, 30, 46, 128);
-}
-
 scrollbarhorizontal sliderbar {
-    background-color: rgba(108, 112, 134, 160);
     min-width: 12dp;
 
     transition: background-color 0.12s quadratic-out;
-}
-
-scrollbarhorizontal sliderbar:hover {
-    background-color: rgba(137, 180, 250, 200);
 }
 
 button,
@@ -293,43 +271,27 @@ input[type="radio"] {
     height: 14dp;
     border-width: 1dp;
 
-    background-color: #313244;
     margin: 0 6dp 0 0;
     padding: 0;
-}
-
-input[type="radio"]:checked {
-    background-color: #89b4fa;
-}
-
-input[type="checkbox"]:checked {
-    background-color: #94e2d5;
 }
 
 /* ── Form: Range Slider ─────────────────────────────────── */
 
 input[type="range"] slidertrack {
     height: 4dp;
-    background-color: #45475a;
     border-width: 0;
 }
 
 input[type="range"] sliderprogress {
     height: 4dp;
-    background-color: #89b4fa;
 }
 
 input[type="range"] sliderbar {
     width: 10dp;
     height: 10dp;
-    background-color: #89b4fa;
 
     margin-top: -3dp;
     transition: background-color 0.12s quadratic-out;
-}
-
-input[type="range"] sliderbar:hover {
-    background-color: #b4d0fb;
 }
 
 input[type="range"] sliderarrowdec,
@@ -341,8 +303,6 @@ input[type="range"] sliderarrowinc {
 
 input[type="text"] {
     font-size: 12dp;
-    color: #cdd6f4;
-    background-color: #313244;
     border-width: 1dp;
 
     height: 18dp;
@@ -354,8 +314,6 @@ input[type="text"] {
 
 textarea {
     font-size: 12dp;
-    color: #cdd6f4;
-    background-color: #313244;
     border-width: 1dp;
 
     padding: 2dp 4dp;
@@ -364,39 +322,19 @@ textarea {
 
 textarea:focus,
 textarea:focus-visible {
-    color: #cdd6f4;
-    background-color: #313244;
 
     box-shadow: none;
-}
-
-input[type="text"]:focus {
 }
 
 input[type="text"]:focus-visible {
-    color: #cdd6f4;
-    background-color: #313244;
 
     box-shadow: none;
-}
-
-select:focus-visible,
-button:focus-visible,
-.btn:focus-visible,
-.context-menu-item:focus-visible,
-.section-header:focus-visible,
-.asset-filter-row:focus-visible,
-.asset-sidebar-title:focus-visible {
-
-    box-shadow: 0 0 0 1dp rgba(137, 180, 250, 160);
 }
 
 /* ── Form: Select ───────────────────────────────────────── */
 
 select {
     font-size: 12dp;
-    color: #cdd6f4;
-    background-color: #313244;
     border-width: 1dp;
 
     height: 18dp;
@@ -407,11 +345,7 @@ select {
     transition: border-color 0.12s quadratic-out;
 }
 
-select:hover {
-}
-
 selectbox {
-    background-color: #313244;
     border-width: 1dp;
 
     position: absolute;
@@ -425,14 +359,6 @@ selectbox option {
     font-size: 12dp;
     white-space: nowrap;
     transition: background-color 0.1s quadratic-out;
-}
-
-selectbox option:checked {
-    background-color: #45475a;
-}
-
-selectbox option:hover {
-    background-color: #89b4fa;
 }
 
 select selectvalue {
@@ -465,12 +391,7 @@ progress {
     height: 16dp;
     width: 100%;
     box-sizing: border-box;
-    background-color: #313244;
     border-width: 1dp;
-}
-
-progress fill {
-    background-color: #89b4fa;
 }
 
 .progress__text {
@@ -480,7 +401,6 @@ progress fill {
     right: 0;
     text-align: center;
     font-size: 12dp;
-    color: #cdd6f4;
 }
 
 /* ── Setting Row Layout ─────────────────────────────────── */
@@ -500,7 +420,6 @@ progress fill {
 .setting-label {
     display: flex;
     align-items: center;
-    color: #cdd6f4;
     font-size: 12dp;
 }
 
@@ -524,7 +443,6 @@ progress fill {
     width: 40%;
     max-width: 120dp;
     min-width: 64dp;
-    color: #cdd6f4;
     font-size: 12dp;
     white-space: nowrap;
     overflow: hidden;
@@ -562,7 +480,6 @@ progress fill {
     width: 45dp;
     text-align: right;
     font-size: 12dp;
-    color: #a6adc8;
     margin-left: 4dp;
     flex-shrink: 0;
 }
@@ -691,19 +608,11 @@ progress fill {
     align-items: center;
     justify-content: flex-end;
     box-sizing: border-box;
-    decorator: vertical-gradient(#3a3c52 #2c2d3e);
-    background-color: #313244;
     border-width: 1dp;
 
     font-size: 12dp;
     cursor: ew-resize;
     transition: border-color 0.12s quadratic-out, background-color 0.12s quadratic-out;
-}
-
-.scrub-field:focus-visible,
-.scrub-field:hover,
-.scrub-field.is-dragging,
-.scrub-field.is-editing {
 }
 
 .scrub-field.is-editing {
@@ -716,8 +625,6 @@ progress fill {
     top: 0;
     bottom: 0;
     width: 0%;
-    decorator: horizontal-gradient(rgba(116,168,249,110) rgba(137,180,250,140));
-    background-color: rgba(137, 180, 250, 90);
 }
 
 .scrub-field-display,
@@ -726,7 +633,6 @@ progress fill {
     width: 100%;
     text-align: right;
     font-size: 12dp;
-    color: #cdd6f4;
 }
 
 .scrub-field-display {
@@ -767,7 +673,6 @@ progress fill {
     padding: 5dp 6dp;
     margin: 0 -6dp;
     font-weight: 600;
-    color: #cdd6f4;
     cursor: pointer;
     font-size: 12dp;
     border-width: 0;
@@ -775,37 +680,13 @@ progress fill {
     background-color: transparent;
 }
 
-.section-header:hover {
-}
-
-.section-header.is-expanded {
-}
-
 .section-arrow {
     display: inline-block;
     width: 10dp;
     font-size: 12dp;
-    color: #cdd6f4;
     text-align: center;
     transform: rotate(0deg);
     transition: transform 0.18s cubic-out, color 0.18s cubic-out, opacity 0.18s cubic-out;
-}
-
-.section-header:hover .section-arrow,
-.section-header.is-expanded .section-arrow {
-    color: #f5f7ff;
-}
-
-.section-header.text-accent,
-.section-header.text-accent:hover,
-.section-header.text-accent.is-expanded {
-    color: #89b4fa;
-}
-
-.section-header .section-arrow.text-accent,
-.section-header:hover .section-arrow.text-accent,
-.section-header.is-expanded .section-arrow.text-accent {
-    color: #89b4fa;
 }
 
 .section-arrow.is-expanded {
@@ -856,8 +737,6 @@ progress fill {
     display: inline-block;
     min-width: 30dp;
     font-size: 12dp;
-    color: #a6adc8;
-    background-color: #313244;
     border-width: 1dp;
 
     padding: 1dp 4dp;
@@ -869,8 +748,6 @@ progress fill {
 .color-channel {
     display: inline-block;
     font-size: 12dp;
-    color: #cdd6f4;
-    background-color: #313244;
     border-width: 1dp;
 
     padding: 1dp 3dp;
@@ -882,8 +759,6 @@ progress fill {
     width: 58dp;
     font-size: 12dp;
     padding: 2dp 4dp;
-    color: #cdd6f4;
-    background-color: #313244;
     border-width: 1dp;
 
     display: none;
@@ -894,10 +769,6 @@ progress fill {
     display: inline-block;
 }
 
-.color-channel:focus,
-.color-hex:focus {
-}
-
 /* ── Context Menu ───────────────────────────────────────── */
 
 .context-menu {
@@ -905,7 +776,6 @@ progress fill {
     position: absolute;
     z-index: 100;
     box-sizing: border-box;
-    background-color: #313244;
     border-width: 1dp;
 
     padding: 4dp 0;
@@ -922,7 +792,6 @@ progress fill {
     display: block;
     padding: 4dp 12dp;
     cursor: pointer;
-    color: #cdd6f4;
     font-size: 12dp;
     width: 100%;
     text-align: left;
@@ -930,11 +799,6 @@ progress fill {
     background-color: transparent;
     border-width: 0;
     transition: background-color 0.1s quadratic-out;
-}
-
-.context-menu-item:hover {
-    background-color: #89b4fa;
-    color: #ffffff;
 }
 
 .context-menu-item.active {
@@ -949,7 +813,6 @@ progress fill {
 .context-menu-label {
     display: block;
     padding: 4dp 12dp;
-    color: #a6adc8;
     font-size: 12dp;
 }
 
@@ -963,7 +826,6 @@ progress fill {
     display: block;
     height: 1dp;
     margin: 2dp 4dp;
-    background-color: #45475a;
 }
 
 /* ── Shared Panel Content ──────────────────────────────── */
@@ -990,21 +852,11 @@ progress fill {
     display: inline-block;
     padding: 2dp 8dp;
     font-size: 12dp;
-    color: #cdd6f4;
-    background-color: #45475a;
     border-width: 1dp;
 
     cursor: pointer;
     text-align: center;
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn:hover {
-    background-color: #585b70;
-}
-
-.btn:active {
-    background-color: #313244;
 }
 
 /* <button> is no form control in RmlUi: its disabled attribute sets no :disabled. */
@@ -1025,78 +877,29 @@ select:disabled,
 }
 
 .btn--primary {
-    background-color: #89b4fa;
 
-    color: #1e1e2e;
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--primary:hover {
-    background-color: #b4d0fb;
-}
-
-.btn--primary:active {
-    background-color: #74a8f9;
 }
 
 .btn--success {
-    background-color: #a6e3a1;
 
-    color: #1e1e2e;
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--success:hover {
-    background-color: #c0eabc;
-}
-
-.btn--success:active {
-    background-color: #8cda86;
 }
 
 .btn--warning {
-    background-color: #f9e2af;
 
-    color: #1e1e2e;
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--warning:hover {
-    background-color: #faebc4;
-}
-
-.btn--warning:active {
-    background-color: #f7d99a;
 }
 
 .btn--error {
-    background-color: #f38ba8;
 
-    color: #1e1e2e;
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--error:hover {
-    background-color: #f6a8be;
-}
-
-.btn--error:active {
-    background-color: #f06e92;
 }
 
 .btn--secondary {
     background-color: transparent;
 
-    color: #cdd6f4;
     transition: background-color 0.12s quadratic-out;
-}
-
-.btn--secondary:hover {
-    background-color: #313244;
-}
-
-.btn--secondary:active {
-    background-color: #45475a;
 }
 
 /* ── Icon Button ────────────────────────────────────────── */
@@ -1110,30 +913,9 @@ select:disabled,
     transition: background-color 0.12s quadratic-out;
 }
 
-.icon-btn:hover {
-    background-color: rgba(88, 91, 112, 77);
-}
-
-.icon-btn:active {
-    background-color: rgba(88, 91, 112, 128);
-}
-
-.icon-btn.selected {
-    background-color: #89b4fa;
-}
-
-.icon-btn.selected:hover {
-    background-color: #b4d0fb;
-}
-
 .icon-btn img {
     width: 20dp;
     height: 20dp;
-    image-color: rgba(255, 255, 255, 230);
-}
-
-.icon-btn.selected img {
-    image-color: rgba(30, 30, 46, 255);
 }
 
 .icon-btn.disabled,
@@ -1145,10 +927,6 @@ select:disabled,
 .icon-btn.disabled:hover,
 .icon-btn.disabled:active {
     background-color: transparent;
-}
-
-.icon-btn.disabled img {
-    image-color: rgba(255, 255, 255, 95);
 }
 
 .viewport-transform-action.is-disabled,
@@ -1164,17 +942,11 @@ select:disabled,
     background-color: transparent;
 }
 
-.viewport-transform-action.is-disabled img,
-.viewport-transform-action:disabled img {
-    image-color: rgba(255, 255, 255, 110);
-}
-
 /* ── Utilities ──────────────────────────────────────────── */
 
 .separator {
     height: 1dp;
     margin: 4dp 0;
-    background-color: #45475a;
 }
 
 .hidden {
@@ -1191,27 +963,13 @@ select:disabled,
 }
 
 .text-disabled {
-    color: #a6adc8;
     font-size: 12dp;
     padding: 0 0 0 2dp;
-}
-
-.text-default {
-    color: #cdd6f4;
-}
-
-.text-muted {
-    color: #a6adc8;
-}
-
-.text-accent {
-    color: #89b4fa;
 }
 
 .empty-message {
     display: block;
     padding: 8dp 6dp;
-    color: #a6adc8;
     font-size: 12dp;
 }
 
@@ -1300,54 +1058,12 @@ crf-curve {
     padding: 2dp 0;
 }
 
-.border-error {
-}
-
-.status-success {
-    color: #a6e3a1;
-}
-
-.status-error {
-    color: #f38ba8;
-}
-
-.status-warning {
-    color: #f9e2af;
-}
-
-.status-muted {
-    color: #a6adc8;
-}
-
-.status-info {
-    color: #cdd6f4;
-}
-
 .interactive-row {
     transition: background-color 0.1s quadratic-out;
 }
 
-.interactive-row:hover {
-    background-color: rgba(137, 180, 250, 40);
-}
-
-.interactive-row.selected {
-    background-color: rgba(137, 180, 250, 64);
-}
-
 .select-chip {
-    color: #cdd6f4;
-    background-color: rgba(255, 255, 255, 18);
     transition: background-color 0.1s quadratic-out, color 0.1s quadratic-out;
-}
-
-.select-chip:hover {
-    background-color: rgba(137, 180, 250, 40);
-}
-
-.select-chip.selected {
-    color: #1e1e2e;
-    background-color: #89b4fa;
 }
 
 .frame-tooltip {
