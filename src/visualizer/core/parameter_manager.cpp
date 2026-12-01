@@ -5,11 +5,14 @@
 #include "parameter_manager.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/scene.hpp"
 #include "io/project_chapters.hpp"
 
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <limits>
+#include <unordered_set>
 
 namespace lfs::vis {
 
@@ -457,8 +460,24 @@ namespace lfs::vis {
         return getCurrentParams(active_strategy_);
     }
 
-    void ParameterManager::autoScaleSteps(const size_t image_count) {
-        assert(image_count > 0);
+    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene) {
+        std::optional<size_t> temporal_target;
+        if (temporal_scene) {
+            std::unordered_set<double> times;
+            for (const auto& camera : temporal_scene->getActiveCameras()) {
+                const auto time = camera->capture_seconds();
+                if (time)
+                    times.insert(*time);
+            }
+            if (times.empty())
+                return;
+            constexpr size_t steps_per_time = 100;
+            constexpr size_t minimum_steps = 6000;
+            if (times.size() > std::numeric_limits<int>::max() / steps_per_time)
+                throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
+            temporal_target = std::max(minimum_steps, times.size() * steps_per_time);
+        }
+        assert(temporal_scene || image_count > 0);
         const float new_scaler = (image_count <= BASE_IMAGE_COUNT)
                                      ? 1.0f
                                      : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
@@ -472,11 +491,19 @@ namespace lfs::vis {
                 LOG_INFO("Auto-scale skipped for {}: step values set on the command line", *cli_step_locked_strategy_);
                 continue;
             }
-            if (apply_scaler_to_params(params, new_scaler)) {
-                if (const auto error = params.validate(); !error.empty())
-                    throw std::invalid_argument(params.strategy + ": " + error);
-                changed = true;
+            if (temporal_target) {
+                if (params.iterations == *temporal_target)
+                    continue;
+                auto scaled = params.scaled_to_iterations(*temporal_target);
+                const float user_scaler = params.steps_scaler > 0.f ? params.steps_scaler / params.image_count_scaler : 1.f;
+                scaled.image_count_scaler = scaled.steps_scaler / user_scaler;
+                params = std::move(scaled);
+            } else if (!apply_scaler_to_params(params, new_scaler)) {
+                continue;
             }
+            if (const auto error = params.validate(); !error.empty())
+                throw std::invalid_argument(params.strategy + ": " + error);
+            changed = true;
         }
         // The panel reapplies image scaling when a restored session becomes Ready.
         // Preserve the clean baseline when all parameter values already match.
@@ -486,7 +513,10 @@ namespace lfs::vis {
             igs_current_ = std::move(candidates[2]);
             markDirty();
         }
-        LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
+        if (temporal_target)
+            LOG_INFO("Auto-scaled temporal schedule to {} iterations", *temporal_target);
+        else
+            LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
     }
 
     lfs::core::param::TrainingParameters ParameterManager::createForDataset(

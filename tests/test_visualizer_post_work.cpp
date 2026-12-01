@@ -8665,6 +8665,12 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(viewer.getTrainer()->getParams().temporal_training);
         EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, manifest);
         auto* const parameters = viewer.getParameterManager();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        for (const auto strategy : {"mrnf", "igs+", "mcmc"})
+            EXPECT_EQ(parameters->getCurrentParams(strategy).iterations, 6000u);
+        const auto scaled_serial = parameters->dirtySerial();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters->dirtySerial(), scaled_serial);
         EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
         EXPECT_TRUE(viewer.getTrainerManager()->isFixedTemporalProperty("calibration_correction"));
         const auto config = temporary_.path / "calibration.json";

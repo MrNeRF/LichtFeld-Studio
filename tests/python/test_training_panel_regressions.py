@@ -157,6 +157,8 @@ def _make_signal(value):
 
 
 class _ParamsStub:
+    temporal_training = False
+
     def __init__(self):
         self.iterations = 1234
         self.means_lr = 0.25
@@ -392,6 +394,19 @@ def test_auto_scale_marker_survives_reset_but_not_dataset_change(
     dataset.data_path = "/data/scene_b"
     assert panel._try_auto_scale_steps(params) is True
     assert params.auto_scaled_for == 600
+
+
+def test_temporal_auto_rechecks_changed_observations_at_equal_camera_count(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, render_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
+    scene.render_generation += 1
+    assert panel._try_auto_scale_steps(params)
 
 
 def test_failed_auto_scale_retries_same_camera_count(training_panel_module, monkeypatch):

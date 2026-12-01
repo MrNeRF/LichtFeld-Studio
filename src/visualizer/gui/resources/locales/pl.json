@@ -901,7 +901,7 @@
       "max_screen_share": "Ustawia limit rozmiaru ekranowego dla każdego Gaussian. Zmniejsz, aby zapobiec zbyt dużym splatom, rozmytym blobom lub fałszywym płaszczyznom zakrywającym zbyt dużo widoku; zwiększ, gdy szerokie prawdziwe powierzchnie wymagają większych splatów. 0 lub 1 wyłącza limit.",
       "screen_share_penalty": "Kontroluje, jak mocno zbyt duże ekranowo splaty są popychane do kurczenia. Zwiększ, gdy duże splaty dominują; zmniejsz, jeśli ważne szerokie powierzchnie się zapadają.",
       "strategy": "Glowna strategia treningu okreslajaca, jak Gaussians są dodawane, dopracowywane lub przycinane. Używaj MRNF jako domyslnej; MCMC lub IGS+ do porownan albo przypadkow specyficznych.",
-      "iterations": "Planowana liczba krokow optymalizacji. W trybie Auto harmonogram uzywa okolo 100 iteracji na aktywny obraz treningowy, z minimum 30 000 iteracji. Zwiekasz dla zlozonych scen lub czystszej zbieznosci; zmniejszasz dla szybkich podgladow.",
+      "iterations": "Planowana liczba krokow optymalizacji. W trybie Auto harmonogram uzywa okolo 100 iteracji na aktywny obraz treningowy, z minimum 30 000 iteracji. Zwiekasz dla zlozonych scen lub czystszej zbieznosci; zmniejszasz dla szybkich podgladow. W przypadku danych czasowych tryb automatyczny stosuje 100 iteracji na każdą aktywną chwilę rejestracji, łącznie co najmniej 6000.",
       "max_gaussians": "Gorny limit rozmiaru modelu. Zwiekasz dla wiekszej szczegolowosci, jesli VRAM pozwala; zmniejszasz, aby ograniczyc pamięć, koszt treningu i rozmiar wyniku.",
       "sh_degree": "Kontroluje, ile koloru zaleznego od widoku moze reprezentowac kazdy Gaussian. Uzyj 3 dla najlepszej jakosci; nizszych wartosci dla szybszego treningu, mniejszego VRAM lub scen glownie dyfuzyjnych.",
       "mask_mode": "Kontroluje, jak maski wpływają na loss treningowy i opacity. Używaj z maskami obiekt/tlo, aby izolowac obiekt, ignorowac niechciane obszary albo wymuszac alpha.",
@@ -928,7 +928,7 @@
       "bg_modulation": "Wybiera tlo treningowe za przezroczystymi lub pustymi pikselami. Color uzywa wybranego stalego koloru. Modulation zmienia jednolite tlo RGB kolorami sinusoidalnymi. Image uzywa obrazu. Random generuje pikselowy szum RGB w kazdym kroku.",
       "invert_masks": "Odwraca znaczenie maski. Używaj, gdy czarno-białe maski oznaczają maskowany obszar przeciwnym kolorem.",
       "use_alpha_as_mask": "Uzywa przezroczystosci obrazu jako maski treningowej. Używaj, gdy obrazy RGBA juz zawieraja maske i oddzielne pliki nie są potrzebne.",
-      "steps_scaler": "Skaluje razem ustawienia treningu oparte na krokach. Auto uzywa okolo 100 iteracji na aktywny obraz treningowy, z minimum 30 000 iteracji.",
+      "steps_scaler": "Skaluje razem ustawienia treningu oparte na krokach. Auto uzywa okolo 100 iteracji na aktywny obraz treningowy, z minimum 30 000 iteracji. W przypadku danych czasowych tryb automatyczny stosuje 100 iteracji na każdą aktywną chwilę rejestracji, łącznie co najmniej 6000.",
       "densify_vram": "Jak bardzo zagęszczanie może jeszcze urosnąć, zanim zabraknie VRAM, mierzone przy każdym udoskonaleniu. Pasek porównuje obecną liczbę Gaussowskich z maksymalną, która się mieści. Część VRAM zawsze pozostaje wolna na kroki treningu i udoskonalenia."
     },
     "section.masking": "Ustawienia Maski",

@@ -3167,11 +3167,19 @@ class TrainingPanel(Panel):
         self._sync_auto_scale_markers()
         if not self._auto_scale_steps_locked or self._auto_scale_user_override:
             return False
-        camera_count = self._auto_scale_camera_count(params)
-        if camera_count == 0 or camera_count == self._auto_scaled_for_cameras:
+        if params.temporal_training:
+            scene = lf.get_scene()
+            if scene is None:
+                return False
+            camera_count = scene.active_camera_count
+            key = (camera_count, scene.render_generation)
+        else:
+            camera_count = self._auto_scale_camera_count(params)
+            key = camera_count
+        if camera_count == 0 or key == self._auto_scaled_for_cameras:
             return False
         params.auto_scale_steps(camera_count)
-        self._auto_scaled_for_cameras = camera_count
+        self._auto_scaled_for_cameras = key
         return True
 
     def _set_auto_scale_steps_locked(self, locked):
@@ -3190,7 +3198,8 @@ class TrainingPanel(Panel):
                         lf.ui.message_dialog(tr("status.error"), str(error), style="error")
                         return
             self._sync_auto_scale_markers()
-            self._auto_scaled_for_cameras = camera_count
+            self._auto_scaled_for_cameras = ((camera_count, lf.get_scene().render_generation)
+                                             if camera_count and params.temporal_training else camera_count)
             self._auto_scale_user_override = False
 
         self._auto_scale_steps_locked = locked

@@ -39,6 +39,12 @@ namespace lfs::python {
 
     namespace {
 
+        const core::Scene* temporal_training_scene() {
+            const auto* manager = get_trainer_manager();
+            const auto* trainer = manager ? manager->getTrainer() : nullptr;
+            return trainer && trainer->isTemporalTraining() ? trainer->getScene() : nullptr;
+        }
+
         void validate_resize_factor(const int value) {
             if (value < -1 || value == 0) {
                 throw std::invalid_argument("resize_factor must be -1 (auto) or a positive factor");
@@ -1257,14 +1263,17 @@ namespace lfs::python {
                 },
                 nb::arg("new_scaler"),
                 "Set steps_scaler and scale all step-related parameters by the ratio")
+            .def_prop_ro(
+                "temporal_training", [](PyOptimizationParams&) { return temporal_training_scene() != nullptr; },
+                "Whether the current trainer uses a temporal capture")
             .def(
                 "auto_scale_steps",
                 [](PyOptimizationParams&, const size_t image_count) {
                     if (auto* pm = get_parameter_manager())
-                        pm->autoScaleSteps(image_count);
+                        pm->autoScaleSteps(image_count, temporal_training_scene());
                 },
                 nb::arg("image_count"),
-                "Auto-scale steps for all strategies based on image count")
+                "Auto-scale schedules using active capture times for temporal training or image count for static training")
             .def_prop_rw(
                 "gut",
                 [](PyOptimizationParams& self) { return self.params().gut; },

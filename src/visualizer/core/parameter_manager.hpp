@@ -16,6 +16,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lfs::core {
+    class Scene;
+}
+
 namespace lfs::vis {
 
     // Session defaults come from the most recent explicit source (CLI, JSON, checkpoint/import); current params are user-editable.
@@ -57,7 +61,7 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::OptimizationParameters& getActiveParams();
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getActiveParams() const;
 
-        void autoScaleSteps(size_t image_count);
+        void autoScaleSteps(size_t image_count, const core::Scene* temporal_scene = nullptr);
 
         [[nodiscard]] lfs::core::param::TrainingParameters createForDataset(
             const std::filesystem::path& data_path,
