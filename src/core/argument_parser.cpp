@@ -1446,7 +1446,7 @@ namespace {
             const bool data_path_is_project = data_extension == ".licht";
             if (temporal_training) {
                 if (!headless || !has_data_path || !has_output_path || data_extension != ".json" ||
-                    has_resume || init_path || tcp_connection || has_scripts)
+                    has_resume || init_path)
                     return std::unexpected("--temporal requires --headless, a JSON --data-path and --output-path for a fresh training run");
                 params.temporal_training = true;
             }

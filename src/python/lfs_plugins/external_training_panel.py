@@ -218,6 +218,11 @@ class ExternalTrainingPanel(Panel):
         if settings:
             settings.show_camera_frustums = bool(value)
 
+    @staticmethod
+    def _frame_label(record):
+        sample = record.get("temporal")
+        return f" · {lf.ui.tr('training.frame')} {sample['frame_index']}/{sample['frame_count']}" if sample else ""
+
     def _progress(self):
         if not _current:
             return ""
@@ -226,7 +231,7 @@ class ExternalTrainingPanel(Panel):
                "stopping": "status.stopping", "finalizing": "status.loading",
                "completed": "status.complete", "stopped": "status.stopped", "failed": "status.error"}.get(status.get("state"), "status.ready")
         return lf.ui.tr(key) + " · " + lf.ui.tr("external_training.progress").format(
-            step=f"{status.get('iteration', 0):,}", total=f"{status.get('iterations', 0):,}")
+            step=f"{status.get('iteration', 0):,}", total=f"{status.get('iterations', 0):,}") + self._frame_label(status)
 
     def _preview(self):
         if _current and _current.preparing_dependencies:
@@ -237,7 +242,7 @@ class ExternalTrainingPanel(Panel):
             return lf.ui.tr("external_training.waiting")
         shown = _current.shown
         return lf.ui.tr("external_training.snapshot").format(
-            step=f"{shown['iteration']:,}", count=f"{shown['count']:,}", degree=shown["sh_degree"])
+            step=f"{shown['iteration']:,}", count=f"{shown['count']:,}", degree=shown["sh_degree"]) + self._frame_label(shown)
 
     def _refresh_saved_result(self):
         status = _current.status if _current else None

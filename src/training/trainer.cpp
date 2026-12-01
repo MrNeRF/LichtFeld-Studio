@@ -2973,6 +2973,7 @@ namespace lfs::training {
         }
         if (cudaEventRecord(slot.done, training_stream_) == cudaSuccess) {
             slot.iter = iter;
+            slot.temporal = currentTemporalSample();
             slot.in_flight = true;
             loss_slot_head_ = (loss_slot_head_ + 1) % LOSS_RING;
         }
@@ -3014,7 +3015,8 @@ namespace lfs::training {
                 .iteration = slot.iter,
                 .loss = loss_value,
                 .num_gaussians = static_cast<int>(reported_gaussian_count(strategy_->get_model())),
-                .is_refining = strategy_->is_refining(slot.iter)}
+                .is_refining = strategy_->is_refining(slot.iter),
+                .temporal = slot.temporal}
                 .emit();
         }
         return {};

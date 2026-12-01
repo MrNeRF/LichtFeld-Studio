@@ -585,8 +585,17 @@ namespace {
         std::optional<TrainingSnapshot> prev_snapshot_;
     };
 
-    nb::dict build_python_hook_payload(const HookContext& ctx) {
+    nb::dict build_python_hook_payload(const HookContext& ctx, ControlHook hook) {
         nb::dict d;
+        if (hook == ControlHook::PostStep && ctx.trainer) {
+            if (const auto sample = ctx.trainer->currentTemporalSample()) {
+                nb::dict temporal;
+                temporal["frame_index"] = sample->frame_index;
+                temporal["frame_count"] = sample->frame_count;
+                temporal["capture_seconds"] = sample->capture_seconds;
+                d["temporal"] = std::move(temporal);
+            }
+        }
         d["iter"] = ctx.iteration;
         d["iteration"] = ctx.iteration;
         d["loss"] = ctx.loss;
@@ -636,7 +645,7 @@ namespace {
         HookInvocationGuard hook_guard(ctx);
         LOG_DEBUG("Python hook invoke hook={} iter={}", static_cast<int>(hook), ctx.iteration);
         try {
-            auto payload = build_python_hook_payload(ctx);
+            auto payload = build_python_hook_payload(ctx, hook);
             if (hook == ControlHook::TrainingEnd) {
                 switch (ctx.terminal_outcome) {
                 case lfs::training::TrainingOutcome::Completed: payload["terminal_state"] = "completed"; break;
@@ -3911,6 +3920,20 @@ NB_MODULE(lichtfeld, m) {
         },
         nb::arg("path"),
         "Open a dataset or file in the application");
+
+    m.def("sample_training_preview_pose", []() {
+        auto* trainer = g_current_trainer;
+        const auto frame = trainer ? trainer->currentTemporalSample() : std::nullopt;
+        if (!frame)
+            throw std::runtime_error("A temporal training hook is required to sample the preview pose");
+        auto& strategy = trainer->get_strategy_mutable();
+        auto* temporal = dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&strategy);
+        if (!temporal || !temporal->temporal_motion())
+            throw std::runtime_error("The trainer has no temporal motion");
+        auto pose = temporal->temporal_motion()->preview_pose(strategy.get_model(), frame->capture_seconds, trainer->trainingStream());
+        return std::make_tuple(lfs::python::PyTensor(std::move(pose.means)), lfs::python::PyTensor(std::move(pose.rotations)),
+                               lfs::python::PyTensor(std::move(pose.logits)));
+    }, "Sample positions, rotations and opacity logits for the current temporal training hook.");
 
     // Get scene function - works in both headless (during hooks) and GUI mode
     m.def(
