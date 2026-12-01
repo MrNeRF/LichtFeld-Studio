@@ -4,6 +4,7 @@
 
 #include "parameter_manager.hpp"
 #include "core/logger.hpp"
+#include "core/optimization_properties.hpp"
 #include "io/project_chapters.hpp"
 
 #include <array>
@@ -237,6 +238,19 @@ namespace lfs::vis {
         }
     }
 
+    void ParameterManager::restoreActiveParamsIfUnchanged(const std::uint64_t serial, const lfs::core::param::OptimizationParameters& accepted) {
+        std::lock_guard lock(params_mutex_);
+        if (dirtySerial() != serial)
+            return;
+        setActiveStrategy(accepted.strategy);
+        auto& current = getActiveParams();
+        auto restored = accepted;
+        for (const auto& property : core::param::temporal_calibration_properties())
+            restored.*property.field = current.*property.field;
+        current = std::move(restored);
+        markDirty();
+    }
+
     void ParameterManager::clearSession() {
         if (const auto result = ensureLoaded(); !result) {
             LOG_ERROR("Failed to load params: {}", result.error());
@@ -354,8 +368,9 @@ namespace lfs::vis {
         LOG_INFO("Imported params: strategy={}, iter={}, sh={}", params.strategy, params.iterations, params.sh_degree);
     }
 
-    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset) {
-        const auto defaults = createForDataset(dataset_config_.data_path, dataset_config_.output_path);
+    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset, const bool temporal_training) {
+        auto defaults = createForDataset(dataset_config_.data_path, dataset_config_.output_path);
+        defaults.temporal_training = temporal_training;
         auto candidate = lfs::core::param::read_training_parameters_from_json(path, defaults);
         if (!candidate)
             return std::unexpected(candidate.error());
@@ -369,6 +384,10 @@ namespace lfs::vis {
         candidate->optimization.apply_step_scaling();
         if (const auto error = candidate->optimization.validate(); !error.empty())
             return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, "Scaled config: " + error));
+        if (temporal_training) {
+            if (const auto error = candidate->validate_temporal_options(); !error.empty())
+                return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, error));
+        }
         importTrainingParams(*candidate);
         markDirty();
         return {};
@@ -386,19 +405,27 @@ namespace lfs::vis {
             setActiveStrategy(params.optimization.strategy);
         }
 
+        const auto assign = [&](auto& slot) {
+            auto opt = params.optimization;
+            if (params.temporal_training) {
+                for (const auto& property : core::param::temporal_calibration_properties())
+                    opt.*property.field = slot.*property.field;
+            }
+            slot = std::move(opt);
+        };
         if (active_strategy_ == "mcmc") {
-            mcmc_session_ = params.optimization;
-            mcmc_current_ = params.optimization;
+            assign(mcmc_session_);
+            assign(mcmc_current_);
             mcmc_session_references_ = {};
             mcmc_current_references_ = {};
         } else if (lfs::core::param::is_mrnf_strategy(active_strategy_)) {
-            mrnf_session_ = params.optimization;
-            mrnf_current_ = params.optimization;
+            assign(mrnf_session_);
+            assign(mrnf_current_);
             mrnf_session_references_ = {};
             mrnf_current_references_ = {};
         } else if (active_strategy_ == "igs+") {
-            igs_session_ = params.optimization;
-            igs_current_ = params.optimization;
+            assign(igs_session_);
+            assign(igs_current_);
             igs_session_references_ = {};
             igs_current_references_ = {};
         }

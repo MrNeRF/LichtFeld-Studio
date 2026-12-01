@@ -2728,6 +2728,22 @@ namespace lfs::io::project {
         }
     }
 
+    bool ProjectDocument::supports_dataset_embedding(const ProjectReader& reader) noexcept {
+        return !reader.commit().required_reader_capabilities.contains(TEMPORAL_CAPTURE_V1);
+    }
+
+    bool ProjectDocument::supports_dataset_embedding(const bool live_temporal_capture) const noexcept {
+        return !live_temporal_capture &&
+               (!impl_->source_reader || supports_dataset_embedding(*impl_->source_reader));
+    }
+
+    lfs::Status ProjectDocument::validate_dataset_embedding(const bool live_temporal_capture) const {
+        if (!supports_dataset_embedding(live_temporal_capture))
+            return fail<void>(lfs::ErrorCode::Unsupported, "Temporal capture datasets must remain external.",
+                              "Embedding this capture manifest and its per-frame sources is unsupported.", "project.dataset_embed", "project.temporal_capture_external");
+        return {};
+    }
+
     const ProjectReader* ProjectDocument::source_reader() const noexcept {
         return impl_->source_reader.get();
     }
@@ -3199,6 +3215,8 @@ namespace lfs::io::project {
         const ProjectDocumentSaveOptions& options,
         std::function<void(float, const std::string&)> progress,
         std::function<bool()> cancel) {
+        if (auto supported = validate_dataset_embedding(); !supported)
+            return std::move(supported).error();
         if (!impl_->source_path || !impl_->source_reader) {
             return fail<ProjectDocumentSaveReport>(
                 lfs::ErrorCode::FailedPrecondition,

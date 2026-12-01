@@ -11223,6 +11223,7 @@ namespace lfs::training {
             // prevents sidecar losses from seeing a different camera sequence.
             constexpr std::uint64_t TRAINING_SAMPLER_SEED = 0x4c46535f73616d70ULL;
             std::shared_ptr<const std::vector<std::vector<size_t>>> camera_groups;
+            std::vector<double> capture_times;
             if (temporal_range_) {
                 std::map<double, std::vector<size_t>> by_time;
                 for (size_t i = 0; i < train_dataset_->size(); ++i) {
@@ -11241,7 +11242,9 @@ namespace lfs::training {
                 temporal_range_ = core::TemporalSplatTimeRange{by_time.begin()->first, by_time.rbegin()->first};
                 auto groups = std::make_shared<std::vector<std::vector<size_t>>>();
                 groups->reserve(by_time.size());
+                capture_times.reserve(by_time.size());
                 for (auto& entry : by_time) {
+                    capture_times.push_back(entry.first);
                     groups->push_back(std::move(entry.second));
                 }
                 LOG_INFO("Temporal training: {} synchronized groups, {} camera observations",
@@ -11360,6 +11363,10 @@ namespace lfs::training {
                 auto& example = *example_opt;
                 camera_batch.size = example.camera_batch_size;
                 cam = example.data.camera;
+                if (camera_groups && camera_batch.completed == 0) {
+                    const auto frame = std::ranges::lower_bound(capture_times, cam->capture_seconds().value());
+                    active_temporal_frame_.store({static_cast<int>(frame - capture_times.begin()) + 1, static_cast<int>(capture_times.size())}, std::memory_order_relaxed);
+                }
                 gt_image = std::move(example.data.image);
 
                 // Loss, edge weighting and MRNF accept the decoded image. Order

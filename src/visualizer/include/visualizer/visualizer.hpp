@@ -158,6 +158,7 @@ namespace lfs::vis {
         bool auto_save_on_close = false;
         bool embed_dataset_by_default = false;
         bool dataset_external_available = false;
+        bool dataset_embedding_supported = true;
         bool embedded_dataset_complete = false;
         std::uint64_t embedded_dataset_entries = 0;
         std::uint64_t autosave_interval_seconds =

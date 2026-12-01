@@ -401,6 +401,7 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_switch_edit", lambda: tr("training_panel.switch_edit_mode")
         )
+        model.bind_func("label_temporal_edit_unavailable", lambda: tr("training_panel.temporal_edit_unavailable"))
         model.bind_func("label_status_completed", lambda: tr("status.complete"))
         model.bind_func("label_status_stopped", lambda: tr("status.stopped"))
         model.bind_func("label_status_error", lambda: tr("status.error"))
@@ -657,6 +658,11 @@ class TrainingPanel(Panel):
                 and p() is not None
                 and p().has_params()
             ),
+        )
+
+        model.bind_func(
+            "can_detach_motion",
+            lambda: _state() not in ("completed", "stopped") or lf._can_detach_training_motion(),
         )
 
         def _show_ctrl_ready():

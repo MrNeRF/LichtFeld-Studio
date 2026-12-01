@@ -2442,6 +2442,8 @@ namespace lfs::io::project {
                              const std::filesystem::path& explicit_dataset_path,
                              ProjectOperationProgress progress,
                              ProjectOperationCancel cancel) {
+        if (auto supported = document.validate_dataset_embedding(); !supported)
+            return std::move(supported).error();
         auto dataset_uuid = document.project().dataset_reference();
         if (!dataset_uuid) {
             return std::move(dataset_uuid).error();

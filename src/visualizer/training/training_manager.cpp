@@ -5,6 +5,7 @@
 #include "training/training_manager.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
+#include "core/error_bus.hpp"
 #include "core/error_envelope.hpp"
 #include "core/error_reporter.hpp"
 #include "core/event_bridge/localization_manager.hpp"
@@ -12,6 +13,7 @@
 #include "core/guarded_task.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/optimization_properties.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/reactive/store.hpp"
@@ -34,6 +36,7 @@
 #include "training/session_colors.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
+
 #include "visualizer/app_store.hpp"
 #include "visualizer/post_work_utils.hpp"
 #include "visualizer/visualizer_impl.hpp"
@@ -1363,11 +1366,14 @@ namespace lfs::vis {
 
         // Parameter validation is deliberately synchronous: callers get an
         // immediate rejection without starting a worker or touching the scene.
-        if (auto error = trainer_->getParams().validate(); !error.empty()) {
+        auto start_params = trainer_->getParams();
+        if (start_params.temporal_training && !trainer_->isInitialized())
+            start_params = pendingTrainingParams(start_params);
+        if (auto error = start_params.validate(); !error.empty()) {
             return reject_start(std::move(error), lfs::ErrorCode::InvalidArgument);
         }
 
-        if (scene_ && !scene_->hasTrainingData(trainer_->getParams().temporal_training)) {
+        if (scene_ && !scene_->hasTrainingData(start_params.temporal_training)) {
             return reject_start("Scene has no cameras", lfs::ErrorCode::FailedPrecondition);
         }
 
@@ -1442,13 +1448,16 @@ namespace lfs::vis {
         // which takes render_mutex_ exclusively. Keep it off the caller thread
         // so startTraining() can acknowledge Starting while that mutex is used
         // to gate initialization.
-        applyPendingParams();
+        if (auto error = applyPendingParams(); !error.empty())
+            return lfs::Result<void>::failure(training_initialization_error(std::move(error)));
+        const auto& params = trainer_->getParams();
 
         if (evaluation_weights_preparer_ && trainer_->getParams().optimization.enable_eval)
             trainer_->set_lpips_weights_preparer([preparer = evaluation_weights_preparer_, allow_download = !trainer_->getParams().no_download] { return preparer(allow_download); });
 
         std::optional<TrainingSceneInitializationRollback> scene_rollback;
         std::optional<lfs::training::TrainingModelGraphCapture> graph_capture;
+        std::vector<std::shared_ptr<core::Camera>> active_observations;
         if (scene_) {
             if (stop_token.stop_requested()) {
                 return lfs::Result<void>::failure(training_initialization_error(
@@ -1463,6 +1472,8 @@ namespace lfs::vis {
                         });
                     });
                     graph_capture = lfs::training::captureTrainingModelGraph(*scene_);
+                    if (params.temporal_training && !trainer_->isInitialized())
+                        active_observations = scene_->getActiveCameras();
                 },
                 [&] {
                     snapshot_cancel =
@@ -1474,7 +1485,6 @@ namespace lfs::vis {
             }
         }
 
-        const auto& params = trainer_->getParams();
         if (!trainer_->isInitialized() && params.init_path && !params.init_path->empty()) {
             std::error_code path_error;
             const auto init_path = lfs::core::utf8_to_path(*params.init_path);
@@ -1519,18 +1529,34 @@ namespace lfs::vis {
             LOG_DEBUG("Resuming from iteration {}", trainer_->get_current_iteration());
         } else {
             std::optional<lfs::training::TrainingModelGraphInstall> pending_install;
+            std::optional<lfs::training::TemporalTrainingInput> temporal_input;
+            std::vector<std::shared_ptr<core::Camera>> capture_cameras;
+            if (params.temporal_training) {
+                auto captures = lfs::training::loadSelectedTemporalTrainingCapture(
+                    params, active_observations, true, stop_token);
+                if (!captures)
+                    return lfs::Result<void>::failure(std::move(captures.error()));
+                auto prepared = lfs::training::prepareTemporalTrainingInput(params, std::move(*captures), stop_token);
+                if (!prepared)
+                    return lfs::Result<void>::failure(std::move(prepared.error()));
+                temporal_input = std::move(*prepared);
+                capture_cameras = temporal_input->scene->getActiveCameras();
+                const auto model_name = temporal_input->scene->getTrainingModelNodeName();
+                pending_install.emplace();
+                pending_install->model = temporal_input->scene->swapNodeModel(model_name, nullptr);
+                if (!pending_install->model)
+                    return lfs::Result<void>::failure(training_initialization_error("The prepared temporal scene has no training model"));
+            }
             if (scene_) {
                 // The shared tensor storage is sized from the assembled model: splats appended with
                 // --add-splat are only known once prepareTrainingModel has loaded them.
                 std::unique_lock scene_lock(trainer_->getRenderMutex());
-                auto prepared = lfs::training::prepareTrainingModel(
-                    params, *scene_, {}, graph_capture ? &*graph_capture : nullptr);
-                if (!prepared) {
-                    return lfs::Result<void>::failure(
-                        training_initialization_error(prepared.error()));
-                }
-                if (*prepared) {
-                    pending_install = std::move(**prepared);
+                if (!temporal_input) {
+                    auto prepared = lfs::training::prepareTrainingModel(
+                        params, *scene_, {}, graph_capture ? &*graph_capture : nullptr);
+                    if (!prepared)
+                        return lfs::Result<void>::failure(training_initialization_error(prepared.error()));
+                    pending_install = std::move(*prepared);
                 }
                 auto* const model = pending_install ? pending_install->model.get() : graph_capture->training_model;
                 scene_lock.unlock();
@@ -1587,7 +1613,10 @@ namespace lfs::vis {
                 }
             }
 
-            if (auto result = trainer_->initialize(params); !result) {
+            std::optional<lfs::training::Trainer::TemporalInitialization> temporal_init;
+            if (temporal_input)
+                temporal_init.emplace(temporal_input->motion);
+            if (auto result = trainer_->initialize(params, std::move(capture_cameras), std::move(temporal_init)); !result) {
                 return lfs::Result<void>::failure(
                     training_initialization_error(result.error()));
             }
@@ -2702,7 +2731,25 @@ namespace lfs::vis {
 
         trainer_->setOnIterationStart([this] {
             if (auto* pm = services().paramsOrNull(); pm && pm->consumeDirty()) {
-                applyPendingParams();
+                const auto serial = pm->dirtySerial();
+                if (auto error = applyPendingParams(); !error.empty()) {
+                    pm->restoreActiveParamsIfUnchanged(serial, trainer_->getParams().optimization);
+                    python::bump_scene_generation();
+                    const auto operation = lfs::OperationId::generate();
+                    lfs::ErrorBus::instance().publish({
+                        .error = lfs::make_error({
+                            .code = lfs::ErrorCode::InvalidArgument,
+                            .domain = lfs::ErrorDomain::Training,
+                            .severity = lfs::Severity::Warning,
+                            .user_message = LOC("training.parameters_rejected"),
+                            .detail = std::move(error),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }),
+                        .surface = lfs::ErrorSurface::Toast,
+                        .actions = {},
+                        .operation_id = operation,
+                    });
+                }
             }
         });
         trainer_->setOnPaused([this](const int iteration) {
@@ -2945,6 +2992,23 @@ namespace lfs::vis {
                iterations <= static_cast<std::size_t>(std::max(0, getCurrentIteration()));
     }
 
+    std::string TrainerManager::validateTemporalOptimizationEdit(const core::param::OptimizationParameters& candidate) const {
+        if (!trainer_ || !trainer_->isTemporalTraining())
+            return {};
+        auto proposed = trainer_->getParams();
+        if (isDatasetEditable())
+            proposed.dataset = getEditableDatasetParams();
+        proposed.optimization = candidate;
+        proposed.apply_temporal_defaults();
+        return proposed.validate_temporal_options();
+    }
+
+    bool TrainerManager::isFixedTemporalProperty(const std::string_view property) const {
+        const auto fields = core::param::temporal_calibration_properties();
+        return std::ranges::find(fields, property, &core::param::TemporalCalibrationProperty::id) != fields.end() &&
+               trainer_ && trainer_->isTemporalTraining();
+    }
+
     bool TrainerManager::canChangeProperty(const core::prop::PropertyMeta& meta,
                                            const std::any& current_value,
                                            const std::any& new_value) const {
@@ -2969,24 +3033,7 @@ namespace lfs::vis {
         return params;
     }
 
-    void TrainerManager::applyPendingParams() {
-        if (!trainer_)
-            return;
-
-        if (trainer_->isInitialized() && trainer_->getParams().resume_checkpoint.has_value()) {
-            if (auto* const param_mgr = services().paramsOrNull()) {
-                auto params = trainer_->getParams();
-                const auto active = param_mgr->copyActiveParams();
-                params.optimization.save_steps = active.save_steps;
-                params.optimization.keep_all_checkpoints = active.keep_all_checkpoints;
-                trainer_->setParams(params);
-                param_mgr->importTrainingParams(params);
-            }
-            LOG_DEBUG("Applied save preferences for checkpoint-backed trainer");
-            return;
-        }
-
-        const auto previous_params = trainer_->getParams();
+    core::param::TrainingParameters TrainerManager::pendingTrainingParams(const core::param::TrainingParameters& previous_params) const {
         auto params = previous_params;
 
         // Export and training use the same shared editable configuration.
@@ -3002,11 +3049,41 @@ namespace lfs::vis {
             params.optimization = pending_opt_params_;
         }
 
+        if (params.temporal_training)
+            params.apply_temporal_defaults();
+        return params;
+    }
+
+    std::string TrainerManager::applyPendingParams() {
+        if (!trainer_)
+            return {};
+
+        if (trainer_->isInitialized() && trainer_->getParams().resume_checkpoint.has_value()) {
+            if (auto* const param_mgr = services().paramsOrNull()) {
+                auto params = trainer_->getParams();
+                const auto active = param_mgr->copyActiveParams();
+                params.optimization.save_steps = active.save_steps;
+                params.optimization.keep_all_checkpoints = active.keep_all_checkpoints;
+                trainer_->setParams(params);
+                param_mgr->importTrainingParams(params);
+            }
+            LOG_DEBUG("Applied save preferences for checkpoint-backed trainer");
+            return {};
+        }
+
+        const auto previous_params = trainer_->getParams();
+        auto params = pendingTrainingParams(previous_params);
+
+        if (params.temporal_training) {
+            if (auto error = params.validate_temporal_options(); !error.empty())
+                return error;
+        }
+
         // A different preset belongs to the next run. The current strategy owns
         // optimizer/refinement state that cannot consume another strategy's settings.
         const bool first_start = !trainer_->isInitialized() && getState() == TrainingState::Starting;
         if (!first_start && !canChangeStrategy(params.optimization.strategy))
-            return;
+            return {};
 
         const bool evaluation_split_changed =
             previous_params.optimization.holds_out_eval_images() != params.optimization.holds_out_eval_images() ||
@@ -3018,6 +3095,7 @@ namespace lfs::vis {
                 params.dataset.test_every);
         }
         trainer_->setParams(params);
+        return {};
     }
 
 } // namespace lfs::vis

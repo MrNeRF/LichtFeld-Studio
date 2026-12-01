@@ -297,6 +297,14 @@ def test_external_dataset_always_offers_locate_and_only_embeds_reachable_inputs(
         assert not dataset['removable']
 
 
+def test_temporal_dataset_offers_locate_with_embedding_disabled():
+    details = _contents_details(references=[SimpleNamespace(kind='dataset', path='/dataset', reachable=True)])
+    details.parameters.dataset_embedding_supported = False
+    dataset = next(row for row in _contents(details) if row['kind'] == 'external')
+    assert dataset['action_disabled']
+    assert dataset['secondary'] == 'locate'
+
+
 def test_contents_thumbnail_metrics_and_license_use_native_parts():
     rows=_contents(_contents_details(card=SimpleNamespace(has_preview=True), chapters=[SimpleNamespace(fourcc='THMB',stored_bytes=40),SimpleNamespace(fourcc='METR',stored_bytes=8)],
         metrics=SimpleNamespace(loss_samples=8,psnr_samples=4),license=SimpleNamespace(identifier='CC-BY-4.0',notice='Credit: Owner')))

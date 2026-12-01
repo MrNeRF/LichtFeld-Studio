@@ -786,6 +786,7 @@ namespace lfs::vis::project {
 
         struct PendingDatasetRelocation {
             std::filesystem::path missing_path;
+            std::optional<std::filesystem::path> temporal_manifest;
             std::uint64_t open_epoch = 0;
             std::function<void(const std::filesystem::path&)>
                 retry;
@@ -808,6 +809,7 @@ namespace lfs::vis::project {
         [[nodiscard]] bool keepStoredCheckpointChapters() const;
         void beginPendingDatasetRelocation(
             std::filesystem::path missing_path,
+            std::optional<std::filesystem::path> temporal_manifest,
             std::function<void(const std::filesystem::path&)>
                 retry);
         void armMissingDatasetReload(

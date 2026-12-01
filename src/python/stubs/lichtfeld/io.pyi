@@ -548,6 +548,9 @@ class ProjectInspectorParameters:
     def planned_iterations(self) -> int | None: ...
 
     @property
+    def dataset_embedding_supported(self) -> bool: ...
+
+    @property
     def embedded_dataset_present(self) -> bool: ...
 
     @property

@@ -30,6 +30,7 @@
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
+#include "training/trainer.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer_impl.hpp"
@@ -1335,7 +1336,12 @@ namespace lfs::vis::gui {
                                       : model_.progress_miner ? ProgressMarkerStyle::Miner
                                                               : ProgressMarkerStyle::Classic;
             setProgressMarkersRml(buildProgressMarkersRml(tm->getSaveSteps(), total, cur, marker_state, marker_style));
-            setModelString("step_value", model_.step_value, std::format("{}/{}", lfs::core::format_count(cur), lfs::core::format_count(total)));
+            auto step_value = std::format("{}/{}", lfs::core::format_count(cur), lfs::core::format_count(total));
+            if (const auto* trainer = tm->getTrainer(); trainer && tm->isTrainingActive()) {
+                if (const auto frame = trainer->activeTemporalFrame(); frame.index > 0)
+                    step_value += std::format(" ({} {}/{})", LOC("training.frame"), frame.index, frame.total);
+            }
+            setModelString("step_value", model_.step_value, std::move(step_value));
             setModelString("loss_value", model_.loss_value, std::format("{:.4f}", loss));
             setModelString("gaussians_value", model_.gaussians_value,
                            std::format("{}/{}", fmtCount(num_splats), fmtCount(max_g)));

@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Je OpenXR-runtime is verloren gegaan. Start LichtFeld Studio opnieuw om opnieuw te verbinden.",
   "vr.status_unavailable": "VR niet beschikbaar: {}",
   "vr.enter_blocked": "Kan VR niet openen. Er is een Gaussiaanse scène in bewerkmodus nodig, zonder lopende training, modaal gereedschap of export.",
+  "project.temporal_capture_external": "Tijdgebonden opnamedatasets moeten extern blijven.",
   "scene.remove_temporal_camera_group": "Verwijder de cameragroep om de bijbehorende waarnemingen in de tijd te verwijderen.",
   "vr.enter_failed": "Kan VR niet openen. {}",
   "vr.stopped": "VR is gestopt. {}",
@@ -565,6 +566,8 @@
     "status.showing_projects.other": "{count} projecten weergegeven"
   },
   "training": {
+    "frame": "Beeld",
+    "parameters_rejected": "De trainingsinstellingen zijn niet toegepast.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -1519,6 +1522,7 @@
     "stop": "Training stoppen",
     "reset": "Training resetten",
     "clear": "Wissen",
+    "temporal_edit_unavailable": "De bewerkingsmodus kan de beweging van dit getrainde model niet behouden.",
     "switch_edit_mode": "Bewerkingsmodus",
     "save_project": "Project opslaan",
     "project_saved": "Project opgeslagen!",

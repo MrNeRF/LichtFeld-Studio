@@ -3245,7 +3245,9 @@ namespace lfs::vis {
                 return std::unexpected(apply_result.error());
             }
 
-            if (scene_.hasTrainingData(false)) {
+            if (scene_.hasTrainingData(dataset_params.temporal_training)) {
+                if (dataset_params.temporal_training)
+                    dataset_params.apply_temporal_defaults();
                 auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
                 trainer->setParams(dataset_params);
 
@@ -3287,6 +3289,24 @@ namespace lfs::vis {
             // Setup training parameters
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
+
+            if (dataset_params.temporal_training) {
+                auto loaded = lfs::training::loadTemporalDatasetPreview(dataset_params);
+                if (!loaded) {
+                    const auto error = loaded.error().format();
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    return std::unexpected(error);
+                }
+                auto result = applyLoadedDataset(path, dataset_params, std::move(*loaded));
+                state::DatasetLoadCompleted{
+                    .path = path,
+                    .success = result.has_value(),
+                    .error = result ? std::nullopt : std::optional(result.error()),
+                    .num_images = result ? scene_.getAllCameras().size() : 0,
+                    .num_points = 0}
+                    .emit();
+                return result;
+            }
 
             // Validate dataset BEFORE clearing scene
             auto validation_result = lfs::training::validateDatasetPath(dataset_params);
@@ -3722,7 +3742,23 @@ namespace lfs::vis {
         return resetToEmptyState(false, internal_import);
     }
 
+    bool SceneManager::hasTemporalCapture() const {
+        return std::ranges::any_of(*scene_.getAllCamerasCached(), [](const auto& camera) {
+            return camera && camera->capture_seconds().has_value();
+        });
+    }
+
+    bool SceneManager::canDetachTrainingMotion() const {
+        if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
+            return !manager->getTrainer()->isTemporalTraining();
+        return !scene_.getTrainingModel() || !hasTemporalCapture();
+    }
+
     void SceneManager::switchToEditMode() {
+        if (!canDetachTrainingMotion()) {
+            LOG_WARN("Cannot detach temporal training motion in Edit Mode");
+            return;
+        }
         if (content_type_ != ContentType::Dataset) {
             LOG_WARN("switchToEditMode: not in dataset mode");
             return;

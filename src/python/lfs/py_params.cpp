@@ -425,6 +425,8 @@ namespace lfs::python {
             throw std::runtime_error("Unknown property: " + prop_id);
         }
 
+        if (auto* tm = get_trainer_manager(); tm && tm->isFixedTemporalProperty(prop_id))
+            return nb::cast(false);
         auto p = params();
         p.resolve_mrnf_capacity_defaults();
         auto ref = PropertyObjectRef::cpp(&p);
@@ -528,6 +530,11 @@ namespace lfs::python {
             throw std::runtime_error("Unsupported property type");
         }
 
+        if (auto* tm = get_trainer_manager(); tm && tm->isFixedTemporalProperty(prop_id)) {
+            if (std::any_cast<bool>(new_value))
+                throw std::invalid_argument(std::string(LOC("training.parameters_rejected")) + " " + core::prop::property_display_name(*meta));
+            return;
+        }
         if (meta->needs_restart()) {
             if (const auto* tm = get_trainer_manager()) {
                 auto current_ref = PropertyObjectRef::cpp(&params());
@@ -552,6 +559,10 @@ namespace lfs::python {
             meta->setter(candidate_ref, new_value);
             if (const auto error = candidate.validate(); !error.empty())
                 throw std::invalid_argument(error);
+            if (const auto* tm = get_trainer_manager()) {
+                if (auto error = tm->validateTemporalOptimizationEdit(candidate); !error.empty())
+                    throw std::invalid_argument(error);
+            }
             p = std::move(candidate);
         });
     }

@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Il tuo runtime OpenXR è stato perso. Riavvia LichtFeld Studio per riconnetterti.",
   "vr.status_unavailable": "VR non disponibile: {}",
   "vr.enter_blocked": "Impossibile entrare in VR. Serve una scena gaussiana in modalità modifica, senza addestramento, strumenti modali o esportazioni in corso.",
+  "project.temporal_capture_external": "I dataset di acquisizione temporale devono restare esterni al progetto.",
   "scene.remove_temporal_camera_group": "Per rimuovere le osservazioni nel tempo, elimina il gruppo di camere.",
   "vr.enter_failed": "Impossibile entrare in VR. {}",
   "vr.stopped": "La VR si è interrotta. {}",
@@ -578,6 +579,8 @@
     "status.showing_projects.other": "Visualizzazione di {count} progetti"
   },
   "training": {
+    "frame": "Fotogramma",
+    "parameters_rejected": "Le impostazioni di training non sono state applicate.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -1532,6 +1535,7 @@
     "stop": "Interrompi Training",
     "reset": "Resetta Training",
     "clear": "Cancella",
+    "temporal_edit_unavailable": "La modalità Modifica non può conservare il movimento di questo modello addestrato.",
     "switch_edit_mode": "Modalità Modifica",
     "save_project": "Salva progetto",
     "project_saved": "Progetto salvato!",

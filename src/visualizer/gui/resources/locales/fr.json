@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Votre environnement d'exécution OpenXR a été perdu. Redémarrez LichtFeld Studio pour vous reconnecter.",
   "vr.status_unavailable": "RV indisponible : {}",
   "vr.enter_blocked": "Impossible d'entrer en RV. Il faut une scène gaussienne en mode édition, sans entraînement, outil modal ni export en cours.",
+  "project.temporal_capture_external": "Les jeux de données de capture temporelle doivent rester externes.",
   "scene.remove_temporal_camera_group": "Supprimez le groupe de caméras pour retirer ses observations temporelles.",
   "vr.enter_failed": "Impossible d'entrer en RV. {}",
   "vr.stopped": "La RV s'est arrêtée. {}",
@@ -565,6 +566,8 @@
     "status.showing_projects.other": "Affichage de {count} projets"
   },
   "training": {
+    "frame": "Image",
+    "parameters_rejected": "Les paramètres d’entraînement n’ont pas été appliqués.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -1519,6 +1522,7 @@
     "stop": "Arrêter l'Entraînement",
     "reset": "Réinitialiser l'Entraînement",
     "clear": "Effacer",
+    "temporal_edit_unavailable": "Le mode édition ne peut pas conserver le mouvement de ce modèle entraîné.",
     "switch_edit_mode": "Mode Édition",
     "save_project": "Enregistrer le projet",
     "project_saved": "Projet enregistré !",
