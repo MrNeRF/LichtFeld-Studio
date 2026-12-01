@@ -3221,7 +3221,7 @@ namespace lfs::vis::gui {
 
         const auto has_camera_target = [scene](const core::SceneNode& target) {
             if (target.type == core::NodeType::CAMERA)
-                return !target.camera || !target.camera->capture_seconds();
+                return target.camera && !target.camera->capture_seconds();
             return target.type == core::NodeType::CAMERA_GROUP &&
                    std::ranges::any_of(target.children, [scene](const core::NodeId id) {
                        const auto* child = scene->getNodeById(id);

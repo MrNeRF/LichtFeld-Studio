@@ -1225,7 +1225,9 @@ namespace lfs::training {
                 if (!camera || uid == std::numeric_limits<int>::max() ||
                     !frame_views.insert(camera->image_name()).second)
                     return lfs::io::make_error(lfs::io::ErrorCode::INVALID_DATASET,
-                                               "A temporal frame has invalid or duplicate views", path);
+                                               std::format("Invalid or duplicate view at capture time {} s ({})", frame.seconds,
+                                                           camera ? camera->image_name() : "<missing camera>"),
+                                               path);
                 dataset.cameras.push_back(makeTemporalTrainingCamera(std::move(*camera), uid++, frame.seconds));
             }
         }
