@@ -1003,7 +1003,7 @@ namespace {
         EXPECT_EQ(actual.rows, playback.rows);
     }
 
-    TEST(SplatChapterTest, TemporalExportRejectsTransformCropAndMixedModelsBeforeWriting) {
+    TEST(SplatChapterTest, TemporalExportAppliesTranslationAndRejectsUnsupportedOperationsBeforeWriting) {
         TemporaryDirectory temp;
         const auto input = temp.path / "source.licht";
         const auto output = temp.path / "export.ply";
@@ -1029,9 +1029,29 @@ namespace {
             EXPECT_EQ(result.error().code(), lfs::ErrorCode::Unsupported);
             EXPECT_FALSE(fs::exists(output));
         };
+        {
+            auto document = require_result_ptr(ProjectDocument::open(input));
+            auto node = require_result(document->scene_graph().nodes()).front();
+            node.local_transform[12] = 2;
+            require_status(document->edit_scene_graph().upsert_node(node));
+            const auto translated = temp.path / "translated.licht";
+            (void)require_result(document->save_as(translated, save_options(12983, 300)));
+            const auto ply = temp.path / "translated.ply";
+            (void)require_result(export_project_as(translated, ProjectExportFormat::Ply, ply));
+            const auto roundtrip = temp.path / "roundtrip.licht";
+            require_status(create_splat_project_from_ply(ply, roundtrip, false, true));
+            TemporalSplatPlayback actual;
+            auto loaded = require_result(load_project_splats(roundtrip, false, {}, &actual));
+            ASSERT_EQ(actual.rows.size(), motion.rows.size());
+            EXPECT_EQ(actual.first_seconds, motion.first_seconds);
+            EXPECT_EQ(actual.last_seconds, motion.last_seconds);
+            for (const auto& row : actual.rows)
+                EXPECT_DOUBLE_EQ(row[3], 2.0);
+            EXPECT_NEAR((loaded.splats->means_raw() - model->means_raw()).cpu().to_vector()[0], 2.0, 1e-5);
+        }
         rejected([&](ProjectDocument& document) {
             auto node = require_result(document.scene_graph().nodes()).front();
-            node.local_transform[12] = 2;
+            node.local_transform[0] = 2;
             require_status(document.edit_scene_graph().upsert_node(node));
         });
         rejected([&](ProjectDocument& document) {

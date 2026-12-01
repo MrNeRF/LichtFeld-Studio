@@ -931,9 +931,9 @@ namespace lfs::io::project {
                 // Same per-source contract as the GUI export: the merged model
                 // can no longer identify each source's leading infill rows.
                 if (playback && (!playback->rows.empty() ||
-                                 (!motion.rows.empty() && (!result.splats.empty() || world != glm::mat4{1.f} ||
+                                 (!motion.rows.empty() && (!result.splats.empty() ||
                                                            core::noise_infill_rows(**data) || (*data)->lod_tree))))
-                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one untransformed splat model.",
+                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one splat model without LOD or noise infill.",
                                                  record.name, "export.scene_graph");
                 if (auto kept = lfs::core::without_noise_infill(**data)) {
                     if (kept->size() == 0) {
@@ -2898,9 +2898,25 @@ namespace lfs::io::project {
             return std::move(scene).error();
         }
         if (playback) {
-            *playback = std::move(motion);
-            if (!playback->rows.empty())
+            if (!motion.rows.empty()) {
+                auto& model = *scene->owners.front();
+                const auto& world = scene->splats.front().second;
+                if (world != glm::mat4{1.0f}) {
+                    model.temporal_time_range = core::TemporalSplatTimeRange{motion.first_seconds, motion.last_seconds};
+                    model.temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(motion.rows));
+                    try {
+                        core::transform(model, world);
+                    } catch (const std::invalid_argument& error) {
+                        return fail<ProjectSplatScene>(lfs::ErrorCode::Unsupported, path, error.what(), "temporal transform", "export.scene_graph");
+                    }
+                    motion.rows.assign(model.temporal_rows->begin(), model.temporal_rows->end());
+                    model.temporal_rows.reset();
+                    model.temporal_time_range.reset();
+                }
+                *playback = std::move(motion);
                 return ProjectSplatScene{.splats = std::move(scene->owners.front()), .node_count = 1};
+            }
+            *playback = {};
         }
         // The loaded sources are private to this call, so a lone untransformed
         // source can be borrowed instead of copied. Other LOD sources must be
