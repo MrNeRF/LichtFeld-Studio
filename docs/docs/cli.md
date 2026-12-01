@@ -52,8 +52,8 @@ state in `project.licht`. Use the headless resume command above to continue from
 and keep the referenced datasets accessible. The iteration
 limit on resume is the new total. Request `--export ply` on resume to write the updated model.
 
-The token `temporal-training-v1` from `convert --capabilities` identifies headless FastGS training
-with MRNF. Supply the calibrated pose for each observation, including when a camera moves. Evaluation, random initialization, appearance
+The token `temporal-training-v1` from `convert --capabilities` identifies support for headless 4DGS training.
+The supported backend is FastGS with `--strategy mrnf`, `mcmc` or `igs+`. Supply the calibrated pose for each observation, including when a camera moves. Evaluation, random initialization, appearance
 correction and timelapse are unsupported for this mode.
 
 ## Embed a dataset in a project

@@ -1209,8 +1209,8 @@ namespace lfs::core {
 
         std::string TrainingParameters::validate_temporal_options() const {
             const auto strategy = canonical_strategy_name(optimization.strategy);
-            if (!is_mrnf_strategy(strategy) || optimization.gut)
-                return "Temporal training requires FastGS with the MRNF strategy";
+            if ((strategy != kStrategyMRNF && strategy != kStrategyMCMC && strategy != kStrategyIGSPlus) || optimization.gut)
+                return "Temporal training requires FastGS with MRNF, MCMC or IGS+";
             if (dataset_project || init_path || cropbox || optimization.random || !add_splat_paths.empty())
                 return "Temporal training requires observed seed points from the capture manifest without custom initialization or cropbox";
             if (optimization.enable_eval || optimization.enable_sparsity ||

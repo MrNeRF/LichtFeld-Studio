@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "improved_gs_plus.hpp"
+#include "components/temporal_motion_state.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 
 #include "core/cuda/sh_layout.cuh"
 #include "core/igs_failure_diagnostics.hpp"
@@ -210,6 +212,18 @@ namespace lfs::training {
         return values;
     }
 
+    ImprovedGSPlus::~ImprovedGSPlus() = default;
+
+    void ImprovedGSPlus::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
+        _temporal_motion = std::move(motion);
+    }
+
+    void ImprovedGSPlus::initialize_temporal_motion(std::span<const TemporalMotion> motion) {
+        if (motion.empty() || motion.size() != _splat_data->size())
+            throw std::invalid_argument("Temporal motion must have one row per Gaussian");
+        _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+    }
+
     void ImprovedGSPlus::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(params, _splat_data));
     }
@@ -276,7 +290,8 @@ namespace lfs::training {
         const int64_t appended = std::max<int64_t>(0, wanted - free_slots);
         const int64_t budget_for_alloc =
             wanted - appended +
-            static_cast<int64_t>(clamp_growth_to_vram(static_cast<size_t>(appended), *_splat_data, _optimizer.get()));
+            static_cast<int64_t>(clamp_growth_to_vram(static_cast<size_t>(appended), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                                      _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0));
         if (budget_for_alloc <= 0) {
             return;
         }
@@ -361,10 +376,10 @@ namespace lfs::training {
         sampling_scores.clamp_min_(1e-12f);
         LAS_densify(
             damp_densification_scores(sampling_scores),
-            std::min<int64_t>(budget_for_alloc, selectable));
+            std::min<int64_t>(budget_for_alloc, selectable), static_cast<size_t>(free_slots));
     }
 
-    void ImprovedGSPlus::LAS_densify(const lfs::core::Tensor& scores, const int64_t requested_budget) {
+    void ImprovedGSPlus::LAS_densify(const lfs::core::Tensor& scores, const int64_t requested_budget, const size_t free_slots) {
         const bool shN_expanded =
             !_splat_data->shN_value_quantized() &&
             lfs::training::sh_value::ensure_shN_fp32_for_mutation(*_splat_data);
@@ -413,6 +428,10 @@ namespace lfs::training {
 
         const lfs::core::Device device = _splat_data->means().device();
         const size_t K = static_cast<size_t>(budget_for_alloc);
+        if (_temporal_motion) {
+            const auto reusable = std::min(K, free_slots);
+            _temporal_motion->reserve_for_append(K - reusable);
+        }
 
         // Merge: joint-codec state must reset via the optimizer API (fused scale-zero is a
         // no-op for joint state — no scales exist); legacy codec keeps the fused fast path.
@@ -483,7 +502,16 @@ namespace lfs::training {
         // a single pass by one quantization step.
         constexpr size_t CHILD_CHUNK_BYTES = 256ull << 20;
         const size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? layout_rest * 3 : 0)) * sizeof(float);
-        const size_t chunk_rows = std::max<size_t>(1, CHILD_CHUNK_BYTES / child_row_bytes);
+        // Each temporal child also stages its inherited motion and one zero row for Adam.
+        const size_t motion_row_bytes = _temporal_motion ? 2 * sizeof(TemporalMotion) : 0;
+        const size_t max_chunk_rows = std::max<size_t>(1, CHILD_CHUNK_BYTES / (child_row_bytes + motion_row_bytes));
+        // With several temporal chunks, balance their sizes so the largest scratch allocation
+        // is only as large as necessary for the same number of splits.
+        size_t chunk_rows = max_chunk_rows;
+        if (_temporal_motion && K > max_chunk_rows) {
+            const size_t chunks = (K + max_chunk_rows - 1) / max_chunk_rows;
+            chunk_rows = (K + chunks - 1) / chunks;
+        }
         DensifyChildWorkspace densify_ws;
         densify_ws.ensure(std::min(K, chunk_rows), layout_rest, use_shN, /*sh0_flat_layout=*/true, device);
         int64_t num_filled = 0;
@@ -498,6 +526,14 @@ namespace lfs::training {
             auto second_sh0 = densify_ws.sh0_view(count);
             lfs::core::Tensor second_shN = use_shN ? densify_ws.shN_view(count) : lfs::core::Tensor();
             auto second_opacities = densify_ws.opacities_view(count);
+
+            lfs::core::Tensor inherited_motion;
+            lfs::core::Tensor reset_motion;
+            if (_temporal_motion) {
+                inherited_motion = _temporal_motion->gather_motion(chunk_idxs);
+                reset_motion = TemporalMotionState::zero_rows(count);
+                _temporal_motion->reset_rows(chunk_idxs, reset_motion);
+            }
 
             // SH is unchanged by LAS. Keep resident shN swizzled, run the split kernel without
             // SH, then gather selected child SH rows below.
@@ -531,6 +567,10 @@ namespace lfs::training {
                 second_positions, second_rotations, second_scales,
                 second_sh0, second_shN, second_opacities, chunk_count, &shn_batch);
             const int64_t chunk_filled = chunk_count - remaining;
+            if (_temporal_motion && chunk_filled > 0) {
+                _temporal_motion->replace_rows(filled_indices, inherited_motion.slice(0, 0, chunk_filled),
+                                               reset_motion.slice(0, 0, chunk_filled));
+            }
             num_filled += chunk_filled;
             num_appended += remaining;
             if (_pending_failure_snapshot.valid) {
@@ -551,6 +591,8 @@ namespace lfs::training {
                         old_size, old_size + n_remaining);
                     return;
                 }
+                if (_temporal_motion)
+                    _temporal_motion->reserve_for_append(n_remaining);
 
                 // Get the remaining data
                 const auto append_positions = second_positions.slice(0, chunk_filled, chunk_count);
@@ -598,6 +640,8 @@ namespace lfs::training {
                 _optimizer->extend_state_for_new_params(ParamType::Sh0, n_remaining);
                 _optimizer->extend_state_for_new_params(ParamType::ShN, n_remaining);
                 _optimizer->extend_state_for_new_params(ParamType::Opacity, n_remaining);
+                if (_temporal_motion)
+                    _temporal_motion->append_copies(inherited_motion.slice(0, chunk_filled, chunk_count));
             }
             shn_batch.flush();
         }
@@ -791,6 +835,8 @@ namespace lfs::training {
         for (auto* rows : {&_precomputed_scores, &_edge_score_sum, &_error_score_max, &_free_mask}) {
             visit(*rows);
         }
+        if (_temporal_motion)
+            _temporal_motion->for_each_row_tensor(visit);
     }
 
     bool ImprovedGSPlus::is_refining(int iter) const {
@@ -802,8 +848,14 @@ namespace lfs::training {
     }
 
     void ImprovedGSPlus::step(int iter) {
-        if (iter < _params->iterations) {
+        if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
             _optimizer->step(iter);
+            if (_temporal_motion) {
+                _temporal_motion->step(
+                    {.step = static_cast<std::uint64_t>(iter),
+                     .scene_extent = _splat_data->get_scene_scale()},
+                    lfs::core::getCurrentCUDAStream());
+            }
             _optimizer->zero_grad(iter);
             _scheduler->step();
             if (!_scheduler->updates(ParamType::Scaling))
@@ -923,6 +975,8 @@ namespace lfs::training {
         }
 
         // Mark pruned slots as free
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(prune_indices);
         mark_as_free(prune_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, prune_indices, true);
 
@@ -1317,6 +1371,7 @@ namespace lfs::training {
 
     void ImprovedGSPlus::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<ImprovedGSPlus>(loaded);
+        _temporal_motion.swap(source._temporal_motion);
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);
         if (_scheduler)

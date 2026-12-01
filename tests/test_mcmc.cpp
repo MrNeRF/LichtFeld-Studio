@@ -5,11 +5,14 @@
 #include "core/splat_data.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/sh_value_codec.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/strategies/improved_gs_plus.hpp"
 #include "training/strategies/mcmc.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <limits>
@@ -273,8 +276,7 @@ TEST(ImprovedGSPlusTest, ErrorRowStrategiesKeepOneDensificationRow) {
 
 // The split stages children in bounded chunks. A budget past one chunk must
 // still give every parent exactly one child carrying the parent's colour.
-TEST(ImprovedGSPlusTest, ChunkedSplitGivesEachParentOneChild) {
-    constexpr size_t n = 1'200'000; // more SH3 children than one 256 MiB chunk holds
+static void verify_chunked_split(const size_t n, const bool temporal) {
     // sh0 holds the exact parent id; shN holds values within q16 range of it.
     const auto low_tag = [](const size_t i) { return static_cast<float>(i % 1024) / 1024.0f; };
     const auto high_tag = [](const size_t i) { return -static_cast<float>((i / 1024) % 1024) / 1024.0f; };
@@ -306,19 +308,108 @@ TEST(ImprovedGSPlusTest, ChunkedSplitGivesEachParentOneChild) {
     opt_params.max_cap = static_cast<int>(2 * n);
     strategy.initialize(opt_params);
 
+    if (temporal) {
+        std::vector<TemporalMotion> rows(n);
+        for (size_t i = 0; i < n; ++i)
+            rows[i].center_seconds = static_cast<double>(i);
+        strategy.initialize_temporal_motion(rows);
+    }
     strategy.densify_for_test(Tensor::ones({n}, Device::CUDA), static_cast<int64_t>(n));
 
     ASSERT_EQ(splat_data.size(), 2 * n);
     const auto sh0_out = splat_data.sh0().cpu().to_vector();
     const auto shN_out = splat_data.shN_canonical_cpu().to_vector();
+    const auto motion = temporal ? strategy.temporal_motion()->sample(0).motion.slice(0, n, 2 * n).cpu() : Tensor{};
+    if (temporal) {
+        ASSERT_EQ(motion.size(1) * sizeof(std::int32_t), sizeof(TemporalMotion));
+    }
     std::vector<std::uint8_t> split(n, 0);
     for (size_t row = n; row < 2 * n; ++row) {
         const auto parent = static_cast<size_t>(sh0_out[row * 3]);
         ASSERT_LT(parent, n);
         ASSERT_EQ(split[parent]++, 0) << "parent " << parent << " split twice";
+        if (temporal) {
+            TemporalMotion child;
+            std::memcpy(&child, motion.ptr<int32_t>() + (row - n) * motion.size(1), sizeof(child));
+            ASSERT_EQ(child.center_seconds, static_cast<double>(parent)) << row;
+        }
         ASSERT_NEAR(shN_out[row * 45], low_tag(parent), 1e-4f) << "row " << row;
         ASSERT_NEAR(shN_out[row * 45 + 44], high_tag(parent), 1e-4f) << "row " << row;
     }
+}
+
+TEST(ImprovedGSPlusTest, ChunkedSplitGivesEachParentOneChild) {
+    verify_chunked_split(1'200'000, false);
+}
+
+TEST(ImprovedGSPlusTest, TemporalChunkedSplitKeepsEachChildsMotion) {
+    verify_chunked_split(500'000, true);
+}
+
+TEST(ImprovedGSPlusTest, TemporalSplitResetsMotionStateAndReusesPrunedSlot) {
+    SplatData splats(0, Tensor::zeros({3, 3}, Device::CUDA),
+                     Tensor::full({3, 1, 3}, 0.5f, Device::CUDA), Tensor{},
+                     Tensor::full({3, 3}, -2.0f, Device::CUDA),
+                     Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+                                         {3, 4}, Device::CUDA),
+                     Tensor::full({3, 1}, 0.5f, Device::CUDA), 1.0f);
+    ImprovedGSPlus strategy(splats);
+    auto params = param::OptimizationParameters::igs_plus_defaults();
+    params.max_cap = 8;
+    strategy.initialize(params);
+
+    std::vector<TemporalMotion> initial(3);
+    for (size_t row = 0; row < initial.size(); ++row)
+        initial[row].center_seconds = static_cast<double>(row + 1);
+    strategy.initialize_temporal_motion(initial);
+    auto& state = *strategy.temporal_motion();
+    const auto* parameters = state.sample(0).motion.ptr<std::int32_t>();
+    state.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            rows.fill_(7);
+    });
+
+    const auto verify_zero_states = [&](const size_t first, const size_t last) {
+        const auto* motion = state.sample(0).motion.ptr<std::int32_t>();
+        state.for_each_row_tensor([&](Tensor& rows) {
+            if (rows.ptr<std::int32_t>() != motion)
+                EXPECT_EQ(rows.slice(0, first, last).count_nonzero(), 0u);
+        });
+    };
+    const auto prune = Tensor::from_vector(std::vector<int>{0, 0, 1}, {3}, Device::CUDA).to(DataType::Bool);
+    strategy.remove_gaussians(prune);
+    ASSERT_EQ(strategy.free_count(), 1u);
+    verify_zero_states(2, 3);
+
+    const auto scores = Tensor::from_vector(std::vector<float>{1.f, 1.f, 0.f}, {3}, Device::CUDA);
+    strategy.densify_for_test(scores, 2);
+    ASSERT_EQ(splats.size(), 4);
+    ASSERT_EQ(strategy.free_count(), 0u);
+    const auto motion = state.sample(0).motion.cpu();
+    ASSERT_EQ(motion.size(0), 4u);
+    std::vector<double> centers;
+    for (size_t row = 0; row < motion.size(0); ++row) {
+        TemporalMotion value;
+        std::memcpy(&value, motion.ptr<std::int32_t>() + row * motion.size(1), sizeof(value));
+        centers.push_back(value.center_seconds);
+    }
+    EXPECT_EQ(centers[0], initial[0].center_seconds);
+    EXPECT_EQ(centers[1], initial[1].center_seconds);
+    EXPECT_NE(centers[2], centers[3]);
+    EXPECT_EQ(std::min(centers[2], centers[3]), initial[0].center_seconds);
+    EXPECT_EQ(std::max(centers[2], centers[3]), initial[1].center_seconds);
+    verify_zero_states(0, 4);
+
+    std::array<TemporalMotion, 4> gradients{};
+    gradients.back().center_seconds = 1.0;
+    TemporalMotionState impulse(gradients);
+    auto sample = state.sample(0);
+    sample.gradient.copy_from(impulse.sample(0).motion);
+    strategy.step(params.iterations);
+    const auto last = state.sample(0).motion.slice(0, 3, 4).cpu();
+    TemporalMotion updated;
+    std::memcpy(&updated, last.ptr<int32_t>(), sizeof(updated));
+    EXPECT_LT(updated.center_seconds, centers.back());
 }
 
 TEST(ImprovedGSPlusTest, FinalIterationPreservesOpacityAtResetBoundary) {
@@ -516,6 +607,80 @@ TEST(MCMCTest, AddNewGaussiansExtendsDeletedMask) {
     for (int i = 2; i < 10; ++i) {
         EXPECT_FLOAT_EQ(deleted[i], 0.0f);
     }
+}
+
+TEST(MCMCTest, TemporalMotionFollowsRelocatedAndAppendedGaussians) {
+    auto splats = create_test_splat_data(8);
+    MCMC strategy(splats);
+    auto params = param::OptimizationParameters::mcmc_defaults();
+    params.max_cap = 16;
+    strategy.initialize(params);
+
+    std::vector<TemporalMotion> initial(8);
+    for (size_t row = 0; row < initial.size(); ++row)
+        initial[row].center_seconds = static_cast<double>(row);
+    strategy.initialize_temporal_motion(initial);
+    auto* state = strategy.temporal_motion();
+    const auto for_each_adam_tensor = [&](auto&& visit) {
+        const auto motion = state->sample(0.0).motion.ptr<std::int32_t>();
+        state->for_each_row_tensor([&](Tensor& tensor) {
+            if (tensor.ptr<std::int32_t>() != motion)
+                visit(tensor);
+        });
+    };
+    strategy.remove_gaussians(make_mask(8, 2));
+    for_each_adam_tensor([](Tensor& tensor) { tensor.fill_(7); });
+    ASSERT_EQ(strategy.relocate_gs_test(), 2);
+    auto motion = state->sample(0.0).motion.cpu();
+    std::vector<TemporalMotion> rows(10);
+    ASSERT_EQ(motion.size(0), 8u);
+    std::memcpy(rows.data(), motion.ptr<std::int32_t>(), 8 * sizeof(TemporalMotion));
+    EXPECT_GE(rows[0].center_seconds, 2.0);
+    EXPECT_GE(rows[1].center_seconds, 2.0);
+
+    for_each_adam_tensor([&](Tensor& tensor) {
+        for (size_t row = 0; row < 8; ++row) {
+            const bool reset = row < 2 || row == rows[0].center_seconds || row == rows[1].center_seconds;
+            const auto slice = tensor.slice(0, row, row + 1);
+            EXPECT_EQ(slice.count_nonzero(), reset ? 0u : slice.numel()) << row;
+        }
+    });
+
+    const auto parents = Tensor::from_vector(std::vector<int>{2, 3}, {2}, Device::CUDA);
+    ASSERT_EQ(strategy.add_new_gs_with_indices_test(parents), 2);
+    motion = state->sample(0.0).motion.cpu();
+    ASSERT_EQ(motion.size(0), 10u);
+    std::memcpy(rows.data(), motion.ptr<std::int32_t>(), 10 * sizeof(TemporalMotion));
+    EXPECT_DOUBLE_EQ(rows[8].center_seconds, 2.0);
+    EXPECT_DOUBLE_EQ(rows[9].center_seconds, 3.0);
+
+    for_each_adam_tensor([](Tensor& tensor) {
+        EXPECT_EQ(tensor.slice(0, 8, 10).count_nonzero(), 0u);
+    });
+
+    auto sample = state->sample(0.0);
+    TemporalMotion gradient;
+    gradient.center_seconds = 1.0;
+    const auto stride = sizeof(TemporalMotion) / sizeof(std::int32_t);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(sample.gradient.ptr<std::int32_t>() + 8 * stride, &gradient,
+                         sizeof(gradient), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    strategy.step(1);
+    motion = state->sample(0.0).motion.cpu();
+    std::memcpy(rows.data(), motion.ptr<std::int32_t>(), rows.size() * sizeof(TemporalMotion));
+    EXPECT_NEAR(rows[8].center_seconds, 2.0 - TemporalAdamRates{}.center, 1e-9);
+    EXPECT_DOUBLE_EQ(rows[9].center_seconds, 3.0);
+
+    const double before_final_step = rows[8].center_seconds;
+    ASSERT_EQ(cudaMemcpy(sample.gradient.ptr<std::int32_t>() + 8 * stride, &gradient,
+                         sizeof(gradient), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    strategy.step(params.iterations);
+    motion = state->sample(0.0).motion.cpu();
+    std::memcpy(rows.data(), motion.ptr<std::int32_t>(), rows.size() * sizeof(TemporalMotion));
+    EXPECT_LT(rows[8].center_seconds, before_final_step);
+    EXPECT_DOUBLE_EQ(rows[9].center_seconds, 3.0);
 }
 
 TEST(MCMCTest, RelocationWithTinyCropWeightsNeverCopiesFrozenParents) {

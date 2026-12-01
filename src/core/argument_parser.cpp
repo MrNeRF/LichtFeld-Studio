@@ -715,6 +715,14 @@ namespace {
         return std::nullopt;
     }
 
+    std::optional<std::string> ensure_training_output_directory(const std::filesystem::path& path) {
+        std::error_code ec;
+        lfs::core::native_fs::create_directories(path, ec);
+        if (ec)
+            return std::format("Failed to create output directory '{}': {}", lfs::core::path_to_utf8(path), ec.message());
+        return {};
+    }
+
     std::expected<std::tuple<ParseResult, std::function<void()>>, std::string> parse_arguments(
         const std::vector<std::string>& args,
         lfs::core::param::TrainingParameters& params,
@@ -1475,21 +1483,6 @@ namespace {
                 } else {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
-
-                if (has_output_path) {
-                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
-                    if (create_output_directory && !validate_only) {
-                        // Create output directory
-                        std::error_code ec;
-                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
-                        if (ec) {
-                            return std::unexpected(std::format(
-                                "Failed to create output directory '{}': {}",
-                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
-                        }
-                    }
-                }
             } else if (has_data_path != has_output_path && !has_resume) {
                 // Only require both if not in resume mode
                 return std::unexpected(std::format(
@@ -1500,19 +1493,12 @@ namespace {
                 if (has_data_path) {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
-                if (has_output_path) {
-                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
-                    if (create_output_directory && !validate_only) {
-                        // Create output directory if provided
-                        std::error_code ec;
-                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
-                        if (ec) {
-                            return std::unexpected(std::format(
-                                "Failed to create output directory '{}': {}",
-                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
-                        }
-                    }
+            }
+            if (has_output_path) {
+                params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                if (create_output_directory && !validate_only && !params.temporal_training) {
+                    if (auto error = ensure_training_output_directory(params.dataset.output_path))
+                        return std::unexpected(*error);
                 }
             }
 
@@ -2363,6 +2349,10 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
 
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
+    if (params->temporal_training && create_output_directory && !validate_only) {
+        if (auto error = ensure_training_output_directory(params->dataset.output_path))
+            return std::unexpected(*error);
+    }
 
     return params;
 }

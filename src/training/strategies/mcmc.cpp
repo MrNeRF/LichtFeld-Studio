@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "mcmc.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
@@ -149,6 +150,17 @@ namespace lfs::training {
     } // anonymous namespace
 
     MCMC::MCMC(lfs::core::SplatData& splat_data) : _splat_data(&splat_data) {}
+    MCMC::~MCMC() = default;
+
+    void MCMC::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
+        _temporal_motion = std::move(motion);
+    }
+
+    void MCMC::initialize_temporal_motion(const std::span<const TemporalMotion> motion) {
+        if (motion.empty() || motion.size() != _splat_data->size())
+            throw std::invalid_argument("Temporal motion must have one row per Gaussian");
+        _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+    }
 
     lfs::core::Tensor MCMC::multinomial_sample(const lfs::core::Tensor& weights, int n, bool replacement) {
         // Use the tensor library's built-in multinomial sampling
@@ -298,6 +310,12 @@ namespace lfs::training {
             ratios = ratios.clamp(1, n_max);
         }
 
+        Tensor inherited_motion, reset_motion;
+        if (_temporal_motion) {
+            inherited_motion = _temporal_motion->gather_motion(sampled_idxs);
+            reset_motion = _temporal_motion->zero_rows(n_dead);
+        }
+
         // Update parameters
         {
             LOG_TIMER("relocate_update_params");
@@ -366,6 +384,8 @@ namespace lfs::training {
             update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Rotation);
             update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Opacity);
         }
+        if (_temporal_motion)
+            _temporal_motion->relocate(sampled_idxs, dead_indices, inherited_motion, reset_motion);
 
         if (_splat_data->has_deleted_mask()) {
             set_deleted_mask_rows(*_splat_data, dead_indices, false);
@@ -377,6 +397,11 @@ namespace lfs::training {
     void MCMC::append_relocated_copies(const lfs::core::Tensor& sampled_idxs, const lfs::core::Tensor& ratios) {
         LOG_TIMER("add_new_append_gather");
         const auto first_copy = static_cast<int64_t>(_splat_data->size());
+        lfs::core::Tensor inherited_motion;
+        if (_temporal_motion) {
+            _temporal_motion->reserve_for_append(sampled_idxs.numel());
+            inherited_motion = _temporal_motion->gather_motion(sampled_idxs);
+        }
         _optimizer->add_new_params_gather(ParamType::Means, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Sh0, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::ShN, sampled_idxs);
@@ -394,6 +419,8 @@ namespace lfs::training {
             _splat_data->opacity_raw().ptr<float>(),
             sampled_idxs.numel(),
             static_cast<size_t>(_splat_data->size()));
+        if (_temporal_motion)
+            _temporal_motion->append_copies(inherited_motion);
     }
 
     int MCMC::add_new_gs() {
@@ -414,7 +441,8 @@ namespace lfs::training {
         const int current_n = _splat_data->size();
         const int n_target = std::min(_params->max_cap, static_cast<int>(1.05f * current_n));
         const size_t n_new = clamp_growth_to_vram(
-            static_cast<size_t>(std::max(0, n_target - current_n)), *_splat_data, _optimizer.get());
+            static_cast<size_t>(std::max(0, n_target - current_n)), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+            _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
 
         if (n_new == 0)
             return 0;
@@ -667,10 +695,16 @@ namespace lfs::training {
 
     void MCMC::step(int iter) {
         LOG_TIMER("MCMC::step");
-        if (iter < _params->iterations) {
+        if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
             {
                 LOG_TIMER("step_optimizer_step");
                 _optimizer->step(iter);
+                if (_temporal_motion) {
+                    _temporal_motion->step(
+                        {.step = static_cast<std::uint64_t>(iter),
+                         .scene_extent = _splat_data->get_scene_scale()},
+                        lfs::core::getCurrentCUDAStream());
+                }
             }
             {
                 LOG_TIMER("step_zero_grad");
@@ -720,6 +754,8 @@ namespace lfs::training {
         zero_optimizer_state(*_optimizer, ParamType::Scaling, prune_indices);
         zero_optimizer_state(*_optimizer, ParamType::Rotation, prune_indices);
         zero_optimizer_state(*_optimizer, ParamType::Opacity, prune_indices);
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(prune_indices);
 
         if (_error_score_max.is_valid() &&
             _error_score_max.ndim() == 1 &&
@@ -837,6 +873,8 @@ namespace lfs::training {
 
     void MCMC::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         visit(_error_score_max);
+        if (_temporal_motion)
+            _temporal_motion->for_each_row_tensor(visit);
     }
 
     bool MCMC::is_refining(int iter) const {
@@ -922,6 +960,7 @@ namespace lfs::training {
 
     void MCMC::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<MCMC>(loaded);
+        _temporal_motion.swap(source._temporal_motion);
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);
         if (_scheduler)

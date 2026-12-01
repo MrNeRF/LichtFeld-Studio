@@ -11,6 +11,7 @@
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
+#include "licht_test_support.hpp"
 
 using lfs::core::param::apply_explicit_training_overrides;
 
@@ -63,7 +64,8 @@ TEST(ArgumentParserTest, HeadlessStillRequiresSourceWithoutScriptsOrWithTcp) {
 }
 
 TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
-    const auto directory = make_test_path("lfs_temporal_cli");
+    const lfs::test::licht::TemporaryDirectory temp("lfs-temporal-cli");
+    const auto directory = temp.path.string();
     const auto manifest = (std::filesystem::path(directory) / "sequence.json").string();
     std::ofstream(manifest) << "{}";
     const char* argv[]{"LichtFeld-Studio", "--headless", "--temporal", "-d", manifest.c_str(),
@@ -92,9 +94,25 @@ TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
     auto unsupported = **parsed;
     unsupported.optimization.gut = true;
     EXPECT_NE(unsupported.validate().find("FastGS"), std::string::npos);
-    unsupported.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-    unsupported.optimization.gut = false;
-    EXPECT_NE(unsupported.validate().find("MRNF"), std::string::npos);
+    for (const char* strategy : {"mcmc", "igs+"}) {
+        argv[8] = strategy;
+        const auto supported = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(supported) << supported.error();
+        EXPECT_EQ((*supported)->optimization.strategy, strategy);
+        EXPECT_EQ((*supported)->validate(), "");
+    }
+    const auto output = (std::filesystem::path(directory) / "after-validation").string();
+    argv[6] = output.c_str();
+    argv[8] = "mcmc";
+    argv[9] = "--gut";
+    const auto rejected = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(rejected);
+    EXPECT_NE(rejected.error().find("FastGS"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output));
+    argv[9] = "--no-download";
+    ASSERT_TRUE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv));
+    EXPECT_TRUE(std::filesystem::is_directory(output));
+
     argv[1] = "--no-download";
     const auto without_headless = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_FALSE(without_headless);

@@ -12,17 +12,25 @@
 #include <cassert>
 #include <limits>
 #include <memory>
+#include <span>
 
 class CropDampingStrategyTest_McmcRejectedRowsAreNeverSampledAtZeroScale_Test;
 
 namespace lfs::training {
+    struct TemporalMotion;
+    class TemporalMotionState;
 
     /// MCMC-based optimization strategy. SplatData owned by Scene.
-    class MCMC : public IStrategy, public ICheckpointStateAdopter {
+    class MCMC : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         MCMC() = delete;
         /// SplatData must be owned by Scene
         explicit MCMC(lfs::core::SplatData& splat_data);
+        ~MCMC() override;
+
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         // Reference member prevents copy/move
         MCMC(const MCMC&) = delete;
@@ -98,6 +106,7 @@ namespace lfs::training {
 
         // Member variables
         std::unique_ptr<AdamOptimizer> _optimizer;
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr; // Scene-owned
         std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
