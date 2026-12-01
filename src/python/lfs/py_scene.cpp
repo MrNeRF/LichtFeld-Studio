@@ -2197,8 +2197,7 @@ Returns:
             .def("has_nodes", &PyScene::has_nodes, "Check if the scene contains any nodes")
             // Operations
             .def("apply_deleted", &PyScene::apply_deleted, "Permanently remove soft-deleted Gaussians from all nodes")
-            .def("refresh_sidecars", &PyScene::refresh_sidecars,
-                 "Rescan dataset mask folders and return the number bound")
+            .def("refresh_sidecars", &PyScene::refresh_sidecars, "Rescan dataset mask folders and return the number bound")
             .def("invalidate_cache", &PyScene::invalidate_cache, "Invalidate the combined model cache")
             .def("notify_changed", &PyScene::notify_changed, "Notify the renderer that scene data has changed")
             .def("duplicate_node", &PyScene::duplicate_node, nb::arg("name"), "Duplicate a node by name, returns the new node name")
