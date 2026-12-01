@@ -56,6 +56,7 @@ set(TENSOR_SOURCES
         nn/models/llmdet_encoder.cpp
         nn/models/llmdet_decoder.cpp
         nn/models/llmdet.cpp
+        nn/models/semantic_mask.cpp
         nn/models/moge2.cpp
         nn/models/sam2.cpp
         nn/models/sam2_video.cpp
