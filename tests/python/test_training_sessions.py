@@ -23,7 +23,7 @@ def arrays(count=3):
 
 
 def test_saved_result_integrity_coordinates_and_cancellation(tmp_path):
-    path = tmp_path / "result-ÃƒÂ .ply"
+    path = tmp_path / "result-à.ply"
     path.write_bytes(b"saved full model")
     presentation = {"schema": 1, "source_frame": "blender-world", "data_to_source": geometry.FLIP,
                     "model_to_data": np.diag([2., 3., 4., 1.]).tolist()}
