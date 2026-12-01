@@ -1168,7 +1168,6 @@ namespace lfs::app {
             }
             prepared->motion.clear();
             training::grant_headless_project_saves(*trainer, params);
-            auto* active_trainer = trainer.get();
             std::shared_ptr<vis::TrainerManager> manager;
             if (params.server.tcp_connection) {
                 manager = std::make_shared<vis::TrainerManager>();
@@ -1187,6 +1186,7 @@ namespace lfs::app {
                 LOG_ERROR("{}", lfs::format_for_developer(trained.error()));
                 return 1;
             }
+            auto* active_trainer = manager ? manager->getTrainer() : trainer.get();
             const auto updates = active_trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
             const bool interrupted = updates < active_trainer->get_total_iterations() &&
                                      (coordinator.interrupted() || (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped));
@@ -1669,7 +1669,7 @@ namespace lfs::app {
             return 0;
         }
 
-        // Only an accurate paraphrase of SM 7.5 — Turing also covers the GTX 16-series and T4,
+        // Only an accurate paraphrase of SM 7.5 â€” Turing also covers the GTX 16-series and T4,
         // so this must not say "RTX only". Drop the hint if the floor ever moves.
         constexpr std::string_view kMinGpuHint =
             LFS_MIN_SM == 75 ? " Cards from the GTX 16-series, RTX 20-series and newer qualify." : "";

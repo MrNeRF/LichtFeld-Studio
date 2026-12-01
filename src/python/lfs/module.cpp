@@ -3932,8 +3932,7 @@ NB_MODULE(lichtfeld, m) {
             throw std::runtime_error("The trainer has no temporal motion");
         auto pose = temporal->temporal_motion()->preview_pose(strategy.get_model(), frame->capture_seconds, trainer->trainingStream());
         return std::make_tuple(lfs::python::PyTensor(std::move(pose.means)), lfs::python::PyTensor(std::move(pose.rotations)),
-                               lfs::python::PyTensor(std::move(pose.logits)));
-    }, "Sample positions, rotations and opacity logits for the current temporal training hook.");
+                               lfs::python::PyTensor(std::move(pose.logits))); }, "Sample positions, rotations and opacity logits for the current temporal training hook.");
 
     // Get scene function - works in both headless (during hooks) and GUI mode
     m.def(
