@@ -4104,6 +4104,13 @@ namespace lfs::io {
 
     Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options_in) {
         PlySaveOptions options = options_in;
+        if (const auto& timeline = splat_data.playback_timeline;
+            timeline && (timeline->opacity_cutoff != 0 ||
+                         std::ranges::any_of(timeline->clips, [&](const auto& clip) {
+                             return clip.active_start != 0 || clip.active_end != timeline->frames ||
+                                    clip.fade_in != 0 || clip.fade_out != 0;
+                         })))
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Temporal PLY cannot represent clip visibility or opacity remapping. Export a TRiGS file or sample a PLY sequence.", options.output_path);
         if (splat_data.temporal_time_range && !splat_data.has_temporal_motion() && !options.temporal_time_range)
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Export temporal motion through the trainer while it owns the motion rows", options.output_path);
         if (splat_data.has_temporal_motion() && !options.temporal_time_range) {

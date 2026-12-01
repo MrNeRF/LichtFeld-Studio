@@ -982,6 +982,42 @@ namespace {
         EXPECT_EQ(restored.canonical->size(), model->size());
     }
 
+    TEST(SplatChapterTest, ClipPlaybackRoundTripsWithItsOwnCapability) {
+        TemporaryDirectory temp;
+        const auto path = temp.path / "clips.licht";
+        const auto node = fixed_uuid(12981);
+        auto model = make_splat(3);
+        auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 4;
+        timeline->opacity_cutoff = .05;
+        timeline->clips = {{1, 4, 2, 4, 1, 1, 0}};
+        timeline->groups = {{1, -1}, {model->size() - 1, 0}};
+        TemporalSplatPlayback playback{.first_seconds = 0, .last_seconds = 1.5};
+        playback.timeline = timeline;
+        playback.rows.resize(model->size());
+        playback.rows.front()[2] = 1;
+        write_one_splat_document(path, *model, fixed_uuid(12980), node, 12982, &playback);
+        const auto reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1));
+        ReaderOptions old;
+        old.reader_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1, false);
+        EXPECT_FALSE(ProjectReader::open(path, old));
+        auto document = require_result_ptr(ProjectDocument::open(path));
+        const auto* payload = document->find_splat(node);
+        ASSERT_NE(payload, nullptr);
+        const auto hydrated = require_result(payload->hydrate({}, true));
+        const auto& restored = hydrated->playback_timeline;
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->fps, 2);
+        EXPECT_EQ(restored->frames, 4);
+        EXPECT_DOUBLE_EQ(restored->opacity_cutoff, .05);
+        ASSERT_EQ(restored->groups.size(), 2u);
+        EXPECT_EQ(restored->groups.front().clip, -1);
+        ASSERT_EQ(restored->clips.size(), 1u);
+        EXPECT_DOUBLE_EQ(restored->clips.front().opacity(1.5), .5);
+    }
+
     TEST(SplatChapterTest, TemporalPlyProjectRoundTripPreservesMotionAndInterval) {
         TemporaryDirectory temp;
         const auto source = temp.path / "original.licht";

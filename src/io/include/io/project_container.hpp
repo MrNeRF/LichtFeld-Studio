@@ -158,6 +158,7 @@ namespace lfs::io::project {
         CAMERA_MASK_ASSETS_V1 = 13,
         TEMPORAL_SPLATS_V1 = 14,
         TEMPORAL_CAPTURE_V1 = 15,
+        TEMPORAL_PLAYBACK_TIMELINE_V1 = 16,
     };
 
     [[nodiscard]] LFS_IO_API CapabilitySet supported_reader_capabilities();

@@ -16,6 +16,7 @@
 #include "io/loaders/mesh_loader.hpp"
 #include "io/loaders/opf_loader.hpp"
 #include "io/loaders/ply_loader.hpp"
+#include "io/loaders/animated_splat_loader.hpp"
 #include "io/loaders/rad_loader.hpp"
 #include "io/loaders/sogs_loader.hpp"
 #include "io/loaders/spz_loader.hpp"
@@ -34,6 +35,7 @@ namespace lfs::io {
 
         // Register default loaders
         registry_->registerLoader(std::make_unique<PLYLoader>());
+        registry_->registerLoader(std::make_unique<AnimatedSplatLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
         registry_->registerLoader(std::make_unique<SsogLoader>());
         registry_->registerLoader(std::make_unique<SpzLoader>());

@@ -21,7 +21,7 @@ namespace lfs::training {
 
     void deform_temporal_rows(TemporalRasterRows<const float> canonical, const TemporalMotion* motion,
                               std::size_t count, double seconds, TemporalRasterRows<float> deformed,
-                              cudaStream_t stream);
+                              cudaStream_t stream, double clip_opacity = 1.0, double opacity_cutoff = 0.0);
 
     // Accumulates gradients into the caller's zero-initialized buffers. Scene
     // appearance and scale gradients are unaffected by the temporal transform.

@@ -417,6 +417,10 @@ namespace lfs::io::project {
                 if (commit && (!commit->required_reader_capabilities.contains(TEMPORAL_SPLATS_V1) ||
                                !commit->required_writer_capabilities.contains(TEMPORAL_SPLATS_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A temporal splat capability is missing.", "TEMPORAL_SPLATS_V1");
+                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) == 2 &&
+                    (!commit->required_reader_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1) ||
+                     !commit->required_writer_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1)))
+                    return splat_error(lfs::ErrorCode::DataLoss, "A playback timeline capability is missing.", "TEMPORAL_PLAYBACK_TIMELINE_V1");
                 if (auto parsed = checked_temporal_payload(bytes); !parsed)
                     return std::move(parsed).error();
             } else if (bytes.size() < RAW_MAGIC.size() || !std::equal(RAW_MAGIC.begin(), RAW_MAGIC.end(), bytes.begin())) {
@@ -636,6 +640,7 @@ namespace lfs::io::project {
         const auto range = *model.temporal_time_range;
         TemporalSplatPlayback playback{.first_seconds = range.first_seconds, .last_seconds = range.last_seconds};
         playback.rows = *model.temporal_rows;
+        playback.timeline = model.playback_timeline;
         return capture_temporal(model, playback);
     }
 
@@ -918,6 +923,10 @@ namespace lfs::io::project {
         return has_temporal_splat_prefix(bytes_);
     }
 
+    bool SplatChapterPayload::has_playback_timeline() const noexcept {
+        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) == 2;
+    }
+
     lfs::Result<SplatChapterPayload> SplatChapterPayload::capture_temporal(
         const lfs::core::SplatData& model, const TemporalSplatPlayback& playback) {
         if (playback.rows.size() != model.size())
@@ -956,6 +965,7 @@ namespace lfs::io::project {
             if (!hydrated)
                 return std::move(hydrated).error();
             auto& playback = hydrated->playback;
+            hydrated->canonical->playback_timeline = std::move(playback.timeline);
             hydrated->canonical->temporal_time_range = core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
             hydrated->canonical->temporal_rows =
                 std::make_shared<const std::vector<TemporalSplatRow>>(std::move(playback.rows));
@@ -1158,6 +1168,19 @@ namespace lfs::io::project {
                                            "The splat content hash could not be computed.",
                                            "XXH3 streaming update failed");
                     offset += count;
+                    consumed += bytes.size();
+                    report(consumed);
+                }
+                if (temporal->timeline_bytes) {
+                    std::vector<std::byte> bytes(temporal->timeline_bytes);
+                    if (auto read = read_exact_stream(stream, bytes, "temporal SPLT playback timeline"); !read)
+                        return std::move(read).error();
+                    auto timeline = decode_playback_timeline(bytes, rows->size(), temporal->time_range);
+                    if (!timeline)
+                        return std::move(timeline).error();
+                    (*splat)->playback_timeline = std::move(*timeline);
+                    if (!hasher.update(bytes))
+                        return splat_error(lfs::ErrorCode::Internal, "The splat content hash could not be computed.", "XXH3 streaming update failed");
                     consumed += bytes.size();
                     report(consumed);
                 }

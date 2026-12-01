@@ -9,6 +9,7 @@
 #include "core/mapped_file.hpp"
 #include "core/point_cloud.hpp"
 #include "core/temporal_splat_row.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/tensor.hpp"
 
 #include <atomic>
@@ -526,6 +527,7 @@ namespace lfs::core {
         std::unique_ptr<SplatLodTree> lod_tree;
         std::shared_ptr<const std::vector<TemporalSplatRow>> temporal_rows;
         std::optional<TemporalSplatTimeRange> temporal_time_range;
+        std::shared_ptr<const TemporalPlaybackTimeline> playback_timeline;
         [[nodiscard]] bool has_temporal_motion() const noexcept {
             return temporal_time_range && temporal_rows && temporal_rows->size() == size();
         }

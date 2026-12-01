@@ -375,7 +375,7 @@ class NewProjectPanel(_ImportDialogPanel):
         if lf.io.is_ssog_path(path):
             return True
         suffix = Path(path).suffix.lower()
-        return suffix in {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad"} or suffix.startswith(".usd")
+        return suffix in {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".trigsbin"} or suffix.startswith(".usd")
 
     @staticmethod
     def _resolve_slam_capture_path(path: str) -> str:

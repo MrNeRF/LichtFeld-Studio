@@ -137,6 +137,10 @@ namespace lfs::io::project {
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<void>
+    create_splat_project(const std::filesystem::path& source, const std::filesystem::path& destination,
+                         bool replace_existing, bool include_provenance);
+
+    [[nodiscard]] LFS_IO_API lfs::Result<void>
     create_splat_project_from_ply(const std::filesystem::path& source, const std::filesystem::path& destination,
                                   bool replace_existing, bool include_provenance);
 
