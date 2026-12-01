@@ -124,6 +124,23 @@ namespace lfs::training {
         return pose;
     }
 
+    inline void accumulate_temporal_gradients(
+        const TemporalRasterTensors& canonical, const GsplatTemporalSample& sample,
+        TemporalRasterRows<const float> posed_grad, lfs::core::Tensor& means_grad,
+        lfs::core::Tensor& rotation_grad, lfs::core::Tensor& opacity_grad, cudaStream_t stream) {
+        auto motion_grad = sample.gradient;
+        for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
+            tensor->sync_to_stream(stream);
+        sample.motion.sync_to_stream(stream);
+        backward_temporal_rows({canonical.means.ptr<float>(), canonical.rotations.ptr<float>(), canonical.logits.ptr<float>()},
+                               reinterpret_cast<const TemporalMotion*>(sample.motion.ptr<std::int32_t>()),
+                               canonical.means.size(0), sample.seconds, posed_grad,
+                               {means_grad.ptr<float>(), rotation_grad.ptr<float>(), opacity_grad.ptr<float>()},
+                               reinterpret_cast<TemporalMotion*>(motion_grad.ptr<std::int32_t>()), stream);
+        for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
+            tensor->set_stream(stream);
+    }
+
     class TemporalMotionState {
     public:
         explicit TemporalMotionState(std::span<const TemporalMotion> initial) {

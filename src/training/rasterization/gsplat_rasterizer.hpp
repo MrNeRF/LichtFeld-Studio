@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <expected>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,8 @@ namespace lfs::training {
 
     // Forward pass context - holds raw pointers needed for backward (arena allocated)
     struct GsplatRasterizeContext {
+        std::optional<GsplatTemporalSample> temporal;
+        TemporalRasterTensors canonical;
         // Raw pointers to arena-allocated intermediate buffers
         lfs::core::Tensor camera_rays;       // [H,W,3], depth-to-camera-position multiplier
         float* render_colors_ptr = nullptr;  // [C, channels, H, W]
@@ -138,7 +142,8 @@ namespace lfs::training {
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
-        const lfs::core::Tensor& bg_image = {});
+        const lfs::core::Tensor& bg_image = {},
+        const GsplatTemporalSample* temporal = nullptr);
 
     // Explicit backward pass - computes gradients and accumulates into optimizer
     void gsplat_rasterize_backward(

@@ -91,9 +91,9 @@ TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
     incompatible.optimization.enable_eval = true;
     EXPECT_NE(incompatible.validate().find("evaluation"), std::string::npos);
 
-    auto unsupported = **parsed;
-    unsupported.optimization.gut = true;
-    EXPECT_NE(unsupported.validate().find("FastGS"), std::string::npos);
+    auto gut = **parsed;
+    gut.optimization.gut = true;
+    EXPECT_EQ(gut.validate(), "");
     for (const char* strategy : {"mcmc", "igs+"}) {
         argv[8] = strategy;
         const auto supported = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
@@ -103,13 +103,13 @@ TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
     }
     const auto output = (std::filesystem::path(directory) / "after-validation").string();
     argv[6] = output.c_str();
-    argv[8] = "mcmc";
+    argv[8] = "igs+";
     argv[9] = "--gut";
     const auto rejected = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_FALSE(rejected);
-    EXPECT_NE(rejected.error().find("FastGS"), std::string::npos);
+    EXPECT_NE(rejected.error().find("GUT"), std::string::npos);
     EXPECT_FALSE(std::filesystem::exists(output));
-    argv[9] = "--no-download";
+    argv[8] = "mcmc";
     ASSERT_TRUE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv));
     EXPECT_TRUE(std::filesystem::is_directory(output));
 
