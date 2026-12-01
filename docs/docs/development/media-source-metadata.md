@@ -1192,10 +1192,13 @@ The probe's cooperative timeout applies to collection.
 independently. Osmo 360 II exposes sequence, camera timestamp, ISO, exposure
 and white balance where present. Osmo 360 also exposes camera attitude,
 acceleration and GPS status where recorded. Empty Osmo 360 attitude and
-acceleration records are omitted.
+acceleration records are omitted. The camera attitude and acceleration are
+reported without associating them with either lens.
+
 It returns one `DjiSample` per packet: sequence, camera timestamp in microseconds
 since power-up, ISO, exposure ratio, white balance, quaternion, acceleration and
-GPS status. Scalars default to zero; optional values indicate message presence.
+GPS status. Omitted scalar fields in decoded messages default to zero.
+Optional values are populated for supported data present in the packet.
 
 ```sh
 media-ingest probe action.mp4 --timed-stream 0 --dji-metadata
