@@ -525,7 +525,7 @@ class TrainingPanel(Panel):
         )
         model.bind_func("steps_scaling_lock_icon", self._step_scaling_lock_icon)
         model.bind_func(
-            "steps_scaling_lock_selected", lambda: self._auto_scale_steps_locked
+            "steps_scaling_lock_selected", self._step_scaling_auto_effective
         )
 
         def _btn_start():
@@ -895,7 +895,7 @@ class TrainingPanel(Panel):
         model.bind_func("adv_disabled", _params_edit_locked)
         model.bind_func(
             "step_scaling_params_locked",
-            lambda: self._auto_scale_steps_locked,
+            self._step_scaling_auto_effective,
         )
         model.bind_func(
             "gut_disabled",
@@ -1485,8 +1485,14 @@ class TrainingPanel(Panel):
             "toggle_step_scaling_lock", self._on_step_scaling_lock_toggle
         )
 
+    def _step_scaling_auto_effective(self):
+        params = lf.optimization_params()
+        return self._auto_scale_steps_locked and not (
+            params and params.has_params() and params.temporal_training and params.temporal_auto_manual
+        )
+
     def _step_scaling_lock_tooltip(self):
-        if self._auto_scale_steps_locked:
+        if self._step_scaling_auto_effective():
             return tr_fallback(
                 "training.tooltip.step_scaling_locked",
                 "Auto-scales relevant training parameters.",
@@ -1497,7 +1503,7 @@ class TrainingPanel(Panel):
         )
 
     def _step_scaling_lock_icon(self):
-        state = "locked" if self._auto_scale_steps_locked else "unlocked"
+        state = "locked" if self._step_scaling_auto_effective() else "unlocked"
         return f"../icon/scene/{state}.png"
 
     def on_mount(self, doc):
@@ -2245,7 +2251,7 @@ class TrainingPanel(Panel):
         if (RuntimeState.training_state.value == "paused"
                 and val <= RuntimeState.iteration.value):
             return False
-        if not self._auto_scale_steps_locked:
+        if not self._step_scaling_auto_effective():
             params.iterations = val
             return True
 
@@ -2257,7 +2263,8 @@ class TrainingPanel(Panel):
         if self._handle:
             self._sync_text_bufs()
             self._handle.dirty_all()
-        self._auto_scale_user_override = True
+        if not params.temporal_training:
+            self._auto_scale_user_override = True
         return True
 
     def _set_ppisp_activation_step(self, val_str):
@@ -2607,7 +2614,7 @@ class TrainingPanel(Panel):
         self._commit_bg_color_text_key(BG_COLOR_HEX_KEY)
 
     def _on_step_scaling_lock_toggle(self, *_args):
-        self._set_auto_scale_steps_locked(not self._auto_scale_steps_locked)
+        self._set_auto_scale_steps_locked(not self._step_scaling_auto_effective())
 
     def _apply_num_step(self, prop, direction):
         binding = self._pv_binding_by_prop.get(prop)
@@ -3165,18 +3172,30 @@ class TrainingPanel(Panel):
 
     def _try_auto_scale_steps(self, params):
         self._sync_auto_scale_markers()
-        if not self._auto_scale_steps_locked or self._auto_scale_user_override:
+        if not self._auto_scale_steps_locked:
             return False
         if params.temporal_training:
-            scene = lf.get_scene()
-            if scene is None:
+            if params.temporal_auto_manual:
+                return False
+        elif self._auto_scale_user_override:
+            return False
+        scene = lf.get_scene()
+        if scene is None:
+            return False
+        if params.temporal_training:
+            key = (
+                params.strategy,
+                scene.generation,
+                scene.camera_list_generation,
+                scene.camera_training_generation,
+            )
+            if key == self._auto_scaled_for_cameras:
                 return False
             camera_count = scene.active_camera_count
-            key = (camera_count, scene.render_generation)
         else:
             camera_count = self._auto_scale_camera_count(params)
             key = camera_count
-        if camera_count == 0 or key == self._auto_scaled_for_cameras:
+        if camera_count == 0:
             return False
         params.auto_scale_steps(camera_count)
         self._auto_scaled_for_cameras = key
@@ -3184,22 +3203,35 @@ class TrainingPanel(Panel):
 
     def _set_auto_scale_steps_locked(self, locked):
         locked = bool(locked)
-        if self._auto_scale_steps_locked == locked:
-            return
         camera_count = 0
+        params = None
+        scene = None
+        temporal_manual = False
         if locked:
             params = lf.optimization_params()
             if params and params.has_params():
-                camera_count = self._auto_scale_camera_count(params)
+                temporal_manual = params.temporal_training and params.temporal_auto_manual
+        if self._auto_scale_steps_locked == locked and not temporal_manual:
+            return
+        if locked:
+            if params and params.has_params():
+                scene = lf.get_scene()
+                if params.temporal_training:
+                    camera_count = max(0, int(scene.active_camera_count)) if scene is not None else 0
+                else:
+                    camera_count = self._auto_scale_camera_count(params)
                 if camera_count:
                     try:
-                        params.auto_scale_steps(camera_count)
+                        params.auto_scale_steps(camera_count, resume_manual=temporal_manual)
                     except ValueError as error:
                         lf.ui.message_dialog(tr("status.error"), str(error), style="error")
                         return
             self._sync_auto_scale_markers()
-            self._auto_scaled_for_cameras = ((camera_count, lf.get_scene().render_generation)
-                                             if camera_count and params.temporal_training else camera_count)
+            self._auto_scaled_for_cameras = (
+                (params.strategy, scene.generation, scene.camera_list_generation, scene.camera_training_generation)
+                if camera_count and params and params.temporal_training
+                else camera_count
+            )
             self._auto_scale_user_override = False
 
         self._auto_scale_steps_locked = locked

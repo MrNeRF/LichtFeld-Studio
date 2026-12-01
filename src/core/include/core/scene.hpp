@@ -806,6 +806,9 @@ namespace lfs::core {
         [[nodiscard]] std::uint64_t cameraListGeneration() const noexcept {
             return camera_list_generation_;
         }
+        [[nodiscard]] std::uint64_t cameraTrainingGeneration() const noexcept {
+            return camera_training_generation_;
+        }
         [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getActiveCameras() const;
         // Rebases every camera node's asset paths from old_root to new_root and
         // refreshes the SceneNode mirror strings. Returns the number of cameras
@@ -949,6 +952,7 @@ namespace lfs::core {
         int transaction_depth_ = 0;
         int transient_transaction_depth_ = 0;
         std::uint64_t camera_list_generation_ = 0;
+        std::uint64_t camera_training_generation_ = 0;
         void flushMutations();
         void removeConsolidatedNodeData(NodeId id);
         void rebuildConsolidatedTransformIndices() const;

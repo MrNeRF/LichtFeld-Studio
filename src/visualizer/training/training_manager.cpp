@@ -904,7 +904,7 @@ namespace lfs::vis {
             pending_opt_params_ = params.optimization;
             pending_dataset_params_ = params.dataset;
             if (auto* const param_mgr = services().paramsOrNull())
-                param_mgr->getDatasetConfig() = params.dataset;
+                param_mgr->bindTrainingDataset(params.dataset, params.temporal_training);
             // A new training run has no resumable elapsed-time authority.
             clearRestoredProjectMetrics();
             accumulated_training_time_ =

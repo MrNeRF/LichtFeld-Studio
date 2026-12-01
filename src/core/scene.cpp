@@ -7275,6 +7275,7 @@ namespace lfs::core {
         }
         if (node->training_enabled != enabled) {
             node->training_enabled = enabled;
+            ++camera_training_generation_;
             if (!restore_staging_)
                 pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
             notifyMutation(MutationType::VISIBILITY_CHANGED);
@@ -7295,6 +7296,7 @@ namespace lfs::core {
         }
         if (!changed)
             return false;
+        ++camera_training_generation_;
         if (!restore_staging_)
             pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
         notifyMutation(MutationType::VISIBILITY_CHANGED);
@@ -7316,6 +7318,7 @@ namespace lfs::core {
         }
         if (!changed)
             return false;
+        ++camera_training_generation_;
         if (!restore_staging_)
             pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
         notifyMutation(MutationType::VISIBILITY_CHANGED);

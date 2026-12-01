@@ -20,7 +20,7 @@ The Scene tree groups observations under their physical camera. Each observation
 
 Open the **Training** panel and choose the desired strategy and renderer. In Auto mode, the proposed total is `max(6,000, 100 × active capture times)`. Views captured at the same time count once. For example, 24 active capture times propose 6,000 steps, while 74 propose 7,400. The GUI recalculates the proposal when the active camera selection changes.
 
-Each optimizer step trains the synchronized active views for one sampled capture time. The trainer may visit capture times in a different order over successive steps. The total step count is the run's optimizer update budget across the sequence, not a count that restarts for every capture time. The normal static dataset Auto proposal remains based on image count, with a 30,000 step minimum. Explicit iteration values passed through the CLI or Python API remain under the caller's control. The CLI temporal training options and constraints are listed in the [CLI guide](../cli.md#train-a-synchronized-multiview-capture).
+Each optimizer step trains the synchronized active views for one sampled capture time. The trainer may visit capture times in a different order over successive steps. The total step count is the run's optimizer update budget across the sequence, not a count that restarts for every capture time. The normal static dataset Auto proposal remains based on image count, with a 30,000 step minimum. An explicit CLI iteration limit takes precedence. Changing the iteration limit for the loaded temporal trainer keeps that strategy on a manual budget until you select Auto again. The CLI temporal training options and constraints are listed in the [CLI guide](../cli.md#train-a-synchronized-multiview-capture).
 
 ## Load an animated temporal PLY
 
@@ -50,8 +50,6 @@ Drop a sequence folder or numbered PLY files onto LichtFeld Studio. The import d
 - **Cancel** leaves the current scene unchanged.
 
 Importing as a sequence replaces the current scene. The drag detector sorts numbered filenames numerically. A folder opened from the Sequencer's PLY menu also uses numeric filename ordering. `sequence.json` is optional. Its FPS is used only when its listed PLY filenames and frame count match the files detected in sequence order; it does not reorder the files. Otherwise, the dialog value or current sequence FPS is used. The accepted rate is 1–240 FPS.
-
-You can also load a PLY sequence from the Sequencer's PLY menu. A numbered PLY sequence can be loaded without `sequence.json`.
 
 The Sequencer's FPS field controls the sequence playback rate. Scrubbing selects a static frame from the collection. By comparison, scrubbing a temporal PLY deforms the same animated object at its selected capture time.
 

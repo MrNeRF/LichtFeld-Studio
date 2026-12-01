@@ -3931,6 +3931,12 @@ namespace lfs::app {
                         }
                     }
                     const auto before = params->copyActiveParams();
+                    const auto* const trainer = viewer_impl->getTrainerManager();
+                    const bool manual_temporal_edit = trainer && trainer->getTrainer() &&
+                                                      trainer->getTrainer()->isTemporalTraining() &&
+                                                      std::ranges::any_of(changes, [](const Change& change) { return change.meta.id == "iterations"; });
+                    const std::string_view manual_temporal_strategy =
+                        strategy ? std::string_view(*strategy) : std::string_view(params->getActiveStrategy());
                     std::vector<std::any> previous;
                     previous.reserve(changes.size());
                     try {
@@ -3952,7 +3958,8 @@ namespace lfs::app {
                             if (strategy)
                                 params->setActiveStrategy(*strategy);
                             params->getActiveParams() = std::move(candidate);
-                        });
+                        },
+                                                   manual_temporal_edit ? std::optional<std::string_view>{manual_temporal_strategy} : std::nullopt);
                     } catch (const std::invalid_argument& rejection) {
                         return json{{"error", rejection.what()}};
                     }
