@@ -1222,12 +1222,6 @@ namespace lfs::app {
                     training::grant_headless_project_saves(
                         *trainer, *ckpt_params_result);
 
-                    const auto ckpt_result = trainer->load_checkpoint(*params->resume_checkpoint);
-                    if (!ckpt_result) {
-                        LOG_ERROR("Failed to restore checkpoint state: {}", ckpt_result.error());
-                        return 1;
-                    }
-                    LOG_INFO("Resumed from iteration {}", *ckpt_result);
                     if (ckpt_params_result->optimization.enable_eval)
                         trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
 
@@ -1341,10 +1335,6 @@ namespace lfs::app {
                 trainer = std::make_unique<training::Trainer>(scene);
                 if (const auto result = trainer->initialize(*ckpt_params); !result) {
                     LOG_ERROR("Failed to initialize trainer: {}", result.error());
-                    return 1;
-                }
-                if (const auto loaded = trainer->load_checkpoint(*params->resume_checkpoint); !loaded) {
-                    LOG_ERROR("Failed to restore checkpoint state: {}", loaded.error());
                     return 1;
                 }
             } else {
