@@ -588,8 +588,17 @@ namespace lfs::vis::gui {
                             if (obsolete())
                                 break;
                             const auto& source = w.sequence->sources[index];
-                            const auto source_time = fs::last_write_time(source.path);
-                            const auto source_bytes = fs::file_size(source.path);
+                            const auto source_proof = [&] {
+                                std::error_code ec;
+                                const auto time = fs::last_write_time(source.path, ec);
+                                if (ec)
+                                    throw std::runtime_error(LOC("image_preview.sam_source_changed"));
+                                const auto bytes = fs::file_size(source.path, ec);
+                                if (ec)
+                                    throw std::runtime_error(LOC("image_preview.sam_source_changed"));
+                                return std::pair{time, bytes};
+                            };
+                            const auto [source_time, source_bytes] = source_proof();
                             auto prepared = prepare_frame(source.path, source_time, source_bytes, &source);
                             if (!prepared)
                                 break;
@@ -599,7 +608,7 @@ namespace lfs::vis::gui {
                             if (!mask)
                                 break;
                             model_failure = false;
-                            if (fs::last_write_time(source.path) != source_time || fs::file_size(source.path) != source_bytes)
+                            if (source_proof() != std::pair{source_time, source_bytes})
                                 throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                             retain(w, index, std::move(mask->png), source_time, source_bytes, mask->quality,
                                    mask->quality >= core::nn::models::kSam2MinIou && !prepared->limited,

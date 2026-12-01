@@ -224,7 +224,8 @@ namespace {
         ASSERT_EQ(state.phase, "ready") << state.error;
         ASSERT_EQ(state.matched_objects, 2);
         const auto protected_frame = service.sequenceFrames(run)[0];
-        ASSERT_TRUE(service.approveFrames(run, std::array{AssistedMaskApproval{0, protected_frame.revision, true}}));
+        ASSERT_TRUE(protected_frame.keyframe);
+        ASSERT_FALSE(protected_frame.approved);
         input.semantic->frames = std::array{0, 2};
         state = wait_for_mask(service, service.submit(input), "searched");
         ASSERT_EQ(state.phase, "searched") << state.error;
@@ -232,14 +233,15 @@ namespace {
         EXPECT_EQ(state.completed, 2u);
         const auto searched = service.sequenceFrames(run);
         EXPECT_EQ(searched[0].revision, protected_frame.revision);
-        EXPECT_TRUE(searched[0].approved);
+        EXPECT_FALSE(searched[0].approved);
         for (const size_t index : {1u, 2u}) {
             EXPECT_EQ(searched[index].matched_objects, 2);
             EXPECT_FALSE(searched[index].approved);
             EXPECT_FALSE(searched[index].keyframe);
             EXPECT_TRUE(searched[index].mask_path.empty());
         }
-        ASSERT_TRUE(service.approveFrames(run, std::array{AssistedMaskApproval{1, searched[1].revision, true},
+        ASSERT_TRUE(service.approveFrames(run, std::array{AssistedMaskApproval{0, searched[0].revision, true},
+                                                          AssistedMaskApproval{1, searched[1].revision, true},
                                                           AssistedMaskApproval{2, searched[2].revision, true}}));
         state = wait_for_mask(service, service.submit(input), "searched");
         ASSERT_EQ(state.phase, "searched") << state.error;
@@ -250,6 +252,18 @@ namespace {
             EXPECT_EQ(protected_frames[index].revision, searched[index].revision);
             EXPECT_TRUE(protected_frames[index].approved);
         }
+
+        ASSERT_TRUE(service.approveFrames(run, std::array{AssistedMaskApproval{1, searched[1].revision, false},
+                                                          AssistedMaskApproval{2, searched[2].revision, false}}));
+        ASSERT_TRUE(lfs::core::native_fs::remove(last));
+        state = wait_for_mask(service, service.submit(input), "error");
+        ASSERT_EQ(state.phase, "error");
+        EXPECT_EQ(state.error, LOC("image_preview.sam_source_changed"));
+        EXPECT_EQ(state.completed, 1u);
+        const auto interrupted = service.sequenceFrames(run);
+        EXPECT_EQ(interrupted[0].revision, searched[0].revision);
+        EXPECT_NE(interrupted[1].revision, searched[1].revision);
+        EXPECT_EQ(interrupted[2].revision, searched[2].revision);
         service.shutdown();
         EXPECT_FALSE(jobs.anyRunning(JobType::AssistedMask));
     }
