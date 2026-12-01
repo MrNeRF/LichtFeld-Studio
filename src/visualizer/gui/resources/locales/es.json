@@ -2908,6 +2908,13 @@
     "save_camera_path": "Guardar ruta de cámara…",
     "clear_camera_path": "Borrar línea de tiempo de cámara…",
     "clear_camera_path_hint": "¿Borrar fotogramas clave de cámara y clips de animación? Se conserva la secuencia PLY cargada.",
+    "import_as_sequence": "Importar como secuencia",
+    "import_single_splat": "Importar un splat",
+    "import_separate_splats": "Importar por separado",
+    "import_group": "Grupo de secuencia",
+    "import_group_frames": "{} ({} fotogramas)",
+    "import_duplicate_frames": "Números de fotograma duplicados",
+    "import_missing_frames": "Números de fotograma ausentes",
     "load_ply_sequence": "Cargar secuencia PLY…"
   },
   "file_association": {

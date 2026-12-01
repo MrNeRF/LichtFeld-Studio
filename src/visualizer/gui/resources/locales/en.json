@@ -2919,6 +2919,13 @@
     "save_camera_path": "Save camera path…",
     "clear_camera_path": "Clear camera timeline…",
     "clear_camera_path_hint": "Clear camera keyframes and animation clips? The loaded PLY sequence is kept.",
+    "import_as_sequence": "Import as Sequence",
+    "import_single_splat": "Import One Splat",
+    "import_separate_splats": "Import Separately",
+    "import_group": "Sequence Group",
+    "import_group_frames": "{} ({} frames)",
+    "import_duplicate_frames": "Duplicate frame numbers",
+    "import_missing_frames": "Missing frame numbers",
     "load_ply_sequence": "Load PLY sequence…"
   },
   "file_association": {

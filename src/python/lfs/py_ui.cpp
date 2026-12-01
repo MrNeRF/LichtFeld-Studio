@@ -378,10 +378,19 @@ namespace lfs::python {
                     nb::list paths;
                     for (const auto& path : event.paths)
                         paths.append(lfs::core::path_to_utf8(path));
-                    if (g_show_load_file_confirmation_with_batch)
+                    if (event.continue_load) {
+                        // Preserve the public callback arity for both registration APIs.
+                        auto file_menu = nb::module_::import_("lfs_plugins.file_menu");
+                        file_menu.attr("_show_load_file_confirmation")(
+                            paths, event.is_dataset, event.replace, event.user_batch,
+                            nb::cpp_function([resume = event.continue_load](bool stop_training) {
+                                resume(stop_training);
+                            }));
+                    } else if (g_show_load_file_confirmation_with_batch) {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace, event.user_batch);
-                    else
+                    } else {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace);
+                    }
                 } catch (const std::exception& error) {
                     LOG_ERROR("Load-file confirmation callback error: {}", error.what());
                 }

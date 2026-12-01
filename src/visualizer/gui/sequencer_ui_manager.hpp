@@ -83,8 +83,15 @@ namespace lfs::vis {
             // False means the exact frame is still streaming; never export a fallback.
             [[nodiscard]] lfs::Result<bool> preparePlySequenceExportFrame(size_t frame);
             void finishPlySequenceExport();
+            [[nodiscard]] static std::optional<std::filesystem::path> datasetCaptureManifest(const std::filesystem::path& directory);
+            [[nodiscard]] static bool couldBeNumberedPlyDrop(const std::vector<std::filesystem::path>& paths);
+            [[nodiscard]] static PlyDropProbe detectDroppedPlySequences(
+                const std::vector<std::filesystem::path>& paths);
+            lfs::Result<void> loadPlySequenceFrames(std::filesystem::path directory,
+                                                    std::vector<std::filesystem::path> paths,
+                                                    float fps, bool numbered_order);
             lfs::Result<void> loadPlySequenceFromDirectory(
-                const std::filesystem::path& directory, float fps = 0.0f);
+                const std::filesystem::path& directory, float fps = 0.0f, bool numbered_order = false);
 
             [[nodiscard]] SequencerController& controller() { return controller_; }
             [[nodiscard]] const SequencerController& controller() const { return controller_; }

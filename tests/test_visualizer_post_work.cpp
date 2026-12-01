@@ -2434,6 +2434,10 @@ namespace lfs::vis {
 
     class SequencerFrameDemandTest : public VisualizerImplResetTest {
     protected:
+        core::ModalRequest takePlyDropChoice(gui::RmlModalOverlay& overlay) {
+            return takeModalRequest(overlay.queue_mutex_, overlay.queue_);
+        }
+
         void SetUp() override {
             VisualizerImplResetTest::SetUp();
             ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
@@ -2454,6 +2458,134 @@ namespace lfs::vis {
         manager.last_panel_frame_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         EXPECT_FLOAT_EQ(manager.advancePanelClock(), .1f);
         EXPECT_GE(manager.panel_elapsed_time_ - before, 2.f);
+    }
+
+    TEST_F(SequencerFrameDemandTest, NumberedPlyDropsUseTheSharedSequenceImporter) {
+        const auto directory = temporary_.path / "sequence-drop";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        const auto model = lfs::test::licht::make_splat(1);
+        const auto first = directory / "frame_1.ply";
+        const auto second = directory / "frame_2.ply";
+        const auto tenth = directory / "frame_10.ply";
+        for (const auto& path : {first, second, tenth})
+            ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+
+        std::ofstream(directory / "sequence.json") << R"({"type":"lichtfeld.splat_sequence","version":1,"fps":18,"frames":["frame_1.ply","frame_2.ply","frame_10.ply"]})";
+        EXPECT_FALSE(gui::SequencerUIManager::datasetCaptureManifest(directory));
+
+        const std::vector<std::vector<std::filesystem::path>> drops{
+            {directory},
+            {tenth},
+            {tenth, first}};
+        for (size_t index = 0; index < drops.size(); ++index) {
+            SCOPED_TRACE(index);
+            if (index == 1) {
+                std::ofstream(directory / "sequence.json")
+                    << R"({"fps":18,"frames":[{"ply":"frame_1.ply"},{"ply":"frame_2.ply"},{"ply":"frame_10.ply"}]})";
+            }
+            VisualizerImpl viewer(projectOptions());
+            Viewport viewport(200, 200);
+            InputController input(nullptr, viewport);
+            std::vector<std::string> paths;
+            for (const auto& path : drops[index])
+                paths.push_back(core::path_to_utf8(path));
+            auto* const gui = viewer.getGuiManager();
+            auto* const overlay = gui->modalOverlay();
+            input.handleFileDrop(paths);
+            ASSERT_TRUE(waitUntil([&] {
+                gui->asyncTasks().pollImportCompletion();
+                overlay->activatePending();
+                return overlay->current().has_value();
+            }));
+            EXPECT_FALSE(gui->sequencer().hasPlySequence());
+            auto modal = takePlyDropChoice(*overlay);
+            ASSERT_EQ(modal.key, "ply-sequence-import");
+            EXPECT_EQ(modal.buttons[1].disabled, index != 1);
+            EXPECT_EQ(modal.submit_button_label, index == 1 ? LOC("sequencer.import_single_splat") : LOC("sequencer.import_as_sequence"));
+            ASSERT_FALSE(modal.buttons.front().disabled);
+            EXPECT_NE(modal.body_rml.find(index == 2 ? R"(value="24")" : R"(value="18")"), std::string::npos);
+            modal.on_result({.button_label = LOC("sequencer.import_as_sequence"),
+                             .form_values = {{"group", "0"}, {"fps", index == 2 ? "36" : "18"}}});
+
+            const auto* clip = viewer.getGuiManager()->sequencer().plySequence();
+            ASSERT_NE(clip, nullptr);
+            ASSERT_EQ(clip->frames.size(), index == 2 ? 2u : 3u);
+            EXPECT_EQ(clip->frames.front().path, first);
+            EXPECT_EQ(clip->frames.back().path, tenth);
+            if (index == 2)
+                EXPECT_FLOAT_EQ(clip->fps, 36.0f);
+            else
+                EXPECT_FLOAT_EQ(clip->fps, 18.0f);
+            if (index != 2)
+                EXPECT_EQ(clip->frames[1].path, second);
+        }
+    }
+
+    TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
+        const auto directory = temporary_.path / "sequence-choice";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        const auto model = lfs::test::licht::make_splat(1);
+        for (const auto* name : {"a_1.ply", "a_2.ply", "b_00.ply", "b_3.ply", "unrelated.ply"})
+            ASSERT_TRUE(io::save_ply(*model, {.output_path = directory / name, .binary = true, .async = false}));
+
+        VisualizerImpl viewer(projectOptions());
+        Viewport viewport(200, 200);
+        InputController input(nullptr, viewport);
+        auto* const gui = viewer.getGuiManager();
+        auto* const overlay = gui->modalOverlay();
+        const auto wait_for_choice = [&] {
+            return waitUntil([&] {
+                gui->asyncTasks().pollImportCompletion();
+                overlay->activatePending();
+                return overlay->current().has_value();
+            });
+        };
+
+        const auto wanted = directory / "a_2.ply";
+        input.handleFileDrop({core::path_to_utf8(wanted)});
+        ASSERT_TRUE(wait_for_choice());
+        EXPECT_EQ(viewer.getScene().getNodeCount(), 0u);
+        ASSERT_TRUE(overlay->dismiss(LOC("common.cancel")));
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        input.handleFileDrop({core::path_to_utf8(wanted)});
+        ASSERT_TRUE(wait_for_choice());
+        ASSERT_TRUE(overlay->dismiss(LOC("sequencer.import_single_splat")));
+        ASSERT_TRUE(waitUntil([&] {
+            gui->asyncTasks().pollImportCompletion();
+            return viewer.getScene().getNodeCount() == 1u;
+        }));
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        core::events::cmd::LoadFile{
+            .path = directory / "a_1.ply",
+            .is_dataset = false,
+            .discard_changes = true,
+            .user_batch = true}
+            .emit();
+        ASSERT_TRUE(waitUntil([&] {
+            gui->asyncTasks().pollImportCompletion();
+            return viewer.getScene().getNodeCount() == 2u;
+        }));
+        EXPECT_FALSE(overlay->current().has_value());
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        ASSERT_TRUE(viewer.resetUntitledSessionForReplaceLoad());
+        input.handleFileDrop({core::path_to_utf8(directory)});
+        ASSERT_TRUE(wait_for_choice());
+        auto modal = takePlyDropChoice(*overlay);
+        ASSERT_EQ(modal.key, "ply-sequence-import");
+        EXPECT_NE(modal.body_rml.find(LOC("sequencer.import_missing_frames")), std::string::npos);
+        modal.on_result({.button_label = LOC("sequencer.import_as_sequence"),
+                         .form_values = {{"group", "1"}, {"fps", "30"}}});
+        const auto* clip = gui->sequencer().plySequence();
+        ASSERT_NE(clip, nullptr);
+        ASSERT_EQ(clip->frames.size(), 2u);
+        EXPECT_EQ(clip->frames.front().path, directory / "b_00.ply");
+        EXPECT_EQ(clip->frames.back().path, directory / "b_3.ply");
+        EXPECT_FLOAT_EQ(clip->fps, 30.0f);
+        EXPECT_FALSE(gui->asyncTasks().isImporting());
+        EXPECT_EQ(viewer.getScene().getNode("unrelated"), nullptr);
     }
 
     TEST_F(SequencerFrameDemandTest, TemporalRasterRangesSampleDifferentTimes) {

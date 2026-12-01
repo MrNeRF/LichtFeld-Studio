@@ -5,6 +5,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/path_utils.hpp"
 #include "core/services.hpp"
 #include "gui/film_strip_renderer.hpp"
 #include "gui/gui_manager.hpp"
@@ -3190,6 +3191,36 @@ namespace lfs::vis {
             EXPECT_EQ(node->model, nullptr);
             EXPECT_EQ(manager.getPlyPath(node->uuid), frame.path);
         }
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, NumberedImportSortsFramesBeforeStreaming) {
+        const auto directory = temporary_.path / "numbered";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        constexpr std::array expected{
+            "cam2_frame2.ply",
+            "cam2_frame10.ply",
+            "cam10_frame2.ply",
+            "frame_0002.ply",
+            "frame_2.ply",
+            "frame_10.ply",
+            "frame_18446744073709551616.ply",
+            "frame_184467440737095516160.ply",
+            "zebra_1.ply",
+            "\xc3\xa9"
+            "toile_1.ply",
+        };
+        for (const auto* filename : expected)
+            std::ofstream(directory / lfs::core::utf8_to_path(filename)) << "invalid payload";
+
+        VisualizerImpl viewer(options());
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        ASSERT_TRUE(sequencer.loadPlySequenceFromDirectory(directory, 12.0f, true));
+        stopStreaming(viewer);
+        const auto* sequence = sequencer.controller().plySequence();
+        ASSERT_NE(sequence, nullptr);
+        ASSERT_EQ(sequence->frames.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            EXPECT_EQ(sequence->frames[i].path, directory / lfs::core::utf8_to_path(expected[i]));
     }
 
 } // namespace lfs::vis

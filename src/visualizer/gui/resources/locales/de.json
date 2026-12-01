@@ -2908,6 +2908,13 @@
     "save_camera_path": "Kamerapfad speichern…",
     "clear_camera_path": "Kamera-Zeitleiste löschen…",
     "clear_camera_path_hint": "Kamera-Keyframes und Animationsclips löschen? Die geladene PLY-Sequenz bleibt erhalten.",
+    "import_as_sequence": "Als Sequenz importieren",
+    "import_single_splat": "Ein Splat importieren",
+    "import_separate_splats": "Separat importieren",
+    "import_group": "Sequenzgruppe",
+    "import_group_frames": "{} ({} Frames)",
+    "import_duplicate_frames": "Doppelte Framenummern",
+    "import_missing_frames": "Fehlende Framenummern",
     "load_ply_sequence": "PLY-Sequenz laden…"
   },
   "file_association": {

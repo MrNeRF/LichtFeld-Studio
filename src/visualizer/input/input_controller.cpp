@@ -3508,7 +3508,7 @@ namespace lfs::vis {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
                 if (lfs::io::Loader::isDatasetPath(filepath) ||
-                    lfs::training::temporal_capture_manifest_in_directory(filepath)) {
+                    gui::SequencerUIManager::datasetCaptureManifest(filepath)) {
                     if (!dataset_path) {
                         dataset_path = filepath;
                     }
@@ -3528,6 +3528,9 @@ namespace lfs::vis {
                         LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
                                  lfs::core::path_to_utf8(*slam_capture));
                         continue;
+                    } else if (paths.size() == 1) {
+                        // The loading service owns queued sequence discovery and replacement.
+                        splat_files.push_back(filepath);
                     } else {
                         skipped_files.push_back(path_str);
                         has_unrecognized_files = true;

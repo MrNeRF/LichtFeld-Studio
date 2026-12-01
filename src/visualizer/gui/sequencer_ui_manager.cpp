@@ -36,6 +36,7 @@
 #include "sequencer/reveal_render_state.hpp"
 #include "sequencer/timeline_view_math.hpp"
 #include "theme/theme.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "visualizer_impl.hpp"
 #include <unordered_set>
 
@@ -43,13 +44,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <compare>
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -61,6 +65,123 @@
 namespace lfs::vis::gui {
 
     namespace {
+
+        // Compare digit runs without converting them to bounded integers.
+        [[nodiscard]] std::strong_ordering compareNumberedFilenames(std::string_view a, std::string_view b) {
+            constexpr std::string_view digits = "0123456789";
+            while (!a.empty() && !b.empty()) {
+                if (digits.contains(a.front()) && digits.contains(b.front())) {
+                    const auto a_end = a.find_first_not_of(digits);
+                    const auto b_end = b.find_first_not_of(digits);
+                    const auto a_run = a.substr(0, a_end);
+                    const auto b_run = b.substr(0, b_end);
+                    const auto a_number = a_run.substr(std::min(a_run.find_first_not_of('0'), a_run.size()));
+                    const auto b_number = b_run.substr(std::min(b_run.find_first_not_of('0'), b_run.size()));
+                    if (a_number.size() != b_number.size())
+                        return a_number.size() <=> b_number.size();
+                    if (a_number != b_number)
+                        return a_number <=> b_number;
+                    a.remove_prefix(a_run.size());
+                    b.remove_prefix(b_run.size());
+                } else {
+                    if (a.front() != b.front())
+                        return a.substr(0, 1) <=> b.substr(0, 1);
+                    a.remove_prefix(1);
+                    b.remove_prefix(1);
+                }
+            }
+            return a.size() <=> b.size();
+        }
+
+        bool isPlyFramePath(const std::filesystem::path& path) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::ranges::transform(ext, ext.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext == ".ply";
+        }
+
+        std::vector<std::filesystem::path> listPlyFrames(const std::filesystem::path& directory, std::error_code& error) {
+            std::vector<std::filesystem::path> paths;
+            std::filesystem::directory_iterator entry(lfs::core::native_fs::traversal_path(directory), error);
+            const std::filesystem::directory_iterator end;
+            for (; !error && entry != end; entry.increment(error)) {
+                if (!isPlyFramePath(entry->path()))
+                    continue;
+                const bool regular = entry->is_regular_file(error);
+                if (error == std::errc::no_such_file_or_directory)
+                    error.clear();
+                if (!error && regular)
+                    paths.push_back(lfs::core::native_fs::entry_path(directory, entry->path()));
+            }
+            return paths;
+        }
+
+        std::optional<std::pair<std::string, std::string>> numberedPlyStem(const std::filesystem::path& path) {
+            if (!isPlyFramePath(path))
+                return std::nullopt;
+            constexpr std::string_view digits = "0123456789";
+            const auto stem = lfs::core::path_to_utf8(path.stem());
+            const size_t last = stem.find_last_of(digits);
+            if (last == std::string::npos)
+                return std::nullopt;
+            const size_t non_digit = stem.find_last_not_of(digits, last);
+            const size_t first = non_digit == std::string::npos ? 0 : non_digit + 1;
+            const auto number = std::string_view(stem).substr(first, last + 1 - first);
+            const auto significant = std::min(number.find_first_not_of('0'), number.size());
+            return std::pair{stem.substr(0, first) + '/' + stem.substr(last + 1),
+                             significant == number.size() ? std::string("0") : std::string(number.substr(significant))};
+        }
+
+        nlohmann::json readPlySequenceReference(const std::filesystem::path& directory) {
+            constexpr std::streamoff max_metadata_bytes = 1024 * 1024;
+            std::ifstream input(lfs::core::native_fs::native_path(directory / "sequence.json"),
+                                std::ios::binary | std::ios::ate);
+            if (!input)
+                return {};
+            const auto size = input.tellg();
+            if (size <= 0 || size > max_metadata_bytes)
+                return {};
+            std::string bytes(static_cast<size_t>(size), ' ');
+            input.seekg(0);
+            if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+                return {};
+            auto metadata = nlohmann::json::parse(bytes, nullptr, false);
+            if (!metadata.is_object() || !metadata.contains("frames") ||
+                !metadata["frames"].is_array() || metadata["frames"].empty())
+                return {};
+            if (metadata.contains("type")) {
+                if (metadata["type"] != "lichtfeld.splat_sequence")
+                    return {};
+            } else if (!metadata["frames"].front().is_object() ||
+                       !metadata["frames"].front().contains("ply") ||
+                       !metadata["frames"].front()["ply"].is_string()) {
+                return {};
+            }
+            return metadata;
+        }
+
+        std::optional<float> plySequenceReferenceFps(const nlohmann::json& metadata,
+                                                     const std::vector<std::filesystem::path>& frames) {
+            if (metadata.is_null() ||
+                (metadata.contains("type") && (!metadata.contains("version") || metadata["version"] != 1)) ||
+                metadata["frames"].size() != frames.size() ||
+                !metadata.contains("fps") || !metadata["fps"].is_number())
+                return std::nullopt;
+            for (size_t i = 0; i < frames.size(); ++i) {
+                const auto& entry = metadata["frames"][i];
+                const auto* filename = &entry;
+                if (!metadata.contains("type")) {
+                    if (!entry.is_object() || !entry.contains("ply"))
+                        return std::nullopt;
+                    filename = &entry["ply"];
+                }
+                if (*filename != lfs::core::path_to_utf8(frames[i].filename()))
+                    return std::nullopt;
+            }
+            const auto fps = metadata["fps"].get<float>();
+            return std::isfinite(fps) && fps >= MIN_SEQUENCE_FPS && fps <= MAX_SEQUENCE_FPS
+                       ? std::optional{fps}
+                       : std::nullopt;
+        }
 
         class RevealUndoEntry final : public op::UndoEntry {
         public:
@@ -2151,7 +2272,7 @@ namespace lfs::vis::gui {
         if (panel_->consumeLoadSequenceRequest()) {
             const auto path = gui::PickFolderDialog();
             if (!path.empty())
-                (void)loadPlySequenceFromDirectory(path);
+                (void)loadPlySequenceFromDirectory(path, 0.0f, true);
         }
 
         if (panel_->consumeDockToggleRequest()) {
@@ -2952,8 +3073,103 @@ namespace lfs::vis::gui {
         draw_list.PopClipRect();
     }
 
+    std::optional<std::filesystem::path> SequencerUIManager::datasetCaptureManifest(const std::filesystem::path& directory) {
+        auto manifest = lfs::training::temporal_capture_manifest_in_directory(directory);
+        if (manifest && !readPlySequenceReference(directory).is_null())
+            return std::nullopt;
+        return manifest;
+    }
+
+    bool SequencerUIManager::couldBeNumberedPlyDrop(const std::vector<std::filesystem::path>& paths) {
+        return std::ranges::any_of(paths, [](const auto& path) {
+            return numberedPlyStem(path).has_value();
+        });
+    }
+
+    PlyDropProbe SequencerUIManager::detectDroppedPlySequences(
+        const std::vector<std::filesystem::path>& paths) {
+        if (paths.empty())
+            return {};
+        std::error_code ec;
+        const auto& first = paths.front();
+        const bool directory = paths.size() == 1 && lfs::core::native_fs::is_directory(first, ec);
+        const auto picked_stem = paths.size() == 1 && !directory ? numberedPlyStem(first) : std::nullopt;
+        if (ec || (paths.size() == 1 && !directory && !picked_stem))
+            return {};
+
+        const auto parent_directory = [](const auto& path) {
+            return path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+        };
+        auto folder_metadata = directory ? readPlySequenceReference(first) : nlohmann::json{};
+        auto candidates = directory || picked_stem
+                              ? listPlyFrames(directory ? first : parent_directory(first), ec)
+                              : paths;
+        if (ec)
+            return {};
+        using Key = std::pair<std::filesystem::path, std::string>;
+        using Frame = std::pair<std::string, std::filesystem::path>;
+        std::map<Key, std::vector<Frame>> groups;
+        for (const auto& path : candidates) {
+            const auto stem = numberedPlyStem(path);
+            if (stem && (!picked_stem || stem->first == picked_stem->first))
+                groups[{parent_directory(path).lexically_normal(), stem->first}].emplace_back(stem->second, path);
+        }
+
+        PlyDropProbe result;
+        if (directory) {
+            std::ranges::sort(candidates);
+            result.separate = candidates;
+        } else {
+            result.separate = paths;
+        }
+        std::map<std::filesystem::path, nlohmann::json> metadata_by_directory;
+        for (auto& [key, group] : groups) {
+            std::ranges::sort(group, [](const Frame& a, const Frame& b) {
+                if (a.first.size() != b.first.size())
+                    return a.first.size() < b.first.size();
+                return a < b;
+            });
+            group.erase(std::unique(group.begin(), group.end()), group.end());
+            if (group.size() < 2 || !lfs::io::is_gaussian_splat_ply(group.front().second) ||
+                !lfs::io::is_gaussian_splat_ply(group.back().second))
+                continue;
+
+            auto& candidate = result.groups.emplace_back();
+            std::string next;
+            std::string previous;
+            for (auto& [number, path] : group) {
+                candidate.frames.push_back(std::move(path));
+                if (number == previous) {
+                    candidate.duplicate = true;
+                    continue;
+                }
+                candidate.gap |= !next.empty() && next != number;
+                previous = number;
+                next = number;
+                const auto last = next.find_last_not_of('9');
+                if (last == std::string::npos) {
+                    next = '1' + std::string(next.size(), '0');
+                } else {
+                    ++next[last];
+                    std::fill(next.begin() + last + 1, next.end(), '0');
+                }
+            }
+            if (candidate.duplicate)
+                continue;
+            if (directory) {
+                candidate.fps = plySequenceReferenceFps(folder_metadata, candidate.frames);
+            } else {
+                const auto [metadata, inserted] = metadata_by_directory.try_emplace(key.first);
+                if (inserted)
+                    metadata->second = readPlySequenceReference(key.first);
+                candidate.fps = plySequenceReferenceFps(metadata->second, candidate.frames);
+            }
+        }
+        return result;
+    }
+
     lfs::Result<void> SequencerUIManager::loadPlySequenceFromDirectory(
-        const std::filesystem::path& directory, const float fps) {
+        const std::filesystem::path& directory, const float fps, const bool numbered_order) {
         const auto fail = [](const lfs::ErrorCode code, std::string message) {
             return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
                 .code = code,
@@ -2961,55 +3177,60 @@ namespace lfs::vis::gui {
                 .user_message = std::move(message),
                 .detection = LFS_SOURCE_SITE_CURRENT()}));
         };
-        const float sequence_fps = std::clamp(fps > 0.0f ? fps : ui_state_.sequence_fps,
-                                              MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
-        auto* const scene_manager = viewer_->getSceneManager();
-        if (!scene_manager)
-            return fail(lfs::ErrorCode::Unavailable, "Scene manager unavailable");
-
         std::error_code ec;
         if (!lfs::core::native_fs::is_directory(directory, ec)) {
             LOG_ERROR("PLY sequence path is not a directory: {}", lfs::core::path_to_utf8(directory));
             return fail(lfs::ErrorCode::InvalidArgument, std::format("PLY sequence path is not a directory: {}", lfs::core::path_to_utf8(directory)));
         }
-        std::vector<std::filesystem::path> paths;
-        const auto directory_error = [&] {
-            LOG_ERROR("Failed to read PLY sequence directory {}: {}",
-                      lfs::core::path_to_utf8(directory), ec.message());
-            return fail(lfs::ErrorCode::Unavailable,
-                        std::format("Failed to read PLY sequence directory: {}", ec.message()));
-        };
-        std::filesystem::directory_iterator entry(lfs::core::native_fs::traversal_path(directory), ec);
+        auto paths = listPlyFrames(directory, ec);
         if (ec)
-            return directory_error();
-        const std::filesystem::directory_iterator end;
-        for (; entry != end; entry.increment(ec)) {
-            if (ec)
-                return directory_error();
-            auto ext = lfs::core::path_to_utf8(entry->path().extension());
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext != ".ply")
-                continue;
-            const bool regular_file = entry->is_regular_file(ec);
-            // A dangling link or an entry removed since the listing is not a frame.
-            if (ec == std::errc::no_such_file_or_directory) {
-                ec.clear();
-                continue;
-            }
-            if (ec)
-                return directory_error();
-            if (regular_file)
-                paths.push_back(lfs::core::native_fs::entry_path(directory, entry->path()));
-        }
-        if (ec)
-            return directory_error();
+            return fail(lfs::ErrorCode::Unavailable, std::format("Failed to read PLY sequence directory: {}", ec.message()));
+        return loadPlySequenceFrames(directory, std::move(paths), fps, numbered_order);
+    }
 
-        std::sort(paths.begin(), paths.end());
+    lfs::Result<void> SequencerUIManager::loadPlySequenceFrames(
+        std::filesystem::path directory, std::vector<std::filesystem::path> paths,
+        const float fps, const bool numbered_order) {
+        const auto fail = [](const lfs::ErrorCode code, std::string message) {
+            return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                .code = code,
+                .domain = lfs::ErrorDomain::Sequencer,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        auto* const scene_manager = viewer_->getSceneManager();
+        if (!scene_manager)
+            return fail(lfs::ErrorCode::Unavailable, "Scene manager unavailable");
+
+        if (numbered_order) {
+            struct FrameSortKey {
+                std::string name;
+                std::filesystem::path path;
+            };
+            std::vector<FrameSortKey> frames;
+            frames.reserve(paths.size());
+            for (auto& path : paths) {
+                auto name = lfs::core::path_to_utf8(path.filename());
+                frames.push_back({std::move(name), std::move(path)});
+            }
+            std::sort(frames.begin(), frames.end(), [](const FrameSortKey& a, const FrameSortKey& b) {
+                if (const auto order = compareNumberedFilenames(a.name, b.name); order != 0)
+                    return order < 0;
+                return a.path < b.path;
+            });
+            std::transform(frames.begin(), frames.end(), paths.begin(),
+                           [](FrameSortKey& frame) { return std::move(frame.path); });
+        } else {
+            std::sort(paths.begin(), paths.end());
+        }
         if (paths.empty()) {
             LOG_WARN("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory));
             return fail(lfs::ErrorCode::InvalidArgument, std::format("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory)));
         }
+
+        const float sequence_fps = std::clamp(
+            fps > 0.0f ? fps : plySequenceReferenceFps(readPlySequenceReference(directory), paths).value_or(ui_state_.sequence_fps),
+            MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
 
         // A PLY sequence replaces the scene. Each file gets a real scene-graph
         // child immediately; the heavy SplatData is streamed into those nodes.

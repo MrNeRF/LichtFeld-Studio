@@ -2908,6 +2908,13 @@
     "save_camera_path": "Zapisz ścieżkę kamery…",
     "clear_camera_path": "Wyczyść oś czasu kamery…",
     "clear_camera_path_hint": "Usunąć klatki kluczowe kamery i klipy animacji? Wczytana sekwencja PLY zostanie zachowana.",
+    "import_as_sequence": "Importuj jako sekwencję",
+    "import_single_splat": "Importuj jeden splat",
+    "import_separate_splats": "Importuj osobno",
+    "import_group": "Grupa sekwencji",
+    "import_group_frames": "{} (liczba klatek: {})",
+    "import_duplicate_frames": "Powtórzone numery klatek",
+    "import_missing_frames": "Brakujące numery klatek",
     "load_ply_sequence": "Wczytaj sekwencję PLY…"
   },
   "file_association": {

@@ -2908,6 +2908,13 @@
     "save_camera_path": "カメラパスを保存…",
     "clear_camera_path": "カメラタイムラインを消去…",
     "clear_camera_path_hint": "カメラのキーフレームとアニメーションクリップを消去しますか？読み込んだPLYシーケンスは保持されます。",
+    "import_as_sequence": "シーケンスとしてインポート",
+    "import_single_splat": "単一のスプラットをインポート",
+    "import_separate_splats": "個別にインポート",
+    "import_group": "シーケンスグループ",
+    "import_group_frames": "{}（{} フレーム）",
+    "import_duplicate_frames": "重複するフレーム番号",
+    "import_missing_frames": "欠けているフレーム番号",
     "load_ply_sequence": "PLYシーケンスを読み込む…"
   },
   "file_association": {

@@ -9,6 +9,8 @@
 #include "sequencer/timeline.hpp"
 #include "shaders/shader_service.hpp"
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -26,6 +28,36 @@ namespace lfs::vis {
     inline constexpr float DEFAULT_SEQUENCE_FPS = 24.0f;
     inline constexpr float MIN_SEQUENCE_FPS = 1.0f;
     inline constexpr float MAX_SEQUENCE_FPS = 240.0f;
+
+    inline std::optional<float> parsePlySequenceFps(std::string_view value) {
+        const auto first = value.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return std::nullopt;
+        value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
+        if (value.starts_with('+'))
+            value.remove_prefix(1);
+        if (value.empty())
+            return std::nullopt;
+
+        float fps = 0.0f;
+        const auto end = value.data() + value.size();
+        const auto converted = std::from_chars(value.data(), end, fps);
+        return converted.ec == std::errc{} && converted.ptr == end && std::isfinite(fps)
+                   ? std::optional{fps}
+                   : std::nullopt;
+    }
+
+    struct PlyDropCandidate {
+        std::vector<std::filesystem::path> frames;
+        std::optional<float> fps;
+        bool duplicate = false;
+        bool gap = false;
+    };
+
+    struct PlyDropProbe {
+        std::vector<PlyDropCandidate> groups;
+        std::vector<std::filesystem::path> separate;
+    };
 
     struct PlySequenceFrame {
         std::filesystem::path path;

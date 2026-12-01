@@ -2908,6 +2908,13 @@
     "save_camera_path": "Enregistrer le parcours caméra…",
     "clear_camera_path": "Effacer la timeline caméra…",
     "clear_camera_path_hint": "Effacer les images clés caméra et les clips d’animation ? La séquence PLY chargée est conservée.",
+    "import_as_sequence": "Importer comme séquence",
+    "import_single_splat": "Importer un splat",
+    "import_separate_splats": "Importer séparément",
+    "import_group": "Groupe de séquence",
+    "import_group_frames": "{} ({} images)",
+    "import_duplicate_frames": "Numéros d’image en double",
+    "import_missing_frames": "Numéros d’image manquants",
     "load_ply_sequence": "Charger une séquence PLY…"
   },
   "file_association": {

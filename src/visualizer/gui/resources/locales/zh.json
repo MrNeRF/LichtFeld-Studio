@@ -2908,6 +2908,13 @@
     "save_camera_path": "保存相机路径…",
     "clear_camera_path": "清空相机时间轴…",
     "clear_camera_path_hint": "清空相机关键帧和动画片段？已加载的 PLY 序列将保留。",
+    "import_as_sequence": "导入为序列",
+    "import_single_splat": "导入单个高斯模型",
+    "import_separate_splats": "分别导入",
+    "import_group": "序列分组",
+    "import_group_frames": "{}（{} 帧）",
+    "import_duplicate_frames": "帧编号重复",
+    "import_missing_frames": "帧编号缺失",
     "load_ply_sequence": "加载 PLY 序列…"
   },
   "file_association": {
