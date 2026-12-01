@@ -17,6 +17,7 @@
 #include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/shareable_allocation_limit.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
@@ -461,6 +462,7 @@ namespace lfs::training {
             install.parent_id = context.parent_id;
             install.point_cloud_node_id = context.point_cloud_node_id;
             install.node_transform = context.node_transform;
+            install.roi_identity = context.roi_identity;
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
@@ -1182,13 +1184,14 @@ namespace lfs::training {
                        : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
                              scene.getWorldTransform(volume.id);
         };
-        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(context.point_cloud_node_id));
+        if (const auto* polygon_node = scene.getNodeById(scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON));
             polygon_node && polygon_node->crop_polygon) {
+            context.roi_identity = PreservedRoiIdentity{polygon_node->uuid, polygon_node->name, polygon_node->visible, polygon_node->locked};
             context.preserved_crop_polygon = *polygon_node->crop_polygon;
             context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
         }
 
-        const lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(context.point_cloud_node_id);
+        const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return context;
         }
@@ -1196,6 +1199,7 @@ namespace lfs::training {
         if (!cropbox_node || !cropbox_node->cropbox) {
             return context;
         }
+        context.roi_identity = PreservedRoiIdentity{cropbox_node->uuid, cropbox_node->name, cropbox_node->visible, cropbox_node->locked};
         context.preserved_cropbox_data = *cropbox_node->cropbox;
         context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
         context.has_preserved_cropbox = true;
@@ -1389,6 +1393,26 @@ namespace lfs::training {
             scene.setNodeTransform(model_id, install.node_transform);
         }
         scene.setTrainingModelNode(model_id);
+        if (install.roi_identity && (install.has_preserved_cropbox || install.preserved_crop_polygon)) {
+            lfs::core::Scene::RestoreNodeDesc desc;
+            desc.uuid = install.roi_identity->uuid;
+            desc.name = install.roi_identity->name;
+            desc.parent = model_id;
+            desc.visible = install.roi_identity->visible;
+            desc.locked = install.roi_identity->locked;
+            if (install.has_preserved_cropbox) {
+                desc.type = lfs::core::NodeType::CROPBOX;
+                desc.local_transform = install.preserved_cropbox_transform;
+                desc.cropbox = std::make_unique<lfs::core::CropBoxData>(install.preserved_cropbox_data);
+            } else {
+                desc.type = lfs::core::NodeType::CROP_POLYGON;
+                desc.local_transform = install.preserved_crop_polygon_transform;
+                desc.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*install.preserved_crop_polygon);
+            }
+            if (scene.restoreNodeWithUuid(std::move(desc)) == lfs::core::NULL_NODE)
+                return std::unexpected("Failed to preserve the training ROI in the scene");
+            return {};
+        }
         if (install.has_preserved_cropbox) {
             const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
             if (model_cropbox_id != lfs::core::NULL_NODE) {
@@ -1418,7 +1442,7 @@ namespace lfs::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(model->id);
+        lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             cropbox_id = scene.addCropBox("Model_cropbox", model->id);
         }
@@ -1694,14 +1718,16 @@ namespace lfs::training {
         // A metadata save can change PRMS after the last CKPT was captured.
         // Explicit command-line overrides still take precedence on resume.
         auto resumed_params = trainer->getParams();
+        // Retain the effective folder used to hydrate cameras and load sidecar masks.
+        resumed_params.dataset.images = params.dataset.images;
         if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
             auto retention = document.parameters().checkpoint_retention(
                 resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);
             if (!retention)
                 return std::unexpected(lfs::format_for_developer(retention.error()));
             resumed_params.optimization.keep_all_checkpoints = *retention;
-            trainer->setParams(resumed_params);
         }
+        trainer->setParams(resumed_params);
         const int restored_iteration = **restored;
         if (restored_iteration != expected_iteration ||
             trainer->get_current_iteration() !=
@@ -1827,11 +1853,9 @@ namespace lfs::training {
         return std::optional<lfs::core::SplatData>{std::move(kept)};
     }
 
-    lfs::Status export_final_splats(const Trainer& trainer,
-                                    const lfs::core::param::TrainingParameters& params) {
-        if (params.export_formats.empty()) {
-            return {};
-        }
+    lfs::Status with_final_export_model(const Trainer& trainer,
+                                        const lfs::core::param::TrainingParameters& params,
+                                        const std::function<lfs::Status(const lfs::core::SplatData&)>& use) {
         const auto& trained = trainer.get_strategy().get_model();
         std::optional<lfs::core::SplatData> without_frozen;
         if (params.exclude_frozen_add_splats_from_export ||
@@ -1860,7 +1884,12 @@ namespace lfs::training {
             if (cropped)
                 LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
         }
-        const auto& model = cropped ? *cropped : unfrozen;
+        return use(cropped ? *cropped : unfrozen);
+    }
+
+    static lfs::Status write_final_splats(const Trainer& trainer,
+                                          const lfs::core::param::TrainingParameters& params,
+                                          const lfs::core::SplatData& model) {
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())
@@ -1890,6 +1919,31 @@ namespace lfs::training {
                 failed += failed.empty() ? file : ", " + file;
             }
         }
+        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (const auto skybox = trainer.skybox_snapshot();
+                skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
+                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model)) {
+                    const std::string bg_stem = params.dataset.output_name.empty()
+                                                    ? std::format("background_{}", trainer.get_current_iteration())
+                                                    : params.dataset.output_stem() + "_background";
+                    for (const auto format : params.export_formats) {
+                        const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
+                        const std::string bg_file = lfs::core::path_to_utf8(bg_path);
+                        try {
+                            if (const auto result = save_final_splat(*shell, bg_path, format, stamp, params); !result) {
+                                LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, result.error().message);
+                                failed += failed.empty() ? bg_file : ", " + bg_file;
+                                continue;
+                            }
+                            LOG_INFO("Exported skybox background: {}", bg_file);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, e.what());
+                            failed += failed.empty() ? bg_file : ", " + bg_file;
+                        }
+                    }
+                }
+            }
+        }
         if (failed.empty()) {
             return {};
         }
@@ -1900,6 +1954,16 @@ namespace lfs::training {
             .detail = std::format("Final export failed for {}", failed),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
+    }
+
+    lfs::Status export_final_splats(const Trainer& trainer,
+                                    const lfs::core::param::TrainingParameters& params) {
+        if (params.export_formats.empty()) {
+            return {};
+        }
+        return with_final_export_model(trainer, params, [&](const lfs::core::SplatData& model) {
+            return write_final_splats(trainer, params, model);
+        });
     }
 
 } // namespace lfs::training

@@ -1,7 +1,57 @@
+/* Shared border roles and shape scale. */
+
+body {
+    border-radius: 5dp;
+}
+
+.scene-tab {
+    border-top-left-radius: 4dp;
+    border-top-right-radius: 4dp;
+}
+
+.tree-row {
+    border-left-color: transparent;
+}
+
+.tree-drag-ghost {
+    border-radius: 4dp;
+}
+
+.tree-drag-ghost.invalid {
+    border-color: @{error};
+    color: @{alpha(error,0.86)};
+}
+
+.tree-insert-line {
+    border-radius: 1dp;
+}
+
+.tree-insert-line-dot {
+    border-radius: 3dp;
+    background-color: @{primary};
+}
+
+.tree-row.keyboard-cursor {
+    border-left-color: @{warning};
+}
+
+.tree-checkbox {
+    border-radius: 5dp;
+}
+
+.tree-checkbox:hover {
+    border-color: @{primary};
+}
+
+.training-mixed-mark {
+    border-radius: 1dp;
+}
+
 /* Scene tree theme overrides. */
 
 body {
-    border-color: @{right_panel.border};
+    color: @{text};
+    border-color: @{border};
 }
 
 #search-container {
@@ -42,7 +92,7 @@ body {
 
 .tree-row.selected:hover {
     background-color: @{panel.row_selected_hover};
-    border-left-color: @{primary_dim};
+    border-left-color: @{primary};
 }
 
 .tree-row.drop-target {
@@ -50,10 +100,18 @@ body {
     background-color: @{panel.row_hover};
 }
 
+.tree-row.just-moved {
+    background-color: @{alpha(primary,0.35)};
+}
+
 .tree-drag-ghost {
     background-color: @{surface};
     border-color: @{primary};
     color: @{text};
+}
+
+.tree-drag-ghost-badge {
+    color: @{primary};
 }
 
 .tree-insert-line {
@@ -75,6 +133,10 @@ body {
     image-color: @{text};
 }
 
+.row-icon.type-icon {
+    image-color: @{text_dim};
+}
+
 .row-icon.type-icon.splat        { image-color: @{alpha(info,0.90)}; }
 .row-icon.type-icon.group        { image-color: @{alpha(text_dim,0.80)}; }
 .row-icon.type-icon.ply_sequence { image-color: @{alpha(info,0.86)}; }
@@ -86,6 +148,26 @@ body {
 .row-icon.type-icon.ellipsoid    { image-color: @{alpha(info,0.90)}; }
 .row-icon.type-icon.pointcloud   { image-color: @{alpha(secondary,0.80)}; }
 .row-icon.type-icon.mesh         { image-color: @{alpha(success,0.90)}; }
+
+.row-icon.mask-icon {
+    image-color: @{alpha(success,0.78)};
+}
+
+.row-icon.icon-vis-on {
+    image-color: @{alpha(success,0.85)};
+}
+
+.row-icon.icon-vis-on:hover {
+    image-color: @{success};
+}
+
+.row-icon.icon-vis-off {
+    image-color: @{alpha(error,0.70)};
+}
+
+.row-icon.icon-vis-off:hover {
+    image-color: @{alpha(error,0.86)};
+}
 
 .row-icon.trash-icon {
     image-color: @{alpha(error,0.82)};
@@ -128,6 +210,14 @@ body {
     image-color: @{alpha(text_dim,0.55)};
 }
 
+.node-icon.keyframe_group {
+    color: @{alpha(warning,0.80)};
+}
+
+.node-icon.keyframe {
+    color: @{alpha(warning,0.90)};
+}
+
 .rename-input {
     color: @{text};
     background-color: @{surface};
@@ -137,7 +227,7 @@ body {
 .scene-tab {
     color: @{text};
     background-color: @{panel.tab_active_bg};
-    border-color: @{panel.tab_active_border};
+    border-color: @{primary};
     border-bottom-color: @{primary};
 }
 
@@ -188,12 +278,12 @@ body {
 .scene-chip--accent {
     color: @{text};
     background-color: @{panel.chip_accent_bg};
-    border-color: @{panel.chip_accent_border};
+    border-color: @{primary};
 }
 
 .tree-checkbox {
     color: @{text};
-    border-color: @{alpha(text_dim,0.75)};
+    border-color: @{border};
     background-color: @{alpha(surface_bright,0.85)};
 }
 

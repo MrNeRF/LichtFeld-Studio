@@ -134,9 +134,6 @@ def _poll_can_scale_distance(_context) -> bool:
 
 
 def _poll_can_cropbox(context) -> bool:
-    # Scene groups do not own crop effects yet, including mixed selections.
-    if "GROUP" in _selected_node_types():
-        return False
     if not _poll_has_scene(context):
         return False
     if _selection_is_crop_volume():
@@ -144,6 +141,14 @@ def _poll_can_cropbox(context) -> bool:
     if _poll_can_transform(context):
         return True
     return _selection_has_cropbox_target()
+
+
+def _poll_can_second_crop(context) -> bool:
+    try:
+        import lichtfeld as lf
+        return lf.ui.is_point_cloud_forced() and _poll_can_cropbox(context)
+    except Exception:
+        return False
 
 
 BUILTIN_TOOLS: tuple[ToolDef, ...] = (
@@ -245,6 +250,17 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         poll=_poll_can_mirror,
     ),
     ToolDef(
+        id="builtin.roi",
+        label="ROI",
+        label_key="tool_defs.roi",
+        icon="roi",
+        group="utility",
+        order=70,
+        description="Training region of interest",
+        gizmo="translate",
+        poll=_poll_can_second_crop,
+    ),
+    ToolDef(
         id="builtin.cropbox",
         label="Crop",
         label_key="tool_defs.crop",
@@ -254,6 +270,17 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         description="Crop objects",
         gizmo="translate",
         poll=_poll_can_cropbox,
+    ),
+    ToolDef(
+        id="builtin.crop",
+        label="Crop",
+        label_key="tool_defs.crop",
+        icon="cropbox",
+        group="utility",
+        order=71,
+        description="Crop objects",
+        gizmo="translate",
+        poll=_poll_can_second_crop,
     ),
     ToolDef(
         id="builtin.align",

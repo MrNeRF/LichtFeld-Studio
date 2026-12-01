@@ -5,6 +5,7 @@
 
 #include "project/session_state.hpp"
 #include "core/native_fs.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
@@ -28,6 +29,7 @@
 #include "io/video/video_export_options.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "rendering/viewport_request_builder.hpp"
 #include "sequencer/sequencer_controller.hpp"
 #include "shaders/shader_api.hpp"
 #include "tools/selection_tool.hpp"
@@ -326,7 +328,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> required_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -345,7 +347,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> optional_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -373,7 +375,7 @@ namespace lfs::vis::project {
         }
 
         template <typename Owner>
-        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::*member) {
+        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::* member) {
             return {.name = name,
                     .write = [member](const Owner& source) { return vec3_json(source.*member); },
                     .read = [member](const Json& json, Owner& destination, const std::string_view prefix, const std::string_view field) {
@@ -387,7 +389,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> vec3_field(
             const std::string_view name,
-            glm::vec3 Owner::*member) {
+            glm::vec3 Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return vec3_json(source.*member); },
@@ -411,7 +413,7 @@ namespace lfs::vis::project {
                   typename AfterAssign = std::nullptr_t>
         JsonField<Owner> enum_field(
             const std::string_view name,
-            Enum Owner::*member,
+            Enum Owner::* member,
             const int minimum,
             const int maximum,
             AfterAssign after_assign = nullptr) {
@@ -499,7 +501,7 @@ namespace lfs::vis::project {
         template <typename Owner, std::size_t Size>
         JsonField<Owner> array_field(
             const std::string_view name,
-            std::array<float, Size> Owner::*member) {
+            std::array<float, Size> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -535,7 +537,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> nullable_positive_float_field(
             const std::string_view name,
-            std::optional<float> Owner::*member) {
+            std::optional<float> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -681,7 +683,7 @@ namespace lfs::vis::project {
                     }),
                 vec3_field("background_color", &RenderSettings::background_color),
                 enum_field("environment_mode", &RenderSettings::environment_mode,
-                           0, 1),
+                           0, 2),
                 custom_field<RenderSettings>(
                     "environment_reference_uuid",
                     [](const RenderSettings&) { return Json(nullptr); },
@@ -969,6 +971,16 @@ namespace lfs::vis::project {
             lfs::rendering::isGutBackend(
                 settings.raster_backend);
         return settings;
+    }
+
+    bool isProjectEnvironmentModeExplicit(
+        const SessionJson& render_settings_json,
+        const EnvironmentBackgroundMode mode) {
+        if (const auto explicit_flag =
+                scalar<bool>(render_settings_json, "environment_mode_explicit")) {
+            return *explicit_flag;
+        }
+        return mode != EnvironmentBackgroundMode::SolidColor;
     }
 
     PanelCameraProjectState
@@ -1726,6 +1738,7 @@ namespace lfs::vis::project {
                     optional_field("left_dock_width", &gui::PanelLayoutProjectState::left_dock_width),
                     optional_field("left_dock_collapsed", &gui::PanelLayoutProjectState::left_dock_collapsed),
                     optional_field("right_dock_collapsed", &gui::PanelLayoutProjectState::right_dock_collapsed),
+                    optional_field("bottom_dock_collapsed", &gui::PanelLayoutProjectState::bottom_dock_collapsed),
                     optional_field("sequencer_visible", &gui::PanelLayoutProjectState::show_sequencer),
                     optional_field("bottom_dock_active_tab", &gui::PanelLayoutProjectState::bottom_dock_active_tab_id),
                     optional_field("tab_scroll_offset", &gui::PanelLayoutProjectState::tab_scroll_offset),
@@ -1737,7 +1750,7 @@ namespace lfs::vis::project {
             using Panel = gui::PanelProjectState;
             const auto nullable_float = [](
                                             const std::string_view name,
-                                            float Panel::*member) {
+                                            float Panel::* member) {
                 return custom_field<Panel>(
                     name,
                     [member](const Panel& panel) {
@@ -2052,7 +2065,7 @@ namespace lfs::vis::project {
                 {"VIEW", "render_settings.camera_metrics_mode", integers({0, 1, 2}), static_cast<int>(Metrics::Off)},
                 {"VIEW", "render_settings.transparency_mode", integers({0, 1, 2}), 0},
                 {"VIEW", "render_settings.ppisp_mode", integers({0, 1}), static_cast<int>(PPISP::AUTO)},
-                {"VIEW", "render_settings.environment_mode", integers({0, 1}), static_cast<int>(Environment::SolidColor)},
+                {"VIEW", "render_settings.environment_mode", integers({0, 1, 2}), static_cast<int>(Environment::SolidColor)},
                 {"VIEW", "render_settings.split_view_mode", integers({0, 1, 2, 3}), static_cast<int>(SplitViewMode::Disabled)},
                 {"VIEW", "render_settings.gt_comparison_mode", integers({0, 1, 2, 3}), static_cast<int>(Comparison::RGB)},
                 {"VIEW", "render_settings.depth_visualization_mode", integers({0, 1}), static_cast<int>(Depth::Palette)},
@@ -2063,7 +2076,7 @@ namespace lfs::vis::project {
                 {"VIEW", "tools.active_tool_id", string_parser([](const std::string_view value) {
                      static constexpr std::array builtins{
                          "builtin.select", "builtin.translate", "builtin.rotate",
-                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox"};
+                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox", "builtin.crop", "builtin.roi"};
                      const auto tools = UnifiedToolRegistry::instance().getAllTools();
                      return std::ranges::find(builtins, value) != builtins.end() ||
                             std::ranges::any_of(tools, [&](const auto* tool) {
@@ -2698,8 +2711,25 @@ namespace lfs::vis::project {
             }
         }
 
-        const auto settings =
-            rendering_manager->getSettings();
+        auto settings = rendering_manager->getSettings();
+        const auto alignment = op::ModelAlignmentOperator::savedViewSession();
+        if (alignment) {
+            settings.split_view_mode = alignment->previous_mode;
+            settings.split_position = alignment->previous_position;
+            settings.split_view_offset = alignment->previous_offset;
+            settings.split_view_left_node_id = alignment->previous_left_node_id;
+            settings.split_view_right_node_id = alignment->previous_right_node_id;
+        }
+        const auto split_node_uuid_json = [&](const std::optional<int32_t> id) -> Json {
+            if (!id || *id == core::NULL_NODE) {
+                return Json(nullptr);
+            }
+            const auto* const node = viewer.getScene().getNodeById(*id);
+            if (!node || node->uuid.is_nil() || omit_filter.omits(node->uuid)) {
+                return Json(nullptr);
+            }
+            return Json(node->uuid.to_string());
+        };
         Json bookmarks_json = Json::array();
         for (const auto& bookmark : bookmarks) {
             auto item =
@@ -2714,11 +2744,10 @@ namespace lfs::vis::project {
 
         const auto primary =
             capturePanelCameraProjectState(
-                viewer.getViewport(), settings.ortho_scale);
+                alignment ? alignment->previous_primary : viewer.getViewport(), settings.ortho_scale);
         const auto secondary =
             capturePanelCameraProjectState(
-                rendering_manager
-                    ->projectSecondaryViewport(),
+                alignment ? alignment->previous_secondary : rendering_manager->projectSecondaryViewport(),
                 settings.ortho_scale);
         const auto& tool_registry =
             UnifiedToolRegistry::instance();
@@ -2730,6 +2759,8 @@ namespace lfs::vis::project {
             gui_manager->getSequencerUIState();
         auto project_render_settings =
             renderSettingsToProjectJson(settings);
+        project_render_settings["environment_mode_explicit"] =
+            rendering_manager->isEnvironmentModeExplicit();
         if (!settings.environment_map_path.empty() &&
             !is_builtin_environment(settings.environment_map_path)) {
             std::optional<lfs::core::Uuid>
@@ -2824,6 +2855,8 @@ namespace lfs::vis::project {
                               SplitViewPanelId::
                                   Right),
                   })},
+                 {"left_node_uuid", split_node_uuid_json(settings.split_view_left_node_id)},
+                 {"right_node_uuid", split_node_uuid_json(settings.split_view_right_node_id)},
              }},
             {"camera_bookmarks",
              std::move(bookmarks_json)},
@@ -3371,6 +3404,7 @@ namespace lfs::vis::project {
             // Older projects have no collapse flags: start their docks expanded.
             layout.left_dock_collapsed = false;
             layout.right_dock_collapsed = false;
+            layout.bottom_dock_collapsed = false;
             (void)read_fields(
                 fixed,
                 layout,
@@ -3785,25 +3819,56 @@ namespace lfs::vis::project {
                 restored->split_view_mode;
             const auto saved_split_offset =
                 restored->split_view_offset;
+            const auto resolve_split_node_uuid = [&](const char* key) -> std::optional<int32_t> {
+                const auto split = find_required_object(root, "split");
+                if (split == root.end()) {
+                    return std::nullopt;
+                }
+                const auto uuid_str = scalar<std::string>(*split, key);
+                if (!uuid_str || uuid_str->empty()) {
+                    return std::nullopt;
+                }
+                const auto uuid = lfs::core::Uuid::from_string(*uuid_str);
+                if (!uuid || uuid->is_nil()) {
+                    return std::nullopt;
+                }
+                const auto id = viewer.getScene().getNodeIdByUuid(*uuid);
+                if (id == core::NULL_NODE) {
+                    return std::nullopt;
+                }
+                const auto* const node = viewer.getScene().getNodeById(id);
+                if (!node || !isNodeComparable(viewer.getScene(), *node)) {
+                    return std::nullopt;
+                }
+                return id;
+            };
+            const auto restored_left_node_id = resolve_split_node_uuid("left_node_uuid");
+            auto restored_right_node_id = resolve_split_node_uuid("right_node_uuid");
+            if (restored_left_node_id && restored_right_node_id &&
+                *restored_left_node_id == *restored_right_node_id) {
+                restored_right_node_id.reset();
+            }
+            restored->split_view_left_node_id = restored_left_node_id;
+            restored->split_view_right_node_id = restored_right_node_id;
             restored->split_view_mode =
                 rendering->getSettings()
                     .split_view_mode;
             restored->gut =
                 lfs::rendering::isGutBackend(
                     restored->raster_backend);
-            rendering->restoreSettingsFromProject(*restored);
+            const bool explicit_environment_mode =
+                isProjectEnvironmentModeExplicit(*settings_json, restored->environment_mode);
+            rendering->restoreSettingsFromProject(*restored, explicit_environment_mode);
 
             // The service transition creates/copies secondary panel state;
             // saved cameras therefore apply only after this call.
             rendering->restoreSplitViewMode(
                 desired_split,
-                viewer.getViewport());
-            auto split_settings =
-                rendering->getSettings();
-            split_settings.split_view_offset =
-                saved_split_offset;
-            rendering->updateSettings(
-                split_settings);
+                viewer.getViewport(),
+                std::nullopt,
+                saved_split_offset,
+                restored_left_node_id,
+                restored_right_node_id);
             if (auto* selection_tool =
                     viewer.getSelectionTool()) {
                 selection_tool
@@ -4021,7 +4086,7 @@ namespace lfs::vis::project {
                                     "active_tool_id")
                     .value_or(std::string{});
 
-            if (active_tool == "builtin.cropbox") {
+            if (active_tool == "builtin.cropbox" || active_tool == "builtin.crop" || active_tool == "builtin.roi") {
                 const auto operation =
                     scalar<std::string>(*tools,
                                         "crop_operation")
@@ -4029,10 +4094,8 @@ namespace lfs::vis::project {
                 const auto gizmo_type =
                     operation == "rotate" ? "rotate" : operation == "scale" ? "scale"
                                                                             : "translate";
-                editor.setActiveOperator(
-                    "builtin.cropbox", gizmo_type);
-                registry.setActiveTool(
-                    "builtin.cropbox");
+                editor.setActiveOperator(active_tool, gizmo_type);
+                registry.setActiveTool(active_tool);
                 gui_manager->gizmo()
                     .setCropToolShape(
                         scalar<std::string>(

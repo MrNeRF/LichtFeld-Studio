@@ -10,6 +10,7 @@
 #include "core/path_utils.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "internal/resource_paths.hpp"
+#include "rendering/environment_math.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_context.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -56,9 +58,16 @@ namespace lfs::vis {
             float cam_to_world[16];
             float intrinsics[4];
             float viewport_exposure[4]; // size.xy, exposure, rotation_radians
-            float flags[4];             // x = is_equirectangular_view
+            float flags[4];             // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
+            float rect_origin_size[4];  // framebuffer rect offset.xy, extent.xy (top-origin)
         };
-        static_assert(sizeof(EnvPush) == 112);
+        static_assert(sizeof(EnvPush) == 128);
+
+        struct SkyboxShUbo {
+            float coeffs[lfs::core::kSkyboxShMaxCoeffs][4];
+            std::int32_t meta[4]; // x = degree (0..3)
+        };
+        static_assert(sizeof(SkyboxShUbo) == 272);
 
         // Pack a float into a 16-bit half-float (IEEE 754 binary16). Avoids dragging in
         // an extra header dep.
@@ -97,11 +106,20 @@ namespace lfs::vis {
         struct FrameDescriptor {
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkImageView bound_view = VK_NULL_HANDLE;
+            VkBuffer skybox_ubo = VK_NULL_HANDLE;
+            VmaAllocation skybox_ubo_alloc = VK_NULL_HANDLE;
+            bool skybox_ready = false;
+            bool skybox_uploaded = false;
+            lfs::core::SkyboxSHSnapshot uploaded_skybox{};
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkCommandPool transfer_pool = VK_NULL_HANDLE;
+
+        VkImage dummy_image = VK_NULL_HANDLE;
+        VmaAllocation dummy_image_alloc = VK_NULL_HANDLE;
+        VkImageView dummy_image_view = VK_NULL_HANDLE;
 
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation image_alloc = VK_NULL_HANDLE;
@@ -109,6 +127,7 @@ namespace lfs::vis {
         std::string image_vram_label;
         std::filesystem::path loaded_path;
         bool load_failed_for_path = false;
+        bool loaded_from_skybox = false;
 
         ~Impl() { destroy(); }
 
@@ -150,11 +169,28 @@ namespace lfs::vis {
                                         transfer_pool,
                                         "environment.transfer.pool");
 
-            return createSampler() && createDescriptors() && createPipeline(color_format, depth_format);
+            return createSampler() && createDummyImage() && createDescriptors() &&
+                   createPipeline(color_format, depth_format);
         }
 
         void destroy() {
             destroyImage();
+            if (dummy_image_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(device, dummy_image_view, nullptr);
+                dummy_image_view = VK_NULL_HANDLE;
+            }
+            if (dummy_image != VK_NULL_HANDLE) {
+                vmaDestroyImage(allocator, dummy_image, dummy_image_alloc);
+                dummy_image = VK_NULL_HANDLE;
+                dummy_image_alloc = VK_NULL_HANDLE;
+            }
+            for (auto& descriptor : frame_descriptors) {
+                if (descriptor.skybox_ubo != VK_NULL_HANDLE) {
+                    vmaDestroyBuffer(allocator, descriptor.skybox_ubo, descriptor.skybox_ubo_alloc);
+                    descriptor.skybox_ubo = VK_NULL_HANDLE;
+                    descriptor.skybox_ubo_alloc = VK_NULL_HANDLE;
+                }
+            }
             if (pipeline != VK_NULL_HANDLE) {
                 vkDestroyPipeline(device, pipeline, nullptr);
                 pipeline = VK_NULL_HANDLE;
@@ -203,7 +239,9 @@ namespace lfs::vis {
             image_vram_label.clear();
             loaded_path.clear();
             for (auto& descriptor : frame_descriptors) {
-                descriptor.bound_view = VK_NULL_HANDLE;
+                if (descriptor.bound_view != dummy_image_view) {
+                    descriptor.bound_view = VK_NULL_HANDLE;
+                }
             }
         }
 
@@ -250,49 +288,113 @@ namespace lfs::vis {
             return true;
         }
 
+        bool createDummyImage() {
+            VkImageCreateInfo img{};
+            img.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            img.imageType = VK_IMAGE_TYPE_2D;
+            img.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            img.extent = {1, 1, 1};
+            img.mipLevels = 1;
+            img.arrayLayers = 1;
+            img.samples = VK_SAMPLE_COUNT_1_BIT;
+            img.tiling = VK_IMAGE_TILING_OPTIMAL;
+            img.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            img.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            img.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VmaAllocationCreateInfo ai{};
+            ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            if (!vk_try_bool(
+                    vmaCreateImage(allocator, &img, &ai, &dummy_image, &dummy_image_alloc, nullptr),
+                    "vmaCreateImage(allocator, &img, &ai, &dummy_image, &dummy_image_alloc, nullptr)",
+                    "Environment dummy 1x1 image allocation failed",
+                    std::source_location::current())) {
+                return false;
+            }
+            VkCommandBuffer cb = beginCmds();
+            if (cb == VK_NULL_HANDLE) {
+                return false;
+            }
+            cmdImageBarrier2(cb, dummy_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkClearColorValue clear_val{};
+            VkImageSubresourceRange range{};
+            range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            range.levelCount = 1;
+            range.layerCount = 1;
+            vkCmdClearColorImage(cb, dummy_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_val, 1, &range);
+            cmdImageBarrier2(cb, dummy_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            if (!endCmds(cb)) {
+                return false;
+            }
+            VkImageViewCreateInfo iv{};
+            iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            iv.image = dummy_image;
+            iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            iv.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            iv.subresourceRange.levelCount = 1;
+            iv.subresourceRange.layerCount = 1;
+            const VkResult vr = vkCreateImageView(device, &iv, nullptr, &dummy_image_view);
+            if (vr != VK_SUCCESS) {
+                return reportVkFailure("vkCreateImageView(dummy_image)", vr, "Environment dummy view creation failed");
+            }
+            context->setDebugObjectName(VK_OBJECT_TYPE_IMAGE, dummy_image, "environment.dummy.image");
+            context->setDebugObjectName(VK_OBJECT_TYPE_IMAGE_VIEW, dummy_image_view, "environment.dummy.view");
+            return true;
+        }
+
         bool createDescriptors() {
-            VkDescriptorSetLayoutBinding b{};
-            b.binding = 0;
-            b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            b.descriptorCount = 1;
-            b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+            bindings[0].binding = 0;
+            bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[0].descriptorCount = 1;
+            bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            bindings[1].binding = 1;
+            bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            bindings[1].descriptorCount = 1;
+            bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             VkDescriptorSetLayoutCreateInfo li{};
             li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            li.bindingCount = 1;
-            li.pBindings = &b;
+            li.bindingCount = static_cast<std::uint32_t>(bindings.size());
+            li.pBindings = bindings.data();
             if (!vk_try_bool(
                     vkCreateDescriptorSetLayout(device, &li, nullptr, &desc_layout),
                     "vkCreateDescriptorSetLayout(device, &li, nullptr, &desc_layout)",
                     lfs::rendering::formatVulkanDiagnostic(
-                        "Environment descriptor-set layout creation failed (device={:#x}, binding_count={}, descriptor_type={})",
+                        "Environment descriptor-set layout creation failed (device={:#x}, binding_count={})",
                         vkHandleValue(device),
-                        li.bindingCount,
-                        static_cast<int>(b.descriptorType)),
+                        li.bindingCount),
                     std::source_location::current())) {
                 return false;
             }
             context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
                                         desc_layout,
                                         "environment.descriptor.layout");
-            VkDescriptorPoolSize ps{};
-            ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             const std::uint32_t frame_count = static_cast<std::uint32_t>(
                 std::max<std::size_t>(1, context->framesInFlight()));
-            ps.descriptorCount = frame_count;
+            std::array<VkDescriptorPoolSize, 2> pool_sizes{};
+            pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            pool_sizes[0].descriptorCount = frame_count;
+            pool_sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            pool_sizes[1].descriptorCount = frame_count;
             VkDescriptorPoolCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
             pci.maxSets = frame_count;
-            pci.poolSizeCount = 1;
-            pci.pPoolSizes = &ps;
+            pci.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
+            pci.pPoolSizes = pool_sizes.data();
             if (!vk_try_bool(
                     vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool),
                     "vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool)",
                     lfs::rendering::formatVulkanDiagnostic(
-                        "Environment descriptor-pool creation failed (device={:#x}, frame_count={}, max_sets={}, descriptor_count={})",
+                        "Environment descriptor-pool creation failed (device={:#x}, frame_count={}, max_sets={})",
                         vkHandleValue(device),
                         frame_count,
-                        pci.maxSets,
-                        ps.descriptorCount),
+                        pci.maxSets),
                     std::source_location::current())) {
                 return false;
             }
@@ -320,11 +422,54 @@ namespace lfs::vis {
             }
             frame_descriptors.resize(frame_count);
             for (std::size_t i = 0; i < sets.size(); ++i) {
-                frame_descriptors[i].set = sets[i];
+                auto& fd = frame_descriptors[i];
+                fd.set = sets[i];
                 context->setDebugObjectNamef(VK_OBJECT_TYPE_DESCRIPTOR_SET,
                                              sets[i],
                                              "environment.descriptor[{}]",
                                              i);
+                VkBufferCreateInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                bi.size = sizeof(SkyboxShUbo);
+                bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                VmaAllocationCreateInfo ubo_ai{};
+                ubo_ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+                ubo_ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+                if (!vk_try_bool(
+                        vmaCreateBuffer(allocator, &bi, &ubo_ai, &fd.skybox_ubo, &fd.skybox_ubo_alloc, nullptr),
+                        "vmaCreateBuffer(skybox_ubo)",
+                        "Environment skybox SH uniform-buffer allocation failed",
+                        std::source_location::current())) {
+                    return false;
+                }
+                context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
+                                             fd.skybox_ubo,
+                                             "environment.skybox_sh_ubo[{}]",
+                                             i);
+                VkDescriptorBufferInfo buf_info{};
+                buf_info.buffer = fd.skybox_ubo;
+                buf_info.offset = 0;
+                buf_info.range = sizeof(SkyboxShUbo);
+                VkDescriptorImageInfo img_info{};
+                img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                img_info.imageView = dummy_image_view;
+                img_info.sampler = sampler;
+                std::array<VkWriteDescriptorSet, 2> writes{};
+                writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[0].dstSet = fd.set;
+                writes[0].dstBinding = 0;
+                writes[0].descriptorCount = 1;
+                writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[0].pImageInfo = &img_info;
+                writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[1].dstSet = fd.set;
+                writes[1].dstBinding = 1;
+                writes[1].descriptorCount = 1;
+                writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                writes[1].pBufferInfo = &buf_info;
+                vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                fd.bound_view = dummy_image_view;
             }
             return true;
         }
@@ -353,13 +498,13 @@ namespace lfs::vis {
             return frame_descriptors[frame_slot];
         }
 
-        void rebindDescriptor(FrameDescriptor& descriptor) const {
-            if (image_view == VK_NULL_HANDLE || descriptor.bound_view == image_view) {
+        void rebindImageView(FrameDescriptor& descriptor, const VkImageView target_view) const {
+            if (target_view == VK_NULL_HANDLE || descriptor.bound_view == target_view) {
                 return;
             }
             VkDescriptorImageInfo image_info{};
             image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            image_info.imageView = image_view;
+            image_info.imageView = target_view;
             image_info.sampler = sampler;
             VkWriteDescriptorSet write{};
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -369,7 +514,47 @@ namespace lfs::vis {
             write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             write.pImageInfo = &image_info;
             vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-            descriptor.bound_view = image_view;
+            descriptor.bound_view = target_view;
+        }
+
+        bool uploadSkyboxShUbo(FrameDescriptor& descriptor, const lfs::core::SkyboxSHSnapshot& snap) const {
+            if (descriptor.skybox_ubo == VK_NULL_HANDLE || descriptor.skybox_ubo_alloc == VK_NULL_HANDLE) {
+                return false;
+            }
+            if (descriptor.skybox_uploaded &&
+                descriptor.uploaded_skybox.degree == snap.degree &&
+                descriptor.uploaded_skybox.coeffs == snap.coeffs) {
+                return true;
+            }
+            SkyboxShUbo ubo{};
+            const int deg = std::clamp(snap.degree, 0, lfs::core::kSkyboxShMaxDegree);
+            const int k_count = lfs::core::skybox_sh_num_coeffs(deg);
+            for (int k = 0; k < k_count; ++k) {
+                ubo.coeffs[k][0] = snap.coeffs[static_cast<std::size_t>(3 * k + 0)];
+                ubo.coeffs[k][1] = snap.coeffs[static_cast<std::size_t>(3 * k + 1)];
+                ubo.coeffs[k][2] = snap.coeffs[static_cast<std::size_t>(3 * k + 2)];
+                ubo.coeffs[k][3] = 0.0f;
+            }
+            ubo.meta[0] = deg;
+            void* mapped = nullptr;
+            const VkResult mr = vmaMapMemory(allocator, descriptor.skybox_ubo_alloc, &mapped);
+            if (mr != VK_SUCCESS) {
+                return reportVkFailure("vmaMapMemory(skybox_ubo)", mr, "Skybox SH uniform map failed");
+            }
+            std::memcpy(mapped, &ubo, sizeof(ubo));
+            const VkResult fr = vmaFlushAllocation(allocator, descriptor.skybox_ubo_alloc, 0, sizeof(ubo));
+            vmaUnmapMemory(allocator, descriptor.skybox_ubo_alloc);
+            if (fr != VK_SUCCESS) {
+                return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Skybox SH uniform flush failed");
+            }
+            descriptor.uploaded_skybox = snap;
+            descriptor.skybox_uploaded = true;
+            return true;
+        }
+
+        [[nodiscard]] bool hasReadySource(const FrameDescriptor& descriptor) const noexcept {
+            return descriptor.skybox_ready ||
+                   (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != dummy_image_view);
         }
 
         bool createPipeline(VkFormat color_format, VkFormat depth_format) {
@@ -678,47 +863,12 @@ namespace lfs::vis {
             return true;
         }
 
-        bool loadFromPath(const std::filesystem::path& path) {
-            if (!retireAndDestroyImage("environment texture reload")) {
+        bool uploadRgba16fImage(const std::uint16_t* const rgba, const int w, const int h,
+                                const std::string_view label) {
+            if (!rgba || w <= 0 || h <= 0) {
                 return false;
             }
-            if (path.empty()) {
-                return false;
-            }
-            std::filesystem::path resolved = path;
-            if (!resolved.is_absolute() && !lfs::core::native_fs::exists(resolved)) {
-                try {
-                    resolved = lfs::vis::getAssetPath(lfs::core::path_to_utf8(path));
-                } catch (const std::exception&) {
-                    resolved = lfs::core::getAssetsDir() / path;
-                }
-            }
-            const std::string utf8 = lfs::core::path_to_utf8(resolved);
-            auto [source_data, w, h, nch] = lfs::core::load_image_float(resolved);
-            if (!source_data) {
-                LOG_WARN("VulkanEnvironmentPass: failed to read environment map {}", utf8);
-                return false;
-            }
-            if (w <= 0 || h <= 0 || nch <= 0) {
-                lfs::core::free_image_float(source_data);
-                return false;
-            }
-
-            // Repack to RGBA half-float (R16G16B16A16_SFLOAT). 3-channel float formats
-            // are spotty in Vulkan, RGBA half is universally supported.
-            const std::size_t pixel_count = static_cast<std::size_t>(w) * h;
-            std::vector<std::uint16_t> rgba(pixel_count * 4);
-            for (std::size_t i = 0; i < pixel_count; ++i) {
-                const float r = nch >= 1 ? source_data[i * nch + 0] : 0.0f;
-                const float g = nch >= 2 ? source_data[i * nch + 1] : r;
-                const float b = nch >= 3 ? source_data[i * nch + 2] : r;
-                rgba[i * 4 + 0] = floatToHalf(r);
-                rgba[i * 4 + 1] = floatToHalf(g);
-                rgba[i * 4 + 2] = floatToHalf(b);
-                rgba[i * 4 + 3] = floatToHalf(1.0f);
-            }
-            lfs::core::free_image_float(source_data);
-
+            const std::size_t pixel_count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
             VkImageCreateInfo img{};
             img.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             img.imageType = VK_IMAGE_TYPE_2D;
@@ -738,9 +888,9 @@ namespace lfs::vis {
                     vmaCreateImage(allocator, &img, &ai, &image, &image_alloc, &allocation_info),
                     "vmaCreateImage(allocator, &img, &ai, &image, &image_alloc, &allocation_info)",
                     lfs::rendering::formatVulkanDiagnostic(
-                        "Environment image allocation failed (allocator={:#x}, path='{}', requested_extent={}x{}, format={}, usage={:#x})",
+                        "Environment image allocation failed (allocator={:#x}, label='{}', requested_extent={}x{}, format={}, usage={:#x})",
                         reinterpret_cast<std::uintptr_t>(allocator),
-                        utf8,
+                        label,
                         w,
                         h,
                         static_cast<int>(img.format),
@@ -754,16 +904,13 @@ namespace lfs::vis {
                                          w,
                                          h);
             vmaSetAllocationName(allocator, image_alloc, "Environment image");
-            image_vram_label = std::format("env:{}:{}x{}",
-                                           lfs::core::path_to_utf8(path),
-                                           w,
-                                           h);
+            image_vram_label = std::format("env:{}:{}x{}", label, w, h);
             lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
                 "vulkan.environment.image",
                 image_vram_label,
                 static_cast<std::size_t>(allocation_info.size));
 
-            const VkDeviceSize bytes = static_cast<VkDeviceSize>(rgba.size()) * sizeof(std::uint16_t);
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(pixel_count * 4) * sizeof(std::uint16_t);
             VkBuffer staging = VK_NULL_HANDLE;
             VmaAllocation staging_alloc = VK_NULL_HANDLE;
             VkBufferCreateInfo bi{};
@@ -781,9 +928,9 @@ namespace lfs::vis {
                 return reportVkFailure(
                     "vmaCreateBuffer(allocator, &bi, &sa, &staging, &staging_alloc, nullptr)",
                     result,
-                    std::format("Environment staging-buffer allocation failed (allocator={:#x}, path='{}', requested_size={}, usage={:#x})",
+                    std::format("Environment staging-buffer allocation failed (allocator={:#x}, label='{}', requested_size={}, usage={:#x})",
                                 reinterpret_cast<std::uintptr_t>(allocator),
-                                utf8,
+                                label,
                                 bytes,
                                 static_cast<std::uint32_t>(bi.usage)));
             }
@@ -805,7 +952,7 @@ namespace lfs::vis {
                                 vkHandleValue(staging),
                                 bytes));
             }
-            std::memcpy(mapped, rgba.data(), static_cast<std::size_t>(bytes));
+            std::memcpy(mapped, rgba, static_cast<std::size_t>(bytes));
             const VkResult flush_result = vmaFlushAllocation(allocator, staging_alloc, 0, bytes);
             vmaUnmapMemory(allocator, staging_alloc);
             if (flush_result != VK_SUCCESS) {
@@ -865,10 +1012,10 @@ namespace lfs::vis {
                 return reportVkFailure(
                     "vkCreateImageView(device, &iv, nullptr, &image_view)",
                     view_result,
-                    std::format("Environment image-view creation failed (device={:#x}, image={:#x}, path='{}', extent={}x{}, format={}, aspect_mask={:#x})",
+                    std::format("Environment image-view creation failed (device={:#x}, image={:#x}, label='{}', extent={}x{}, format={}, aspect_mask={:#x})",
                                 vkHandleValue(device),
                                 vkHandleValue(iv.image),
-                                utf8,
+                                label,
                                 w,
                                 h,
                                 static_cast<int>(iv.format),
@@ -879,8 +1026,55 @@ namespace lfs::vis {
                                          "environment.image[{}x{}].view",
                                          w,
                                          h);
+            return true;
+        }
 
+        bool loadFromPath(const std::filesystem::path& path) {
+            if (!retireAndDestroyImage("environment texture reload")) {
+                return false;
+            }
+            if (path.empty()) {
+                return false;
+            }
+            std::filesystem::path resolved = path;
+            if (!resolved.is_absolute() && !lfs::core::native_fs::exists(resolved)) {
+                try {
+                    resolved = lfs::vis::getAssetPath(lfs::core::path_to_utf8(path));
+                } catch (const std::exception&) {
+                    resolved = lfs::core::getAssetsDir() / path;
+                }
+            }
+            const std::string utf8 = lfs::core::path_to_utf8(resolved);
+            auto [source_data, w, h, nch] = lfs::core::load_image_float(resolved);
+            if (!source_data) {
+                LOG_WARN("VulkanEnvironmentPass: failed to read environment map {}", utf8);
+                return false;
+            }
+            if (w <= 0 || h <= 0 || nch <= 0) {
+                lfs::core::free_image_float(source_data);
+                return false;
+            }
+
+            // Repack to RGBA half-float (R16G16B16A16_SFLOAT). 3-channel float formats
+            // are spotty in Vulkan, RGBA half is universally supported.
+            const std::size_t pixel_count = static_cast<std::size_t>(w) * h;
+            std::vector<std::uint16_t> rgba(pixel_count * 4);
+            for (std::size_t i = 0; i < pixel_count; ++i) {
+                const float r = nch >= 1 ? source_data[i * nch + 0] : 0.0f;
+                const float g = nch >= 2 ? source_data[i * nch + 1] : r;
+                const float b = nch >= 3 ? source_data[i * nch + 2] : r;
+                rgba[i * 4 + 0] = floatToHalf(r);
+                rgba[i * 4 + 1] = floatToHalf(g);
+                rgba[i * 4 + 2] = floatToHalf(b);
+                rgba[i * 4 + 3] = floatToHalf(1.0f);
+            }
+            lfs::core::free_image_float(source_data);
+
+            if (!uploadRgba16fImage(rgba.data(), w, h, lfs::core::path_to_utf8(path))) {
+                return false;
+            }
             loaded_path = path;
+            loaded_from_skybox = false;
             return true;
         }
 
@@ -889,25 +1083,42 @@ namespace lfs::vis {
             if (!params.enabled) {
                 retireAndDestroyImage("environment texture release");
                 load_failed_for_path = false;
+                loaded_from_skybox = false;
+                for (auto& fd : frame_descriptors) {
+                    fd.skybox_ready = false;
+                }
                 return;
             }
+            if (params.skybox_sh) {
+                if (!loaded_from_skybox && image != VK_NULL_HANDLE) {
+                    retireAndDestroyImage("switching to analytic skybox SH");
+                }
+                rebindImageView(descriptor, dummy_image_view);
+                descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
+                loaded_path.clear();
+                load_failed_for_path = false;
+                loaded_from_skybox = descriptor.skybox_ready;
+                return;
+            }
+            descriptor.skybox_ready = false;
             if (!params.map_path || params.map_path->empty()) {
                 retireAndDestroyImage("empty environment path");
+                loaded_from_skybox = false;
                 return;
             }
-            if (*params.map_path == loaded_path && image != VK_NULL_HANDLE) {
-                rebindDescriptor(descriptor);
+            if (!loaded_from_skybox && *params.map_path == loaded_path && image != VK_NULL_HANDLE) {
+                rebindImageView(descriptor, image_view);
                 return;
             }
             // Skip retry of a path we've already failed once for, until it changes.
-            if (load_failed_for_path && *params.map_path == loaded_path) {
+            if (!loaded_from_skybox && load_failed_for_path && *params.map_path == loaded_path) {
                 return;
             }
             const bool ok = loadFromPath(*params.map_path);
             load_failed_for_path = !ok;
             loaded_path = *params.map_path;
             if (ok) {
-                rebindDescriptor(descriptor);
+                rebindImageView(descriptor, image_view);
             }
         }
 
@@ -925,7 +1136,11 @@ namespace lfs::vis {
                     __FILE__,
                     __LINE__));
             }
-            if (!params.enabled || pipeline == VK_NULL_HANDLE || descriptor.bound_view == VK_NULL_HANDLE ||
+            const bool is_skybox = params.skybox_sh != nullptr;
+            const bool source_ready =
+                is_skybox ? descriptor.skybox_ready
+                          : (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != dummy_image_view);
+            if (!params.enabled || pipeline == VK_NULL_HANDLE || !source_ready ||
                 screen_quad_buffer == VK_NULL_HANDLE) {
                 return;
             }
@@ -946,8 +1161,13 @@ namespace lfs::vis {
             vkCmdBindVertexBuffers(cb, 0, 1, &screen_quad_buffer, &offset);
 
             EnvPush push{};
+            const glm::mat3 r = is_skybox
+                                    ? computeSkyboxEffectiveRotation(
+                                          params.skybox_world_to_data,
+                                          params.rotation_radians,
+                                          params.camera_to_world)
+                                    : params.camera_to_world;
             // mat3 → mat4 with column-major glm layout (last column unused).
-            const glm::mat3& r = params.camera_to_world;
             const float m[16] = {
                 r[0][0], r[0][1], r[0][2], 0.0f,
                 r[1][0], r[1][1], r[1][2], 0.0f,
@@ -961,13 +1181,34 @@ namespace lfs::vis {
             push.viewport_exposure[0] = params.viewport_size.x;
             push.viewport_exposure[1] = params.viewport_size.y;
             push.viewport_exposure[2] = params.exposure;
-            push.viewport_exposure[3] = params.rotation_radians;
+            push.viewport_exposure[3] = is_skybox ? 0.0f : params.rotation_radians;
             push.flags[0] = params.equirectangular_view ? 1.0f : 0.0f;
+            push.flags[1] = is_skybox ? 1.0f : 0.0f;
+            push.flags[2] = params.orthographic ? 1.0f : 0.0f;
+            push.flags[3] = 0.0f;
+            push.rect_origin_size[0] = vp.x;
+            push.rect_origin_size[1] = vp.y;
+            push.rect_origin_size[2] = vp.width;
+            push.rect_origin_size[3] = vp.height;
             vkCmdPushConstants(cb, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
             vkCmdDraw(cb, 6, 1, 0, 0);
         }
     };
+
+    glm::mat3 computeSkyboxEffectiveRotation(
+        const glm::mat3& skybox_world_to_data,
+        const float rotation_radians,
+        const glm::mat3& camera_to_world) noexcept {
+        const float c = std::cos(rotation_radians);
+        const float s = std::sin(rotation_radians);
+        // Matches environment.frag rotate_y(v, angle) = (c*v.x + s*v.z, v.y, -s*v.x + c*v.z).
+        const glm::mat3 rot_y(
+            glm::vec3(c, 0.0f, -s),
+            glm::vec3(0.0f, 1.0f, 0.0f),
+            glm::vec3(s, 0.0f, c));
+        return skybox_world_to_data * rot_y * camera_to_world;
+    }
 
     VulkanEnvironmentPass::VulkanEnvironmentPass() = default;
     VulkanEnvironmentPass::~VulkanEnvironmentPass() = default;
@@ -1002,7 +1243,7 @@ namespace lfs::vis {
     }
 
     bool VulkanEnvironmentPass::hasTexture(const std::size_t frame_slot) const {
-        return impl_ && impl_->descriptorForFrame(frame_slot).bound_view != VK_NULL_HANDLE;
+        return impl_ && impl_->hasReadySource(impl_->descriptorForFrame(frame_slot));
     }
 
 } // namespace lfs::vis

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -194,7 +195,8 @@ namespace lfs::core {
             SolidColor, // Use bg_color RGB values
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
-            Random      // Random per-pixel colors each iteration
+            Random,     // Random per-pixel colors each iteration
+            Skybox      // Learned spherical-harmonics sky of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -285,6 +287,9 @@ namespace lfs::core {
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
+            float vis_opacity_entropy_reg = 0.0f;
+            float sky_nullspace_reg = 0.0f;
+            float depth_coherence_reg = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -368,6 +373,12 @@ namespace lfs::core {
             // Refines every training camera's pose with the model (training/components/camera_pose_refinement.hpp).
             bool pose_opt = false;
 
+            // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
+            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            bool calibration_correction = true;
+            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
+            [[nodiscard]] int calibration_correction_start_iteration() const;
+
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
             bool ppisp_exposure_from_exif = true;
@@ -391,12 +402,8 @@ namespace lfs::core {
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
 
             // MRNF strategy specific parameters
-            float growth_grad_threshold = 0.003f;
             float grow_fraction = 0.07f;
             size_t grow_until_iter = 15000;
-            // At the cap, frees the splats whose removal changes the image least so error-guided
-            // growth keeps working until grow_until_iter.
-            bool growth_exchange = false;
             float opacity_decay = 0.004f;
             float scale_decay = 0.002f;
             float means_noise_weight = 50.0f;
@@ -418,6 +425,12 @@ namespace lfs::core {
 
             // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
             std::string noise_infill_mesh = "";
+
+            // The trainer applies freeze_all_but_colors() once its iteration count is final. Set by session colors.
+            bool colors_only = false;
+            // After a run over two or more capture days, each day's colors are refit on the final geometry. A day that
+            // beats the main model on its held-out photos at 97.5 % confidence is written as sessions/<day>.ply.
+            bool session_colors = false;
 
             // POPSpa post-training sparsification
             bool enable_sparsity = false;
@@ -448,8 +461,13 @@ namespace lfs::core {
             std::string config_file = "";
 
             void scale_steps(float ratio);
+            [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
+            // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
+            // of the run and fits its grid over the last third. Call once the iteration count is final.
+            void freeze_all_but_colors();
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -460,6 +478,8 @@ namespace lfs::core {
             [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
+            // Reads stored parameters: a key left out takes the strategy's default, except that calibration
+            // correction stays off, since such parameters were saved before the option existed.
             static OptimizationParameters from_json(const nlohmann::json& j);
 
             [[nodiscard]] std::string validate() const;
@@ -524,6 +544,9 @@ namespace lfs::core {
             std::string images = "images";
             int resize_factor = -1;
             int test_every = 8;
+            // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
+            // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
+            std::optional<std::chrono::local_days> capture_day;
             std::vector<std::string> timelapse_images = {};
             int timelapse_every = 50;
             int max_width = 3840;
@@ -629,6 +652,9 @@ namespace lfs::core {
             bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
 
+            // Internal checkpoint metadata. Hash of the original depth-anchor geometry.
+            std::optional<std::uint64_t> depth_anchor_seed_v1;
+
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
 
@@ -685,6 +711,7 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -775,8 +802,9 @@ namespace lfs::core {
             std::filesystem::path output_path;
             std::filesystem::path colmap_path; // Cameras of a reference folder that is no COLMAP dataset
             // The eval_* options and enable_save_eval_images as in training; undistort says that test images
-            // without cameras of their own were rendered with the undistorted reference cameras.
-            OptimizationParameters evaluation{.enable_save_eval_images = false};
+            // without cameras of their own were rendered with the undistorted reference cameras. The test images
+            // are scored as given, without calibration correction's aligned scores.
+            OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
             bool no_download = false;
         };
 

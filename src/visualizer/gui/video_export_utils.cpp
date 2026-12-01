@@ -74,6 +74,7 @@ namespace lfs::vis::gui {
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         const auto render_state = scene_manager.buildRenderState({.current_geometry = true});
         const auto& scene = scene_manager.getScene();
+        snapshot.skybox_world_to_data = render_state.skybox_world_to_data;
 
         if (const auto* const model = scene_manager.getModelForRendering();
             model && model->size() > 0) {
@@ -127,21 +128,11 @@ namespace lfs::vis::gui {
             cropbox_snapshot.world_transform = cb.world_transform;
             if (cb.data) {
                 cropbox_snapshot.data = *cb.data;
-                cropbox_snapshot.data.enabled = cropbox_snapshot.data.enabled && cb.crop_effects_enabled;
             }
             snapshot.cropboxes.push_back(std::move(cropbox_snapshot));
         }
         snapshot.selected_cropbox_index = render_state.selected_cropbox_index;
 
-        for (const auto& el : render_state.ellipsoids) {
-            if (el.data)
-                snapshot.ellipsoids.push_back(VideoExportEllipsoidSnapshot{
-                    .node_id = el.node_id,
-                    .parent_splat_id = el.parent_splat_id,
-                    .parent_node_index = scene.getVisibleNodeIndex(el.parent_splat_id),
-                    .data = [&] { auto data = *el.data; data.enabled = data.enabled && el.crop_effects_enabled; return data; }(),
-                    .world_transform = el.world_transform});
-        }
         const lfs::core::NodeId active_ellipsoid_id = scene_manager.getActiveSelectionEllipsoidId();
         for (const auto& el : render_state.ellipsoids) {
             if (!el.data)
@@ -152,7 +143,7 @@ namespace lfs::vis::gui {
                 .node_id = el.node_id,
                 .parent_splat_id = el.parent_splat_id,
                 .parent_node_index = scene.getVisibleNodeIndex(el.parent_splat_id),
-                .data = [&] { auto data = *el.data; data.enabled = data.enabled && el.crop_effects_enabled; return data; }(),
+                .data = *el.data,
                 .world_transform = el.world_transform,
             };
             break;
@@ -166,7 +157,7 @@ namespace lfs::vis::gui {
                     .node_id = el.node_id,
                     .parent_splat_id = el.parent_splat_id,
                     .parent_node_index = scene.getVisibleNodeIndex(el.parent_splat_id),
-                    .data = [&] { auto data = *el.data; data.enabled = data.enabled && el.crop_effects_enabled; return data; }(),
+                    .data = *el.data,
                     .world_transform = el.world_transform,
                 };
                 break;
@@ -184,7 +175,7 @@ namespace lfs::vis::gui {
                 .node_id = polygon.node_id,
                 .parent_splat_id = polygon.parent_splat_id,
                 .parent_node_index = scene.getVisibleNodeIndex(polygon.parent_splat_id),
-                .data = [&] { auto data = *polygon.data; data.enabled = data.enabled && polygon.crop_effects_enabled; return data; }(),
+                .data = *polygon.data,
                 .world_transform = polygon.world_transform,
             });
         }

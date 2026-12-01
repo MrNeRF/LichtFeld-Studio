@@ -44,24 +44,33 @@ namespace lfs::rendering::envmath {
     LFS_ENV_HD Vec3 equirectDirectionForUv(const float u, const float v) {
         const float longitude = (u - 0.5f) * (2.0f * kPi);
         const float latitude = (0.5f - v) * kPi;
+#if defined(__CUDA_ARCH__)
+        const float cos_latitude = __cosf(latitude);
+        return normalized({__sinf(longitude) * cos_latitude,
+                           __sinf(latitude),
+                           -__cosf(longitude) * cos_latitude});
+#else
         const float cos_latitude = std::cos(latitude);
         return normalized({std::sin(longitude) * cos_latitude,
                            std::sin(latitude),
                            -std::cos(longitude) * cos_latitude});
+#endif
     }
 
     LFS_ENV_HD Vec3 mix(const Vec3& a, const Vec3& b, const float t) {
         return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
     }
 
-    LFS_ENV_HD Vec3 rotateAroundY(const Vec3& value, const float radians) {
-        const float c = std::cos(radians);
-        const float s = std::sin(radians);
+    LFS_ENV_HD Vec3 rotateAroundYCosSin(const Vec3& value, const float c, const float s) {
         return {
             c * value.x + s * value.z,
             value.y,
             -s * value.x + c * value.z,
         };
+    }
+
+    LFS_ENV_HD Vec3 rotateAroundY(const Vec3& value, const float radians) {
+        return rotateAroundYCosSin(value, std::cos(radians), std::sin(radians));
     }
 
     LFS_ENV_HD float acesTonemapChannel(const float v) {
@@ -88,26 +97,27 @@ namespace lfs::rendering::envmath {
 
     // View ray for a pixel in full-image coordinates. rotation_col_major is the
     // camera rotation laid out like glm::mat3 memory (&m[0][0]); focal/center are
-    // full-frame pixel intrinsics resolved by the caller.
+    // full-frame top-origin pixel intrinsics resolved by the caller.
     LFS_ENV_HD Vec3 environmentWorldDirection(const float pixel_x, const float pixel_y,
                                               const float full_width, const float full_height,
                                               const bool equirectangular_view,
                                               const float focal_x, const float focal_y,
                                               const float center_x, const float center_y,
-                                              const float* rotation_col_major) {
+                                              const float* rotation_col_major,
+                                              const bool orthographic = false) {
         const float width = full_width < 1.0f ? 1.0f : full_width;
         const float height = full_height < 1.0f ? 1.0f : full_height;
-        const float tex_u = (pixel_x + 0.5f) / width;
-        const float tex_v = 1.0f - (pixel_y + 0.5f) / height;
+        const float px = pixel_x + 0.5f;
+        const float py = pixel_y + 0.5f;
 
         Vec3 local_dir;
         if (equirectangular_view) {
-            local_dir = equirectDirectionForUv(tex_u, 1.0f - tex_v);
+            local_dir = equirectDirectionForUv(px / width, py / height);
+        } else if (orthographic) {
+            local_dir = {0.0f, 0.0f, -1.0f};
         } else {
-            const float px = tex_u * width;
-            const float py = tex_v * height;
             local_dir = normalized({(px - center_x) / (focal_x > 1e-6f ? focal_x : 1e-6f),
-                                    (py - center_y) / (focal_y > 1e-6f ? focal_y : 1e-6f),
+                                    (center_y - py) / (focal_y > 1e-6f ? focal_y : 1e-6f),
                                     -1.0f});
         }
 

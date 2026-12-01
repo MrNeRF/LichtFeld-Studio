@@ -31,7 +31,8 @@ def test_project_folder_remove_label_uses_sentence_case_in_all_locales():
 
 
 @pytest.fixture
-def preferences_panel_module(monkeypatch):
+def preferences_panel_module(monkeypatch, tmp_path):
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path))
     project_root = Path(__file__).parent.parent.parent
     source_python = project_root / "src" / "python"
     if str(source_python) in sys.path:
@@ -90,7 +91,12 @@ def preferences_panel_module(monkeypatch):
         camera_browse_repeat_rate=5.0,
         zoom_speed=11.0,
         navigation_speed=10.0,
-        vr_preferences={"enabled": False, "resolution_scale": 0.7, "scene_units_per_meter": 1.0, "move_speed": 1.5},
+        vr_preferences={"enabled": False, "resolution_scale": 0.7, "scene_units_per_meter": 1.0, "move_speed": 1.5,
+                        "show_hands": True},
+        vr_runtimes={"active": "SteamVR", "selected": "", "installed": [
+            {"name": "Oculus OpenXR", "manifest": "C:/oculus/oculus_openxr_64.json"},
+            {"name": "SteamVR", "manifest": "C:/steam/steamxr_win64.json"},
+        ]},
         vr_writes=[],
         project_location="",
         embed_dataset_by_default=False,
@@ -181,6 +187,8 @@ def preferences_panel_module(monkeypatch):
             state.vr_preferences.update(zip(state.vr_preferences, values)),
             state.vr_writes.append(persist)),
         get_vr_state=lambda: {"available": False, "active": False, "status": "VR support is off."},
+        get_vr_runtimes=lambda: {**state.vr_runtimes, "installed": list(state.vr_runtimes["installed"])},
+        set_vr_runtime=lambda manifest: state.vr_runtimes.update(selected=manifest),
         get_project_location=lambda: state.project_location or "/home/tester/.lichtfeld/projects",
         get_project_location_preference=lambda: state.project_location,
         get_default_project_location=lambda: "/home/tester/.lichtfeld/projects",
@@ -361,6 +369,7 @@ def preferences_panel_module(monkeypatch):
             TOGGLE_UI=SimpleNamespace(name="TOGGLE_UI", value=63),
             TOGGLE_LEFT_DOCK=SimpleNamespace(name="TOGGLE_LEFT_DOCK", value=110),
             TOGGLE_RIGHT_DOCK=SimpleNamespace(name="TOGGLE_RIGHT_DOCK", value=111),
+            TOGGLE_BOTTOM_DOCK=SimpleNamespace(name="TOGGLE_BOTTOM_DOCK", value=112),
             TOGGLE_FULLSCREEN=SimpleNamespace(name="TOGGLE_FULLSCREEN", value=64),
             OPEN_PREFERENCES=SimpleNamespace(name="OPEN_PREFERENCES", value=65),
             TOGGLE_MCP_SERVER=SimpleNamespace(name="TOGGLE_MCP_SERVER", value=66),
@@ -931,14 +940,15 @@ def test_starting_listener_does_not_retry_an_already_confirmed_port(
     assert state.set_mcp_calls == []
 
 
-def test_mcp_section_request_is_consumed_once(preferences_panel_module):
+@pytest.mark.parametrize("section", ["mcp", "integrations"])
+def test_section_request_is_consumed_once(preferences_panel_module, section):
     module, state = preferences_panel_module
     panel = module.PreferencesPanel()
-    state.section_request = "mcp"
+    state.section_request = section
 
     panel._consume_section_request()
 
-    assert panel._section == "mcp"
+    assert panel._section == section
     assert state.section_request == ""
 
 
@@ -1472,11 +1482,47 @@ def test_vr_page_edits_all_preferences_and_resets_only_vr(preferences_panel_modu
     assert panel._get_scrub_value("vr_move_speed") == 3.0
     panel._commit_scrub_value("vr_move_speed", 3)
     assert state.vr_writes == [True, False, True]
-    assert state.vr_preferences == {"enabled": True, "resolution_scale": 0.7, "scene_units_per_meter": 1.0, "move_speed": 3.0}
+    assert state.vr_preferences == {"enabled": True, "resolution_scale": 0.7, "scene_units_per_meter": 1.0, "move_speed": 3.0,
+                                    "show_hands": True}
+    panel._set_vr_preference("show_hands", 0)
+    assert state.vr_preferences["show_hands"] is False
     panel._set_zoom_speed(42)
     panel._reset_section("input_vr")
     assert state.vr_preferences == module.PreferencesPanel.VR_PREFERENCE_DEFAULTS
     assert state.zoom_speed == 42
+
+
+def test_vr_page_lists_the_installed_runtimes_after_automatic(preferences_panel_module):
+    module, state = preferences_panel_module
+    panel = module.PreferencesPanel()
+    panel._refresh_selection = lambda: None
+    panel._load_vr_runtimes()
+    # Automatic comes first and names the runtime the system has active.
+    assert [manifest for manifest, _name in panel._vr_runtime_catalog] == [
+        "", "C:/oculus/oculus_openxr_64.json", "C:/steam/steamxr_win64.json"]
+    assert panel._vr_runtime_catalog[0][1] == "preferences.vr_runtime_automatic_named"
+    assert panel._vr_runtime_index() == "0"
+
+    panel._set_vr_runtime_index("1")
+    assert state.vr_runtimes["selected"] == "C:/oculus/oculus_openxr_64.json"
+    assert panel._vr_runtime_index() == "1"
+    panel._set_vr_runtime_index("7")
+    assert state.vr_runtimes["selected"] == "C:/oculus/oculus_openxr_64.json"
+
+    # A chosen runtime that is no longer installed stays visible as the choice.
+    state.vr_runtimes["selected"] = "C:/gone/runtime.json"
+    panel._load_vr_runtimes()
+    assert panel._vr_runtime_catalog[-1] == ("C:/gone/runtime.json", "C:/gone/runtime.json")
+    assert panel._vr_runtime_index() == "3"
+
+    panel._reset_section("input_vr")
+    assert state.vr_runtimes["selected"] == ""
+    assert panel._vr_runtime_index() == "0"
+
+    # Without an active runtime, Automatic has no name to show.
+    state.vr_runtimes["active"] = ""
+    panel._load_vr_runtimes()
+    assert panel._vr_runtime_catalog[0] == ("", "preferences.vr_runtime_automatic")
 
 
 def test_input_group_collapses_without_changing_page_and_children_reopen_it(preferences_panel_module):
@@ -1497,6 +1543,7 @@ def test_input_group_collapses_without_changing_page_and_children_reopen_it(pref
 
 @pytest.mark.parametrize("section,safe,visible", [
     ("portal", False, False), ("file_associations", False, False),
+    ("integrations", False, False),
     ("mcp", True, False), ("mcp", False, True), ("input", True, True),
 ])
 def test_reset_visibility_respects_scope_and_safe_mode(preferences_panel_module, section, safe, visible):

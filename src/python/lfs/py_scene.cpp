@@ -1067,7 +1067,7 @@ namespace lfs::python {
             }
             if (camera_needs_distortion_handling(*cam)) {
                 has_any = true;
-                if (!cam->has_distortion()) {
+                if (!cam->has_distortion() && cam->camera_model_type() != core::CameraModelType::EQUIRECTANGULAR) {
                     return false;
                 }
             }
@@ -1145,7 +1145,7 @@ namespace lfs::python {
         const auto ellipsoids = scene_->getRenderableEllipsoids();
         const auto polygons = scene_->getRenderableCropPolygons();
         const auto enabled = [](const auto& volume) {
-            return volume.data && volume.data->enabled && volume.crop_effects_enabled && volume.parent_node_index >= 0;
+            return volume.data && volume.data->enabled && volume.parent_node_index >= 0;
         };
         if (!std::any_of(boxes.begin(), boxes.end(), enabled) &&
             !std::any_of(ellipsoids.begin(), ellipsoids.end(), enabled) &&
@@ -1370,6 +1370,13 @@ namespace lfs::python {
         return PyTensor(*mask, false);
     }
 
+    std::optional<PyTensor> PyScene::visible_selection_mask() const {
+        auto mask = scene_->getVisibleSelectionMask();
+        if (!mask || !mask->is_valid())
+            return std::nullopt;
+        return PyTensor(*mask, false);
+    }
+
     uint8_t PyScene::add_selection_group(const std::string& name, std::tuple<float, float, float> color) {
         uint8_t created_id = 0;
         if (auto* const scene_manager = get_scene_manager()) {
@@ -1534,6 +1541,16 @@ namespace lfs::python {
             return scene_manager->mergeGroupNode(group_name);
         }
         return scene_->mergeGroup(group_name);
+    }
+
+    size_t PyScene::refresh_sidecars() {
+        return point_cloud_access(scene_, [&]() -> size_t {
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                return scene_manager->refreshDatasetSidecars();
+            }
+            return 0;
+        });
     }
 
     std::string PyScene::create_external_preview(const std::string& name, const std::string& model_name) {
@@ -1776,6 +1793,10 @@ namespace lfs::python {
             .def_ro("locked", &PySelectionGroup::locked, "Whether the group is locked from editing");
 
         nb::class_<PyCropBox>(m, "CropBox")
+            .def_prop_ro(
+                "role",
+                [](const PyCropBox& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyCropBox::property_group, "Property group name for introspection")
             .def("get", &PyCropBox::get, nb::arg("name"), "Get property value by name")
             .def("set", &PyCropBox::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
@@ -1799,6 +1820,10 @@ namespace lfs::python {
             .def("__dir__", &PyCropBox::python_dir, "List available attributes");
 
         nb::class_<PyEllipsoid>(m, "Ellipsoid")
+            .def_prop_ro(
+                "role",
+                [](const PyEllipsoid& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyEllipsoid::property_group, "Property group name for introspection")
             .def("get", &PyEllipsoid::get, nb::arg("name"), "Get property value by name")
             .def("set", &PyEllipsoid::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
@@ -1822,6 +1847,10 @@ namespace lfs::python {
             .def("__dir__", &PyEllipsoid::python_dir, "List available attributes");
 
         nb::class_<PyCropPolygon>(m, "CropPolygon")
+            .def_prop_ro(
+                "role",
+                [](const PyCropPolygon& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyCropPolygon::property_group, "Property group name for introspection")
             .def_prop_ro("vertices", &PyCropPolygon::vertices, "Outline vertices (x, y) in the node's local XY plane")
             .def("get", &PyCropPolygon::get, nb::arg("name"), "Get property value by name")
@@ -1884,6 +1913,7 @@ namespace lfs::python {
             .def_prop_ro("id", &PySceneNode::id, "Unique node identifier")
             .def_prop_ro("uuid", &PySceneNode::uuid, "Durable node UUID")
             .def_prop_ro("parent_id", &PySceneNode::parent_id, "Parent node identifier (-1 for root)")
+            .def_prop_ro("crop_role", &PySceneNode::crop_role, "Point-cloud crop role: roi or crop, or None")
             .def_prop_ro("children", &PySceneNode::children, "List of child node IDs")
             .def_prop_ro("type", &PySceneNode::type, "Node type (SPLAT, GROUP, CAMERA, etc.)")
             .def_prop_ro("read_only", &PySceneNode::read_only, "Whether an external observer owns this transient node")
@@ -2131,6 +2161,7 @@ Returns:
             .def("set_cropbox_data", &PyScene::set_cropbox_data, nb::arg("cropbox_id"), nb::arg("data"), "Set CropBox data for a cropbox node")
             // Selection
             .def_prop_ro("selection_mask", &PyScene::selection_mask, "Current selection mask tensor [N] uint8 (None if no selection)")
+            .def_prop_ro("visible_selection_mask", &PyScene::visible_selection_mask, "Selection mask in combined_model() row order (None if unavailable)")
             .def("set_selection", &PyScene::set_selection, nb::arg("indices"), "Set selection from index tensor")
             .def("set_selection_mask", &PyScene::set_selection_mask, nb::arg("mask"), "Set selection from boolean mask tensor [N]")
             .def("preview_selection_mask", &PyScene::preview_selection_mask, nb::arg("mask"), "Preview a selection mask without pushing an undo step")
@@ -2166,6 +2197,8 @@ Returns:
             .def("has_nodes", &PyScene::has_nodes, "Check if the scene contains any nodes")
             // Operations
             .def("apply_deleted", &PyScene::apply_deleted, "Permanently remove soft-deleted Gaussians from all nodes")
+            .def("refresh_sidecars", &PyScene::refresh_sidecars,
+                 "Rescan dataset mask folders and return the number bound")
             .def("invalidate_cache", &PyScene::invalidate_cache, "Invalidate the combined model cache")
             .def("notify_changed", &PyScene::notify_changed, "Notify the renderer that scene data has changed")
             .def("duplicate_node", &PyScene::duplicate_node, nb::arg("name"), "Duplicate a node by name, returns the new node name")

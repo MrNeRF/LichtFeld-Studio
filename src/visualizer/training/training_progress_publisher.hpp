@@ -20,7 +20,7 @@ namespace lfs::vis {
     class TrainingProgressPublisher {
     public:
         using Clock = std::chrono::steady_clock;
-        static constexpr std::chrono::milliseconds kInterval{125};
+        static constexpr std::chrono::milliseconds kInterval{250};
 
         struct Progress {
             int iteration = 0;

@@ -1600,11 +1600,12 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     if (reuse_tile_groups)
         buffers.is_unsorted_1 = cached_tiles->is_unsorted_1;
 
-    if (armed == 0 || uniforms.sort_capacity != HIGS_DEPTH_WAVE_INSTANCES ||
+    if (armed == 0 || uniforms.sort_capacity == 0u ||
+        uniforms.sort_capacity > HIGS_DEPTH_WAVE_INSTANCES ||
         sort_bits <= 0 || sort_bits > 32) {
         lfs::rendering::throw_renderer_contract(
             std::format(
-                "Legacy depth waves require non-zero slots, fixed K, and sort bits in [1,32] (armed={}, uniform_capacity={}, K={}, sort_bits={})",
+                "Legacy depth waves require non-zero slots, valid K <= max, and sort bits in [1,32] (armed={}, uniform_capacity={}, max_K={}, sort_bits={})",
                 armed,
                 uniforms.sort_capacity,
                 HIGS_DEPTH_WAVE_INSTANCES,
@@ -1624,7 +1625,7 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
             LFS_SOURCE_SITE_CURRENT());
     }
 
-    const size_t capacity = HIGS_DEPTH_WAVE_INSTANCES;
+    const size_t capacity = uniforms.sort_capacity;
     // Logical counts: uniforms, dispatch bounds, heuristics, finalize push.
     const size_t num_tiles =
         static_cast<size_t>(uniforms.grid_height) * uniforms.grid_width;
@@ -3201,11 +3202,12 @@ void VulkanGSRenderer::executeMacroDepthWaves(
     PerfTimer::Timer<PerfTimer::RasterizeForward> timer(this);
     DEVICE_GUARD;
 
-    if (armed == 0 || uniforms.sort_capacity != HIGS_DEPTH_WAVE_INSTANCES ||
+    if (armed == 0 || uniforms.sort_capacity == 0u ||
+        uniforms.sort_capacity > HIGS_DEPTH_WAVE_INSTANCES ||
         sort_bits <= 0 || sort_bits > 32) {
         lfs::rendering::throw_renderer_contract(
             std::format(
-                "Macro depth waves require non-zero slots, fixed K, and sort bits in [1,32] (armed={}, uniform_capacity={}, K={}, sort_bits={})",
+                "Macro depth waves require non-zero slots, valid K <= max, and sort bits in [1,32] (armed={}, uniform_capacity={}, max_K={}, sort_bits={})",
                 armed,
                 uniforms.sort_capacity,
                 HIGS_DEPTH_WAVE_INSTANCES,
@@ -3226,7 +3228,7 @@ void VulkanGSRenderer::executeMacroDepthWaves(
             LFS_SOURCE_SITE_CURRENT());
     }
 
-    const size_t capacity = HIGS_DEPTH_WAVE_INSTANCES;
+    const size_t capacity = uniforms.sort_capacity;
     // Logical macro-grid and pixel counts (dispatch/uniforms/indexing).
     const size_t num_macro =
         _CEIL_DIV(static_cast<size_t>(uniforms.grid_width), size_t{HIGS_MACRO_T16_W}) *
@@ -3756,16 +3758,17 @@ void VulkanGSRenderer::executeWavePartition(const VulkanGSRendererUniforms& unif
                         armed),
             LFS_SOURCE_SITE_CURRENT());
     }
-    if (uniforms.sort_capacity != HIGS_DEPTH_WAVE_INSTANCES) {
+    if (uniforms.sort_capacity == 0u || uniforms.sort_capacity > HIGS_DEPTH_WAVE_INSTANCES) {
         lfs::rendering::throw_renderer_contract(
             std::format(
-                "Depth-wave partition requires the fixed K budget (uniform_capacity={}, K={}, armed={}, visible_bounded={})",
+                "Depth-wave partition requires a valid K budget in [1, max_K] (uniform_capacity={}, max_K={}, armed={}, visible_bounded={})",
                 uniforms.sort_capacity,
                 HIGS_DEPTH_WAVE_INSTANCES,
                 armed,
                 visible_bounded),
             LFS_SOURCE_SITE_CURRENT());
     }
+    const size_t wave_capacity = uniforms.sort_capacity;
 
     const size_t num_tiles = visible_bounded
                                  ? static_cast<size_t>(_CEIL_DIV(uniforms.grid_width,
@@ -3773,11 +3776,11 @@ void VulkanGSRenderer::executeWavePartition(const VulkanGSRendererUniforms& unif
                                        _CEIL_DIV(uniforms.grid_height, HIGS_MACRO_T16_H)
                                  : static_cast<size_t>(uniforms.grid_width) *
                                        uniforms.grid_height;
-    if (num_tiles > HIGS_DEPTH_WAVE_INSTANCES / 2u) {
+    if (num_tiles > wave_capacity / 2u) {
         lfs::rendering::throw_renderer_contract(
             std::format(
                 "Depth-wave K floor violated: K={} must be at least twice max_rank_emission={} (chain={})",
-                HIGS_DEPTH_WAVE_INSTANCES,
+                wave_capacity,
                 num_tiles,
                 visible_bounded ? "macro" : "legacy"),
             LFS_SOURCE_SITE_CURRENT());
@@ -3797,7 +3800,7 @@ void VulkanGSRenderer::executeWavePartition(const VulkanGSRendererUniforms& unif
     using lfs::rendering::vulkan::DeclaredAccess;
 
     VulkanGSRendererUniforms partition_uniforms = uniforms;
-    partition_uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
+    partition_uniforms.sort_capacity = static_cast<uint32_t>(wave_capacity);
     partition_uniforms.depth_wave = static_cast<uint32_t>(armed);
 
     // pipeline_wave_partition: 4 bindings; visible variant: 5 (inserts visible_count).

@@ -14,6 +14,7 @@
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
 #include "io/loaders/mesh_loader.hpp"
+#include "io/loaders/opf_loader.hpp"
 #include "io/loaders/ply_loader.hpp"
 #include "io/loaders/rad_loader.hpp"
 #include "io/loaders/sogs_loader.hpp"
@@ -41,6 +42,7 @@ namespace lfs::io {
         registry_->registerLoader(std::make_unique<CheckpointLoader>());
         registry_->registerLoader(std::make_unique<ColmapLoader>());
         registry_->registerLoader(std::make_unique<BlenderLoader>());
+        registry_->registerLoader(std::make_unique<OpfLoader>());
         registry_->registerLoader(std::make_unique<MeshLoader>());
 
         LOG_DEBUG("LoaderService initialized with {} loaders", registry_->size());
@@ -194,7 +196,9 @@ namespace lfs::io {
                     "  - images.bin (or images.txt)\n"
                     "  - An 'images' folder with your photos\n\n"
                     "For NeRF/Blender datasets, ensure the folder contains:\n"
-                    "  - transforms.json (or transforms_train.json)",
+                    "  - transforms.json (or transforms_train.json)\n\n"
+                    "For OPF datasets, ensure the folder contains:\n"
+                    "  - A .opf project file (e.g. project.opf)",
                     filename);
             } else {
                 auto ext = lfs::core::path_to_utf8(path.extension());
@@ -205,7 +209,8 @@ namespace lfs::io {
                     "  - Gaussian Splat files: .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz\n"
                     "  - Mesh files: .obj, .fbx, .gltf, .glb, .stl, .dae\n"
                     "  - Training checkpoints: .resume\n"
-                    "  - NeRF transforms: .json",
+                    "  - NeRF transforms: .json\n"
+                    "  - OPF photogrammetry projects: .opf",
                     filename);
             }
 

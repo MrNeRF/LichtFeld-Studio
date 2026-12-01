@@ -520,15 +520,18 @@ namespace {
     std::tuple<T*, int, int, int>
     load_image_t(std::filesystem::path p, int res_div, int max_width,
                  const bool prefer_embedded_thumbnail = false,
-                 bool* used_embedded_thumbnail = nullptr) {
+                 bool* used_embedded_thumbnail = nullptr,
+                 const bool allow_jpeg_dct_scale = false) {
         LOG_TIMER("load_image total");
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = false;
         const std::string path_utf8 = lfs::core::path_to_utf8(p);
         constexpr auto sample_type = std::is_same_v<T, uint8_t> ? image_codecs::SampleType::UInt8
                                                                 : image_codecs::SampleType::UInt16;
+        const int dct_target_width =
+            prefer_embedded_thumbnail ? max_width : (allow_jpeg_dct_scale ? max_width * 2 : 0);
         image_codecs::DecodeTarget target{3, sample_type, nullptr, allocate_image_buffer, nullptr,
-                                          prefer_embedded_thumbnail ? max_width : 0};
+                                          dct_target_width};
         image_codecs::Probe direct_info;
         std::string error;
         int source_width = 0;
@@ -713,6 +716,13 @@ namespace lfs::core {
         if (max_width <= 0)
             throw std::invalid_argument("load_image_thumbnail: max_width must be positive");
         return ::load_image_t<unsigned char>(std::move(p), -1, max_width, true, used_exif_thumbnail);
+    }
+
+    std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview(std::filesystem::path p, const int max_width) {
+        if (max_width <= 0)
+            throw std::invalid_argument("load_image_dct_preview: max_width must be positive");
+        return ::load_image_t<unsigned char>(std::move(p), -1, max_width, false, nullptr, true);
     }
 
     std::tuple<uint16_t*, int, int, int>

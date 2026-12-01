@@ -88,6 +88,9 @@ namespace lfs::core {
         PointCloud = 2,
     };
 
+    enum class CropRole : uint8_t { Primary,
+                                    Secondary };
+
     struct CropBoxData {
         glm::vec3 min{-1.0f, -1.0f, -1.0f};
         glm::vec3 max{1.0f, 1.0f, 1.0f};
@@ -96,6 +99,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     struct EllipsoidData {
@@ -105,6 +109,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     inline constexpr std::size_t kMaxCropPolygonVertices = crop_polygon::kMaxVertices;
@@ -120,6 +125,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     struct GeoreferencePose {
@@ -200,7 +206,6 @@ namespace lfs::core {
         std::shared_ptr<lfs::core::Camera> camera;
         int camera_uid = -1;
         bool training_enabled = true;
-        bool crop_effects_enabled = true;
         // In-memory payload no longer matches the source file (edited, generated,
         // pasted, ...); drives the embed-vs-reference decision on project save.
         bool payload_diverged = false;
@@ -222,6 +227,16 @@ namespace lfs::core {
         lfs::core::prop::AnimatableProperty<glm::mat4> local_transform{glm::mat4{1.0f}};
         lfs::core::prop::AnimatableProperty<bool> visible{true};
         lfs::core::prop::AnimatableProperty<bool> locked{false};
+
+        [[nodiscard]] std::optional<CropRole> cropRole() const {
+            if (cropbox)
+                return cropbox->role;
+            if (ellipsoid)
+                return ellipsoid->role;
+            if (crop_polygon)
+                return crop_polygon->role;
+            return std::nullopt;
+        }
 
         [[nodiscard]] const glm::mat4& transform() const { return local_transform.get(); }
         [[nodiscard]] bool isExternalPreview() const { return external_preview_; }
@@ -279,7 +294,6 @@ namespace lfs::core {
             bool visible = true;
             bool locked = false;
             bool training_enabled = true;
-            bool crop_effects_enabled = true;
             bool payload_diverged = false;
             bool point_cloud_source = false;
             PayloadHydrationState payload_hydration =
@@ -416,9 +430,10 @@ namespace lfs::core {
         // Scene-owner thread only. Render/visibility invalidation is not a content edit.
         [[nodiscard]] std::optional<CollisionSourceIdentity> collisionSourceIdentity(NodeId id) const;
         [[nodiscard]] struct CollisionSource captureCollisionSource(NodeId id, CollisionSourceIdentity* identity = nullptr) const;
-        NodeId addCropBox(const std::string& name, NodeId parent_id);
-        NodeId addEllipsoid(const std::string& name, NodeId parent_id);
-        // Returns the existing polygon of parent_id, or NULL_NODE for an invalid outline.
+        // Each returns the parent's existing volume of the same role and shape instead of a second one.
+        NodeId addCropBox(const std::string& name, NodeId parent_id, CropRole role = CropRole::Primary);
+        NodeId addEllipsoid(const std::string& name, NodeId parent_id, CropRole role = CropRole::Primary);
+        // Returns the existing polygon of parent_id with data.role, or NULL_NODE for an invalid outline.
         NodeId addCropPolygon(const std::string& name, NodeId parent_id, CropPolygonData data,
                               const glm::mat4& local_transform = glm::mat4(1.0f));
         NodeId addDataset(const std::string& name);
@@ -471,6 +486,8 @@ namespace lfs::core {
         // Robust local bounds for reveal timing; ignores the most distant sampled splats.
         [[nodiscard]] bool getNodeRevealBounds(NodeId id, glm::vec3& out_min, glm::vec3& out_max) const;
 
+        [[nodiscard]] NodeId getCropForRole(NodeId owner_id, CropRole role, NodeType type) const;
+        // The *ForSplat lookups return the primary volume: the splat's crop or the training ROI.
         [[nodiscard]] NodeId getCropBoxForSplat(NodeId splat_id) const;
         [[nodiscard]] NodeId getOrCreateCropBoxForSplat(NodeId splat_id);
         [[nodiscard]] CropBoxData* getCropBoxData(NodeId cropbox_id);
@@ -486,7 +503,6 @@ namespace lfs::core {
             glm::mat4 local_transform{1.0f};
             bool effectively_visible = false;
             bool parent_effectively_visible = false;
-            bool crop_effects_enabled = true;
         };
         [[nodiscard]] std::vector<RenderableCropBox> getRenderableCropBoxes() const;
 
@@ -504,7 +520,6 @@ namespace lfs::core {
             glm::mat4 local_transform{1.0f};
             bool effectively_visible = false;
             bool parent_effectively_visible = false;
-            bool crop_effects_enabled = true;
         };
         [[nodiscard]] std::vector<RenderableEllipsoid> getRenderableEllipsoids() const;
 
@@ -523,7 +538,6 @@ namespace lfs::core {
             glm::mat4 local_transform{1.0f};
             bool effectively_visible = false;
             bool parent_effectively_visible = false;
-            bool crop_effects_enabled = true;
         };
         [[nodiscard]] std::vector<RenderableCropPolygon> getRenderableCropPolygons() const;
 
@@ -784,6 +798,9 @@ namespace lfs::core {
         // touched.
         size_t rebaseCameraAssetPaths(const std::filesystem::path& old_root,
                                       const std::filesystem::path& new_root);
+        // Synchronizes each camera SceneNode mirror string (image/mask/depth_path) with
+        // its underlying Camera object after out-of-band discovery. Returns nodes updated.
+        size_t syncCameraAssetPaths(bool emit_mask_mutation = true, bool transient = true);
         // Aligns each camera's has_image with whether its image_path is a regular
         // file. Empty image_path is left unchanged (dummy/test cameras). Returns
         // the image names of cameras whose files are currently missing.
@@ -819,7 +836,7 @@ namespace lfs::core {
         [[nodiscard]] NodeId getTrainingModelNodeId() const;
 
         void setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name);
-        void syncTrainingModelTopology(size_t gaussian_count);
+        void syncTrainingModelTopology(size_t gaussian_count, bool notify_viewport = true);
 
         size_t getNodeCount() const { return nodes_.size(); }
         size_t getTotalGaussianCount() const;
@@ -838,14 +855,18 @@ namespace lfs::core {
         [[nodiscard]] std::vector<glm::mat4> getVisibleCameraSceneTransforms() const;
         [[nodiscard]] std::optional<glm::mat4> getCameraSceneTransformByUid(int uid) const;
 
-        void invalidateCache() {
+        void invalidateCache(const bool notify_viewport = true) {
             // Visibility rebuilds caches too; only geometry writers advance collision content.
             bounds_generation_.fetch_add(1, std::memory_order_release);
             model_cache_valid_.store(false, std::memory_order_release);
             transform_cache_valid_.store(false, std::memory_order_release);
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
-            publishRenderInvalidation();
+            if (notify_viewport) {
+                publishRenderInvalidation();
+            } else {
+                render_generation_.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
         void invalidateTransformCache() {
             transform_cache_valid_.store(false, std::memory_order_release);

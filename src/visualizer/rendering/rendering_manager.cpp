@@ -19,6 +19,7 @@
 #include "rendering/rendering.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 #include "rendering/selection_ops.hpp"
+#include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
 #include "sequencer/timeline.hpp"
 #include "theme/theme.hpp"
@@ -147,6 +148,10 @@ namespace lfs::vis {
         panel_grid_planes_.fill(clampGridPlane(plane));
     }
 
+    SplitViewPanelId RenderingManager::focusedGridPanelLocked() const {
+        return isSplitWipeActive() ? SplitViewPanelId::Left : split_view_service_.focusedPanel();
+    }
+
     // RenderingManager Implementation
     RenderingManager::RenderingManager() {
         (void)applyRenderingDefaults(settings_, UserPreferences::instance().renderingDefaults());
@@ -256,6 +261,13 @@ namespace lfs::vis {
     }
 
     void RenderingManager::markDirty(const DirtyMask flags, const FrameReason reason, std::string detail) {
+        // Splat data or selection may have changed in place unless the reason is SettingsChange.
+        if (reason != FrameReason::SettingsChange) {
+            if ((flags & DirtyFlag::SPLATS) != 0)
+                point_cloud_data_revision_.fetch_add(1, std::memory_order_relaxed);
+            if ((flags & DirtyFlag::SELECTION) != 0)
+                point_cloud_preview_selection_revision_.fetch_add(1, std::memory_order_relaxed);
+        }
         frame_demand_ledger_.request(FrameRequest{.reason = reason,
                                                   .scope = FrameScope::View,
                                                   .views = 1,
@@ -615,7 +627,6 @@ namespace lfs::vis {
         vulkan_viewport_image_size_ = size;
         vulkan_viewport_image_alloc_size_ = alloc_size.x > 0 && alloc_size.y > 0 ? alloc_size : size;
         vulkan_viewport_image_flip_y_ = flip_y;
-        vulkan_gt_comparison_content_size_ = {0, 0};
     }
 
     void RenderingManager::releaseSceneRenderResources() {
@@ -728,6 +739,13 @@ namespace lfs::vis {
             if (const auto result = validateEnvironmentMapForUser(path); !result)
                 return result;
         }
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            if (settings_.environment_mode != new_settings.environment_mode) {
+                project_environment_mode_explicit_ = true;
+            }
+            skybox_auto_enabled_on_open_ = false;
+        }
         if (new_settings.orthographic && new_settings.equirectangular) {
             auto projection_settings = new_settings;
             // Select the newly enabled projection. Ambiguous requests retain
@@ -744,12 +762,126 @@ namespace lfs::vis {
         return {};
     }
 
-    void RenderingManager::restoreSettingsFromProject(const RenderSettings& settings) {
-        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
-            (void)validateEnvironmentMapForUser(
-                core::utf8_to_path(settings.environment_map_path));
+    void RenderingManager::restoreSettingsFromProject(const RenderSettings& settings,
+                                                      const bool explicit_environment_mode) {
+        RenderSettings restored = settings;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            project_environment_mode_explicit_ = explicit_environment_mode;
+            if (!explicit_environment_mode &&
+                restored.environment_mode == EnvironmentBackgroundMode::SolidColor &&
+                skybox_auto_enabled_on_open_ && learned_skybox_ != nullptr) {
+                restored.environment_mode = EnvironmentBackgroundMode::Skybox;
+            }
+            skybox_auto_enabled_on_open_ = false;
         }
-        updateSettings(settings);
+        if (restored.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            (void)validateEnvironmentMapForUser(
+                core::utf8_to_path(restored.environment_map_path));
+        }
+        updateSettings(restored);
+    }
+
+    void RenderingManager::setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
+                                            const bool auto_enable_from_solid) {
+        bool changed = false;
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            learned_skybox_trainer_ = nullptr;
+            if (learned_skybox_ != snapshot &&
+                (!learned_skybox_ || !snapshot || learned_skybox_->revision != snapshot->revision ||
+                 learned_skybox_->degree != snapshot->degree || learned_skybox_->coeffs != snapshot->coeffs)) {
+                learned_skybox_ = std::move(snapshot);
+                changed = true;
+            }
+            if (auto_enable_from_solid && learned_skybox_) {
+                skybox_auto_enabled_on_open_ = true;
+                if (!project_environment_mode_explicit_ &&
+                    settings_.environment_mode == EnvironmentBackgroundMode::SolidColor) {
+                    settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                    changed = true;
+                    mode_changed = true;
+                }
+            } else if (!learned_skybox_) {
+                skybox_auto_enabled_on_open_ = false;
+                if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                    settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                    changed = true;
+                    mode_changed = true;
+                }
+            } else {
+                skybox_auto_enabled_on_open_ = false;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        } else if (changed) {
+            markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+        }
+    }
+
+    void RenderingManager::deactivateAutoSkyboxMode() {
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            skybox_auto_enabled_on_open_ = false;
+            if (!project_environment_mode_explicit_ &&
+                settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                mode_changed = true;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        }
+    }
+
+    void RenderingManager::clearLearnedSkybox() {
+        bool changed = false;
+        bool mode_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            if (learned_skybox_ != nullptr) {
+                learned_skybox_.reset();
+                changed = true;
+            }
+            learned_skybox_trainer_ = nullptr;
+            auto_enabled_skybox_trainer_ = nullptr;
+            skybox_auto_enabled_on_open_ = false;
+            project_environment_mode_explicit_ = false;
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+                changed = true;
+                mode_changed = true;
+            }
+        }
+        if (mode_changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        } else if (changed) {
+            markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+        }
+    }
+
+    bool RenderingManager::isEnvironmentModeExplicit() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return project_environment_mode_explicit_;
+    }
+
+    bool RenderingManager::hasLearnedSkybox() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return learned_skybox_ != nullptr;
+    }
+
+    std::shared_ptr<const lfs::core::SkyboxSHSnapshot> RenderingManager::learnedSkyboxSnapshot() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return learned_skybox_;
     }
 
     bool RenderingManager::setViewportRenderMode(std::string_view mode) {
@@ -799,8 +931,7 @@ namespace lfs::vis {
                 split_view_service_.isGTComparisonActive(sanitized_settings)) {
                 sanitized_settings.show_camera_frustums = false;
             }
-            const int focused_panel_index =
-                static_cast<int>(splitViewPanelIndex(split_view_service_.focusedPanel()));
+            const auto focused_panel_index = splitViewPanelIndex(focusedGridPanelLocked());
             const bool grid_plane_changed = settings_.grid_plane != sanitized_settings.grid_plane;
             lod_enabled_turned_on = !settings_.lod_enabled && sanitized_settings.lod_enabled;
             lod_request_changed =
@@ -859,7 +990,7 @@ namespace lfs::vis {
             } else {
                 syncGridPlanesLocked(settings_.grid_plane);
             }
-            markDirty(dirty_flags, lfs::vis::FrameReason::SceneChange);
+            markDirty(dirty_flags, lfs::vis::FrameReason::SettingsChange);
         }
 
         if (lod_request_changed && lod_controller_) {
@@ -969,9 +1100,14 @@ namespace lfs::vis {
     }
 
     void RenderingManager::advanceSplitOffset() {
-        std::lock_guard<std::mutex> lock(settings_mutex_);
-        split_view_service_.advanceSplitOffset(settings_);
-        markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
+        SplitViewService::ModeChangeResult result;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            split_view_service_.advanceSplitOffset(settings_);
+            result = split_view_service_.handleComparableNodesChanged(settings_, services().sceneOrNull());
+            markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
+        }
+        applySplitModeChange(result);
     }
 
     SplitViewInfo RenderingManager::getSplitViewInfo() const {
@@ -1005,9 +1141,9 @@ namespace lfs::vis {
                });
     }
 
-    bool RenderingManager::isPLYComparisonActive() const {
+    bool RenderingManager::isNodeComparisonActive() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        return splitViewUsesPLYComparison(settings_.split_view_mode);
+        return splitViewUsesNodeComparison(settings_.split_view_mode);
     }
 
     GTComparisonMode RenderingManager::getGTComparisonMode() const {
@@ -1020,9 +1156,154 @@ namespace lfs::vis {
         return settings_.split_view_mode;
     }
 
+    bool RenderingManager::setSplitViewMode(const SplitViewMode mode, const Viewport* const primary_viewport) {
+        if (independent_panel_overrides_) {
+            return false;
+        }
+        if (splitViewUsesGTComparison(mode) && !isGTComparisonActive() && !hasGTComparisonAvailable()) {
+            LOG_WARN("GT comparison requires a loaded dataset with source images");
+            return false;
+        }
+        if (mode == SplitViewMode::IndependentDual && !isIndependentSplitViewActive() && !primary_viewport) {
+            return false;
+        }
+        if (splitViewUsesNodeComparison(mode)) {
+            const auto* const scene_manager = services().sceneOrNull();
+            std::optional<int32_t> left_id;
+            std::optional<int32_t> right_id;
+            size_t offset = 0;
+            {
+                std::lock_guard<std::mutex> lock(settings_mutex_);
+                left_id = settings_.split_view_left_node_id;
+                right_id = settings_.split_view_right_node_id;
+                offset = settings_.split_view_offset;
+            }
+            if (!scene_manager ||
+                !resolveNodeComparisonPair(scene_manager->getScene(), offset, left_id, right_id).has_value()) {
+                return false;
+            }
+        }
+        SplitViewService::ModeChangeResult result;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            result = split_view_service_.setMode(settings_, mode, primary_viewport);
+            if (result.current_mode == SplitViewMode::IndependentDual &&
+                (result.mode_changed || result.render_settings_changed)) {
+                syncGridPlanesLocked(settings_.grid_plane);
+            }
+            if (result.mode_changed || result.render_settings_changed) {
+                if (splitViewUsesGTComparison(result.current_mode) ||
+                    splitViewUsesGTComparison(result.previous_mode)) {
+                    markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::SPLATS | DirtyFlag::OVERLAY,
+                              lfs::vis::FrameReason::SceneChange);
+                } else if (result.current_mode == SplitViewMode::IndependentDual ||
+                           result.previous_mode == SplitViewMode::IndependentDual) {
+                    markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::CAMERA | DirtyFlag::OVERLAY,
+                              lfs::vis::FrameReason::CameraMotion);
+                } else {
+                    markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::OVERLAY,
+                              lfs::vis::FrameReason::SettingsChange);
+                }
+            }
+        }
+        applySplitModeChange(result);
+        if (splitViewUsesGTComparison(result.previous_mode) &&
+            !splitViewUsesGTComparison(result.current_mode)) {
+            invalidateCameraMetricsRequests(true);
+        }
+        return true;
+    }
+
+    bool RenderingManager::setSplitViewNode(const SplitViewPanelId panel,
+                                            const std::optional<int32_t> node_id,
+                                            const bool enter_comparison) {
+        if (independent_panel_overrides_) {
+            return false;
+        }
+        auto* const scene_manager = services().sceneOrNull();
+        if (node_id && *node_id != core::NULL_NODE) {
+            if (!scene_manager) {
+                return false;
+            }
+            const auto& scene = scene_manager->getScene();
+            const auto* const node = scene.getNodeById(*node_id);
+            if (!node || !isNodeComparable(scene, *node)) {
+                return false;
+            }
+        }
+        SplitViewService::ModeChangeResult result;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            result = split_view_service_.setNodeComparisonNode(
+                settings_, scene_manager, panel, node_id, enter_comparison);
+            if (result.mode_changed || result.render_settings_changed) {
+                markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
+            }
+        }
+        applySplitModeChange(result);
+        if (splitViewUsesGTComparison(result.previous_mode) &&
+            !splitViewUsesGTComparison(result.current_mode)) {
+            invalidateCameraMetricsRequests(true);
+        }
+        return true;
+    }
+
+    bool RenderingManager::setSplitViewNodes(const std::optional<int32_t> left_node_id,
+                                             const std::optional<int32_t> right_node_id,
+                                             const bool enter_comparison) {
+        if (independent_panel_overrides_) {
+            return false;
+        }
+        auto* const scene_manager = services().sceneOrNull();
+        const auto validate_id = [scene_manager](const std::optional<int32_t> id) {
+            if (!id || *id == core::NULL_NODE) {
+                return true;
+            }
+            if (!scene_manager) {
+                return false;
+            }
+            const auto& scene = scene_manager->getScene();
+            const auto* const node = scene.getNodeById(*id);
+            return node && isNodeComparable(scene, *node);
+        };
+        if (!validate_id(left_node_id) || !validate_id(right_node_id)) {
+            return false;
+        }
+        SplitViewService::ModeChangeResult result;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            result = split_view_service_.setNodeComparisonNodes(
+                settings_, scene_manager, left_node_id, right_node_id, enter_comparison);
+            if (result.mode_changed || result.render_settings_changed) {
+                markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
+            }
+        }
+        applySplitModeChange(result);
+        if (splitViewUsesGTComparison(result.previous_mode) &&
+            !splitViewUsesGTComparison(result.current_mode)) {
+            invalidateCameraMetricsRequests(true);
+        }
+        return true;
+    }
+
+    std::pair<std::optional<int32_t>, std::optional<int32_t>> RenderingManager::getSplitViewNodes() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return {settings_.split_view_left_node_id, settings_.split_view_right_node_id};
+    }
+
     bool RenderingManager::isIndependentSplitViewActive() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        return split_view_service_.isIndependentDualActive(settings_);
+        return split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive();
+    }
+
+    void RenderingManager::setIndependentPanelOverrides(std::optional<IndependentSplitOverrides> overrides) {
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            independent_panel_overrides_ = std::move(overrides);
+            if (split_view_service_.isIndependentDualActive(settings_))
+                settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())];
+        }
+        markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
     }
 
     float RenderingManager::getSplitPosition() const {
@@ -1034,7 +1315,7 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         split_view_service_.setFocusedPanel(panel);
         if (split_view_service_.isIndependentDualActive(settings_)) {
-            settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(panel)];
+            settings_.grid_plane = panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())];
         }
     }
 
@@ -1047,12 +1328,13 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         const int clamped_plane = clampGridPlane(plane);
         const bool independent_split_active = split_view_service_.isIndependentDualActive(settings_);
+        const auto grid_panel = isSplitWipeActive() ? SplitViewPanelId::Left : panel;
         if (independent_split_active) {
-            panel_grid_planes_[splitViewPanelIndex(panel)] = clamped_plane;
+            panel_grid_planes_[splitViewPanelIndex(grid_panel)] = clamped_plane;
         } else {
             syncGridPlanesLocked(clamped_plane);
         }
-        if (!independent_split_active || split_view_service_.focusedPanel() == panel) {
+        if (!independent_split_active || focusedGridPanelLocked() == grid_panel) {
             settings_.grid_plane = clamped_plane;
         }
         markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -1306,7 +1588,7 @@ namespace lfs::vis {
 
     Viewport& RenderingManager::resolvePanelViewport(Viewport& primary_viewport, const SplitViewPanelId panel) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        if (split_view_service_.isIndependentDualActive(settings_) &&
+        if (split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive() &&
             panel == SplitViewPanelId::Right) {
             return split_view_service_.secondaryViewport();
         }
@@ -1317,7 +1599,7 @@ namespace lfs::vis {
         const Viewport& primary_viewport,
         const SplitViewPanelId panel) const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        if (split_view_service_.isIndependentDualActive(settings_) &&
+        if (split_view_service_.isIndependentDualActive(settings_) && !isSplitWipeActive() &&
             panel == SplitViewPanelId::Right) {
             return split_view_service_.secondaryViewport();
         }

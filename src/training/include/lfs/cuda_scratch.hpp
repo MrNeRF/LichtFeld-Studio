@@ -54,8 +54,7 @@ namespace lfs::training::cuda_scratch {
         lfs::core::StreamOrderedCudaAllocator, VramProfilerAllocationHooks>;
     using CubWorkspace = lfs::core::CudaCubWorkspace<DeviceBuffer, TrainingCubWorkspaceTraits>;
 
-    // Reused by the q16 mutation codec. Mutation calls are serialized by the
-    // live-model mutation guard, so one process-local workspace is sufficient.
+    // Lives for one q16 re-encode, so a split leaves none of it on the device.
     struct Q16BlockRunWorkspace {
         lfs::core::Tensor flags;
         lfs::core::Tensor compact;

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/image_io.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
@@ -413,12 +414,12 @@ TEST_F(MissingDatasetImagesTest, TransformsImagePathResolvesUppercasePngWithoutE
     write_text_file(dataset_dir / "images_8/frame-one.PNG", "image");
     write_text_file(dataset_dir / "images_8/frame-two.PNG", "image");
 
-    EXPECT_EQ(lfs::io::GetTransformImagePath(dataset_dir, "images_8/frame-one"),
-              dataset_dir / "images_8/frame-one.PNG");
-    EXPECT_EQ(lfs::io::GetTransformImagePath(dataset_dir, "images_8/frame-two"),
-              dataset_dir / "images_8/frame-two.PNG");
-    EXPECT_EQ(lfs::io::GetTransformImagePath(dataset_dir, "images_8\\frame-one"),
-              dataset_dir / "images_8/frame-one.PNG");
+    EXPECT_TRUE(lfs::core::native_fs::equivalent(
+        lfs::io::GetTransformImagePath(dataset_dir, "images_8/frame-one"), dataset_dir / "images_8/frame-one.PNG"));
+    EXPECT_TRUE(lfs::core::native_fs::equivalent(
+        lfs::io::GetTransformImagePath(dataset_dir, "images_8/frame-two"), dataset_dir / "images_8/frame-two.PNG"));
+    EXPECT_TRUE(lfs::core::native_fs::equivalent(
+        lfs::io::GetTransformImagePath(dataset_dir, "images_8\\frame-one"), dataset_dir / "images_8/frame-one.PNG"));
 }
 
 TEST_F(MissingDatasetImagesTest, TransformsImagePathKeepsExistingResolutionPrecedence) {

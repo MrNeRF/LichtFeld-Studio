@@ -20,7 +20,8 @@ namespace lfs::core::param {
         PropertyGroupBuilder<OptimizationParameters>("optimization", "Optimization")
             // Training control
             .size_prop(&OptimizationParameters::iterations,
-                       "iterations", "Max Iterations", d.iterations, 1, 1000000,
+                       "iterations", "Max Iterations", d.iterations, 1,
+                       static_cast<size_t>(std::numeric_limits<int>::max()),
                        "Maximum number of training iterations")
             .json_required()
             .locale("training_params.iterations")
@@ -34,7 +35,7 @@ namespace lfs::core::param {
             .json_required()
             .all_strategies()
             .size_prop(&OptimizationParameters::sh_degree_interval,
-                       "sh_degree_interval", "SH Interval", d.sh_degree_interval, 100, 10000,
+                       "sh_degree_interval", "SH Interval", d.sh_degree_interval, 1, 10000,
                        "Iterations between SH degree increases")
             .locale("training.refinement.sh_upgrade_every")
             .tooltip("training.tooltip.sh_upgrade_every")
@@ -583,16 +584,6 @@ namespace lfs::core::param {
             .strategies({"igs+"})
             // MRNF strategy parameters
             .all_strategies()
-            .float_prop(&OptimizationParameters::growth_grad_threshold,
-                        "growth_grad_threshold", "Growth Grad Threshold", d.growth_grad_threshold, 0.0f, 1.0f,
-                        "Min refine weight for growth candidacy (MRNF)")
-            .locale("training.advanced.growth_grad_threshold")
-            .tooltip("training.tooltip.growth_grad_threshold")
-            .precision(4)
-            .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .strategies({"mrnf"})
-            .all_strategies()
             .float_prop(&OptimizationParameters::grow_fraction,
                         "grow_fraction", "Grow Fraction", d.grow_fraction, 0.0f, 1.0f,
                         "Fraction of above-threshold splats to grow (MRNF)")
@@ -610,14 +601,6 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.grow_until_iter")
             .precision(0)
             .ui_step(1000)
-            .strategies({"mrnf"})
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::growth_exchange,
-                       "growth_exchange", "Growth Exchange", d.growth_exchange,
-                       "Keeps error-guided growth working at the splat cap by freeing the splats whose removal changes the image least (MRNF)")
-            .locale("training.advanced.growth_exchange")
-            .tooltip("training.tooltip.growth_exchange")
-            .flags(PROP_ADVANCED)
             .strategies({"mrnf"})
             .all_strategies()
             .float_prop(&OptimizationParameters::opacity_decay,
@@ -718,6 +701,17 @@ namespace lfs::core::param {
             .locale("training_params.pose_opt")
             .tooltip("training.tooltip.pose_opt")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::calibration_correction,
+                       "calibration_correction", "Calibration Correction", d.calibration_correction,
+                       "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
+                       "(rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that "
+                       "disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step "
+                       "count; evaluation scores each held-out view as rendered and, in addition, after aligning the render "
+                       "to the photo.")
+            .locale("training_params.calibration_correction")
+            .tooltip("training.tooltip.calibration_correction")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .bool_prop(&OptimizationParameters::use_ppisp,
                        "ppisp", "PPISP", d.use_ppisp,
                        "Enable per-camera physically plausible image signal processing")
@@ -762,7 +756,7 @@ namespace lfs::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Exposure and white balance used to evaluate held-out photos: nearest blends the training photos shot just before and after, mean uses one average setting")
+                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -818,6 +812,12 @@ namespace lfs::core::param {
                        "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
@@ -1105,7 +1105,8 @@ namespace lfs::core::param {
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
-                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"}},
+                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
+                        {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")

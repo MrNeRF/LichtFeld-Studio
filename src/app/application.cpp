@@ -32,6 +32,7 @@
 #include "io/project_recovery.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
+#include "training/session_colors.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/training/training_manager.hpp"
@@ -39,7 +40,9 @@
 
 #include "app/mcp_gui_tools.hpp"
 #include "gui/gpu_memory_query.hpp"
+#include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/missing_dataset_images.hpp"
 #include "io/video/video_encoder.hpp"
 #include "io/video/video_export_schedule.hpp"
 #include "mcp/mcp_http_server.hpp"
@@ -155,7 +158,8 @@ namespace lfs::app {
         [[nodiscard]] lfs::Error training_project_error(
             const lfs::ErrorCode code,
             std::string detail,
-            const lfs::core::SourceSite source) {
+            const lfs::core::SourceSite source,
+            lfs::SmallFields fields = {}) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = code,
                 .domain = lfs::ErrorDomain::App,
@@ -163,6 +167,7 @@ namespace lfs::app {
                     "The training project could not be restored.",
                 .detail = std::move(detail),
                 .detection = source,
+                .fields = std::move(fields),
             });
         }
 
@@ -219,6 +224,10 @@ namespace lfs::app {
                 auto external = io::project::resolve_path_reference(
                     document->references(), path.parent_path(),
                     **dataset_ref);
+                if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                    io::Loader::isDatasetPath(*external)) {
+                    external = io::resolve_dataset_root(*external);
+                }
                 if (external && lfs::core::native_fs::is_directory(*external)) {
                     dataset_root = std::move(*external);
                 }
@@ -274,11 +283,45 @@ namespace lfs::app {
                 }
             }
 
+            // Preserve an explicit manifest file (.opf / .json) when the resolved
+            // directory contains multiple manifests or dual format markers.
+            const auto resolve_dataset_load_target =
+                [&](const std::filesystem::path& root,
+                    const std::filesystem::path& saved_data_path) -> std::filesystem::path {
+                if (!saved_data_path.empty()) {
+                    const auto ext = io::detail::normalize_lookup_key(saved_data_path.extension());
+                    if (ext == ".opf" || ext == ".json") {
+                        if (const auto manifest = root / saved_data_path.filename();
+                            core::native_fs::is_regular_file(manifest)) {
+                            return manifest;
+                        }
+                    }
+                }
+                if (const auto manifest = document->parameters().embedded_dataset();
+                    manifest && *manifest) {
+                    std::filesystem::path unique_opf;
+                    size_t opf_count = 0;
+                    for (const auto& entry : (*manifest)->entries) {
+                        const auto rel = core::utf8_to_path(entry.rel_path);
+                        if (rel.parent_path().empty() && io::detail::has_opf_extension(rel)) {
+                            unique_opf = root / rel;
+                            ++opf_count;
+                        }
+                    }
+                    if (opf_count == 1 && core::native_fs::is_regular_file(unique_opf)) {
+                        return unique_opf;
+                    }
+                }
+                return root;
+            };
+            const auto dataset_load_target =
+                resolve_dataset_load_target(*dataset_root, snapshot->dataset.data_path);
+
             // Without -o, exports land beside the project.
             if (!params.dataset.output_path_explicit)
                 params.dataset.output_path = path.parent_path();
             io::project::adopt_project_training_parameters(
-                params, std::move(*snapshot), std::move(*dataset_root),
+                params, std::move(*snapshot), dataset_load_target,
                 std::move(images_folder), document->references(), path.parent_path());
             // The dataset load disables these cameras again, matched by uid
             // as for a checkpoint's disabled cameras.
@@ -527,6 +570,10 @@ namespace lfs::app {
                 std::move(**parsed_params);
             const auto checkpoint_dataset_path =
                 checkpoint_params.dataset.data_path;
+            const auto checkpoint_dataset_root =
+                io::resolve_dataset_root(checkpoint_dataset_path);
+            checkpoint_params.dataset.images = core::path_to_generic_utf8(core::path_from_source_format(
+                core::utf8_to_path(checkpoint_params.dataset.images), checkpoint_dataset_root));
             const auto checkpoint_images_folder =
                 checkpoint_params.dataset.images;
 
@@ -535,8 +582,8 @@ namespace lfs::app {
             std::error_code dataset_error;
             const bool same_dataset = cli_params.dataset.data_path.empty() ||
                                       lfs::core::native_fs::equivalent(
-                                          cli_params.dataset.data_path,
-                                          checkpoint_params.dataset.data_path, dataset_error);
+                                          io::resolve_dataset_root(cli_params.dataset.data_path),
+                                          checkpoint_dataset_root, dataset_error);
             const auto snapshot_source_path = same_dataset
                                                   ? recovery_document.document().source_path()
                                                   : std::nullopt;
@@ -549,12 +596,17 @@ namespace lfs::app {
                     dataset_ref && *dataset_ref) {
                     auto external = io::project::resolve_path_reference(
                         recovery_document.document().references(), path.parent_path(), **dataset_ref);
+                    if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                        io::Loader::isDatasetPath(*external)) {
+                        external = io::resolve_dataset_root(*external);
+                    }
                     if (external && lfs::core::native_fs::is_directory(*external)) {
                         resolved_dataset = std::move(*external);
                     }
                 }
-                if (!resolved_dataset && lfs::core::native_fs::is_directory(checkpoint_dataset_path)) {
-                    resolved_dataset = checkpoint_dataset_path;
+                if (!resolved_dataset && !checkpoint_dataset_root.empty() &&
+                    lfs::core::native_fs::is_directory(checkpoint_dataset_root)) {
+                    resolved_dataset = checkpoint_dataset_root;
                 }
                 if (!resolved_dataset) {
                     const auto manifest = recovery_document.document().parameters().embedded_dataset();
@@ -581,7 +633,17 @@ namespace lfs::app {
                         "The project's dataset is neither reachable nor completely embedded",
                         LFS_SOURCE_SITE_CURRENT());
                 }
-                checkpoint_params.dataset.data_path = std::move(*resolved_dataset);
+                auto load_target = std::move(*resolved_dataset);
+                if (!checkpoint_dataset_path.empty()) {
+                    const auto ext = io::detail::normalize_lookup_key(checkpoint_dataset_path.extension());
+                    if (ext == ".opf" || ext == ".json") {
+                        if (const auto manifest = load_target / checkpoint_dataset_path.filename();
+                            core::native_fs::is_regular_file(manifest)) {
+                            load_target = manifest;
+                        }
+                    }
+                }
+                checkpoint_params.dataset.data_path = std::move(load_target);
             }
             if (!cli_params.dataset.output_path.empty()) {
                 checkpoint_params.dataset.output_path =
@@ -644,26 +706,36 @@ namespace lfs::app {
                     LFS_SOURCE_SITE_CURRENT());
             }
 
+            const auto effective_dataset_root =
+                io::resolve_dataset_root(checkpoint_params.dataset.data_path);
             const bool dataset_root_changed =
-                checkpoint_params.dataset.data_path != checkpoint_dataset_path;
+                effective_dataset_root != checkpoint_dataset_root;
             const bool images_folder_changed =
                 checkpoint_params.dataset.images != checkpoint_images_folder;
             if (dataset_root_changed) {
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_dataset_path, checkpoint_params.dataset.data_path);
+                    checkpoint_dataset_root, effective_dataset_root);
             }
             if (images_folder_changed) {
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_params.dataset.data_path / checkpoint_images_folder,
-                    checkpoint_params.dataset.data_path / checkpoint_params.dataset.images);
+                    effective_dataset_root / core::utf8_to_path(checkpoint_images_folder),
+                    effective_dataset_root / core::utf8_to_path(checkpoint_params.dataset.images));
             }
             if (dataset_root_changed || images_folder_changed) {
                 const auto missing_images = scene.revalidateCameraImagePresence();
                 if (!missing_images.empty()) {
+                    std::vector<std::string> missing_paths;
+                    for (const auto& camera : scene.getAllCameras()) {
+                        if (!camera->has_image() && !camera->image_path().empty())
+                            missing_paths.push_back(core::path_to_utf8(camera->image_path()));
+                    }
+                    lfs::SmallFields fields;
+                    fields.add("missing_count", static_cast<std::int64_t>(missing_images.size()));
+                    fields.add("examples", io::join_missing_dataset_image_examples(missing_paths));
                     return training_project_error(
                         lfs::ErrorCode::InvalidArgument,
                         "The supplied dataset is not compatible with the resumed project's cameras",
-                        LFS_SOURCE_SITE_CURRENT());
+                        LFS_SOURCE_SITE_CURRENT(), std::move(fields));
                 }
             }
             if (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
@@ -709,8 +781,8 @@ namespace lfs::app {
                     }
                 }
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_params.dataset.data_path,
-                    checkpoint_params.dataset.data_path);
+                    effective_dataset_root,
+                    effective_dataset_root);
                 LOG_DEBUG("Bound {} sidecar masks to resumed project cameras", bound_mask_count);
             }
             if (hydration->checkpoint_header->iteration < 0) {
@@ -991,13 +1063,33 @@ namespace lfs::app {
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
             HeadlessPluginSignalGuard plugin_signals;
-            const auto export_and_shutdown = [](std::unique_ptr<training::Trainer>& trainer,
-                                                const core::param::TrainingParameters& export_params) {
+            const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
+                                                            const core::param::TrainingParameters& export_params,
+                                                            core::Scene& scene) {
                 auto result = training::export_final_splats(*trainer, export_params);
+                auto session_colors = result ? training::prepare_session_colors(*trainer, export_params)
+                                             : lfs::Result<std::optional<training::SessionColors>>{std::nullopt};
                 trainer->shutdown();
                 static_cast<void>(trainer.release());
                 if (!result) {
                     LOG_ERROR("{}", lfs::format_for_developer(result.error()));
+                    return false;
+                }
+                if (!session_colors) {
+                    LOG_ERROR("{}", lfs::format_for_developer(session_colors.error()));
+                    return false;
+                }
+                if (!*session_colors)
+                    return true;
+                // The main outputs are written; the session runs need the device the main model holds.
+                scene.clear();
+                core::Tensor::trim_memory_pool();
+                if (auto refit = training::run_session_colors(**session_colors, coordinator.stop_token()); !refit) {
+                    if (refit.error().code() == lfs::ErrorCode::Cancelled) {
+                        LOG_WARN("{}; the main outputs are complete", lfs::format_for_developer(refit.error()));
+                        return true;
+                    }
+                    LOG_ERROR("{}", lfs::format_for_developer(refit.error()));
                     return false;
                 }
                 return true;
@@ -1102,7 +1194,7 @@ namespace lfs::app {
                                 rebound.error()));
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, with_export_folder(*params, params->resume_project->parent_path())))
+                    if (!export_and_shutdown(trainer, with_export_folder(*params, params->resume_project->parent_path()), scene))
                         return 1;
                 } else if (params->resume_checkpoint) {
                     const auto ckpt_params_result = loadCheckpointParams(*params, scene);
@@ -1150,7 +1242,7 @@ namespace lfs::app {
                         }
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path)))
+                    if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path), scene))
                         return 1;
                 } else {
                     if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
@@ -1197,7 +1289,7 @@ namespace lfs::app {
                         }
                         return 1;
                     }
-                    if (!export_and_shutdown(trainer, *params))
+                    if (!export_and_shutdown(trainer, *params, scene))
                         return 1;
                 }
 

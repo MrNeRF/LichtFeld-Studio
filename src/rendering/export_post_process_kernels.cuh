@@ -29,10 +29,33 @@ namespace lfs::rendering::exportpp {
         float center_x = 0.0f;
         float center_y = 0.0f;
         bool equirect_view = false;
+        bool orthographic = false;
         float exposure_factor = 1.0f;
-        float env_rotation_radians = 0.0f;
+        float env_rot_cos = 1.0f;
+        float env_rot_sin = 0.0f;
         int env_width = 0;
         int env_height = 0;
+    };
+
+    struct SkyboxCompositeParams {
+        float rotation[9];             // camera rotation, glm::mat3 memory order (column-major)
+        float skybox_world_to_data[9]; // visualizer -> data world basis, column-major
+        float coeffs[48];              // [K, 3] row-major SH coefficients
+        int degree = 3;
+        int full_width = 0;
+        int full_height = 0;
+        int band_width = 0;
+        int band_height = 0;
+        int y_offset = 0;
+        float focal_x = 0.0f;
+        float focal_y = 0.0f;
+        float center_x = 0.0f;
+        float center_y = 0.0f;
+        bool equirect_view = false;
+        bool orthographic = false;
+        float exposure_factor = 1.0f;
+        float env_rot_cos = 1.0f;
+        float env_rot_sin = 0.0f;
     };
 
     // out u8 HWC RGB = mix(shaded_environment, rgb, alpha) with straight alpha;
@@ -40,5 +63,9 @@ namespace lfs::rendering::exportpp {
     cudaError_t launchCompositeEnvironmentBand(const CompositeParams& params, const float* env_pixels,
                                                const float* rgb_chw, const float* alpha, unsigned char* dst,
                                                cudaStream_t stream);
+
+    // out u8 HWC RGB = mix(max(sh_skybox * exposure_factor, 0), rgb, alpha) with straight alpha.
+    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* rgb_chw,
+                                          const float* alpha, unsigned char* dst, cudaStream_t stream);
 
 } // namespace lfs::rendering::exportpp

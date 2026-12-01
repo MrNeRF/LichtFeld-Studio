@@ -14,6 +14,7 @@ import lichtfeld as lf
 from . import rml_widgets as w
 from .types import Panel
 from .panels import panel_class
+from .utils import refresh_scene_sidecars
 from .preview_geometry import THUMB_ROW_DP, visible_thumbnail_range, view_to_source, source_to_view
 from .preview_metadata import PreviewMetadata, SourceChangedError
 from .preview_masking import FrameMaskEditor, MaskApply
@@ -57,7 +58,6 @@ def _sam_confirmation_rml(message):
                    for i, part in enumerate(paragraphs))
 
 
-_instance = None
 _pending_open = None
 _RML_PATH_SAFE_CHARS = "/:._-~"
 
@@ -70,8 +70,7 @@ def _encode_rml_path(path: Path | str) -> str:
 class ImagePreviewPanel(Panel):
 
     def __init__(self):
-        global _instance, _pending_open
-        _instance = self
+        global _pending_open
 
         self._image_paths: list[Path] = []
         self._mask_paths: list[Optional[Path]] = []
@@ -307,7 +306,7 @@ class ImagePreviewPanel(Panel):
             ("sam-candidate-1", lambda _ev: self._sam_candidate(1)),
             ("sam-candidate-2", lambda _ev: self._sam_candidate(2)),
             ("btn-picker", lambda _ev: self._toggle_picker()),
-            ("btn-refresh", lambda _ev: self._refresh_sources()),
+            ("btn-refresh", lambda _ev: self._refresh_sources_from_disk()),
             ("btn-apply-render-color", lambda _ev: self._apply_sampled_color("render")),
             ("btn-apply-training-color", lambda _ev: self._apply_sampled_color("training")),
         ]:
@@ -414,12 +413,25 @@ class ImagePreviewPanel(Panel):
 
         return needs_redraw
 
+    def _refresh_sources_from_disk(self):
+        refresh_scene_sidecars()
+        self._refresh_sources()
+
     def on_unmount(self, doc):
         self._default_reset.unmount()
-        self._sam_cancel()
-        if self._sam_sequence:
-            lf.ui.sam_preview_end_sequence(self._sam_sequence["run"])
-            self._sam_sequence = None
+        registered = lf.ui.get_panel_object(self.id)
+        # Builtins may be registered through panels.LazyPanel, which owns the
+        # implementation without changing its lifecycle callbacks.
+        same_instance = registered is self or getattr(registered, "_implementation", None) is self
+        if lf.ui.is_panel_enabled(self.id) and same_instance:
+            # A host/document transfer keeps the editing session, but its GPU
+            # texture must be released before the old window device goes away.
+            self._sam_release_texture()
+        else:
+            self._sam_cancel()
+            if self._sam_sequence:
+                lf.ui.sam_preview_end_sequence(self._sam_sequence["run"])
+                self._sam_sequence = None
         self._sample_request = None
         self._metadata.close()
         self._unsubscribe_reactive_state()
@@ -2948,9 +2960,7 @@ def open_image_preview(image_paths: list[Path], mask_paths: list[Path],
     elif assisted:
         _pending_open += (True, weights)
     lf.ui.set_panel_enabled("lfs.image_preview", True)
-    panel = _instance
-    if panel is None:
-        panel = lf.ui.get_panel_object("lfs.image_preview")
+    panel = lf.ui.get_panel_object("lfs.image_preview")
     pending = _pending_open
     if panel and pending is not None:
         _pending_open = None
@@ -2965,6 +2975,7 @@ def open_camera_preview_by_uid(cam_uid: int):
     scene = lf.get_scene()
     if not scene:
         return
+    refresh_scene_sidecars(scene)
     nodes = scene.get_nodes()
     target = None
     for node in nodes:

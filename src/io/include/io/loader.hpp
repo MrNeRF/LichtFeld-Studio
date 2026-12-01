@@ -49,7 +49,8 @@ namespace lfs::io {
     enum class DatasetType {
         Unknown,
         COLMAP,
-        Transforms
+        Transforms,
+        OPF
     };
 
     // Centralize dataset enum
@@ -72,6 +73,9 @@ namespace lfs::io {
         bool load_depths = false;
         bool load_normals = false;
         bool mesh_geometry_only = false;
+        // Export needs every splat, including the leaves of a streamed RAD.
+        // Other formats already load their complete payload.
+        bool full_detail = false;
         // When true, a normal map that fails the size contract is ignored (one
         // warning naming the file) so auto-generate can overwrite it. When false,
         // the load fails with NORMAL_SIZE_MISMATCH as before.
@@ -228,5 +232,11 @@ namespace lfs::io {
     /// Use this for PLY files that are NOT Gaussian splats
     LFS_IO_API std::expected<PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options = {});
+
+    /// Collect core files referenced by an OPF dataset (manifest, OPF JSONs,
+    /// selected point cloud glTF + buffers, and images) for dataset embedding.
+    [[nodiscard]] LFS_IO_API std::vector<std::pair<std::filesystem::path, std::string>>
+    collect_opf_embeddable_files(const std::filesystem::path& path,
+                                 const std::string& images_folder = {});
 
 } // namespace lfs::io

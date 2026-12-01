@@ -6,12 +6,17 @@ layout(location = 0) in vec2 TexCoord;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D u_environment;
+layout(set = 0, binding = 1) uniform SkyboxShUniform {
+    vec4 coeffs[16]; // xyz = RGB SH coeff k, w = unused
+    ivec4 meta;      // x = degree (0..3)
+} u_skybox;
 
 layout(push_constant) uniform EnvPush {
     mat4 cam_to_world;       // upper-left mat3 = camera rotation; w col unused
-    vec4 intrinsics;         // focal_x, focal_y, cx, cy
+    vec4 intrinsics;         // focal_x, focal_y, cx, cy (top-origin)
     vec4 viewport_exposure;  // viewport.xy, exposure, rotation_radians
-    vec4 flags;              // x = is_equirectangular_view
+    vec4 flags;              // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
+    vec4 rect_origin_size;   // framebuffer rect offset.xy, extent.xy (top-origin, immune to quad_flip_y)
 } push;
 
 vec3 rotate_y(vec3 v, float angle) {
@@ -29,17 +34,56 @@ vec3 aces_tonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+vec3 eval_skybox_sh(vec3 d) {
+    int deg = clamp(u_skybox.meta.x, 0, 3);
+    vec3 rgb = vec3(0.5) + u_skybox.coeffs[0].rgb * 0.28209479177387814;
+    if (deg >= 1) {
+        const float C1 = 0.4886025119029199;
+        rgb += u_skybox.coeffs[1].rgb * (-C1 * d.y);
+        rgb += u_skybox.coeffs[2].rgb * (C1 * d.z);
+        rgb += u_skybox.coeffs[3].rgb * (-C1 * d.x);
+    }
+    if (deg >= 2) {
+        float xx = d.x * d.x;
+        float yy = d.y * d.y;
+        float zz = d.z * d.z;
+        float xy = d.x * d.y;
+        float yz = d.y * d.z;
+        float xz = d.x * d.z;
+        rgb += u_skybox.coeffs[4].rgb * (1.0925484305920792 * xy);
+        rgb += u_skybox.coeffs[5].rgb * (-1.0925484305920792 * yz);
+        rgb += u_skybox.coeffs[6].rgb * (0.31539156525252005 * (2.0 * zz - xx - yy));
+        rgb += u_skybox.coeffs[7].rgb * (-1.0925484305920792 * xz);
+        rgb += u_skybox.coeffs[8].rgb * (0.5462742152960396 * (xx - yy));
+        if (deg >= 3) {
+            rgb += u_skybox.coeffs[9].rgb * (-0.5900435899266435 * d.y * (3.0 * xx - yy));
+            rgb += u_skybox.coeffs[10].rgb * (2.890611442640554 * xy * d.z);
+            rgb += u_skybox.coeffs[11].rgb * (-0.4570457994644658 * d.y * (4.0 * zz - xx - yy));
+            rgb += u_skybox.coeffs[12].rgb * (0.3731763325901154 * d.z * (2.0 * zz - 3.0 * xx - 3.0 * yy));
+            rgb += u_skybox.coeffs[13].rgb * (-0.4570457994644658 * d.x * (4.0 * zz - xx - yy));
+            rgb += u_skybox.coeffs[14].rgb * (1.445305721320277 * d.z * (xx - yy));
+            rgb += u_skybox.coeffs[15].rgb * (-0.5900435899266435 * d.x * (xx - 3.0 * yy));
+        }
+    }
+    return max(rgb, vec3(0.0));
+}
+
 vec3 ray_direction_local() {
-    vec2 viewport_uv = vec2(TexCoord.x, 1.0 - TexCoord.y);
+    // Derive top-origin screen UV directly from gl_FragCoord + viewport rect so the
+    // environment pass never inherits scene_image_flip_y from the shared screen quad.
+    vec2 screen_uv = (gl_FragCoord.xy - push.rect_origin_size.xy) / max(push.rect_origin_size.zw, vec2(1.0));
     bool equirect = push.flags.x > 0.5;
     if (equirect) {
-        return lfs_equirect_direction(vec2(viewport_uv.x, 1.0 - viewport_uv.y));
+        return lfs_equirect_direction(screen_uv);
+    }
+    if (push.flags.z > 0.5) {
+        return vec3(0.0, 0.0, -1.0);
     }
     vec2 viewport = push.viewport_exposure.xy;
-    vec2 pixel = viewport_uv * viewport;
+    vec2 pixel = screen_uv * viewport;
     vec2 centered = vec2(
         (pixel.x - push.intrinsics.z) / max(push.intrinsics.x, 1e-6),
-        (pixel.y - push.intrinsics.w) / max(push.intrinsics.y, 1e-6));
+        (push.intrinsics.w - pixel.y) / max(push.intrinsics.y, 1e-6));
     return normalize(vec3(centered, -1.0));
 }
 
@@ -53,12 +97,18 @@ void main() {
     vec3 world_dir = normalize(rot * local_dir);
     world_dir = normalize(rotate_y(world_dir, push.viewport_exposure.w));
 
-    vec2 uv = environment_uv(world_dir);
-    uv.x = fract(uv.x);
-    uv.y = clamp(uv.y, 0.0, 1.0);
-    vec3 color = textureLod(u_environment, uv, 0.0).rgb;
-    color *= exp2(push.viewport_exposure.z);
-    color = aces_tonemap(color);
-    color = pow(color, vec3(1.0 / 2.2));
+    vec3 color;
+    if (push.flags.y > 0.5) {
+        color = eval_skybox_sh(world_dir);
+        color = max(color * exp2(push.viewport_exposure.z), vec3(0.0));
+    } else {
+        vec2 uv = environment_uv(world_dir);
+        uv.x = fract(uv.x);
+        uv.y = clamp(uv.y, 0.0, 1.0);
+        color = textureLod(u_environment, uv, 0.0).rgb;
+        color *= exp2(push.viewport_exposure.z);
+        color = aces_tonemap(color);
+        color = pow(color, vec3(1.0 / 2.2));
+    }
     outColor = vec4(color, 1.0);
 }

@@ -12,13 +12,16 @@
 #include "gui/rmlui/rml_panel_host.hpp"
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/rmlui/rmlui_vk_backend.hpp"
+#include "gui/vulkan_ui_texture.hpp"
 #include "input/input_controller.hpp"
+#include "python/python_runtime.hpp"
 #include "visualizer_impl.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <SDL3/SDL.h>
 #include <gtest/gtest.h>
+#include <string_view>
 
 namespace lfs::vis {
     namespace {
@@ -98,7 +101,14 @@ namespace lfs::vis {
         }
         void TearDown() override {
             manager().vulkan_render_interface_ = nullptr;
+            // These entries exercise desktop input/stacking with real SDL windows,
+            // without a GPU renderer. Remove them before normal context teardown.
+            for (auto* context : desktop_contexts_) {
+                manager().context_windows_.erase(context);
+                manager().native_windows_.erase(context);
+            }
             gui::PanelRegistry::instance().unregister_panel("test.input_float");
+            gui::PanelRegistry::instance().unregister_panel("test.input_float_front");
             revert_.clear();
             gui_->startup_overlay_.shutdown();
             controller_.reset();
@@ -109,11 +119,48 @@ namespace lfs::vis {
             gui::guiFocusState().reset();
             input::InputBindings::setPersistenceEnabled(persistence_enabled_);
         }
+        bool hasDesktopHost(const Rml::Context* context) { return manager().native_windows_.contains(context); }
+
+        void failExternalGraphics(int& attempts) {
+            manager().native_windows_enabled_ = true;
+            manager().create_native_graphics_ = [&attempts]() -> std::unique_ptr<VulkanContext> {
+                ++attempts;
+                return nullptr;
+            };
+        }
+
         gui::RmlUIManager& manager() { return gui_->rmlui_manager_; }
         void setEventWatchActive(bool active) { window_->watching_event_ = active; }
         void setKeyboardContext(Rml::Context* context, bool external_enabled) {
             manager().keyboard_context_ = context;
             manager().native_windows_enabled_ = external_enabled;
+        }
+        void mapContextWindow(Rml::Context* context, SDL_Window* window) {
+            manager().context_windows_[context] = window;
+        }
+        bool applyPin(SDL_Window* window, bool pinned) {
+            return manager().applyNativeWindowPin(window, pinned);
+        }
+        std::pair<Rml::Context*, SDL_Window*> attachDesktopContext(const char* name, const char* panel_id) {
+            auto* context = manager().createContext(name, 200, 100);
+            if (!context)
+                return {nullptr, nullptr};
+            auto* window = SDL_CreateWindow("Desktop pin regression", 200, 100, SDL_WINDOW_HIDDEN);
+            if (!window)
+                return {context, nullptr};
+            auto native = std::make_unique<gui::RmlUIManager::NativeWindow>();
+            native->window = window;
+            native->name = name;
+            native->graphics = std::make_unique<VulkanContext>();
+            native->graphics->setSceneRuntimeOwnership(false);
+            manager().native_windows_[context] = std::move(native);
+            mapContextWindow(context, window);
+            SDL_SetStringProperty(SDL_GetWindowProperties(window), "lfs.panel_id", panel_id);
+            desktop_contexts_.push_back(context);
+            return {context, window};
+        }
+        VulkanContext* desktopGraphics(Rml::Context* context) {
+            return manager().native_windows_.at(context)->graphics.get();
         }
         void attachInputHost(gui::RmlPanelHost& host, int width, int height, const char* markup) {
             // Input uses the real host and null geometry renderer, without a GPU frame.
@@ -186,19 +233,46 @@ namespace lfs::vis {
             return manager().dispatchInputEvent(event);
         }
         std::vector<std::string> sidebar_picks_;
-        void registerInputFloat(float x = 100.f) {
+        std::vector<Rml::Context*> desktop_contexts_;
+        void registerInputFloat(float x = 100.f, std::function<void()> suspend = {},
+                                const char* id = "test.input_float", gui::RmlPanelHost* host = nullptr) {
             class Panel final : public gui::IPanel {
+            public:
+                explicit Panel(std::function<void()> suspend, std::function<void(const gui::PanelDirectRenderRequest&)> draw)
+                    : suspend_(std::move(suspend)), forward_(std::move(draw)) {}
+                gui::PanelDirectRenderResult renderDirect(const gui::PanelDirectRenderRequest& request,
+                                                          const gui::PanelDrawContext&) override {
+                    if (forward_ && request.mode == gui::PanelDirectRenderMode::Draw)
+                        forward_(request);
+                    return {.handled = true, .height = 100.f};
+                }
+                void suspendInput() override {
+                    if (suspend_)
+                        suspend_();
+                }
                 void draw(const gui::PanelDrawContext&) override {}
                 gui::PanelRenderCapabilities renderCapabilities() const override { return {.direct = true}; }
+
+            private:
+                std::function<void()> suspend_;
+                std::function<void(const gui::PanelDirectRenderRequest&)> forward_;
             };
             gui::PanelInfo info;
-            info.id = "test.input_float";
+            info.id = id;
             info.label = "Input float";
             info.space = gui::PanelSpace::Floating;
-            info.panel = std::make_shared<Panel>();
+            info.initial_width = 180.f;
+            info.panel = std::make_shared<Panel>(std::move(suspend), [this, host](const auto& request) {
+                if (host && request.input)
+                    forwardHost(*host, request.x, request.y, *request.input);
+            });
             ASSERT_TRUE(gui::PanelRegistry::instance().register_panel(std::move(info)));
-            gui::PanelRegistry::instance().apply_project_state({{
-                .id = "test.input_float",
+            auto state = gui::PanelRegistry::instance().capture_project_state();
+            std::erase_if(state, [id](const auto& panel) {
+                return panel.id == id || (panel.id != "test.input_float" && panel.id != "test.input_float_front");
+            });
+            state.push_back({
+                .id = id,
                 .space = gui::PanelSpace::Floating,
                 .enabled = true,
                 .float_x = x,
@@ -210,7 +284,8 @@ namespace lfs::vis {
                 .float_last_w = 180.f,
                 .float_last_h = 100.f,
                 .float_auto_center = false,
-            }});
+            });
+            gui::PanelRegistry::instance().apply_project_state(state);
             ASSERT_TRUE(gui::PanelRegistry::instance().isPositionOverFloatingPanel(x + 40, 100));
         }
         RenderInterface_VK input_renderer_;
@@ -242,6 +317,231 @@ namespace lfs::vis {
     };
 } // namespace lfs::vis
 namespace lfs::vis {
+    TEST_F(SidebarInputDispatchTest, UnvalidatedPanelsStayInternalIncludingExplicitDesktopRequests) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        for (const auto* name : {"lfs.asset_manager", "lfs.histogram", "plugin.custom", "modal"}) {
+            auto* context = manager().createContext(name, 400, 300, true);
+            ASSERT_NE(context, nullptr);
+            EXPECT_FALSE(hasDesktopHost(context));
+            EXPECT_TRUE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+        EXPECT_EQ(attempts, 0);
+    }
+
+    TEST_F(SidebarInputDispatchTest, ValidatedBuiltinWindowsUseTheSharedDesktopFallback) {
+        for (const auto* name : {"native.mesh2splat", "lfs.collision", "lfs.splat_simplify", "lfs.camera_selection",
+                                 "lfs.logging", "lfs.about", "lfs.scripts", "lfs.bug_report", "lfs.getting_started",
+                                 "lfs.export", "lfs.new_project", "lfs.resume_checkpoint", "lfs.gallery_file", "lfs.image_preview"}) {
+            SCOPED_TRACE(name);
+            int attempts = 0;
+            failExternalGraphics(attempts);
+            auto* context = manager().createContext(name, 420, 300, true);
+            ASSERT_NE(context, nullptr);
+            EXPECT_EQ(attempts, 1);
+            EXPECT_FALSE(hasDesktopHost(context));
+            EXPECT_FALSE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+    }
+
+    TEST_F(SidebarInputDispatchTest, OnlyFloatingHostsAcceptDesktopGeometryAndFallbackKeepsRequestedSize) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        gui::RmlPanelHost host(&manager(), "lfs.collision", "rmlui/collision.rml");
+        EXPECT_FALSE(host.configureExternal(10, 20, 780, 440, true));
+        host.setFloating(true);
+        ASSERT_TRUE(host.configureExternal(10, 20, 780, 440, true));
+        ASSERT_TRUE(host.ensureContext());
+        ASSERT_NE(host.getContext(), nullptr);
+        EXPECT_EQ(host.getContext()->GetDimensions(), Rml::Vector2i(780, 440));
+        EXPECT_EQ(attempts, 1);
+        EXPECT_EQ(host.nativeWindow(), nullptr);
+        EXPECT_FALSE(host.configureExternal(30, 40, 800, 600, true));
+    }
+
+    TEST_F(SidebarInputDispatchTest, DesktopPinChangesOnlyTopmostState) {
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+            SDL_CreateWindow("Pin state regression", 200, 100, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE),
+            SDL_DestroyWindow);
+        ASSERT_NE(window, nullptr);
+        const auto flags = SDL_GetWindowFlags(window.get());
+        const bool pinned = applyPin(window.get(), true);
+        EXPECT_EQ(pinned, bool(SDL_GetWindowFlags(window.get()) & SDL_WINDOW_ALWAYS_ON_TOP));
+        EXPECT_EQ(SDL_GetWindowFlags(window.get()) & ~SDL_WINDOW_ALWAYS_ON_TOP, flags);
+        EXPECT_EQ(applyPin(window.get(), true), pinned);
+        ASSERT_TRUE(applyPin(window.get(), false));
+        EXPECT_EQ(SDL_GetWindowFlags(window.get()), flags);
+        int width = 0, height = 0;
+        ASSERT_TRUE(SDL_GetWindowSize(window.get(), &width, &height));
+        EXPECT_EQ(width, 200);
+        EXPECT_EQ(height, 100);
+    }
+
+    TEST_F(SidebarInputDispatchTest, MainExclusiveInputBlocksDesktopPanelUntilDismissed) {
+        auto* external_window = SDL_CreateWindow("Modal input regression", 200, 100, SDL_WINDOW_HIDDEN);
+        ASSERT_NE(external_window, nullptr);
+        auto* external_context = manager().createContext("external-modal-input", 200, 100);
+        ASSERT_NE(external_context, nullptr);
+        mapContextWindow(external_context, external_window);
+        auto* document = external_context->LoadDocumentFromMemory(
+            "<rml><head><style>body {width:200px;height:100px;} input {width:180px;height:80px;}</style></head>"
+            "<body><input id='external-field' type='text'/></body></rml>");
+        ASSERT_NE(document, nullptr);
+        document->Show();
+        external_context->Update();
+        auto* field = document->GetElementById("external-field");
+        ASSERT_NE(field, nullptr);
+        int external_events = 0;
+        int passive_updates = 0;
+        const auto handler = [&](const gui::PanelInputState& input) {
+            external_events += static_cast<int>(input.input_events.size()) + (input.mouse_wheel != 0.0f ? 1 : 0);
+            ++passive_updates;
+        };
+        manager().activateInput(external_context, handler, false);
+        manager().trackContextFrame(external_context, 0, 0);
+        const auto send = [&](Uint32 type) {
+            SDL_Event event{};
+            event.type = type;
+            if (type == SDL_EVENT_KEY_DOWN) {
+                event.key.windowID = SDL_GetWindowID(external_window);
+                event.key.scancode = SDL_SCANCODE_A;
+            } else if (type == SDL_EVENT_MOUSE_WHEEL) {
+                event.wheel.windowID = SDL_GetWindowID(external_window);
+                event.wheel.y = 1;
+                event.wheel.mouse_x = 20;
+                event.wheel.mouse_y = 20;
+            } else {
+                event.button.windowID = SDL_GetWindowID(external_window);
+                event.button.button = SDL_BUTTON_LEFT;
+                event.button.x = 20;
+                event.button.y = 20;
+            }
+            manager().dispatchInputEvent(event);
+        };
+        const auto send_all = [&] {
+            send(SDL_EVENT_MOUSE_BUTTON_DOWN);
+            send(SDL_EVENT_MOUSE_BUTTON_UP);
+            send(SDL_EVENT_MOUSE_WHEEL);
+            send(SDL_EVENT_KEY_DOWN);
+        };
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        send_all();
+        EXPECT_GE(external_events, 4);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {});
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        const int before_popup = external_events;
+        send_all();
+        EXPECT_GE(external_events - before_popup, 4);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        const int before_modal = external_events;
+        const int before_passive = passive_updates;
+        send_all();
+        manager().routeInput(external_context, {}, handler);
+        EXPECT_EQ(external_events, before_modal);
+        EXPECT_EQ(passive_updates, before_passive);
+        manager().deactivateInput(context_);
+        manager().routeInput(external_context, {}, handler);
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        send_all();
+        EXPECT_GE(external_events - before_modal, 4);
+        manager().destroyContext("external-modal-input");
+        SDL_DestroyWindow(external_window);
+    }
+
+    TEST_F(SidebarInputDispatchTest, DesktopPinSuspensionRestoresChoiceAndRejectsUnsupportedBackends) {
+        VulkanContext main_textures;
+        main_textures.setSceneRuntimeOwnership(false);
+        const gui::ScopedVulkanUiTextureContext main_texture_scope(&main_textures);
+        auto suspensions = std::make_shared<int>(0);
+        registerInputFloat(100.f, [this, suspensions] {
+            ++*suspensions;
+            auto* context = manager().getContext("pin-state");
+            ASSERT_NE(context, nullptr);
+            EXPECT_EQ(gui::getVulkanUiTextureContext(), desktopGraphics(context));
+            manager().deactivateInput(context);
+        });
+        const auto [context, window] = attachDesktopContext("pin-state", "test.input_float");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        const auto topmost = [&] { return bool(SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP); };
+        manager().activateInput(context, [](const gui::PanelInputState&) {}, false);
+        const auto generation = lfs::python::redraw_request_generation();
+        const bool supported = manager().setNativeWindowPinned("test.input_float", true);
+        if (!manager().nativeWindowPinned("test.input_float").has_value()) {
+            EXPECT_FALSE(supported);
+            EXPECT_FALSE(topmost());
+            EXPECT_EQ(lfs::python::redraw_request_generation(), generation);
+            return;
+        }
+        EXPECT_EQ(supported, topmost());
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), supported);
+        EXPECT_EQ(lfs::python::redraw_request_generation() > generation, supported);
+        const auto unchanged = lfs::python::redraw_request_generation();
+        EXPECT_EQ(manager().setNativeWindowPinned("test.input_float", true), supported);
+        EXPECT_EQ(lfs::python::redraw_request_generation(), unchanged);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_FALSE(topmost());
+        EXPECT_EQ(*suspensions, 1);
+        ASSERT_TRUE(manager().setNativeWindowPinned("test.input_float", false));
+        ASSERT_TRUE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), true);
+        EXPECT_FALSE(topmost());
+        auto* second_modal = manager().createContext("second-pin-modal", 200, 100);
+        ASSERT_NE(second_modal, nullptr);
+        manager().activateInput(second_modal, [](const gui::PanelInputState&) {}, true, {}, true);
+        manager().deactivateInput(context_);
+        EXPECT_FALSE(topmost());
+        manager().destroyContext("second-pin-modal");
+        EXPECT_EQ(topmost(), supported);
+        EXPECT_EQ(*suspensions, 1);
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), supported);
+        manager().deactivateInput(context);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_EQ(*suspensions, 2);
+        EXPECT_EQ(gui::getVulkanUiTextureContext(), &main_textures);
+        manager().deactivateInput(context_);
+        EXPECT_EQ(topmost(), supported);
+        EXPECT_TRUE(manager().setNativeWindowPinned("test.input_float", false));
+        EXPECT_FALSE(topmost());
+    }
+
+    TEST_F(SidebarInputDispatchTest, InternalPanelsCannotBePinned) {
+        registerInputFloat();
+        ASSERT_TRUE(gui::PanelRegistry::instance().get_panel("test.input_float").has_value());
+        const auto [context, window] = attachDesktopContext("other-desktop", "test.other_desktop");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(manager().nativeWindowPinned("unknown").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("unknown", true));
+    }
+
+    TEST_F(SidebarInputDispatchTest, NativeWaylandDoesNotExposeDesktopPin) {
+        const char* const driver = SDL_GetCurrentVideoDriver();
+        if (!driver || std::string_view(driver) != "wayland")
+            GTEST_SKIP() << "Requires the native Wayland video driver";
+
+        registerInputFloat();
+        const auto [context, window] = attachDesktopContext("wayland-pin", "test.input_float");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(gui::PanelRegistry::instance().native_window_pinned("test.input_float"));
+
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(gui::PanelRegistry::instance().native_window_pinned("test.input_float"));
+        manager().deactivateInput(context_);
+    }
+
     TEST_F(SidebarInputDispatchTest, GamepadDiscoveryLifetimeFollowsVisibleDiagnostics) {
         window_->setInputController(nullptr);
         EXPECT_FALSE(window_->gamepads().snapshot().available);
@@ -491,6 +791,81 @@ namespace lfs::vis {
         EXPECT_EQ(sidebar_picks_[1], "test.sidebar.2");
         EXPECT_TRUE(sidebarKey(SDL_SCANCODE_TAB, SDL_KMOD_CTRL | SDL_KMOD_SHIFT).consumed);
         EXPECT_EQ(sidebar_picks_.back(), "test.sidebar.1");
+    }
+
+    TEST_F(SidebarInputDispatchTest, SidebarOverlappingFloatingPanelsOnlyGiveTheFrontPanelThePress) {
+        gui::RmlPanelHost back(&manager(), "test.input_float", "");
+        gui::RmlPanelHost front(&manager(), "test.input_float_front", "");
+        constexpr auto markup =
+            "<rml><head><style>body,div { width:180px; height:100px; margin:0; }</style></head>"
+            "<body><div/></body></rml>";
+        attachInputHost(back, 180, 100, markup);
+        attachInputHost(front, 180, 100, markup);
+        back.setFloating(true);
+        front.setFloating(true);
+        registerInputFloat(100.f, {}, "test.input_float", &back);
+        registerInputFloat(130.f, {}, "test.input_float_front", &front);
+
+        auto& registry = gui::PanelRegistry::instance();
+        gui::PanelInputState input;
+        input.screen_w = 400;
+        input.screen_h = 300;
+        gui::PanelDrawContext ctx;
+        ctx.screen_bounds = gui::PanelDrawBounds{0, 0, 400, 300};
+        const auto draw = [&](const float x, const bool clicked = false) {
+            input.mouse_x = x;
+            input.mouse_clicked[0] = clicked;
+            input.mouse_y = 100;
+            manager().beginFrameCursorTracking();
+            registry.render_panels({.target = gui::PanelRenderTarget::for_space(gui::PanelSpace::Floating),
+                                    .input = &input},
+                                   ctx);
+        };
+
+        // Render back-to-front, including the per-frame reset of live bounds.
+        draw(115);
+        EXPECT_NE(back.getContext()->GetHoverElement(), nullptr);
+        draw(160);
+        EXPECT_EQ(back.getContext()->GetHoverElement(), nullptr);
+        EXPECT_NE(front.getContext()->GetHoverElement(), nullptr);
+
+        SDL_Event event{};
+        event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = 160;
+        event.button.y = 100;
+        dispatch(event);
+        EXPECT_TRUE(hostOwnsPointer(front));
+        EXPECT_FALSE(hostOwnsPointer(back));
+
+        event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        dispatch(event);
+        EXPECT_FALSE(hostOwnsPointer(front));
+        ASSERT_TRUE(registry.bring_panel_to_front("test.input_float"));
+        draw(160);
+        EXPECT_EQ(front.getContext()->GetHoverElement(), nullptr);
+        EXPECT_NE(back.getContext()->GetHoverElement(), nullptr);
+        event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        dispatch(event);
+        EXPECT_FALSE(hostOwnsPointer(front));
+        EXPECT_TRUE(hostOwnsPointer(back));
+        event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        dispatch(event);
+        EXPECT_FALSE(hostOwnsPointer(back));
+
+        // The action raises front, but this same click still hits back's
+        // exposed area. The automatic raise must not undo the action.
+        ASSERT_TRUE(registry.bring_panel_to_front("test.input_float_front"));
+        draw(115, true);
+        draw(160);
+        EXPECT_EQ(back.getContext()->GetHoverElement(), nullptr);
+        EXPECT_NE(front.getContext()->GetHoverElement(), nullptr);
+
+        // A later click on the exposed panel still raises it normally.
+        draw(115, true);
+        draw(160);
+        EXPECT_EQ(front.getContext()->GetHoverElement(), nullptr);
+        EXPECT_NE(back.getContext()->GetHoverElement(), nullptr);
     }
 
     TEST_F(SidebarInputDispatchTest, SidebarFloatingOcclusionBlocksNewGesturesButKeepsOwnedDrag) {
