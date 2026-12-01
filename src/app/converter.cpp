@@ -26,7 +26,6 @@
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
-#include "io/temporal_ply.hpp"
 #include "rendering/mesh2splat.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include <algorithm>
@@ -273,9 +272,10 @@ namespace lfs::app {
         bool loadSplatFromLichtProject(
             const std::filesystem::path& input,
             const param::OutputFormat format,
-            std::shared_ptr<SplatData>& splat, lfs::io::project::TemporalSplatPlayback* playback) {
+            std::shared_ptr<SplatData>& splat) {
             auto scene = lfs::io::project::load_project_splats(
-                input, format == param::OutputFormat::RAD, {}, playback);
+                input, format == param::OutputFormat::RAD, {},
+                format == param::OutputFormat::PLY ? io::project::ProjectSplatMotion::Preserve : io::project::ProjectSplatMotion::Reject);
             if (!scene) {
                 LOG_ERROR("Failed to load project splats: {}",
                           lfs::format_for_developer(scene.error()));
@@ -499,9 +499,8 @@ namespace lfs::app {
             std::println("Converting: {} -> {}", path_to_utf8(input), path_to_utf8(output));
 
             std::shared_ptr<SplatData> splat;
-            lfs::io::project::TemporalSplatPlayback playback;
             if (isLichtExtension(input)) {
-                if (!loadSplatFromLichtProject(input, params.format, splat, params.format == param::OutputFormat::PLY ? &playback : nullptr)) {
+                if (!loadSplatFromLichtProject(input, params.format, splat)) {
                     return false;
                 }
             } else {
@@ -521,10 +520,6 @@ namespace lfs::app {
                 }
 
                 splat = std::move(*splat_ptr);
-            }
-            if (params.sequence_fps && !playback.rows.empty()) {
-                splat->temporal_time_range = TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
-                splat->temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(playback.rows));
             }
             if (params.format != param::OutputFormat::RAD && splat->lod_tree && splat->lod_tree->has_tree()) {
                 auto leaves = lfs::core::extract_lod_leaves(*splat);
@@ -547,15 +542,6 @@ namespace lfs::app {
                 return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
 
             ConvertProgressBar bar;
-            if (!playback.rows.empty()) {
-                auto saved = lfs::io::save_temporal_ply(*splat, output, {playback.first_seconds, playback.last_seconds}, playback.rows.size(), [&](size_t i) { return playback.rows[i]; }, make_convert_provenance(params.include_provenance, input));
-                if (!saved) {
-                    std::println(stderr, "  Error: {}", saved.error().user_message());
-                    return false;
-                }
-                bar.complete();
-                return true;
-            }
             const auto result = saveSplat(
                 *splat, output, params.format, params.sog_iterations,
                 params.rad_export_mode, params.spz_version,

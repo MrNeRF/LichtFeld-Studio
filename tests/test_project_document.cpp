@@ -995,12 +995,12 @@ namespace {
         write_one_splat_document(source, *model, fixed_uuid(12970), fixed_uuid(12971), 12972, &playback);
         (void)require_result(export_project_as(source, ProjectExportFormat::Ply, ply));
         require_status(create_splat_project_from_ply(ply, dest, false, true));
-        TemporalSplatPlayback actual;
-        auto scene = require_result(load_project_splats(dest, false, {}, &actual));
+        auto scene = require_result(load_project_splats(dest, false, {}, ProjectSplatMotion::Preserve));
+        ASSERT_TRUE(scene.splats->has_temporal_motion());
         EXPECT_EQ(scene.splats->size(), model->size());
-        EXPECT_EQ(actual.first_seconds, playback.first_seconds);
-        EXPECT_EQ(actual.last_seconds, playback.last_seconds);
-        EXPECT_EQ(actual.rows, playback.rows);
+        EXPECT_EQ(scene.splats->temporal_time_range->first_seconds, playback.first_seconds);
+        EXPECT_EQ(scene.splats->temporal_time_range->last_seconds, playback.last_seconds);
+        EXPECT_EQ(*scene.splats->temporal_rows, playback.rows);
     }
 
     TEST(SplatChapterTest, TemporalExportAppliesTranslationAndRejectsUnsupportedOperationsBeforeWriting) {
@@ -1040,14 +1040,18 @@ namespace {
             (void)require_result(export_project_as(translated, ProjectExportFormat::Ply, ply));
             const auto roundtrip = temp.path / "roundtrip.licht";
             require_status(create_splat_project_from_ply(ply, roundtrip, false, true));
-            TemporalSplatPlayback actual;
-            auto loaded = require_result(load_project_splats(roundtrip, false, {}, &actual));
-            ASSERT_EQ(actual.rows.size(), motion.rows.size());
-            EXPECT_EQ(actual.first_seconds, motion.first_seconds);
-            EXPECT_EQ(actual.last_seconds, motion.last_seconds);
-            for (const auto& row : actual.rows)
+            auto loaded = require_result(load_project_splats(roundtrip, false, {}, ProjectSplatMotion::Preserve));
+            ASSERT_TRUE(loaded.splats->has_temporal_motion());
+            ASSERT_EQ(loaded.splats->temporal_rows->size(), motion.rows.size());
+            EXPECT_EQ(loaded.splats->temporal_time_range->first_seconds, motion.first_seconds);
+            EXPECT_EQ(loaded.splats->temporal_time_range->last_seconds, motion.last_seconds);
+            for (const auto& row : *loaded.splats->temporal_rows)
                 EXPECT_DOUBLE_EQ(row[3], 2.0);
-            EXPECT_NEAR((loaded.splats->means_raw() - model->means_raw()).cpu().to_vector()[0], 2.0, 1e-5);
+            const auto before = model->means_raw().to_vector();
+            const auto after = loaded.splats->means_raw().to_vector();
+            ASSERT_EQ(before.size(), after.size());
+            for (size_t i = 0; i < before.size(); ++i)
+                EXPECT_NEAR(after[i], before[i] + (i % 3 == 0 ? 2.0f : 0.0f), 1e-5f);
         }
         rejected([&](ProjectDocument& document) {
             auto node = require_result(document.scene_graph().nodes()).front();
