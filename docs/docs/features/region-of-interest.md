@@ -39,7 +39,7 @@ Use `=` when a value starts with a minus sign, for example `--cropbox-rotation=-
 | `--cropbox-growth-inside` | ROI growth inside | `0` | Share of new splats placed inside the box. `0` is automatic: growth follows the error, which already favours the box. `1` puts all growth into the box; lower values leave some for the scene around it. |
 | `--crop` | Crop to ROI at end | off | Remove the splats outside the box when training completes, and leave them out of every export. See below. |
 
-The options only matter with an enabled crop box on the training model. In the GUI they are in the viewport toolbar's **Crop ROI Settings** while a crop box is selected.
+The options only matter with an enabled crop box on the training model. In the GUI they are in the viewport toolbar's **ROI Settings** while a crop box is selected.
 
 With a crop box, the loss shown in the progress bar, the GUI's loss chart and to Python measures the image inside the box only: the training image loss over the pixels that see the box, plus the usual regularizers. Mask opacity and alpha-consistency penalties retain their training weights, including `--cropbox-loss-weight`. The image pixels outside the box still train with that weight, but their photometric loss does not change the number, and a view that does not see the box is left out of it.
 

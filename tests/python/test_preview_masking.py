@@ -1192,6 +1192,48 @@ def test_reopening_the_same_extraction_keeps_the_active_draft_and_approval_conte
     assert panel._sam_sequence is None
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("same_instance", [True, False])
+@pytest.mark.parametrize("lazy", [True, False])
+def test_host_transfer_keeps_session_only_for_same_enabled_instance(panel_modules, monkeypatch, enabled, same_instance, lazy):
+    module, _ = panel_modules
+    panel = module.ImagePreviewPanel()
+    value = editor(module)
+    value.bind("frame.png", "r1")
+    value.point(.3, .5, 1)
+    panel._mask_editor = value
+    sequence = {"run": "clip-a", "output": "frames", "frames": []}
+    panel._sam_sequence = sequence
+    destroyed, released, ended, closed = [], [], [], []
+    panel._sam_texture = SimpleNamespace(destroy=lambda: destroyed.append(True))
+    panel._sam_texture_source = "existing-texture"
+    monkeypatch.setattr(module.lf.ui, "is_panel_enabled", lambda _id: enabled)
+    registered = panel if same_instance else object()
+    if lazy:
+        registered = SimpleNamespace(_implementation=registered)
+    monkeypatch.setattr(module.lf.ui, "get_panel_object", lambda _id: registered)
+    monkeypatch.setattr(module.lf.ui, "sam_preview_close", lambda: closed.append(True))
+    monkeypatch.setattr(module.lf.ui, "release_rml_texture", released.append, raising=False)
+    monkeypatch.setattr(module.lf.ui, "sam_preview_end_sequence", ended.append, raising=False)
+    doc = SimpleNamespace(remove_data_model=lambda name: None)
+    panel._default_reset._doc = doc
+    panel.on_unmount(doc)
+    assert panel._default_reset._doc is None
+    assert destroyed == [True]
+    assert released == ["existing-texture"]
+    assert panel._sam_texture is None
+    assert panel._sam_texture_source == ""
+    if enabled and same_instance:
+        assert panel._sam_sequence is sequence
+        assert value.draft.points == [(.3, .5, 1)]
+        assert not ended
+        assert not closed
+    else:
+        assert panel._sam_sequence is None
+        assert ended == ["clip-a"]
+        assert closed == [True]
+
+
 def test_sequence_failure_survives_navigation_to_another_frame(tracked_sequence, monkeypatch):
     module, panel = tracked_sequence
     panel._mask_editor = value = editor(module)
@@ -1572,6 +1614,104 @@ def test_combined_semantic_point_refinement_does_not_queue_a_replacement(panel_m
     assert value.error == "image_preview.sam_semantic_refine_combined"
     assert value.draft.points == [(.7, .6, 1)]
     panel._metadata.close()
+
+
+def test_open_camera_preview_refreshes_sidecars_before_reading_mask_paths(panel_modules, monkeypatch):
+    module, _ = panel_modules
+    monkeypatch.setattr(module.lf, "scene", SimpleNamespace(NodeType=SimpleNamespace(CAMERA="CAMERA")), raising=False)
+
+    cam_node = SimpleNamespace(
+        id=11,
+        uuid="cam-uuid-11",
+        type="CAMERA",
+        camera_uid=7,
+        parent_id=10,
+        image_path="/tmp/ds/images/frame.png",
+        mask_path="",
+    )
+    parent_node = SimpleNamespace(id=10, type="GROUP", children=[11])
+    events = []
+
+    def _refresh_sidecars():
+        events.append("refresh")
+        cam_node.mask_path = "/tmp/ds/masks/frame.png"
+        return 1
+
+    def _get_nodes():
+        events.append("get_nodes")
+        return [parent_node, cam_node]
+
+    scene = SimpleNamespace(
+        refresh_sidecars=_refresh_sidecars,
+        get_nodes=_get_nodes,
+        get_node_by_id=lambda nid: parent_node if nid == 10 else cam_node,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    opened = []
+    monkeypatch.setattr(module, "open_image_preview", lambda *args: opened.append(args))
+
+    module.open_camera_preview_by_uid(7)
+    assert events == ["refresh", "get_nodes"]
+    assert len(opened) == 1
+    image_paths, mask_paths, start_index, camera_uids, camera_nodes = opened[0]
+    assert image_paths == [module.Path("/tmp/ds/images/frame.png")]
+    assert mask_paths == [module.Path("/tmp/ds/masks/frame.png")]
+    assert start_index == 0
+    assert camera_uids == [7]
+    assert camera_nodes == {7: (11, "cam-uuid-11")}
+
+
+def test_refresh_from_disk_discovers_sidecars_while_on_update_does_not(panel_modules, monkeypatch):
+    module, _ = panel_modules
+    monkeypatch.setattr(module.lf, "scene", SimpleNamespace(NodeType=SimpleNamespace(CAMERA="CAMERA")), raising=False)
+
+    panel = module.ImagePreviewPanel()
+    panel._image_paths = [module.Path("/tmp/ds/images/frame.png")]
+    panel._mask_paths = [None]
+    panel._camera_uids = [7]
+    panel._camera_nodes = {7: (11, "cam-uuid-11")}
+    panel._current_index = 0
+
+    cam_node = SimpleNamespace(
+        id=11,
+        uuid="cam-uuid-11",
+        type="CAMERA",
+        camera_uid=7,
+        image_path="/tmp/ds/images/frame.png",
+        mask_path="",
+    )
+    refresh_calls = []
+
+    def _refresh_sidecars():
+        refresh_calls.append(True)
+        cam_node.mask_path = "/tmp/ds/masks/frame.png"
+        return 1
+
+    scene = SimpleNamespace(
+        refresh_sidecars=_refresh_sidecars,
+        get_node_by_id=lambda nid: cam_node if nid == 11 else None,
+        get_nodes=lambda: [cam_node],
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    # Routine per-frame updates must not hit disk for sidecar discovery.
+    panel._service_metadata = panel._service_sam = lambda: None
+    panel._update_filmstrip = panel._update_main_image = lambda *args: None
+    panel._refresh_ui = lambda *args: None
+    panel._preview_state = "ready"
+    panel._dirty = False
+    panel._last_training_params = panel._get_training_params()
+    panel._mask_inverted = panel._last_training_params[3]
+    panel._sam_controls_state = (0, False)
+    panel.on_update(_DocumentStub({}))
+    assert refresh_calls == []
+    assert panel._mask_paths == [None]
+
+    # Explicit Refresh action refreshes dataset masks and picks up the new mask.
+    panel._refresh_sources_from_disk()
+    assert len(refresh_calls) == 1
+    assert panel._mask_paths == [module.Path("/tmp/ds/masks/frame.png")]
 
 
 def test_semantic_range_needs_no_seed_and_uses_the_sequence_job(tracked_sequence, monkeypatch):

@@ -193,6 +193,27 @@ namespace lfs::core {
                           cudaGetErrorName(sync_status), cudaGetErrorString(sync_status));
             }
         }
+
+        // Mirrors the camera's image/mask/depth paths onto its node; returns whether any changed.
+        bool syncCameraNodeAssetPaths(SceneNode& node) {
+            std::string next_image = lfs::core::path_to_utf8(node.camera->image_path());
+            std::string next_mask = lfs::core::path_to_utf8(node.camera->mask_path());
+            std::string next_depth = lfs::core::path_to_utf8(node.camera->depth_path());
+            bool changed = false;
+            if (node.image_path != next_image) {
+                node.image_path = std::move(next_image);
+                changed = true;
+            }
+            if (node.mask_path != next_mask) {
+                node.mask_path = std::move(next_mask);
+                changed = true;
+            }
+            if (node.depth_path != next_depth) {
+                node.depth_path = std::move(next_depth);
+                changed = true;
+            }
+            return changed;
+        }
     } // namespace
 
     SceneNode::SceneNode(Scene* scene) : scene_(scene) {
@@ -1001,6 +1022,11 @@ namespace lfs::core {
         id_to_index_.clear();
         name_to_id_.clear();
         uuid_to_id_.clear();
+        {
+            std::lock_guard lock(camera_cache_mutex_);
+            cached_all_cameras_.reset();
+            cached_visible_cameras_.reset();
+        }
 
         cached_combined_.reset();
         cached_combined_includes_hidden_ = false;
@@ -4547,7 +4573,7 @@ namespace lfs::core {
         return core::captureCollisionSource(*model, captured_identity->world_transform, begin, count);
     }
 
-    NodeId Scene::addCropBox(const std::string& name, const NodeId parent_id) {
+    NodeId Scene::addCropBox(const std::string& name, const NodeId parent_id, const CropRole role) {
         assert(parent_id != NULL_NODE && "CropBox must have a parent splat node");
 
         const auto* parent = getNodeById(parent_id);
@@ -4559,11 +4585,8 @@ namespace lfs::core {
             LOG_WARN("Cannot add cropbox '{}': parent is incompatible", name);
             return NULL_NODE;
         }
-        for (const NodeId child_id : parent->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROPBOX) {
-                return child_id;
-            }
+        if (const NodeId existing = getCropForRole(parent_id, role, NodeType::CROPBOX); existing != NULL_NODE) {
+            return existing;
         }
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4573,6 +4596,7 @@ namespace lfs::core {
         node->type = NodeType::CROPBOX;
         node->name = unique_name;
         node->cropbox = std::make_unique<CropBoxData>();
+        node->cropbox->role = role;
 
         glm::vec3 bounds_min, bounds_max;
         if (getNodeBounds(parent_id, bounds_min, bounds_max)) {
@@ -4589,7 +4613,7 @@ namespace lfs::core {
         return id;
     }
 
-    NodeId Scene::addEllipsoid(const std::string& name, const NodeId parent_id) {
+    NodeId Scene::addEllipsoid(const std::string& name, const NodeId parent_id, const CropRole role) {
         assert(parent_id != NULL_NODE && "Ellipsoid must have a parent splat node");
 
         const auto* parent = getNodeById(parent_id);
@@ -4601,11 +4625,8 @@ namespace lfs::core {
             LOG_WARN("Cannot add ellipsoid '{}': parent is incompatible", name);
             return NULL_NODE;
         }
-        for (const NodeId child_id : parent->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::ELLIPSOID) {
-                return child_id;
-            }
+        if (const NodeId existing = getCropForRole(parent_id, role, NodeType::ELLIPSOID); existing != NULL_NODE) {
+            return existing;
         }
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4615,6 +4636,7 @@ namespace lfs::core {
         node->type = NodeType::ELLIPSOID;
         node->name = unique_name;
         node->ellipsoid = std::make_unique<EllipsoidData>();
+        node->ellipsoid->role = role;
 
         glm::vec3 bounds_min, bounds_max;
         if (getNodeBounds(parent_id, bounds_min, bounds_max)) {
@@ -4641,7 +4663,7 @@ namespace lfs::core {
             LOG_WARN("Cannot add crop polygon '{}': parent is not a splat or point cloud", name);
             return NULL_NODE;
         }
-        if (const NodeId existing = getCropPolygonForSplat(parent_id); existing != NULL_NODE) {
+        if (const NodeId existing = getCropForRole(parent_id, data.role, NodeType::CROP_POLYGON); existing != NULL_NODE) {
             return existing;
         }
         if (!crop_polygon::isValidOutline(data.vertices) || !crop_polygon::isValidHalfDepth(data.half_depth)) {
@@ -4700,9 +4722,7 @@ namespace lfs::core {
         node->name = unique_name;
         node->camera = std::move(camera);
         node->camera_uid = node->camera->uid();
-        node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-        node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-        node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+        syncCameraNodeAssetPaths(*node);
 
         const NodeId id = insertNode(std::move(node));
         return id;
@@ -4772,7 +4792,6 @@ namespace lfs::core {
         node->visible.set(desc.visible, false);
         node->locked.set(desc.locked, false);
         node->training_enabled = desc.training_enabled;
-        node->crop_effects_enabled = desc.crop_effects_enabled;
         node->payload_diverged = desc.payload_diverged;
         node->point_cloud_source = desc.point_cloud_source;
         node->payload_hydration = desc.payload_hydration;
@@ -4841,9 +4860,7 @@ namespace lfs::core {
             }
             node->camera = std::move(desc.camera);
             node->camera_uid = node->camera->uid();
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             break;
         case NodeType::KEYFRAME:
             if (!desc.keyframe) {
@@ -5286,25 +5303,29 @@ namespace lfs::core {
                 new_id = addPlySequence(new_name, parent_id, src->gaussian_count.load(std::memory_order_acquire));
             } else if (src_type == NodeType::KEYFRAME && src->keyframe) {
                 new_id = addKeyframe(new_name, parent_id, std::make_unique<KeyframeData>(*src->keyframe));
-            } else if (src_type == NodeType::CROPBOX || src_type == NodeType::ELLIPSOID || src_type == NodeType::CROP_POLYGON) {
-                const auto* parent = getNodeById(parent_id);
-                if (src_type == NodeType::CROP_POLYGON && (!parent || parent->type != NodeType::SPLAT))
-                    return NULL_NODE;
-                RestoreNodeDesc copy;
-                copy.uuid = generate_uuid_v4();
-                copy.type = src_type;
-                copy.name = new_name;
-                copy.parent = parent_id;
-                copy.local_transform = src_transform;
-                copy.visible = src_visible;
-                copy.locked = src_locked;
-                if (src->cropbox)
-                    copy.cropbox = std::make_unique<CropBoxData>(*src->cropbox);
-                if (src->ellipsoid)
-                    copy.ellipsoid = std::make_unique<EllipsoidData>(*src->ellipsoid);
-                if (src->crop_polygon)
-                    copy.crop_polygon = std::make_unique<CropPolygonData>(*src->crop_polygon);
-                new_id = restoreNodeWithUuid(std::move(copy));
+            } else if (src_type == NodeType::CROPBOX) {
+                const auto* src_for_cropbox = getNodeById(src_id);
+                if (src_for_cropbox && src_for_cropbox->cropbox && parent_id != NULL_NODE) {
+                    new_id = addCropBox(new_name, parent_id, src_for_cropbox->cropbox->role);
+                    if (auto* new_node = getNodeById(new_id)) {
+                        if (new_node->cropbox) {
+                            *new_node->cropbox = *src_for_cropbox->cropbox;
+                        }
+                    }
+                }
+            } else if (src_type == NodeType::ELLIPSOID) {
+                const auto* src_for_ellipsoid = getNodeById(src_id);
+                if (src_for_ellipsoid && src_for_ellipsoid->ellipsoid && parent_id != NULL_NODE) {
+                    new_id = addEllipsoid(new_name, parent_id, src_for_ellipsoid->ellipsoid->role);
+                    if (auto* new_node = getNodeById(new_id)) {
+                        if (new_node->ellipsoid) {
+                            *new_node->ellipsoid = *src_for_ellipsoid->ellipsoid;
+                        }
+                    }
+                }
+            } else if (src_type == NodeType::CROP_POLYGON) {
+                // Drawn in a camera plane for one splat; duplicates start without it.
+                return NULL_NODE;
             } else if (src_type == NodeType::POINTCLOUD && src->point_cloud) {
                 auto cloned = std::make_shared<PointCloud>(*src->point_cloud);
                 for (auto member : {&PointCloud::means, &PointCloud::colors, &PointCloud::normals,
@@ -5360,8 +5381,6 @@ namespace lfs::core {
             if (new_id == NULL_NODE) {
                 return NULL_NODE;
             }
-            if (auto* copy = getNodeById(new_id))
-                copy->crop_effects_enabled = getNodeById(src_id)->crop_effects_enabled;
 
             if (src_type == NodeType::SPLAT && selection_slices) {
                 const auto source_slice = selection_slices->find(src_uuid);
@@ -6389,23 +6408,20 @@ namespace lfs::core {
         return glm::vec3(0.0f);
     }
 
-    NodeId Scene::getCropBoxForSplat(const NodeId splat_id) const {
-        if (splat_id == NULL_NODE) {
+    NodeId Scene::getCropForRole(const NodeId owner_id, const CropRole role, const NodeType type) const {
+        const auto* owner = getNodeById(owner_id);
+        if (!owner)
             return NULL_NODE;
-        }
-
-        const auto* splat = getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROPBOX) {
-                return child_id;
-            }
+        for (const NodeId id : owner->children) {
+            const auto* child = getNodeById(id);
+            if (child && child->type == type && child->cropRole() == role)
+                return id;
         }
         return NULL_NODE;
+    }
+
+    NodeId Scene::getCropBoxForSplat(const NodeId splat_id) const {
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::CROPBOX);
     }
 
     NodeId Scene::getOrCreateCropBoxForSplat(const NodeId splat_id) {
@@ -6444,7 +6460,10 @@ namespace lfs::core {
         if (!node || node->type != NodeType::CROPBOX || !node->cropbox) {
             return;
         }
+        // The role is the volume's identity; data updates never change it.
+        const CropRole role = node->cropbox->role;
         *node->cropbox = data;
+        node->cropbox->role = role;
     }
 
     std::vector<Scene::RenderableCropBox> Scene::getRenderableCropBoxes() const {
@@ -6469,8 +6488,6 @@ namespace lfs::core {
             rcb.local_transform = node->local_transform.get();
             rcb.effectively_visible = effectively_visible;
             rcb.parent_effectively_visible = parent_effectively_visible;
-            const auto* owner = getNodeById(node->parent_id);
-            rcb.crop_effects_enabled = !owner || owner->type != NodeType::SPLAT || owner->crop_effects_enabled;
             result.push_back(rcb);
         }
 
@@ -6478,22 +6495,7 @@ namespace lfs::core {
     }
 
     NodeId Scene::getEllipsoidForSplat(const NodeId splat_id) const {
-        if (splat_id == NULL_NODE) {
-            return NULL_NODE;
-        }
-
-        const auto* splat = getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::ELLIPSOID) {
-                return child_id;
-            }
-        }
-        return NULL_NODE;
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::ELLIPSOID);
     }
 
     EllipsoidData* Scene::getEllipsoidData(const NodeId ellipsoid_id) {
@@ -6517,7 +6519,10 @@ namespace lfs::core {
         if (!node || node->type != NodeType::ELLIPSOID || !node->ellipsoid) {
             return;
         }
+        // The role is the volume's identity; data updates never change it.
+        const CropRole role = node->ellipsoid->role;
         *node->ellipsoid = data;
+        node->ellipsoid->role = role;
     }
 
     std::vector<Scene::RenderableEllipsoid> Scene::getRenderableEllipsoids() const {
@@ -6542,8 +6547,6 @@ namespace lfs::core {
             rel.local_transform = node->local_transform.get();
             rel.effectively_visible = effectively_visible;
             rel.parent_effectively_visible = parent_effectively_visible;
-            const auto* owner = getNodeById(node->parent_id);
-            rel.crop_effects_enabled = !owner || owner->type != NodeType::SPLAT || owner->crop_effects_enabled;
             result.push_back(rel);
         }
 
@@ -6551,18 +6554,7 @@ namespace lfs::core {
     }
 
     NodeId Scene::getCropPolygonForSplat(const NodeId splat_id) const {
-        const auto* splat = splat_id == NULL_NODE ? nullptr : getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROP_POLYGON) {
-                return child_id;
-            }
-        }
-        return NULL_NODE;
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::CROP_POLYGON);
     }
 
     CropPolygonData* Scene::getCropPolygonData(const NodeId polygon_id) {
@@ -6590,7 +6582,9 @@ namespace lfs::core {
             LOG_WARN("Rejected invalid crop polygon data for '{}'", node->name);
             return false;
         }
+        const CropRole role = node->crop_polygon->role;
         *node->crop_polygon = data;
+        node->crop_polygon->role = role;
         return true;
     }
 
@@ -6613,7 +6607,6 @@ namespace lfs::core {
                 .local_transform = node->local_transform.get(),
                 .effectively_visible = effectively_visible,
                 .parent_effectively_visible = isNodeEffectivelyVisible(node->parent_id),
-                .crop_effects_enabled = !getNodeById(node->parent_id) || getNodeById(node->parent_id)->type != NodeType::SPLAT || getNodeById(node->parent_id)->crop_effects_enabled,
             });
         }
 
@@ -6741,14 +6734,16 @@ namespace lfs::core {
         LOG_INFO("Created training model node '{}' from checkpoint", name);
     }
 
-    void Scene::syncTrainingModelTopology(const size_t gaussian_count) {
+    void Scene::syncTrainingModelTopology(const size_t gaussian_count, const bool notify_viewport) {
         if (auto* const node = getNodeByUuid(training_model_uuid_)) {
             node->gaussian_count.store(gaussian_count, std::memory_order_release);
         }
 
         // Densification/pruning changes invalidate cached merged-model state and
         // per-gaussian transform indices derived from the previous topology.
-        invalidateCache();
+        // Live training step refines pass notify_viewport=false so viewport refresh
+        // stays on its scheduled training preview cadence instead of firing on every refine.
+        invalidateCache(notify_viewport);
     }
 
     lfs::core::SplatData* Scene::getTrainingModel() {
@@ -6942,12 +6937,26 @@ namespace lfs::core {
                 continue;
             }
             node->camera->rebase_asset_paths(old_root, new_root);
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             ++touched;
         }
         return touched;
+    }
+
+    size_t Scene::syncCameraAssetPaths(const bool emit_mask_mutation, const bool transient) {
+        size_t updated = 0;
+        for (const auto& node : nodes_) {
+            if (node->type != NodeType::CAMERA || !node->camera) {
+                continue;
+            }
+            if (syncCameraNodeAssetPaths(*node)) {
+                ++updated;
+            }
+        }
+        if (updated > 0 && emit_mask_mutation) {
+            notifyMutation(MutationType::CAMERA_MASK_CHANGED, transient);
+        }
+        return updated;
     }
 
     std::vector<std::string> Scene::revalidateCameraImagePresence() {

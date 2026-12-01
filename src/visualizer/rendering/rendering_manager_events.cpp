@@ -19,6 +19,7 @@ namespace lfs::vis {
     using namespace lfs::core::events;
 
     namespace {
+
         [[nodiscard]] constexpr bool hasSceneMutation(const uint32_t flags, const lfs::core::Scene::MutationType type) {
             return (flags & static_cast<uint32_t>(type)) != 0;
         }
@@ -73,7 +74,7 @@ namespace lfs::vis {
         event_handlers_.subscribe<state::SceneChanged>(
             [this](const auto& event) { handleSceneChanged(event.mutation_flags); });
         event_handlers_.subscribe<state::SceneCleared>([this](const auto&) { handleSceneCleared(); });
-        event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handlePLYVisibilityChanged(); });
+        event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handleNodeVisibilityChanged(); });
         event_handlers_.subscribe<state::PLYAdded>([this](const auto&) { handlePLYAdded(); });
         event_handlers_.subscribe<state::PLYRemoved>([this](const auto&) { handlePLYRemoved(); });
         event_handlers_.subscribe<ui::CropBoxChanged>(
@@ -85,9 +86,11 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleToggleSplitView() {
-        if (!isPLYComparisonActive()) {
+        if (independent_panel_overrides_)
+            return;
+        if (!isNodeComparisonActive()) {
             const auto* const scene_manager = services().sceneOrNull();
-            if (!scene_manager || plyComparisonNodes(scene_manager->getScene()).size() < 2) {
+            if (!scene_manager || nodeComparisonNodes(scene_manager->getScene()).size() < 2) {
                 lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
                     .error = lfs::make_error({
                         .code = lfs::ErrorCode::FailedPrecondition,
@@ -107,14 +110,16 @@ namespace lfs::vis {
         SplitViewService::ModeChangeResult result;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
-            result = split_view_service_.toggleMode(settings_, SplitViewMode::PLYComparison);
+            result = split_view_service_.toggleMode(settings_, SplitViewMode::NodeComparison);
             markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
         }
         applySplitModeChange(result);
-        LOG_INFO("Split view: {}", result.current_mode == SplitViewMode::PLYComparison ? "PLY comparison mode" : "disabled");
+        LOG_INFO("Split view: {}", result.current_mode == SplitViewMode::NodeComparison ? "node comparison mode" : "disabled");
     }
 
     void RenderingManager::handleToggleIndependentSplitView(const cmd::ToggleIndependentSplitView& event) {
+        if (independent_panel_overrides_)
+            return;
         if (!event.viewport) {
             return;
         }
@@ -133,6 +138,8 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleToggleGTComparison() {
+        if (independent_panel_overrides_)
+            return;
         if (!isGTComparisonActive() && !hasGTComparisonAvailable()) {
             LOG_WARN("GT comparison requires a loaded dataset with source images");
             return;
@@ -154,31 +161,51 @@ namespace lfs::vis {
 
     void RenderingManager::restoreSplitViewMode(
         const SplitViewMode mode,
-        Viewport& primary_viewport) {
+        Viewport& primary_viewport,
+        const std::optional<float> position,
+        const std::optional<size_t> offset,
+        const std::optional<std::optional<int32_t>> left_node_id,
+        const std::optional<std::optional<int32_t>> right_node_id) {
         std::vector<SplitViewService::ModeChangeResult>
             changes;
         {
             std::lock_guard<std::mutex> lock(
                 settings_mutex_);
-            if (settings_.split_view_mode == mode)
-                return;
-            if (settings_.split_view_mode !=
-                SplitViewMode::Disabled) {
-                changes.push_back(
-                    split_view_service_.toggleMode(
-                        settings_,
-                        settings_.split_view_mode,
-                        &primary_viewport));
+            if (position)
+                settings_.split_position = std::clamp(*position, 0.0f, 1.0f);
+            if (offset)
+                settings_.split_view_offset = *offset;
+            if (settings_.split_view_mode == mode) {
+                if (left_node_id)
+                    settings_.split_view_left_node_id = *left_node_id;
+                if (right_node_id)
+                    settings_.split_view_right_node_id = *right_node_id;
+                markDirty(DirtyFlag::SPLIT_VIEW, FrameReason::SettingsChange);
+            } else {
+                if (settings_.split_view_mode !=
+                    SplitViewMode::Disabled) {
+                    changes.push_back(
+                        split_view_service_.toggleMode(
+                            settings_,
+                            settings_.split_view_mode,
+                            &primary_viewport));
+                }
+                if (mode != SplitViewMode::Disabled) {
+                    changes.push_back(
+                        split_view_service_.toggleMode(
+                            settings_, mode,
+                            &primary_viewport));
+                }
+                if (offset)
+                    settings_.split_view_offset = *offset;
+                if (left_node_id)
+                    settings_.split_view_left_node_id = *left_node_id;
+                if (right_node_id)
+                    settings_.split_view_right_node_id = *right_node_id;
+                if (mode == SplitViewMode::IndependentDual)
+                    syncGridPlanesLocked(settings_.grid_plane);
+                markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
             }
-            if (mode != SplitViewMode::Disabled) {
-                changes.push_back(
-                    split_view_service_.toggleMode(
-                        settings_, mode,
-                        &primary_viewport));
-            }
-            if (mode == SplitViewMode::IndependentDual)
-                syncGridPlanesLocked(settings_.grid_plane);
-            markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
         }
         for (const auto& change : changes)
             applySplitModeChange(change);
@@ -235,7 +262,7 @@ namespace lfs::vis {
             enforceProjectionBackend(settings_, true);
             LOG_TRACE("Equirectangular rendering: {}", settings_.equirectangular ? "enabled" : "disabled");
         }
-        markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SettingsChange);
         lock.unlock();
 
         if (projection_changed) {
@@ -255,7 +282,7 @@ namespace lfs::vis {
         settings_.grid_plane = clampGridPlane(event.plane);
         settings_.grid_opacity = event.opacity;
         if (split_view_service_.isIndependentDualActive(settings_)) {
-            panel_grid_planes_[splitViewPanelIndex(split_view_service_.focusedPanel())] = settings_.grid_plane;
+            panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())] = settings_.grid_plane;
         } else {
             syncGridPlanesLocked(settings_.grid_plane);
         }
@@ -301,14 +328,15 @@ namespace lfs::vis {
         auto dirty = dirtyMaskForSceneMutations(mutation_flags);
         using Mutation = lfs::core::Scene::MutationType;
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
-            hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED)) {
+            hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
+            hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
             SplitViewService::ModeChangeResult result;
             {
                 std::lock_guard<std::mutex> lock(settings_mutex_);
-                result = split_view_service_.handleVisiblePLYsChanged(settings_, services().sceneOrNull());
+                result = split_view_service_.handleComparableNodesChanged(settings_, services().sceneOrNull());
             }
             applySplitModeChange(result);
-            if (result.mode_changed) {
+            if (result.mode_changed || result.render_settings_changed) {
                 dirty |= DirtyFlag::SPLIT_VIEW;
             }
         }
@@ -322,6 +350,14 @@ namespace lfs::vis {
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             settings_.raster_backend_before_equirectangular.reset();
+            learned_skybox_.reset();
+            learned_skybox_trainer_ = nullptr;
+            auto_enabled_skybox_trainer_ = nullptr;
+            skybox_auto_enabled_on_open_ = false;
+            project_environment_mode_explicit_ = false;
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
+            }
             result = split_view_service_.handleSceneCleared(settings_);
             syncGridPlanesLocked(settings_.grid_plane);
         }
@@ -331,12 +367,12 @@ namespace lfs::vis {
         markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
     }
 
-    void RenderingManager::handlePLYVisibilityChanged() {
+    void RenderingManager::handleNodeVisibilityChanged() {
         markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
     }
 
     void RenderingManager::handlePLYAdded() {
-        LOG_DEBUG("PLY added, marking render dirty");
+        LOG_DEBUG("Node added, marking render dirty");
         markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
     }
 
@@ -344,25 +380,25 @@ namespace lfs::vis {
         SplitViewService::ModeChangeResult result;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
-            result = split_view_service_.handleVisiblePLYsChanged(settings_, services().sceneOrNull());
+            result = split_view_service_.handleComparableNodesChanged(settings_, services().sceneOrNull());
             markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY | DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SceneChange);
         }
         applySplitModeChange(result);
         if (result.mode_changed) {
-            LOG_DEBUG("PLY removed, disabling split view (not enough PLYs)");
+            LOG_DEBUG("Comparable node removed, disabling split view (not enough comparable nodes)");
         }
     }
 
     void RenderingManager::handleCropBoxChanged(const bool enabled) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         settings_.use_crop_box = enabled;
-        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
     }
 
     void RenderingManager::handleEllipsoidChanged(const bool enabled) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         settings_.use_ellipsoid = enabled;
-        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
     }
 
     void RenderingManager::handlePointCloudModeChanged(const ui::PointCloudModeChanged& event) {
@@ -372,7 +408,7 @@ namespace lfs::vis {
         LOG_DEBUG("Point cloud mode: {}, voxel size: {}",
                   event.enabled ? "enabled" : "disabled", event.voxel_size);
         viewport_artifact_service_.clearViewportOutput();
-        markDirty(DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS, lfs::vis::FrameReason::SettingsChange);
     }
 
 } // namespace lfs::vis

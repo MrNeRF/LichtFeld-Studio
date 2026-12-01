@@ -103,6 +103,8 @@ namespace lfs::core {
         }
         if (header.version >= CHECKPOINT_VERSION_HAS_POPSPA)
             known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_POPSPA);
+        if (header.version >= CHECKPOINT_VERSION_FIELDWISE_CONFIGS)
+            known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_CALIBRATION_CORRECTION);
         if ((static_cast<uint32_t>(header.flags) & ~known_flags) != 0)
             return std::unexpected("Invalid checkpoint: unknown feature flags");
         if (has_flag(header.flags, CheckpointFlags::HAS_SPARSITY) && has_flag(header.flags, CheckpointFlags::HAS_POPSPA))
@@ -285,6 +287,12 @@ namespace lfs::core {
                     "Invalid checkpoint parameters: add_splat_freeze count does not match add_splat_paths");
             }
         };
+        base_params.depth_anchor_seed_v1.reset();
+        if (const auto seed = params_json.find("depth_anchor_seed_v1"); seed != params_json.end()) {
+            if (!seed->is_number_unsigned())
+                throw std::runtime_error("Invalid checkpoint parameters: depth_anchor_seed_v1 must be unsigned");
+            base_params.depth_anchor_seed_v1 = seed->get<std::uint64_t>();
+        }
         if (!params_json.contains("optimization")) {
             base_params.optimization = param::OptimizationParameters::from_json(params_json);
             validate_splat_composition(base_params);

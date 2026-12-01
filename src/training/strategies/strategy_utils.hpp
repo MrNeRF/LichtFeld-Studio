@@ -87,13 +87,14 @@ namespace lfs::training {
     // window per refine.
     class RefineVramWindow {
     public:
-        explicit RefineVramWindow(const lfs::core::SplatData& splat_data);
+        explicit RefineVramWindow(const lfs::core::SplatData& splat_data, AdamOptimizer* optimizer = nullptr);
         ~RefineVramWindow();
         RefineVramWindow(const RefineVramWindow&) = delete;
         RefineVramWindow& operator=(const RefineVramWindow&) = delete;
 
     private:
         const lfs::core::SplatData& splat_data_;
+        AdamOptimizer* optimizer_;
         std::uint64_t pressure_episodes_ = 0;
     };
 
@@ -121,11 +122,8 @@ namespace lfs::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
-
-    // Called after training recovered from running out of VRAM: the plan
-    // missed something, so later growth keeps `bytes` more free. Cleared when
-    // a training run initializes its Gaussians.
-    void raise_vram_growth_reserve(size_t bytes);
+    // Starts both peaks over from what the pool holds now, so the next run reports its own.
+    void restart_tensor_pool_high_marks();
 
     // Logs (once per 1% of model growth) that VRAM granted fewer new
     // Gaussians than the strategy requested.
@@ -326,6 +324,13 @@ namespace lfs::training {
         size_t n,
         lfs::core::Device device,
         size_t reserve_capacity = 0);
+
+    // [n] Float32 zeros; on CUDA an exact allocation without spare capacity.
+    [[nodiscard]] lfs::core::Tensor zero_splat_vector(size_t n, lfs::core::Device device);
+
+    // Grow a 1D splat-tracking vector to `new_n` zero-filled rows, appending in place
+    // when reserved capacity suffices and preserving the prefix via zeros_direct otherwise.
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, size_t new_n, size_t capacity);
 
     inline void ensure_max_screen_share_shape(
         lfs::core::SplatData& splat,

@@ -16,10 +16,10 @@ namespace lfs::vis {
     struct FramerateSettings {
         float time_window_seconds = 1.0f; // Trailing timestamp window (seconds)
         // Passive live-preview splat re-render cadence while training (UI panels keep
-        // full rate; retained last splat image is shown between ticks). A few Hz:
-        // enough to feel live, low enough that step-boundary lock cost stays <<5%.
-        // Derived as a fixed runtime constant — no dataset/resolution knobs.
-        float training_frame_refresh_time_sec = 0.25f; // 4 Hz
+        // responsive updates; retained last splat image is shown between ticks).
+        // 2 Hz idle floor keeps GUI training near headless speed; camera interaction
+        // and edits still render immediately.
+        float training_frame_refresh_time_sec = 0.5f; // 2 Hz
     };
 
     class FramerateController {

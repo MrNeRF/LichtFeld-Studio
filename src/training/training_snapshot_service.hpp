@@ -34,17 +34,17 @@ namespace lfs::training {
     class PPISPControllerPool;
     class POPSpaController;
     class AdamOptimizer;
+    class CalibrationCorrection;
+    class BackgroundSH;
 
     struct TrainingSnapshotServiceConfig {
-        std::size_t ring_slots = 4;
-        std::size_t band_bytes = 64ull * 1024 * 1024;
-        std::size_t calibration_bytes = 32ull * 1024 * 1024;
+        std::size_t ring_slots = 3;
+        std::size_t band_bytes = 16ull * 1024 * 1024;
+        std::size_t calibration_bytes = 8ull * 1024 * 1024;
         int calibration_iterations = 4;
-        // Upper bound for the VRAM copy taken inside the pause. Bands that fit
-        // in free VRAM are copied device to device and reach the host after
-        // training resumes; the rest go through the pinned ring.
-        std::uint64_t device_hold_max_bytes =
-            std::numeric_limits<std::uint64_t>::max();
+        // Stream snapshots directly through the pinned host ring by default so
+        // periodic saves never double live model+optimizer VRAM in device_hold.
+        std::uint64_t device_hold_max_bytes = 0;
     };
 
     struct TrainingSnapshotCpuStateMetrics {
@@ -180,6 +180,8 @@ namespace lfs::training {
         const PPISPControllerPool* ppisp_controller_pool = nullptr;
         const POPSpaController* popspa_controller = nullptr;
         const AdamOptimizer* popspa_optimizer = nullptr;
+        const CalibrationCorrection* calibration_correction = nullptr;
+        const BackgroundSH* skybox = nullptr;
         std::span<const cudaStream_t> mutating_streams;
         // Runs inside the measured safe-point clock after all mutation streams
         // are quiescent. The callback may only copy detached value state and

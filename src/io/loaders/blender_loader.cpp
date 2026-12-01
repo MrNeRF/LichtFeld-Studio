@@ -22,48 +22,9 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <ranges>
-#include <span>
-#include <tuple>
 #include <vector>
 
 namespace lfs::io {
-
-    namespace {
-        std::string mask_lookup_name(const std::filesystem::path& image_path,
-                                     const std::filesystem::path& absolute_dataset_path) {
-            auto relative = std::filesystem::absolute(image_path).lexically_normal().lexically_relative(absolute_dataset_path);
-            if (relative.empty() || *relative.begin() == "..")
-                return lfs::core::path_to_utf8(image_path.filename());
-            // Masks mirror the path below images/, or the dataset root for Blender layouts.
-            if (detail::normalize_lookup_key(*relative.begin()) == "images")
-                relative = relative.lexically_relative(*relative.begin());
-            return lfs::core::path_to_utf8(relative);
-        }
-
-        FileLookupResult lookup_sidecar(const SidecarDirCache& cache,
-                                        const std::filesystem::path& image_path,
-                                        const std::string& image_name,
-                                        const std::filesystem::path& absolute_dataset_path) {
-            auto original = cache.lookup(image_name);
-            if (!original.ambiguous())
-                return original;
-
-            auto relative = std::filesystem::absolute(image_path).lexically_normal().lexically_relative(absolute_dataset_path);
-            if (relative.empty() || *relative.begin() == "..")
-                return original;
-
-            // Preserve existing matches; use the frame's directories only to resolve ambiguity.
-            if (auto result = cache.lookup(lfs::core::path_to_utf8(relative)); result.found())
-                return result;
-
-            // Sidecars can mirror either the dataset root or the leading image folder.
-            relative = relative.lexically_relative(*relative.begin());
-            if (auto result = cache.lookup(lfs::core::path_to_utf8(relative)); result.found())
-                return result;
-            return original;
-        }
-    } // namespace
 
     // Import types from lfs::core for convenience
     using lfs::core::DataType;
@@ -225,192 +186,14 @@ namespace lfs::io {
 
             LOG_DEBUG("Creating {} camera objects", camera_infos.size());
 
-            // Convert CameraData to Camera objects
-            PriorResolutionSummary prior_resolutions;
-            std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
-            cameras.reserve(camera_infos.size());
-
-            // Sidecar paths are always associated so enabling masks/depth/normals
-            // after load works; malformed or ambiguous sidecar files only fail the
-            // load when the corresponding feature is enabled.
+            // Convert CameraData to Camera objects and associate sidecars
             std::filesystem::path base_path = transforms_file.parent_path();
-            const auto has_sidecar_directory = [&base_path](const std::span<const char* const> folders) {
-                return std::ranges::any_of(folders, [&base_path](const char* folder) {
-                    return safe_is_directory(base_path / folder);
-                });
-            };
-            if (!options.load_depths && has_sidecar_directory(DEPTH_SEARCH_FOLDERS)) {
-                LOG_INFO("depth maps present but unused (depth loss disabled)");
+            auto cameras_result = build_cameras_with_sidecars(
+                camera_infos, base_path, options, false, "Blender/NeRF camera creation cancelled");
+            if (!cameras_result) {
+                return std::unexpected(cameras_result.error());
             }
-            if (!options.load_normals && has_sidecar_directory(NORMAL_SEARCH_FOLDERS)) {
-                LOG_INFO("normal maps present but unused (normal loss disabled)");
-            }
-            if (!options.load_masks && has_sidecar_directory(MASK_SEARCH_FOLDERS)) {
-                LOG_INFO("mask maps present but unused (mask usage disabled)");
-            }
-
-            const auto absolute_base_path = std::filesystem::absolute(transforms_file).parent_path().lexically_normal();
-            std::optional<MaskDirCache> mask_cache;
-            DepthDirCache depth_cache(base_path, options.cancel_requested);
-            NormalDirCache normal_cache(base_path, options.cancel_requested);
-
-            for (size_t i = 0; i < camera_infos.size(); ++i) {
-                if ((i % 64) == 0) {
-                    throw_if_load_cancel_requested(options, "Blender/NeRF camera creation cancelled");
-                }
-                const auto& info = camera_infos[i];
-
-                try {
-                    std::filesystem::path mask_path = info._mask_path;
-                    if (!mask_path.empty()) {
-                        // Explicit metadata is authoritative, including when the referenced
-                        // file is missing. Never substitute a guessed sidecar in that case.
-                        if (info._has_image && options.load_masks && !safe_is_regular_file(mask_path)) {
-                            return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                                              std::format("Explicit mask_path for image '{}' does not reference a regular file",
-                                                          lfs::core::path_to_utf8(info._image_path)),
-                                              mask_path);
-                        }
-                    } else {
-                        if (!mask_cache)
-                            mask_cache.emplace(base_path, options.cancel_requested);
-                        const auto lookup_name = mask_lookup_name(info._image_path, absolute_base_path);
-                        if (auto mask_lookup = mask_cache->lookup(lookup_name); mask_lookup.found()) {
-                            mask_path = std::move(mask_lookup.path);
-                        } else if (mask_lookup.ambiguous()) {
-                            if (options.load_masks) {
-                                return make_error(
-                                    ErrorCode::INVALID_DATASET,
-                                    std::format("Mask for image '{}' is ambiguous across the dataset mask folders. "
-                                                "Keep masks in the same relative subdirectories as the images or rename them uniquely.",
-                                                lookup_name),
-                                    base_path);
-                            }
-                            LOG_WARN("Mask for image '{}' is ambiguous; skipping sidecar because mask usage is disabled",
-                                     lookup_name);
-                        }
-                    }
-
-                    std::filesystem::path depth_path;
-                    if (auto depth_lookup = lookup_sidecar(depth_cache, info._image_path, info._image_name, absolute_base_path); depth_lookup.found()) {
-                        depth_path = std::move(depth_lookup.path);
-                    } else if (depth_lookup.ambiguous()) {
-                        if (options.load_depths) {
-                            return make_error(
-                                ErrorCode::INVALID_DATASET,
-                                std::format("Depth map for image '{}' is ambiguous across the dataset depth folders. "
-                                            "Keep depth maps in the same relative subdirectories as the images or rename them uniquely.",
-                                            info._image_name),
-                                base_path);
-                        }
-                        LOG_WARN("Depth map for image '{}' is ambiguous; skipping sidecar because depth usage is disabled",
-                                 info._image_name);
-                    }
-
-                    std::filesystem::path normal_path;
-                    if (auto normal_lookup = lookup_sidecar(normal_cache, info._image_path, info._image_name, absolute_base_path); normal_lookup.found()) {
-                        normal_path = std::move(normal_lookup.path);
-                    } else if (normal_lookup.ambiguous()) {
-                        if (options.load_normals) {
-                            return make_error(
-                                ErrorCode::INVALID_DATASET,
-                                std::format("Normal map for image '{}' is ambiguous across the dataset normal folders. "
-                                            "Keep normal maps in the same relative subdirectories as the images or rename them uniquely.",
-                                            info._image_name),
-                                base_path);
-                        }
-                        LOG_WARN("Normal map for image '{}' is ambiguous; skipping sidecar because normal usage is disabled",
-                                 info._image_name);
-                    }
-
-                    // Validate mask/depth dimensions match image dimensions
-                    std::optional<std::tuple<int, int, int>> image_info;
-                    auto get_image_info_cached = [&]() {
-                        if (!image_info.has_value()) {
-                            image_info = lfs::core::get_image_info(info._image_path);
-                        }
-                        return *image_info;
-                    };
-                    if (info._has_image && options.load_masks && !mask_path.empty()) {
-                        auto [img_w, img_h, img_c] = get_image_info_cached();
-                        auto [mask_w, mask_h, mask_c] = lfs::core::get_image_info(mask_path);
-                        if (img_w != mask_w || img_h != mask_h) {
-                            return make_error(ErrorCode::MASK_SIZE_MISMATCH,
-                                              std::format("Mask '{}' is {}x{} but image '{}' is {}x{}",
-                                                          lfs::core::path_to_utf8(mask_path.filename()), mask_w, mask_h,
-                                                          info._image_name, img_w, img_h),
-                                              mask_path);
-                        }
-                    }
-                    if (info._has_image && options.load_depths && !depth_path.empty()) {
-                        auto [img_w, img_h, img_c] = get_image_info_cached();
-                        auto [depth_w, depth_h, depth_c] = lfs::core::get_image_info(depth_path);
-                        if (depth_c != 1 || !sidecar_dimensions_match_contract(depth_w, depth_h, img_w, img_h)) {
-                            if (!options.depth_auto_generate) {
-                                return make_error(ErrorCode::DEPTH_SIZE_MISMATCH,
-                                                  std::format("Depth map '{}' is {}x{} but image '{}' is {}x{}; expected a 1-channel map with aspect ratio within 1%",
-                                                              lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
-                                                              info._image_name, img_w, img_h),
-                                                  depth_path);
-                            }
-                            LOG_WARN("Depth map '{}' is {}x{} but image '{}' is {}x{}; "
-                                     "ignoring it so auto-generate can overwrite that file",
-                                     lfs::core::path_to_utf8(depth_path.filename()),
-                                     depth_w, depth_h, info._image_name, img_w, img_h);
-                            depth_path.clear();
-                        } else {
-                            prior_resolutions.add({depth_w, depth_h, img_w, img_h}, false);
-                        }
-                    }
-                    if (info._has_image && options.load_normals && !normal_path.empty()) {
-                        auto [img_w, img_h, img_c] = get_image_info_cached();
-                        auto [normal_w, normal_h, normal_c] = lfs::core::get_image_info(normal_path);
-                        if (normal_c != 3 || !sidecar_dimensions_match_contract(normal_w, normal_h, img_w, img_h)) {
-                            if (options.normal_auto_generate) {
-                                LOG_WARN("Normal map '{}' is {}x{} but image '{}' is {}x{}; "
-                                         "ignoring it so auto-generate can overwrite that file",
-                                         lfs::core::path_to_utf8(normal_path.filename()),
-                                         normal_w, normal_h, info._image_name, img_w, img_h);
-                                normal_path.clear();
-                            } else {
-                                return make_error(ErrorCode::NORMAL_SIZE_MISMATCH,
-                                                  std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
-                                                              lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
-                                                              info._image_name, img_w, img_h),
-                                                  normal_path);
-                            }
-                        }
-                        if (!normal_path.empty())
-                            prior_resolutions.add({normal_w, normal_h, img_w, img_h}, true);
-                    }
-
-                    auto cam = std::make_shared<lfs::core::Camera>(
-                        info._R,
-                        info._T,
-                        info._focal_x,
-                        info._focal_y,
-                        info._center_x,
-                        info._center_y,
-                        info._radial_distortion,
-                        info._tangential_distortion,
-                        info._camera_model_type,
-                        info._image_name,
-                        info._image_path,
-                        mask_path,
-                        info._width,
-                        info._height,
-                        static_cast<int>(i),
-                        0,
-                        depth_path,
-                        normal_path);
-
-                    cam->set_has_image(info._has_image);
-                    cameras.push_back(cam);
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Failed to create camera {}: {}", i, e.what());
-                    throw;
-                }
-            }
+            auto cameras = std::move(*cameras_result);
 
             if (!missing_images.empty()) {
                 notify_missing_dataset_images(missing_images);
@@ -418,8 +201,6 @@ namespace lfs::io {
             if (!unreadable_images.empty()) {
                 notify_unreadable_dataset_images(unreadable_images);
             }
-
-            prior_resolutions.log();
 
             const bool images_have_alpha = detect_camera_alpha(cameras, options.cancel_requested);
 

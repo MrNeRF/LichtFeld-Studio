@@ -14,6 +14,7 @@
 #include "core/splat_data_mirror.hpp"
 #include "geometry/bounding_box.hpp"
 #include "io/loader.hpp"
+#include "io/sidecar_discovery.hpp"
 #include "scene/scene_render_state.hpp"
 #include "scene/selection_state.hpp"
 #include "selection/selection_service.hpp"
@@ -227,6 +228,10 @@ namespace lfs::vis {
 
         void prepareTrainingFromScene();
 
+        // Rescans dataset mask folders for cameras missing masks
+        // and synchronizes scene camera node mirrors.
+        size_t refreshDatasetSidecars();
+
         // Apply pre-loaded dataset to scene (for async loading)
         // The LoadResult comes from background thread, scene modification happens on main thread
         std::expected<void, std::string> applyLoadedDataset(
@@ -277,9 +282,6 @@ namespace lfs::vis {
         // upload background-decoded frames into render-ready storage.
         [[nodiscard]] lfs::io::SplatTensorAllocator makeExternalSplatAllocator() const;
 
-        lfs::Result<void> setSplatCropGroupEnabled(const core::Uuid& owner, bool enabled);
-        lfs::Result<void> deleteSplatCropGroup(const core::Uuid& owner);
-        lfs::Result<void> bakeSplatCropGroup(const core::Uuid& owner);
         std::string duplicateNodeTree(core::NodeId id);
         std::string duplicateNodeTree(std::string name);
         std::string mergeGroupNode(core::NodeId group_id);
@@ -399,7 +401,7 @@ namespace lfs::vis {
         void handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
         void handleCropByPolygon(const glm::mat4& world_transform, const core::CropPolygonData& polygon, core::NodeId target_node_id);
         void cropPointCloudByPolygon(core::NodeId node_id, const glm::mat4& world_transform,
-                                     const core::CropPolygonData& polygon);
+                                     const core::CropPolygonData& polygon, core::NodeId source_volume_id);
         void handleRenamePly(const lfs::core::events::cmd::RenamePLY& event);
         void handleAddCropBox(std::string node_name);
         void handleAddCropBox(core::NodeId node_id);
@@ -440,7 +442,6 @@ namespace lfs::vis {
                 core::NodeType type = core::NodeType::SPLAT;
                 glm::mat4 local_transform{1.0f};
                 bool visible = true;
-                bool crop_effects_enabled = true;
                 bool locked = false;
                 bool point_cloud_source = false;
                 std::unique_ptr<lfs::core::SplatData> data;
@@ -448,7 +449,6 @@ namespace lfs::vis {
                 std::shared_ptr<const core::CollisionVolume> collision{};
                 std::unique_ptr<core::CropBoxData> cropbox;
                 std::unique_ptr<core::EllipsoidData> ellipsoid;
-                std::unique_ptr<core::CropPolygonData> crop_polygon;
                 std::vector<HierarchyNode> children;
             };
             std::optional<HierarchyNode> hierarchy;
@@ -467,7 +467,6 @@ namespace lfs::vis {
 
         ClipboardEntry::HierarchyNode copyNodeHierarchy(const core::SceneNode* node);
         void pasteNodeHierarchy(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
-        core::NodeId pasteCropVolume(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
 
         bool appearance_training_viewport_ = false;
         std::unique_ptr<lfs::training::PPISP> appearance_ppisp_;
@@ -486,6 +485,8 @@ namespace lfs::vis {
         bool consolidated_compaction_running_ = false;
         bool consolidated_compaction_pending_ = false;
 
+        [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+
         mutable std::shared_ptr<const SceneRenderState> cached_render_state_;
         mutable std::uint64_t cached_render_scene_generation_ = 0;
         mutable std::uint64_t cached_render_selection_generation_ = 0;
@@ -494,6 +495,8 @@ namespace lfs::vis {
         mutable const lfs::core::SplatData* cached_render_model_ = nullptr;
         mutable ContentType cached_render_content_type_ = ContentType::Empty;
         mutable bool cached_render_metadata_only_ = false;
+        lfs::io::MaskDiscoveryCache mask_discovery_cache_;
+        mutable bool cached_render_use_combined_ = false;
 
         lfs::event::ScopedHandler event_handlers_;
     };

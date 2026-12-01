@@ -6,6 +6,16 @@
 
 namespace lfs::event {
 
+    namespace {
+        thread_local int detached_scopes = 0;
+    } // namespace
+
+    DetachedScope::DetachedScope() { ++detached_scopes; }
+
+    DetachedScope::~DetachedScope() { --detached_scopes; }
+
+    bool DetachedScope::active() { return detached_scopes > 0; }
+
     EventBridge& EventBridge::instance() {
         static EventBridge bridge;
         return bridge;
@@ -30,6 +40,8 @@ namespace lfs::event {
     }
 
     void EventBridge::emit(std::type_index type, const void* data) {
+        if (DetachedScope::active())
+            return;
         std::vector<Handler> handlers_copy;
         {
             std::lock_guard lock(mutex_);

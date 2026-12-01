@@ -62,7 +62,7 @@ namespace lfs::io::project {
             if (folder_path.is_absolute()) {
                 return folder_path;
             }
-            return dataset.data_path / folder_path;
+            return lfs::io::resolve_dataset_root(dataset.data_path) / folder_path;
         }
 
         struct LoadedImage {

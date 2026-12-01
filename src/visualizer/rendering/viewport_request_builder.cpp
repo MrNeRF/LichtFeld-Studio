@@ -4,6 +4,7 @@
 
 #include "viewport_request_builder.hpp"
 #include "core/camera.hpp"
+#include "core/editor_context.hpp"
 #include "frustum_depth_coverage.hpp"
 #include "rendering/model_renderability.hpp"
 #include "scene/scene_manager.hpp"
@@ -158,24 +159,45 @@ namespace lfs::vis {
             return !preview_panel || !render_panel || *preview_panel == *render_panel;
         }
 
+        const core::Scene* pointCloudCropScene(const FrameContext& ctx, const core::Scene* override_scene = nullptr) {
+            return override_scene ? override_scene : ctx.scene_manager ? &ctx.scene_manager->getScene()
+                                                                       : nullptr;
+        }
+
+        // Every crop filters a point-cloud display except an ROI: the dataset point cloud's primary
+        // volume before training, or the one bound to the training model.
+        [[nodiscard]] bool isRoiVolume(const core::Scene& scene, const core::NodeId id) {
+            const auto* node = scene.getNodeById(id);
+            return node && (isPointCloudRoi(scene, *node) || isTrainingRoi(scene, *node));
+        }
+
+        template <typename Volume>
+        bool isPointCloudCropFilter(const Volume& volume, const core::Scene* scene) {
+            if (!volume.data)
+                return false;
+            if (volume.data->role == core::CropRole::Secondary)
+                return true;
+            return scene && !isRoiVolume(*scene, volume.node_id);
+        }
+
         [[nodiscard]] const lfs::core::Scene::RenderableCropBox* findEnabledPointCloudCropBox(
             const std::vector<lfs::core::Scene::RenderableCropBox>& cropboxes,
-            const core::NodeId node_id) {
+            const core::NodeId node_id, const core::Scene* scene) {
             if (node_id == core::NULL_NODE) {
                 return nullptr;
             }
             for (const auto& cb : cropboxes) {
-                if (cb.node_id == node_id && cb.data && cb.data->enabled && cb.crop_effects_enabled) {
+                if (cb.node_id == node_id && isPointCloudCropFilter(cb, scene) && cb.data->enabled) {
                     return &cb;
                 }
             }
             return nullptr;
         }
         [[nodiscard]] const lfs::core::Scene::RenderableCropBox* singleEnabledCropBox(
-            const std::vector<lfs::core::Scene::RenderableCropBox>& cropboxes) {
+            const std::vector<lfs::core::Scene::RenderableCropBox>& cropboxes, const core::Scene* scene) {
             const lfs::core::Scene::RenderableCropBox* selected = nullptr;
             for (const auto& cb : cropboxes) {
-                if (!cb.data || !cb.data->enabled || !cb.crop_effects_enabled || !cb.parent_effectively_visible) {
+                if (!isPointCloudCropFilter(cb, scene) || !cb.data->enabled || !cb.parent_effectively_visible) {
                     continue;
                 }
                 if (selected) {
@@ -188,22 +210,22 @@ namespace lfs::vis {
 
         [[nodiscard]] const lfs::core::Scene::RenderableEllipsoid* findEnabledPointCloudEllipsoid(
             const std::vector<lfs::core::Scene::RenderableEllipsoid>& ellipsoids,
-            const core::NodeId node_id) {
+            const core::NodeId node_id, const core::Scene* scene) {
             if (node_id == core::NULL_NODE) {
                 return nullptr;
             }
             for (const auto& el : ellipsoids) {
-                if (el.node_id == node_id && el.data && el.data->enabled && el.crop_effects_enabled) {
+                if (el.node_id == node_id && isPointCloudCropFilter(el, scene) && el.data->enabled) {
                     return &el;
                 }
             }
             return nullptr;
         }
         [[nodiscard]] const lfs::core::Scene::RenderableEllipsoid* singleEnabledEllipsoid(
-            const std::vector<lfs::core::Scene::RenderableEllipsoid>& ellipsoids) {
+            const std::vector<lfs::core::Scene::RenderableEllipsoid>& ellipsoids, const core::Scene* scene) {
             const lfs::core::Scene::RenderableEllipsoid* selected = nullptr;
             for (const auto& el : ellipsoids) {
-                if (!el.data || !el.data->enabled || !el.crop_effects_enabled || !el.parent_effectively_visible) {
+                if (!isPointCloudCropFilter(el, scene) || !el.data->enabled || !el.parent_effectively_visible) {
                     continue;
                 }
                 if (selected) {
@@ -214,48 +236,42 @@ namespace lfs::vis {
             return selected;
         }
 
-        [[nodiscard]] const lfs::core::Scene::RenderableCropBox* activePointCloudCropBoxFilter(const FrameContext& ctx) {
+        [[nodiscard]] const lfs::core::Scene::RenderableCropBox* activePointCloudCropBoxFilter(const FrameContext& ctx, const core::Scene* scene) {
             const auto& cropboxes = ctx.scene_state.cropboxes;
             const core::NodeId selected_cropbox_id =
                 ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE;
-            if (const auto* const cb = findEnabledPointCloudCropBox(cropboxes, selected_cropbox_id)) {
+            if (const auto* const cb = findEnabledPointCloudCropBox(cropboxes, selected_cropbox_id, scene)) {
                 return cb;
             }
 
             const auto selected_idx = ctx.scene_state.selected_cropbox_index;
             if (selected_idx >= 0) {
                 const size_t idx = static_cast<size_t>(selected_idx);
-                if (idx < cropboxes.size() && cropboxes[idx].data && cropboxes[idx].data->enabled && cropboxes[idx].crop_effects_enabled) {
+                if (idx < cropboxes.size() && isPointCloudCropFilter(cropboxes[idx], scene) && cropboxes[idx].data->enabled) {
                     return &cropboxes[idx];
                 }
             }
 
-            if (ctx.scene_manager && ctx.scene_manager->hasSelectedNode()) {
-                return nullptr;
-            }
-            return singleEnabledCropBox(cropboxes);
+            return singleEnabledCropBox(cropboxes, scene);
         }
-        [[nodiscard]] const lfs::core::Scene::RenderableEllipsoid* activePointCloudEllipsoidFilter(const FrameContext& ctx) {
+        [[nodiscard]] const lfs::core::Scene::RenderableEllipsoid* activePointCloudEllipsoidFilter(const FrameContext& ctx, const core::Scene* scene) {
             const auto& ellipsoids = ctx.scene_state.ellipsoids;
             const core::NodeId selected_ellipsoid_id =
                 ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE;
-            if (const auto* const el = findEnabledPointCloudEllipsoid(ellipsoids, selected_ellipsoid_id)) {
+            if (const auto* const el = findEnabledPointCloudEllipsoid(ellipsoids, selected_ellipsoid_id, scene)) {
                 return el;
             }
 
-            if (ctx.scene_manager && ctx.scene_manager->hasSelectedNode()) {
-                return nullptr;
-            }
-            return singleEnabledEllipsoid(ellipsoids);
+            return singleEnabledEllipsoid(ellipsoids, scene);
         }
         [[nodiscard]] const lfs::core::Scene::RenderableCropPolygon* activePointCloudCropPolygonFilter(
-            const FrameContext& ctx) {
+            const FrameContext& ctx, const core::Scene* scene) {
             const core::NodeId selected_polygon_id =
                 ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE;
             const lfs::core::Scene::RenderableCropPolygon* single = nullptr;
             bool several = false;
             for (const auto& polygon : ctx.scene_state.crop_polygons) {
-                if (!polygon.data || !polygon.data->enabled || !polygon.crop_effects_enabled)
+                if (!isPointCloudCropFilter(polygon, scene) || !polygon.data->enabled)
                     continue;
                 if (selected_polygon_id != core::NULL_NODE && polygon.node_id == selected_polygon_id)
                     return &polygon;
@@ -265,39 +281,38 @@ namespace lfs::vis {
                 single = &polygon;
             }
 
-            if ((ctx.scene_manager && ctx.scene_manager->hasSelectedNode()) || several) {
+            if (several) {
                 return nullptr;
             }
             return single;
         }
-        template <typename Filter>
-        void upsertScopedCrop(std::vector<Filter>& filters, Filter filter) {
+        void upsertScopedCropBox(std::vector<lfs::rendering::GaussianScopedBoxFilter>& filters,
+                                 lfs::rendering::GaussianScopedBoxFilter filter) {
             if (filter.parent_node_index < 0) {
                 return;
             }
-            auto existing = filters.end();
-            for (auto it = filters.begin(); it != filters.end(); ++it) {
-                if (filter.source_node_id >= 0 ? it->source_node_id == filter.source_node_id
-                                               : it->parent_node_index == filter.parent_node_index) {
-                    if (existing != filters.end() && filter.source_node_id < 0)
-                        return;
-                    existing = it;
+            for (auto& existing : filters) {
+                if (existing.parent_node_index == filter.parent_node_index) {
+                    existing = std::move(filter);
+                    return;
                 }
             }
-            if (existing != filters.end()) {
-                filter.inverse = existing->inverse;
-                filter.source_node_id = existing->source_node_id;
-                *existing = std::move(filter);
-            } else {
-                // Do not invent a second filter for a persistent but disabled volume.
-                if (filter.source_node_id < 0)
-                    filters.push_back(std::move(filter));
-            }
+            filters.push_back(std::move(filter));
+        }
+
+        // The bound training ROI bounds training only; it never crops the model in the viewport.
+        bool isTrainingRoiVolume(const FrameContext& ctx, const core::NodeId id) {
+            if (!ctx.scene_manager)
+                return false;
+            const auto& scene = ctx.scene_manager->getScene();
+            const auto* node = scene.getNodeById(id);
+            return node && isTrainingRoi(scene, *node);
         }
 
         void applyGaussianCropBox(lfs::rendering::GaussianFilterState& filters, const FrameContext& ctx) {
             for (const auto& cb : ctx.scene_state.cropboxes) {
-                if (!cb.data || !cb.data->enabled || !cb.crop_effects_enabled || cb.parent_node_index < 0) {
+                if (!cb.data || !cb.data->enabled || cb.parent_node_index < 0 ||
+                    isTrainingRoiVolume(ctx, cb.node_id)) {
                     continue;
                 }
                 filters.crop_regions.push_back(lfs::rendering::GaussianScopedBoxFilter{
@@ -307,41 +322,49 @@ namespace lfs::vis {
                          .transform = glm::inverse(cb.world_transform)},
                     .inverse = cb.data->inverse,
                     .desaturate = ctx.settings.desaturate_cropping,
-                    .parent_node_index = cb.parent_node_index,
-                    .source_node_id = cb.node_id});
+                    .parent_node_index = cb.parent_node_index});
             }
 
             if (ctx.gizmo.cropbox_active && ctx.gizmo.cropbox_affects_render &&
-                ctx.gizmo.cropbox_parent_node_index >= 0) {
-                upsertScopedCrop(filters.crop_regions,
-                                 lfs::rendering::GaussianScopedBoxFilter{
-                                     .bounds =
-                                         {.min = ctx.gizmo.cropbox_min,
-                                          .max = ctx.gizmo.cropbox_max,
-                                          .transform = glm::inverse(ctx.gizmo.cropbox_transform)},
-                                     .inverse = false,
-                                     .desaturate = ctx.settings.desaturate_cropping,
-                                     .parent_node_index = ctx.gizmo.cropbox_parent_node_index,
-                                     .source_node_id = ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : -1});
+                ctx.gizmo.cropbox_parent_node_index >= 0 &&
+                !isTrainingRoiVolume(ctx, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE)) {
+                upsertScopedCropBox(filters.crop_regions,
+                                    lfs::rendering::GaussianScopedBoxFilter{
+                                        .bounds =
+                                            {.min = ctx.gizmo.cropbox_min,
+                                             .max = ctx.gizmo.cropbox_max,
+                                             .transform = glm::inverse(ctx.gizmo.cropbox_transform)},
+                                        .inverse = false,
+                                        .desaturate = ctx.settings.desaturate_cropping,
+                                        .parent_node_index = ctx.gizmo.cropbox_parent_node_index});
             }
 
             if (!filters.crop_regions.empty()) {
                 filters.crop_region = filters.crop_regions.front();
             }
         }
+        // The crop tool previews its pending edit on a point cloud only for a volume that filters it:
+        // an ROI, the selected one or the edited owner's, bounds training and never hides points.
         template <typename Volume>
-        bool liveCropPreviewEnabled(const std::vector<Volume>& volumes, core::NodeId selected, int parent) {
+        bool liveCropPreviewEnabled(const std::vector<Volume>& volumes, core::NodeId selected, int parent,
+                                    const core::Scene* scene) {
+            bool excluded = false;
             for (const auto& volume : volumes) {
                 if (selected >= 0 ? volume.node_id == selected : volume.parent_node_index == parent) {
-                    if (!volume.crop_effects_enabled || (selected >= 0 && (!volume.data || !volume.data->enabled)))
+                    if (isPointCloudCropFilter(volume, scene))
+                        return true;
+                    if (selected >= 0)
                         return false;
+                    excluded = true;
                 }
             }
-            return true;
+            return !excluded;
         }
-        void applyPointCloudCropVolume(lfs::rendering::PointCloudFilterState& filters, const FrameContext& ctx) {
+        void applyPointCloudCropVolume(lfs::rendering::PointCloudFilterState& filters, const FrameContext& ctx,
+                                       const core::Scene* override_scene = nullptr) {
+            const auto* scene = pointCloudCropScene(ctx, override_scene);
             if (ctx.gizmo.cropbox_active && ctx.gizmo.cropbox_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.cropboxes, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE, ctx.gizmo.cropbox_parent_node_index)) {
+                liveCropPreviewEnabled(ctx.scene_state.cropboxes, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE, ctx.gizmo.cropbox_parent_node_index, scene)) {
                 filters.crop_box = lfs::rendering::BoundingBox{
                     .min = ctx.gizmo.cropbox_min,
                     .max = ctx.gizmo.cropbox_max,
@@ -354,7 +377,7 @@ namespace lfs::vis {
             }
 
             if (ctx.gizmo.ellipsoid_active && ctx.gizmo.ellipsoid_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.ellipsoids, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE, ctx.gizmo.ellipsoid_parent_node_index)) {
+                liveCropPreviewEnabled(ctx.scene_state.ellipsoids, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE, ctx.gizmo.ellipsoid_parent_node_index, scene)) {
                 filters.crop_ellipsoid = lfs::rendering::Ellipsoid{
                     .radii = ctx.gizmo.ellipsoid_radii,
                     .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)};
@@ -365,10 +388,10 @@ namespace lfs::vis {
                 return;
             }
 
-            const auto* const polygon = activePointCloudCropPolygonFilter(ctx);
+            const auto* const polygon = activePointCloudCropPolygonFilter(ctx, scene);
             // The crop tool previews its pending transform; the polygon keeps its own inverse, as for splats.
             if (ctx.gizmo.crop_polygon_active && ctx.gizmo.crop_polygon_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.crop_polygons, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE, ctx.gizmo.crop_polygon_parent_node_index) &&
+                liveCropPreviewEnabled(ctx.scene_state.crop_polygons, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE, ctx.gizmo.crop_polygon_parent_node_index, scene) &&
                 !ctx.gizmo.crop_polygon_vertices.empty()) {
                 filters.crop_polygon = lfs::rendering::CropPolygon{
                     .vertices = ctx.gizmo.crop_polygon_vertices,
@@ -381,7 +404,7 @@ namespace lfs::vis {
                 return;
             }
 
-            if (const auto* const cb = activePointCloudCropBoxFilter(ctx)) {
+            if (const auto* const cb = activePointCloudCropBoxFilter(ctx, scene)) {
                 filters.crop_box = lfs::rendering::BoundingBox{
                     .min = cb->data->min,
                     .max = cb->data->max,
@@ -393,7 +416,7 @@ namespace lfs::vis {
                 return;
             }
 
-            if (const auto* const el = activePointCloudEllipsoidFilter(ctx)) {
+            if (const auto* const el = activePointCloudEllipsoidFilter(ctx, scene)) {
                 filters.crop_ellipsoid = lfs::rendering::Ellipsoid{
                     .radii = el->data->radii,
                     .transform = glm::inverse(el->world_transform)};
@@ -417,9 +440,23 @@ namespace lfs::vis {
             filters.crop_desaturate = ctx.settings.desaturate_cropping;
         }
 
+        void upsertScopedEllipsoid(std::vector<lfs::rendering::GaussianScopedEllipsoidFilter>& filters,
+                                   lfs::rendering::GaussianScopedEllipsoidFilter filter) {
+            if (filter.parent_node_index < 0) {
+                return;
+            }
+            for (auto& existing : filters) {
+                if (existing.parent_node_index == filter.parent_node_index) {
+                    existing = std::move(filter);
+                    return;
+                }
+            }
+            filters.push_back(std::move(filter));
+        }
+
         void applyGaussianEllipsoid(lfs::rendering::GaussianFilterState& filters, const FrameContext& ctx) {
             for (const auto& el : ctx.scene_state.ellipsoids) {
-                if (!el.data || !el.data->enabled || !el.crop_effects_enabled || el.parent_node_index < 0) {
+                if (!el.data || !el.data->enabled || el.parent_node_index < 0) {
                     continue;
                 }
                 filters.ellipsoid_regions.push_back(lfs::rendering::GaussianScopedEllipsoidFilter{
@@ -428,21 +465,19 @@ namespace lfs::vis {
                          .transform = glm::inverse(el.world_transform)},
                     .inverse = el.data->inverse,
                     .desaturate = ctx.settings.desaturate_cropping,
-                    .parent_node_index = el.parent_node_index,
-                    .source_node_id = el.node_id});
+                    .parent_node_index = el.parent_node_index});
             }
 
             if (ctx.gizmo.ellipsoid_active && ctx.gizmo.ellipsoid_affects_render &&
                 ctx.gizmo.ellipsoid_parent_node_index >= 0) {
-                upsertScopedCrop(filters.ellipsoid_regions,
-                                 lfs::rendering::GaussianScopedEllipsoidFilter{
-                                     .bounds =
-                                         {.radii = ctx.gizmo.ellipsoid_radii,
-                                          .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)},
-                                     .inverse = false,
-                                     .desaturate = ctx.settings.desaturate_cropping,
-                                     .parent_node_index = ctx.gizmo.ellipsoid_parent_node_index,
-                                     .source_node_id = ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : -1});
+                upsertScopedEllipsoid(filters.ellipsoid_regions,
+                                      lfs::rendering::GaussianScopedEllipsoidFilter{
+                                          .bounds =
+                                              {.radii = ctx.gizmo.ellipsoid_radii,
+                                               .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)},
+                                          .inverse = false,
+                                          .desaturate = ctx.settings.desaturate_cropping,
+                                          .parent_node_index = ctx.gizmo.ellipsoid_parent_node_index});
             }
 
             if (!filters.ellipsoid_regions.empty()) {
@@ -463,33 +498,29 @@ namespace lfs::vis {
             };
             auto& regions = filters.crop_polygon_regions;
             for (const auto& polygon : ctx.scene_state.crop_polygons) {
-                if (!polygon.data || !polygon.data->enabled || !polygon.crop_effects_enabled || polygon.parent_node_index < 0) {
+                if (!polygon.data || !polygon.data->enabled || polygon.parent_node_index < 0 ||
+                    isTrainingRoiVolume(ctx, polygon.node_id)) {
                     continue;
                 }
                 regions.push_back(filter_for(polygon.data->vertices, polygon.data->half_depth,
                                              polygon.world_transform, polygon.data->inverse,
                                              polygon.parent_node_index));
-                regions.back().source_node_id = polygon.node_id;
             }
 
             // The crop tool previews its pending transform during a drag.
             if (ctx.gizmo.crop_polygon_active && ctx.gizmo.crop_polygon_affects_render &&
-                ctx.gizmo.crop_polygon_parent_node_index >= 0 && !ctx.gizmo.crop_polygon_vertices.empty()) {
+                ctx.gizmo.crop_polygon_parent_node_index >= 0 && !ctx.gizmo.crop_polygon_vertices.empty() &&
+                !isTrainingRoiVolume(ctx, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE)) {
                 auto live = filter_for(ctx.gizmo.crop_polygon_vertices, ctx.gizmo.crop_polygon_half_depth,
                                        ctx.gizmo.crop_polygon_transform, false,
                                        ctx.gizmo.crop_polygon_parent_node_index);
-                live.source_node_id = ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : -1;
-                const auto matches = [&](const auto& region) {
-                    return live.source_node_id >= 0 ? region.source_node_id == live.source_node_id
-                                                    : region.parent_node_index == live.parent_node_index;
-                };
-                const auto existing = std::find_if(regions.begin(), regions.end(), matches);
-                const bool ambiguous = live.source_node_id < 0 && std::count_if(regions.begin(), regions.end(), matches) > 1;
-                if (!ambiguous && existing != regions.end()) {
+                const auto existing = std::find_if(regions.begin(), regions.end(), [&](const auto& region) {
+                    return region.parent_node_index == live.parent_node_index;
+                });
+                if (existing != regions.end()) {
                     live.inverse = existing->inverse;
-                    live.source_node_id = existing->source_node_id;
                     *existing = std::move(live);
-                } else if (!ambiguous && live.source_node_id < 0) {
+                } else {
                     regions.push_back(std::move(live));
                 }
             }
@@ -622,7 +653,8 @@ namespace lfs::vis {
                                                  : -1},
                  // Same FrameContext snapshot as emphasis.mask — no cross-frame lag.
                  .has_selection = gaussian_selection_visible && ctx.scene_state.has_selection},
-            .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(ctx.settings),
+            .transparent_background =
+                environmentBackgroundUsesTransparentViewerCompositing(ctx.settings, ctx.has_learned_skybox),
             .depth_view = ctx.settings.depth_view &&
                           !(splitViewUsesGTComparison(ctx.settings.split_view_mode) &&
                             gtComparisonShowsLoss(ctx.settings.gt_comparison_mode)),
@@ -705,8 +737,9 @@ namespace lfs::vis {
         return state;
     }
 
-    lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequest(
-        const FrameContext& ctx, const glm::ivec2 render_size, const std::vector<glm::mat4>& model_transforms) {
+    static lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequestWithScene(
+        const FrameContext& ctx, const glm::ivec2 render_size, const std::vector<glm::mat4>& model_transforms,
+        const core::Scene* scene) {
         auto frame_view = ctx.makeFrameView();
         frame_view.size = render_size;
 
@@ -722,7 +755,8 @@ namespace lfs::vis {
                  .node_visibility_mask = ctx.scene_state.node_visibility_mask},
             .filters = {},
             .overlay = {},
-            .transparent_background = environmentBackgroundUsesTransparentViewerCompositing(ctx.settings)};
+            .transparent_background =
+                environmentBackgroundUsesTransparentViewerCompositing(ctx.settings, ctx.has_learned_skybox)};
 
         if (!ctx.training_active) {
             if (ctx.gaussian_selection_visible)
@@ -734,8 +768,13 @@ namespace lfs::vis {
             populateSelectionColors(request.overlay.selection_colors, ctx);
         }
 
-        applyPointCloudCropVolume(request.filters, ctx);
+        applyPointCloudCropVolume(request.filters, ctx, scene);
         return request;
+    }
+
+    lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequest(
+        const FrameContext& ctx, const glm::ivec2 render_size, const std::vector<glm::mat4>& model_transforms) {
+        return buildPointCloudRenderRequestWithScene(ctx, render_size, model_transforms, nullptr);
     }
 
     std::vector<VulkanMeshDrawItem> buildViewportMeshDrawItems(
@@ -803,11 +842,21 @@ namespace lfs::vis {
         // enabled crop filter, nor apply its brush-preview mask to this cloud.
         scoped.cursor_preview = {};
         scoped.scene_manager = nullptr;
+        std::erase_if(scoped.scene_state.crop_polygons, [&](const auto& polygon) {
+            return polygon.parent_splat_id != node.id;
+        });
+        const auto is_selected_crop = [&](const core::NodeId id) {
+            const auto* volume = scene.getNodeById(id);
+            return volume && volume->parent_id == node.id && !isRoiVolume(scene, id);
+        };
         scoped.gizmo.cropbox_active = ctx.gizmo.cropbox_active && ctx.scene_manager &&
-                                      ctx.scene_manager->getSelectedNodeCropBoxId() == scene.getCropBoxForSplat(node.id);
+                                      is_selected_crop(ctx.scene_manager->getSelectedNodeCropBoxId());
         scoped.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_active && ctx.scene_manager &&
-                                        ctx.scene_manager->getSelectedNodeEllipsoidId() == scene.getEllipsoidForSplat(node.id);
-        auto request = buildPointCloudRenderRequest(scoped, render_size, transforms);
+                                        is_selected_crop(ctx.scene_manager->getSelectedNodeEllipsoidId());
+        scoped.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_active && ctx.scene_manager &&
+                                           is_selected_crop(ctx.scene_manager->getSelectedNodeCropPolygonId());
+        // Selection is suppressed in scoped requests, but role resolution still needs the scene owner.
+        auto request = buildPointCloudRenderRequestWithScene(scoped, render_size, transforms, &scene);
         // Preview tensors use the visible combined-model order. Keep only the
         // edited node's slice, with ownership through the render request.
         const auto* preview = ctx.cursor_preview.preview_selection
@@ -836,8 +885,30 @@ namespace lfs::vis {
         return request;
     }
 
-    std::vector<PlyComparisonNode> plyComparisonNodes(const core::Scene& scene) {
-        std::vector<PlyComparisonNode> nodes;
+    bool isNodeComparable(const core::Scene& scene, const core::SceneNode& node) {
+        switch (node.type) {
+        case core::NodeType::SPLAT:
+            if (hasRenderableGaussians(node.model.get())) {
+                return true;
+            }
+            for (const auto& slot : scene.getCombinedSplatNodeSlots()) {
+                if (slot.node && slot.node->id == node.id &&
+                    slot.node->gaussian_count.load(std::memory_order_acquire) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        case core::NodeType::POINTCLOUD:
+            return node.point_cloud && node.point_cloud->size() > 0;
+        case core::NodeType::MESH:
+            return node.mesh != nullptr && scene.isNodeEffectivelyVisible(node.id);
+        default:
+            return false;
+        }
+    }
+
+    std::vector<NodeComparisonNode> nodeComparisonNodes(const core::Scene& scene) {
+        std::vector<NodeComparisonNode> nodes;
         for (const auto& slot : scene.getVisibleSplatNodeSlots()) {
             nodes.push_back({.node = slot.node, .splat_slot = slot.slot_index});
         }
@@ -854,7 +925,7 @@ namespace lfs::vis {
         }
         // Match the scene tree's depth-first order, independent of model type
         // and of the retained Gaussian render-slot order.
-        std::unordered_map<core::NodeId, PlyComparisonNode> by_id;
+        std::unordered_map<core::NodeId, NodeComparisonNode> by_id;
         for (const auto& entry : nodes)
             by_id.emplace(entry.node->id, entry);
         nodes.clear();
@@ -872,20 +943,111 @@ namespace lfs::vis {
         return nodes;
     }
 
-    const core::SceneNode* plyComparisonNodeForPanel(
+    std::optional<NodeComparisonPair> resolveNodeComparisonPair(
         const core::Scene& scene,
         const size_t split_view_offset,
-        const SplitViewPanelId panel) {
-        const auto visible_nodes = plyComparisonNodes(scene);
-        const auto pair = plyComparisonPairForOffset(visible_nodes.size(), split_view_offset);
+        const std::optional<core::NodeId> left_node_id,
+        const std::optional<core::NodeId> right_node_id) {
+        const auto visible_nodes = nodeComparisonNodes(scene);
+        const auto auto_pair = nodeComparisonPairForOffset(visible_nodes.size(), split_view_offset);
+
+        const auto resolve_pinned = [&](const std::optional<core::NodeId> id)
+            -> std::optional<NodeComparisonNode> {
+            if (!id || *id == core::NULL_NODE) {
+                return std::nullopt;
+            }
+            for (const auto& entry : visible_nodes) {
+                if (entry.node && entry.node->id == *id) {
+                    return entry;
+                }
+            }
+            const auto* const node = scene.getNodeById(*id);
+            if (!node) {
+                return std::nullopt;
+            }
+            // Explicitly pinned splats (owned or consolidated) and point clouds can
+            // be compared even when hidden; meshes rely on the visible mesh pass.
+            if (node->type == core::NodeType::SPLAT) {
+                if (hasRenderableGaussians(node->model.get())) {
+                    return NodeComparisonNode{.node = node, .splat_slot = std::nullopt};
+                }
+                for (const auto& slot : scene.getCombinedSplatNodeSlots()) {
+                    if (slot.node && slot.node->id == node->id &&
+                        slot.node->gaussian_count.load(std::memory_order_acquire) > 0) {
+                        return NodeComparisonNode{.node = node, .splat_slot = slot.slot_index};
+                    }
+                }
+                return std::nullopt;
+            }
+            if (node->type == core::NodeType::POINTCLOUD &&
+                node->point_cloud && node->point_cloud->size() > 0) {
+                return NodeComparisonNode{.node = node, .splat_slot = std::nullopt};
+            }
+            return std::nullopt;
+        };
+
+        const auto pinned_left = resolve_pinned(left_node_id);
+        const auto pinned_right = resolve_pinned(right_node_id);
+
+        if (pinned_left && pinned_right) {
+            return NodeComparisonPair{.left = *pinned_left, .right = *pinned_right};
+        }
+
+        const auto pick_partner = [&](const core::NodeId exclude_id, const bool prefer_second)
+            -> std::optional<NodeComparisonNode> {
+            if (auto_pair) {
+                const size_t first_choice = prefer_second ? auto_pair->second : auto_pair->first;
+                const size_t second_choice = prefer_second ? auto_pair->first : auto_pair->second;
+                if (visible_nodes[first_choice].node && visible_nodes[first_choice].node->id != exclude_id) {
+                    return visible_nodes[first_choice];
+                }
+                if (visible_nodes[second_choice].node && visible_nodes[second_choice].node->id != exclude_id) {
+                    return visible_nodes[second_choice];
+                }
+            }
+            for (const auto& entry : visible_nodes) {
+                if (entry.node && entry.node->id != exclude_id) {
+                    return entry;
+                }
+            }
+            return std::nullopt;
+        };
+
+        if (pinned_left) {
+            if (const auto partner = pick_partner(pinned_left->node->id, true)) {
+                return NodeComparisonPair{.left = *pinned_left, .right = *partner};
+            }
+            return std::nullopt;
+        }
+        if (pinned_right) {
+            if (const auto partner = pick_partner(pinned_right->node->id, false)) {
+                return NodeComparisonPair{.left = *partner, .right = *pinned_right};
+            }
+            return std::nullopt;
+        }
+
+        if (!auto_pair) {
+            return std::nullopt;
+        }
+        return NodeComparisonPair{
+            .left = visible_nodes[auto_pair->first],
+            .right = visible_nodes[auto_pair->second]};
+    }
+
+    const core::SceneNode* nodeComparisonNodeForPanel(
+        const core::Scene& scene,
+        const size_t split_view_offset,
+        const SplitViewPanelId panel,
+        const std::optional<core::NodeId> left_node_id,
+        const std::optional<core::NodeId> right_node_id) {
+        const auto pair = resolveNodeComparisonPair(scene, split_view_offset, left_node_id, right_node_id);
         if (!pair) {
             return nullptr;
         }
-        const size_t index = panel == SplitViewPanelId::Right ? pair->second : pair->first;
-        return visible_nodes[index].node;
+        return panel == SplitViewPanelId::Right ? pair->right.node : pair->left.node;
     }
 
-    void applyPlyComparisonNodeScope(
+    void applyNodeComparisonNodeScope(
         lfs::rendering::GaussianSceneState& scene,
         lfs::rendering::GaussianFilterState& filters,
         lfs::rendering::GaussianOverlayState& overlay,
@@ -896,25 +1058,92 @@ namespace lfs::vis {
         // visibility and SH limits; the renderer uses this model's active SH
         // degree. The caller supplies the node's world transform separately.
         scene = {};
-        const auto keep_matching = [visible_index](auto& regions, auto& primary) {
-            using Filter = std::decay_t<decltype(regions[0])>;
-            std::vector<Filter> kept;
-            kept.reserve(regions.size());
-            for (auto& region : regions) {
+        if (visible_index >= 0) {
+            const auto keep_matching = [visible_index](auto& regions, auto& primary) {
+                using Filter = std::decay_t<decltype(regions[0])>;
+                std::vector<Filter> kept;
+                kept.reserve(regions.size());
+                for (auto& region : regions) {
+                    if (region.parent_node_index == visible_index) {
+                        region.parent_node_index = 0;
+                        kept.push_back(std::move(region));
+                    }
+                }
+                regions = std::move(kept);
+                if (!regions.empty()) {
+                    primary = regions.front();
+                } else {
+                    primary.reset();
+                }
+            };
+            keep_matching(filters.crop_regions, filters.crop_region);
+            keep_matching(filters.ellipsoid_regions, filters.ellipsoid_region);
+
+            std::vector<lfs::rendering::GaussianScopedCropPolygonFilter> kept_polygons;
+            kept_polygons.reserve(filters.crop_polygon_regions.size());
+            for (auto& region : filters.crop_polygon_regions) {
                 if (region.parent_node_index == visible_index) {
                     region.parent_node_index = 0;
-                    kept.push_back(std::move(region));
+                    kept_polygons.push_back(std::move(region));
                 }
             }
-            regions = std::move(kept);
-            if (!regions.empty()) {
-                primary = regions.front();
-            } else {
-                primary.reset();
+            filters.crop_polygon_regions = std::move(kept_polygons);
+        } else {
+            // Hidden pinned splats have no visible slot index; clear other nodes'
+            // filters and rebuild only enabled volumes owned by this node.
+            filters.crop_regions.clear();
+            filters.crop_region.reset();
+            filters.ellipsoid_regions.clear();
+            filters.ellipsoid_region.reset();
+            filters.crop_polygon_regions.clear();
+
+            for (const auto& cb : ctx.scene_state.cropboxes) {
+                if (!cb.data || !cb.data->enabled || cb.parent_splat_id != node.id ||
+                    isTrainingRoiVolume(ctx, cb.node_id)) {
+                    continue;
+                }
+                filters.crop_regions.push_back(lfs::rendering::GaussianScopedBoxFilter{
+                    .bounds =
+                        {.min = cb.data->min,
+                         .max = cb.data->max,
+                         .transform = glm::inverse(cb.world_transform)},
+                    .inverse = cb.data->inverse,
+                    .desaturate = ctx.settings.desaturate_cropping,
+                    .parent_node_index = 0});
             }
-        };
-        keep_matching(filters.crop_regions, filters.crop_region);
-        keep_matching(filters.ellipsoid_regions, filters.ellipsoid_region);
+            if (!filters.crop_regions.empty()) {
+                filters.crop_region = filters.crop_regions.front();
+            }
+            for (const auto& el : ctx.scene_state.ellipsoids) {
+                if (!el.data || !el.data->enabled || el.parent_splat_id != node.id) {
+                    continue;
+                }
+                filters.ellipsoid_regions.push_back(lfs::rendering::GaussianScopedEllipsoidFilter{
+                    .bounds =
+                        {.radii = el.data->radii,
+                         .transform = glm::inverse(el.world_transform)},
+                    .inverse = el.data->inverse,
+                    .desaturate = ctx.settings.desaturate_cropping,
+                    .parent_node_index = 0});
+            }
+            if (!filters.ellipsoid_regions.empty()) {
+                filters.ellipsoid_region = filters.ellipsoid_regions.front();
+            }
+            for (const auto& polygon : ctx.scene_state.crop_polygons) {
+                if (!polygon.data || !polygon.data->enabled || polygon.parent_splat_id != node.id ||
+                    isTrainingRoiVolume(ctx, polygon.node_id)) {
+                    continue;
+                }
+                filters.crop_polygon_regions.push_back(lfs::rendering::GaussianScopedCropPolygonFilter{
+                    .bounds =
+                        {.vertices = polygon.data->vertices,
+                         .half_depth = polygon.data->half_depth,
+                         .transform = glm::inverse(polygon.world_transform)},
+                    .inverse = polygon.data->inverse,
+                    .desaturate = ctx.settings.desaturate_cropping,
+                    .parent_node_index = 0});
+            }
+        }
 
         overlay.emphasis.mask.reset();
         overlay.has_selection = false;
@@ -977,27 +1206,27 @@ namespace lfs::vis {
             effect.reset();
     }
 
-    PlyComparisonDepthSample resolvePlyComparisonDepthSample(
+    NodeComparisonDepthSample resolveNodeComparisonDepthSample(
         const core::Scene& scene,
         const size_t split_view_offset,
-        const SplitViewPanelId panel) {
-        PlyComparisonDepthSample sample;
-        const auto visible_nodes = plyComparisonNodes(scene);
-        const auto pair = plyComparisonPairForOffset(visible_nodes.size(), split_view_offset);
+        const SplitViewPanelId panel,
+        const std::optional<core::NodeId> left_node_id,
+        const std::optional<core::NodeId> right_node_id) {
+        NodeComparisonDepthSample sample;
+        const auto pair = resolveNodeComparisonPair(scene, split_view_offset, left_node_id, right_node_id);
         if (!pair) {
             return sample;
         }
-        const size_t index = panel == SplitViewPanelId::Right ? pair->second : pair->first;
-        const auto& slot = visible_nodes[index];
+        const auto& slot = panel == SplitViewPanelId::Right ? pair->right : pair->left;
         sample.node = slot.node;
-        if (!slot.splat_slot) {
+        if (!slot.node || slot.node->type != core::NodeType::SPLAT) {
             return sample;
         }
-        sample.visible_index = static_cast<int>(*slot.splat_slot);
-        if (slot.node && hasRenderableGaussians(slot.node->model.get())) {
+        sample.visible_index = slot.splat_slot ? static_cast<int>(*slot.splat_slot) : -1;
+        if (hasRenderableGaussians(slot.node->model.get())) {
             sample.model = slot.node->model.get();
             sample.uses_owned_node_model = true;
-        } else {
+        } else if (slot.splat_slot) {
             sample.model = scene.peekCombinedModel();
         }
         return sample;
@@ -1019,12 +1248,12 @@ namespace lfs::vis {
         state.visible_splat_count = hasRenderableGaussians(node.model.get()) ? 1 : 0;
         scopeCustomEffectToSlot(state.custom_effect, visible_index);
 
-        const auto keep_matching = [visible_index](auto& items) {
+        const auto keep_matching = [&node](auto& items) {
             using Item = std::decay_t<decltype(items[0])>;
             std::vector<Item> kept;
             kept.reserve(items.size());
             for (auto& item : items) {
-                if (item.parent_node_index == visible_index) {
+                if (item.parent_splat_id == node.id) {
                     item.parent_node_index = 0;
                     kept.push_back(std::move(item));
                 }
@@ -1036,7 +1265,7 @@ namespace lfs::vis {
         keep_matching(state.crop_polygons);
         state.selected_cropbox_index = -1;
         for (size_t i = 0; i < state.cropboxes.size(); ++i) {
-            if (state.cropboxes[i].data && state.cropboxes[i].data->enabled && state.cropboxes[i].crop_effects_enabled) {
+            if (state.cropboxes[i].data && state.cropboxes[i].data->enabled) {
                 state.selected_cropbox_index = static_cast<int>(i);
                 break;
             }

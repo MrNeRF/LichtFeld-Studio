@@ -70,7 +70,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, modulation, image, random, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -100,6 +100,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--exposure-correction", "use_exposure_correction", Bool},
             OptimizationCliBinding{"--no-exposure-correction", "use_exposure_correction", Bool, true},
             OptimizationCliBinding{"--pose-opt", "pose_opt", Bool},
+            OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", Bool, true},
             OptimizationCliBinding{"--ppisp", "ppisp", Bool},
             OptimizationCliBinding{"--no-ppisp-exif-exposure", "ppisp_exposure_from_exif", Bool, true},
             OptimizationCliBinding{"--ppisp-controller", "ppisp_use_controller", Bool},
@@ -108,6 +109,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--eval", "enable_eval", Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", Bool, true},
+            OptimizationCliBinding{"--session-colors", "session_colors", Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", Bool},
@@ -366,6 +368,8 @@ namespace {
             return BackgroundMode::Image;
         if (mode == "random")
             return BackgroundMode::Random;
+        if (mode == "skybox")
+            return BackgroundMode::Skybox;
         return std::nullopt;
     }
 
@@ -828,6 +832,7 @@ namespace {
             ::args::Flag no_opacity_decay_rendered_only(training_group, "disabled", lfs::core::args::optimization_cli_help("--no-opacity-decay-rendered-only"), {"no-opacity-decay-rendered-only"});
             ::args::ValueFlag<float> steps_scaler(training_group, "steps_scaler", lfs::core::args::optimization_cli_help("--steps-scaler"), {"steps-scaler"});
             ::args::Flag pose_opt(training_group, "pose_opt", lfs::core::args::optimization_cli_help("--pose-opt"), {"pose-opt"});
+            ::args::Flag no_calibration_correction(training_group, "no_calibration_correction", lfs::core::args::optimization_cli_help("--no-calibration-correction"), {"no-calibration-correction"});
             ::args::Flag no_error_map(training_group, "no_error_map", lfs::core::args::optimization_cli_help("--no-error-map"), {"no-error-map"});
             ::args::MapFlag<std::string, lfs::core::param::DensifyErrorMap> densify_error_map(
                 training_group, "densify_error_map",
@@ -838,6 +843,9 @@ namespace {
                     {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(training_group, "max_screen_share", lfs::core::args::optimization_cli_help("--max-screen-share"), {"max-screen-share"});
             ::args::ValueFlag<float> screen_share_penalty(training_group, "screen_share_penalty", lfs::core::args::optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
+            ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
+            ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
@@ -970,6 +978,7 @@ namespace {
             ::args::Flag no_save_eval_images(output_group, "no_save_eval_images", "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(output_group, "enabled", lfs::core::args::optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::Flag no_keep_all_checkpoints(output_group, "disabled", "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting.", {"no-keep-all-checkpoints"});
+            ::args::Flag session_colors(output_group, "session_colors", lfs::core::args::optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(output_group, "timelapse_images", "Image filenames to render timelapse images for", {"timelapse-images"});
             ::args::ValueFlag<int> timelapse_every(output_group, "timelapse_every", "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
             ::args::ValueFlagList<std::string> save_project_at_iteration(
@@ -1397,9 +1406,10 @@ namespace {
                 params.resume_checkpoint.has_value() ||
                 params.resume_project.has_value();
 
-            // If headless mode, require data path or resume
+            const bool has_scripts = python_scripts && !::args::get(python_scripts).empty();
+            // Headless scripts can run without a training source. TCP still needs one.
             // (--resume accepts both .resume checkpoints and .licht projects).
-            if (headless && !has_data_path && !has_resume) {
+            if (headless && !has_data_path && !has_resume && (!has_scripts || tcp_connection || init_path)) {
                 return std::unexpected(std::format(
                     "ERROR: Headless mode requires --data-path or --resume "
                     "(--resume file.licht counts as a project source)\n\n{}",
@@ -1558,7 +1568,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, or random");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skybox");
                 }
             }
 
@@ -1691,6 +1701,7 @@ namespace {
                                         crop_flag = bool(crop),
                                         no_opacity_decay_rendered_only_flag = bool(no_opacity_decay_rendered_only),
                                         pose_opt_flag = bool(pose_opt),
+                                        no_calibration_correction_flag = bool(no_calibration_correction),
                                         use_ppisp_flag = bool(use_ppisp),
                                         no_ppisp_exif_exposure_flag = bool(no_ppisp_exif_exposure),
                                         ppisp_controller_flag = bool(ppisp_controller),
@@ -1718,6 +1729,7 @@ namespace {
                                         no_save_eval_images_flag = bool(no_save_eval_images),
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
+                                        session_colors_flag = bool(session_colors),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -1741,6 +1753,15 @@ namespace {
                                         screen_share_penalty_val = cli_option_present({"--screen-share-penalty"})
                                                                        ? std::optional<float>(::args::get(screen_share_penalty))
                                                                        : std::optional<float>(),
+                                        vis_opacity_entropy_reg_val = cli_option_present({"--vis-opacity-entropy-reg"})
+                                                                          ? std::optional<float>(::args::get(vis_opacity_entropy_reg))
+                                                                          : std::optional<float>(),
+                                        sky_nullspace_reg_val = cli_option_present({"--sky-nullspace-reg"})
+                                                                    ? std::optional<float>(::args::get(sky_nullspace_reg))
+                                                                    : std::optional<float>(),
+                                        depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
+                                                                      ? std::optional<float>(::args::get(depth_coherence_reg))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1870,6 +1891,8 @@ namespace {
                 if (no_exposure_correction_flag)
                     opt.use_exposure_correction = false;
                 setFlag(pose_opt_flag, opt.pose_opt);
+                if (no_calibration_correction_flag)
+                    opt.calibration_correction = false;
                 setFlag(use_ppisp_flag, opt.use_ppisp);
                 if (no_ppisp_exif_exposure_flag)
                     opt.ppisp_exposure_from_exif = false;
@@ -1911,6 +1934,7 @@ namespace {
                     opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
+                setFlag(session_colors_flag, opt.session_colors);
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -1931,6 +1955,9 @@ namespace {
                 setVal(densify_error_map_val, opt.densify_error_map);
                 setVal(max_screen_share_val, opt.max_screen_share);
                 setVal(screen_share_penalty_val, opt.screen_share_penalty);
+                setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
+                setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
+                setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -1972,7 +1999,7 @@ namespace {
                 // Python scripts
                 if (python_scripts_val) {
                     for (const auto& script : *python_scripts_val) {
-                        params.python_scripts.emplace_back(script);
+                        params.python_scripts.emplace_back(lfs::core::utf8_to_path(script));
                     }
                 }
 
@@ -2015,6 +2042,7 @@ namespace {
                 note_opt("use_exposure_correction",
                          use_exposure_correction_flag || no_exposure_correction_flag);
                 note_opt("pose_opt", pose_opt_flag);
+                note_opt("calibration_correction", no_calibration_correction_flag);
                 note_opt("use_ppisp", use_ppisp_flag || ppisp_controller_flag ||
                                           ppisp_freeze_from_sidecar_flag);
                 note_opt("ppisp_use_controller", ppisp_controller_flag);
@@ -2036,6 +2064,7 @@ namespace {
                 note_opt("debug_python_port", debug_python_port_val.has_value());
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
+                note_opt("session_colors", session_colors_flag);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
@@ -2268,6 +2297,15 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     if (auto error = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
                                               params->optimization.normal_flatten_weight))
         return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
+                                              params->optimization.vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
+                                              params->optimization.sky_nullspace_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
+                                              params->optimization.depth_coherence_reg))
+        return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||
          params->optimization.max_screen_share < 0.0f || params->optimization.max_screen_share > 1.0f))
@@ -2312,11 +2350,17 @@ namespace {
         "  LichtFeld-Studio convert project.licht output.ply\n"
         "\n"
         "SUPPORTED FORMATS:\n"
-        "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .resume (checkpoint), .licht (project)\n"
+        "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .rad, .resume (checkpoint),\n"
+        "          .licht (visible splat nodes of a project with their transforms and enabled crops)\n"
         "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad\n"
         "  SPZ:    --spz-version 4 (default, zstd) or 3 (legacy gzip)\n"
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
+        "  Scripts:  --capabilities prints stable feature identifiers, one per line\n"
         "\n";
+
+    // Identifiers for scripts and plugins. Never reword one; add a new identifier
+    // when the behavior it names changes.
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =
@@ -2378,6 +2422,7 @@ namespace {
         ::args::Flag rad_stream(parser, "stream", "RAD output: streamable Spark-compatible chunks (default)", {"stream"});
         ::args::Flag rad_none_stream(parser, "none-stream", "RAD output: native LichtFeld chunks", {"none-stream"});
         ::args::Flag overwrite(parser, "overwrite", "Overwrite existing files without prompting", {'y', "overwrite"});
+        ::args::Flag capabilities(parser, "capabilities", "Print stable feature identifiers, one per line, and exit", {"capabilities"});
 
         std::vector<std::string> args_vec(argv + 1, argv + argc);
         args_vec[0] = std::string(argv[0]) + " convert";
@@ -2390,6 +2435,11 @@ namespace {
             return core_args::HelpMode{};
         } catch (const ::args::ParseError& e) {
             return std::unexpected(std::format("{}\n\n{}", e.what(), parser.Help()));
+        }
+
+        if (capabilities) {
+            std::print("{}", CONVERT_CAPABILITIES);
+            return core_args::HelpMode{};
         }
 
         if (!input) {
@@ -2510,7 +2560,7 @@ Evaluation options:
             help += std::format("  {}\n      {}\n", flag, description);
         };
         for (const std::string_view flag : {"--eval-all", "--eval-mask", "--eval-mask-opacity", "--eval-flip", "--eval-green-infill",
-                                            "--eval-space", "--eval-bit-depth", "--noise-infill-mesh"})
+                                            "--eval-space", "--eval-bit-depth", "--no-calibration-correction", "--noise-infill-mesh"})
             add(flag, lfs::core::args::optimization_cli_help(flag));
         add("--eval-mask-report", EVAL_MASK_REPORT_HELP);
         add("--no-save-eval-images", "Do not save the evaluation comparison images (default: saved)");

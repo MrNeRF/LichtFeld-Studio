@@ -15,11 +15,13 @@
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/parameters.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,6 +34,8 @@ namespace lfs::training {
     class PPISPControllerPool;
     class POPSpaController;
     class AdamOptimizer;
+    class CalibrationCorrection;
+    class BackgroundSH;
 
     struct CheckpointAppearance {
         std::unique_ptr<PPISP> ppisp;
@@ -62,7 +66,22 @@ namespace lfs::training {
         const PPISP* ppisp,
         const PPISPControllerPool* ppisp_controller_pool,
         const POPSpaController* popspa_controller = nullptr,
-        const AdamOptimizer* popspa_optimizer = nullptr);
+        const AdamOptimizer* popspa_optimizer = nullptr,
+        const CalibrationCorrection* calibration_correction = nullptr,
+        const BackgroundSH* skybox = nullptr);
+
+    /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
+    [[nodiscard]] bool checkpoint_has_calibration_correction(
+        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+
+    /// True when the checkpoint carries a learned skybox trailing block. Moves the read position of `source`.
+    [[nodiscard]] bool checkpoint_has_skybox(
+        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+
+    /// Reads the learned skybox coefficients from a checkpoint stream without loading the model or optimizer.
+    /// Returns std::nullopt when the checkpoint has no skybox block or the block is damaged.
+    [[nodiscard]] std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
+        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
 
     /// Import a standalone legacy checkpoint.
     std::expected<int, std::string> load_checkpoint(
@@ -74,7 +93,9 @@ namespace lfs::training {
         PPISPControllerPool* ppisp_controller_pool,
         lfs::core::SplatTensorAllocator tensor_allocator = {},
         POPSpaController* popspa_controller = nullptr,
-        AdamOptimizer* popspa_optimizer = nullptr);
+        AdamOptimizer* popspa_optimizer = nullptr,
+        CalibrationCorrection* calibration_correction = nullptr,
+        BackgroundSH* skybox = nullptr);
     using CheckpointLoadResult = decltype(load_checkpoint(
         std::filesystem::path{},
         std::declval<IStrategy&>(),
@@ -90,6 +111,9 @@ namespace lfs::training {
     /// POPSpa destinations must both be supplied or both null. The supplied Adam
     /// must reference strategy.get_model(); only its owned state is adopted.
     /// Null destinations still consume and validate the complete POPSpa payload.
+    /// A checkpoint without a calibration correction, or with a damaged one, leaves `calibration_correction` at
+    /// its zero field. Likewise a checkpoint without a sky background, or with a damaged one, resets `skybox` to
+    /// its grey start.
     CheckpointLoadResult load_checkpoint(
         std::istream& source,
         std::uint64_t source_bytes,
@@ -102,6 +126,8 @@ namespace lfs::training {
         std::string_view source_name = "embedded CKPT",
         lfs::core::SplatData* preloaded_model = nullptr,
         POPSpaController* popspa_controller = nullptr,
-        AdamOptimizer* popspa_optimizer = nullptr);
+        AdamOptimizer* popspa_optimizer = nullptr,
+        CalibrationCorrection* calibration_correction = nullptr,
+        BackgroundSH* skybox = nullptr);
 
 } // namespace lfs::training

@@ -8,6 +8,7 @@
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
 #include "core/native_fs.hpp"
@@ -35,6 +36,7 @@
 #include "io/exporter.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/video/video_export_schedule.hpp"
+#include "io/video_frame_extractor.hpp"
 #include "nanoflann.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
@@ -81,6 +83,9 @@
 #include <random>
 #include <shared_mutex>
 #include <string_view>
+#include <tbb/info.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
@@ -134,6 +139,7 @@ namespace lfs::vis::gui {
         switch (lfs::io::Loader::getDatasetType(path)) {
         case lfs::io::DatasetType::COLMAP: return "COLMAP";
         case lfs::io::DatasetType::Transforms: return "NeRF/Blender";
+        case lfs::io::DatasetType::OPF: return "OPF";
         default: return "Dataset";
         }
     }
@@ -503,7 +509,8 @@ namespace lfs::vis::gui {
 
     rendering::MeshRenderOptions makeVideoExportMeshOptions(const RenderSettings& render_settings,
                                                             const bool any_selected,
-                                                            const bool is_selected) {
+                                                            const bool is_selected,
+                                                            const bool has_learned_skybox) {
         return rendering::MeshRenderOptions{
             .wireframe_overlay = render_settings.mesh_wireframe,
             .wireframe_color = render_settings.mesh_wireframe_color,
@@ -517,7 +524,7 @@ namespace lfs::vis::gui {
             .is_emphasized = is_selected,
             .dim_non_emphasized = render_settings.desaturate_unselected && any_selected,
             .background_color = render_settings.background_color,
-            .transparent_background = environmentBackgroundEnabled(render_settings)};
+            .transparent_background = environmentBackgroundEnabled(render_settings, has_learned_skybox)};
     }
 
     SceneRenderState makeVideoExportGaussianSceneState(const VideoExportSceneSnapshot& snapshot,
@@ -549,7 +556,8 @@ namespace lfs::vis::gui {
             });
         }
 
-        const auto append_ellipsoid = [&](const VideoExportEllipsoidSnapshot& el) {
+        if (snapshot.active_ellipsoid) {
+            const auto& el = *snapshot.active_ellipsoid;
             state.ellipsoids.push_back(lfs::core::Scene::RenderableEllipsoid{
                 .node_id = el.node_id,
                 .parent_splat_id = el.parent_splat_id,
@@ -559,11 +567,7 @@ namespace lfs::vis::gui {
                 .local_transform = glm::mat4(1.0f),
                 .effectively_visible = true,
             });
-        };
-        for (const auto& el : snapshot.ellipsoids)
-            append_ellipsoid(el);
-        if (snapshot.ellipsoids.empty() && snapshot.active_ellipsoid)
-            append_ellipsoid(*snapshot.active_ellipsoid);
+        }
 
         state.crop_polygons.reserve(snapshot.crop_polygons.size());
         for (const auto& polygon : snapshot.crop_polygons) {
@@ -630,6 +634,7 @@ namespace lfs::vis::gui {
         VulkanContext* vulkan_context,
         const VideoExportSceneSnapshot& snapshot,
         const RenderSettings& render_settings,
+        const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox,
         const std::optional<lfs::sequencer::RevealClip>& reveal_clip,
         const shaders::ShaderFrameSnapshot* const shader_snapshot,
         const float time,
@@ -638,7 +643,10 @@ namespace lfs::vis::gui {
         const int height) {
         const auto viewport = makeVideoExportViewport(cam_state, render_settings, width, height);
         const auto frame_view = makeVideoExportFrameView(cam_state, render_settings, width, height);
-        const bool render_environment = environmentBackgroundEnabled(render_settings);
+        const bool has_skybox = learned_skybox != nullptr;
+        const bool render_environment = environmentBackgroundEnabled(render_settings, has_skybox);
+        const bool use_skybox =
+            render_environment && render_settings.environment_mode == EnvironmentBackgroundMode::Skybox;
         const bool requires_composite_pass = render_environment || !snapshot.meshes.empty();
 
         std::optional<rendering::GpuFrame> primary_frame;
@@ -815,7 +823,7 @@ namespace lfs::vis::gui {
                     }
 
                     const auto options = makeVideoExportMeshOptions(
-                        render_settings, any_selected, mesh_snapshot.is_selected);
+                        render_settings, any_selected, mesh_snapshot.is_selected, has_skybox);
                     mesh_params.items.push_back(VulkanMeshDrawItem{
                         .mesh = mesh_snapshot.meshData(),
                         .model = mesh_snapshot.transform,
@@ -859,10 +867,12 @@ namespace lfs::vis::gui {
             .background_color = render_settings.background_color,
             .environment =
                 {.enabled = render_environment,
-                 .map_path = render_environment
+                 .map_path = (render_environment && !use_skybox)
                                  ? resolveVideoExportEnvironmentPath(
                                        environment_state, render_settings.environment_map_path)
                                  : std::filesystem::path{},
+                 .skybox_sh = use_skybox ? learned_skybox : nullptr,
+                 .skybox_world_to_data = snapshot.skybox_world_to_data,
                  .exposure = render_settings.environment_exposure,
                  .rotation_degrees = render_settings.environment_rotation_degrees,
                  .equirectangular = render_settings.equirectangular},
@@ -2527,10 +2537,23 @@ namespace lfs::vis::gui {
             std::optional<float> fallback_ortho_scale;
             if (auto* rendering = viewer_->getRenderingManager()) {
                 const auto settings = rendering->getSettings();
+                const auto learned_skybox = rendering->learnedSkyboxSnapshot();
                 publication.published_render = project::renderSettingsToProjectJson(settings);
                 fallback_ortho_scale = settings.ortho_scale;
-                if (environmentBackgroundEnabled(settings))
+                if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                    if (learned_skybox) {
+                        publication.skybox_sh = learned_skybox;
+                        publication.skybox_world_to_data =
+                            manager->buildRenderState({.metadata_only = true}).skybox_world_to_data;
+                        publication.skybox_exposure = settings.environment_exposure;
+                        publication.skybox_rotation_degrees = settings.environment_rotation_degrees;
+                    } else {
+                        publication.published_render["environment_mode"] =
+                            static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                    }
+                } else if (environmentBackgroundEnabled(settings)) {
                     publication.environment_source = core::utf8_to_path(settings.environment_map_path);
+                }
             }
             publication.published_camera = project::panelCameraProjectStateToJson(
                 "primary", project::capturePanelCameraProjectState(viewer_->getViewport(), fallback_ortho_scale));
@@ -3184,7 +3207,7 @@ namespace lfs::vis::gui {
         const auto job = jobs_.peek(camera_selection_state_.job);
         state.active = job && job->running();
         state.progress = job ? job->progress : 0.0F;
-        state.stage = job ? job->stage : std::string{};
+        state.stage = job && (state.active || job->status == JobStatus::Completed) ? job->stage : std::string{};
         state.error = job ? job->error : std::string{};
         lfs::vis::app_store().camera_selection_state.set(std::move(state));
     }
@@ -3769,6 +3792,7 @@ namespace lfs::vis::gui {
 
         const auto export_options = *validated_options;
         auto render_settings = rendering_manager->getSettings();
+        const auto learned_skybox = rendering_manager->learnedSkyboxSnapshot();
         const float duration = timeline.clipDuration();
         const int total_frames = lfs::io::video::videoExportFrameCount(duration, export_options.framerate, export_options.framerate_denominator);
         const int width = export_options.width;
@@ -3819,7 +3843,7 @@ namespace lfs::vis::gui {
         const auto job = video_export_state_.job;
         video_export_state_.thread.emplace(
             [this, job, viewer = viewer_, path = path, export_options = export_options, total_frames, width, height, render_size,
-             engine, scene_manager, rendering_manager, render_settings,
+             engine, scene_manager, rendering_manager, render_settings, learned_skybox,
              sequence_uuid, sequence_frames = std::move(sequence_frames), reveal_clip,
              encoder = std::move(encoder),
              environment_state = video_export_environment_state_.get(),
@@ -3915,7 +3939,7 @@ namespace lfs::vis::gui {
                             &shader_lease,
                             [viewer](auto draw) { return postToViewerAndWait(viewer, std::move(draw)); },
                             [viewer, engine, rendering_manager, environment_state,
-                             mesh_renderer_state, &frame_snapshot, render_settings, render_size,
+                             mesh_renderer_state, &frame_snapshot, render_settings, learned_skybox, render_size,
                              cam_state = frame_states[frame], reveal_clip, &shader_lease,
                              clip_time]()
                                 -> std::expected<lfs::core::Tensor, std::string> {
@@ -3930,6 +3954,7 @@ namespace lfs::vis::gui {
                                     vulkan_context,
                                     *frame_snapshot,
                                     render_settings,
+                                    learned_skybox,
                                     reveal_clip,
                                     shader_lease.snapshot.get(),
                                     clip_time,
@@ -4290,7 +4315,10 @@ namespace lfs::vis::gui {
     }
 
     void AsyncTaskManager::cancelCollision() {
-        jobs_.requestCancel(collision_job_, LOC("common.cancel"));
+        // Look the label up only for a live job: shutdown also runs from the
+        // destructor, after the localization tables are gone.
+        if (const auto state = collisionJob(); state && state->running())
+            jobs_.requestCancel(collision_job_, LOC("common.cancel"));
         collision_stop_.request_stop();
         publish_viewport_toolbar_generation();
     }
@@ -4723,6 +4751,9 @@ namespace lfs::vis::gui {
             camera_selection_state_.thread->join();
             camera_selection_state_.thread.reset();
         }
+        if (options.operation == CameraSelectionOperation::Blurry &&
+            (!std::isfinite(options.sharpness_threshold) || options.sharpness_threshold < 0.0 || options.sharpness_threshold > 100.0))
+            return selection_error(LOC("scene.camera_sharpness_threshold_invalid"));
         auto* const manager = viewer_->getSceneManager();
         if (!manager || !viewer_->project_lifecycle_)
             return selection_error(LOC(lichtfeld::Strings::Runtime::SCENE_MANAGER_NOT_INITIALIZED));
@@ -4737,7 +4768,15 @@ namespace lfs::vis::gui {
             if (const auto* node = scene.getNodeById(child_id); node && node->type == core::NodeType::CAMERA && node->camera) {
                 uuids.push_back(node->uuid);
                 enabled.push_back(node->training_enabled);
-                CameraSelectionState::CameraSnapshot snapshot{.uuid = node->uuid};
+                CameraSelectionState::CameraSnapshot snapshot{};
+                snapshot.uuid = node->uuid;
+                if (options.operation == CameraSelectionOperation::Blurry) {
+                    snapshot.image_path = node->camera->image_path();
+                    snapshot.has_image = node->camera->has_image();
+                    snapshot.training_enabled = node->training_enabled;
+                    cameras.push_back(std::move(snapshot));
+                    continue;
+                }
                 const auto rotation = node->camera->R().cpu().contiguous().to_vector();
                 const auto translation = node->camera->T().cpu().contiguous().to_vector();
                 snapshot.focal_x = node->camera->focal_x();
@@ -4797,6 +4836,10 @@ namespace lfs::vis::gui {
         {
             const std::lock_guard lock(camera_selection_state_.mutex);
             camera_selection_state_.document_epoch = viewer_->project_lifecycle_->documentEpoch();
+            if (camera_selection_state_.sharpness_epoch != camera_selection_state_.document_epoch) {
+                camera_selection_state_.sharpness_scores.clear();
+                camera_selection_state_.sharpness_epoch = camera_selection_state_.document_epoch;
+            }
             camera_selection_state_.scene_generation = scene.renderGeneration();
             camera_selection_state_.camera_uuids = std::move(uuids);
             camera_selection_state_.cameras = std::move(cameras);
@@ -4809,6 +4852,7 @@ namespace lfs::vis::gui {
                 camera_selection_state_.cropbox_max = cropbox->cropbox->max;
             }
             camera_selection_state_.has_cropbox = has_cropbox;
+            camera_selection_state_.select_nodes = options.operation == CameraSelectionOperation::Blurry;
             camera_selection_state_.selected_indices.clear();
         }
         const auto job = camera_selection_state_.job;
@@ -4830,6 +4874,20 @@ namespace lfs::vis::gui {
             std::vector<size_t> selected;
             std::string error;
             const auto count = snapshot_enabled.size();
+            size_t scored = 0;
+            size_t skipped = 0;
+            const auto score_image = [](const std::filesystem::path& path) -> std::optional<double> {
+                try {
+                    const auto [data, width, height, channels] = core::load_image(path);
+                    const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(data, &core::free_image);
+                    return io::computeSharpnessScore(pixels.get(), width, height, io::SharpnessAlgorithm::COMBINED);
+                } catch (const std::runtime_error&) {
+                    std::error_code ec;
+                    if (!core::native_fs::exists(path, ec) && (!ec || ec == std::errc::no_such_file_or_directory))
+                        return std::nullopt;
+                    throw;
+                }
+            };
             const auto cancelled = [&] { return stop.stop_requested() || jobs_.cancelRequested(job); };
             try {
                 if (options.operation == CameraSelectionOperation::EnableAll) {
@@ -4841,6 +4899,77 @@ namespace lfs::vis::gui {
                             break;
                         if (!snapshot_enabled[index])
                             selected.push_back(index);
+                    }
+                } else if (options.operation == CameraSelectionOperation::Blurry) {
+                    std::vector<size_t> eligible;
+                    for (size_t index = 0; index < count; ++index)
+                        if (snapshot_enabled[index]) {
+                            if (cameras[index].has_image)
+                                eligible.push_back(index);
+                            else
+                                ++skipped;
+                        }
+                    std::vector<unsigned char> matches(eligible.size(), 0);
+                    std::vector<std::optional<CameraSelectionState::SharpnessEntry>> fresh(eligible.size());
+                    auto& scores = camera_selection_state_.sharpness_scores;
+                    const auto read_stamp = [](const std::filesystem::path& path) -> std::optional<CameraSelectionState::SharpnessStamp> {
+                        std::error_code ec;
+                        const auto size = core::native_fs::file_size(path, ec);
+                        if (ec)
+                            return std::nullopt;
+                        const auto modified = core::native_fs::last_write_time(path, ec);
+                        if (ec)
+                            return std::nullopt;
+                        return CameraSelectionState::SharpnessStamp{size, modified};
+                    };
+                    std::mutex progress_mutex;
+                    size_t completed = count - eligible.size();
+                    const auto analyze = [&](const size_t item) {
+                        if (cancelled())
+                            return;
+                        const auto& camera = cameras[eligible[item]];
+                        const auto stamp = read_stamp(camera.image_path);
+                        const auto cached = std::as_const(scores).find(camera.uuid);
+                        std::optional<double> score;
+                        if (stamp && cached != scores.cend() &&
+                            cached->second.image_path == camera.image_path && cached->second.stamp == *stamp) {
+                            score = cached->second.score;
+                        } else {
+                            score = score_image(camera.image_path);
+                            if (score && stamp) {
+                                if (read_stamp(camera.image_path) != stamp)
+                                    throw std::runtime_error(LOC("scene.camera_selection_stale"));
+                                fresh[item].emplace(camera.image_path, *stamp, *score);
+                            }
+                        }
+                        matches[item] = score && *score < options.sharpness_threshold;
+                        const std::lock_guard lock(progress_mutex);
+                        if (score)
+                            ++scored;
+                        else
+                            ++skipped;
+                        jobs_.report(job, static_cast<float>(++completed) / static_cast<float>(count), LOC("scene.camera_selection_progress"));
+                        publishCameraSelectionState();
+                    };
+                    if (eligible.size() > 1) {
+                        // Bound simultaneous full-resolution decodes and reuse TBB's existing pool.
+                        constexpr size_t MAX_CONCURRENT_BLURRY_IMAGES = 8;
+                        const auto concurrency = static_cast<int>(std::min(MAX_CONCURRENT_BLURRY_IMAGES, eligible.size()));
+                        tbb::task_arena arena(std::min(concurrency, tbb::info::default_concurrency()));
+                        arena.execute([&] {
+                            tbb::parallel_for(size_t{0}, eligible.size(), [&](const size_t item) {
+                                // Nested image/scoring tasks must not admit another full decode on this thread.
+                                tbb::this_task_arena::isolate([&] { analyze(item); });
+                            });
+                        });
+                    } else if (!eligible.empty()) {
+                        analyze(0);
+                    }
+                    for (size_t item = 0; item < eligible.size(); ++item) {
+                        if (fresh[item])
+                            scores.insert_or_assign(cameras[eligible[item]].uuid, std::move(*fresh[item]));
+                        if (matches[item])
+                            selected.push_back(eligible[item]);
                     }
                 } else if (options.operation == CameraSelectionOperation::Random) {
                     std::mt19937 generator{std::random_device{}()};
@@ -4875,11 +5004,14 @@ namespace lfs::vis::gui {
                 LOG_ERROR("{}", error);
             }
             const bool was_cancelled = cancelled();
-            const bool ready = camera_selection::apply_if_ready(was_cancelled, !error.empty(), [&] {
-                const std::lock_guard lock(camera_selection_state_.mutex);
-                camera_selection_state_.selected_indices = std::move(selected);
-                jobs_.report(job, 1.0F, LOC(lichtfeld::Strings::Runtime::TASK_APPLYING));
-            });
+            const bool has_results = options.operation != CameraSelectionOperation::Blurry || scored != 0;
+            const bool ready = has_results && camera_selection::apply_if_ready(was_cancelled, !error.empty(), [&] {
+                                   const std::lock_guard lock(camera_selection_state_.mutex);
+                                   camera_selection_state_.selected_indices = std::move(selected);
+                               });
+            if (!was_cancelled && error.empty()) {
+                jobs_.report(job, 1.0F, skipped ? LOCF("scene.camera_selection_images_skipped", skipped) : std::string{});
+            }
             jobs_.finishWork(job, was_cancelled, error);
             camera_selection_state_.completion.store(
                 ready ? CameraSelectionState::Completion::Apply : CameraSelectionState::Completion::Settle,
@@ -4901,6 +5033,7 @@ namespace lfs::vis::gui {
         }
         if (completion == CameraSelectionState::Completion::Apply) {
             std::vector<core::Uuid> uuids;
+            std::vector<CameraSelectionState::CameraSnapshot> blurry_inputs;
             std::vector<size_t> selected_indices;
             uint64_t epoch = 0;
             uint64_t scene_generation = 0;
@@ -4908,6 +5041,7 @@ namespace lfs::vis::gui {
             core::Uuid cropbox_uuid;
             std::vector<glm::vec3> cropbox_points;
             bool has_cropbox = false;
+            bool select_nodes = false;
             {
                 const std::lock_guard lock(camera_selection_state_.mutex);
                 uuids = camera_selection_state_.camera_uuids;
@@ -4918,12 +5052,15 @@ namespace lfs::vis::gui {
                 cropbox_uuid = camera_selection_state_.cropbox_uuid;
                 cropbox_points = camera_selection_state_.cropbox_points;
                 has_cropbox = camera_selection_state_.has_cropbox;
+                select_nodes = camera_selection_state_.select_nodes;
+                if (select_nodes)
+                    blurry_inputs = std::move(camera_selection_state_.cameras);
             }
             auto* const manager = viewer_->getSceneManager();
             const bool cancel_requested = jobs_.cancelRequested(camera_selection_state_.job);
             bool valid = manager && viewer_->project_lifecycle_ &&
                          viewer_->project_lifecycle_->documentEpoch() == epoch &&
-                         manager->getScene().renderGeneration() == scene_generation &&
+                         (select_nodes || manager->getScene().renderGeneration() == scene_generation) &&
                          !cancel_requested;
             std::unordered_set<core::NodeId> selected;
             if (valid) {
@@ -4937,6 +5074,16 @@ namespace lfs::vis::gui {
                             current.insert(node->uuid);
                 valid = valid && current.size() == uuids.size() &&
                         std::ranges::all_of(uuids, [&current](const auto& uuid) { return current.contains(uuid); });
+                if (valid && select_nodes) {
+                    // Training can change Gaussian topology without changing any image inputs.
+                    valid = std::ranges::all_of(blurry_inputs, [&](const auto& input) {
+                        const auto* node = manager->getScene().getNodeByUuid(input.uuid);
+                        return node && node->camera &&
+                               node->training_enabled == input.training_enabled &&
+                               node->camera->has_image() == input.has_image &&
+                               node->camera->image_path() == input.image_path;
+                    });
+                }
             }
             if (valid && has_cropbox) {
                 const auto* cropbox = manager->getScene().getNodeByUuid(cropbox_uuid);
@@ -4959,10 +5106,13 @@ namespace lfs::vis::gui {
                 jobs_.canceled(camera_selection_state_.job);
             } else if (!valid || (selected.empty() && !selected_indices.empty())) {
                 jobs_.failed(camera_selection_state_.job, LOC("scene.camera_selection_stale"),
-                             LOC(lichtfeld::Strings::Runtime::TASK_APPLYING));
+                             std::string{});
             } else {
                 const auto* group = manager->getScene().getNodeByUuid(camera_group_uuid);
-                static_cast<void>(manager->getScene().setCameraGroupTrainingSelection(group->id, selected));
+                if (select_nodes)
+                    manager->selectNodesById(std::vector<core::NodeId>(selected.begin(), selected.end()));
+                else
+                    static_cast<void>(manager->getScene().setCameraGroupTrainingSelection(group->id, selected));
                 jobs_.completed(camera_selection_state_.job);
             }
             publishCameraSelectionState();
@@ -4980,7 +5130,8 @@ namespace lfs::vis::gui {
     }
 
     void AsyncTaskManager::cancelCameraSelection() {
-        jobs_.requestCancel(camera_selection_state_.job, LOC(lichtfeld::Strings::Runtime::TASK_CANCELLING));
+        if (const auto state = cameraSelectionStatus(); state && state->running())
+            jobs_.requestCancel(camera_selection_state_.job, LOC(lichtfeld::Strings::Runtime::TASK_CANCELLING));
         publishCameraSelectionState();
         if (camera_selection_state_.thread)
             camera_selection_state_.thread->request_stop();

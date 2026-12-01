@@ -105,6 +105,10 @@ namespace lfs::training {
         /// Check if a frame UID is registered
         bool is_known_frame(int uid) const;
 
+        /// Gives frames new uids (old -> new; others keep theirs). False, and nothing changes, if two frames would
+        /// share a uid.
+        [[nodiscard]] bool rename_frames(const std::unordered_map<int, int>& renamed);
+
         /// Check if a camera ID is registered
         bool is_known_camera(int camera_id) const;
 
@@ -122,6 +126,10 @@ namespace lfs::training {
 
         lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction);
+
+        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+                                                    int left_uid, int right_uid, float fraction, float exposure_delta);
+        [[nodiscard]] std::vector<std::pair<int, float>> frame_exposures_by_uid() const;
 
         /// Same as apply(), but exposure comes from the argument instead of
         /// exposure_params_[frame]. Camera-level vignetting/CRF come from camera_id;

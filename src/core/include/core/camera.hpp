@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -50,6 +51,9 @@ namespace lfs::core {
                const std::filesystem::path& normal_path = {});
         Camera(const Camera&, const Tensor& transform);
 
+        std::shared_ptr<Camera> make_pinhole_view(const UndistortParams& params, int uid,
+                                                  const std::string& image_name) const;
+
         // Destructor to clean up CUDA stream
         ~Camera();
 
@@ -72,6 +76,10 @@ namespace lfs::core {
         Tensor load_and_get_mask(int resize_factor = -1, int max_width = 0,
                                  bool invert_mask = false, float mask_threshold = 0.5f, bool binarize = true,
                                  bool apply_undistortion = true);
+
+        [[nodiscard]] bool has_cached_mask() const;
+        // The next load_and_get_mask loads and processes the mask again.
+        void release_cached_mask();
 
         // Same processing as load_and_get_mask for an explicit mask file, without caching.
         Tensor load_mask_file(const std::filesystem::path& path, int resize_factor, int max_width,
@@ -172,7 +180,7 @@ namespace lfs::core {
         CameraModelType camera_model_type() const noexcept { return _camera_model_type; }
         const std::string& image_name() const noexcept { return _image_name; }
         const std::filesystem::path& image_path() const noexcept { return _image_path; }
-        const std::filesystem::path& mask_path() const noexcept { return _mask_path; }
+        std::filesystem::path mask_path() const;
         const std::filesystem::path& depth_path() const noexcept { return _depth_path; }
         const std::filesystem::path& normal_path() const noexcept { return _normal_path; }
         void set_depth_path(std::filesystem::path path);
@@ -180,8 +188,8 @@ namespace lfs::core {
         // A project mask retains its cache-file lease independently of the document.
         void set_mask_path(std::filesystem::path path, std::optional<Uuid> asset_uuid = std::nullopt,
                            std::shared_ptr<const void> asset_owner = {});
-        const std::optional<Uuid>& mask_asset_uuid() const noexcept { return _mask_asset_uuid; }
-        const std::shared_ptr<const void>& mask_asset_owner() const noexcept { return _mask_asset_owner; }
+        std::optional<Uuid> mask_asset_uuid() const;
+        std::shared_ptr<const void> mask_asset_owner() const;
 
         // Sparse SfM observations for this image (COLMAP 2D points with a 3D id).
         // Pixel coordinates are in the camera's native width/height at load
@@ -232,18 +240,27 @@ namespace lfs::core {
         // from _mask_path.
         void rebase_asset_paths(const std::filesystem::path& old_root,
                                 const std::filesystem::path& new_root);
-        bool has_in_memory_mask() const noexcept { return _in_memory_mask_raw.is_valid(); }
-        const Tensor& raw_mask_tensor() const noexcept { return _in_memory_mask_raw; }
-        std::uint64_t mask_revision() const noexcept { return _mask_revision; }
-        bool has_mask() const noexcept {
-            return has_in_memory_mask() ||
-                   (!_mask_path.empty() && lfs::core::native_fs::exists(_mask_path));
-        }
+        bool has_in_memory_mask() const;
+        Tensor raw_mask_tensor() const;
+        std::uint64_t mask_revision() const;
+        bool has_mask() const;
         bool has_depth() const noexcept {
             return !_depth_path.empty() && lfs::core::native_fs::exists(_depth_path);
         }
         bool has_normal() const noexcept {
             return !_normal_path.empty() && lfs::core::native_fs::exists(_normal_path);
+        }
+        // A prior file's size as the dataset loader read it at admission; 0 x 0 when
+        // unknown. Changing the file's path forgets it.
+        struct PriorSize {
+            int width = 0;
+            int height = 0;
+        };
+        PriorSize depth_prior_size() const noexcept { return _depth_prior_size; }
+        PriorSize normal_prior_size() const noexcept { return _normal_prior_size; }
+        void set_prior_sizes(const PriorSize depth, const PriorSize normal) noexcept {
+            _depth_prior_size = depth;
+            _normal_prior_size = normal;
         }
         bool has_alpha() const noexcept { return _has_alpha; }
         void set_has_alpha(bool v) noexcept { _has_alpha = v; }
@@ -259,6 +276,8 @@ namespace lfs::core {
         }
         int uid() const noexcept { return _uid; }
         int camera_id() const noexcept { return _camera_id; }
+        // The scene camera a pinhole view is cut from; any other camera is its own photograph.
+        int photograph_uid() const noexcept { return _photograph_uid.value_or(_uid); }
 
         float FoVx() const noexcept { return _FoVx; }
         float FoVy() const noexcept { return _FoVy; }
@@ -269,6 +288,7 @@ namespace lfs::core {
         // Moves the camera to the world-to-camera pose [R | T] (R 3x3, T 3), finished on `stream` when this returns.
         // The device transform and position are rewritten in place, so their device pointers stay valid.
         void set_pose(const Tensor& R, const Tensor& T, cudaStream_t stream);
+        void set_pose(const Tensor& R, const Tensor& T, cudaStream_t stream, const float* shared_centre);
         // Moves only the device transform (float [16], row-major) and position (float [3]), ordered on `stream`
         // without a host sync. R() and T() keep the previous pose until set_pose.
         void set_device_pose(const float* w2c, const float* cam_position, cudaStream_t stream);
@@ -295,6 +315,7 @@ namespace lfs::core {
         friend class Scene;
         int _uid = -1;
         int _camera_id = 0;
+        std::optional<int> _photograph_uid;
         float _focal_x = 0.f;
         float _focal_y = 0.f;
         float _center_x = 0.f;
@@ -318,6 +339,8 @@ namespace lfs::core {
         std::filesystem::path _mask_path;
         std::filesystem::path _depth_path;
         std::filesystem::path _normal_path;
+        PriorSize _depth_prior_size;
+        PriorSize _normal_prior_size;
         bool _has_alpha = false;
         bool _has_image = true;
         CameraSplit _split = CameraSplit::Train;
@@ -333,6 +356,9 @@ namespace lfs::core {
         Tensor _world_view_transform;
         Tensor _cam_position;
 
+        // Training's loaders, the evaluation, pose refinement and the application load and replace one camera's
+        // mask from several threads; this guards every mask field below and _mask_path.
+        mutable std::mutex _mask_mutex;
         // Mask caching (processed mask stored on GPU). Keyed on the processing
         // arguments: a binarized 0.5 load must not poison a later SegmentAndIgnore
         // keep-band load (or the reverse).

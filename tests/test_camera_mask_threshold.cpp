@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/cuda/mask_normalization.hpp"
+#include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "io/cache_image_loader.hpp"
 #include "licht_test_support.hpp"
@@ -12,10 +13,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -101,6 +106,49 @@ TEST_F(CameraMaskThreshold, ExhaustiveByteNormalizationAndCutoffs) {
             EXPECT_EQ(camera_errors, 0u);
         }
     }
+}
+
+TEST_F(CameraMaskThreshold, AMaskSetWhileAnotherThreadLoadsTheFileIsTheOneTheNextLoadReturns) {
+    const lfs::test::licht::TemporaryDirectory temp{"lfs-camera-mask-race"};
+    const auto mask_file = temp.path / "frame.png";
+    const std::vector<uint8_t> kept(width * height, 255);
+    ASSERT_TRUE(save_png(mask_file, kept.data(), width, height, 1, 8, 1));
+    auto cam = camera({}, mask_file);
+
+    const auto cache_loader = [](const ImageLoadParams& p) {
+        return lfs::io::CacheLoader::getInstance().load_cached_image(
+            p.path, {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .mask_grayscale = p.mask_grayscale});
+    };
+    struct Restore {
+        ImageLoadFunc loader;
+        ~Restore() { set_image_loader(loader); }
+    } restore{cache_loader};
+    // The file's decode waits up to 500 ms for the other thread's set_mask_tensor to return.
+    std::promise<void> decoding;
+    std::atomic<bool> set_returned{false};
+    set_image_loader([&, first = std::make_shared<std::atomic<bool>>(true)](const ImageLoadParams& p) {
+        if (first->exchange(false)) {
+            decoding.set_value();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (!set_returned.load() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return cache_loader(p);
+    });
+
+    auto decode_started = decoding.get_future();
+    std::thread loading([&] { (void)cam->load_and_get_mask(); });
+    const bool started = decode_started.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (started)
+        cam->set_mask_tensor(Tensor::zeros({height, width}, Device::CPU));
+    set_returned = true;
+    loading.join();
+    ASSERT_TRUE(started) << "the mask load never reached the image loader";
+
+    const auto next = cam->load_and_get_mask().cpu().to_vector();
+    ASSERT_EQ(next.size(), width * height);
+    EXPECT_EQ(*std::max_element(next.begin(), next.end()), 0.f)
+        << "the next load returned the file's mask, cached by a load that finished after the set";
 }
 
 TEST(CameraMoveKeepsModelAndAlpha, MoveAndCopyWithTransformKeepModelAndAlpha) {

@@ -120,7 +120,6 @@ namespace lfs::training {
 
     namespace {
         std::atomic<size_t> g_vram_limit_logged_n{0};
-        std::atomic<size_t> g_vram_extra_reserve{0};
 
         // Written on the training thread, read by the GUI.
         std::mutex g_densification_room_mutex;
@@ -186,9 +185,8 @@ namespace lfs::training {
         }
     } // namespace
 
-    RefineVramWindow::RefineVramWindow(const lfs::core::SplatData& splat_data)
-        : splat_data_(splat_data),
-          pressure_episodes_(lfs::core::MemoryPressureCoordinator::instance().episode_count()) {
+    RefineVramWindow::RefineVramWindow(const lfs::core::SplatData& splat_data, AdamOptimizer* optimizer)
+        : splat_data_(splat_data), optimizer_(optimizer), pressure_episodes_(lfs::core::MemoryPressureCoordinator::instance().episode_count()) {
         const cudaMemPool_t pool = default_device_pool();
         if (!pool) {
             return;
@@ -210,8 +208,8 @@ namespace lfs::training {
         g_refine_window_open.store(false, std::memory_order_relaxed);
         // Relief took the idle arena, which the next frame commits again, so
         // the next refine would run short the same way.
-        if (lfs::core::MemoryPressureCoordinator::instance().episode_count() != pressure_episodes_) {
-            raise_vram_growth_reserve(kPoolReserveBytes);
+        if (optimizer_ && lfs::core::MemoryPressureCoordinator::instance().episode_count() != pressure_episodes_) {
+            optimizer_->raise_vram_growth_reserve(kPoolReserveBytes);
         }
         const size_t n = static_cast<size_t>(splat_data_.size());
         if (n == 0) {
@@ -274,8 +272,22 @@ namespace lfs::training {
                         pool_attribute(default_device_pool(), cudaMemPoolAttrUsedMemHigh));
     }
 
+    void restart_tensor_pool_high_marks() {
+        g_pool_reserved_high_closed.store(0, std::memory_order_relaxed);
+        g_pool_used_high_closed.store(0, std::memory_order_relaxed);
+        const cudaMemPool_t pool = default_device_pool();
+        if (!pool) {
+            return;
+        }
+        for (const auto attr : {cudaMemPoolAttrReservedMemHigh, cudaMemPoolAttrUsedMemHigh}) {
+            std::uint64_t reset = 0;
+            if (cudaMemPoolSetAttribute(pool, attr, &reset) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap) {
-        g_vram_extra_reserve.store(0, std::memory_order_relaxed);
         g_frame_transient.store(0, std::memory_order_relaxed);
         lfs::core::set_measured_frame_headroom_bytes(0);
         g_vram_limit_logged_n.store(0, std::memory_order_relaxed);
@@ -317,6 +329,8 @@ namespace lfs::training {
         config.param_lrs["scaling"] = params.scaling_lr;
         config.param_lrs["rotation"] = params.rotation_lr;
         config.param_lrs["opacity"] = params.opacity_lr;
+        config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
+        config.fixed_geometry = params.colors_only;
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
         // This dramatically reduces peak memory usage by avoiding double-buffering during growth
@@ -389,11 +403,6 @@ namespace lfs::training {
 
     } // namespace
 
-    void raise_vram_growth_reserve(const size_t bytes) {
-        const size_t reserve = g_vram_extra_reserve.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-        LOG_WARN("Training ran out of VRAM; densification now keeps {} MiB more free", reserve >> 20);
-    }
-
     size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                              const AdamOptimizer* optimizer,
                              const size_t transient_bytes_per_gaussian) {
@@ -432,7 +441,7 @@ namespace lfs::training {
         // a refine's transient comes after, with the arena already grown. The
         // two never coexist, so the larger one is kept free, not their sum.
         const double reserve =
-            static_cast<double>(kPoolReserveBytes + g_vram_extra_reserve.load(std::memory_order_relaxed));
+            static_cast<double>(kPoolReserveBytes + (optimizer ? optimizer->vram_growth_reserve() : 0));
         const double arena_headroom =
             static_cast<double>(lfs::core::RasterizerMemoryArena::growth_headroom_bytes(total_bytes));
         // Arena memory a refine took under pressure is free only until the next frame.
@@ -525,7 +534,7 @@ namespace lfs::training {
                  static_cast<double>(used_bytes - std::min(used_bytes, accounted)) / kGiB,
                  static_cast<double>(free_bytes) / kGiB, static_cast<double>(step_headroom) / kGiB,
                  static_cast<double>(refine_plan) / kGiB,
-                 static_cast<double>(kPoolReserveBytes + g_vram_extra_reserve.load(std::memory_order_relaxed)) / kGiB);
+                 static_cast<double>(kPoolReserveBytes + (optimizer ? optimizer->vram_growth_reserve() : 0)) / kGiB);
     }
 
     size_t clamp_growth_to_vram(const size_t requested,
@@ -985,7 +994,13 @@ namespace lfs::training {
             // Release the old buffer first so both never hold VRAM at once.
             info = Tensor();
         }
-        Tensor resized = error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        Tensor resized = [&]() {
+            if (device == Device::CUDA && n > 0) {
+                return error_row_only ? Tensor::zeros_direct({n}, n, device)
+                                      : Tensor::zeros_direct({rows, n}, rows, device);
+            }
+            return error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        }();
         if (error_row != nullptr) {
             const auto stream = resized.stream();
             info.sync_to_stream(stream);
@@ -995,6 +1010,45 @@ namespace lfs::training {
         }
         info = std::move(resized);
         info.set_name("splat.densification_info");
+    }
+
+    lfs::core::Tensor zero_splat_vector(const size_t n, const lfs::core::Device device) {
+        if (device != lfs::core::Device::CUDA) {
+            return lfs::core::Tensor::zeros({n}, device);
+        }
+        auto tensor = lfs::core::Tensor::empty_exact({n}, lfs::core::DataType::Float32);
+        tensor.zero_();
+        return tensor;
+    }
+
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, const size_t new_n, const size_t capacity) {
+        using namespace lfs::core;
+        if (!tensor.is_valid()) {
+            return;
+        }
+        const size_t rows = tensor.numel();
+        if (rows >= new_n) {
+            return;
+        }
+        if (tensor.device() != Device::CUDA) {
+            tensor = Tensor::cat(std::vector<Tensor>{tensor, zero_splat_vector(new_n - rows, tensor.device())}, 0);
+            return;
+        }
+        if (tensor.capacity() >= new_n) {
+            tensor.append_zeros(new_n - rows);
+            return;
+        }
+        const size_t cap = std::max(capacity, new_n);
+        Tensor grown = Tensor::zeros_direct({new_n}, cap, Device::CUDA, tensor.dtype());
+        if (rows > 0) {
+            const cudaStream_t copy_stream = grown.stream();
+            tensor.sync_to_stream(copy_stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                grown.data_ptr(), tensor.data_ptr(), tensor.bytes(),
+                cudaMemcpyDeviceToDevice, copy_stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        }
+        tensor = std::move(grown);
     }
 
     void ensure_score_buffer_inplace(
@@ -1125,6 +1179,8 @@ namespace lfs::training {
         }
         // The deleted mask and strategy buffers may be dropped or rebuilt
         // by a refine; one that did not exist before goes away again.
+        record(optimizer.lazy_last_step_mutable(), true);
+        record(optimizer.geom_last_step_mutable(), true);
         record(splat.deleted(), true);
         if (strategy_rows) {
             strategy_rows([&](lfs::core::Tensor& rows) { record(rows, true); });

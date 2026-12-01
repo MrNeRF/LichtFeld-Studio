@@ -77,6 +77,10 @@ namespace lfs::vis {
         renderSettingsFromProjectJson(
             const SessionJson& json,
             const RenderSettings& base = {});
+        [[nodiscard]] LFS_VIS_API bool
+        isProjectEnvironmentModeExplicit(
+            const SessionJson& render_settings_json,
+            EnvironmentBackgroundMode mode);
 
         [[nodiscard]] LFS_VIS_API PanelCameraProjectState
         capturePanelCameraProjectState(

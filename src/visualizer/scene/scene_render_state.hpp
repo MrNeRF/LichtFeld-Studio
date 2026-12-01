@@ -36,6 +36,10 @@ namespace lfs::vis {
         glm::mat4 point_cloud_transform{1.0f};
         std::vector<core::Scene::VisibleMesh> meshes; // Visible mesh nodes with transforms
         std::vector<glm::mat4> model_transforms;
+        // Maps visualizer world ray directions into the learned skybox's training data space.
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         std::vector<int> node_active_sh_degrees;
         std::vector<glm::mat4> camera_scene_transforms;
         std::shared_ptr<lfs::core::Tensor> transform_indices; // Per-Gaussian index into model_transforms

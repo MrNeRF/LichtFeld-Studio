@@ -25,6 +25,7 @@
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/persisted_settings.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/user_paths.hpp"
 #include "core/utc_time.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -338,20 +339,16 @@ namespace lfs::vis::project {
                 operation);
         }
 
-        void publishAutosaveMemoryWarning(
-            std::string shortfall,
-            std::string detail) {
+        void publishAutosaveMemoryWarning(std::string detail) {
             auto warning = lfs::make_error(
                 lfs::ErrorInit{
                     .code = lfs::ErrorCode::ResourceExhausted,
-                    .domain = lfs::ErrorDomain::Training,
+                    .domain = lfs::ErrorDomain::IO,
                     .severity = lfs::Severity::Warning,
                     .retryability =
                         lfs::Retryability::RetryableWithBackoff,
                     .operation_id = {},
-                    .user_message = LOCF(
-                        "runtime.autosave_deferred_no_memory",
-                        shortfall),
+                    .user_message = LOC("runtime.autosave_deferred_no_memory"),
                     .detail = std::move(detail),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                     .fields = {},
@@ -362,12 +359,7 @@ namespace lfs::vis::project {
 
         void publishAutosaveMemoryWarning(
             const lfs::Error& cause) {
-            const auto shortfall =
-                cause.user_message().empty()
-                    ? developerError(cause)
-                    : std::string(cause.user_message());
-            publishAutosaveMemoryWarning(
-                shortfall, developerError(cause));
+            publishAutosaveMemoryWarning(developerError(cause));
         }
 
         void notifyTrainerRestoreFailure(
@@ -416,14 +408,13 @@ namespace lfs::vis::project {
             std::filesystem::path>
         resolveDatasetRootForTrainer(
             const ProjectDocument& document,
-            const std::filesystem::path& dataset_hint) {
+            const std::filesystem::path& dataset_hint,
+            std::filesystem::path* rebase_from = nullptr) {
             const auto project_root =
                 projectRootFor(document);
             std::optional<std::filesystem::path> missing_external;
-            if (const auto dataset_ref =
-                    document.project()
-                        .dataset_reference();
-                dataset_ref && *dataset_ref) {
+            const auto dataset_ref = document.project().dataset_reference();
+            if (dataset_ref && *dataset_ref) {
                 if (auto resolved =
                         lfs::io::project::
                             resolve_path_reference(
@@ -432,6 +423,15 @@ namespace lfs::vis::project {
                                 project_root,
                                 **dataset_ref,
                                 dataset_hint)) {
+                    if (rebase_from) {
+                        *rebase_from = *resolved;
+                        // Camera paths are saved against the original dataset root.
+                        const auto record = document.references().find(**dataset_ref);
+                        if (record && *record && (*record)->locator.absolute_fallback &&
+                            !(*record)->locator.absolute_fallback->empty()) {
+                            *rebase_from = lfs::core::utf8_to_path(*(*record)->locator.absolute_fallback);
+                        }
+                    }
                     if (lfs::core::native_fs::exists(*resolved)) {
                         return *resolved;
                     }
@@ -467,8 +467,12 @@ namespace lfs::vis::project {
             if (!dataset_ref || !*dataset_ref) {
                 return std::nullopt;
             }
-            const auto resolved = lfs::io::project::resolve_path_reference(
+            auto resolved = lfs::io::project::resolve_path_reference(
                 document.references(), projectRootFor(document), **dataset_ref, {});
+            if (resolved && lfs::core::native_fs::is_regular_file(*resolved) &&
+                lfs::io::Loader::isDatasetPath(*resolved)) {
+                resolved = lfs::io::resolve_dataset_root(*resolved);
+            }
             if (!resolved || !lfs::core::native_fs::is_directory(*resolved)) {
                 return std::nullopt;
             }
@@ -495,8 +499,23 @@ namespace lfs::vis::project {
         std::vector<std::pair<std::filesystem::path, std::string>>
         discoverDatasetFiles(const std::filesystem::path& root,
                              const std::string& configured_images,
-                             std::string& images_folder) {
+                             std::string& images_folder,
+                             const std::filesystem::path& explicit_dataset_path = {}) {
             auto info = lfs::io::detect_dataset_info(root);
+            std::filesystem::path explicit_opf_manifest;
+            if (!explicit_dataset_path.empty() &&
+                lfs::io::detail::has_opf_extension(explicit_dataset_path)) {
+                if (const auto anchored = root / explicit_dataset_path.filename();
+                    lfs::core::native_fs::is_regular_file(anchored)) {
+                    explicit_opf_manifest = anchored;
+                }
+            }
+            const auto dataset_type = !explicit_opf_manifest.empty()
+                                          ? lfs::io::DatasetType::OPF
+                                          : lfs::io::Loader::getDatasetType(root);
+            const bool opf_dataset = dataset_type == lfs::io::DatasetType::OPF;
+            const bool scan_all_sidecar_folders =
+                dataset_type == lfs::io::DatasetType::Transforms || opf_dataset;
             // Embed the images folder the project was loaded with (e.g. images_2).
             // Detection alone would take the first well-known folder, usually the
             // full-resolution "images", even when training used a downscaled one.
@@ -514,19 +533,50 @@ namespace lfs::vis::project {
                 result.insert(result.end(), files.begin(), files.end());
             };
             append(info.images_path, "image");
-            if (info.has_masks)
-                append(info.masks_path, "mask");
-            if (info.has_depths)
-                append(info.depths_path, "depth");
-            if (info.has_normals)
-                append(info.normals_path, "normal");
-            append(info.sparse_path, "sparse");
+            if (info.has_masks) {
+                if (scan_all_sidecar_folders) {
+                    for (const auto* folder : lfs::io::MASK_SEARCH_FOLDERS)
+                        append(root / folder, "mask");
+                } else {
+                    append(info.masks_path, "mask");
+                }
+            }
+            if (info.has_depths) {
+                if (scan_all_sidecar_folders) {
+                    for (const auto* folder : lfs::io::DEPTH_SEARCH_FOLDERS)
+                        append(root / folder, "depth");
+                } else {
+                    append(info.depths_path, "depth");
+                }
+            }
+            if (info.has_normals) {
+                if (scan_all_sidecar_folders) {
+                    for (const auto* folder : lfs::io::NORMAL_SEARCH_FOLDERS)
+                        append(root / folder, "normal");
+                } else {
+                    append(info.normals_path, "normal");
+                }
+            }
+            if (!opf_dataset) {
+                append(info.sparse_path, "sparse");
+            }
             for (const auto name : {"project.ini", "transforms.json",
                                     "transforms_train.json", "transforms_test.json",
                                     "transforms_val.json"}) {
+                if (opf_dataset && std::string_view(name) != "project.ini") {
+                    continue;
+                }
                 const auto path = root / name;
                 if (lfs::core::native_fs::is_regular_file(path)) {
                     result.emplace_back(path, "meta");
+                }
+            }
+            if (opf_dataset) {
+                auto opf_files = lfs::io::collect_opf_embeddable_files(
+                    !explicit_opf_manifest.empty() ? explicit_opf_manifest : root,
+                    configured_images);
+                for (auto& entry : opf_files) {
+                    result.push_back(std::move(entry));
                 }
             }
             std::set<std::string> seen_paths;
@@ -604,6 +654,8 @@ namespace lfs::vis::project {
                     root / "transforms.json") ||
                 lfs::io::safe_exists(
                     root / "transforms_train.json");
+            const auto opf_lookup = lfs::io::find_opf_project_file(root);
+            const bool has_opf = opf_lookup.found() || opf_lookup.ambiguous();
             bool has_colmap_cameras = false;
             std::filesystem::path sparse_dir;
             for (const auto& search :
@@ -633,7 +685,7 @@ namespace lfs::vis::project {
                     sparse_dir = search;
                 }
             }
-            if (!has_colmap_cameras && !has_transforms) {
+            if (!has_colmap_cameras && !has_transforms && !has_opf) {
                 missing.push_back(LOC(
                     lichtfeld::Strings::DatasetRelocate::
                         MISSING_CAMERAS));
@@ -714,20 +766,22 @@ namespace lfs::vis::project {
             }
 
             const auto old_root =
-                ckpt_params.dataset.data_path;
+                lfs::io::resolve_dataset_root(ckpt_params.dataset.data_path);
+            const auto new_root =
+                lfs::io::resolve_dataset_root(dataset_root);
             if (!old_root.empty() &&
                 old_root.lexically_normal() !=
-                    dataset_root.lexically_normal()) {
+                    new_root.lexically_normal()) {
                 const auto rebased =
                     scene_manager.getScene()
                         .rebaseCameraAssetPaths(
-                            old_root, dataset_root);
+                            old_root, new_root);
                 LOG_INFO(
                     "Rebased {} camera asset path(s) from {} to {}",
                     rebased,
                     lfs::core::path_to_utf8(old_root),
                     lfs::core::path_to_utf8(
-                        dataset_root));
+                        new_root));
             }
             revalidateHydratedCameraImages(
                 scene_manager);
@@ -817,6 +871,20 @@ namespace lfs::vis::project {
                     .on_stop_or_error = false,
                     .at_step_boundaries = true,
                 });
+                if (auto* rendering = viewer.getRenderingManager()) {
+                    if (auto snap = trainer->skybox_snapshot()) {
+                        const bool has_bg_shell =
+                            scene_manager.getScene().getNode(std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                        const bool auto_enable =
+                            !has_bg_shell &&
+                            trainer->getParams().optimization.bg_mode ==
+                                lfs::core::param::BackgroundMode::Skybox;
+                        rendering->setLearnedSkybox(std::move(snap), auto_enable);
+                        if (has_bg_shell) {
+                            rendering->deactivateAutoSkyboxMode();
+                        }
+                    }
+                }
             }
             LOG_INFO(
                 "Project trainer restored at iteration {} (dataset={})",
@@ -838,20 +906,22 @@ namespace lfs::vis::project {
             const std::filesystem::path& rebase_from =
                 {},
             const RestoreFailureHandler& on_failure = {}) {
-            if (!rebase_from.empty() &&
-                rebase_from.lexically_normal() !=
-                    dataset_root.lexically_normal()) {
+            const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
+            const auto new_root = lfs::io::resolve_dataset_root(dataset_root);
+            if (!old_root.empty() &&
+                old_root.lexically_normal() !=
+                    new_root.lexically_normal()) {
                 const auto rebased =
                     scene_manager.getScene()
                         .rebaseCameraAssetPaths(
-                            rebase_from, dataset_root);
+                            old_root, new_root);
                 LOG_INFO(
                     "Rebased {} camera asset path(s) from {} to {}",
                     rebased,
                     lfs::core::path_to_utf8(
-                        rebase_from),
+                        old_root),
                     lfs::core::path_to_utf8(
-                        dataset_root));
+                        new_root));
             }
             revalidateHydratedCameraImages(
                 scene_manager);
@@ -1019,16 +1089,18 @@ namespace lfs::vis::project {
                 return;
             }
 
+            std::filesystem::path rebase_from;
             auto dataset_root =
                 resolveDatasetRootForTrainer(
-                    document, std::filesystem::path{});
+                    document, {}, &rebase_from);
             if (!dataset_root || dataset_root->empty() ||
                 !lfs::core::native_fs::exists(*dataset_root)) {
                 if (dataset_root && !dataset_root->empty()) {
                     armMissingDatasetReload(
                         *dataset_root,
                         report.pending_parameters.dataset
-                            .output_path);
+                            .output_path,
+                        rebase_from);
                 } else {
                     reportTrainerRestoreFailure(
                         viewer_,
@@ -1042,7 +1114,7 @@ namespace lfs::vis::project {
                 viewer_, scene_manager, document, *dataset_root,
                 report.pending_parameters.dataset
                     .output_path,
-                {}, on_failure);
+                rebase_from, on_failure);
             return;
         }
         if (report.checkpoint_header->iteration < 0) {
@@ -1292,15 +1364,17 @@ namespace lfs::vis::project {
         if (!dataset || !*dataset) {
             return false;
         }
+        std::filesystem::path rebase_from;
         auto dataset_root = resolveDatasetRootForTrainer(
-            *document_, std::filesystem::path{});
+            *document_, {}, &rebase_from);
         if (!dataset_root || dataset_root->empty() ||
             !lfs::core::native_fs::exists(*dataset_root)) {
             if (dataset_root && !dataset_root->empty()) {
                 armMissingDatasetReload(
                     *dataset_root,
                     report.pending_parameters.dataset
-                        .output_path);
+                        .output_path,
+                    rebase_from);
             }
             return false;
         }
@@ -1736,12 +1810,17 @@ namespace lfs::vis::project {
                     current && *current) {
                     existing = **current;
                 }
+                const auto dataset_ref_path =
+                    lfs::core::native_fs::is_regular_file(dataset_path) &&
+                            lfs::io::Loader::isDatasetPath(dataset_path)
+                        ? lfs::io::resolve_dataset_root(dataset_path)
+                        : dataset_path;
                 if (auto minted =
                         lfs::io::project::
                             upsert_path_reference(
                                 references,
                                 project_root,
-                                dataset_path,
+                                dataset_ref_path,
                                 "dataset",
                                 "dataset",
                                 existing);
@@ -2743,10 +2822,10 @@ namespace lfs::vis::project {
         clearPendingExplicitPreview();
         document_.reset();
         cleanupRecoverySession();
-        // The user explicitly discarded unsaved changes at exit; delete
-        // the autosave overlay only after the write thread has joined and
-        // the document/recovery locks are released. Emergency ForceExit
-        // paths (X11 error, interrupt) never set
+        // The user discarded unsaved changes at exit, or closed a clean
+        // session; delete the autosave overlay only after the write thread
+        // has joined and the document/recovery locks are released.
+        // Emergency ForceExit paths (X11 error, interrupt) never set
         // close_discard_requested_, so crash recovery survives.
         if (discard_master) {
             removeDiscardedAutosaveArtifacts(
@@ -2976,15 +3055,18 @@ namespace lfs::vis::project {
 
     void ProjectLifecycle::armMissingDatasetReload(
         std::filesystem::path missing_path,
-        std::filesystem::path output_path) {
+        std::filesystem::path output_path,
+        std::filesystem::path rebase_from) {
         const auto epoch =
             epoch_.load(std::memory_order_acquire);
-        const auto old_root = missing_path;
+        if (rebase_from.empty()) {
+            rebase_from = missing_path;
+        }
         beginPendingDatasetRelocation(
             std::move(missing_path),
             [this, epoch,
              output_path = std::move(output_path),
-             old_root](
+             old_root = std::move(rebase_from)](
                 const std::filesystem::path& new_root) {
                 if (!viewer_.postWork({
                         .run =
@@ -3397,6 +3479,7 @@ namespace lfs::vis::project {
     void ProjectLifecycle::clearAutosaveFailureBackoff() {
         autosave_failure_backoff_seconds_ = 0;
         autosave_retry_not_before_ = {};
+        autosave_memory_warning_published_ = false;
     }
 
     void ProjectLifecycle::scheduleAutosaveFailureBackoff() {
@@ -4240,8 +4323,12 @@ namespace lfs::vis::project {
         }
         const auto root = resolveExternalDatasetRoot(*document);
         std::string configured_images;
+        std::filesystem::path explicit_dataset_path = loadedDatasetPath();
         if (const auto snapshot = document->parameters().snapshot(); snapshot) {
             configured_images = snapshot->dataset.images;
+            if (explicit_dataset_path.empty()) {
+                explicit_dataset_path = snapshot->dataset.data_path;
+            }
         }
         if (!root || root->empty() || !lfs::core::native_fs::is_directory(*root)) {
             return reportDatasetEmbedStartFailure(fail<void>(
@@ -4274,6 +4361,7 @@ namespace lfs::vis::project {
             project_write_thread_ = std::jthread(
                 [this, document = std::move(document), root = *root,
                  configured_images = std::move(configured_images),
+                 explicit_dataset_path = std::move(explicit_dataset_path),
                  destination, handle = *handle](const std::stop_token stop) mutable {
                     auto& jobs = viewer_.jobs();
                     jobs.work(handle);
@@ -4288,7 +4376,8 @@ namespace lfs::vis::project {
                     };
                     std::string images_folder;
                     const auto discovered =
-                        discoverDatasetFiles(root, configured_images, images_folder);
+                        discoverDatasetFiles(root, configured_images, images_folder,
+                                             explicit_dataset_path);
                     EmbeddedDatasetManifest final_manifest{
                         .schema_version = 1,
                         .images_folder = std::move(images_folder),
@@ -5949,7 +6038,6 @@ namespace lfs::vis::project {
                     std::chrono::steady_clock::
                         now();
                 autosave_quiesce_logged_ = false;
-                autosave_memory_warning_published_ = false;
                 autosave_disk_full_destination_.reset();
             } else if (
                 !dest_is_scratch &&
@@ -6027,23 +6115,20 @@ namespace lfs::vis::project {
                 const bool memory_deferred =
                     was_autosave && !disk_full &&
                     last_project_write_error_code_ ==
-                        lfs::ErrorCode::ResourceExhausted &&
-                    viewer_.getTrainerManager() &&
-                    viewer_.getTrainerManager()
-                        ->isTrainingActive() &&
-                    !autosave_memory_warning_published_;
+                        lfs::ErrorCode::ResourceExhausted;
                 if (memory_deferred) {
                     LOG_WARN(
                         "Autosave deferred: {}",
                         error);
-                    if (last_project_write_typed_error_) {
-                        publishAutosaveMemoryWarning(
-                            *last_project_write_typed_error_);
-                    } else {
-                        publishAutosaveMemoryWarning(
-                            error, error);
+                    if (!autosave_memory_warning_published_) {
+                        if (last_project_write_typed_error_) {
+                            publishAutosaveMemoryWarning(
+                                *last_project_write_typed_error_);
+                        } else {
+                            publishAutosaveMemoryWarning(error);
+                        }
+                        autosave_memory_warning_published_ = true;
                     }
-                    autosave_memory_warning_published_ = true;
                 } else if (!was_autosave && disk_full) {
                     LOG_ERROR(
                         "Project background write failed: {}",
@@ -6161,6 +6246,15 @@ namespace lfs::vis::project {
         applyStartupRecoveryScan();
         settleScratchLocationCheck();
         settleProjectWrite();
+        // With no training thread, Save and Save As run the trainer's save themselves and no
+        // step is left to run its save hooks: a frame runs them, the end once the writer is
+        // done. Before a pending training start, so a save's hooks come before training's.
+        if (auto* const trainer = viewer_.getTrainer()) {
+            if (const auto* const manager = viewer_.getTrainerManager();
+                !manager || !manager->hasLiveTrainingThread()) {
+                trainer->run_save_hooks();
+            }
+        }
         processPendingTrainingStart();
         if (pending_training_cancel_settlement_ && !pending_training_start_ &&
             !project_write_job_ && !viewer_.jobs().anyRunning(JobType::DatasetEmbed)) {
@@ -6208,9 +6302,6 @@ namespace lfs::vis::project {
             viewer_.getTrainerManager() &&
             viewer_.getTrainerManager()
                 ->isTrainingActive();
-        if (!training) {
-            autosave_memory_warning_published_ = false;
-        }
         const bool training_write_window =
             isTrainingWriteWindowOpen();
         const auto scene_serial =
@@ -6307,8 +6398,7 @@ namespace lfs::vis::project {
             last_project_write_error_ =
                 developerError(
                     cause);
-            if (training &&
-                cause.code() ==
+            if (cause.code() ==
                     lfs::ErrorCode::ResourceExhausted &&
                 !autosave_memory_warning_published_) {
                 const auto message =
@@ -7002,8 +7092,17 @@ namespace lfs::vis::project {
                     start_async_capture(
                         *model,
                         lfs::io::project::SplatSourceKind::Generated,
-                        false);
+                        false,
+                        mode == DocumentSyncMode::Autosave || mode == DocumentSyncMode::LightTrainingAutosave
+                            ? lfs::io::project::SplatCaptureFallback::Defer
+                            : lfs::io::project::SplatCaptureFallback::Synchronous);
                 if (!async) {
+                    // Keep snapshots already queued: the existing worker installs
+                    // this partial batch before the next autosave retries the rest.
+                    if (!async_captures.empty() &&
+                        async.error().retryability() == lfs::Retryability::RetryableWithBackoff) {
+                        break;
+                    }
                     return lfs::Status::failure(std::move(async).error());
                 } else if (*async) {
                     async_captures.push_back({
@@ -7423,12 +7522,17 @@ namespace lfs::vis::project {
                     current && *current) {
                     existing = **current;
                 }
+                const auto dataset_ref_path =
+                    lfs::core::native_fs::is_regular_file(dataset_path) &&
+                            lfs::io::Loader::isDatasetPath(dataset_path)
+                        ? lfs::io::resolve_dataset_root(dataset_path)
+                        : dataset_path;
                 auto minted =
                     lfs::io::project::
                         upsert_path_reference(
                             staged_references,
                             project_root,
-                            dataset_path,
+                            dataset_ref_path,
                             "dataset", "dataset",
                             existing);
                 if (!minted) {
@@ -8968,8 +9072,9 @@ namespace lfs::vis::project {
                         return;
                     }
                     // Display correction is needed even while the training session
-                    // remains stored. Read only appearance, on the hydration worker.
+                    // remains stored. Read only appearance and skybox, on the hydration worker.
                     auto appearance = std::make_shared<lfs::training::CheckpointAppearance>();
+                    std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot;
                     const auto& hydration_report = staged->report();
                     if (hydration_report.checkpoint_uuid && hydration_report.checkpoint_header &&
                         lfs::core::has_flag(hydration_report.checkpoint_header->flags,
@@ -8993,6 +9098,26 @@ namespace lfs::vis::project {
                             }
                         }
                     }
+                    if (hydration_report.checkpoint_uuid && hydration_report.checkpoint_header) {
+                        if (const auto* checkpoint = opened_source->find_checkpoint(*hydration_report.checkpoint_uuid)) {
+                            const auto loaded = checkpoint->visit_stream(
+                                [&](std::istream& source, const std::uint64_t bytes) -> lfs::Result<void> {
+                                    if (auto parsed = lfs::training::load_checkpoint_skybox(
+                                            source, bytes, *hydration_report.checkpoint_header)) {
+                                        skybox_snapshot =
+                                            std::make_shared<const lfs::core::SkyboxSHSnapshot>(std::move(*parsed));
+                                    }
+                                    return {};
+                                });
+                            if (!loaded) {
+                                LOG_WARN("Project skybox restore failed: {}", developerError(loaded.error()));
+                            }
+                        }
+                    }
+                    const bool auto_enable_skybox_on_open =
+                        !hydration_report.checkpoint_params ||
+                        hydration_report.checkpoint_params->optimization.bg_mode ==
+                            lfs::core::param::BackgroundMode::Skybox;
                     const auto payload_staged_at =
                         std::chrono::steady_clock::now();
                     if (project_open_job) {
@@ -9017,7 +9142,7 @@ namespace lfs::vis::project {
                                  selection_mutation_serial,
                                  selected_node_uuids,
                                  restore_ticket,
-                                 plan, appearance, hydration_started,
+                                 plan, appearance, skybox_snapshot, auto_enable_skybox_on_open, hydration_started,
                                  source_opened_at,
                                  payload_staged_at,
                                  queued_at, project_open_job] {
@@ -9062,6 +9187,36 @@ namespace lfs::vis::project {
                                     if (appearance->ppisp) {
                                         manager->setAppearanceModel(std::move(appearance->ppisp),
                                                                     std::move(appearance->controller), true);
+                                    }
+                                    bool has_bg_shell =
+                                        manager->getScene().getNode(
+                                            std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                                    if (!has_bg_shell && skybox_snapshot && auto_enable_skybox_on_open &&
+                                        lfs::core::skybox_snapshot_is_non_black(*skybox_snapshot)) {
+                                        const auto view_mode =
+                                            document->view().dom().get<int>("render_settings.environment_mode");
+                                        const auto view_explicit =
+                                            document->view().dom().get<bool>("render_settings.environment_mode_explicit");
+                                        const bool legacy_skybox_project =
+                                            !view_explicit.has_value() ||
+                                            (view_mode && *view_mode == 2 && !*view_explicit);
+                                        if (legacy_skybox_project) {
+                                            has_bg_shell =
+                                                lfs::core::upsert_skybox_background_node(
+                                                    manager->getScene(), *skybox_snapshot) != lfs::core::NULL_NODE;
+                                        }
+                                    }
+                                    if (auto* rendering = viewer_.getRenderingManager()) {
+                                        if (skybox_snapshot) {
+                                            rendering->setLearnedSkybox(
+                                                std::move(skybox_snapshot),
+                                                auto_enable_skybox_on_open && !has_bg_shell);
+                                            if (has_bg_shell) {
+                                                rendering->deactivateAutoSkyboxMode();
+                                            }
+                                        } else {
+                                            rendering->clearLearnedSkybox();
+                                        }
                                     }
                                     manager->changeContentType(
                                         inferContentType(
@@ -9427,6 +9582,7 @@ namespace lfs::vis::project {
         // preset. Preserve the live panel arrangement and desktop geometry.
         viewer_.resetProjectState(/*reset_panel_registry=*/false);
         if (auto* rendering = viewer_.getRenderingManager()) {
+            rendering->clearLearnedSkybox();
             const auto live = rendering->getSettings();
             // Per-project fields are those VIEW.render_settings replaces on open.
             // A default document resets them; fields the chapter does not store stay.
@@ -9881,8 +10037,10 @@ namespace lfs::vis::project {
         if (!hasDirtyProject()) {
             // Window-close X / File-Exit of a clean session: Skip any
             // unanswered recovery offer and drop the untitled scratch.
-            // Emergency ForceExit never reaches this function, so crash
-            // files survive an X11/interrupt teardown.
+            // Otherwise the session's own autosave holds nothing unsaved,
+            // so teardown removes it like a Discard exit. Emergency
+            // ForceExit never reaches this function, so crash files
+            // survive an X11/interrupt teardown.
             if (recovery_prompt_pending_ &&
                 pending_recovery_candidate_) {
                 ++recovery_prompt_generation_;
@@ -9890,6 +10048,8 @@ namespace lfs::vis::project {
                     *pending_recovery_candidate_;
                 handleRecoverySkip(candidate);
                 recovery_prompt_pending_ = false;
+            } else {
+                markCloseDiscardRequested();
             }
             removeScratchAutosave();
             return CloseSaveStatus::NotDirty;
@@ -10218,9 +10378,14 @@ namespace lfs::vis::project {
                 }
             }
         }
+        auto dataset_root =
+            lfs::core::native_fs::is_regular_file(dataset_path) &&
+                    lfs::io::Loader::isDatasetPath(dataset_path)
+                ? lfs::io::resolve_dataset_root(dataset_path)
+                : dataset_path;
         return ProjectTrainingSource{
             .parameters = std::move(*snapshot),
-            .dataset_root = std::move(dataset_path),
+            .dataset_root = std::move(dataset_root),
             .initialization = std::move(initialization),
         };
     }
@@ -10310,8 +10475,13 @@ namespace lfs::vis::project {
             viewer_.getTrainerManager();
         const bool live_dataset_available = [&] {
             const auto dataset_path = loadedDatasetPath();
-            return !dataset_path.empty() &&
-                   lfs::core::native_fs::is_directory(dataset_path);
+            if (dataset_path.empty())
+                return false;
+            const auto root = lfs::core::native_fs::is_regular_file(dataset_path) &&
+                                      lfs::io::Loader::isDatasetPath(dataset_path)
+                                  ? lfs::io::resolve_dataset_root(dataset_path)
+                                  : dataset_path;
+            return lfs::core::native_fs::is_directory(root);
         }();
         const bool training_active =
             viewer_.getTrainer() && trainer_manager &&

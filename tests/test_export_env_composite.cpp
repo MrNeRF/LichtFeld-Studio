@@ -320,4 +320,80 @@ namespace {
         EXPECT_EQ(std::memcmp(original_cpu.ptr<uint8_t>(), repacked_cpu.ptr<uint8_t>(), pixels.size()), 0);
     }
 
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxBandMatchesCpuReferenceForPerspectiveOrthoAndBanded) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 9;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.45f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.55f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.30f * inv_c1;
+        sky.coeffs[4] = 0.35f * inv_c1;
+        sky.coeffs[5] = 0.40f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const auto rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        const auto alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+
+        for (const bool ortho : {false, true}) {
+            auto params = makeParams(false);
+            params.orthographic = ortho;
+            params.center_y = static_cast<float>(HEIGHT) * 0.25f; // Off-center top-origin cy
+
+            Tensor full_u8;
+            ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, full_u8));
+            const auto full_cpu = full_u8.cpu();
+            const auto* gpu_px = full_cpu.ptr<uint8_t>();
+
+            // Banded composite must match full-image composite bit-identically.
+            std::vector<uint8_t> banded_out(static_cast<size_t>(HEIGHT) * WIDTH * 3u);
+            for (int y0 = 0; y0 < HEIGHT; y0 += 13) {
+                const int bh = std::min(13, HEIGHT - y0);
+                params.y_offset = y0;
+                Tensor band_u8;
+                ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(
+                    sky, params, rgb_gpu.slice(1, y0, y0 + bh).contiguous(),
+                    alpha_gpu.slice(0, y0, y0 + bh).contiguous(), band_u8));
+                const auto band_cpu = band_u8.cpu();
+                std::memcpy(banded_out.data() + static_cast<size_t>(y0) * WIDTH * 3u,
+                            band_cpu.ptr<uint8_t>(), static_cast<size_t>(bh) * WIDTH * 3u);
+            }
+            EXPECT_EQ(std::memcmp(gpu_px, banded_out.data(), banded_out.size()), 0);
+
+            // Compare against CPU math reference.
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+            int max_diff = 0;
+            for (int y = 0; y < HEIGHT; ++y) {
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), static_cast<float>(y),
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], ortho);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 blended = envmath::mix(bg, fg, alpha_host[idx]);
+                    const uint8_t ref[3] = {quantizeU8(blended.x), quantizeU8(blended.y), quantizeU8(blended.z)};
+                    for (int c = 0; c < 3; ++c)
+                        max_diff = std::max(max_diff, std::abs(static_cast<int>(gpu_px[idx * 3u + c]) -
+                                                               static_cast<int>(ref[c])));
+                }
+            }
+            EXPECT_LE(max_diff, 1) << "ortho=" << ortho;
+        }
+    }
+
 } // namespace

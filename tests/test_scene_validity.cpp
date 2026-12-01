@@ -1038,7 +1038,7 @@ namespace lfs::python {
         EXPECT_EQ(scene_manager.getPlyPath("Renamed Model"), source_path);
     }
 
-    TEST_F(SceneValidityTest, PlyStateEventsCarryUuidWithoutChangingExistingFields) {
+    TEST_F(SceneValidityTest, NodeStateEventsCarryUuidWithoutChangingExistingFields) {
         lfs::vis::SceneManager scene_manager;
         std::optional<core::events::state::PLYAdded> added_event;
         std::optional<core::events::state::PLYRemoved> removed_event;

@@ -7,6 +7,7 @@
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/scene.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "io/project_document.hpp"
 #include "project/session_state.hpp"
 
@@ -46,6 +47,12 @@ namespace lfs::vis::gui {
         std::string published_loop_mode = "once";
         float published_playback_speed = 1.0f;
         std::filesystem::path environment_source;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_sh;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
+        float skybox_exposure = 0.0f;
+        float skybox_rotation_degrees = 0.0f;
         bool created_directory = false;
         bool materialized_payload = false;
         bool shaders_omitted = false;

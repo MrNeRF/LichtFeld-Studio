@@ -321,7 +321,7 @@ class NewProjectPanel(_ImportDialogPanel):
 
     def _preview_base_path(self, dataset_path: str) -> Path:
         path = Path(dataset_path)
-        if path.suffix.lower() == ".json":
+        if path.suffix.lower() in {".json", ".opf"}:
             return path.parent
         return path
 
@@ -984,7 +984,7 @@ class ResumeCheckpointPanel(_ImportDialogPanel):
             self._handle.dirty(field)
 
     def _validate_dataset(self, path: str) -> bool:
-        return bool(path) and Path(path).is_dir()
+        return bool(path) and (Path(path).is_dir() or lf.is_dataset_path(path))
 
     def _checkpoint_filename(self) -> str:
         if not self._checkpoint_path:

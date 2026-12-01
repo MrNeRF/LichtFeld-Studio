@@ -53,6 +53,11 @@ namespace lfs::core {
     load_image_thumbnail(std::filesystem::path p, int max_width,
                          bool* used_exif_thumbnail = nullptr);
 
+    // Loads an RGB preview downscaled to max_width using libjpeg DCT scaling on
+    // the full image (never an EXIF thumbnail, so framing matches camera rays).
+    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview(std::filesystem::path p, int max_width);
+
     LFS_CORE_API std::tuple<uint16_t*, int, int, int>
     load_image_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
 

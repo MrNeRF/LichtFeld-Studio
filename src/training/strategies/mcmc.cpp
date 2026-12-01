@@ -588,7 +588,7 @@ namespace lfs::training {
 
         // Refine Gaussians
         if (is_refining(iter)) {
-            const RefineVramWindow vram_window(*_splat_data);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
             if (_splat_data->_max_screen_share.is_valid() &&
                 _splat_data->_max_screen_share.numel() > 0) {
                 LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
