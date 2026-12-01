@@ -51,6 +51,14 @@ namespace lfs::io::project {
 
     namespace {
 
+        template <typename Splats>
+        void set_temporal_splat_capability(const Splats& splats, CommitOptions& commit) {
+            if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.is_temporal(); })) {
+                commit.extra_reader_capabilities.set(TEMPORAL_SPLATS_V1);
+                commit.extra_writer_capabilities.set(TEMPORAL_SPLATS_V1);
+            }
+        }
+
         void set_camera_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
             if (auto nodes = scene.nodes()) {
                 for (const auto& node : *nodes) {
@@ -2600,7 +2608,7 @@ namespace lfs::io::project {
                 have_metrics = true;
             } else if (row.key.fourcc == FOURCC_SPLT) {
                 const auto content_hash = xxh3_128(*bytes);
-                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes));
+                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes), &shared_reader->commit());
                 if (!payload) {
                     return std::move(payload).error();
                 }
@@ -3297,6 +3305,7 @@ namespace lfs::io::project {
         }
         auto writer = std::move(*writer_result);
         CommitOptions commit = options.commit;
+        set_temporal_splat_capability(impl_->splats, commit);
         set_camera_capabilities(impl_->scene_graph, commit);
         if (auto scene_nodes = impl_->scene_graph.nodes(); scene_nodes && std::ranges::any_of(*scene_nodes, [](const auto& node) {
                                                                return node.payload && node.payload->fourcc == "DSRC";
@@ -4420,6 +4429,7 @@ namespace lfs::io::project {
         }
 
         CommitOptions commit = options.commit;
+        set_temporal_splat_capability(impl_->splats, commit);
         const bool has_shaders = !impl_->shaders.dom().get_json("assets")->empty() || !impl_->shaders.dom().get_json("bindings")->empty();
         set_camera_capabilities(impl_->scene_graph, commit);
         const bool custom_reveal = impl_->sequencer.dom().get<int>("timeline.reveal_clip.effect") == 12;

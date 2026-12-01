@@ -136,6 +136,12 @@ namespace lfs::io::project {
         std::uint64_t bytes_written = 0;
     };
 
+    [[nodiscard]] LFS_IO_API lfs::Result<void>
+    create_splat_project_from_ply(const std::filesystem::path& source, const std::filesystem::path& destination,
+                                  bool replace_existing, bool include_provenance);
+
+    struct TemporalSplatPlayback;
+
     struct LFS_IO_API ProjectSplatScene {
         std::shared_ptr<lfs::core::SplatData> splats;
         std::size_t node_count = 0;
@@ -215,7 +221,7 @@ namespace lfs::io::project {
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         bool keep_lod_tree = false,
-                        ProjectOperationCancel cancel = {});
+                        ProjectOperationCancel cancel = {}, TemporalSplatPlayback* playback = nullptr);
 
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectExportResult>
     export_project_as(const std::filesystem::path& path,

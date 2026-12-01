@@ -1,0 +1,60 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/error.hpp"
+#include "core/export.hpp"
+#include "core/temporal_splat_row.hpp"
+
+#include <array>
+#include <cstddef>
+#include <span>
+#include <vector>
+
+namespace lfs::io::project {
+    // v1 rows use seconds and canonical splat-local coordinates. The order is
+    // center, log(duration in seconds), static flag, anchor, then angular and
+    // linear components of the base twist and each of the three residuals.
+    using core::TemporalSplatRow;
+
+    struct TemporalSplatPlayback {
+        double first_seconds = 0.0;
+        double last_seconds = 0.0;
+        std::vector<TemporalSplatRow> rows;
+    };
+
+    class LFS_IO_API TemporalSplatPayloadView;
+
+    [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadView>
+    parse_temporal_splat_payload(std::span<const std::byte> bytes);
+
+    // Borrowed view of a validated payload. The caller retains the backing bytes.
+    class LFS_IO_API TemporalSplatPayloadView {
+    public:
+        [[nodiscard]] std::span<const std::byte> canonical_splat() const noexcept { return canonical_splat_; }
+        [[nodiscard]] size_t row_count() const noexcept { return motion_rows_.size() / sizeof(TemporalSplatRow); }
+        [[nodiscard]] TemporalSplatPlayback playback() const;
+
+    private:
+        friend class SplatChapterPayload;
+        static lfs::Result<TemporalSplatPayloadView> read_envelope(std::span<const std::byte> bytes);
+        friend lfs::Result<TemporalSplatPayloadView>
+        parse_temporal_splat_payload(std::span<const std::byte> bytes);
+        TemporalSplatPayloadView(std::span<const std::byte> canonical_splat,
+                                 std::span<const std::byte> motion_rows,
+                                 double first_seconds, double last_seconds) noexcept
+            : canonical_splat_(canonical_splat), motion_rows_(motion_rows), first_seconds_(first_seconds), last_seconds_(last_seconds) {}
+
+        std::span<const std::byte> canonical_splat_;
+        std::span<const std::byte> motion_rows_;
+        double first_seconds_;
+        double last_seconds_;
+    };
+
+    [[nodiscard]] LFS_IO_API bool has_temporal_splat_prefix(std::span<const std::byte> bytes) noexcept;
+
+    [[nodiscard]] LFS_IO_API lfs::Result<std::vector<std::byte>>
+    encode_temporal_splat_payload(std::span<const std::byte> canonical_splat,
+                                  const TemporalSplatPlayback& playback);
+} // namespace lfs::io::project

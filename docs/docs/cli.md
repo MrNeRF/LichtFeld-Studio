@@ -56,6 +56,24 @@ The token `temporal-training-v1` from `convert --capabilities` identifies suppor
 FastGS supports `--strategy mrnf`, `mcmc` or `igs+`. Use `--gut` with `mrnf` or `mcmc` to train with GUT. Supply the calibrated pose for each observation, including when a camera moves. Evaluation, random initialization, appearance
 correction and timelapse are unsupported for this mode.
 
+## Preserve a temporal splat in a project
+
+A training project keeps the optimizer in its checkpoint and the calibrated cameras in its scene.
+To retain only the trained asset, remove the resume checkpoint with the command below.
+The embedded splat keeps its canonical geometry, motion and capture interval. Removing the
+checkpoint ends the ability to resume that training run. Keep the original project if you need both.
+
+```sh
+LichtFeld-Studio licht scene.licht --remove-checkpoints 1200
+LichtFeld-Studio convert scene.licht motion.ply
+LichtFeld-Studio convert motion.ply playback.licht
+```
+
+The PLY import accepts binary Gaussian splats. A temporal PLY requires the complete motion
+schema and the capture time range. PLY-to-project conversion records the source locator and fingerprint, so it rejects `--no-provenance`. A project created from a PLY contains the asset alone.
+Temporal PLY export supports a single visible model in its original coordinate system with
+no active crop. The embedded temporal asset requires a reader with the temporal SPLT capability.
+
 ## Embed a dataset in a project
 
 `LichtFeld-Studio licht <project.licht> --embed` embeds the dataset currently referenced by a project. To select a

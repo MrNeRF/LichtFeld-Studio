@@ -9,6 +9,7 @@
 #include "core/export.hpp"
 #include "core/splat_data.hpp"
 #include "io/project_chapters.hpp"
+#include "io/temporal_splat_payload.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 
 namespace lfs::io::project {
 
+    struct CommitInfo;
     enum class SplatSourceKind : std::uint8_t {
         ImportedPly,
         ImportedSpz,
@@ -35,6 +37,11 @@ namespace lfs::io::project {
         Hash128 content_xxh3_128;
     };
 
+    struct LFS_IO_API HydratedTemporalSplat {
+        std::unique_ptr<lfs::core::SplatData> canonical;
+        TemporalSplatPlayback playback;
+    };
+
     class AsyncSplatCapture;
 
     enum class SplatCaptureFallback {
@@ -47,10 +54,17 @@ namespace lfs::io::project {
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
         from_lfsp(std::span<const std::byte> bytes);
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
-        from_lfsp(std::vector<std::byte>&& bytes);
+        from_lfsp(std::vector<std::byte>&& bytes, const CommitInfo* commit = nullptr);
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
         capture(const lfs::core::SplatData& model, SplatSourceKind source_kind,
                 bool is_training_model);
+
+        [[nodiscard]] static lfs::Result<SplatChapterPayload>
+        capture_temporal(const lfs::core::SplatData& model, const TemporalSplatPlayback& playback);
+
+        [[nodiscard]] bool is_temporal() const noexcept;
+        [[nodiscard]] lfs::Result<HydratedTemporalSplat>
+        hydrate_temporal(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
 
         // Enqueue a device-only snapshot on a dedicated stream. Before returning,
         // order later source-stream writes after the snapshot without a host wait.

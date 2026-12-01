@@ -58,6 +58,27 @@ and reserved bytes), then a frozen-range count and `{start u64,count u64}` entri
 then contiguous tensor bytes. The manifest must cover the data exactly. CKPT/LFKP
 payloads retain their separate format.
 
+A temporal SPLT uses the little-endian envelope `LFSTMP` followed by `version u16`
+(1), `canonical_bytes u64`, `splat_count u64`, `first_seconds f64`, and
+`last_seconds f64`. The canonical payload is an embedded `LFSPLT2` payload.
+One motion row follows per canonical row in the same order. Playback applies
+the canonical deletion mask to these rows. Each row has 30 finite `f64` values: center time, log duration in seconds,
+a static flag (0 or 1), the anchor XYZ, and angular/linear XYZ pairs for the
+base twist and three residual twists. The anchor and twists are in the local
+coordinate system of the canonical splat model. The capture range may be
+shorter than the support of individual splats.
+
+Temporal SPLT requires the `TEMPORAL_SPLATS_V1` reader and writer capabilities.
+The format API hydrates the canonical model and motion together. Static scene
+hydration rejects the payload until a playback-aware scene loader is available.
+The project contains the model for playback and has no resumable checkpoint.
+Removing the bound temporal checkpoint preserves its model in this envelope.
+New temporal training checkpoints store the training observation interval and motion offset in
+their parameter JSON. Projects containing older checkpoints recover the interval from camera timestamps.
+The converter also uses it when importing a temporal PLY as a project.
+For projects created from PLY, embedded payload provenance identifies the source PLY. For training projects, dataset provenance fingerprints the capture manifest at startup.
+The individual frame datasets are outside that fingerprint.
+
 Moving a camera and pressing save writes a few kilobytes: a clean 9 GB checkpoint is
 not copied again, because generation 2's table of contents just points back at
 the bytes generation 1 already wrote. The preview thumbnail is a stored `THMB`

@@ -801,17 +801,14 @@ namespace {
             << lfs::format_for_developer(saved.error());
     }
 
-    void write_one_splat_document(
-        const fs::path& path, const lfs::core::SplatData& model,
-        const Uuid& project_uuid, const Uuid& splat_uuid,
-        const std::uint64_t save_tag) {
-        auto document = make_empty_document(project_uuid, 100);
-        require_status(document->edit_scene_graph().upsert_node(
+    void add_fixture_splat(ProjectDocument& document, const lfs::core::SplatData& model,
+                           const Uuid& splat_uuid, const TemporalSplatPlayback* playback, uint32_t order) {
+        require_status(document.edit_scene_graph().upsert_node(
             SceneNodeRecord{
                 .uuid = splat_uuid,
                 .type = "splat",
                 .name = "Splat",
-                .child_order = 0,
+                .child_order = order,
                 .payload =
                     PayloadBinding{
                         .fourcc = "SPLT",
@@ -819,10 +816,9 @@ namespace {
                         .source_kind = "ply",
                     },
             }));
-        auto splat = require_result(SplatChapterPayload::capture(
-            model, SplatSourceKind::ImportedPly, false));
-        require_status(document->set_splat(splat_uuid, std::move(splat)));
-        require_status(document->edit_project().upsert_embed_decision(
+        auto splat = require_result(playback ? SplatChapterPayload::capture_temporal(model, *playback) : SplatChapterPayload::capture(model, SplatSourceKind::ImportedPly, false));
+        require_status(document.set_splat(splat_uuid, std::move(splat)));
+        require_status(document.edit_project().upsert_embed_decision(
             EmbedDecision{
                 .uuid = splat_uuid,
                 .node_uuid = splat_uuid,
@@ -830,8 +826,16 @@ namespace {
                 .decision = "embedded",
                 .reason = "stream-hydrate fixture",
             }));
-        require_status(document->edit_project().upsert_embedded_payload_provenance(
+        require_status(document.edit_project().upsert_embedded_payload_provenance(
             provenance(splat_uuid, "SPLT", "assets/SPLT.bin", 41)));
+    }
+
+    void write_one_splat_document(
+        const fs::path& path, const lfs::core::SplatData& model,
+        const Uuid& project_uuid, const Uuid& splat_uuid,
+        const std::uint64_t save_tag, const TemporalSplatPlayback* playback = nullptr) {
+        auto document = make_empty_document(project_uuid, 100);
+        add_fixture_splat(*document, model, splat_uuid, playback, 0);
         (void)require_result(document->save(path, save_options(save_tag, 200)));
     }
 
@@ -929,6 +933,107 @@ namespace {
             detail::set_max_payload_materialized_bytes_for_testing(std::nullopt);
         }
     };
+
+    TEST(SplatChapterTest, TemporalProjectRestoresMotionAndRequiresReaderAndWriterSupport) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "motion.licht";
+        const auto node = fixed_uuid(12991);
+        auto model = make_splat(3);
+        TemporalSplatPlayback playback{.first_seconds = .25, .last_seconds = 1.75};
+        playback.rows.resize(model->size());
+        for (size_t i = 0; i < playback.rows.size(); ++i)
+            playback.rows[i][10] = .3 + i;
+        write_one_splat_document(path, *model, fixed_uuid(12990), node, 12992, &playback);
+
+        const auto reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.commit().required_reader_capabilities.contains(TEMPORAL_SPLATS_V1));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(TEMPORAL_SPLATS_V1));
+        ReaderOptions old;
+        old.reader_capabilities.set(TEMPORAL_SPLATS_V1, false);
+        EXPECT_FALSE(ProjectReader::open(path, old));
+
+        auto reopened = require_result_ptr(ProjectDocument::open(path));
+        const auto* saved = reopened->find_splat(node);
+        ASSERT_NE(saved, nullptr);
+        EXPECT_FALSE(saved->hydrate());
+        for (const bool remove_reader : {false, true}) {
+            auto missing = reader.commit();
+            (remove_reader ? missing.required_reader_capabilities : missing.required_writer_capabilities).set(TEMPORAL_SPLATS_V1, false);
+            auto bytes = saved->bytes();
+            EXPECT_FALSE(SplatChapterPayload::from_lfsp(std::vector<std::byte>(bytes.begin(), bytes.end()), &missing));
+        }
+        auto restored = require_result(saved->hydrate_temporal());
+        EXPECT_EQ(restored.playback.rows, playback.rows);
+        EXPECT_EQ(restored.playback.first_seconds, playback.first_seconds);
+        EXPECT_EQ(restored.playback.last_seconds, playback.last_seconds);
+        EXPECT_EQ(restored.canonical->size(), model->size());
+    }
+
+    TEST(SplatChapterTest, TemporalPlyProjectRoundTripPreservesMotionAndInterval) {
+        TemporaryDirectory temp;
+        const auto source = temp.path / "original.licht";
+        const auto ply = temp.path / "motion.ply";
+        const auto dest = temp.path / "restored.licht";
+        auto model = make_splat(3);
+        TemporalSplatPlayback playback{.first_seconds = .25, .last_seconds = 1.75};
+        playback.rows.resize(model->size());
+        for (size_t i = 0; i < playback.rows.size(); ++i)
+            playback.rows[i][10] = .25 + i;
+        write_one_splat_document(source, *model, fixed_uuid(12970), fixed_uuid(12971), 12972, &playback);
+        (void)require_result(export_project_as(source, ProjectExportFormat::Ply, ply));
+        require_status(create_splat_project_from_ply(ply, dest, false, true));
+        TemporalSplatPlayback actual;
+        auto scene = require_result(load_project_splats(dest, false, {}, &actual));
+        EXPECT_EQ(scene.splats->size(), model->size());
+        EXPECT_EQ(actual.first_seconds, playback.first_seconds);
+        EXPECT_EQ(actual.last_seconds, playback.last_seconds);
+        EXPECT_EQ(actual.rows, playback.rows);
+    }
+
+    TEST(SplatChapterTest, TemporalExportRejectsTransformCropAndMixedModelsBeforeWriting) {
+        TemporaryDirectory temp;
+        const auto input = temp.path / "source.licht";
+        const auto output = temp.path / "export.ply";
+        const auto protected_file = temp.path / "existing.licht";
+        write_file_bytes(protected_file, lfs::test::licht::byte_vector("keep"));
+        const auto no_provenance = create_splat_project_from_ply(temp.path / "private.ply", protected_file, true, false);
+        ASSERT_FALSE(no_provenance);
+        EXPECT_NE(no_provenance.error().user_message().find("--no-provenance"), std::string::npos);
+        EXPECT_EQ(read_file_bytes(protected_file), lfs::test::licht::byte_vector("keep"));
+        const auto id = fixed_uuid(12981);
+        auto model = make_splat(3);
+        TemporalSplatPlayback motion{.first_seconds = 0, .last_seconds = 1};
+        motion.rows.resize(model->size());
+        write_one_splat_document(input, *model, fixed_uuid(12980), id, 12982, &motion);
+
+        const auto rejected = [&](auto edit) {
+            auto document = require_result_ptr(ProjectDocument::open(input));
+            edit(*document);
+            const auto copy = temp.path / (lfs::core::generate_uuid_v4().to_string() + ".licht");
+            (void)require_result(document->save_as(copy, save_options(12983, 300)));
+            auto result = export_project_as(copy, ProjectExportFormat::Ply, output);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error().code(), lfs::ErrorCode::Unsupported);
+            EXPECT_FALSE(fs::exists(output));
+        };
+        rejected([&](ProjectDocument& document) {
+            auto node = require_result(document.scene_graph().nodes()).front();
+            node.local_transform[12] = 2;
+            require_status(document.edit_scene_graph().upsert_node(node));
+        });
+        rejected([&](ProjectDocument& document) {
+            require_status(document.edit_scene_graph().upsert_node({.uuid = fixed_uuid(12984), .type = "cropbox", .name = "Crop", .parent_uuid = id, .cropbox = CropBoxRecord{.enabled = true}}));
+        });
+        rejected([&](ProjectDocument& document) {
+            add_fixture_splat(document, *model, fixed_uuid(12985), nullptr, 1);
+        });
+        auto deferred = require_result_ptr(ProjectDocument::open(input, {.defer_geometry_payloads = true}));
+        const auto copy = temp.path / "deferred.licht";
+        (void)require_result(deferred->save_as(copy, save_options(12986, 400)));
+        auto saved = require_result_ptr(ProjectDocument::open(copy));
+        ASSERT_NE(saved->find_splat(id), nullptr);
+        EXPECT_EQ(require_result(saved->find_splat(id)->hydrate_temporal()).playback.rows, motion.rows);
+    }
 
     TEST(SplatChapterTest,
          ImportedBytesRoundTripAndTrainingOrLiveRadEmbeddingIsRefused) {

@@ -156,6 +156,7 @@ namespace lfs::io::project {
         COLLISION_VOLUMES_V1 = 11,
         USER_SHADERS_V1 = 12,
         CAMERA_MASK_ASSETS_V1 = 13,
+        TEMPORAL_SPLATS_V1 = 14,
         TEMPORAL_CAPTURE_V1 = 15,
     };
 

@@ -5,12 +5,45 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "tensor/internal/tensor_serialization.hpp"
+#include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
 
 namespace lfs::core {
+
+    static TemporalSplatRow decode_v5_temporal_row(const void* packed) {
+        const auto* bytes = static_cast<const unsigned char*>(packed);
+        TemporalSplatRow row;
+        std::memcpy(row.data() + 3, bytes, 27 * sizeof(double));
+        std::memcpy(row.data(), bytes + 27 * sizeof(double), 2 * sizeof(double));
+        row[2] = bytes[29 * sizeof(double)];
+        return row;
+    }
+
+    void read_temporal_checkpoint_block(std::istream& stream, size_t count, uint32_t version,
+                                        const std::function<void(size_t, std::span<const TemporalSplatRow>)>& consume) {
+        const bool legacy = version == CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION;
+        if (!legacy && version != CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS)
+            throw std::runtime_error("Unsupported temporal checkpoint version");
+        if (legacy)
+            serialization_detail::expect_serialized_tensor(stream, TensorShape{count, 60}, DataType::Int32);
+        serialization_detail::require_remaining_bytes(stream, uint64_t{count} * sizeof(TemporalSplatRow), "temporal checkpoint block");
+        std::array<TemporalSplatRow, 128> buffer;
+        for (size_t start = 0; start < count; start += buffer.size()) {
+            auto rows = std::span(buffer).first(std::min(buffer.size(), count - start));
+            serialization_detail::read_exact(stream, rows.data(), rows.size_bytes(), "temporal checkpoint rows");
+            for (auto& row : rows) {
+                if (legacy)
+                    row = decode_v5_temporal_row(row.data());
+                if (!valid_temporal_splat_row(row))
+                    throw std::runtime_error("Invalid temporal checkpoint row " + std::to_string(start + (&row - rows.data())));
+            }
+            consume(start, rows);
+        }
+    }
 
     namespace {
 
@@ -183,13 +216,14 @@ namespace lfs::core {
     CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
         const uint64_t file_size,
-        SplatTensorAllocator tensor_allocator, const CheckpointModelUse use) {
+        SplatTensorAllocator tensor_allocator, const CheckpointModelUse use,
+        std::vector<TemporalSplatRow>* playback_rows, std::optional<TemporalSplatTimeRange>* playback_range) {
         try {
             auto header = read_and_validate(stream, file_size);
             if (!header) {
                 return std::unexpected(header.error());
             }
-            if (auto skip_result = position_model_stream(stream, *header, use);
+            if (auto skip_result = position_model_stream(stream, *header, (playback_rows && has_flag(header->flags, CheckpointFlags::HAS_TEMPORAL_MOTION)) ? CheckpointModelUse::RestoreTraining : use);
                 !skip_result) {
                 return std::unexpected(skip_result.error());
             }
@@ -201,6 +235,43 @@ namespace lfs::core {
             if (splat.get_max_sh_degree() != header->sh_degree)
                 return std::unexpected("Invalid checkpoint: model SH degree does not match header");
 
+            if (playback_rows) {
+                std::vector<TemporalSplatRow> rows;
+                std::optional<TemporalSplatTimeRange> range;
+                if (has_flag(header->flags, CheckpointFlags::HAS_TEMPORAL_MOTION)) {
+                    // Motion and both Adam moments precede the parameter JSON. In v5
+                    // each array additionally carries a rank-two tensor envelope.
+                    const bool legacy = header->version == CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION;
+                    const uint64_t bytes = uint64_t{header->num_gaussians} * sizeof(TemporalSplatRow);
+                    const uint64_t block = bytes + (legacy ? sizeof(TensorFileHeader) + 2 * sizeof(uint64_t) : 0);
+                    const auto model_end = stream.tellg();
+                    if (model_end < 0 || header->params_json_offset > file_size || header->params_json_offset < 3 * block ||
+                        header->params_json_offset - 3 * block < static_cast<uint64_t>(model_end))
+                        return std::unexpected("Invalid checkpoint: truncated temporal motion block");
+                    const auto motion_offset = header->params_json_offset - 3 * block;
+                    // v5 and original v6 files use the fixed trailer. New v6
+                    // writers also record the actual cursor and training times.
+                    stream.seekg(header->params_json_offset);
+                    std::string json(header->params_json_size, '\0');
+                    serialization_detail::read_exact(stream, json.data(), json.size(), "checkpoint parameters");
+                    const auto params = json.empty() ? nlohmann::json::object() : nlohmann::json::parse(json);
+                    if (const auto it = params.find("temporal_playback"); it != params.end()) {
+                        if (!it->at("motion_offset").is_number_unsigned() ||
+                            it->at("motion_offset").get<uint64_t>() != motion_offset)
+                            return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
+                        range = TemporalSplatTimeRange{it->at("first_seconds").get<double>(), it->at("last_seconds").get<double>()};
+                        if (!range->valid())
+                            return std::unexpected("Invalid checkpoint: invalid temporal capture range");
+                    }
+                    stream.seekg(motion_offset);
+                    rows.reserve(header->num_gaussians);
+                    read_temporal_checkpoint_block(stream, header->num_gaussians, header->version,
+                                                   [&](size_t, std::span<const TemporalSplatRow> batch) { rows.insert(rows.end(), batch.begin(), batch.end()); });
+                }
+                if (playback_range)
+                    *playback_range = range;
+                *playback_rows = std::move(rows);
+            }
             LOG_DEBUG("SplatData loaded from bounded CKPT: {} Gaussians, iter {}",
                       header->num_gaussians, header->iteration);
             return splat;

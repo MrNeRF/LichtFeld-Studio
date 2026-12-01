@@ -68,7 +68,8 @@ namespace lfs::training {
         const POPSpaController* popspa_controller = nullptr,
         const AdamOptimizer* popspa_optimizer = nullptr,
         const CalibrationCorrection* calibration_correction = nullptr,
-        const BackgroundSH* skybox = nullptr);
+        const BackgroundSH* skybox = nullptr,
+        std::optional<core::TemporalSplatTimeRange> capture_range = {});
 
     /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_calibration_correction(

@@ -5196,6 +5196,7 @@ namespace lfs::training {
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
             .skybox = skybox_.get(),
+            .capture_range = temporal_range_,
             .mutating_streams = mutating_streams,
         };
         return project_snapshot_service_->initialize(
@@ -5613,6 +5614,7 @@ namespace lfs::training {
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
             .skybox = skybox_.get(),
+            .capture_range = temporal_range_,
             .mutating_streams = mutating_streams,
         };
         auto prepared =
@@ -5867,6 +5869,7 @@ namespace lfs::training {
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
             .skybox = skybox_.get(),
+            .capture_range = temporal_range_,
             .mutating_streams = mutating_streams,
             .capture_additional_cpu_state =
                 [this, cpu_state, extra_geometry, chapters,

@@ -521,7 +521,8 @@ namespace lfs::training {
         const POPSpaController* popspa_controller,
         const AdamOptimizer* popspa_optimizer,
         const CalibrationCorrection* calibration_correction,
-        const BackgroundSH* skybox) {
+        const BackgroundSH* skybox,
+        std::optional<core::TemporalSplatTimeRange> capture_range) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -627,8 +628,16 @@ namespace lfs::training {
 
             model.serialize(destination);
             strategy.serialize(destination);
-            if (motion)
+            std::optional<uint64_t> motion_offset;
+            if (motion) {
+                if (capture_range) {
+                    const auto pos = destination.tellp();
+                    if (pos < header_pos || !capture_range->valid())
+                        throw std::runtime_error("Invalid temporal checkpoint cursor or observation interval");
+                    motion_offset = static_cast<uint64_t>(pos - header_pos);
+                }
                 motion->serialize(destination);
+            }
 
             if (bilateral_grid) {
                 bilateral_grid->serialize(destination);
@@ -663,6 +672,8 @@ namespace lfs::training {
                     LFS_SOURCE_SITE_CURRENT());
             }
             nlohmann::json params_json;
+            if (motion_offset)
+                params_json["temporal_playback"] = {{"motion_offset", *motion_offset}, {"first_seconds", capture_range->first_seconds}, {"last_seconds", capture_range->last_seconds}};
             params_json["optimization"] =
                 params.optimization.to_json();
             params_json["dataset"] = params.dataset.to_json();

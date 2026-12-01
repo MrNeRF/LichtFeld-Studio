@@ -26,6 +26,7 @@
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
+#include "io/temporal_ply.hpp"
 #include "rendering/mesh2splat.hpp"
 #include <algorithm>
 #include <cctype>
@@ -265,9 +266,9 @@ namespace lfs::app {
         bool loadSplatFromLichtProject(
             const std::filesystem::path& input,
             const param::OutputFormat format,
-            std::shared_ptr<SplatData>& splat) {
+            std::shared_ptr<SplatData>& splat, lfs::io::project::TemporalSplatPlayback* playback) {
             auto scene = lfs::io::project::load_project_splats(
-                input, format == param::OutputFormat::RAD);
+                input, format == param::OutputFormat::RAD, {}, playback);
             if (!scene) {
                 LOG_ERROR("Failed to load project splats: {}",
                           lfs::format_for_developer(scene.error()));
@@ -381,8 +382,18 @@ namespace lfs::app {
         bool convertFile(
             const std::filesystem::path& input,
             const std::filesystem::path& output,
-            const param::ConvertParameters& params) {
+            const param::ConvertParameters& params, bool replace_existing) {
 
+            if (params.format == param::OutputFormat::LICHT) {
+                if (!isPlyExtension(input) || params.sh_degree >= 0) {
+                    std::println(stderr, "  Error: project creation requires a PLY input with its original SH degree");
+                    return false;
+                }
+                auto result = io::project::create_splat_project_from_ply(input, output, replace_existing, params.include_provenance);
+                if (!result)
+                    std::println(stderr, "  Error: {}", result.error().user_message());
+                return result.has_value();
+            }
             const bool tiled = params.tiles_x > 1 || params.tiles_y > 1;
             if (tiled && (params.format != param::OutputFormat::RAD || !isPlyExtension(input))) {
                 LOG_ERROR("--tiles requires a PLY input and RAD output: {}", path_to_utf8(input));
@@ -414,8 +425,9 @@ namespace lfs::app {
             std::println("Converting: {} -> {}", path_to_utf8(input), path_to_utf8(output));
 
             std::shared_ptr<SplatData> splat;
+            lfs::io::project::TemporalSplatPlayback playback;
             if (isLichtExtension(input)) {
-                if (!loadSplatFromLichtProject(input, params.format, splat)) {
+                if (!loadSplatFromLichtProject(input, params.format, splat, params.format == param::OutputFormat::PLY ? &playback : nullptr)) {
                     return false;
                 }
             } else {
@@ -454,6 +466,15 @@ namespace lfs::app {
             }
 
             ConvertProgressBar bar;
+            if (!playback.rows.empty()) {
+                auto saved = lfs::io::save_temporal_ply(*splat, output, {playback.first_seconds, playback.last_seconds}, playback.rows.size(), [&](size_t i) { return playback.rows[i]; }, make_convert_provenance(params.include_provenance, input));
+                if (!saved) {
+                    std::println(stderr, "  Error: {}", saved.error().user_message());
+                    return false;
+                }
+                bar.complete();
+                return true;
+            }
             const auto result = saveSplat(
                 *splat, output, params.format, params.sog_iterations,
                 params.rad_export_mode, params.spz_version,
@@ -554,7 +575,8 @@ namespace lfs::app {
             }
             const auto output = generate_converter_output_path(input, output_template, params.format, "_converted");
 
-            if (lfs::core::native_fs::exists(output) && !overwrite_all && !params.overwrite) {
+            const bool replace_existing = lfs::core::native_fs::exists(output);
+            if (replace_existing && !overwrite_all && !params.overwrite) {
                 const auto choice = ask_overwrite(output, std::cin, std::cout);
                 if (choice == OverwriteChoice::NO) {
                     std::println("  Skipped");
@@ -566,7 +588,7 @@ namespace lfs::app {
                 }
             }
 
-            if (convertFile(input, output, params)) {
+            if (convertFile(input, output, params, replace_existing)) {
                 ++succeeded;
             } else {
                 ++failed;
