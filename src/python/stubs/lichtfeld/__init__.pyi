@@ -2432,8 +2432,14 @@ class OptimizationParams:
     def apply_step_scaling(self, new_scaler: float) -> None:
         """Set steps_scaler and scale all step-related parameters by the ratio"""
 
+    @property
+    def temporal_training(self) -> bool:
+        """Whether the current trainer uses a temporal capture"""
+
     def auto_scale_steps(self, image_count: int) -> None:
-        """Auto-scale steps for all strategies based on image count"""
+        """
+        Auto-scale schedules using active capture times for temporal training or image count for static training
+        """
 
     @property
     def gut(self) -> bool:

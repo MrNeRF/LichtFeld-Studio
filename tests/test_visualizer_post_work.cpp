@@ -8636,6 +8636,29 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(params.exclude_frozen_add_splats_from_export);
     }
 
+    TEST(TemporalAutoScheduleTest, CountsDistinctEnabledTimesAndRestoresStaticScaling) {
+        core::Scene scene;
+        ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        const auto group = scene.addGroup("Cameras");
+        for (int i = 0; i < 148; ++i) {
+            const auto name = std::to_string(i);
+            auto camera = make_project_request_test_camera({}, i, name);
+            camera->set_capture_seconds(i / 2);
+            scene.addCamera(name, group, std::move(camera));
+        }
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("147", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("146", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7300u);
+        parameters.autoScaleSteps(600);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 60000u);
+    }
+
     TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {
         VisualizerImpl viewer(projectOptions());
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
