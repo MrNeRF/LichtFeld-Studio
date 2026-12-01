@@ -266,7 +266,7 @@ namespace lfs::training {
         // loss targets that are tens of degrees off everywhere. Both axes are
         // resolved from data: gamma by unit-norm deviation, frame by visibility
         // consistency (a visible surface must satisfy n_cam . ray < 0 at its
-        // own pixel â€” an n_z test alone is ambiguous at wide FOV).
+        // own pixel — an n_z test alone is ambiguous at wide FOV).
         struct NormalPriorConvention {
             bool usable = false;
             bool srgb = false;
@@ -2163,7 +2163,7 @@ namespace lfs::training {
             (opt_params.use_normal_loss && opt_params.normal_loss_weight > 0.0f) ||
             opt_params.normal_consistency_weight > 0.0f;
 
-        // Fused mask preprocess: SegmentAndIgnore band remap + optional ROI â†’ one kernel.
+        // Fused mask preprocess: SegmentAndIgnore band remap + optional ROI → one kernel.
         // Steady state is allocation-free via mask_preprocess_workspace_ (grow-only).
         const Tensor base_photometric_weight = losses::fuse_photometric_mask_weight(
             mask_preprocess_workspace_,
@@ -2952,7 +2952,7 @@ namespace lfs::training {
             return;
         }
         if (slot.in_flight) {
-            // Ring full: the GPU is LOSS_RING submit intervals behind â€”
+            // Ring full: the GPU is LOSS_RING submit intervals behind —
             // explicit backpressure instead of silently dropping the sample.
             // The caller harvests right before submitting, so this slot's
             // value was already consumed once the event completes.
@@ -3041,7 +3041,7 @@ namespace lfs::training {
         const uint32_t bit = 1u << reader_done_head_;
         if (reader_done_pending_ & bit) {
             // Ring full: the slot's previous record hasn't been consumed by a
-            // step yet. Drain it host-side before reuse â€” re-recording would
+            // step yet. Drain it host-side before reuse — re-recording would
             // drop the older reader's edge.
             LFS_CUDA_TRY(cudaEventSynchronize(slot), nullptr,
                          "end model read: drain reader-done ring");
@@ -3059,7 +3059,7 @@ namespace lfs::training {
         }
         viewer_release_semaphore_ = semaphore;
         viewer_borrow_waited_ = 0;
-        // A new fence is a fresh timeline starting at 0 â€” a borrow value from
+        // A new fence is a fresh timeline starting at 0 — a borrow value from
         // the previous timeline would make the trainer wait a value the new
         // semaphore never reaches.
         viewer_borrow_value_.store(0, std::memory_order_release);
@@ -7773,7 +7773,7 @@ namespace lfs::training {
                     apply_pending_params_at_safe_point();
 
                     // Gate this step's in-place parameter writes behind in-flight model
-                    // reads (viewer packs, metric renders) â€” GPU-side waits, ~free once
+                    // reads (viewer packs, metric renders) — GPU-side waits, ~free once
                     // the reads have retired.
                     waitForModelReaders();
 
@@ -7821,7 +7821,7 @@ namespace lfs::training {
                 }
 
                 // If paused, wait. Drain requested project snapshots at the
-                // last completed iteration â€” the current `iter` has not run.
+                // last completed iteration — the current `iter` has not run.
                 while (first_view && is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     consume_requested_project_snapshot(
                         project_snapshot_iteration());
@@ -7997,12 +7997,12 @@ namespace lfs::training {
                     strategy_->pre_step(iter, r_output);
 
                     // Only exclude the render thread when this step actually mutates model
-                    // topology (grow/prune â†’ tensor reallocation, moving pointers). In-place
+                    // topology (grow/prune → tensor reallocation, moving pointers). In-place
                     // parameter updates are ordered against the viewer's reads by the
-                    // CUDAâ†”Vulkan interop semaphore, so render_mutex_ is redundant there.
+                    // CUDA↔Vulkan interop semaphore, so render_mutex_ is redundant there.
                     // Holding it every iteration deadlocks at startup: the render holds a
                     // read-lock across its synchronous GPU readback while waiting for the
-                    // first step's output, which this write-lock â€” taken before that step â€”
+                    // first step's output, which this write-lock — taken before that step —
                     // blocks. See trainer.cpp step() lock below; both must be gated.
                     std::unique_lock<std::shared_mutex> lock(render_mutex_, std::defer_lock);
                     const bool refining = refining_this_step;
@@ -8019,9 +8019,9 @@ namespace lfs::training {
                         combined_model_lock = scene_->acquireCombinedModelExclusive();
                     }
                     // Drain in-flight reader events immediately before post_backward's
-                    // in-place writes â€” not only at the loop top â€” so the trainer stream
+                    // in-place writes — not only at the loop top — so the trainer stream
                     // is ordered after any read that began mid-step, collapsing the
-                    // readerâ†”writer overlap to a sub-microsecond CPU window. The
+                    // reader↔writer overlap to a sub-microsecond CPU window. The
                     // exclusive lock (when refining) additionally bars new readers.
                     waitForModelReaders();
                     // Single-buffer q16 commit into the live exportable block: drop
@@ -8094,7 +8094,7 @@ namespace lfs::training {
                             .error();
                     }
                     // Readers can re-acquire the shared lock the moment the
-                    // exclusive lock drops â€” re-mark consistency before that.
+                    // exclusive lock drops — re-mark consistency before that.
                     // densify_barrier dtor re-imports Vulkan before lock release.
                     if (lock.owns_lock()) {
                         current_phase = StepPhase::Publish;
@@ -8103,7 +8103,7 @@ namespace lfs::training {
                     if (refining) {
                         resize_rasterizer_arena_at_boundary("B1 refine", false);
                     }
-                    // densify_barrier dtor runs when leaving this block â€” topology
+                    // densify_barrier dtor runs when leaving this block — topology
                     // fan-out only after q16 commit is stable (see defer above).
                 }
                 if (fastgs_strategy_hooks_at_start && refining_this_step && !in_sparsification) {
@@ -8473,7 +8473,7 @@ namespace lfs::training {
 
                                 lfs::Error forward_error = std::move(rasterize_result.error());
                                 // pathological 32-bit instance overflow must not
-                                // kill the run â€” skip the step (loud error) and continue.
+                                // kill the run — skip the step (loud error) and continue.
                                 if (forward_error.code() == lfs::ErrorCode::FailedPrecondition &&
                                     forward_error.detail().find(
                                         "instance count exceeds 32-bit") != std::string::npos) {
@@ -8952,7 +8952,7 @@ namespace lfs::training {
                                 nvtxRangePop();
                             }
                             // Final tonemapping: clamp to [0, 1] for loss computation.
-                            // skip when PPISP is active â€” CRF already clamps.
+                            // skip when PPISP is active — CRF already clamps.
                             if (!ppisp_on) {
                                 clamp_corrected();
                             }
@@ -10175,7 +10175,7 @@ namespace lfs::training {
 
                 // Loss readback at intervals, async: enqueue the D2H into the
                 // pinned ring and report harvested samples from earlier iterations
-                // â€” no pipeline stall.
+                // — no pipeline stall.
                 if (is_loss_readback_iteration(iter)) {
                     lfs::core::Tensor total_loss = sparsity_loss_gpu.numel() > 0
                                                        ? (loss_tensor_gpu + sparsity_loss_gpu)
@@ -10251,7 +10251,7 @@ namespace lfs::training {
                             combined_model_lock = scene_->acquireCombinedModelExclusive();
                         }
                         // Drain in-flight reader events immediately before the optimizer
-                        // step's in-place writes â€” not only at the loop top â€” so the
+                        // step's in-place writes — not only at the loop top — so the
                         // trainer stream is ordered after any read that began mid-step.
                         // The exclusive lock (when refining) additionally bars new readers.
                         waitForModelReaders();
@@ -11059,7 +11059,7 @@ namespace lfs::training {
                          params_.optimization.depth_loss_weight,
                          kDepthLossFinalScale * 100.0f);
                 if (cameras_with_depth == 0) {
-                    LOG_WARN("Depth loss is enabled but none of the {} training cameras has a depth map â€” "
+                    LOG_WARN("Depth loss is enabled but none of the {} training cameras has a depth map — "
                              "the depth loss will be inactive. Depth files go in <dataset>/depths (or depth/) "
                              "named like the image or sharing its trailing frame number.",
                              train_dataset_->get_cameras().size());
@@ -11085,7 +11085,7 @@ namespace lfs::training {
                          params_.optimization.normal_loss_weight,
                          lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                 if (normal_cameras.empty()) {
-                    LOG_WARN("Normal loss is enabled but none of the {} training cameras has a normal map â€” "
+                    LOG_WARN("Normal loss is enabled but none of the {} training cameras has a normal map — "
                              "the normal loss will be inactive. Normal files go in <dataset>/normals (or normal/) "
                              "named like the image or sharing its trailing frame number.",
                              train_dataset_->get_cameras().size());
@@ -11114,14 +11114,14 @@ namespace lfs::training {
                                  convention.score,
                                  lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                         if (convention.score >= 0.0f && convention.score < 0.9f) {
-                            LOG_WARN("Normal prior visibility consistency is only {:.3f} â€” the forced "
+                            LOG_WARN("Normal prior visibility consistency is only {:.3f} — the forced "
                                      "convention '{}' may not match the data",
                                      convention.score,
                                      lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                         }
                     } else {
                         LOG_WARN("Normal prior convention could not be resolved ({}; best visibility "
-                                 "consistency {:.3f}, space='{}') â€” normal loss disabled",
+                                 "consistency {:.3f}, space='{}') — normal loss disabled",
                                  convention.description, convention.score,
                                  lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                     }

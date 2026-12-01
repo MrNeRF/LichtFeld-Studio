@@ -45,6 +45,6 @@ from lichtfeld_sessions.publisher import install
 install(dataset="/path/to/dataset", limit=100_000, degree=1, interval=2.0)
 ```
 
-Pass this script to the normal training command with `--python-script`. `limit` bounds the preview Gaussian count, `degree` bounds its SH degree (0â€“3), and `interval` sets the minimum publication interval in seconds. These limits affect previews, not the trained model. NumPy is prepared through the normal package manager on a worker when needed.
+Pass this script to the normal training command with `--python-script`. `limit` bounds the preview Gaussian count, `degree` bounds its SH degree (0–3), and `interval` sets the minimum publication interval in seconds. These limits affect previews, not the trained model. NumPy is prepared through the normal package manager on a worker when needed.
 
 Sessions use the existing local, per-user snapshot protocol. Gaussian data is copied into viewer-owned renderer storage; this feature does not share GPU allocations between processes. The observer retries transient publication failures automatically and keeps the last installed preview while waiting for a newer one.

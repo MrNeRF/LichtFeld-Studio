@@ -1669,7 +1669,7 @@ namespace lfs::app {
             return 0;
         }
 
-        // Only an accurate paraphrase of SM 7.5 â€” Turing also covers the GTX 16-series and T4,
+        // Only an accurate paraphrase of SM 7.5 — Turing also covers the GTX 16-series and T4,
         // so this must not say "RTX only". Drop the hint if the floor ever moves.
         constexpr std::string_view kMinGpuHint =
             LFS_MIN_SM == 75 ? " Cards from the GTX 16-series, RTX 20-series and newer qualify." : "";
