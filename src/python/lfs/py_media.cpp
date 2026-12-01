@@ -123,7 +123,7 @@ namespace lfs::python {
                 const auto result = interpretDjiMetadata(*value.timed_metadata);
                 if (!result) throw Exception(result.error());
                 try { return json_detail::dump(json_detail::djiMetadata(*result)); }
-                catch (const std::bad_alloc&) { throw Exception(make_error({.code = ErrorCode::ResourceExhausted, .domain = ErrorDomain::IO, .detail = "DJI JSON allocation failed", .detection = LFS_SOURCE_SITE_CURRENT()})); } }, "Interpret collected DJI Action 4/5 djmd packets. Returns one sample per packet, with camera timestamps in microseconds since power-up.").def("dji_frame_metadata", [](const MediaDescription& value) {
+                catch (const std::bad_alloc&) { throw Exception(make_error({.code = ErrorCode::ResourceExhausted, .domain = ErrorDomain::IO, .detail = "DJI JSON allocation failed", .detection = LFS_SOURCE_SITE_CURRENT()})); } }, "Interpret collected djmd packets from supported DJI cameras. Returns one sample per packet, with camera timestamps in microseconds since power-up.").def("dji_frame_metadata", [](const MediaDescription& value) {
                 if (!value.timed_metadata)
                     throw Exception(make_error({.code = ErrorCode::InvalidArgument, .domain = ErrorDomain::IO, .detail = "DJI frame metadata requires collected timed packets", .detection = LFS_SOURCE_SITE_CURRENT()}));
                 nb::gil_scoped_release release;
