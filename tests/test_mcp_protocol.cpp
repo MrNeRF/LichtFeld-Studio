@@ -1052,6 +1052,41 @@ namespace lfs::mcp {
         first.stop();
     }
 
+    TEST(McpHttpServerTest, PortFallbackBindsNextFreePortAndPreservesEndpoints) {
+        const int port = availableLoopbackPort();
+        ASSERT_GT(port, 0);
+        const McpHttpConfig base_config{
+            .enabled = true,
+            .expose_network = false,
+            .port = port,
+            .request_logging = false,
+        };
+
+        McpHttpServer first;
+        ASSERT_TRUE(first.start(base_config));
+
+        McpHttpConfig fallback_config = base_config;
+        fallback_config.allow_port_fallback = true;
+
+        McpHttpServer second;
+        ASSERT_TRUE(second.start(fallback_config));
+        const auto started = second.status();
+        EXPECT_EQ(started.phase, McpHttpPhase::Running);
+        EXPECT_GT(started.port, port);
+        ASSERT_FALSE(started.endpoints.empty());
+        EXPECT_NE(started.endpoints.front().find(std::format(":{}/mcp", started.port)), std::string::npos);
+
+        fallback_config.request_logging = true;
+        ASSERT_TRUE(second.applyConfig(fallback_config));
+        const auto updated = second.status();
+        EXPECT_EQ(updated.port, started.port);
+        EXPECT_EQ(updated.endpoints, started.endpoints);
+        EXPECT_TRUE(updated.request_logging);
+
+        second.stop();
+        first.stop();
+    }
+
     TEST(McpHttpServerTest, FastPathApplyConfigPreservesStartedEndpoints) {
         const int port = availableLoopbackPort();
         ASSERT_GT(port, 0);

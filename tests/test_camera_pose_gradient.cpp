@@ -587,6 +587,9 @@ TEST(CameraPoseOffsetsTest, TableAndExportUseTheScenePhotograph) {
     (*fit)->commit();
     EXPECT_NE((*fit)->summary(3).find("1 of 1 cameras updated"), std::string::npos);
     ASSERT_TRUE((*fit)->write_table(temp.path / "pose_refinement.tsv"));
+    const auto nested_table = temp.path / "missing_dir" / "pose_refinement.tsv";
+    ASSERT_TRUE((*fit)->write_table(nested_table));
+    EXPECT_TRUE(std::filesystem::is_regular_file(nested_table));
     std::ifstream table(temp.path / "pose_refinement.tsv");
     std::string line;
     ASSERT_TRUE(std::getline(table, line));
