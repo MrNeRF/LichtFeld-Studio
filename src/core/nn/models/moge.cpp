@@ -521,26 +521,31 @@ namespace lfs::core::nn::models {
 
     lfs::Result<Moge> Moge::load(const std::filesystem::path& weights, Device device,
                                  std::optional<DataType> compute) {
-        if (device != Device::CUDA) {
-            return moge_error(lfs::ErrorCode::InvalidArgument,
-                              "MoGe-3 requires a CUDA device");
-        }
         auto file = WeightFile::open(weights);
         if (!file) {
             return std::move(file.error());
         }
-        auto parsed_config = read_config(*file);
+        return load(*file, device, compute);
+    }
+
+    lfs::Result<Moge> Moge::load(const WeightFile& file, Device device,
+                                 std::optional<DataType> compute) {
+        if (device != Device::CUDA) {
+            return moge_error(lfs::ErrorCode::InvalidArgument,
+                              "MoGe-3 requires a CUDA device");
+        }
+        auto parsed_config = read_config(file);
         if (!parsed_config)
             return std::move(parsed_config.error());
-        auto validated = validate_archive(*file, *parsed_config);
+        auto validated = validate_archive(file, *parsed_config);
         if (!validated)
             return std::move(validated.error());
         DataType dtype = DataType::Float32;
         if (compute) {
             dtype = *compute;
         } else {
-            for (const auto& name : file->names()) {
-                const auto* info = file->info(name);
+            for (const auto& name : file.names()) {
+                const auto* info = file.info(name);
                 if (info && info->dtype == DataType::Float16) {
                     dtype = DataType::Float16;
                     break;
@@ -558,7 +563,7 @@ namespace lfs::core::nn::models {
         std::unordered_set<std::string> fp32_names;
         {
             try {
-                const auto& precision = file->meta().at("precision_policy");
+                const auto& precision = file.meta().at("precision_policy");
                 if (precision.at("learned_compute").get<std::string>() != "float16_fp32_accumulate")
                     return moge_error(lfs::ErrorCode::Unsupported,
                                       "unsupported semantic archive precision policy");
@@ -590,7 +595,7 @@ namespace lfs::core::nn::models {
         for (const auto& [name, _] : *validated) {
             const DataType target =
                 dtype == DataType::Float32 || fp32_names.contains(name) ? DataType::Float32 : dtype;
-            auto tensor = file->load(name, device, target);
+            auto tensor = file.load(name, device, target);
             if (!tensor)
                 return std::move(tensor.error());
             model.weights_.emplace(name, std::move(*tensor));

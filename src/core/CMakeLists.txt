@@ -58,7 +58,6 @@ set(TENSOR_SOURCES
         nn/models/llmdet.cpp
         nn/models/semantic_mask.cpp
         nn/models/moge.cpp
-        nn/models/moge2.cpp
         nn/models/sam2.cpp
         nn/models/sam2_video.cpp
         nn/models/lpips.cpp

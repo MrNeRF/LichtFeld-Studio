@@ -61,7 +61,7 @@ namespace lfs::training {
     };
 
     // Generates the missing maps of every enabled prior whose auto-generate flag
-    // is on, with one MoGe-2 pass per image. Never fails training: on
+    // is on, with one MoGe-3 pass per image. Never fails training: on
     // estimator/download/ONNX errors, logs one warning and leaves cameras
     // without maps so the prior stays inactive.
     PriorAutoGenerateOutcome ensure_training_prior_maps(

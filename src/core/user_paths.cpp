@@ -54,6 +54,10 @@ namespace lfs::core {
 #ifdef _WIN32
             if (const auto path = environmentPath("USERPROFILE"))
                 return path;
+            const auto drive = environment::value("HOMEDRIVE");
+            const auto homepath = environment::value("HOMEPATH");
+            if (drive && homepath)
+                return utf8_to_path(*drive + *homepath);
             if (const auto path = environmentPath("HOME"))
                 return path;
 #else

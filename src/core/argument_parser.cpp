@@ -2398,7 +2398,7 @@ namespace {
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "\n";
 
-    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with MoGe-2\n";
+    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with MoGe-3\n";
     constexpr const char* PREPROCESS_HELP_FOOTER =
         "\n"
         "EXAMPLES:\n"
@@ -2408,17 +2408,15 @@ namespace {
         "  LichtFeld-Studio preprocess --download-only\n"
         "\n"
         "OUTPUTS:\n"
-        "  depth/<relative-image>.png   8-bit grayscale depth map\n"
-        "  normals/<relative-image>.png RGB normal map encoded from [-1,1] to [0,255]\n"
+        "  depth/<relative-image>.png   16-bit grayscale depth map\n"
+        "  normals/<relative-image>.png RGB normal map encoded from [-1,1] to [0,65535]\n"
         "  Existing outputs are skipped by default for resumable runs.\n"
         "  Use --overwrite to recreate existing outputs.\n"
-        "  PNG compression defaults to level 1; use 0 for fastest/largest files.\n"
+        "  PNG compression defaults to level 6; use 0 for fastest/largest files.\n"
         "  The auto-downloaded default model is SHA-256 verified before use.\n"
         "\n"
         "INFERENCE:\n"
-        "  Native in-tree MoGe-2 (CUDA). If only the ONNX is present, preprocess converts\n"
-        "  it once with tools/nn_export/export_onnx_weights.py (fp16) into a sibling .lfw.\n"
-        "  If conversion is not possible, it prints the command to run by hand.\n"
+        "  Native in-tree MoGe-3 (CUDA) using verified .lfw weights.\n"
         "  --inference-backend accepts native (default; auto is an alias).\n"
         "\n";
 
@@ -2993,7 +2991,7 @@ Evaluation options:
                                                                            {"normals", param::PreprocessOutputMode::Normals},
                                                                            {"both", param::PreprocessOutputMode::Both}});
         ::args::ValueFlag<std::string> images(parser, "folder", "Images subfolder (default: images)", {"images"});
-        ::args::ValueFlag<std::string> model(parser, "path", "Local ONNX model path; skips default cache download", {"model"});
+        ::args::ValueFlag<std::string> model(parser, "path", "Local .lfw model path; skips default cache download", {"model"});
         ::args::MapFlag<std::string, param::InferenceBackend> backend(
             parser, "backend",
             "Inference backend: native (default; auto is an alias)",

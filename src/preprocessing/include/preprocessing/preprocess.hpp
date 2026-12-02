@@ -20,7 +20,7 @@ namespace lfs::preprocessing {
 
     enum class CachedModel : unsigned char {
         Sam2,
-        Moge2,
+        Moge3,
         Lpips,
         LlmDet
     };
@@ -56,6 +56,11 @@ namespace lfs::preprocessing {
         CachedModel model, bool allow_download, const std::function<bool()>& cancel_requested = {},
         const ModelPreparationCallback& progress = {}, ModelPreparationMode mode = ModelPreparationMode::Acquire);
     [[nodiscard]] lfs::Result<bool> remove_cached_model(CachedModel model);
+
+    [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_moge_weights(
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
 
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_lpips_weights(bool allow_download);
 

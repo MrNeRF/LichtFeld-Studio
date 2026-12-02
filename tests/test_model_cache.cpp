@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/native_fs.hpp"
+#include "core/nn/models/moge_default.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/path_utils.hpp"
 #include "licht_test_support.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <future>
 #include <gtest/gtest.h>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -19,6 +21,7 @@ namespace {
     class ModelCacheTest : public ::testing::Test {
     protected:
         lfs::test::licht::TemporaryDirectory home{"lfs-model-cache"};
+        lfs::test::licht::ScopedEnvironmentVariable clear_lfs_home{"LFS_HOME", std::nullopt};
         lfs::test::licht::ScopedEnvironmentVariable environment{
 #ifdef _WIN32
             "USERPROFILE",
@@ -73,45 +76,29 @@ namespace {
         EXPECT_TRUE(fs::exists(neighbor));
     }
 
-    TEST_F(ModelCacheTest, VerificationDoesNotReadOrMigrateALegacyCache) {
-        const auto legacy_root = home.path / "legacy";
-        const lfs::test::licht::ScopedEnvironmentVariable legacy_environment{
-#ifdef _WIN32
-            "LOCALAPPDATA",
-#else
-            "XDG_CACHE_HOME",
-#endif
-            lfs::core::path_to_utf8(legacy_root)};
-        const auto legacy = legacy_root /
-#ifdef _WIN32
-                            "LichtFeld" /
-#else
-                            "lichtfeld" /
-#endif
-                            "models" / "Ruicheng" / "moge-2-vitb-normal-onnx" / "model.onnx";
-        ASSERT_TRUE(fs::create_directories(legacy.parent_path()));
-        std::ofstream output;
-        ASSERT_TRUE(lfs::core::open_file_for_write(legacy, std::ios::binary, output));
-        output << "legacy weights";
-        output.close();
-        int hash_reports = 0;
-        const auto result = prepare_cached_model(CachedModel::Moge2, false, {}, [&](ModelPreparationPhase phase, auto, auto) { hash_reports += phase == ModelPreparationPhase::Verifying; }, ModelPreparationMode::Verify);
-        EXPECT_FALSE(result);
-        EXPECT_EQ(hash_reports, 0);
-        EXPECT_TRUE(fs::exists(legacy));
-        const auto state = inspect_cached_model(CachedModel::Moge2);
+    TEST_F(ModelCacheTest, Moge3UsesUnifiedUserPathsAndHonorsLfsHome) {
+        const auto state = inspect_cached_model(CachedModel::Moge3);
         ASSERT_TRUE(state);
         EXPECT_FALSE(state->present);
+        EXPECT_EQ(state->path, lfs::core::nn::models::defaultMogeWeightsPath());
+        EXPECT_EQ(state->path, home.path / ".lichtfeld" / "onnx" /
+                                   std::string(lfs::core::nn::models::kMogeProductionArchive));
+
+        // Offline acquisition fails cleanly without creating or leaving a file.
+        const auto offline = ensure_moge_weights(false);
+        EXPECT_FALSE(offline);
         EXPECT_FALSE(fs::exists(state->path));
-        // Offline acquisition keeps its legacy-cache behavior; only Verify is
-        // strictly read-only. This deliberately invalid source is never published.
-        const auto acquired = prepare_cached_model(CachedModel::Moge2, false, {}, [&](ModelPreparationPhase phase, auto, auto) {
-            hash_reports += phase == ModelPreparationPhase::Verifying;
-        });
-        EXPECT_FALSE(acquired);
-        EXPECT_GT(hash_reports, 0);
-        EXPECT_TRUE(fs::exists(legacy));
-        EXPECT_FALSE(fs::exists(state->path));
+
+        // Portable/custom LFS_HOME roots resolve identically between model cache and SLAM defaults.
+        const auto portable_root = home.path / "portable_root";
+        const lfs::test::licht::ScopedEnvironmentVariable lfs_home{
+            "LFS_HOME", lfs::core::path_to_utf8(portable_root)};
+        const auto portable_state = inspect_cached_model(CachedModel::Moge3);
+        ASSERT_TRUE(portable_state);
+        EXPECT_EQ(portable_state->path, lfs::core::nn::models::defaultMogeWeightsPath());
+        EXPECT_EQ(portable_state->path,
+                  portable_root / "onnx" /
+                      std::string(lfs::core::nn::models::kMogeProductionArchive));
     }
 
     TEST_F(ModelCacheTest, DirectoryAtTheWeightPathIsReportedAndPreserved) {

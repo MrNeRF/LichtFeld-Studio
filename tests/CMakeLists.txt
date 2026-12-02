@@ -1057,7 +1057,6 @@ set(TEST_FILES
     test_weight_file_paths.cpp
     test_model_cache.cpp
     test_moge.cpp
-    test_moge2.cpp
     test_lpips.cpp
     test_sam2.cpp
     test_video_masking.cpp

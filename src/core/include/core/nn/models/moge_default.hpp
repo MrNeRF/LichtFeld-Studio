@@ -10,6 +10,10 @@
 
 namespace lfs::core::nn::models {
     inline constexpr std::string_view kMogeProductionArchive = "moge-3-vitl-base-v1.lfw";
+    inline constexpr std::string_view kMogeProductionUrl =
+        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-moge3-v1/moge-3-vitl-base-v1.lfw";
+    inline constexpr std::string_view kMogeProductionSha256 =
+        "ac41d42e7b43de75b83fc0326339fdbdaa2c198418f852ff45c0e5dc31b51f6f";
     inline constexpr int kMogeProductionTokens = 1800;
 
     inline std::filesystem::path defaultMogeWeightsPath() {

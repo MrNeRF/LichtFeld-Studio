@@ -74,6 +74,8 @@ namespace lfs::core::nn::models {
     public:
         static lfs::Result<Moge> load(const std::filesystem::path& weights, Device device,
                                       std::optional<DataType> compute = std::nullopt);
+        static lfs::Result<Moge> load(const WeightFile& file, Device device,
+                                      std::optional<DataType> compute = std::nullopt);
 
         // `image` is NCHW RGB in [0, 1].
         // Outputs match the torch heads after postprocess (points remapped with

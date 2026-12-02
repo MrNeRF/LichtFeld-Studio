@@ -11,10 +11,11 @@
 #include "core/environment.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
-#include "core/nn/models/moge2.hpp"
+#include "core/nn/models/moge.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/tensor.hpp"
+#include "core/user_paths.hpp"
 #include "depth_anchor_cache.hpp"
 
 #include "io/atomic_output.hpp"
@@ -68,11 +69,9 @@ namespace fs = lfs::core::native_fs;
 
 namespace {
 
-    constexpr std::string_view kDefaultModelFile = "moge-2-vitb-normal.lfw";
-    constexpr std::string_view kDefaultModelUrl =
-        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-moge2-v1/moge-2-vitb-normal.lfw";
-    constexpr std::string_view kDefaultModelSha256 =
-        "db1fbe8dcd6ff91f6cdb0369c3a31f9f04e1a71a8114573ef189593f10de9cd9";
+    constexpr std::string_view kMogeModelFile = lfs::core::nn::models::kMogeProductionArchive;
+    constexpr std::string_view kMogeModelUrl = lfs::core::nn::models::kMogeProductionUrl;
+    constexpr std::string_view kMogeModelSha256 = lfs::core::nn::models::kMogeProductionSha256;
     constexpr std::string_view kLpipsModelFile = "lpips-vgg16-v0.1.lfw";
     constexpr std::string_view kLpipsModelUrl =
         "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-lpips-v1/lpips-vgg16-v0.1.lfw";
@@ -97,7 +96,7 @@ namespace {
     using lfs::preprocessing::ModelPreparationPhase;
     constexpr std::array kModelCatalog = {
         ModelDescriptor{CachedModel::Sam2, "SAM 2.1 Hiera Base+", "preferences.models.masking", kSam2ModelFile, kSam2ModelUrl, kSam2ModelSha256},
-        ModelDescriptor{CachedModel::Moge2, "MoGe-2 ViT-B", "preferences.models.depth", kDefaultModelFile, kDefaultModelUrl, kDefaultModelSha256},
+        ModelDescriptor{CachedModel::Moge3, "MoGe-3 ViT-L", "preferences.models.depth", kMogeModelFile, kMogeModelUrl, kMogeModelSha256},
         ModelDescriptor{CachedModel::Lpips, "LPIPS VGG16 v0.1", "preferences.models.quality", kLpipsModelFile, kLpipsModelUrl, kLpipsModelSha256},
         ModelDescriptor{CachedModel::LlmDet, "LLMDet Tiny", "preferences.models.semantic", kLlmDetModelFile, kLlmDetModelUrl, kLlmDetModelHash},
     };
@@ -108,9 +107,6 @@ namespace {
             throw std::invalid_argument("Unknown cached model");
         return kModelCatalog[index];
     }
-
-    void remove_file_if_exists(const fs::path& path);
-    void replace_file(const fs::path& source, const fs::path& destination);
 
     bool stdout_is_tty() {
 #ifdef _WIN32
@@ -185,118 +181,8 @@ namespace {
                ext == ".webp";
     }
 
-    fs::path home_directory() {
-#ifdef _WIN32
-        if (const auto profile = lfs::core::environment::value("USERPROFILE"))
-            return lfs::core::utf8_to_path(*profile);
-        const auto drive = lfs::core::environment::value("HOMEDRIVE");
-        const auto homepath = lfs::core::environment::value("HOMEPATH");
-        if (drive && homepath)
-            return lfs::core::utf8_to_path(*drive + *homepath);
-#else
-        if (const auto home = lfs::core::environment::value("HOME"))
-            return lfs::core::utf8_to_path(*home);
-#endif
-        return fs::temp_directory_path();
-    }
-
-    fs::path lfw_path_for_onnx(const fs::path& onnx_path) {
-        fs::path out = onnx_path;
-        out.replace_extension(".lfw");
-        return out;
-    }
-
     const char* backend_name(lfs::core::param::InferenceBackend) {
         return "native";
-    }
-
-    fs::path find_nn_export_script() {
-        if (const auto env = lfs::core::environment::value("LFS_NN_EXPORT"))
-            return lfs::core::utf8_to_path(*env);
-        std::error_code ec;
-        std::vector<fs::path> roots;
-#ifdef __linux__
-        const auto exe = fs::read_symlink("/proc/self/exe", ec);
-        if (!ec)
-            roots.push_back(exe.parent_path());
-#endif
-        roots.push_back(fs::current_path());
-        for (const auto& root : roots) {
-            fs::path cursor = root;
-            for (int i = 0; i < 6; ++i) {
-                const auto candidate = cursor / "tools" / "nn_export" / "export_onnx_weights.py";
-                if (fs::is_regular_file(candidate))
-                    return candidate;
-                if (!cursor.has_parent_path() || cursor.parent_path() == cursor)
-                    break;
-                cursor = cursor.parent_path();
-            }
-        }
-        return {};
-    }
-
-    fs::path find_python_for_export(const fs::path& script) {
-        if (const auto env = lfs::core::environment::value("LFS_PYTHON"))
-            return lfs::core::utf8_to_path(*env);
-        if (!script.empty()) {
-            const auto vcpkg = script.parent_path().parent_path().parent_path() / "build" /
-                               "vcpkg_installed" / "x64-linux" / "tools" / "python3" / "python3";
-            if (fs::is_regular_file(vcpkg))
-                return vcpkg;
-        }
-        return "python3";
-    }
-
-    void convert_onnx_to_lfw(const fs::path& onnx_path, const fs::path& lfw_path) {
-        const auto script = find_nn_export_script();
-        if (script.empty()) {
-            throw std::runtime_error(
-                "Native inference needs " + path_to_string(lfw_path) +
-                " next to the ONNX. Could not find tools/nn_export/export_onnx_weights.py. Run:\n"
-                "  python3 tools/nn_export/export_onnx_weights.py --onnx " +
-                path_to_string(onnx_path) + " --out " + path_to_string(lfw_path) +
-                " --fp16 --moge2");
-        }
-        const auto python = find_python_for_export(script);
-        fs::path tmp = lfw_path;
-        tmp += ".tmp";
-        const std::string cmd =
-            path_to_string(python) + " " + path_to_string(script) +
-            " --onnx " + path_to_string(onnx_path) + " --out " +
-            path_to_string(tmp) + " --fp16 --moge2";
-        std::cout << "Converting ONNX weights to " << path_to_string(lfw_path) << "\n";
-#ifdef _WIN32
-        const int rc = _wsystem(lfs::core::utf8_to_wstring(cmd).c_str());
-#else
-        const int rc = std::system(cmd.c_str());
-#endif
-        if (rc != 0 || !fs::is_regular_file(tmp)) {
-            remove_file_if_exists(tmp);
-            throw std::runtime_error(
-                "ONNX to .lfw conversion failed (status " + std::to_string(rc) +
-                "). Install the `onnx` package in that Python and run:\n  " + cmd);
-        }
-        replace_file(tmp, lfw_path);
-    }
-
-    fs::path legacy_model_path() {
-        fs::path root;
-#ifdef _WIN32
-        if (const auto local = lfs::core::environment::value("LOCALAPPDATA"))
-            root = lfs::core::utf8_to_path(*local) / "LichtFeld";
-        else if (const auto temp = lfs::core::environment::value("TEMP"))
-            root = lfs::core::utf8_to_path(*temp) / "LichtFeld";
-        else
-            root = fs::temp_directory_path() / "LichtFeld";
-#else
-        if (const auto xdg = lfs::core::environment::value("XDG_CACHE_HOME"))
-            root = lfs::core::utf8_to_path(*xdg) / "lichtfeld";
-        else if (const auto home = lfs::core::environment::value("HOME"))
-            root = lfs::core::utf8_to_path(*home) / ".cache" / "lichtfeld";
-        else
-            root = fs::temp_directory_path() / "lichtfeld";
-#endif
-        return root / "models" / "Ruicheng" / "moge-2-vitb-normal-onnx" / "model.onnx";
     }
 
     class DownloadIntegrityError : public std::runtime_error {
@@ -355,11 +241,6 @@ namespace {
         return out.str();
     }
 
-    void remove_file_if_exists(const fs::path& path) {
-        std::error_code ec;
-        fs::remove(path, ec);
-    }
-
     void require_sha256(const fs::path& path,
                         std::string_view expected_hash,
                         std::string_view label,
@@ -372,33 +253,6 @@ namespace {
         throw DownloadIntegrityError(std::string(label) + " SHA-256 mismatch for " +
                                      path_to_string(path) + ": expected " +
                                      std::string(expected_hash) + ", got " + hash);
-    }
-
-    void replace_file(const fs::path& source, const fs::path& destination) {
-        std::error_code ec;
-        fs::rename(source, destination, ec);
-        if (!ec)
-            return;
-
-        std::error_code exists_ec;
-        if (fs::exists(destination, exists_ec)) {
-            ec.clear();
-            fs::remove(destination, ec);
-            if (ec) {
-                remove_file_if_exists(source);
-                throw std::runtime_error("Could not replace " + path_to_string(destination) +
-                                         ": " + ec.message());
-            }
-
-            ec.clear();
-            fs::rename(source, destination, ec);
-        }
-
-        if (ec) {
-            remove_file_if_exists(source);
-            throw std::runtime_error("Could not move verified download to " +
-                                     path_to_string(destination) + ": " + ec.message());
-        }
     }
 
     size_t curl_write(void* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -523,7 +377,9 @@ namespace {
     }
 
     fs::path cached_model_path(const std::string_view filename) {
-        return home_directory() / ".lichtfeld" / "onnx" / std::string(filename);
+        if (const auto paths = lfs::core::UserPaths::resolve())
+            return paths->rootDir() / "onnx" / std::string(filename);
+        return fs::temp_directory_path() / ".lichtfeld" / "onnx" / std::string(filename);
     }
 
     bool cached_weight_file_present(const fs::path& path) {
@@ -592,36 +448,8 @@ namespace {
         }
     }
 
-    fs::path ensure_moge_cached_model(bool no_download, const std::function<bool()>& cancel_requested, const ModelPreparationCallback& progress) {
-        const fs::path path = cached_model_path(kDefaultModelFile);
-        if (!fs::exists(path)) {
-            const fs::path legacy = legacy_model_path();
-            if (fs::is_regular_file(legacy)) {
-                try {
-                    check_download_cancelled(cancel_requested);
-                    fs::create_directories(path.parent_path());
-                    lfs::io::ScopedAtomicOutputFile migration(path);
-                    fs::copy_file(legacy, migration.temp_path(), fs::copy_options::overwrite_existing);
-                    require_sha256(migration.temp_path(), kDefaultModelSha256, "Migrated model", cancel_requested, progress);
-                    check_download_cancelled(cancel_requested);
-                    if (const auto committed = migration.commit(); !committed)
-                        throw std::runtime_error(committed.error().message);
-                    return path;
-                } catch (const DownloadIntegrityError& e) {
-                    std::cerr << e.what() << "\nIgnoring untrusted legacy cached model at "
-                              << path_to_string(legacy) << "\n";
-                }
-            }
-        }
-        auto ensured = ensure_cached_model(kDefaultModelFile, kDefaultModelUrl, kDefaultModelSha256,
-                                           !no_download, "MoGe-2 ViT-B normal model", cancel_requested, progress);
-        if (!ensured)
-            throw lfs::Exception(ensured.error());
-        return std::move(*ensured);
-    }
-
     lfs::core::nn::WeightFile ensure_default_model(const bool no_download) {
-        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Moge2, !no_download);
+        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Moge3, !no_download);
         if (!result)
             throw lfs::Exception(result.error());
         return std::move(*result);
@@ -818,10 +646,10 @@ namespace {
     class NativeMogeSession {
     public:
         explicit NativeMogeSession(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
-            auto loaded = prepared ? lfs::core::nn::models::Moge2::load(*prepared, lfs::core::Device::CUDA)
-                                   : lfs::core::nn::models::Moge2::load(lfw_path, lfs::core::Device::CUDA);
+            auto loaded = prepared ? lfs::core::nn::models::Moge::load(*prepared, lfs::core::Device::CUDA)
+                                   : lfs::core::nn::models::Moge::load(lfw_path, lfs::core::Device::CUDA);
             if (!loaded)
-                throw std::runtime_error("Failed to load native MoGe-2 weights from " +
+                throw std::runtime_error("Failed to load native MoGe-3 weights from " +
                                          path_to_string(lfw_path) + ": " +
                                          std::string(loaded.error().detail()));
             model_ = std::move(*loaded);
@@ -831,7 +659,7 @@ namespace {
                 cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
                 throw std::runtime_error("Failed to query native MoGe CUDA device");
             }
-            LOG_INFO("Normal estimation: native engine on CUDA device {} ({})", device, properties.name);
+            LOG_INFO("Depth/normal estimation: native MoGe-3 on CUDA device {} ({})", device, properties.name);
         }
 
         HeadMaps run(const Image& image, int64_t num_tokens) {
@@ -849,7 +677,7 @@ namespace {
                                            cudaMemcpyHostToDevice, input_.stream()));
             auto result = model_.forward(input_, num_tokens);
             if (!result)
-                throw std::runtime_error("Native MoGe-2 forward failed: " +
+                throw std::runtime_error("Native MoGe-3 forward failed: " +
                                          std::string(result.error().detail()));
             return HeadMaps{
                 .mask = tensor_to_mask(result->mask, image.width, image.height),
@@ -859,15 +687,9 @@ namespace {
         }
 
     private:
-        lfs::core::nn::models::Moge2 model_;
+        lfs::core::nn::models::Moge model_;
         lfs::core::Tensor input_;
     };
-
-    void ensure_native_weights(const fs::path& lfw_path, const fs::path& onnx_path) {
-        if (fs::is_regular_file(lfw_path))
-            return;
-        convert_onnx_to_lfw(onnx_path, lfw_path);
-    }
 
     template <typename PixelT>
     std::vector<PixelT> build_depth_png(const SpatialMap& mask,
@@ -1237,16 +1059,13 @@ namespace {
 
         int cuda_devices = 0;
         if (cudaGetDeviceCount(&cuda_devices) != cudaSuccess || cuda_devices <= 0) {
-            throw std::runtime_error("Native MoGe-2 inference requires a CUDA device");
+            throw std::runtime_error("Native MoGe-3 inference requires a CUDA device");
         }
 
-        const fs::path lfw_path = lfw_path_for_onnx(model_path);
-        if (!prepared)
-            ensure_native_weights(lfw_path, model_path);
-        NativeMogeSession native_session(lfw_path, prepared ? &*prepared : nullptr);
+        NativeMogeSession native_session(model_path, prepared ? &*prepared : nullptr);
         prepared.reset();
         if (!progress)
-            std::cout << "Weights: " << path_to_string(lfw_path) << "\n";
+            std::cout << "Weights: " << path_to_string(model_path) << "\n";
 
         const auto run_inference = [&](const Image& image, int64_t num_tokens) {
             return native_session.run(image, num_tokens);
@@ -1381,7 +1200,7 @@ namespace {
                 fs::path model_path = params.model_path;
                 if (model_path.empty()) {
                     (void)ensure_default_model(params.no_download);
-                    model_path = cached_model_path(model_descriptor(CachedModel::Moge2).filename);
+                    model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
                 }
                 if (!progress)
                     std::cout << "Cached model: " << path_to_string(model_path) << "\n";
@@ -1405,7 +1224,7 @@ namespace {
             fs::path model_path = params.model_path;
             if (model_path.empty()) {
                 prepared_weights = ensure_default_model(params.no_download);
-                model_path = cached_model_path(model_descriptor(CachedModel::Moge2).filename);
+                model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
             }
 
             if (!prepared_weights && !fs::is_regular_file(model_path))
@@ -1474,10 +1293,10 @@ namespace lfs::preprocessing {
             while (!lock.try_lock_for(std::chrono::milliseconds(50)))
                 check_download_cancelled(cancel_requested);
             check_download_cancelled(cancel_requested);
-            auto result = mode == ModelPreparationMode::Acquire && model == CachedModel::Moge2
-                              ? lfs::Result<fs::path>(ensure_moge_cached_model(!allow_download, cancel_requested, progress))
-                              : ensure_cached_model(descriptor.filename, descriptor.url, descriptor.sha256,
-                                                    mode == ModelPreparationMode::Acquire && allow_download, descriptor.name, cancel_requested, progress);
+            auto result = ensure_cached_model(
+                descriptor.filename, descriptor.url, descriptor.sha256,
+                mode == ModelPreparationMode::Acquire && allow_download,
+                descriptor.name, cancel_requested, progress);
             if (!result)
                 return result.error();
             return core::nn::WeightFile::open(*result);
@@ -1517,6 +1336,13 @@ namespace lfs::preprocessing {
                                     .detail = error.what(),
                                     .detection = LFS_SOURCE_SITE_CURRENT()});
         }
+    }
+
+    lfs::Result<core::nn::WeightFile> ensure_moge_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::Moge3, allow_download, cancel_requested, progress);
     }
 
     lfs::Result<core::nn::WeightFile> ensure_lpips_weights(const bool allow_download) {

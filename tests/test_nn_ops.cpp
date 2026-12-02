@@ -1306,17 +1306,6 @@ TEST_F(NnOpsTest, WeightFilePythonRoundTrip) {
     EXPECT_TRUE(all_close(host_f32(*b), {0.5f, -1.25f, 3.0f}, kF32Rtol, kF32Atol));
 }
 
-TEST_F(NnOpsTest, MogeFixtureIsOptionalAndSmall) {
-    const std::string path = project_root() + "/tests/data/nn/moge2_ref_fixture.json";
-    std::ifstream in(path);
-    if (!in) {
-        GTEST_SKIP() << "MoGe fixture not generated";
-    }
-    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    EXPECT_LT(body.size(), 2u * 1024u * 1024u);
-    EXPECT_NE(body.find("\"normal\""), std::string::npos);
-}
-
 TEST_F(NnOpsTest, WindowPartition2dRoundTripAndPad) {
     const int b = 2, h = 5, w = 6, c = 3, ws = 4;
     std::vector<float> x(static_cast<std::size_t>(b) * h * w * c);

@@ -635,7 +635,7 @@ add_subdirectory(src/io)         # I/O module (lfs::io namespace)
 add_subdirectory(src/slam)       # Native camera tracking
 add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
-add_subdirectory(src/preprocessing) # CLI preprocessing module (ONNXRuntime)
+add_subdirectory(src/preprocessing) # CLI preprocessing and shared native model cache
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
 add_subdirectory(src/tcp)        # TCP event server (ZMQ responder + publisher)
 add_subdirectory(src/geometry)   # Geometry utilities

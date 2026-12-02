@@ -331,11 +331,11 @@ namespace lfs::core {
             bool use_depth_loss = false;         // Use dataset depth maps when available
             float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
             std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
-            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-2
+            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-3
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with MoGe-2
+            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with MoGe-3
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
             float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
@@ -816,7 +816,7 @@ namespace lfs::core {
                                           Normals,
                                           Both };
 
-        // Native in-tree MoGe-2 is the only runtime. The CLI still accepts
+        // Native in-tree MoGe-3 is the only runtime. The CLI still accepts
         // --inference-backend native (and auto as an alias).
         enum class InferenceBackend { Native };
 
