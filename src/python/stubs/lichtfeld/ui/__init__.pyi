@@ -2981,6 +2981,9 @@ class DynamicTexture:
     def valid(self) -> bool: ...
 
     @property
+    def rml_source(self) -> str: ...
+
+    @property
     def uv1(self) -> tuple[float, float]: ...
 
 def get_selected_camera_uid() -> int:

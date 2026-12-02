@@ -25,6 +25,7 @@ from . import (
     scripts as scripts,
     selection as selection,
     shaders as shaders,
+    slam as slam,
     ui as ui,
     undo as undo
 )

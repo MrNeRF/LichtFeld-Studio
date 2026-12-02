@@ -15,7 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <format>
+#include <fmt/format.h>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -47,7 +47,7 @@ namespace lfs::sfm::cuda {
         [[noreturn]] void throw_cuda_error(
             const cudaError_t status,
             const std::string_view operation) {
-            throw std::runtime_error(std::format(
+            throw std::runtime_error(fmt::format(
                 "{} failed: {} ({})",
                 operation,
                 cudaGetErrorName(status),
@@ -64,7 +64,7 @@ namespace lfs::sfm::cuda {
             const std::size_t rhs,
             const std::string_view label) {
             if (lhs != 0 && rhs > std::numeric_limits<std::size_t>::max() / lhs)
-                throw std::overflow_error(std::format("{} size overflow", label));
+                throw std::overflow_error(fmt::format("{} size overflow", label));
             return lhs * rhs;
         }
 
@@ -73,7 +73,7 @@ namespace lfs::sfm::cuda {
             const std::size_t rhs,
             const std::string_view label) {
             if (rhs > std::numeric_limits<std::size_t>::max() - lhs)
-                throw std::overflow_error(std::format("{} size overflow", label));
+                throw std::overflow_error(fmt::format("{} size overflow", label));
             return lhs + rhs;
         }
 
@@ -1013,7 +1013,7 @@ namespace lfs::sfm::cuda {
         for (std::size_t slot = 0; slot < descriptor_inputs.size(); ++slot) {
             const auto& input = descriptor_inputs[slot];
             if (input.rows > kMaximumDescriptorRows) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Descriptor slot {} has {} rows, exceeding the matcher limit {}",
                     slot,
                     input.rows,
@@ -1024,7 +1024,7 @@ namespace lfs::sfm::cuda {
                 kSiftDescriptorDimension,
                 "descriptor blob");
             if (input.bytes.size() != expected_bytes) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Descriptor slot {} has {} bytes, expected {} for {}x{}",
                     slot,
                     input.bytes.size(),
@@ -1105,13 +1105,13 @@ namespace lfs::sfm::cuda {
             allocator.allocation_charged_bytes(
                 batch.pinned_capacity.data());
         if (charged_bytes != batch.pinned_capacity.size()) {
-            throw std::invalid_argument(std::format(
+            throw std::invalid_argument(fmt::format(
                 "Packed descriptor capacity {} disagrees with allocator charge {}",
                 batch.pinned_capacity.size(),
                 charged_bytes));
         }
         if (batch.used_bytes > batch.pinned_capacity.size()) {
-            throw std::invalid_argument(std::format(
+            throw std::invalid_argument(fmt::format(
                 "Packed descriptor used bytes {} exceed capacity {}",
                 batch.used_bytes,
                 batch.pinned_capacity.size()));
@@ -1127,14 +1127,14 @@ namespace lfs::sfm::cuda {
                 throw std::invalid_argument(
                     "Packed descriptor image id must be positive");
             if (input.rows > kMaximumDescriptorRows) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Packed descriptor slot {} has {} rows, exceeding the matcher limit {}",
                     slot,
                     input.rows,
                     kMaximumDescriptorRows));
             }
             if (input.packed_row_offset != total_padded_rows) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Packed descriptor slot {} starts at row {}, expected {}",
                     slot,
                     input.packed_row_offset,
@@ -1173,7 +1173,7 @@ namespace lfs::sfm::cuda {
             if (!std::ranges::all_of(
                     padding,
                     [](const std::uint8_t byte) { return byte == 0; })) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Packed descriptor slot {} has non-zero row padding",
                     slot));
             }
@@ -1184,7 +1184,7 @@ namespace lfs::sfm::cuda {
             kSiftDescriptorDimension,
             "packed descriptor arena");
         if (batch.used_bytes != expected_used_bytes) {
-            throw std::invalid_argument(std::format(
+            throw std::invalid_argument(fmt::format(
                 "Packed descriptor used bytes {} disagree with planned {}",
                 batch.used_bytes,
                 expected_used_bytes));
@@ -1241,7 +1241,7 @@ namespace lfs::sfm::cuda {
         for (std::size_t slot = 0; slot < descriptor_inputs.size(); ++slot) {
             const auto& input = descriptor_inputs[slot];
             if (input.rows > kMaximumDescriptorRows) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Descriptor slot {} has {} rows, exceeding the matcher limit {}",
                     slot,
                     input.rows,
@@ -1253,7 +1253,7 @@ namespace lfs::sfm::cuda {
                 "device descriptor blob");
             if (input.byte_count != expected_bytes ||
                 (expected_bytes != 0 && input.bytes == nullptr)) {
-                throw std::invalid_argument(std::format(
+                throw std::invalid_argument(fmt::format(
                     "Device descriptor slot {} has {} bytes, expected {} for {}x{}",
                     slot,
                     input.byte_count,
@@ -1390,7 +1390,7 @@ namespace lfs::sfm::cuda {
             const PairRequest request = requests[request_index];
             if (request.descriptor1 >= impl_->row_counts.size() ||
                 request.descriptor2 >= impl_->row_counts.size()) {
-                throw std::out_of_range(std::format(
+                throw std::out_of_range(fmt::format(
                     "Pair {} references descriptor slots ({}, {}) outside [0, {})",
                     request_index,
                     request.descriptor1,
@@ -1582,7 +1582,7 @@ namespace lfs::sfm::cuda {
                     candidate_summaries[active_index];
                 if (summary.boundary_errors != 0 ||
                     summary.selected_count > pair.cols) {
-                    throw std::runtime_error(std::format(
+                    throw std::runtime_error(fmt::format(
                         "GPU forward candidate compaction failed its boundary checks for request {}: selected={} cols={} errors={}",
                         pair.request_index,
                         summary.selected_count,
@@ -1692,7 +1692,7 @@ namespace lfs::sfm::cuda {
                     "selective reverse workspace");
                 if (actual_workspace_bytes >
                     result.temporary_workspace_bytes) {
-                    throw std::logic_error(std::format(
+                    throw std::logic_error(fmt::format(
                         "Selective reverse workspace {} exceeds planned bound {}",
                         actual_workspace_bytes,
                         result.temporary_workspace_bytes));
@@ -1793,7 +1793,7 @@ namespace lfs::sfm::cuda {
                 result.compaction_gpu_milliseconds +=
                     impl_->ev_stop.elapsed_since(impl_->ev_start);
                 if (boundary_errors != 0) {
-                    throw std::runtime_error(std::format(
+                    throw std::runtime_error(fmt::format(
                         "GPU reverse selection compaction reported {} boundary errors",
                         boundary_errors));
                 }
@@ -1873,7 +1873,7 @@ namespace lfs::sfm::cuda {
                 result.selective_reverse_launches = 1;
 
                 if (boundary_errors != 0) {
-                    throw std::runtime_error(std::format(
+                    throw std::runtime_error(fmt::format(
                         "GPU reverse compaction reported {} boundary errors",
                         boundary_errors));
                 }
@@ -1930,7 +1930,7 @@ namespace lfs::sfm::cuda {
                 summary.forward_accepted > pair.rows ||
                 summary.mutual_accepted > summary.forward_accepted ||
                 summary.output_count != expected_output) {
-                throw std::runtime_error(std::format(
+                throw std::runtime_error(fmt::format(
                     "GPU match compaction failed its boundary checks for request {}: forward={} mutual={} output={} expected={} rows={} errors={}",
                     pair.request_index,
                     summary.forward_accepted,
@@ -1967,7 +1967,7 @@ namespace lfs::sfm::cuda {
             sizeof(FeatureMatch),
             "compacted match output");
         if (compacted_match_bytes > result.temporary_workspace_bytes) {
-            throw std::logic_error(std::format(
+            throw std::logic_error(fmt::format(
                 "Compacted match workspace {} exceeds planned bound {}",
                 compacted_match_bytes,
                 result.temporary_workspace_bytes));
@@ -2036,7 +2036,7 @@ namespace lfs::sfm::cuda {
             result.compaction_gpu_milliseconds +=
                 impl_->ev_stop.elapsed_since(impl_->ev_start);
             if (boundary_errors != 0) {
-                throw std::runtime_error(std::format(
+                throw std::runtime_error(fmt::format(
                     "GPU match packing reported {} boundary errors",
                     boundary_errors));
             }
@@ -2049,7 +2049,7 @@ namespace lfs::sfm::cuda {
                 if (plan.output_offset > compacted_matches.size() ||
                     plan.output_count >
                         compacted_matches.size() - plan.output_offset) {
-                    throw std::logic_error(std::format(
+                    throw std::logic_error(fmt::format(
                         "Compacted match slice is outside the downloaded output for request {}",
                         pair.request_index));
                 }
@@ -2065,7 +2065,7 @@ namespace lfs::sfm::cuda {
                     if (match.index1 >= pair.rows || match.index2 >= pair.cols ||
                         (index != 0 &&
                          pair_result.matches[index - 1].index1 >= match.index1)) {
-                        throw std::logic_error(std::format(
+                        throw std::logic_error(fmt::format(
                             "Deterministic compacted match invariant failed for request {} at output {}",
                             pair.request_index,
                             index));

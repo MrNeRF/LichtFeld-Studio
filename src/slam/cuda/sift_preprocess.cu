@@ -7,9 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <format>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace lfs::sfm::cuda {
@@ -21,7 +21,7 @@ namespace lfs::sfm::cuda {
 
         void check_launch(const cudaError_t error, const char* context) {
             if (error != cudaSuccess) {
-                throw std::runtime_error(std::format("{}: {}", context, cudaGetErrorString(error)));
+                throw std::runtime_error(std::string(context) + ": " + cudaGetErrorString(error));
             }
         }
 
@@ -90,27 +90,24 @@ namespace lfs::sfm::cuda {
             if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA ||
                 tensor.dtype() != lfs::core::DataType::Float32 || tensor.ndim() != 2 ||
                 !tensor.is_contiguous()) {
-                throw std::invalid_argument(std::format(
-                    "{} must be a contiguous CUDA float32 matrix", label));
+                throw std::invalid_argument(std::string(label) + " must be a contiguous CUDA float32 matrix");
             }
             const std::size_t height = tensor.shape()[0];
             const std::size_t width = tensor.shape()[1];
             if (height == 0 || width == 0 || height > std::numeric_limits<int>::max() ||
                 width > std::numeric_limits<int>::max()) {
-                throw std::invalid_argument(std::format(
-                    "{} dimensions must be positive signed-int values", label));
+                throw std::invalid_argument(std::string(label) + " dimensions must be positive signed-int values");
             }
             if (height > std::numeric_limits<std::size_t>::max() / width) {
-                throw std::overflow_error(std::format("{} element-count overflow", label));
+                throw std::overflow_error(std::string(label) + " element-count overflow");
             }
             const std::size_t elements = height * width;
             if (elements > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
-                throw std::overflow_error(std::format("{} byte-count overflow", label));
+                throw std::overflow_error(std::string(label) + " byte-count overflow");
             }
             if (tensor.numel() != elements || tensor.bytes() != elements * sizeof(float) ||
                 tensor.data_ptr() == nullptr) {
-                throw std::invalid_argument(std::format(
-                    "{} storage does not match its declared shape", label));
+                throw std::invalid_argument(std::string(label) + " storage does not match its declared shape");
             }
             return {
                 static_cast<int>(height),
@@ -124,24 +121,21 @@ namespace lfs::sfm::cuda {
             if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA ||
                 tensor.dtype() != lfs::core::DataType::UInt8 || tensor.ndim() != 2 ||
                 !tensor.is_contiguous()) {
-                throw std::invalid_argument(std::format(
-                    "{} must be a contiguous CUDA uint8 matrix", label));
+                throw std::invalid_argument(std::string(label) + " must be a contiguous CUDA uint8 matrix");
             }
             const std::size_t height = tensor.shape()[0];
             const std::size_t width = tensor.shape()[1];
             if (height == 0 || width == 0 || height > std::numeric_limits<int>::max() ||
                 width > std::numeric_limits<int>::max()) {
-                throw std::invalid_argument(std::format(
-                    "{} dimensions must be positive signed-int values", label));
+                throw std::invalid_argument(std::string(label) + " dimensions must be positive signed-int values");
             }
             if (height > std::numeric_limits<std::size_t>::max() / width) {
-                throw std::overflow_error(std::format("{} element-count overflow", label));
+                throw std::overflow_error(std::string(label) + " element-count overflow");
             }
             const std::size_t elements = height * width;
             if (tensor.numel() != elements || tensor.bytes() != elements ||
                 tensor.data_ptr() == nullptr) {
-                throw std::invalid_argument(std::format(
-                    "{} storage does not match its declared shape", label));
+                throw std::invalid_argument(std::string(label) + " storage does not match its declared shape");
             }
             return {
                 static_cast<int>(height),
@@ -738,7 +732,7 @@ namespace lfs::sfm::cuda {
         atlas.set_stream(stream);
         if (const cudaError_t error = cudaMemsetAsync(atlas.data_ptr(), 0, atlas.bytes(), stream);
             error != cudaSuccess) {
-            throw std::runtime_error(std::format("Clear SIFT atlas: {}", cudaGetErrorString(error)));
+            throw std::runtime_error(std::string("Clear SIFT atlas: ") + cudaGetErrorString(error));
         }
     }
 

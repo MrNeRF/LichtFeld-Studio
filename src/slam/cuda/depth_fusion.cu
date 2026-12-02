@@ -2727,7 +2727,7 @@ namespace lfs::slam {
                     original = std::move(candidate);
             }
         } restore_cache{candidate.contribution_cache_, contribution_cache_};
-        if (candidate.contribution_cache_ && !candidate.contribution_cache_.unique())
+        if (candidate.contribution_cache_ && candidate.contribution_cache_.use_count() != 1)
             candidate.contribution_cache_ = std::make_shared<DepthFusionContributionCache>(*candidate.contribution_cache_);
         if (candidate.contribution_cache_)
             candidate.contribution_cache_->retain_current(views);
