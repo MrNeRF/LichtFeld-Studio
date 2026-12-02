@@ -8659,6 +8659,14 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         timestamps["cameras"]["cam1"]["timestamp_ns"][1] = origin + 40000002;
         EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
         timestamps["cameras"]["cam1"]["timestamp_ns"] = timestamps["cameras"]["cam0"]["timestamp_ns"];
+        const auto synchronized = timestamps;
+        for (const auto* camera : {"cam0", "cam1"})
+            timestamps["cameras"][camera]["timestamp_ns"] = {origin + (1LL << 54), origin + (1LL << 54) + 1};
+        const auto imprecise = lfs::training::parse_synchronized_colmap_capture(timestamps, root);
+        ASSERT_FALSE(imprecise);
+        EXPECT_NE(imprecise.error().user_message().find("cannot be distinguished"), std::string_view::npos);
+
+        timestamps = synchronized;
         timestamps["cameras"]["../camera"] = timestamps["cameras"]["cam0"];
         EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
     }
@@ -8810,9 +8818,20 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             EXPECT_EQ(frame.capture.cameras.front()->camera_id(), 11);
         }
 
+        VisualizerImpl viewer(projectOptions());
+        auto* const manager = viewer.getSceneManager();
+        ASSERT_NE(manager, nullptr);
+        auto direct_params = params;
+        direct_params.temporal_training = false;
+        auto loaded = manager->loadDataset(timing, direct_params);
+        ASSERT_TRUE(loaded) << loaded.error();
+        ASSERT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
         const auto second_camera = root / "images" / "cam1";
         std::filesystem::rename(second_camera / "000011.png", second_camera / "000013.png");
         EXPECT_FALSE(lfs::training::loadTemporalDatasetPreview(params));
+        EXPECT_FALSE(manager->loadDataset(timing, direct_params));
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
     }
 
     TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {

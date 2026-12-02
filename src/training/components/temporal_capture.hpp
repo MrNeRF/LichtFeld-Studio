@@ -153,16 +153,19 @@ namespace lfs::training {
             std::vector<TemporalCaptureFrame> frames;
             capture->frame_count = reference->size();
             frames.reserve(capture->frame_count);
-            double previous = -1;
+            std::int64_t previous = -1;
             for (const auto& sample : *reference) {
                 const auto time = nanoseconds(sample);
                 if (time < origin)
                     return invalid("COLMAP timestamp must be an integer at or after the time origin");
-                const double seconds = static_cast<double>(time - origin) / 1e9;
-                if (seconds <= previous)
+                if (time <= previous)
                     return invalid("Synchronized COLMAP timestamps must be strictly increasing");
+                const double seconds = static_cast<double>(time - origin) / 1e9;
+                if (!frames.empty() && seconds <= frames.back().seconds)
+                    return invalid(std::format("COLMAP timestamps {} and {} ns cannot be distinguished relative to origin {} ns",
+                                               previous, time, origin));
                 frames.push_back({static_cast<std::int64_t>(frames.size()), seconds, root, capture});
-                previous = seconds;
+                previous = time;
             }
             return frames;
         } catch (const nlohmann::json::exception& e) {
@@ -178,7 +181,7 @@ namespace lfs::training {
         auto manifest = core::param::read_config_json(manifest_path);
         if (!manifest)
             return std::move(manifest).error();
-        if (manifest_path.filename() == COLMAP_CAPTURE_TIMESTAMPS && !manifest->contains("frames"))
+        if (manifest_path.filename() == COLMAP_CAPTURE_TIMESTAMPS)
             return parse_synchronized_colmap_capture(*manifest, dataset_base);
         auto frames = parse_temporal_capture(*manifest, dataset_base);
         if (!frames)

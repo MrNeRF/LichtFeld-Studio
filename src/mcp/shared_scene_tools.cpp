@@ -96,11 +96,11 @@ namespace lfs::mcp {
         registry.register_tool(
             McpTool{
                 .name = "scene.load_dataset",
-                .description = "Load a COLMAP dataset for training/viewing",
+                .description = "Load a COLMAP dataset or a synchronized COLMAP timestamp file for training/viewing",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"path", json{{"type", "string"}, {"description", "Path to COLMAP dataset directory"}}},
+                        {"path", json{{"type", "string"}, {"description", "Path to a COLMAP dataset directory or its frame_timestamps.json for synchronized import"}}},
                         {"images_folder", json{{"type", "string"}, {"description", "Images subfolder (default: images)"}}},
                         {"output_path", json{{"type", "string"}, {"description", "Optional output directory for project saves and exports (default: <dataset>/output)"}}},
                         {"min_track_length", json{{"type", "integer"}, {"minimum", 0}, {"description", "Minimum COLMAP track length for sparse point import; 0 disables filtering"}}},

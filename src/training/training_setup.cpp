@@ -1138,13 +1138,16 @@ namespace lfs::training {
                                                camera, number, reference_numbers[index]));
                 }
                 if (active != frames.end() && static_cast<std::size_t>(active->frame) == index) {
-                    observations.push_back({camera, core::path_to_utf8(directory / filename), active->seconds});
+                    const auto relative_image = (directory / filename).generic_u8string();
+                    observations.push_back({camera, {relative_image.begin(), relative_image.end()}, active->seconds});
                     if (first_camera)
                         seed_stems.push_back(filename.stem());
                     ++active;
                 }
                 ++index;
             }
+            if (active != frames.end())
+                return invalid(std::format("COLMAP camera '{}' could not resolve capture index {}", camera, active->frame));
         }
 
         std::vector<std::pair<std::size_t, std::filesystem::path>> timed_seeds;
@@ -1167,7 +1170,9 @@ namespace lfs::training {
         if (!loaded)
             return std::unexpected(lfs::io::to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT()));
         auto* capture_scene = std::get_if<lfs::io::LoadedScene>(&loaded->data);
-        if (!capture_scene || loaded->georeference || capture_scene->cameras.size() != observations.size())
+        if (loaded->georeference)
+            return invalid("Synchronized COLMAP requires a local coordinate system shared by cameras and timed seeds");
+        if (!capture_scene || capture_scene->cameras.size() != observations.size())
             return invalid("COLMAP calibration did not resolve every synchronized observation");
         for (const auto& warning : loaded->warnings)
             LOG_WARN("Synchronized COLMAP: {}", warning);
