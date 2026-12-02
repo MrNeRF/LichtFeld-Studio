@@ -49,6 +49,14 @@ namespace lfs::core {
         std::vector<TemporalPlaybackClip> clips;
         std::vector<TemporalPlaybackGroup> groups;
 
+        [[nodiscard]] bool requires_clip_playback() const noexcept {
+            return opacity_cutoff != 0 ||
+                   std::ranges::any_of(clips, [&](const auto& clip) {
+                       return clip.active_start != 0 || clip.active_end != frames ||
+                              clip.fade_in != 0 || clip.fade_out != 0;
+                   });
+        }
+
         [[nodiscard]] bool valid(size_t rows, double first, double last) const noexcept {
             if (!std::isfinite(fps) || fps <= 0 || frames < 2 || frames > INT32_MAX ||
                 !std::isfinite(opacity_cutoff) || opacity_cutoff < 0 || opacity_cutoff >= 1 ||

@@ -73,6 +73,18 @@ The PLY import accepts binary Gaussian splats. A temporal PLY requires the compl
 schema and the capture time range. PLY-to-project conversion records the source locator and fingerprint, so it rejects `--no-provenance`. A project created from a PLY contains the asset alone.
 Converting a `.licht` project to temporal PLY preserves motion when the project has one visible temporal splat with no LOD hierarchy, noise infill, or active crop. Supported project transforms are applied to the motion; transforms that cannot preserve it are rejected. The embedded temporal asset requires a reader with the temporal SPLT capability. Static splat formats do not preserve temporal motion.
 
+### Convert Open4DGS runtime files
+
+Use the `.trigsbin` extension for Open4DGS runtime files. A TRiGS file carries its own frame rate and clip schedule. LichtFeld preserves those when saving the asset as a playback project.
+
+```sh
+LichtFeld-Studio convert animation.trigsbin playback.licht
+LichtFeld-Studio convert playback.licht animation.trigsbin
+LichtFeld-Studio convert motion.ply animation.trigsbin --output-fps 12
+```
+
+For temporal PLY input, choose a frame rate that places both endpoints of the capture interval on the output cadence. To turn a clip schedule with fades or opacity remapping into PLY files, use `--sequence-fps`.
+
 ### Sample a temporal model as numbered PLY files
 
 `LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.

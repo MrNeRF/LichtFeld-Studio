@@ -959,6 +959,13 @@ namespace lfs::vis::gui {
         return result;
     }
 
+    std::filesystem::path SaveTrigsbinFileDialog(const std::string& defaultName) {
+        std::filesystem::path result;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("TRiGS", ".trigsbin"),
+                                      {}, defaultName, ".trigsbin"), result);
+        return result;
+    }
+
     std::filesystem::path SaveGlbFileDialog(const std::string& defaultName,
                                             const std::filesystem::path& defaultPath) {
         std::filesystem::path result;

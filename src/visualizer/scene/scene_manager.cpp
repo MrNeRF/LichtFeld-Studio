@@ -4043,10 +4043,17 @@ namespace lfs::vis {
             if (node && node->type == core::NodeType::SPLAT && node->model) {
                 if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
                     return true;
+                if (format == core::ExportFormat::PLY && node->model->playback_timeline &&
+                    node->model->playback_timeline->requires_clip_playback())
+                    return true;
                 ++count;
                 temporal |= node->model->has_temporal_motion();
+                if (format == core::ExportFormat::TRIGSBIN && !node->model->playback_timeline)
+                    return true;
             }
         }
+        if (format == core::ExportFormat::TRIGSBIN)
+            return !temporal || count != 1;
         return temporal && (format != core::ExportFormat::PLY || count != 1);
     }
 

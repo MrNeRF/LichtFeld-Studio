@@ -170,6 +170,9 @@ namespace lfs::io {
                 migrated.refresh_deleted_count();
             }
             auto lod_tree = std::move(model.lod_tree);
+            migrated.temporal_rows = std::move(model.temporal_rows);
+            migrated.temporal_time_range = model.temporal_time_range;
+            migrated.playback_timeline = std::move(model.playback_timeline);
             model = std::move(migrated);
             model.lod_tree = std::move(lod_tree);
             model.set_tensor_allocator(allocator);

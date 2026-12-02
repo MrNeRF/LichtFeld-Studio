@@ -1084,6 +1084,7 @@
     "format.ssog": "SSOG (transmisión de PlayCanvas)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
     "format.usdz_nurec": "USDZ (NuRec)",
@@ -1848,6 +1849,7 @@
     "import_splat_action": "Importar splat...",
     "new_project_action": "Nuevo proyecto...",
     "format_description": {
+      "trigsbin": "Splats animados en tiempo continuo",
       "ply": "Edición e intercambio",
       "sog": "Formato SuperSplat comprimido",
       "ssog": "Niveles de detalle en streaming",
