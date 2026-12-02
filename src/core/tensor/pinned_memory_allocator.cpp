@@ -543,6 +543,15 @@ namespace lfs::core {
         return it != allocated_blocks_.end() && it->second.backend == Backend::CudaHost;
     }
 
+    size_t PinnedMemoryAllocator::allocation_charged_bytes(const void* ptr) const {
+        if (!ptr) {
+            return 0;
+        }
+        std::lock_guard lock(mutex_);
+        const auto it = allocated_blocks_.find(const_cast<void*>(ptr));
+        return it == allocated_blocks_.end() ? 0 : it->second.size;
+    }
+
     void PinnedMemoryAllocator::release_stream(const cudaStream_t stream) {
         if (!stream) {
             return;

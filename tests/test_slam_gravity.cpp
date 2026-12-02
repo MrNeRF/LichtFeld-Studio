@@ -1,0 +1,176 @@
+#include <gtest/gtest.h>
+#include <limits>
+#include <random>
+#include <slam/gravity_alignment.hpp>
+using namespace lfs::slam;
+TEST(Gravity, MedianNormalizesAndRejectsNonfinite) {
+    const auto g = estimateGravity({{0, 2, 0}, {0, 3, 0}, {1, 0, 0}, {0, 0, 0}, {NAN, 0, 0}});
+    ASSERT_TRUE(g.available);
+    EXPECT_EQ(g.samples, 3);
+    EXPECT_DOUBLE_EQ(g.down_map.y, 1);
+    EXPECT_DOUBLE_EQ(g.down_map.x, 0);
+}
+TEST(Gravity, EvenMedianUsesBothMiddleSamples) {
+    const auto g = estimateGravity({{1, 0, 0}, {0, 1, 0}});
+    EXPECT_NEAR(g.down_map.x, std::sqrt(.5), 8 * std::numeric_limits<double>::epsilon());
+    EXPECT_DOUBLE_EQ(g.down_map.x, g.down_map.y);
+    EXPECT_NEAR(g.median_degrees, 45, 64 * std::numeric_limits<double>::epsilon());
+}
+TEST(Gravity, ShortestArcAndProperRotation) {
+    for (const auto d : {glm::dvec3(0, 1, 0), glm::dvec3(0, -1, 0), glm::dvec3(.01, -.17, .98), glm::dvec3(1e-14, -1, 0)}) {
+        const auto r = gravityShortestArc(d);
+        const double eps = 16 * std::numeric_limits<double>::epsilon();
+        EXPECT_NEAR(glm::length(r * glm::normalize(d) - glm::dvec3(0, 1, 0)), 0, eps);
+        EXPECT_NEAR(glm::determinant(r), 1, eps);
+        const auto q = glm::quat_cast(r);
+        EXPECT_NEAR(2 * std::atan2(glm::length(glm::dvec3(q.x, q.y, q.z)), std::abs(q.w)),
+                    std::atan2(glm::length(glm::cross(glm::normalize(d), glm::dvec3(0, 1, 0))), glm::normalize(d).y), eps);
+    }
+}
+TEST(Gravity, NoSourceIsIdentity) {
+    for (const auto g : {estimateGravity({}), estimateGravity({{0, 1, 0}, {0, -1, 0}})}) {
+        EXPECT_FALSE(g.available);
+        EXPECT_EQ(g.rotation, glm::dmat3(1));
+        EXPECT_FALSE(g.status.empty());
+    }
+}
+TEST(Gravity, CorrectedGaugeIsRecomputed) {
+    const glm::dvec3 d(.01, .99, .1);
+    const auto a = estimateGravity({d, d, d});
+    const auto correction = glm::mat3_cast(glm::angleAxis(.7, glm::normalize(glm::dvec3(1, 2, 3))));
+    const auto b = estimateGravity({correction * d, correction * d, correction * d});
+    EXPECT_NEAR(glm::length(b.down_map - correction * a.down_map), 0, 16 * std::numeric_limits<double>::epsilon());
+    EXPECT_NEAR(glm::length(b.rotation * b.down_map - glm::dvec3(0, 1, 0)), 0, 16 * std::numeric_limits<double>::epsilon());
+}
+
+#include "motion.hpp"
+#include <bit>
+namespace {
+    std::string varint(uint64_t v) {
+        std::string s;
+        do {
+            s += char((v & 127) | (v > 127 ? 128 : 0));
+            v >>= 7;
+        } while (v);
+        return s;
+    }
+    std::string bytes(unsigned n, const std::string& v) { return varint((n << 3) | 2) + varint(v.size()) + v; }
+    std::string real(unsigned n, float v) {
+        auto bits = std::bit_cast<uint32_t>(v);
+        std::string s = varint((n << 3) | 5);
+        for (int i = 0; i < 4; ++i)
+            s += char(bits >> (8 * i));
+        return s;
+    }
+    std::string packet(const std::string& q9) {
+        return bytes(1, bytes(1, bytes(1, "dvtm_ac203.proto") + bytes(10, "DJI OsmoAction4")) + bytes(11, real(1, 120))) +
+               bytes(2, bytes(3, real(3, 120))) +
+               bytes(3, bytes(1, varint(2 << 3) + varint(1000000)) + bytes(2, bytes(9, q9)));
+    }
+} // namespace
+TEST(Gravity, Q9WithoutHighrateAttitudeAndImplicitZeroComponents) {
+    Motion m;
+    m.ingest(packet(real(1, 1))); // Protobuf omits zero quaternion components.
+    const auto down = m.downOptical(0);
+    ASSERT_TRUE(down);
+    EXPECT_EQ(*down, glm::dvec3(0, 1, 0));
+    EXPECT_FALSE(m.orientation(0));
+}
+TEST(Gravity, MalformedOptionalQ9DoesNotBlockTracking) {
+    Motion m;
+    EXPECT_NO_THROW(m.ingest(packet(std::string(1, char(255)))));
+    EXPECT_FALSE(m.downOptical(0));
+}
+
+TEST(Gravity, ControlOnlyChangesOutputRotation) {
+    const auto estimate = estimateGravity({{0, 0, 1}, {0, 0, 2}});
+    ASSERT_TRUE(estimate.available);
+    EXPECT_EQ(estimate.source, GravitySource::Imu);
+    EXPECT_EQ(gravityOutputRotation(estimate, false), glm::dmat3(1));
+    EXPECT_EQ(gravityOutputRotation(estimate, true), estimate.rotation);
+    EXPECT_EQ(estimate.down_map, glm::dvec3(0, 0, 1));
+    EXPECT_EQ(estimate.samples, 2);
+}
+
+TEST(Gravity, VisualNormalsRecoverTiltedSceneToSubDegree) {
+    // Ground-truth scene is tilted by 35 deg roll and 12 deg pitch relative to raw SLAM frame.
+    const glm::dmat3 R_tilt =
+        glm::mat3_cast(glm::angleAxis(12.0 * std::numbers::pi / 180.0, glm::dvec3(1, 0, 0))) *
+        glm::mat3_cast(glm::angleAxis(35.0 * std::numbers::pi / 180.0, glm::dvec3(0, 0, 1)));
+    const glm::dvec3 true_down = glm::normalize(R_tilt * glm::dvec3(0.0, 1.0, 0.0));
+    const glm::dvec3 wall_x = glm::normalize(R_tilt * glm::dvec3(1.0, 0.0, 0.0));
+    const glm::dvec3 wall_z = glm::normalize(R_tilt * glm::dvec3(0.0, 0.0, 1.0));
+
+    std::mt19937 rng(4242);
+    std::normal_distribution<double> small_noise(0.0, 0.025);
+    std::uniform_real_distribution<double> u_dir(-1.0, 1.0);
+
+    std::vector<float> normals;
+    normals.reserve(4000 * 3);
+    auto push_n = [&](const glm::dvec3& n) {
+        const auto u = glm::normalize(n);
+        normals.push_back(float(u.x));
+        normals.push_back(float(u.y));
+        normals.push_back(float(u.z));
+    };
+    // 1400 floor/ceiling normals parallel to +-true_down.
+    for (int i = 0; i < 1400; ++i) {
+        const double sign = (i % 3 == 0) ? 1.0 : -1.0;
+        push_n(sign * true_down + glm::dvec3(small_noise(rng), small_noise(rng), small_noise(rng)));
+    }
+    // 1600 vertical wall normals orthogonal to true_down.
+    for (int i = 0; i < 1600; ++i) {
+        const glm::dvec3 base = (i % 2 == 0) ? wall_x : wall_z;
+        const double sign = ((i / 2) % 2 == 0) ? 1.0 : -1.0;
+        push_n(sign * base + glm::dvec3(small_noise(rng), small_noise(rng), small_noise(rng)));
+    }
+    // 1000 arbitrary clutter normals.
+    for (int i = 0; i < 1000; ++i) {
+        glm::dvec3 v(u_dir(rng), u_dir(rng), u_dir(rng));
+        if (glm::length(v) > 0.1)
+            push_n(v);
+    }
+
+    // Tilted camera trajectory walking in a loop with an extra 25 deg camera roll offset.
+    const glm::dmat3 R_cam_roll =
+        glm::mat3_cast(glm::angleAxis(25.0 * std::numbers::pi / 180.0, glm::dvec3(0, 0, 1)));
+    std::vector<glm::dvec3> centers, downs;
+    for (int i = 0; i < 40; ++i) {
+        const double ang = 2.0 * std::numbers::pi * double(i) / 40.0;
+        const glm::dvec3 local_c(5.0 * std::cos(ang), 0.15 * std::sin(2.0 * ang), 5.0 * std::sin(ang));
+        const glm::dmat3 R_yaw = glm::mat3_cast(glm::angleAxis(ang, glm::dvec3(0, 1, 0)));
+        centers.push_back(R_tilt * local_c);
+        downs.push_back(R_tilt * R_yaw * R_cam_roll * glm::dvec3(0.0, 1.0, 0.0));
+    }
+
+    const auto visual = estimateVisualGravity(centers, downs, normals.data(), normals.size() / 3);
+    ASSERT_TRUE(visual.available);
+    EXPECT_EQ(visual.source, GravitySource::VisualNormals);
+    const double err_deg = std::acos(std::clamp(glm::dot(visual.down_map, true_down), -1.0, 1.0)) *
+                           180.0 / std::numbers::pi;
+    EXPECT_LT(err_deg, 0.5);
+    const glm::dvec3 leveled_down = visual.rotation * true_down;
+    const double leveled_err_deg = std::acos(std::clamp(leveled_down.y, -1.0, 1.0)) * 180.0 / std::numbers::pi;
+    EXPECT_LT(leveled_err_deg, 0.5);
+}
+
+TEST(Gravity, VisualTrajectoryFallbackRecoversPlanarLoopWithoutNormals) {
+    const glm::dmat3 R_tilt =
+        glm::mat3_cast(glm::angleAxis(-18.0 * std::numbers::pi / 180.0, glm::dvec3(1, 0, 0))) *
+        glm::mat3_cast(glm::angleAxis(28.0 * std::numbers::pi / 180.0, glm::dvec3(0, 0, 1)));
+    const glm::dvec3 true_down = glm::normalize(R_tilt * glm::dvec3(0.0, 1.0, 0.0));
+
+    std::vector<glm::dvec3> centers, downs;
+    for (int i = 0; i < 50; ++i) {
+        const double ang = 2.0 * std::numbers::pi * double(i) / 50.0;
+        centers.push_back(R_tilt * glm::dvec3(6.0 * std::cos(ang), 0.02 * std::sin(3.0 * ang), 4.0 * std::sin(ang)));
+        downs.push_back(R_tilt * glm::dvec3(0.2, 0.98, 0.0));
+    }
+
+    const auto visual = estimateVisualGravity(centers, downs);
+    ASSERT_TRUE(visual.available);
+    EXPECT_EQ(visual.source, GravitySource::VisualTrajectory);
+    const double err_deg = std::acos(std::clamp(glm::dot(visual.down_map, true_down), -1.0, 1.0)) *
+                           180.0 / std::numbers::pi;
+    EXPECT_LT(err_deg, 1.0);
+}

@@ -56,6 +56,7 @@ namespace lfs::python {
         std::thread::id g_graphics_thread_id{};
         std::mutex g_graphics_callbacks_mutex;
         std::vector<std::function<void()>> g_graphics_callbacks;
+        std::vector<std::weak_ptr<ViewportPresentationReceipt>> g_viewport_presentations;
 
         // Sequencer callbacks
         IsSequencerVisibleCallback g_is_sequencer_visible_cb = nullptr;
@@ -228,6 +229,34 @@ namespace lfs::python {
     }
 
     const PyContext& context() { return g_frame_context; }
+
+    std::shared_ptr<ViewportPresentationReceipt> request_viewport_presentation() {
+        std::erase_if(g_viewport_presentations, [](const auto& weak) {
+            const auto receipt = weak.lock();
+            return !receipt || !receipt->pending;
+        });
+        auto receipt = std::make_shared<ViewportPresentationReceipt>();
+        g_viewport_presentations.emplace_back(receipt);
+        return receipt;
+    }
+
+    std::vector<std::shared_ptr<ViewportPresentationReceipt>> capture_viewport_presentations() {
+        std::vector<std::shared_ptr<ViewportPresentationReceipt>> result;
+        for (const auto& weak : g_viewport_presentations) {
+            if (auto receipt = weak.lock(); receipt && receipt->pending)
+                result.push_back(std::move(receipt));
+        }
+        return result;
+    }
+
+    void complete_viewport_presentations(
+        const std::vector<std::shared_ptr<ViewportPresentationReceipt>>& receipts) {
+        const auto now = steady_now_ns();
+        for (const auto& receipt : receipts) {
+            receipt->presented_ns.store(static_cast<uint64_t>(now), std::memory_order_release);
+            receipt->pending = false;
+        }
+    }
 
     // Redraw request mechanism
     void request_redraw() {

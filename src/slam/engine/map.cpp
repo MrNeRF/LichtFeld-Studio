@@ -1,0 +1,471 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "engine/map.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace lfs::slam::engine {
+
+    void SpatialGrid::build(const std::vector<Observation>& obs, const unsigned sensor,
+                            const int img_w, const int img_h) {
+        width = std::max(1, img_w);
+        height = std::max(1, img_h);
+        inv_cell_w = double(kCols) / double(width);
+        inv_cell_h = double(kRows) / double(height);
+        offsets.fill(0);
+
+        std::array<uint32_t, kCells> counts{};
+        counts.fill(0);
+        size_t total = 0;
+        for (size_t i = 0; i < obs.size(); ++i) {
+            if (obs[i].sensor != sensor)
+                continue;
+            const int cx = std::clamp(int(std::floor(obs[i].pixel.x() * inv_cell_w)), 0, kCols - 1);
+            const int cy = std::clamp(int(std::floor(obs[i].pixel.y() * inv_cell_h)), 0, kRows - 1);
+            ++counts[cy * kCols + cx];
+            ++total;
+        }
+        uint32_t sum = 0;
+        for (int c = 0; c < kCells; ++c) {
+            offsets[c] = sum;
+            sum += counts[c];
+        }
+        offsets[kCells] = sum;
+        indices.resize(total);
+        auto cursor = offsets;
+        for (size_t i = 0; i < obs.size(); ++i) {
+            if (obs[i].sensor != sensor)
+                continue;
+            const int cx = std::clamp(int(std::floor(obs[i].pixel.x() * inv_cell_w)), 0, kCols - 1);
+            const int cy = std::clamp(int(std::floor(obs[i].pixel.y() * inv_cell_h)), 0, kRows - 1);
+            indices[cursor[cy * kCols + cx]++] = static_cast<uint32_t>(i);
+        }
+    }
+
+    std::vector<uint32_t> Keyframe::topCovisibles(const size_t max_count) const {
+        std::vector<uint32_t> out;
+        const size_t n = std::min(max_count, ordered_covisibles.size());
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+            out.push_back(ordered_covisibles[i].first);
+        return out;
+    }
+
+    void SlamMap::clear() {
+        keyframes.clear();
+        landmarks.clear();
+        keyframe_order.clear();
+        trajectory.clear();
+        provenance.clear();
+        landmark_replacements.clear();
+        landmark_erasures.clear();
+        place_db.clear();
+        dirty_landmarks.clear();
+        removed_landmarks.clear();
+        dirty_keyframes.clear();
+        removed_keyframes.clear();
+        next_kf_id = 1;
+        next_lm_id = 1;
+        next_prov_id = 1;
+        ++geometry_version;
+        warp_epoch = 0;
+        publication_reset = true;
+    }
+
+    std::shared_ptr<Keyframe> SlamMap::getKeyframe(const uint32_t id) const {
+        const auto it = keyframes.find(id);
+        return (it != keyframes.end() && it->second && !it->second->erased) ? it->second : nullptr;
+    }
+
+    std::shared_ptr<Landmark> SlamMap::getLandmark(const uint32_t id) const {
+        const auto it = landmarks.find(id);
+        return (it != landmarks.end() && it->second && !it->second->erased) ? it->second : nullptr;
+    }
+
+    std::shared_ptr<Keyframe> SlamMap::addKeyframe(std::shared_ptr<Keyframe> kf) {
+        if (!kf)
+            return nullptr;
+        kf->id = next_kf_id++;
+        keyframes[kf->id] = kf;
+        keyframe_order.push_back(kf->id);
+        place_db.add(kf->id, kf->place_sig);
+        dirty_keyframes.insert(kf->id);
+        return kf;
+    }
+
+    std::shared_ptr<Landmark> SlamMap::createLandmark(
+        const Eigen::Vector3d& pos,
+        const uint32_t creator_kf_id,
+        const std::array<float, 3>& color) {
+        auto lm = std::make_shared<Landmark>();
+        lm->id = next_lm_id++;
+        lm->position = pos;
+        lm->created_kf_id = creator_kf_id;
+        lm->color = color;
+        landmarks[lm->id] = lm;
+        dirty_landmarks.insert(lm->id);
+        return lm;
+    }
+
+    void SlamMap::addObservation(const uint32_t kf_id, const uint32_t obs_idx, const uint32_t lm_id) {
+        auto kf = getKeyframe(kf_id);
+        auto lm = getLandmark(lm_id);
+        if (!kf || !lm || obs_idx >= kf->landmark_ids.size())
+            return;
+        if (kf->landmark_ids[obs_idx] == lm_id)
+            return;
+        if (kf->landmark_ids[obs_idx] != 0)
+            removeObservation(kf_id, obs_idx);
+        kf->landmark_ids[obs_idx] = lm_id;
+        ++kf->landmark_revision;
+        for (const auto& [okf, oidx] : lm->observations) {
+            if (okf == kf_id && oidx == obs_idx)
+                return;
+        }
+        lm->observations.emplace_back(kf_id, obs_idx);
+        dirty_landmarks.insert(lm_id);
+        dirty_keyframes.insert(kf_id);
+    }
+
+    void SlamMap::removeObservation(const uint32_t kf_id, const uint32_t obs_idx) {
+        auto kf = getKeyframe(kf_id);
+        if (!kf || obs_idx >= kf->landmark_ids.size())
+            return;
+        const uint32_t lm_id = kf->landmark_ids[obs_idx];
+        if (lm_id == 0)
+            return;
+        kf->landmark_ids[obs_idx] = 0;
+        ++kf->landmark_revision;
+        dirty_keyframes.insert(kf_id);
+        auto lm = getLandmark(lm_id);
+        if (!lm)
+            return;
+        std::erase_if(lm->observations, [&](const auto& p) { return p.first == kf_id && p.second == obs_idx; });
+        dirty_landmarks.insert(lm_id);
+        if (lm->observations.size() < 2) {
+            // Keep 1-obs landmarks only if they are stereo-triangulated in their creator KF
+            bool has_stereo = false;
+            if (lm->observations.size() == 1) {
+                const auto okf = getKeyframe(lm->observations[0].first);
+                if (okf && lm->observations[0].second < okf->observations.size() &&
+                    okf->observations[lm->observations[0].second].stereo_partner >= 0) {
+                    has_stereo = true;
+                }
+            }
+            if (!has_stereo)
+                eraseLandmark(lm_id, 1);
+        }
+    }
+
+    void SlamMap::eraseLandmark(const uint32_t lm_id, const uint8_t reason) {
+        auto it = landmarks.find(lm_id);
+        if (it == landmarks.end() || !it->second)
+            return;
+        auto lm = it->second;
+        lm->erased = true;
+        const auto obs_copy = std::move(lm->observations);
+        lm->observations.clear();
+        for (const auto& [kf_id, obs_idx] : obs_copy) {
+            auto kf_it = keyframes.find(kf_id);
+            if (kf_it != keyframes.end() && kf_it->second && obs_idx < kf_it->second->landmark_ids.size()) {
+                if (kf_it->second->landmark_ids[obs_idx] == lm_id) {
+                    kf_it->second->landmark_ids[obs_idx] = 0;
+                    ++kf_it->second->landmark_revision;
+                    dirty_keyframes.insert(kf_id);
+                }
+            }
+        }
+        landmarks.erase(it);
+        dirty_landmarks.erase(lm_id);
+        removed_landmarks.insert(lm_id);
+        landmark_erasures[lm_id] = reason;
+    }
+
+    void SlamMap::replaceLandmark(const uint32_t old_lm_id, const uint32_t new_lm_id) {
+        if (old_lm_id == new_lm_id)
+            return;
+        auto old_lm = getLandmark(old_lm_id);
+        auto new_lm = getLandmark(new_lm_id);
+        if (!old_lm || !new_lm)
+            return;
+        new_lm->visible_count += old_lm->visible_count;
+        new_lm->found_count += old_lm->found_count;
+        const auto obs_copy = old_lm->observations;
+        // Mark old as erased before reattaching so removeObservation doesn't recurse
+        old_lm->erased = true;
+        old_lm->observations.clear();
+        landmarks.erase(old_lm_id);
+        dirty_landmarks.erase(old_lm_id);
+        removed_landmarks.insert(old_lm_id);
+        landmark_replacements[old_lm_id] = new_lm_id;
+        landmark_erasures[old_lm_id] = 3; // merged
+
+        for (const auto& [kf_id, obs_idx] : obs_copy) {
+            auto kf = getKeyframe(kf_id);
+            if (!kf || obs_idx >= kf->landmark_ids.size())
+                continue;
+            // Check whether new_lm already observed in kf
+            bool already_in_kf = false;
+            for (const auto& [nkf, nidx] : new_lm->observations) {
+                if (nkf == kf_id) {
+                    already_in_kf = true;
+                    break;
+                }
+            }
+            if (already_in_kf) {
+                kf->landmark_ids[obs_idx] = 0;
+                ++kf->landmark_revision;
+                dirty_keyframes.insert(kf_id);
+            } else {
+                kf->landmark_ids[obs_idx] = new_lm_id;
+                ++kf->landmark_revision;
+                new_lm->observations.emplace_back(kf_id, obs_idx);
+                dirty_keyframes.insert(kf_id);
+            }
+        }
+        updateLandmarkGeometry(*new_lm);
+        dirty_landmarks.insert(new_lm_id);
+    }
+
+    void SlamMap::eraseKeyframe(const uint32_t kf_id) {
+        auto it = keyframes.find(kf_id);
+        if (it == keyframes.end() || !it->second || it->second->loop_anchor || kf_id <= 2)
+            return;
+        auto kf = it->second;
+
+        // Re-parent any tracked trajectory records referencing this keyframe so
+        // their resolved poses remain coherent after culling.
+        const uint32_t new_parent = (kf->spanning_parent != 0 && getKeyframe(kf->spanning_parent))
+                                        ? kf->spanning_parent
+                                        : (kf->ordered_covisibles.empty() ? 0 : kf->ordered_covisibles.front().first);
+        const auto parent_kf = new_parent ? getKeyframe(new_parent) : nullptr;
+        for (auto& rec : trajectory) {
+            if (rec.ref_kf_id == kf_id) {
+                const SE3 pose_cw = rec.rel_pose_from_ref * kf->pose_cw;
+                rec.cached_pose_cw = pose_cw;
+                if (parent_kf) {
+                    rec.ref_kf_id = parent_kf->id;
+                    rec.rel_pose_from_ref = pose_cw * parent_kf->pose_cw.inverse();
+                } else {
+                    rec.ref_kf_id = 0;
+                }
+            }
+        }
+
+        // Re-attach spanning tree children to parent.
+        if (parent_kf) {
+            parent_kf->spanning_children.erase(kf_id);
+            for (const uint32_t child_id : kf->spanning_children) {
+                if (auto child = getKeyframe(child_id)) {
+                    child->spanning_parent = parent_kf->id;
+                    parent_kf->spanning_children.insert(child_id);
+                }
+            }
+        }
+        // Detach all observations
+        for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
+            if (kf->landmark_ids[i] != 0)
+                removeObservation(kf_id, static_cast<uint32_t>(i));
+        }
+        // Detach covisibility edges from neighbors
+        for (const auto& [other_id, w] : kf->covisibility) {
+            if (auto other = getKeyframe(other_id)) {
+                other->covisibility.erase(kf_id);
+                std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
+                dirty_keyframes.insert(other_id);
+            }
+        }
+        kf->erased = true;
+        place_db.remove(kf_id);
+        keyframes.erase(it);
+        dirty_keyframes.erase(kf_id);
+        removed_keyframes.insert(kf_id);
+    }
+
+    void SlamMap::updateLandmarkGeometry(Landmark& lm) {
+        if (lm.erased || lm.observations.empty())
+            return;
+
+        // Gather descriptors and viewing directions.
+        std::vector<const uint8_t*> descs;
+        descs.reserve(lm.observations.size());
+        Eigen::Vector3d normal_sum = Eigen::Vector3d::Zero();
+        double min_d = std::numeric_limits<double>::infinity();
+        double max_d = 0.0;
+        size_t valid_views = 0;
+
+        for (const auto& [kf_id, obs_idx] : lm.observations) {
+            const auto kf = getKeyframe(kf_id);
+            if (!kf || obs_idx >= kf->observations.size())
+                continue;
+            const auto& obs = kf->observations[obs_idx];
+            const SE3 T_wc = kf->pose_cw.inverse();
+            const Eigen::Vector3d sensor_w = T_wc * obs.rig_origin;
+            const Eigen::Vector3d vec = lm.position - sensor_w;
+            const double dist = vec.norm();
+            if (dist > 1e-4 && std::isfinite(dist)) {
+                normal_sum += vec / dist;
+                const double scale_factor = std::max(0.5, double(obs.sigma_px));
+                min_d = std::min(min_d, dist / (scale_factor * 2.5));
+                max_d = std::max(max_d, dist * scale_factor * 2.5);
+                ++valid_views;
+            }
+            descs.push_back(kf->descRow(obs_idx));
+        }
+
+        if (valid_views > 0 && normal_sum.squaredNorm() > 1e-12) {
+            lm.mean_normal = normal_sum.normalized();
+            lm.min_dist = std::max(0.01, min_d);
+            lm.max_dist = std::max(lm.min_dist * 4.0, max_d);
+        }
+
+        if (descs.size() == 1) {
+            std::memcpy(lm.descriptor.data(), descs[0], kRootSiftDim);
+        } else if (descs.size() > 1) {
+            // Pick the medoid descriptor (highest median dot product with all other observations).
+            const size_t m = std::min<size_t>(descs.size(), 16);
+            size_t best_idx = 0;
+            int64_t best_score = std::numeric_limits<int64_t>::min();
+            for (size_t i = 0; i < m; ++i) {
+                int64_t sum = 0;
+                for (size_t j = 0; j < m; ++j) {
+                    if (i != j)
+                        sum += dotUint8x128(descs[i], descs[j]);
+                }
+                if (sum > best_score) {
+                    best_score = sum;
+                    best_idx = i;
+                }
+            }
+            std::memcpy(lm.descriptor.data(), descs[best_idx], kRootSiftDim);
+        }
+    }
+
+    void SlamMap::updateCovisibility(const uint32_t kf_id) {
+        auto kf = getKeyframe(kf_id);
+        if (!kf)
+            return;
+        std::unordered_map<uint32_t, uint32_t> counts;
+        for (const uint32_t lm_id : kf->landmark_ids) {
+            if (lm_id == 0)
+                continue;
+            const auto lm = getLandmark(lm_id);
+            if (!lm)
+                continue;
+            for (const auto& [other_id, oidx] : lm->observations) {
+                if (other_id != kf_id)
+                    ++counts[other_id];
+            }
+        }
+
+        // Remove stale symmetric edges from previous covisibility neighbors.
+        for (const auto& [old_other, w] : kf->covisibility) {
+            if (!counts.contains(old_other)) {
+                if (auto other = getKeyframe(old_other)) {
+                    other->covisibility.erase(kf_id);
+                    std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
+                    dirty_keyframes.insert(old_other);
+                }
+            }
+        }
+
+        constexpr uint32_t kMinCovisWeight = 12;
+        kf->covisibility.clear();
+        kf->ordered_covisibles.clear();
+        uint32_t best_other = 0;
+        uint32_t best_weight = 0;
+        for (const auto& [other_id, w] : counts) {
+            if (!getKeyframe(other_id))
+                continue;
+            if (w > best_weight) {
+                best_weight = w;
+                best_other = other_id;
+            }
+            if (w >= kMinCovisWeight) {
+                kf->covisibility[other_id] = w;
+                kf->ordered_covisibles.emplace_back(other_id, w);
+            }
+        }
+        if (kf->ordered_covisibles.empty() && best_other != 0) {
+            kf->covisibility[best_other] = best_weight;
+            kf->ordered_covisibles.emplace_back(best_other, best_weight);
+        }
+        std::sort(kf->ordered_covisibles.begin(), kf->ordered_covisibles.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.second != b.second ? a.second > b.second : a.first < b.first;
+                  });
+
+        // Symmetrically update neighbors.
+        for (const auto& [other_id, w] : kf->ordered_covisibles) {
+            auto other = getKeyframe(other_id);
+            if (!other)
+                continue;
+            other->covisibility[kf_id] = w;
+            bool found = false;
+            for (auto& entry : other->ordered_covisibles) {
+                if (entry.first == kf_id) {
+                    entry.second = w;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                other->ordered_covisibles.emplace_back(kf_id, w);
+            std::sort(other->ordered_covisibles.begin(), other->ordered_covisibles.end(),
+                      [](const auto& a, const auto& b) {
+                          return a.second != b.second ? a.second > b.second : a.first < b.first;
+                      });
+            dirty_keyframes.insert(other_id);
+        }
+
+        // Attach to spanning tree if not yet attached and not root.
+        if (kf->id > 1 && kf->spanning_parent == 0 && best_other != 0) {
+            if (auto parent = getKeyframe(best_other)) {
+                kf->spanning_parent = parent->id;
+                kf->spanning_root = parent->spanning_root;
+                parent->spanning_children.insert(kf->id);
+            }
+        }
+        dirty_keyframes.insert(kf_id);
+    }
+
+    void SlamMap::recordProvenance(const uint32_t kf_a, const uint32_t obs_a,
+                                   const uint32_t kf_b, const uint32_t obs_b,
+                                   const LinkOrigin origin, const float sigma_a, const float sigma_b) {
+        if (kf_a == kf_b)
+            return;
+        // Keep provenance bounded so very long sessions stay fast & lean.
+        constexpr size_t kMaxProvenance = 120000;
+        if (provenance.size() >= kMaxProvenance)
+            return;
+        const uint64_t id = next_prov_id++;
+        provenance.push_back({id, id, kf_a, kf_b, obs_a, obs_b, origin, sigma_a, sigma_b});
+    }
+
+    void SlamMap::recordTrackedPose(const uint64_t frame_id, const double timestamp,
+                                    const uint32_t ref_kf_id, const SE3& pose_cw,
+                                    const bool starts_segment) {
+        TrackedPoseRecord rec;
+        rec.frame_id = frame_id;
+        rec.timestamp = timestamp;
+        rec.ref_kf_id = ref_kf_id;
+        rec.cached_pose_cw = pose_cw;
+        rec.starts_segment = starts_segment;
+        if (const auto ref = getKeyframe(ref_kf_id)) {
+            rec.rel_pose_from_ref = pose_cw * ref->pose_cw.inverse();
+        }
+        trajectory.push_back(rec);
+    }
+
+    SE3 SlamMap::resolvePose(const TrackedPoseRecord& rec) const {
+        if (rec.ref_kf_id != 0) {
+            if (const auto ref = getKeyframe(rec.ref_kf_id)) {
+                return rec.rel_pose_from_ref * ref->pose_cw;
+            }
+        }
+        return rec.cached_pose_cw;
+    }
+
+} // namespace lfs::slam::engine

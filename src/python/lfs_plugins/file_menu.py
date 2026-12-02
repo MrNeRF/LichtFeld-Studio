@@ -430,6 +430,18 @@ class ExtractVideoFramesOperator(Operator):
         return {"FINISHED"}
 
 
+class CameraTrackingOperator(Operator):
+    label = "menu.file.camera_tracking"
+    description = "Track a calibrated video with a live camera and map preview"
+
+    def execute(self, context) -> set:
+        lf.ui.set_panel_enabled("lfs.slam", True)
+        activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
+        if callable(activate):
+            activate("lfs.slam")
+        return {"FINISHED"}
+
+
 class ExitOperator(Operator):
     label = "menu.file.exit"
     description = "Exit the application"
@@ -1019,6 +1031,7 @@ _operator_classes = [
     ExportConfigOperator,
     Mesh2SplatOperator,
     ExtractVideoFramesOperator,
+    CameraTrackingOperator,
     ExitOperator,
 ]
 

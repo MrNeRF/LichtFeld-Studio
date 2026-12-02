@@ -1,0 +1,161 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "engine/camera_model.hpp"
+#include "engine/geometry.hpp"
+
+#include <Eigen/Core>
+#include <cstdint>
+#include <optional>
+#include <stop_token>
+#include <vector>
+
+namespace lfs::slam::engine {
+
+    struct PoseOnlyObs {
+        Eigen::Vector3d world = Eigen::Vector3d::Zero();
+        Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+        unsigned sensor = 0;
+        double inv_var = 1.0;
+        bool outlier = false;
+    };
+
+    struct RotationPrior {
+        Eigen::Matrix3d R_cw_prior = Eigen::Matrix3d::Identity();
+        double inv_var = 0.0; // 0 disables
+    };
+
+    struct PositionPrior {
+        Eigen::Vector3d center_prior = Eigen::Vector3d::Zero();
+        double inv_var = 0.0;     // 0 disables (1 / sigma_map^2)
+        double huber_delta = 2.5; // Huber threshold in sigma units
+    };
+
+    struct PoseOptResult {
+        SE3 pose_cw;
+        size_t inliers = 0;
+        double rmse_px = 0.0;
+    };
+
+    [[nodiscard]] PoseOptResult optimizePoseOnly(
+        const CameraModel& camera,
+        const SE3& initial_pose_cw,
+        std::vector<PoseOnlyObs>& observations,
+        const std::optional<RotationPrior>& rot_prior = std::nullopt,
+        int iterations_per_round = 10,
+        const std::optional<PositionPrior>& pos_prior = std::nullopt);
+
+    // Refine Sim(3) / SE(3) loop transform S_a_from_b using bidirectional pixel reprojection.
+    [[nodiscard]] size_t optimizeSim3Bidirectional(
+        const CameraModel& camera,
+        const SE3& T_a_cw,
+        const SE3& T_b_cw,
+        Sim3& S_a_from_b,
+        const std::vector<Sim3Observation>& observations,
+        std::vector<uint8_t>& inliers,
+        bool fix_scale = false,
+        double threshold_px = 4.0,
+        int max_iterations = 15);
+
+    struct BaPose {
+        uint32_t kf_id = 0;
+        SE3 pose_cw;
+        bool fixed = false;
+    };
+
+    struct BaPoint {
+        uint32_t lm_id = 0;
+        Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+        bool outlier = false;
+    };
+
+    struct BaEdge {
+        int pose_idx = 0;
+        int point_idx = 0;
+        uint32_t obs_idx = 0;
+        unsigned sensor = 0;
+        Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+        double inv_var = 1.0;
+        bool outlier = false;
+    };
+
+    struct BaRelRotPrior {
+        int pose_i = 0;                                          // previous KF
+        int pose_j = 0;                                          // next KF
+        Eigen::Matrix3d R_ji_meas = Eigen::Matrix3d::Identity(); // R_j * R_i^T
+        double inv_var = 0.0;
+    };
+
+    struct BaPosPrior {
+        int pose_idx = 0;
+        Eigen::Vector3d center_prior = Eigen::Vector3d::Zero(); // desired camera center in map frame
+        double inv_var = 0.0;                                   // 1 / sigma_map^2
+        double huber_delta = 2.5;                               // Huber threshold in sigma units
+    };
+
+    struct BaAbsRotPrior {
+        int pose_idx = 0;
+        Eigen::Matrix3d R_cw_prior = Eigen::Matrix3d::Identity(); // desired world-to-camera rotation
+        double inv_var = 0.0;                                     // 1 / sigma_rad^2
+        double huber_delta = 2.5;                                 // Huber threshold in sigma units
+    };
+
+    struct BaOptions {
+        int max_iterations = 12;
+        int second_pass_iterations = 6;
+        double huber_delta_px = 2.447; // sqrt(5.991)
+        double outlier_chi2 = 5.991;
+        double budget_seconds = 0.0; // 0 = unbounded
+        double initial_lambda = 1e-3;
+        bool reject_outliers = true;
+        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, cx, cy, k1, k2) in Schur LM.
+    };
+
+    struct BaStats {
+        int iterations = 0;
+        double initial_cost = 0.0;
+        double final_cost = 0.0;
+        double final_lambda = 1e-3;
+        size_t outlier_edges = 0;
+        bool applied = false;
+        bool budget_exhausted = false;
+    };
+
+    // Native Eigen Schur-Complement Levenberg-Marquardt Bundle Adjuster.
+    // Uses dense LDLT for local BA (N_var <= 32) and Sparse SimplicialLDLT for global BA.
+    // When options.optimize_mono_intrinsics is set and refined_camera != nullptr on a monocular
+    // perspective camera, jointly optimizes (f, cx, cy, k1, k2) via exact block Schur complement.
+    BaStats optimizeBundleAdjustment(
+        const CameraModel& camera,
+        std::vector<BaPose>& poses,
+        std::vector<BaPoint>& points,
+        std::vector<BaEdge>& edges,
+        const std::vector<BaRelRotPrior>& rot_priors = {},
+        const BaOptions& options = {},
+        std::stop_token stop = {},
+        CameraModel* refined_camera = nullptr,
+        const std::vector<BaPosPrior>& pos_priors = {},
+        const std::vector<BaAbsRotPrior>& abs_rot_priors = {});
+
+    struct PoseGraphNode {
+        uint32_t kf_id = 0;
+        Sim3 S_cw; // world -> camera similarity transform
+        bool fixed = false;
+    };
+
+    struct PoseGraphEdge {
+        int idx_i = 0;
+        int idx_j = 0;
+        Sim3 S_ij_meas; // S_i * S_j^{-1}
+        double weight = 1.0;
+        double scale_weight = 1.0;
+    };
+
+    bool optimizePoseGraphSim3(
+        std::vector<PoseGraphNode>& nodes,
+        const std::vector<PoseGraphEdge>& edges,
+        bool fix_scale = false,
+        int max_iterations = 20);
+
+} // namespace lfs::slam::engine

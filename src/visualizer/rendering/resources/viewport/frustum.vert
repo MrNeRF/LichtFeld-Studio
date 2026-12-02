@@ -34,16 +34,21 @@ layout(push_constant) uniform FrustumPush {
     vec4 projection;
 } pc;
 
-const vec3 PTS[5] = vec3[5](
+// Visualizer cameras look along -Z; the scene transform converts optical +Z.
+const vec3 PTS[10] = vec3[10](
     vec3(-0.5, -0.5, -1.0),
     vec3( 0.5, -0.5, -1.0),
     vec3( 0.5,  0.5, -1.0),
     vec3(-0.5,  0.5, -1.0),
-    vec3( 0.0,  0.0,  0.0));
+    vec3( 0.0,  0.0,  0.0),
+    vec3( 0.0,  0.0, -1.7),
+    vec3(-0.09, 0.0, -1.4), vec3(0.09, 0.0, -1.4),
+    vec3(0.0, -0.09, -1.4), vec3(0.0, 0.09, -1.4));
 
-const ivec2 EDGES[8] = ivec2[8](
+const ivec2 EDGES[13] = ivec2[13](
     ivec2(0, 1), ivec2(1, 2), ivec2(2, 3), ivec2(3, 0),
-    ivec2(0, 4), ivec2(1, 4), ivec2(2, 4), ivec2(3, 4));
+    ivec2(0, 4), ivec2(1, 4), ivec2(2, 4), ivec2(3, 4),
+    ivec2(4, 5), ivec2(5, 6), ivec2(5, 7), ivec2(5, 8), ivec2(5, 9));
 
 const vec2 QUAD[6] = vec2[6](
     vec2(0.0,  1.0), vec2(1.0,  1.0), vec2(1.0, -1.0),
@@ -171,7 +176,7 @@ void main() {
     ScreenPos = screen;
     P0 = screen_a;
     P1 = screen_b;
-    Color = inst.color;
+    Color = edge >= 8u ? vec4(0.15, 0.8, 1.0, inst.color.a) : inst.color;
     Params = vec4(0.0, thickness, 0.0, 1.0);
     ViewDepth = (end_sel < 0.5) ? depth_a : depth_b;
 

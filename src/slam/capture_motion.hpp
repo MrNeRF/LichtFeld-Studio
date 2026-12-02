@@ -1,0 +1,46 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "engine/imu.hpp"
+
+#include <glm/gtc/quaternion.hpp>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lfs::slam {
+    struct RecordingMetadata;
+    namespace rig {
+        struct RigFrontendOptions;
+    }
+
+    // Capture decoding and online visual-vs-IMU qualification.
+    class CaptureMotion {
+    public:
+        CaptureMotion(bool enabled, const RecordingMetadata* metadata = nullptr,
+                      const rig::RigFrontendOptions* rig = nullptr);
+        engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
+                                  const std::optional<glm::dvec3>& position_enu = {},
+                                  bool attitude_is_gimbal = false) const;
+        void observe(const engine::FrameMotion& motion,
+                     const Eigen::Matrix3d& visual_rotation_cw, bool tracked);
+        size_t samplesThrough(double time) const;
+        // Coarse upright-image hint from past samples only (specific force).
+        std::optional<Eigen::Vector3d> imageUp(double time) const;
+        std::string status() const;
+        nlohmann::json diagnostics() const;
+
+    private:
+        bool requested_ = false, qualified_ = false;
+        std::shared_ptr<const engine::ImuMeasurements> source_;
+        std::string source_status_;
+        std::optional<engine::FrameMotion> anchor_;
+        Eigen::Matrix3d anchor_rotation_ = Eigen::Matrix3d::Identity();
+        std::vector<double> errors_;
+        double duration_ = 0.0, rotation_ = 0.0, rotation_square_ = 0.0, error_square_ = 0.0;
+        double median_error_ = 0.0, p95_error_ = 0.0, qualified_at_ = -1.0;
+        size_t rejected_intervals_ = 0;
+    };
+} // namespace lfs::slam

@@ -1,12 +1,14 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "nn_device.cuh"
 #include "nn_kernels.hpp"
 #include "nn_nvtx.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -439,6 +441,107 @@ namespace lfs::core::nn::kernels {
             }
         }
 
+        __global__ void add_channel_bias_half_kernel(__half* values, const __half* bias,
+                                                     int channels, int pixels) {
+            const int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index < channels * pixels)
+                values[index] = __hadd(values[index], bias[index / pixels]);
+        }
+
+        __global__ void normalize_rgb_kernel(const float* input, const float* mean,
+                                             const float* stddev, void* output, int pixels,
+                                             bool is_half) {
+            const int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index < 3 * pixels) {
+                const int channel = index / pixels;
+                const float normalized = __fdiv_rn(input[index] - mean[channel], stddev[channel]);
+                device::st_strided(output, index, normalized, is_half);
+            }
+        }
+
+        struct Moments {
+            float mean = 0.0f;
+            float m2 = 0.0f;
+            float count = 0.0f;
+        };
+
+        __device__ Moments combine_moments(Moments right, Moments left) {
+            const float count = left.count + right.count;
+            if (count == 0.0f)
+                return {};
+            const float inverse = __frcp_rn(count);
+            const float left_share = left.count * inverse;
+            const float right_share = right.count * inverse;
+            const float delta = right.mean - left.mean;
+            return {left_share * left.mean + right_share * right.mean,
+                    left.m2 + right.m2 + delta * delta * left.count * right_share, count};
+        }
+
+        __global__ void layer_norm_welford_kernel(const float* x, const float* weight,
+                                                  const float* bias, float* y, int cols,
+                                                  float eps) {
+            const int tid = threadIdx.x;
+            const int lane = tid % 32;
+            const int warp = tid / 32;
+            const int base = blockIdx.x * cols;
+            Moments moments;
+            for (int start = tid * 4; start < cols; start += 512) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float value = x[base + start + j];
+                    const float delta = value - moments.mean;
+                    moments.count += 1.0f;
+                    moments.mean += delta * __frcp_rn(moments.count);
+                    moments.m2 += delta * (value - moments.mean);
+                }
+            }
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const Moments other{__shfl_down_sync(0xffffffffu, moments.mean, offset),
+                                    __shfl_down_sync(0xffffffffu, moments.m2, offset),
+                                    __shfl_down_sync(0xffffffffu, moments.count, offset)};
+                moments = combine_moments(moments, other);
+            }
+            __shared__ Moments shared[4];
+            if (lane == 0)
+                shared[warp] = moments;
+            __syncthreads();
+            for (int offset = 2; offset > 0; offset /= 2) {
+                if (lane == 0 && warp < offset) {
+                    moments = combine_moments(moments, shared[warp + offset]);
+                    shared[warp] = moments;
+                }
+                __syncthreads();
+            }
+            const float mean = shared[0].mean;
+            const float inverse = rsqrtf(shared[0].m2 * __frcp_rn(static_cast<float>(cols)) + eps);
+            for (int col = tid; col < cols; col += 128)
+                y[base + col] = weight[col] * (inverse * (x[base + col] - mean)) + bias[col];
+        }
+
+        __global__ void resize2d_scaled_kernel(const void* __restrict__ input,
+                                               void* __restrict__ output, int n, int c,
+                                               int in_h, int in_w, int out_h, int out_w,
+                                               int mode, float inverse_scale_h,
+                                               float inverse_scale_w, bool is_half) {
+            const int total = n * c * out_h * out_w;
+            for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
+                 idx += static_cast<int>(blockDim.x * gridDim.x)) {
+                const int ow = idx % out_w;
+                const int oh = (idx / out_w) % out_h;
+                const int ch = (idx / (out_w * out_h)) % c;
+                const int ni = idx / (out_w * out_h * c);
+                float fy = (static_cast<float>(oh) + 0.5f) * inverse_scale_h - 0.5f;
+                float fx = (static_cast<float>(ow) + 0.5f) * inverse_scale_w - 0.5f;
+                if (mode == 1) {
+                    fy = fmaxf(0.0f, fy);
+                    fx = fmaxf(0.0f, fx);
+                }
+                const float value =
+                    sample_nchw(input, n, c, in_h, in_w, ni, ch, fy, fx, mode, is_half);
+                device::st_strided(output, idx, value, is_half);
+            }
+        }
+
         int unary_grid(const std::size_t n) {
             const int block = 256;
             const int max_blocks = 2048;
@@ -459,6 +562,26 @@ namespace lfs::core::nn::kernels {
         layer_norm_kernel<<<rows, threads, 0, stream>>>(
             x, weight, bias, y, rows, cols, eps, dtype == DataType::Float16);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer");
+    }
+
+    void add_channel_bias_half(void* values, const void* bias, int channels, int pixels,
+                               cudaStream_t stream) {
+        add_channel_bias_half_kernel<<<(channels * pixels + 255) / 256, 256, 0, stream>>>(
+            static_cast<__half*>(values), static_cast<const __half*>(bias), channels, pixels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.add_channel_bias_half");
+    }
+
+    void normalize_rgb(const float* input, const float* mean, const float* stddev,
+                       void* output, int pixels, DataType dtype, cudaStream_t stream) {
+        normalize_rgb_kernel<<<(3 * pixels + 255) / 256, 256, 0, stream>>>(
+            input, mean, stddev, output, pixels, dtype == DataType::Float16);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.normalize_rgb");
+    }
+
+    void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
+                                 float* y, int rows, int cols, float eps, cudaStream_t stream) {
+        layer_norm_welford_kernel<<<rows, 128, 0, stream>>>(x, weight, bias, y, cols, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_welford");
     }
 
     void rms_norm(const void* x, const void* weight, void* y, int rows, int cols, float eps,
@@ -599,6 +722,36 @@ namespace lfs::core::nn::kernels {
             input, output, n, c, in_h, in_w, out_h, out_w, mode, coord,
             dtype == DataType::Float16);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.resize2d");
+    }
+
+    void resize2d_scaled(const void* input, void* output, int n, int c, int in_h, int in_w,
+                         int out_h, int out_w, int mode, float inverse_scale_h,
+                         float inverse_scale_w, DataType dtype, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/resize2d_scaled");
+        const int total = n * c * out_h * out_w;
+        if (total <= 0)
+            return;
+        LFS_ASSERT_MSG(std::isfinite(inverse_scale_h) && inverse_scale_h > 0.0f &&
+                           std::isfinite(inverse_scale_w) && inverse_scale_w > 0.0f,
+                       "resize2d_scaled requires finite positive scales");
+        const int block = 256;
+        const int grid = std::min(2048, (total + block - 1) / block);
+        resize2d_scaled_kernel<<<grid, block, 0, stream>>>(
+            input, output, n, c, in_h, in_w, out_h, out_w, mode, inverse_scale_h,
+            inverse_scale_w, dtype == DataType::Float16);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.resize2d_scaled");
+    }
+
+    void resize_bilinear_aa(const float* input, float* output, float* workspace, int n, int c,
+                            int in_h, int in_w, int out_h, int out_w, cudaStream_t stream) {
+        NvtxRange nvtx("nn/resize_bilinear_aa");
+        const int planes = n * c;
+        if (planes <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0)
+            return;
+        resize_bilinear_antialiased_axis(input, workspace, planes, in_h, in_w, in_h, out_w,
+                                         /*horizontal=*/true, DataType::Float32, stream);
+        resize_bilinear_antialiased_axis(workspace, output, planes, in_h, out_w, out_h, out_w,
+                                         /*horizontal=*/false, DataType::Float32, stream);
     }
 
     __global__ void split_qkv_kernel(const void* __restrict__ qkv, void* __restrict__ q,

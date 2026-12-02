@@ -3,11 +3,36 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "camera_interaction_service.hpp"
+#include "camera_frustum_style.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
 #include "scene/scene_manager.hpp"
+#include <map>
+#include <unordered_map>
 
 namespace lfs::vis {
+    namespace {
+        struct StyledCamera {
+            std::weak_ptr<const core::Camera> camera;
+            CameraFrustumStyle style;
+        };
+        std::unordered_map<const core::Camera*, StyledCamera>& cameraStyles() {
+            static std::unordered_map<const core::Camera*, StyledCamera> styles;
+            return styles;
+        }
+    } // namespace
+
+    void setCameraFrustumStyle(const std::shared_ptr<const core::Camera>& camera, CameraFrustumStyle style) {
+        auto& styles = cameraStyles();
+        std::erase_if(styles, [](const auto& entry) { return entry.second.camera.expired(); });
+        styles[camera.get()] = {camera, style};
+    }
+
+    CameraFrustumStyle cameraFrustumStyle(const core::Camera& camera) {
+        const auto& styles = cameraStyles();
+        const auto it = styles.find(&camera);
+        return it != styles.end() && !it->second.camera.expired() ? it->second.style : CameraFrustumStyle{};
+    }
 
     int CameraInteractionService::pickCameraFrustum(
         lfs::rendering::RenderingEngine* const engine,
@@ -17,10 +42,6 @@ namespace lfs::vis {
         const glm::vec2& mouse_pos,
         bool& hover_changed) {
         hover_changed = false;
-
-        if (!settings.show_camera_frustums) {
-            return -1;
-        }
 
         const auto now = std::chrono::steady_clock::now();
         if (shouldThrottlePick(now)) {
@@ -51,36 +72,45 @@ namespace lfs::vis {
             camera_snapshot_ = cameras;
         }
 
-        const auto pick = [&](const auto& pick_cameras, const auto& transforms) {
+        struct PickGroup {
+            std::vector<std::shared_ptr<const lfs::core::Camera>> cameras;
+            std::vector<glm::mat4> transforms;
+        };
+        const auto disabled = settings.hide_disabled_camera_frustums
+                                  ? scene.getTrainingDisabledCameraUids()
+                                  : std::unordered_set<int>{};
+        std::map<float, PickGroup, std::greater<float>> groups;
+        for (size_t index = 0; index < cameras->size() && index < scene_transforms_.size(); ++index) {
+            const auto& camera = (*cameras)[index];
+            if (!camera)
+                continue;
+            const auto style = cameraFrustumStyle(*camera);
+            if (settings.hide_disabled_camera_frustums && !style.always_visible &&
+                disabled.contains(camera->uid())) {
+                continue;
+            }
+            const float scale = style.displayScale(settings.camera_frustum_scale);
+            if (!style.visible(settings.show_camera_frustums) || scale <= 0.0f)
+                continue;
+            auto& group = groups[scale];
+            group.cameras.push_back(camera);
+            group.transforms.push_back(scene_transforms_[index]);
+        }
+
+        int cam_id = -1;
+        for (auto& [scale, group] : groups) {
             const lfs::rendering::CameraFrustumPickRequest request{
                 .mouse_pos = mouse_pos,
                 .viewport_pos = panel->viewport_pos,
                 .viewport_size = panel->viewport_size,
                 .viewport = panel->viewport_data,
-                .scale = settings.camera_frustum_scale,
-                .scene_transforms = transforms};
-            return engine->pickCameraFrustum(pick_cameras, request);
-        };
-
-        int cam_id = -1;
-        if (settings.hide_disabled_camera_frustums) {
-            const auto disabled = scene.getTrainingDisabledCameraUids();
-            std::vector<std::shared_ptr<const lfs::core::Camera>> enabled_cameras;
-            std::vector<glm::mat4> enabled_transforms;
-            enabled_cameras.reserve(cameras->size());
-            enabled_transforms.reserve(scene_transforms_.size());
-            for (size_t index = 0; index < cameras->size() && index < scene_transforms_.size(); ++index) {
-                if (!disabled.contains((*cameras)[index]->uid())) {
-                    enabled_cameras.push_back((*cameras)[index]);
-                    enabled_transforms.push_back(scene_transforms_[index]);
-                }
+                .scale = scale,
+                .scene_transforms = std::move(group.transforms)};
+            if (const auto result = engine->pickCameraFrustum(group.cameras, request);
+                result && *result >= 0) {
+                cam_id = *result;
+                break;
             }
-            if (enabled_cameras.empty())
-                return -1;
-            if (const auto pick_result = pick(enabled_cameras, enabled_transforms))
-                cam_id = *pick_result;
-        } else if (const auto pick_result = pick(*cameras, scene_transforms_)) {
-            cam_id = *pick_result;
         }
 
         hover_changed = updateHoveredCamera(cam_id);

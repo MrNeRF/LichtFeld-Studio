@@ -8,6 +8,7 @@
 #include "nn_nvtx.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -779,8 +780,8 @@ namespace lfs::core::nn::kernels {
         // Requires K%8==0 so every 16-byte vector is in-bounds or fully OOB
         // (predicated cp.async, no scalar K-tail). 8 warps: 4×2 for BN=64
         // (32×32/warp) or 2×4 for BN=128 (64×32/warp).
-        template <int BM, int BN, int BK>
-        __global__ void __launch_bounds__(256, (BN <= 64 && BK <= 32) ? 3 : 2)
+        template <int BM, int BN, int BK, bool kSplitHalf = false>
+        __global__ void __launch_bounds__(256, kSplitHalf ? 1 : ((BN <= 64 && BK <= 32) ? 3 : 2))
             hgemm_nt_aligned_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
                                     __half* __restrict__ C, const __half* __restrict__ bias,
                                     int m, int n, int k, long long stride_a, long long stride_b,
@@ -816,17 +817,22 @@ namespace lfs::core::nn::kernels {
             const int warp_n = warp_id % kWarpN;
             const int lane = tid % 32;
 
-            __shared__ __align__(16) __half As[2][BM][BK];
-            __shared__ __align__(16) __half Bs[2][BN][BK];
+            constexpr int SK = BK + 8;
+            __shared__ __align__(16) __half As[2][BM][SK];
+            __shared__ __align__(16) __half Bs[2][BN][SK];
 
             fragment<matrix_a, WM, WN, WK, __half, row_major> a_frag[kFragM];
             fragment<matrix_b, WM, WN, WK, __half, col_major> b_frag[kFragN];
             fragment<accumulator, WM, WN, WK, float> c_frag[kFragM][kFragN];
+            fragment<accumulator, WM, WN, WK, float> first_part[kFragM][kFragN];
 #pragma unroll
             for (int i = 0; i < kFragM; ++i) {
 #pragma unroll
                 for (int j = 0; j < kFragN; ++j) {
                     fill_fragment(c_frag[i][j], 0.0f);
+                    if constexpr (kSplitHalf) {
+                        fill_fragment(first_part[i][j], 0.0f);
+                    }
                 }
             }
 
@@ -881,11 +887,11 @@ namespace lfs::core::nn::kernels {
                 for (int kk = 0; kk < BK; kk += WK) {
 #pragma unroll
                     for (int fi = 0; fi < kFragM; ++fi) {
-                        load_matrix_sync(a_frag[fi], &As[stage][am + fi * WM][kk], BK);
+                        load_matrix_sync(a_frag[fi], &As[stage][am + fi * WM][kk], SK);
                     }
 #pragma unroll
                     for (int fj = 0; fj < kFragN; ++fj) {
-                        load_matrix_sync(b_frag[fj], &Bs[stage][bn + fj * WN][kk], BK);
+                        load_matrix_sync(b_frag[fj], &Bs[stage][bn + fj * WN][kk], SK);
                     }
 #pragma unroll
                     for (int fi = 0; fi < kFragM; ++fi) {
@@ -909,6 +915,21 @@ namespace lfs::core::nn::kernels {
                     load_ab(other, next);
                 }
                 mma_stage(stage);
+                if constexpr (kSplitHalf) {
+                    if (next == k / 2) {
+#pragma unroll
+                        for (int fi = 0; fi < kFragM; ++fi) {
+#pragma unroll
+                            for (int fj = 0; fj < kFragN; ++fj) {
+#pragma unroll
+                                for (int i = 0; i < 8; ++i)
+                                    first_part[fi][fj].x[i] =
+                                        __half2float(__float2half_rn(c_frag[fi][fj].x[i]));
+                                fill_fragment(c_frag[fi][fj], 0.0f);
+                            }
+                        }
+                    }
+                }
                 if (next < k) {
                     device::cp_async_wait0();
                 }
@@ -924,6 +945,11 @@ namespace lfs::core::nn::kernels {
             for (int fi = 0; fi < kFragM; ++fi) {
 #pragma unroll
                 for (int fj = 0; fj < kFragN; ++fj) {
+                    if constexpr (kSplitHalf) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            c_frag[fi][fj].x[i] += first_part[fi][fj].x[i];
+                    }
 #pragma unroll
                     for (int i = 0; i < 8; i += 2) {
                         const int r = am + fi * WM + base_row + ((i >> 1) & 1) * 8;
@@ -1038,6 +1064,19 @@ namespace lfs::core::nn::kernels {
         }
 
     } // namespace
+
+    void gemm_fp16_splitk2(const void* x, const void* weight, const void* bias, void* y,
+                           int rows, int cols, int inner, cudaStream_t stream) {
+        if (rows <= 0 || cols <= 0)
+            return;
+        assert(inner > 0 && inner % 64 == 0);
+        const dim3 grid((rows + 127) / 128, (cols + 127) / 128);
+        hgemm_nt_aligned_kernel<128, 128, 32, true><<<grid, 256, 0, stream>>>(
+            static_cast<const __half*>(x), static_cast<const __half*>(weight),
+            static_cast<__half*>(y), static_cast<const __half*>(bias), rows, cols, inner,
+            0, 0, 0, 0, nullptr, nullptr);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.gemm.fp16_splitk2");
+    }
 
     void gemm(const void* a, const void* b, void* c, int m, int n, int k,
               long long stride_a, long long stride_b, long long stride_c, int batch,

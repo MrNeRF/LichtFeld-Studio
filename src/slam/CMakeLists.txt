@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SLAM_FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavformat libswscale libavutil)
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+
+add_library(lfs_slam STATIC
+    calibration.cpp
+    image_sequence.cpp
+    recording_metadata.cpp
+    recording_calibration.cpp
+    recording_playback.cpp
+    video.cpp
+    rig_video.cpp
+    rig_camera.cpp
+    rig_frontend.cpp
+    rig_self_calibration.cpp
+    insv_metadata.cpp
+    osmo_metadata.cpp
+    rig_session.cpp
+    rig_depth.cpp
+    moge_depth.cpp
+    sift_matcher.cpp
+    engine/imu.cpp
+    engine/geometry.cpp
+    engine/place_db.cpp
+    engine/map.cpp
+    engine/optimizer.cpp
+    engine/initializer.cpp
+    engine/slam_engine.cpp
+    tracker.cpp
+    capture_motion.cpp
+    colmap_export.cpp
+    session.cpp
+    preview.cpp
+    depth.cpp
+    tensor_sift.cpp)
+
+target_include_directories(lfs_slam
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(lfs_slam PUBLIC cxx_std_23)
+set_target_properties(lfs_slam PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(lfs_slam_depth_kernels STATIC
+    cuda/depth_fusion.cu
+    cuda/learned_depth_refine.cu)
+set_target_properties(lfs_slam_depth_kernels PROPERTIES
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_STANDARD 20
+    POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(lfs_slam_depth_kernels
+    PUBLIC lfs_core glm::glm CUDA::cudart
+    PRIVATE Eigen3::Eigen)
+
+add_subdirectory(${PROJECT_SOURCE_DIR}/external/popsift ${PROJECT_BINARY_DIR}/external/popsift)
+add_library(lfs_slam_sift_kernels STATIC
+    cuda/sift_preprocess.cu
+    cuda/sift_match.cu
+    cuda/video_preprocess.cu)
+set_target_properties(lfs_slam_sift_kernels PROPERTIES
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_STANDARD 20
+    POSITION_INDEPENDENT_CODE ON)
+target_include_directories(lfs_slam_sift_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfs_slam_sift_kernels PUBLIC lfs_core CUDA::cudart)
+target_compile_options(lfs_slam_sift_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda --expt-relaxed-constexpr>)
+
+target_link_libraries(lfs_slam
+    PUBLIC lfs_core glm::glm Eigen3::Eigen
+    PRIVATE
+        lfs_training_kernels
+        lfs_slam_depth_kernels
+        lfs_slam_sift_kernels
+        lfs::popsift
+        PkgConfig::SLAM_FFMPEG
+        nlohmann_json::nlohmann_json
+        spdlog::spdlog
+        TBB::tbb
+        zstd::libzstd)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(lfs_slam INTERFACE
+        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
+endif()
+
+# Standalone runner using the same Session as the live panel.
+add_executable(lfs_slam_cli EXCLUDE_FROM_ALL cli.cpp)
+target_link_libraries(lfs_slam_cli PRIVATE lfs_slam nlohmann_json::nlohmann_json spdlog::spdlog)

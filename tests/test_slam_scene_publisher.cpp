@@ -1,0 +1,415 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "core/point_cloud.hpp"
+#include "core/scene.hpp"
+#include "core/tensor.hpp"
+#include "slam/session.hpp"
+#include "visualizer/scene/slam_scene_publisher.hpp"
+
+#include <gtest/gtest.h>
+#include <memory>
+#include <vector>
+
+namespace {
+
+    lfs::core::Tensor makeNativeDensePrefix(const lfs::core::Tensor& storage, size_t count) {
+        auto owner = std::make_shared<lfs::core::Tensor>(storage);
+        return lfs::core::Tensor::from_external_owner(
+            owner->data_ptr(),
+            {count, 3},
+            storage.device(),
+            storage.dtype(),
+            owner,
+            storage.shape()[0],
+            storage.stream(),
+            "slam.native_dense");
+    }
+
+    std::shared_ptr<lfs::slam::Snapshot> makeSnapshot(uint64_t rev,
+                                                      uint64_t depth_updates,
+                                                      const lfs::core::Tensor& dense_points,
+                                                      size_t reported_depth_count) {
+        auto s = std::make_shared<lfs::slam::Snapshot>();
+        s->revision = rev;
+        s->bulk_revision = 1;
+        s->map_version = 1;
+        s->running = true;
+        s->image_width = 640;
+        s->image_height = 480;
+        s->fx = 500.0;
+        s->fy = 500.0;
+        s->cx = 319.5;
+        s->cy = 239.5;
+
+        s->map_points = 4;
+        s->points = lfs::core::Tensor::from_vector(
+            std::vector<float>{0.f, 0.f, 1.f, 1.f, 0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f},
+            {4, 3}, lfs::core::Device::CPU);
+        s->colors = lfs::core::Tensor::from_vector(
+            std::vector<float>{1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f},
+            {4, 3}, lfs::core::Device::CPU);
+
+        s->depth_points = dense_points;
+        s->depth_colors = dense_points;
+        s->depth_point_count = reported_depth_count;
+        s->depth_revision = 1;
+        s->depth_updates = depth_updates;
+        s->depth_map_version = 1;
+        s->depth_surface_stale = false;
+        return s;
+    }
+
+} // namespace
+
+TEST(SlamScenePublisherTest, IncrementalLidarAppendHandlesCapacityGrowthAndCountMismatch) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setLidarColor(true);
+
+    // Pre-allocate storage larger than active point count (exercises capacity > active prefix).
+    constexpr size_t kCap = 80000;
+    std::vector<float> host_pts(kCap * 3);
+    for (size_t i = 0; i < kCap; ++i) {
+        host_pts[3 * i + 0] = float(i % 100) * 0.1f;
+        host_pts[3 * i + 1] = float(i) * 0.001f - 10.0f;
+        host_pts[3 * i + 2] = 2.0f;
+    }
+    const auto gpu_storage = lfs::core::Tensor::from_vector(host_pts, {kCap, 3}, lfs::core::Device::CUDA);
+
+    // 1. Initial publish: storage capacity (80000) > prefix (128), AND reported depth_point_count (96) != shape()[0] (128).
+    // Must never throw Tensor::copy_from shape mismatch!
+    const auto s1 = makeSnapshot(1, 1, makeNativeDensePrefix(gpu_storage, 128), /*reported_depth_count=*/96);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    ASSERT_EQ(depth_node->point_cloud->means.shape()[0], 128u);
+    ASSERT_EQ(depth_node->point_cloud->colors.shape()[0], 128u);
+    ASSERT_EQ(depth_node->gaussian_count, 128u);
+
+    const auto colors_initial_cpu = depth_node->point_cloud->colors.cpu().contiguous();
+    std::vector<float> prefix_colors_128(128 * 3);
+    std::copy_n(colors_initial_cpu.ptr<float>(), 128 * 3, prefix_colors_128.begin());
+
+    // 2. Incremental append within initial 65536 color storage capacity (128 -> 200).
+    const auto s2 = makeSnapshot(2, 2, makeNativeDensePrefix(gpu_storage, 200), /*reported_depth_count=*/150);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    EXPECT_EQ(depth_node->point_cloud->colors.shape()[0], 200u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_append_publications, 1u);
+
+    // 3. Incremental append crossing 65536 capacity boundary (200 -> 70000 -> forces doubling to 131072).
+    const auto s3 = makeSnapshot(3, 3, makeNativeDensePrefix(gpu_storage, 70000), /*reported_depth_count=*/69500);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, true));
+    ASSERT_EQ(depth_node->point_cloud->means.shape()[0], 70000u);
+    ASSERT_EQ(depth_node->point_cloud->colors.shape()[0], 70000u);
+    EXPECT_EQ(depth_node->gaussian_count, 70000u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_append_publications, 2u);
+
+    // Verify prefix colors were preserved identically across reallocation and new colors are valid Turbo RGB.
+    const auto colors_final_cpu = depth_node->point_cloud->colors.cpu().contiguous();
+    const float* cf = colors_final_cpu.ptr<float>();
+    for (size_t i = 0; i < 128 * 3; ++i) {
+        EXPECT_FLOAT_EQ(cf[i], prefix_colors_128[i]);
+    }
+    for (size_t i = 128 * 3; i < 70000 * 3; i += 97) {
+        EXPECT_TRUE(std::isfinite(cf[i]));
+        EXPECT_GE(cf[i], 0.0f);
+        EXPECT_LE(cf[i], 1.0f);
+    }
+}
+
+TEST(SlamScenePublisherTest, ColorModeTogglePreservesMatchingCountsWhenDensePublishSkipped) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setLidarColor(true);
+
+    const auto pts_a = lfs::core::Tensor::zeros({8716, 3}, lfs::core::Device::CUDA);
+    const auto pts_b = lfs::core::Tensor::zeros({7277, 3}, lfs::core::Device::CUDA);
+
+    const auto s1 = makeSnapshot(1, 1, pts_a, 8716);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+
+    // Publish a newer snapshot whose dense surface shrank, with publish_dense=false.
+    const auto s2 = makeSnapshot(2, 2, pts_b, 7277);
+    s2->depth_revision = 2;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+
+    // Toggling to RGB must keep colors aligned with the currently displayed 8716-point mesh.
+    ASSERT_NO_THROW(publisher.setLidarColor(false));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    EXPECT_EQ(depth_node->point_cloud->means.shape()[0], 8716u);
+    EXPECT_EQ(depth_node->point_cloud->colors.shape()[0], 8716u);
+
+    // Toggling back to LiDAR must also keep matching counts.
+    ASSERT_NO_THROW(publisher.setLidarColor(true));
+    EXPECT_EQ(depth_node->point_cloud->means.shape()[0], 8716u);
+    EXPECT_EQ(depth_node->point_cloud->colors.shape()[0], 8716u);
+}
+
+TEST(SlamScenePublisherTest, SparseGapFillKeepsUncoveredRegionsVisibleAndHidesCovered) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setLidarColor(false);
+
+    // Dense cloud covers region A (x in [0, 10]) with 20000 points; sparse has 4 points in region A
+    // and 4 points far away in uncovered region B (x in [50, 53]).
+    constexpr size_t kDenseCount = 20000;
+    std::vector<float> dense_a(kDenseCount * 3);
+    for (size_t i = 0; i < kDenseCount; ++i) {
+        dense_a[3 * i + 0] = float(i % 200) * 0.05f;
+        dense_a[3 * i + 1] = float((i / 200) % 100) * 0.05f;
+        dense_a[3 * i + 2] = 0.0f;
+    }
+    const auto dense_a_gpu = lfs::core::Tensor::from_vector(dense_a, {kDenseCount, 3}, lfs::core::Device::CUDA);
+
+    auto s1 = makeSnapshot(1, 1, dense_a_gpu, kDenseCount);
+    s1->map_points = 8;
+    s1->points = lfs::core::Tensor::from_vector(
+        std::vector<float>{
+            1.0f, 1.0f, 0.0f,  // covered by region A
+            2.0f, 2.0f, 0.0f,  // covered by region A
+            5.0f, 2.0f, 0.0f,  // covered by region A
+            8.0f, 3.0f, 0.0f,  // covered by region A
+            50.0f, 0.0f, 0.0f, // uncovered region B
+            51.0f, 0.0f, 0.0f, // uncovered region B
+            52.0f, 0.0f, 0.0f, // uncovered region B
+            53.0f, 0.0f, 0.0f, // uncovered region B
+        },
+        {8, 3}, lfs::core::Device::CPU);
+    s1->colors = lfs::core::Tensor::ones({8, 3}, lfs::core::Device::CPU);
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    auto* sparse_node = scene.getNode("Camera Tracking Points");
+    ASSERT_NE(sparse_node, nullptr);
+    ASSERT_NE(sparse_node->point_cloud, nullptr);
+    // Must stay visible (never hidden by raw count) and retain only the 4 uncovered sparse points.
+    EXPECT_TRUE(sparse_node->visible);
+    EXPECT_EQ(sparse_node->point_cloud->means.shape()[0], 4u);
+    EXPECT_EQ(sparse_node->point_cloud->colors.shape()[0], 4u);
+    EXPECT_EQ(sparse_node->gaussian_count, 4u);
+
+    // Toggling LiDAR <-> RGB must preserve matching counts on the filtered sparse cloud.
+    ASSERT_NO_THROW(publisher.setLidarColor(true));
+    EXPECT_EQ(sparse_node->point_cloud->means.shape()[0], 4u);
+    EXPECT_EQ(sparse_node->point_cloud->colors.shape()[0], 4u);
+    ASSERT_NO_THROW(publisher.setLidarColor(false));
+    EXPECT_EQ(sparse_node->point_cloud->means.shape()[0], 4u);
+    EXPECT_EQ(sparse_node->point_cloud->colors.shape()[0], 4u);
+
+    // Now expand dense cloud to cover region B too -> 100% spatial coverage auto-hides sparse cleanly.
+    std::vector<float> dense_ab = dense_a;
+    for (float x = 50.0f; x <= 53.0f; x += 0.5f) {
+        dense_ab.push_back(x);
+        dense_ab.push_back(0.0f);
+        dense_ab.push_back(0.0f);
+    }
+    const size_t ab_count = dense_ab.size() / 3;
+    const auto dense_ab_gpu = lfs::core::Tensor::from_vector(dense_ab, {ab_count, 3}, lfs::core::Device::CUDA);
+    auto s2 = makeSnapshot(2, 2, dense_ab_gpu, ab_count);
+    s2->depth_revision = 2;
+    s2->map_points = s1->map_points;
+    s2->points = s1->points;
+    s2->colors = s1->colors;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    EXPECT_FALSE(sparse_node->visible);
+}
+
+TEST(SlamScenePublisherTest, AutoIndoorCeilingCutawayHidesOverheadSlabWithoutMutatingSource) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Auto);
+
+    // Dataset convention: +Y is down, so up_vec = (0, -1, 0) for identity alignment.
+    // Camera sits at y = 0; floor is at y = +1.0 (dh = -1.0, normal up = (0, -1, 0));
+    // indoor ceiling is at y = -0.8 (dh = +0.8, normal down = (0, +1, 0)).
+    constexpr size_t kFloor = 600;
+    constexpr size_t kCeil = 400;
+    constexpr size_t kTotal = kFloor + kCeil;
+    std::vector<float> pts(kTotal * 3);
+    std::vector<float> nrms(kTotal * 3);
+    std::vector<float> cols(kTotal * 3, 0.5f);
+    for (size_t i = 0; i < kFloor; ++i) {
+        pts[3 * i + 0] = float(i % 30) * 0.1f;
+        pts[3 * i + 1] = 1.0f;
+        pts[3 * i + 2] = float(i / 30) * 0.1f;
+        nrms[3 * i + 0] = 0.0f;
+        nrms[3 * i + 1] = -1.0f;
+        nrms[3 * i + 2] = 0.0f;
+    }
+    for (size_t i = 0; i < kCeil; ++i) {
+        const size_t idx = kFloor + i;
+        pts[3 * idx + 0] = float(i % 20) * 0.1f;
+        pts[3 * idx + 1] = -0.8f;
+        pts[3 * idx + 2] = float(i / 20) * 0.1f;
+        nrms[3 * idx + 0] = 0.0f;
+        nrms[3 * idx + 1] = 1.0f;
+        nrms[3 * idx + 2] = 0.0f;
+    }
+    const auto pts_gpu = lfs::core::Tensor::from_vector(pts, {kTotal, 3}, lfs::core::Device::CUDA);
+    const auto nrms_gpu = lfs::core::Tensor::from_vector(nrms, {kTotal, 3}, lfs::core::Device::CUDA);
+    const auto cols_gpu = lfs::core::Tensor::from_vector(cols, {kTotal, 3}, lfs::core::Device::CUDA);
+
+    auto s = makeSnapshot(1, 1, pts_gpu, kTotal);
+    s->depth_colors = cols_gpu;
+    s->depth_normals = nrms_gpu;
+    lfs::slam::CameraSample cam;
+    cam.id = 0;
+    cam.center = {1.0, 0.0, 1.0};
+    s->trajectory = {cam};
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+    EXPECT_TRUE(publisher.ceilingCutawayActive());
+
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    const auto disp_cpu = depth_node->point_cloud->means.cpu().contiguous();
+    const float* d = disp_cpu.ptr<float>();
+    size_t floor_finite = 0;
+    size_t ceil_nan = 0;
+    for (size_t i = 0; i < kFloor; ++i)
+        floor_finite += std::isfinite(d[3 * i]) ? 1 : 0;
+    for (size_t i = kFloor; i < kTotal; ++i)
+        ceil_nan += std::isnan(d[3 * i]) ? 1 : 0;
+    EXPECT_EQ(floor_finite, kFloor);
+    EXPECT_EQ(ceil_nan, kCeil);
+
+    // Source snapshot points must remain 100% finite & unmutated (lossless PLY export).
+    const auto src_cpu = pts_gpu.cpu().contiguous();
+    for (size_t i = 0; i < kTotal * 3; ++i)
+        EXPECT_TRUE(std::isfinite(src_cpu.ptr<float>()[i]));
+
+    // Toggling cutaway off restores all ceiling points immediately.
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+    EXPECT_FALSE(publisher.ceilingCutawayActive());
+    const auto full_cpu = depth_node->point_cloud->means.cpu().contiguous();
+    for (size_t i = 0; i < kTotal * 3; ++i)
+        EXPECT_TRUE(std::isfinite(full_cpu.ptr<float>()[i]));
+}
+
+TEST(SlamScenePublisherTest, AutoIndoorCeilingCutawayStaysOffForOutdoorScene) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Auto);
+
+    // Outdoor scene: ground below camera (normal up) + tall vertical facades above camera (horizontal normals).
+    constexpr size_t kTotal = 800;
+    std::vector<float> pts(kTotal * 3);
+    std::vector<float> nrms(kTotal * 3);
+    std::vector<float> cols(kTotal * 3, 0.5f);
+    for (size_t i = 0; i < 400; ++i) {
+        pts[3 * i + 0] = float(i % 20) * 0.2f;
+        pts[3 * i + 1] = 1.5f;
+        pts[3 * i + 2] = float(i / 20) * 0.2f;
+        nrms[3 * i + 1] = -1.0f; // ground up
+    }
+    for (size_t i = 400; i < kTotal; ++i) {
+        pts[3 * i + 0] = float((i - 400) % 20) * 0.2f;
+        pts[3 * i + 1] = -2.5f; // high facade
+        pts[3 * i + 2] = 4.0f;
+        nrms[3 * i + 2] = -1.0f; // horizontal wall normal
+    }
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kTotal, 3}, lfs::core::Device::CUDA), kTotal);
+    s->depth_colors = lfs::core::Tensor::from_vector(cols, {kTotal, 3}, lfs::core::Device::CUDA);
+    s->depth_normals = lfs::core::Tensor::from_vector(nrms, {kTotal, 3}, lfs::core::Device::CUDA);
+    lfs::slam::CameraSample cam;
+    cam.center = {2.0, 0.0, 2.0};
+    s->trajectory = {cam};
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+    EXPECT_FALSE(publisher.ceilingCutawayActive());
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    const auto disp_cpu = depth_node->point_cloud->means.cpu().contiguous();
+    for (size_t i = 0; i < kTotal * 3; ++i)
+        EXPECT_TRUE(std::isfinite(disp_cpu.ptr<float>()[i]));
+}
+
+TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFill) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    auto s = makeSnapshot(
+        1, 1,
+        lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 0.2f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CUDA),
+        2);
+    s->running = true;
+    s->depth_colors = lfs::core::Tensor::from_vector({0.5f, 0.2f, 0.1f, 0.5f, 0.2f, 0.1f}, {2, 3},
+                                                     lfs::core::Device::CUDA);
+    s->depth_normals = lfs::core::Tensor::from_vector({0.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f}, {2, 3},
+                                                      lfs::core::Device::CUDA);
+    s->points = lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CPU);
+    s->colors = lfs::core::Tensor::from_vector({0.8f, 0.4f, 0.2f, 0.2f, 0.8f, 0.4f}, {2, 3}, lfs::core::Device::CPU);
+
+    lfs::slam::CameraSample cam0;
+    cam0.id = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    lfs::slam::CameraSample cam1;
+    cam1.id = UINT32_MAX;
+    cam1.center = {0.0, 0.0, 0.5};
+    s->trajectory = {cam0, cam1};
+    s->cameras = {cam1};
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    // Defaults: overlays active, trajectory populated, sparse gap-fill visible, cyan wavefront active.
+    auto overlay = lfs::vis::getSlamLiveOverlayData();
+    EXPECT_TRUE(overlay.active);
+    EXPECT_TRUE(overlay.options.show_overlays);
+    EXPECT_FALSE(overlay.trajectory_segments.empty());
+    EXPECT_FALSE(overlay.live_frustums.empty());
+
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    auto* sparse_node = scene.getNode("Camera Tracking Points");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(sparse_node, nullptr);
+    EXPECT_TRUE(sparse_node->visible);
+
+    const auto cols_wave_on = depth_node->point_cloud->colors.cpu().contiguous();
+    const float blue_wave_on = cols_wave_on.ptr<float>()[2];
+
+    // Turn scan wavefront off: cyan tint drops immediately without mutating source RGB.
+    auto opts = publisher.visualOptions();
+    opts.scan_wavefront = false;
+    publisher.setVisualOptions(opts);
+    const auto cols_wave_off = depth_node->point_cloud->colors.cpu().contiguous();
+    EXPECT_LT(cols_wave_off.ptr<float>()[2], blue_wave_on);
+
+    // Toggle individual overlay layers off while keeping master overlays enabled.
+    opts.show_trajectory_ribbon = false;
+    opts.show_scan_beam = false;
+    opts.show_sighting_rays = false;
+    publisher.setVisualOptions(opts);
+    overlay = lfs::vis::getSlamLiveOverlayData();
+    EXPECT_TRUE(overlay.active);
+    EXPECT_TRUE(overlay.trajectory_segments.empty());
+    EXPECT_FALSE(overlay.options.show_scan_beam);
+    EXPECT_FALSE(overlay.options.show_sighting_rays);
+    EXPECT_TRUE(overlay.options.show_camera_frustum);
+
+    // Master overlay switch clears live overlay data immediately.
+    opts.show_overlays = false;
+    publisher.setVisualOptions(opts);
+    overlay = lfs::vis::getSlamLiveOverlayData();
+    EXPECT_FALSE(overlay.active);
+
+    // Turning sparse gap-fill off hides the sparse cloud when dense surface exists, and back on restores it.
+    opts.sparse_gap_fill = false;
+    publisher.setVisualOptions(opts);
+    EXPECT_FALSE(sparse_node->visible);
+
+    opts.sparse_gap_fill = true;
+    opts.show_overlays = true;
+    opts.show_trajectory_ribbon = true;
+    publisher.setVisualOptions(opts);
+    EXPECT_TRUE(sparse_node->visible);
+    overlay = lfs::vis::getSlamLiveOverlayData();
+    EXPECT_TRUE(overlay.active);
+    EXPECT_FALSE(overlay.trajectory_segments.empty());
+}

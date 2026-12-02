@@ -74,6 +74,9 @@ namespace lfs::vis::gui {
         std::shared_ptr<lfs::core::PointCloud> point_cloud;
         const lfs::core::PointCloud* borrowed_point_cloud = nullptr;
         glm::mat4 point_cloud_transform{1.0f};
+        std::vector<glm::mat4> point_cloud_model_transforms;
+        std::shared_ptr<lfs::core::Tensor> point_cloud_transform_indices;
+        std::vector<bool> point_cloud_visibility_mask;
         std::vector<VideoExportMeshSnapshot> meshes;
         std::vector<glm::mat4> model_transforms;
         glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,

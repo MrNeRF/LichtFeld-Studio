@@ -639,12 +639,12 @@ namespace lfs::core::nn::kernels {
         // 8 consecutive rows at a fixed column hit distinct smem banks.
         // Global K/V are [n_k, d] with d <= 64; columns d..63 are a uint4 zero.
         // kPad=false is the d==64 path and must stay byte-identical.
-        template <bool kPad>
+        template <bool kPad, int Bc = kFlashBc>
         __device__ __forceinline__ void load_kv_tile(__half* Ks, __half* Vs, const __half* K,
                                                      const __half* V, int k0, int n_k, int d,
                                                      long long kv_head, int tid) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < Bc / 16; ++i) {
                 const int off = (tid + i * 128) * 8;
                 const int row = off / kFlashD;
                 const int col = off % kFlashD;
@@ -735,9 +735,10 @@ namespace lfs::core::nn::kernels {
         // tiles per block (Br=128), Q/O fragment-resident, K/V cp.async
         // double-buffered with xor-swizzle, P kept in A fragments for the PV
         // mma (no BrxBc overlay on the inner ds loop).
-        // kPad=false is compiled separately so the d==64 fast path stays
-        // byte-identical (MoGe-2).
-        template <bool kPad>
+        // The default instantiation preserves the legacy D64 schedule.
+        // Autocast uses unscaled Q, reverse 128-key tiles, FP32 softmax
+        // statistics, and FP16 probabilities for tensor-core PV products.
+        template <bool kPad, bool kAutocastSchedule = false>
         __global__ void __launch_bounds__(128, 2)
             flash_attn_d64_kernel(const __half* __restrict__ q_ptr, const __half* __restrict__ k_ptr,
                                   const __half* __restrict__ v_ptr, __half* __restrict__ o_ptr,
@@ -753,7 +754,9 @@ namespace lfs::core::nn::kernels {
 
             extern __shared__ __align__(16) char raw[];
             auto* Qs = reinterpret_cast<__half*>(raw);
-            auto* Ks0 = Qs + kFlashTile * kFlashD;
+            constexpr int kFlashBc = kAutocastSchedule ? 128 : 64;
+            constexpr int kScoreTiles = kFlashBc / 16;
+            auto* Ks0 = Qs + kFlashTile * kFlashBc;
             auto* Vs0 = Ks0 + kFlashBc * kFlashLd;
             auto* Ks1 = Vs0 + kFlashBc * kFlashLd;
             auto* Vs1 = Ks1 + kFlashBc * kFlashLd;
@@ -780,7 +783,8 @@ namespace lfs::core::nn::kernels {
 #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
                 const int q_base = q0 + tile * kFlashTile;
-                load_q_tile<kPad>(Qs, q_ptr, q_base, n_q, d, q_head, scale, tid);
+                load_q_tile<kPad>(Qs, q_ptr, q_base, n_q, d, q_head,
+                                  kAutocastSchedule ? 1.0f : scale, tid);
                 __syncthreads();
 #pragma unroll
                 for (int ds = 0; ds < 4; ++ds) {
@@ -792,26 +796,29 @@ namespace lfs::core::nn::kernels {
 
             auto* Kcur = Ks0;
             auto* Vcur = Vs0;
-            load_kv_tile<kPad>(Kcur, Vcur, k_ptr, v_ptr, 0, n_k, d, kv_head, tid);
+            const int first_key = kAutocastSchedule ? ((n_k - 1) / kFlashBc) * kFlashBc : 0;
+            load_kv_tile<kPad, kFlashBc>(Kcur, Vcur, k_ptr, v_ptr, first_key, n_k, d, kv_head, tid);
             device::cp_async_commit();
             device::cp_async_wait0();
             __syncthreads();
 
-            for (int k0 = 0; k0 < n_k; k0 += kFlashBc) {
-                const int next = k0 + kFlashBc;
+            for (int tile_index = 0; tile_index < (n_k + kFlashBc - 1) / kFlashBc; ++tile_index) {
+                const int k0 = kAutocastSchedule ? first_key - tile_index * kFlashBc
+                                                 : tile_index * kFlashBc;
+                const int next = kAutocastSchedule ? k0 - kFlashBc : k0 + kFlashBc;
                 auto* Koth = (Kcur == Ks0) ? Ks1 : Ks0;
                 auto* Voth = (Vcur == Vs0) ? Vs1 : Vs0;
-                if (next < n_k) {
-                    load_kv_tile<kPad>(Koth, Voth, k_ptr, v_ptr, next, n_k, d, kv_head, tid);
+                if (next >= 0 && next < n_k) {
+                    load_kv_tile<kPad, kFlashBc>(Koth, Voth, k_ptr, v_ptr, next, n_k, d, kv_head, tid);
                     device::cp_async_commit();
                 }
 
 #pragma unroll
                 for (int tile = 0; tile < 2; ++tile) {
                     fragment<matrix_b, 16, 16, 16, __half, col_major> k_frag;
-                    fragment<accumulator, 16, 16, 16, float> s_frag[4];
+                    fragment<accumulator, 16, 16, 16, float> s_frag[kScoreTiles];
 #pragma unroll
-                    for (int ns = 0; ns < 4; ++ns) {
+                    for (int ns = 0; ns < kScoreTiles; ++ns) {
                         fill_fragment(s_frag[ns], 0.0f);
 #pragma unroll
                         for (int ds = 0; ds < 4; ++ds) {
@@ -823,7 +830,7 @@ namespace lfs::core::nn::kernels {
 
                     float row_max[2] = {-FLT_MAX, -FLT_MAX};
 #pragma unroll
-                    for (int ns = 0; ns < 4; ++ns) {
+                    for (int ns = 0; ns < kScoreTiles; ++ns) {
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int col = base_col + (i & 1) + ((i & 4) ? 8 : 0) + ns * 16;
@@ -848,7 +855,11 @@ namespace lfs::core::nn::kernels {
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
                         m_new[r] = fmaxf(m_i[tile][r], row_max[r]);
-                        alpha[r] = (m_i[tile][r] == -FLT_MAX) ? 0.0f : expf(m_i[tile][r] - m_new[r]);
+                        alpha[r] = (m_i[tile][r] == -FLT_MAX)
+                                       ? 0.0f
+                                       : (kAutocastSchedule
+                                              ? exp2f((m_i[tile][r] - m_new[r]) * (scale * 1.4426950408889634f))
+                                              : expf(m_i[tile][r] - m_new[r]));
                     }
 #pragma unroll
                     for (int ds = 0; ds < 4; ++ds) {
@@ -859,15 +870,24 @@ namespace lfs::core::nn::kernels {
                     }
 
                     float l_add[2] = {0.0f, 0.0f};
+                    if constexpr (kAutocastSchedule) {
+                        for (int r = 0; r < 2; ++r)
+                            l_add[r] = l_i[tile][r] * alpha[r];
+                    }
 #pragma unroll
-                    for (int ns = 0; ns < 4; ++ns) {
+                    for (int ns = 0; ns < kScoreTiles; ++ns) {
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int col = base_col + (i & 1) + ((i & 4) ? 8 : 0) + ns * 16;
                             const int row_off = (i >> 1) & 1;
                             const int row = warp_row + base_row + row_off * 8;
                             const float s = s_frag[ns].x[i];
-                            const float p = (s == -FLT_MAX) ? 0.0f : expf(s - m_new[row_off]);
+                            const float p = (s == -FLT_MAX)
+                                                ? 0.0f
+                                                : (kAutocastSchedule
+                                                       ? exp2f(__fmul_rn(s, scale * 1.4426950408889634f) -
+                                                               m_new[row_off] * (scale * 1.4426950408889634f))
+                                                       : expf(s - m_new[row_off]));
                             s_frag[ns].x[i] = p;
                             l_add[row_off] += p;
                             if (row < kFlashTile) {
@@ -877,16 +897,20 @@ namespace lfs::core::nn::kernels {
                     }
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
-                        l_add[r] += __shfl_xor_sync(0xffffffffu, l_add[r], 1);
-                        l_add[r] += __shfl_xor_sync(0xffffffffu, l_add[r], 2);
-                        l_i[tile][r] = l_i[tile][r] * alpha[r] + l_add[r];
+                        if constexpr (kAutocastSchedule) {
+                            l_i[tile][r] = l_add[r];
+                        } else {
+                            l_add[r] += __shfl_xor_sync(0xffffffffu, l_add[r], 1);
+                            l_add[r] += __shfl_xor_sync(0xffffffffu, l_add[r], 2);
+                            l_i[tile][r] = l_i[tile][r] * alpha[r] + l_add[r];
+                        }
                         m_i[tile][r] = m_new[r];
                     }
                     __syncthreads();
 
-                    fragment<matrix_a, 16, 16, 16, __half, row_major> p_frag[4];
+                    fragment<matrix_a, 16, 16, 16, __half, row_major> p_frag[kScoreTiles];
 #pragma unroll
-                    for (int ns = 0; ns < 4; ++ns) {
+                    for (int ns = 0; ns < kScoreTiles; ++ns) {
                         load_matrix_sync(p_frag[ns], Ps + warp_row * kFlashBc + ns * 16, kFlashBc);
                     }
 
@@ -896,20 +920,24 @@ namespace lfs::core::nn::kernels {
                     for (int ds = 0; ds < 4; ++ds) {
                         fill_fragment(pv_frag, 0.0f);
 #pragma unroll
-                        for (int ns = 0; ns < 4; ++ns) {
+                        for (int ns = 0; ns < kScoreTiles; ++ns) {
                             load_matrix_sync(v_frag, Vcur + ns * 16 * kFlashLd + ds * 16,
                                              kFlashLd);
-                            mma_sync(pv_frag, p_frag[ns], v_frag, pv_frag);
+                            if constexpr (kAutocastSchedule)
+                                mma_sync(o_frag[tile][ds], p_frag[ns], v_frag, o_frag[tile][ds]);
+                            else
+                                mma_sync(pv_frag, p_frag[ns], v_frag, pv_frag);
                         }
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            o_frag[tile][ds].x[i] += pv_frag.x[i];
+                            if constexpr (!kAutocastSchedule)
+                                o_frag[tile][ds].x[i] += pv_frag.x[i];
                         }
                     }
                     __syncthreads();
                 }
 
-                if (next < n_k) {
+                if (next >= 0 && next < n_k) {
                     device::cp_async_wait0();
                 }
                 __syncthreads();
@@ -920,6 +948,12 @@ namespace lfs::core::nn::kernels {
 #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
                 const int q_base = q0 + tile * kFlashTile;
+                if constexpr (kAutocastSchedule) {
+                    for (int r = 0; r < 2; ++r) {
+                        l_i[tile][r] += __shfl_xor_sync(0xffffffffu, l_i[tile][r], 2);
+                        l_i[tile][r] += __shfl_xor_sync(0xffffffffu, l_i[tile][r], 1);
+                    }
+                }
                 if constexpr (!kPad) {
 #pragma unroll
                     for (int ds = 0; ds < 4; ++ds) {
@@ -1010,7 +1044,8 @@ namespace lfs::core::nn::kernels {
     void attention(const void* q, const void* k, const void* v, const void* mask, void* o,
                    int batch, int heads, int n_q, int n_k, int d, float scale,
                    long long mask_sb, long long mask_sh, long long mask_sq, long long mask_sk,
-                   bool has_mask, DataType dtype, cudaStream_t stream) {
+                   bool has_mask, DataType dtype, cudaStream_t stream,
+                   bool autocast_schedule) {
         NvtxRange nvtx("nn.op/attention");
         if (batch <= 0 || heads <= 0 || n_q <= 0 || d <= 0) {
             return;
@@ -1019,7 +1054,9 @@ namespace lfs::core::nn::kernels {
 
         if (is_half && d <= kFlashD && !has_mask && n_k > 0) {
             dim3 grid((n_q + kFlashBr - 1) / kFlashBr, batch * heads);
-            const int smem = flash_d64_smem_bytes();
+            const int smem = autocast_schedule && d == 64
+                                 ? (64 * 128 + 4 * 128 * kFlashLd) * static_cast<int>(sizeof(__half))
+                                 : flash_d64_smem_bytes();
             auto launch = [&](auto* fn, bool& smem_ready) {
                 if (!smem_ready) {
                     LFS_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(fn),
@@ -1034,8 +1071,13 @@ namespace lfs::core::nn::kernels {
                 LFS_CUDA_LAUNCH_CHECK(stream, "nn.attention.flash_d64");
             };
             if (d == kFlashD) {
-                static bool smem_d64 = false;
-                launch(flash_attn_d64_kernel<false>, smem_d64);
+                if (autocast_schedule) {
+                    static bool smem_autocast = false;
+                    launch(flash_attn_d64_kernel<false, true>, smem_autocast);
+                } else {
+                    static bool smem_d64 = false;
+                    launch(flash_attn_d64_kernel<false>, smem_d64);
+                }
             } else {
                 static bool smem_pad = false;
                 launch(flash_attn_d64_kernel<true>, smem_pad);

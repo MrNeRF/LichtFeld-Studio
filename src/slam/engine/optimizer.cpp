@@ -1,0 +1,1854 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "engine/optimizer.hpp"
+
+#include <Eigen/Cholesky>
+#include <Eigen/Dense>
+#include <Eigen/Sparse>
+#include <Eigen/SparseCholesky>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <core/logger.hpp>
+#include <tbb/blocked_range.h>
+#include <tbb/combinable.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+#include <unordered_map>
+
+namespace lfs::slam::engine {
+
+    namespace {
+        inline void huberLoss(double e2, double delta2, double& rho, double& weight) {
+            if (e2 <= delta2) {
+                rho = e2;
+                weight = 1.0;
+            } else {
+                const double sq = std::sqrt(e2);
+                const double d = std::sqrt(delta2);
+                rho = 2.0 * d * sq - delta2;
+                weight = d / sq;
+            }
+        }
+
+        // Exact inverse of symmetric positive-definite 3x3 matrix.
+        inline bool invertSym3x3(const Eigen::Matrix3d& A, Eigen::Matrix3d& A_inv) {
+            const double a00 = A(0, 0), a01 = A(0, 1), a02 = A(0, 2);
+            const double a11 = A(1, 1), a12 = A(1, 2), a22 = A(2, 2);
+            const double c00 = a11 * a22 - a12 * a12;
+            const double c01 = a02 * a12 - a01 * a22;
+            const double c02 = a01 * a12 - a02 * a11;
+            const double det = a00 * c00 + a01 * c01 + a02 * c02;
+            const double tr = a00 + a11 + a22;
+            const double det_min = std::max(1e-18, 1e-12 * tr * tr * tr);
+            if (!std::isfinite(det) || !(tr > 0.0) || det <= det_min)
+                return false;
+            const double inv_det = 1.0 / det;
+            A_inv(0, 0) = c00 * inv_det;
+            A_inv(0, 1) = A_inv(1, 0) = c01 * inv_det;
+            A_inv(0, 2) = A_inv(2, 0) = c02 * inv_det;
+            A_inv(1, 1) = (a00 * a22 - a02 * a02) * inv_det;
+            A_inv(1, 2) = A_inv(2, 1) = (a01 * a02 - a00 * a12) * inv_det;
+            A_inv(2, 2) = (a00 * a11 - a01 * a01) * inv_det;
+            return A_inv.allFinite();
+        }
+
+        Eigen::Matrix<double, 7, 7> adjointSim3(const Sim3& S) {
+            Eigen::Matrix<double, 7, 7> Ad = Eigen::Matrix<double, 7, 7>::Zero();
+            Ad.block<3, 3>(0, 0) = S.R;
+            Ad.block<3, 3>(3, 0) = skew(S.t) * S.R;
+            Ad.block<3, 3>(3, 3) = S.s * S.R;
+            Ad.block<3, 1>(3, 6) = -S.t;
+            Ad(6, 6) = 1.0;
+            return Ad;
+        }
+    } // namespace
+
+    PoseOptResult optimizePoseOnly(
+        const CameraModel& camera,
+        const SE3& initial_pose_cw,
+        std::vector<PoseOnlyObs>& observations,
+        const std::optional<RotationPrior>& rot_prior,
+        const int iterations_per_round,
+        const std::optional<PositionPrior>& pos_prior) {
+        PoseOptResult result;
+        result.pose_cw = initial_pose_cw;
+        if (observations.empty())
+            return result;
+
+        constexpr std::array<double, 2> kHuberDeltas = {3.5, 2.447};
+        constexpr std::array<double, 2> kChi2Cutoffs = {9.210, 5.991};
+
+        SE3 pose = initial_pose_cw;
+        const bool use_rot_prior = rot_prior && rot_prior->inv_var > 0.0 && rot_prior->R_cw_prior.allFinite();
+        const bool use_pos_prior = pos_prior && pos_prior->inv_var > 0.0 && pos_prior->center_prior.allFinite();
+
+        for (int round = 0; round < 2; ++round) {
+            const double delta2 = kHuberDeltas[round] * kHuberDeltas[round];
+            double lambda = 1e-3;
+
+            auto eval_cost = [&](const SE3& T) {
+                double cost = 0.0;
+                for (const auto& obs : observations) {
+                    if (obs.outlier)
+                        continue;
+                    const Eigen::Vector3d p_rig = T * obs.world;
+                    Eigen::Vector2d uv;
+                    if (!camera.projectRig(obs.sensor, p_rig, uv, false)) {
+                        cost += 25.0 * delta2;
+                        continue;
+                    }
+                    const double e2 = obs.inv_var * (uv - obs.pixel).squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, delta2, rho, w);
+                    cost += rho;
+                }
+                if (use_rot_prior) {
+                    const Eigen::Vector3d r_rot = logSO3(T.R * rot_prior->R_cw_prior.transpose());
+                    cost += rot_prior->inv_var * r_rot.squaredNorm();
+                }
+                if (use_pos_prior) {
+                    const Eigen::Vector3d r_pos = T.center() - pos_prior->center_prior;
+                    const double e2 = pos_prior->inv_var * r_pos.squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, pos_prior->huber_delta * pos_prior->huber_delta, rho, w);
+                    cost += rho;
+                }
+                return cost;
+            };
+
+            double current_cost = eval_cost(pose);
+            for (int iter = 0; iter < iterations_per_round; ++iter) {
+                Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+                size_t valid = 0;
+
+                for (const auto& obs : observations) {
+                    if (obs.outlier)
+                        continue;
+                    const Eigen::Vector3d p_rig = pose * obs.world;
+                    Eigen::Vector2d uv;
+                    Eigen::Matrix<double, 2, 3> J_proj;
+                    if (!camera.projectRigWithJacobian(obs.sensor, p_rig, uv, J_proj, false))
+                        continue;
+                    const Eigen::Vector2d r = uv - obs.pixel;
+                    const double e2 = obs.inv_var * r.squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, delta2, rho, w);
+                    const double wi = w * obs.inv_var;
+
+                    Eigen::Matrix<double, 2, 6> J;
+                    J.leftCols<3>() = -J_proj * skew(p_rig);
+                    J.rightCols<3>() = J_proj;
+                    H.noalias() += wi * (J.transpose() * J);
+                    g.noalias() += wi * (J.transpose() * r);
+                    ++valid;
+                }
+                if (valid < 4)
+                    break;
+
+                if (use_rot_prior) {
+                    const Eigen::Vector3d r_rot = logSO3(pose.R * rot_prior->R_cw_prior.transpose());
+                    const Eigen::Matrix3d J_r = Eigen::Matrix3d::Identity() - 0.5 * skew(r_rot);
+                    H.topLeftCorner<3, 3>().noalias() += rot_prior->inv_var * (J_r.transpose() * J_r);
+                    g.head<3>().noalias() += rot_prior->inv_var * (J_r.transpose() * r_rot);
+                }
+                if (use_pos_prior) {
+                    const Eigen::Vector3d r_pos = pose.center() - pos_prior->center_prior;
+                    const double e2 = pos_prior->inv_var * r_pos.squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, pos_prior->huber_delta * pos_prior->huber_delta, rho, w);
+                    const double wi = w * pos_prior->inv_var;
+                    // Under T' = exp([w, v]) * T, C' = C - R^T * v => J = [0, -R^T], J^T J = I, J^T r = -R * r.
+                    H.bottomRightCorner<3, 3>().diagonal().array() += wi;
+                    g.tail<3>().noalias() -= wi * (pose.R * r_pos);
+                }
+
+                bool accepted = false;
+                for (int trial = 0; trial < 6; ++trial) {
+                    Eigen::Matrix<double, 6, 6> A = H;
+                    for (int k = 0; k < 6; ++k)
+                        A(k, k) += lambda * std::max(1e-4, H(k, k));
+                    Eigen::LDLT<Eigen::Matrix<double, 6, 6>> ldlt(A);
+                    if (ldlt.info() != Eigen::Success) {
+                        lambda *= 4.0;
+                        continue;
+                    }
+                    const Eigen::Matrix<double, 6, 1> dx = ldlt.solve(-g);
+                    if (!dx.allFinite()) {
+                        lambda *= 4.0;
+                        continue;
+                    }
+                    const SE3 cand = expSE3(dx) * pose;
+                    const double cand_cost = eval_cost(cand);
+                    if (std::isfinite(cand_cost) && cand_cost <= current_cost) {
+                        pose = cand;
+                        const double step_norm = dx.norm();
+                        current_cost = cand_cost;
+                        lambda = std::max(1e-8, lambda * 0.35);
+                        accepted = true;
+                        if (step_norm < 1e-6)
+                            iter = iterations_per_round;
+                        break;
+                    }
+                    lambda = std::min(1e7, lambda * 4.0);
+                }
+                if (!accepted)
+                    break;
+            }
+
+            // Update outlier mask after each round (re-admit previously rejected points if they now fit).
+            const double chi2_cut = kChi2Cutoffs[round];
+            size_t inlier_count = 0;
+            for (auto& obs : observations) {
+                const Eigen::Vector3d p_rig = pose * obs.world;
+                Eigen::Vector2d uv;
+                if (camera.projectRig(obs.sensor, p_rig, uv, true)) {
+                    const double e2 = obs.inv_var * (uv - obs.pixel).squaredNorm();
+                    obs.outlier = !(e2 < chi2_cut);
+                } else {
+                    obs.outlier = true;
+                }
+                if (!obs.outlier)
+                    ++inlier_count;
+            }
+            if (inlier_count < 6)
+                break;
+        }
+
+        double err_sq_sum = 0.0;
+        size_t inliers = 0;
+        for (const auto& obs : observations) {
+            if (obs.outlier)
+                continue;
+            const Eigen::Vector3d p_rig = pose * obs.world;
+            Eigen::Vector2d uv;
+            if (camera.projectRig(obs.sensor, p_rig, uv, true)) {
+                err_sq_sum += (uv - obs.pixel).squaredNorm();
+                ++inliers;
+            }
+        }
+        result.pose_cw = pose;
+        result.inliers = inliers;
+        result.rmse_px = inliers > 0 ? std::sqrt(err_sq_sum / double(inliers)) : 0.0;
+        return result;
+    }
+
+    size_t optimizeSim3Bidirectional(
+        const CameraModel& camera,
+        const SE3& T_a_cw,
+        const SE3& T_b_cw,
+        Sim3& S_a_from_b,
+        const std::vector<Sim3Observation>& observations,
+        std::vector<uint8_t>& inliers,
+        const bool fix_scale,
+        const double threshold_px,
+        const int max_iterations) {
+        const size_t n = observations.size();
+        if (n < 6 || inliers.size() != n)
+            return 0;
+
+        std::vector<Eigen::Vector3d> pa_cam(n), pb_cam(n);
+        for (size_t i = 0; i < n; ++i) {
+            pa_cam[i] = T_a_cw * observations[i].point_a;
+            pb_cam[i] = T_b_cw * observations[i].point_b;
+        }
+
+        const int dof = fix_scale ? 6 : 7;
+        const double delta2 = threshold_px * threshold_px;
+        double lambda = 1e-3;
+
+        auto eval_cost = [&](const Sim3& S) {
+            const Sim3 S_inv = S.inverse();
+            double cost = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                if (!inliers[i])
+                    continue;
+                Eigen::Vector2d uva, uvb;
+                if (camera.projectRig(observations[i].sensor_a, S * pb_cam[i], uva, false)) {
+                    double rho = 0.0, w = 1.0;
+                    huberLoss((uva - observations[i].pixel_a).squaredNorm(), delta2, rho, w);
+                    cost += rho;
+                } else {
+                    cost += 25.0 * delta2;
+                }
+                if (camera.projectRig(observations[i].sensor_b, S_inv * pa_cam[i], uvb, false)) {
+                    double rho = 0.0, w = 1.0;
+                    huberLoss((uvb - observations[i].pixel_b).squaredNorm(), delta2, rho, w);
+                    cost += rho;
+                } else {
+                    cost += 25.0 * delta2;
+                }
+            }
+            return cost;
+        };
+
+        double cur_cost = eval_cost(S_a_from_b);
+        for (int iter = 0; iter < max_iterations; ++iter) {
+            const Sim3 S_inv = S_a_from_b.inverse();
+            Eigen::MatrixXd H = Eigen::MatrixXd::Zero(dof, dof);
+            Eigen::VectorXd g = Eigen::VectorXd::Zero(dof);
+
+            for (size_t i = 0; i < n; ++i) {
+                if (!inliers[i])
+                    continue;
+                // Forward residual: proj_a(S * pb_cam) - pixel_a
+                // Under S -> expSim3(d) * S: p' = S*pb -> p' - [p']_x d_w + d_v + p' * d_s
+                {
+                    const Eigen::Vector3d p = S_a_from_b * pb_cam[i];
+                    Eigen::Vector2d uv;
+                    Eigen::Matrix<double, 2, 3> Jp;
+                    if (camera.projectRigWithJacobian(observations[i].sensor_a, p, uv, Jp, false)) {
+                        const Eigen::Vector2d r = uv - observations[i].pixel_a;
+                        double rho = 0.0, w = 1.0;
+                        huberLoss(r.squaredNorm(), delta2, rho, w);
+                        Eigen::MatrixXd J(2, dof);
+                        J.block<2, 3>(0, 0) = -Jp * skew(p);
+                        J.block<2, 3>(0, 3) = Jp;
+                        if (!fix_scale)
+                            J.col(6) = Jp * p;
+                        H.noalias() += w * (J.transpose() * J);
+                        g.noalias() += w * (J.transpose() * r);
+                    }
+                }
+                // Reverse residual: proj_b(S^{-1} * pa_cam) - pixel_b
+                // Under S -> expSim3(d) * S: S^{-1} -> S^{-1} * expSim3(-d)
+                // q = S^{-1} * pa; dq = -(1/s)*R^T * (- [pa]_x d_w + d_v + pa * d_s)
+                {
+                    const Eigen::Vector3d q = S_inv * pa_cam[i];
+                    Eigen::Vector2d uv;
+                    Eigen::Matrix<double, 2, 3> Jp;
+                    if (camera.projectRigWithJacobian(observations[i].sensor_b, q, uv, Jp, false)) {
+                        const Eigen::Vector2d r = uv - observations[i].pixel_b;
+                        double rho = 0.0, w = 1.0;
+                        huberLoss(r.squaredNorm(), delta2, rho, w);
+                        const Eigen::Matrix<double, 2, 3> Jq = -(Jp * (S_inv.s * S_inv.R));
+                        Eigen::MatrixXd J(2, dof);
+                        J.block<2, 3>(0, 0) = -Jq * skew(pa_cam[i]);
+                        J.block<2, 3>(0, 3) = Jq;
+                        if (!fix_scale)
+                            J.col(6) = Jq * pa_cam[i];
+                        H.noalias() += w * (J.transpose() * J);
+                        g.noalias() += w * (J.transpose() * r);
+                    }
+                }
+            }
+
+            bool accepted = false;
+            for (int trial = 0; trial < 6; ++trial) {
+                Eigen::MatrixXd A = H;
+                for (int k = 0; k < dof; ++k)
+                    A(k, k) += lambda * std::max(1e-4, H(k, k));
+                Eigen::LDLT<Eigen::MatrixXd> ldlt(A);
+                if (ldlt.info() != Eigen::Success) {
+                    lambda *= 4.0;
+                    continue;
+                }
+                const Eigen::VectorXd dx = ldlt.solve(-g);
+                if (!dx.allFinite()) {
+                    lambda *= 4.0;
+                    continue;
+                }
+                Eigen::Matrix<double, 7, 1> xi = Eigen::Matrix<double, 7, 1>::Zero();
+                xi.head(dof) = dx;
+                Sim3 cand = expSim3(xi) * S_a_from_b;
+                if (fix_scale)
+                    cand.s = 1.0;
+                const double cand_cost = eval_cost(cand);
+                if (std::isfinite(cand_cost) && cand_cost <= cur_cost) {
+                    S_a_from_b = cand;
+                    cur_cost = cand_cost;
+                    lambda = std::max(1e-8, lambda * 0.35);
+                    accepted = true;
+                    if (dx.norm() < 1e-6)
+                        iter = max_iterations;
+                    break;
+                }
+                lambda = std::min(1e7, lambda * 4.0);
+            }
+            if (!accepted)
+                break;
+        }
+
+        // Reclassify inliers
+        const Sim3 S_inv = S_a_from_b.inverse();
+        const double thresh2 = threshold_px * threshold_px;
+        size_t count = 0;
+        for (size_t i = 0; i < n; ++i) {
+            Eigen::Vector2d uva, uvb;
+            const bool ok_a = camera.projectRig(observations[i].sensor_a, S_a_from_b * pb_cam[i], uva, true);
+            const bool ok_b = camera.projectRig(observations[i].sensor_b, S_inv * pa_cam[i], uvb, true);
+            inliers[i] = (ok_a && ok_b &&
+                          (uva - observations[i].pixel_a).squaredNorm() < thresh2 &&
+                          (uvb - observations[i].pixel_b).squaredNorm() < thresh2)
+                             ? uint8_t(1)
+                             : uint8_t(0);
+            if (inliers[i])
+                ++count;
+        }
+        return count;
+    }
+
+    BaStats optimizeBundleAdjustment(
+        const CameraModel& camera,
+        std::vector<BaPose>& poses,
+        std::vector<BaPoint>& points,
+        std::vector<BaEdge>& edges,
+        const std::vector<BaRelRotPrior>& rot_priors,
+        const BaOptions& options,
+        std::stop_token stop,
+        CameraModel* refined_camera,
+        const std::vector<BaPosPrior>& pos_priors,
+        const std::vector<BaAbsRotPrior>& abs_rot_priors) {
+        BaStats stats;
+        const auto start_time = std::chrono::steady_clock::now();
+        const auto over_budget = [&] {
+            if (stop.stop_requested())
+                return true;
+            if (options.budget_seconds <= 0.0)
+                return false;
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count() >=
+                   options.budget_seconds;
+        };
+
+        std::vector<int> pose_to_var(poses.size(), -1);
+        int n_var = 0;
+        for (size_t i = 0; i < poses.size(); ++i) {
+            if (!poses[i].fixed)
+                pose_to_var[i] = n_var++;
+        }
+        if (n_var == 0 || points.empty() || edges.empty())
+            return stats;
+
+        // Joint monocular perspective intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block.
+        constexpr int kIntrDim = 5;
+        const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
+                              !camera.isRig() && !camera.isFisheye() &&
+                              poses.size() >= 6 && points.size() >= 40;
+        CameraModel active_cam = camera;
+        const Calibration cal0 = camera.monoCalibration();
+        const double f0 = std::max(50.0, 0.5 * (cal0.fx + cal0.fy));
+        const double cx0 = cal0.cx;
+        const double cy0 = cal0.cy;
+        const double k1_0 = cal0.k[0];
+        const double k2_0 = cal0.k[1];
+        const double img_dim0 = std::max(100.0, double(std::max(cal0.width, cal0.height)));
+        const Eigen::Matrix<double, kIntrDim, 1> intr_prior_w =
+            (Eigen::Matrix<double, kIntrDim, 1>()
+                 << 1.0 / ((0.60 * f0) * (0.60 * f0)),
+             1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)),
+             1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)),
+             1.0 / (0.40 * 0.40),
+             1.0 / (0.30 * 0.30))
+                .finished();
+
+        auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
+            const auto& c = cam.monoCalibration();
+            Eigen::Matrix<double, kIntrDim, 1> d;
+            d << 0.5 * (c.fx + c.fy) - f0, c.cx - cx0, c.cy - cy0, c.k[0] - k1_0, c.k[1] - k2_0;
+            return d;
+        };
+
+        auto apply_intrinsics_step = [&](const CameraModel& base,
+                                         const Eigen::Matrix<double, kIntrDim, 1>& di) -> CameraModel {
+            Calibration c = base.monoCalibration();
+            const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], 0.32 * f0, 2.5 * f0);
+            const double cx_new = std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width));
+            const double cy_new = std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height));
+            const double k1_new = std::clamp(c.k[0] + di[3], -0.8, 0.8);
+            const double k2_new = std::clamp(c.k[1] + di[4], -0.8, 0.8);
+            c.fx = f_new;
+            c.fy = f_new;
+            c.cx = cx_new;
+            c.cy = cy_new;
+            c.k[0] = k1_new;
+            c.k[1] = k2_new;
+            if (std::abs(k1_new) > 1e-9 || std::abs(k2_new) > 1e-9 || std::abs(c.k[2]) > 1e-9 ||
+                std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9) {
+                c.model = Calibration::Model::RadialTangential;
+            }
+            return CameraModel::fromMono(c);
+        };
+
+        auto mono_intrinsics_jacobian = [](const CameraModel& cam, const Eigen::Vector3d& p_rig,
+                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+            if (p_rig.z() <= 1e-6)
+                return false;
+            const auto& c = cam.monoCalibration();
+            const double inv_z = 1.0 / p_rig.z();
+            const double a = p_rig.x() * inv_z;
+            const double b = p_rig.y() * inv_z;
+            const double r2 = a * a + b * b;
+            if (r2 > 16.0)
+                return false;
+            const double r4 = r2 * r2;
+            const double radial = 1.0 + r2 * (c.k[0] + r2 * (c.k[1] + r2 * c.k[2]));
+            const double dx = a * radial + 2.0 * c.p1 * a * b + c.p2 * (r2 + 2.0 * a * a);
+            const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
+            const double f = 0.5 * (c.fx + c.fy);
+            J_i(0, 0) = dx;
+            J_i(0, 1) = 1.0;
+            J_i(0, 2) = 0.0;
+            J_i(0, 3) = f * a * r2;
+            J_i(0, 4) = f * a * r4;
+            J_i(1, 0) = dy;
+            J_i(1, 1) = 0.0;
+            J_i(1, 2) = 1.0;
+            J_i(1, 3) = f * b * r2;
+            J_i(1, 4) = f * b * r4;
+            return J_i.allFinite();
+        };
+
+        // Build per-point and per-variable-camera adjacency lists of edge indices once.
+        std::vector<std::vector<size_t>> point_edges(points.size());
+        std::vector<std::vector<size_t>> cam_edges(n_var);
+        for (size_t ei = 0; ei < edges.size(); ++ei) {
+            const auto& e = edges[ei];
+            if (e.point_idx >= 0 && size_t(e.point_idx) < points.size()) {
+                point_edges[e.point_idx].push_back(ei);
+                const int vc = (e.pose_idx >= 0 && size_t(e.pose_idx) < pose_to_var.size())
+                                   ? pose_to_var[e.pose_idx]
+                                   : -1;
+                if (vc >= 0)
+                    cam_edges[vc].push_back(ei);
+            }
+        }
+
+        const double delta2 = options.huber_delta_px * options.huber_delta_px;
+        const bool use_dense = (n_var <= 40);
+        const int cam_dim = 6 * n_var;
+
+        auto eval_total_cost = [&](const std::vector<BaPose>& P, const std::vector<BaPoint>& X,
+                                   const CameraModel& cam) {
+            auto edge_cost_range = [&](size_t begin, size_t end) {
+                double sum = 0.0;
+                for (size_t ei = begin; ei < end; ++ei) {
+                    const auto& e = edges[ei];
+                    if (e.outlier || X[e.point_idx].outlier)
+                        continue;
+                    const Eigen::Vector3d p_rig = P[e.pose_idx].pose_cw * X[e.point_idx].pos;
+                    Eigen::Vector2d uv;
+                    if (!cam.projectRig(e.sensor, p_rig, uv, false)) {
+                        sum += 25.0 * delta2;
+                        continue;
+                    }
+                    const double e2 = e.inv_var * (uv - e.pixel).squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, delta2, rho, w);
+                    sum += rho;
+                }
+                return sum;
+            };
+            double total = 0.0;
+            if (edges.size() >= 1024) {
+                total = tbb::parallel_reduce(
+                    tbb::blocked_range<size_t>(0, edges.size(), 512), 0.0,
+                    [&](const tbb::blocked_range<size_t>& r, double init) {
+                        return init + edge_cost_range(r.begin(), r.end());
+                    },
+                    std::plus<double>{});
+            } else {
+                total = edge_cost_range(0, edges.size());
+            }
+            for (const auto& rp : rot_priors) {
+                if (!(rp.inv_var > 0.0))
+                    continue;
+                const Eigen::Matrix3d err_R = P[rp.pose_j].pose_cw.R * P[rp.pose_i].pose_cw.R.transpose() * rp.R_ji_meas.transpose();
+                const Eigen::Vector3d r = logSO3(err_R);
+                total += rp.inv_var * r.squaredNorm();
+            }
+            for (const auto& pp : pos_priors) {
+                if (!(pp.inv_var > 0.0) || pp.pose_idx < 0 || size_t(pp.pose_idx) >= P.size())
+                    continue;
+                const Eigen::Vector3d r = P[pp.pose_idx].pose_cw.center() - pp.center_prior;
+                const double e2 = pp.inv_var * r.squaredNorm();
+                double rho = 0.0, w = 1.0;
+                huberLoss(e2, pp.huber_delta * pp.huber_delta, rho, w);
+                total += rho;
+            }
+            for (const auto& ap : abs_rot_priors) {
+                if (!(ap.inv_var > 0.0) || ap.pose_idx < 0 || size_t(ap.pose_idx) >= P.size())
+                    continue;
+                const Eigen::Vector3d r = logSO3(P[ap.pose_idx].pose_cw.R * ap.R_cw_prior.transpose());
+                const double e2 = ap.inv_var * r.squaredNorm();
+                double rho = 0.0, w = 1.0;
+                huberLoss(e2, ap.huber_delta * ap.huber_delta, rho, w);
+                total += rho;
+            }
+            if (opt_mono) {
+                const auto d = intr_delta_from_init(cam);
+                total += (intr_prior_w.array() * d.array().square()).sum();
+            }
+            return total;
+        };
+
+        stats.initial_cost = eval_total_cost(poses, points, active_cam);
+        double current_cost = stats.initial_cost;
+        double lambda = std::clamp(options.initial_lambda, 1e-8, 1e3);
+        double nu = 2.0;
+
+        // Shared normal-equation and Schur buffers allocated ONCE per BA call (reused across passes).
+        std::vector<Eigen::Matrix<double, 6, 6>> H_cc(n_var);
+        std::vector<Eigen::Matrix<double, 6, 1>> g_c(n_var);
+        std::vector<Eigen::Matrix<double, 6, kIntrDim>> H_ci(opt_mono ? size_t(n_var) : size_t(0));
+        Eigen::Matrix<double, kIntrDim, kIntrDim> H_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
+        Eigen::Matrix<double, kIntrDim, 1> g_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+        std::vector<Eigen::Matrix3d> H_pp(points.size());
+        std::vector<Eigen::Vector3d> g_p(points.size());
+        struct ActiveEdgeBlock {
+            int var_c = -1;
+            bool has_intr = false;
+            Eigen::Matrix<double, 6, 3> W_cp = Eigen::Matrix<double, 6, 3>::Zero();
+            Eigen::Matrix<double, kIntrDim, 3> W_ip = Eigen::Matrix<double, kIntrDim, 3>::Zero();
+        };
+        std::vector<ActiveEdgeBlock> edge_blocks(edges.size());
+        std::vector<uint8_t> point_active(points.size(), 0);
+        std::vector<Eigen::Matrix3d> H_pp_inv(points.size());
+        std::vector<uint8_t> H_pp_ok(points.size(), 0);
+        std::vector<Eigen::Matrix<double, 6, 3>> edge_Y(!use_dense ? edges.size() : size_t(0));
+        std::vector<Eigen::Matrix<double, kIntrDim, 3>> point_W_ip_sum((!use_dense && opt_mono) ? points.size() : size_t(0));
+        std::vector<uint8_t> point_has_ip((!use_dense && opt_mono) ? points.size() : size_t(0), 0);
+
+        // Precompute sparse Schur complement block layout & 6x6-block CSR ONCE per BA call.
+        // Outlier rejection only removes nonzeros, so the superset pattern stays valid across passes.
+        auto key_of = [](int a, int b) -> uint64_t {
+            return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+        };
+        std::vector<uint64_t> block_keys;
+        std::vector<int32_t> pair_to_block_flat;
+        std::unordered_map<uint64_t, int32_t> pair_to_block_map;
+        const bool use_flat_block_lut = !use_dense && n_var <= 2048;
+        std::vector<int32_t> diag_block_idx;
+        std::vector<int32_t> csr_row_ptr;
+        std::vector<int32_t> csr_col_idx;
+        std::vector<int32_t> csr_blk_idx;
+        std::vector<uint8_t> csr_blk_trans;
+
+        // Direct sparse LDLT structures initialized lazily only when direct solve / PCG fallback is needed.
+        Eigen::SparseMatrix<double> S_sparse;
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> sparse_solver;
+        std::vector<std::array<int32_t, 36>> block_off_a;
+        std::vector<std::array<int32_t, 36>> block_off_b;
+        bool sparse_ldlt_built = false;
+        bool sparse_ldlt_ready = false;
+
+        double t_pattern = 0.0;
+        double t_asm = 0.0;
+        double t_schur = 0.0;
+        double t_solve = 0.0;
+        double t_eval = 0.0;
+        int total_trials = 0;
+        int pcg_solves = 0;
+        int ldlt_solves = 0;
+
+        auto lookup_block = [&](int va, int vb) -> int32_t {
+            if (use_flat_block_lut)
+                return pair_to_block_flat[size_t(va) * size_t(n_var) + size_t(vb)];
+            const auto it = pair_to_block_map.find(key_of(va, vb));
+            return it != pair_to_block_map.end() ? it->second : -1;
+        };
+
+        auto ensure_sparse_ldlt = [&]() -> bool {
+            if (sparse_ldlt_built)
+                return sparse_ldlt_ready;
+            const auto tp0 = std::chrono::steady_clock::now();
+            sparse_ldlt_built = true;
+            std::vector<Eigen::Triplet<double>> pattern_triplets;
+            pattern_triplets.reserve(block_keys.size() * 72);
+            for (const uint64_t k : block_keys) {
+                const int va = int(uint32_t(k >> 32));
+                const int vb = int(uint32_t(k));
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 6; ++c) {
+                        if (va == vb && c < r)
+                            continue;
+                        pattern_triplets.emplace_back(6 * va + r, 6 * vb + c, 1.0);
+                        if (va != vb || r != c)
+                            pattern_triplets.emplace_back(6 * vb + c, 6 * va + r, 1.0);
+                    }
+                }
+            }
+            S_sparse.resize(cam_dim, cam_dim);
+            S_sparse.setFromTriplets(pattern_triplets.begin(), pattern_triplets.end());
+            S_sparse.makeCompressed();
+            sparse_solver.analyzePattern(S_sparse);
+            sparse_ldlt_ready = (sparse_solver.info() == Eigen::Success);
+
+            const auto* outer = S_sparse.outerIndexPtr();
+            const auto* inner = S_sparse.innerIndexPtr();
+            auto find_csc = [&](int row, int col) -> int32_t {
+                const auto* beg = inner + outer[col];
+                const auto* end = inner + outer[col + 1];
+                const auto* it = std::lower_bound(beg, end, row);
+                return (it != end && *it == row) ? static_cast<int32_t>(it - inner) : -1;
+            };
+            block_off_a.resize(block_keys.size());
+            block_off_b.resize(block_keys.size());
+            for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+                block_off_a[bi].fill(-1);
+                block_off_b[bi].fill(-1);
+                const int va = int(uint32_t(block_keys[bi] >> 32));
+                const int vb = int(uint32_t(block_keys[bi]));
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 6; ++c) {
+                        if (va == vb && c < r)
+                            continue;
+                        const int idx = r * 6 + c;
+                        block_off_a[bi][idx] = find_csc(6 * va + r, 6 * vb + c);
+                        if (va != vb || r != c)
+                            block_off_b[bi][idx] = find_csc(6 * vb + c, 6 * va + r);
+                    }
+                }
+            }
+            t_pattern += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+            return sparse_ldlt_ready;
+        };
+
+        if (!use_dense) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            block_keys.reserve(size_t(n_var) * 20);
+            for (int vc = 0; vc < n_var; ++vc)
+                block_keys.push_back(key_of(vc, vc));
+            for (const auto& rp : rot_priors) {
+                if (!(rp.inv_var > 0.0))
+                    continue;
+                const int vi = pose_to_var[rp.pose_i];
+                const int vj = pose_to_var[rp.pose_j];
+                if (vi >= 0 && vj >= 0 && vi != vj)
+                    block_keys.push_back(key_of(std::min(vi, vj), std::max(vi, vj)));
+            }
+            std::vector<int> p_vcs;
+            p_vcs.reserve(32);
+            for (size_t p = 0; p < points.size(); ++p) {
+                if (points[p].outlier)
+                    continue;
+                p_vcs.clear();
+                for (const size_t ei : point_edges[p]) {
+                    if (edges[ei].outlier)
+                        continue;
+                    const int vc = pose_to_var[edges[ei].pose_idx];
+                    if (vc >= 0)
+                        p_vcs.push_back(vc);
+                }
+                const size_t m = p_vcs.size();
+                for (size_t a = 0; a < m; ++a) {
+                    for (size_t b = a + 1; b < m; ++b) {
+                        const int va = p_vcs[a], vb = p_vcs[b];
+                        if (va != vb)
+                            block_keys.push_back(key_of(std::min(va, vb), std::max(va, vb)));
+                    }
+                }
+            }
+            std::sort(block_keys.begin(), block_keys.end());
+            block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+
+            if (use_flat_block_lut) {
+                pair_to_block_flat.assign(size_t(n_var) * size_t(n_var), -1);
+                for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+                    const int va = int(uint32_t(block_keys[bi] >> 32));
+                    const int vb = int(uint32_t(block_keys[bi]));
+                    pair_to_block_flat[size_t(va) * size_t(n_var) + size_t(vb)] = static_cast<int32_t>(bi);
+                }
+            } else {
+                pair_to_block_map.reserve(block_keys.size() * 2);
+                for (size_t bi = 0; bi < block_keys.size(); ++bi)
+                    pair_to_block_map.emplace(block_keys[bi], static_cast<int32_t>(bi));
+            }
+
+            diag_block_idx.assign(n_var, -1);
+            std::vector<int32_t> row_counts(n_var, 0);
+            for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+                const int va = int(uint32_t(block_keys[bi] >> 32));
+                const int vb = int(uint32_t(block_keys[bi]));
+                if (va == vb) {
+                    diag_block_idx[va] = static_cast<int32_t>(bi);
+                    ++row_counts[va];
+                } else {
+                    ++row_counts[va];
+                    ++row_counts[vb];
+                }
+            }
+            csr_row_ptr.assign(n_var + 1, 0);
+            for (int vc = 0; vc < n_var; ++vc)
+                csr_row_ptr[vc + 1] = csr_row_ptr[vc] + row_counts[vc];
+            const size_t csr_nnz = size_t(csr_row_ptr[n_var]);
+            csr_col_idx.resize(csr_nnz);
+            csr_blk_idx.resize(csr_nnz);
+            csr_blk_trans.resize(csr_nnz);
+            std::vector<int32_t> write_pos = csr_row_ptr;
+            for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+                const int va = int(uint32_t(block_keys[bi] >> 32));
+                const int vb = int(uint32_t(block_keys[bi]));
+                const int32_t pa = write_pos[va]++;
+                csr_col_idx[pa] = vb;
+                csr_blk_idx[pa] = static_cast<int32_t>(bi);
+                csr_blk_trans[pa] = 0;
+                if (va != vb) {
+                    const int32_t pb = write_pos[vb]++;
+                    csr_col_idx[pb] = va;
+                    csr_blk_idx[pb] = static_cast<int32_t>(bi);
+                    csr_blk_trans[pb] = 1;
+                }
+            }
+            t_pattern += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        }
+
+        const bool use_pcg = !use_dense && !opt_mono && n_var > 120;
+        std::vector<Eigen::Matrix<double, 6, 6>> sparse_blocks(block_keys.size());
+        std::vector<Eigen::Matrix<double, 6, 6>> cached_point_blocks(block_keys.size());
+        Eigen::VectorXd cached_point_rhs = !use_dense ? Eigen::VectorXd::Zero(cam_dim) : Eigen::VectorXd();
+        Eigen::MatrixXd cached_point_S_ci = (!use_dense && opt_mono) ? Eigen::MatrixXd::Zero(cam_dim, kIntrDim) : Eigen::MatrixXd();
+        Eigen::Matrix<double, kIntrDim, kIntrDim> cached_point_S_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
+        Eigen::Matrix<double, kIntrDim, 1> cached_point_rhs_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+        std::vector<Eigen::Matrix<double, 6, 6>> pcg_precond(use_pcg ? size_t(n_var) : size_t(0));
+        Eigen::VectorXd pcg_x, pcg_r, pcg_z, pcg_p, pcg_Ap;
+        if (use_pcg) {
+            pcg_x.resize(cam_dim);
+            pcg_r.resize(cam_dim);
+            pcg_z.resize(cam_dim);
+            pcg_p.resize(cam_dim);
+            pcg_Ap.resize(cam_dim);
+        }
+
+        // Precompute camera-owned block ranges in block_keys (block_keys is sorted by (va, vb)).
+        std::vector<size_t> cam_block_begin(use_dense ? 0 : size_t(n_var + 1), 0);
+        if (!use_dense) {
+            for (const uint64_t k : block_keys) {
+                const int va = int(uint32_t(k >> 32));
+                ++cam_block_begin[va + 1];
+            }
+            for (int vc = 0; vc < n_var; ++vc)
+                cam_block_begin[vc + 1] += cam_block_begin[vc];
+        }
+
+        auto run_pass = [&](int max_iters) {
+            int small_gain_streak = 0;
+            bool force_exact_next = false;
+            for (int iter = 0; iter < max_iters; ++iter) {
+                if (over_budget())
+                    break;
+                // Hybrid Inexact-Exact Newton: exact SimplicialLDLT on iter 0, every 8th iter,
+                // and before declaring early convergence so low-frequency global scale modes
+                // across long weakly-coupled loops always converge, while intermediate steps
+                // run fast TBB-parallel 6x6 Block-Jacobi PCG.
+                const bool iter_use_pcg = use_pcg && !force_exact_next && (iter % 8 != 0);
+                force_exact_next = false;
+                const auto ta0 = std::chrono::steady_clock::now();
+                for (int vc = 0; vc < n_var; ++vc) {
+                    H_cc[vc].setZero();
+                    g_c[vc].setZero();
+                    if (opt_mono)
+                        H_ci[vc].setZero();
+                }
+                if (opt_mono) {
+                    H_ii.setZero();
+                    g_i.setZero();
+                    const auto d0 = intr_delta_from_init(active_cam);
+                    for (int k = 0; k < kIntrDim; ++k) {
+                        H_ii(k, k) += intr_prior_w[k];
+                        g_i[k] += intr_prior_w[k] * d0[k];
+                    }
+                }
+
+                // Parallel normal-equation assembly over points (each point exclusively owns
+                // its H_pp[p], g_p[p], point_active[p], and all edge_blocks[ei] for ei in point_edges[p]).
+                struct CamAccum {
+                    std::vector<Eigen::Matrix<double, 6, 6>> H_cc;
+                    std::vector<Eigen::Matrix<double, 6, 1>> g_c;
+                    std::vector<Eigen::Matrix<double, 6, kIntrDim>> H_ci;
+                    Eigen::Matrix<double, kIntrDim, kIntrDim> H_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
+                    Eigen::Matrix<double, kIntrDim, 1> g_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                };
+                auto assemble_point_range = [&](size_t p_begin, size_t p_end, CamAccum& acc) {
+                    for (size_t p = p_begin; p < p_end; ++p) {
+                        H_pp[p].setZero();
+                        g_p[p].setZero();
+                        point_active[p] = 0;
+                        const bool p_out = points[p].outlier;
+                        for (const size_t ei : point_edges[p]) {
+                            const auto& e = edges[ei];
+                            edge_blocks[ei].var_c = -1;
+                            edge_blocks[ei].has_intr = false;
+                            if (p_out || e.outlier)
+                                continue;
+                            const SE3& T = poses[e.pose_idx].pose_cw;
+                            const Eigen::Vector3d p_rig = T * points[p].pos;
+                            Eigen::Vector2d uv;
+                            Eigen::Matrix<double, 2, 3> J_proj;
+                            if (!active_cam.projectRigWithJacobian(e.sensor, p_rig, uv, J_proj, false))
+                                continue;
+                            const Eigen::Vector2d r = uv - e.pixel;
+                            const double e2 = e.inv_var * r.squaredNorm();
+                            double rho = 0.0, w = 1.0;
+                            huberLoss(e2, delta2, rho, w);
+                            const double wi = w * e.inv_var;
+
+                            const Eigen::Matrix<double, 2, 3> J_p = J_proj * T.R;
+                            H_pp[p].noalias() += wi * (J_p.transpose() * J_p);
+                            g_p[p].noalias() += wi * (J_p.transpose() * r);
+                            point_active[p] = 1;
+
+                            Eigen::Matrix<double, 2, kIntrDim> J_i;
+                            const bool have_ji = opt_mono && mono_intrinsics_jacobian(active_cam, p_rig, J_i);
+                            if (have_ji) {
+                                acc.H_ii.noalias() += wi * (J_i.transpose() * J_i);
+                                acc.g_i.noalias() += wi * (J_i.transpose() * r);
+                                edge_blocks[ei].has_intr = true;
+                                edge_blocks[ei].W_ip.noalias() = wi * (J_i.transpose() * J_p);
+                            }
+
+                            const int vc = pose_to_var[e.pose_idx];
+                            if (vc >= 0) {
+                                Eigen::Matrix<double, 2, 6> J_c;
+                                J_c.leftCols<3>() = -J_proj * skew(p_rig);
+                                J_c.rightCols<3>() = J_proj;
+                                acc.H_cc[vc].noalias() += wi * (J_c.transpose() * J_c);
+                                acc.g_c[vc].noalias() += wi * (J_c.transpose() * r);
+                                if (have_ji)
+                                    acc.H_ci[vc].noalias() += wi * (J_c.transpose() * J_i);
+                                edge_blocks[ei].var_c = vc;
+                                edge_blocks[ei].W_cp.noalias() = wi * (J_c.transpose() * J_p);
+                            }
+                        }
+                    }
+                };
+
+                if (points.size() >= 256) {
+                    tbb::combinable<CamAccum> tls([&] {
+                        CamAccum a;
+                        a.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
+                        a.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
+                        if (opt_mono)
+                            a.H_ci.assign(n_var, Eigen::Matrix<double, 6, kIntrDim>::Zero());
+                        return a;
+                    });
+                    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
+                                      [&](const tbb::blocked_range<size_t>& r) {
+                                          assemble_point_range(r.begin(), r.end(), tls.local());
+                                      });
+                    tls.combine_each([&](const CamAccum& a) {
+                        for (int vc = 0; vc < n_var; ++vc) {
+                            H_cc[vc].noalias() += a.H_cc[vc];
+                            g_c[vc].noalias() += a.g_c[vc];
+                            if (opt_mono)
+                                H_ci[vc].noalias() += a.H_ci[vc];
+                        }
+                        if (opt_mono) {
+                            H_ii.noalias() += a.H_ii;
+                            g_i.noalias() += a.g_i;
+                        }
+                    });
+                } else {
+                    CamAccum single;
+                    single.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
+                    single.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
+                    if (opt_mono)
+                        single.H_ci.assign(n_var, Eigen::Matrix<double, 6, kIntrDim>::Zero());
+                    assemble_point_range(0, points.size(), single);
+                    for (int vc = 0; vc < n_var; ++vc) {
+                        H_cc[vc].noalias() += single.H_cc[vc];
+                        g_c[vc].noalias() += single.g_c[vc];
+                        if (opt_mono)
+                            H_ci[vc].noalias() += single.H_ci[vc];
+                    }
+                    if (opt_mono) {
+                        H_ii.noalias() += single.H_ii;
+                        g_i.noalias() += single.g_i;
+                    }
+                }
+
+                // Assemble rotation prior contributions.
+                struct RotCrossBlock {
+                    int vi, vj;
+                    Eigen::Matrix3d H_ij;
+                };
+                std::vector<RotCrossBlock> rot_cross;
+                rot_cross.reserve(rot_priors.size());
+                for (const auto& rp : rot_priors) {
+                    if (!(rp.inv_var > 0.0))
+                        continue;
+                    const Eigen::Matrix3d& Ri = poses[rp.pose_i].pose_cw.R;
+                    const Eigen::Matrix3d& Rj = poses[rp.pose_j].pose_cw.R;
+                    const Eigen::Matrix3d R_ji = Rj * Ri.transpose();
+                    const Eigen::Vector3d r = logSO3(R_ji * rp.R_ji_meas.transpose());
+                    const Eigen::Matrix3d J_l_inv = Eigen::Matrix3d::Identity() - 0.5 * skew(r);
+                    const Eigen::Matrix3d Jj = J_l_inv;
+                    const Eigen::Matrix3d Ji = -J_l_inv * R_ji;
+                    const int vi = pose_to_var[rp.pose_i];
+                    const int vj = pose_to_var[rp.pose_j];
+                    if (vi >= 0) {
+                        H_cc[vi].topLeftCorner<3, 3>().noalias() += rp.inv_var * (Ji.transpose() * Ji);
+                        g_c[vi].head<3>().noalias() += rp.inv_var * (Ji.transpose() * r);
+                    }
+                    if (vj >= 0) {
+                        H_cc[vj].topLeftCorner<3, 3>().noalias() += rp.inv_var * (Jj.transpose() * Jj);
+                        g_c[vj].head<3>().noalias() += rp.inv_var * (Jj.transpose() * r);
+                    }
+                    if (vi >= 0 && vj >= 0 && vi != vj) {
+                        rot_cross.push_back({vi, vj, rp.inv_var * (Ji.transpose() * Jj)});
+                    }
+                }
+
+                // Assemble soft camera-center position priors (block-diagonal on translation).
+                for (const auto& pp : pos_priors) {
+                    if (!(pp.inv_var > 0.0) || pp.pose_idx < 0 || size_t(pp.pose_idx) >= poses.size())
+                        continue;
+                    const int vc = pose_to_var[pp.pose_idx];
+                    if (vc < 0)
+                        continue;
+                    const SE3& T = poses[pp.pose_idx].pose_cw;
+                    const Eigen::Vector3d r = T.center() - pp.center_prior;
+                    const double e2 = pp.inv_var * r.squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, pp.huber_delta * pp.huber_delta, rho, w);
+                    const double wi = w * pp.inv_var;
+                    H_cc[vc].bottomRightCorner<3, 3>().diagonal().array() += wi;
+                    g_c[vc].tail<3>().noalias() -= wi * (T.R * r);
+                }
+
+                // Assemble soft global attitude rotation priors (block-diagonal on rotation).
+                for (const auto& ap : abs_rot_priors) {
+                    if (!(ap.inv_var > 0.0) || ap.pose_idx < 0 || size_t(ap.pose_idx) >= poses.size())
+                        continue;
+                    const int vc = pose_to_var[ap.pose_idx];
+                    if (vc < 0)
+                        continue;
+                    const Eigen::Vector3d r = logSO3(poses[ap.pose_idx].pose_cw.R * ap.R_cw_prior.transpose());
+                    const double e2 = ap.inv_var * r.squaredNorm();
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, ap.huber_delta * ap.huber_delta, rho, w);
+                    const double wi = w * ap.inv_var;
+                    const Eigen::Matrix3d J = Eigen::Matrix3d::Identity() - 0.5 * skew(r);
+                    H_cc[vc].topLeftCorner<3, 3>().noalias() += wi * (J.transpose() * J);
+                    g_c[vc].head<3>().noalias() += wi * (J.transpose() * r);
+                }
+
+                t_asm += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+
+                // LM damping trials
+                bool accepted = false;
+                bool point_schur_cached = false;
+                double cached_point_lambda = lambda;
+                auto reject_trial = [&] {
+                    lambda = std::min(1e7, lambda * nu);
+                    nu = std::min(64.0, nu * 2.0);
+                };
+
+                for (int trial = 0; trial < 6; ++trial) {
+                    if (over_budget())
+                        break;
+                    ++total_trials;
+
+                    Eigen::VectorXd rhs = Eigen::VectorXd::Zero(cam_dim);
+                    for (int vc = 0; vc < n_var; ++vc)
+                        rhs.segment<6>(6 * vc) = -g_c[vc];
+
+                    Eigen::MatrixXd S_ci;
+                    Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii = H_ii;
+                    Eigen::Matrix<double, kIntrDim, 1> rhs_i = -g_i;
+                    if (opt_mono) {
+                        S_ci = Eigen::MatrixXd::Zero(cam_dim, kIntrDim);
+                        for (int vc = 0; vc < n_var; ++vc)
+                            S_ci.block<6, kIntrDim>(6 * vc, 0) = H_ci[vc];
+                        for (int k = 0; k < kIntrDim; ++k)
+                            S_ii(k, k) += lambda * std::max(1e-5, S_ii(k, k));
+                    }
+
+                    Eigen::VectorXd delta_c;
+                    Eigen::Matrix<double, kIntrDim, 1> delta_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                    double active_point_lambda = lambda;
+                    if (use_dense) {
+                        const auto ts0 = std::chrono::steady_clock::now();
+                        struct DenseSchurAccum {
+                            Eigen::MatrixXd S;
+                            Eigen::VectorXd rhs;
+                            Eigen::MatrixXd S_ci;
+                            Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
+                            Eigen::Matrix<double, kIntrDim, 1> rhs_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                        };
+                        auto dense_point_range = [&](size_t p_begin, size_t p_end, DenseSchurAccum& acc) {
+                            std::vector<Eigen::Matrix<double, 6, 3>> Y_tmp;
+                            std::vector<int> vcs;
+                            std::vector<size_t> active_ei;
+                            Y_tmp.reserve(16);
+                            vcs.reserve(16);
+                            active_ei.reserve(16);
+                            for (size_t p = p_begin; p < p_end; ++p) {
+                                H_pp_ok[p] = 0;
+                                if (!point_active[p])
+                                    continue;
+                                Eigen::Matrix3d D = H_pp[p];
+                                D(0, 0) += lambda * std::max(1e-5, D(0, 0));
+                                D(1, 1) += lambda * std::max(1e-5, D(1, 1));
+                                D(2, 2) += lambda * std::max(1e-5, D(2, 2));
+                                if (!invertSym3x3(D, H_pp_inv[p]))
+                                    continue;
+                                H_pp_ok[p] = 1;
+
+                                const auto& pe = point_edges[p];
+                                Y_tmp.clear();
+                                vcs.clear();
+                                active_ei.clear();
+                                Eigen::Matrix<double, kIntrDim, 3> W_ip_sum = Eigen::Matrix<double, kIntrDim, 3>::Zero();
+                                bool any_ip = false;
+                                for (const size_t ei : pe) {
+                                    if (opt_mono && edge_blocks[ei].has_intr) {
+                                        W_ip_sum.noalias() += edge_blocks[ei].W_ip;
+                                        any_ip = true;
+                                    }
+                                    const int vc = edge_blocks[ei].var_c;
+                                    if (vc < 0)
+                                        continue;
+                                    vcs.push_back(vc);
+                                    active_ei.push_back(ei);
+                                    Y_tmp.push_back(edge_blocks[ei].W_cp * H_pp_inv[p]);
+                                    acc.rhs.segment<6>(6 * vc).noalias() += Y_tmp.back() * g_p[p];
+                                }
+                                if (any_ip) {
+                                    const Eigen::Matrix<double, kIntrDim, 3> Y_ip = W_ip_sum * H_pp_inv[p];
+                                    acc.S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
+                                    acc.rhs_i.noalias() += Y_ip * g_p[p];
+                                    for (size_t a = 0; a < vcs.size(); ++a)
+                                        acc.S_ci.block<6, kIntrDim>(6 * vcs[a], 0).noalias() -= Y_tmp[a] * W_ip_sum.transpose();
+                                }
+                                const size_t m = vcs.size();
+                                for (size_t a = 0; a < m; ++a) {
+                                    const int va = vcs[a];
+                                    for (size_t b = a; b < m; ++b) {
+                                        const int vb = vcs[b];
+                                        const Eigen::Matrix<double, 6, 6> blk =
+                                            Y_tmp[a] * edge_blocks[active_ei[b]].W_cp.transpose();
+                                        if (a == b) {
+                                            acc.S.block<6, 6>(6 * va, 6 * va).noalias() -= blk;
+                                        } else if (va == vb) {
+                                            acc.S.block<6, 6>(6 * va, 6 * va).noalias() -= (blk + blk.transpose());
+                                        } else {
+                                            acc.S.block<6, 6>(6 * va, 6 * vb).noalias() -= blk;
+                                            acc.S.block<6, 6>(6 * vb, 6 * va).noalias() -= blk.transpose();
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        Eigen::MatrixXd S = Eigen::MatrixXd::Zero(cam_dim, cam_dim);
+                        for (int vc = 0; vc < n_var; ++vc) {
+                            Eigen::Matrix<double, 6, 6> D = H_cc[vc];
+                            for (int k = 0; k < 6; ++k)
+                                D(k, k) += lambda * std::max(1e-5, D(k, k));
+                            S.block<6, 6>(6 * vc, 6 * vc) = D;
+                        }
+                        for (const auto& rc : rot_cross) {
+                            S.block<3, 3>(6 * rc.vi, 6 * rc.vj) += rc.H_ij;
+                            S.block<3, 3>(6 * rc.vj, 6 * rc.vi) += rc.H_ij.transpose();
+                        }
+                        if (points.size() >= 256) {
+                            tbb::combinable<DenseSchurAccum> tls([&] {
+                                DenseSchurAccum a;
+                                a.S = Eigen::MatrixXd::Zero(cam_dim, cam_dim);
+                                a.rhs = Eigen::VectorXd::Zero(cam_dim);
+                                if (opt_mono)
+                                    a.S_ci = Eigen::MatrixXd::Zero(cam_dim, kIntrDim);
+                                return a;
+                            });
+                            tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
+                                              [&](const tbb::blocked_range<size_t>& r) {
+                                                  dense_point_range(r.begin(), r.end(), tls.local());
+                                              });
+                            tls.combine_each([&](const DenseSchurAccum& a) {
+                                S.noalias() += a.S;
+                                rhs.noalias() += a.rhs;
+                                if (opt_mono) {
+                                    S_ci.noalias() += a.S_ci;
+                                    S_ii.noalias() += a.S_ii;
+                                    rhs_i.noalias() += a.rhs_i;
+                                }
+                            });
+                        } else {
+                            DenseSchurAccum single;
+                            single.S = std::move(S);
+                            single.rhs = std::move(rhs);
+                            if (opt_mono) {
+                                single.S_ci = std::move(S_ci);
+                                single.S_ii = S_ii;
+                                single.rhs_i = rhs_i;
+                            }
+                            dense_point_range(0, points.size(), single);
+                            S = std::move(single.S);
+                            rhs = std::move(single.rhs);
+                            if (opt_mono) {
+                                S_ci = std::move(single.S_ci);
+                                S_ii = single.S_ii;
+                                rhs_i = single.rhs_i;
+                            }
+                        }
+                        const auto ts1 = std::chrono::steady_clock::now();
+                        t_schur += std::chrono::duration<double>(ts1 - ts0).count();
+
+                        if (opt_mono) {
+                            Eigen::MatrixXd S_aug(cam_dim + kIntrDim, cam_dim + kIntrDim);
+                            S_aug.topLeftCorner(cam_dim, cam_dim) = S;
+                            S_aug.topRightCorner(cam_dim, kIntrDim) = S_ci;
+                            S_aug.bottomLeftCorner(kIntrDim, cam_dim) = S_ci.transpose();
+                            S_aug.bottomRightCorner(kIntrDim, kIntrDim) = S_ii;
+                            Eigen::VectorXd rhs_aug(cam_dim + kIntrDim);
+                            rhs_aug.head(cam_dim) = rhs;
+                            rhs_aug.tail<kIntrDim>() = rhs_i;
+                            Eigen::LDLT<Eigen::MatrixXd> ldlt(S_aug);
+                            if (ldlt.info() != Eigen::Success) {
+                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts1).count();
+                                reject_trial();
+                                continue;
+                            }
+                            const Eigen::VectorXd sol = ldlt.solve(rhs_aug);
+                            delta_c = sol.head(cam_dim);
+                            delta_i = sol.tail<kIntrDim>();
+                        } else {
+                            Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
+                            if (ldlt.info() != Eigen::Success) {
+                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts1).count();
+                                reject_trial();
+                                continue;
+                            }
+                            delta_c = ldlt.solve(rhs);
+                        }
+                        ++ldlt_solves;
+                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts1).count();
+                    } else {
+                        // Use consistent point damping (point_lambda = lambda at iter start, never 1e-6).
+                        // Cache point Schur once per iteration; rebuild at most once at trial == 2
+                        // (and once more at trial == 4 if still rejected) with the increased lambda.
+                        const bool need_point_schur = !point_schur_cached || trial == 2 || trial == 4;
+                        if (need_point_schur) {
+                            const auto ts0 = std::chrono::steady_clock::now();
+                            cached_point_lambda = lambda;
+                            const double point_lambda = cached_point_lambda;
+
+                            // Phase 1: Parallel over points -> H_pp_inv[p] and edge_Y[ei] = W_cp * H_pp_inv[p].
+                            struct IntrSchurAccum {
+                                Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii =
+                                    Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
+                                Eigen::Matrix<double, kIntrDim, 1> rhs_i =
+                                    Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                            };
+                            auto phase1_points = [&](size_t p_begin, size_t p_end, IntrSchurAccum* intr_acc) {
+                                for (size_t p = p_begin; p < p_end; ++p) {
+                                    H_pp_ok[p] = 0;
+                                    if (opt_mono)
+                                        point_has_ip[p] = 0;
+                                    if (!point_active[p])
+                                        continue;
+                                    Eigen::Matrix3d D = H_pp[p];
+                                    D(0, 0) += point_lambda * std::max(1e-5, D(0, 0));
+                                    D(1, 1) += point_lambda * std::max(1e-5, D(1, 1));
+                                    D(2, 2) += point_lambda * std::max(1e-5, D(2, 2));
+                                    if (!invertSym3x3(D, H_pp_inv[p]))
+                                        continue;
+                                    H_pp_ok[p] = 1;
+
+                                    const auto& pe = point_edges[p];
+                                    Eigen::Matrix<double, kIntrDim, 3> W_ip_sum;
+                                    bool any_ip = false;
+                                    if (opt_mono)
+                                        W_ip_sum.setZero();
+                                    for (const size_t ei : pe) {
+                                        if (opt_mono && edge_blocks[ei].has_intr) {
+                                            W_ip_sum.noalias() += edge_blocks[ei].W_ip;
+                                            any_ip = true;
+                                        }
+                                        if (edge_blocks[ei].var_c >= 0)
+                                            edge_Y[ei].noalias() = edge_blocks[ei].W_cp * H_pp_inv[p];
+                                    }
+                                    if (opt_mono && any_ip) {
+                                        point_W_ip_sum[p] = W_ip_sum;
+                                        point_has_ip[p] = 1;
+                                        if (intr_acc) {
+                                            const Eigen::Matrix<double, kIntrDim, 3> Y_ip = W_ip_sum * H_pp_inv[p];
+                                            intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
+                                            intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
+                                        }
+                                    }
+                                }
+                            };
+
+                            if (opt_mono) {
+                                cached_point_S_ii.setZero();
+                                cached_point_rhs_i.setZero();
+                                if (points.size() >= 256) {
+                                    const IntrSchurAccum intr_tot = tbb::parallel_reduce(
+                                        tbb::blocked_range<size_t>(0, points.size(), 128), IntrSchurAccum{},
+                                        [&](const tbb::blocked_range<size_t>& r, IntrSchurAccum acc) {
+                                            phase1_points(r.begin(), r.end(), &acc);
+                                            return acc;
+                                        },
+                                        [](IntrSchurAccum a, const IntrSchurAccum& b) {
+                                            a.S_ii.noalias() += b.S_ii;
+                                            a.rhs_i.noalias() += b.rhs_i;
+                                            return a;
+                                        });
+                                    cached_point_S_ii = intr_tot.S_ii;
+                                    cached_point_rhs_i = intr_tot.rhs_i;
+                                } else {
+                                    IntrSchurAccum acc;
+                                    phase1_points(0, points.size(), &acc);
+                                    cached_point_S_ii = acc.S_ii;
+                                    cached_point_rhs_i = acc.rhs_i;
+                                }
+                            } else if (points.size() >= 256) {
+                                tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
+                                                  [&](const tbb::blocked_range<size_t>& r) {
+                                                      phase1_points(r.begin(), r.end(), nullptr);
+                                                  });
+                            } else {
+                                phase1_points(0, points.size(), nullptr);
+                            }
+
+                            // Phase 2: Camera-owned deterministic Schur assembly (zero thread-local copies).
+                            auto phase2_cameras = [&](int va_begin, int va_end) {
+                                for (int va = va_begin; va < va_end; ++va) {
+                                    for (size_t bi = cam_block_begin[va]; bi < cam_block_begin[va + 1]; ++bi)
+                                        cached_point_blocks[bi].setZero();
+                                    Eigen::Matrix<double, 6, 1> rhs_va = Eigen::Matrix<double, 6, 1>::Zero();
+                                    Eigen::Matrix<double, 6, kIntrDim> S_ci_va;
+                                    if (opt_mono)
+                                        S_ci_va.setZero();
+                                    for (const size_t ei : cam_edges[va]) {
+                                        if (edge_blocks[ei].var_c != va)
+                                            continue;
+                                        const size_t p = size_t(edges[ei].point_idx);
+                                        if (!H_pp_ok[p])
+                                            continue;
+                                        const auto& Ye = edge_Y[ei];
+                                        rhs_va.noalias() += Ye * g_p[p];
+                                        if (opt_mono && point_has_ip[p])
+                                            S_ci_va.noalias() -= Ye * point_W_ip_sum[p].transpose();
+                                        for (const size_t fi : point_edges[p]) {
+                                            const int vb = edge_blocks[fi].var_c;
+                                            if (vb < va)
+                                                continue;
+                                            const int32_t bi = lookup_block(va, vb);
+                                            if (bi >= 0)
+                                                cached_point_blocks[bi].noalias() -= Ye * edge_blocks[fi].W_cp.transpose();
+                                        }
+                                    }
+                                    cached_point_rhs.segment<6>(6 * va) = rhs_va;
+                                    if (opt_mono)
+                                        cached_point_S_ci.block<6, kIntrDim>(6 * va, 0) = S_ci_va;
+                                }
+                            };
+                            if (n_var >= 32) {
+                                tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 4),
+                                                  [&](const tbb::blocked_range<int>& r) {
+                                                      phase2_cameras(r.begin(), r.end());
+                                                  });
+                            } else {
+                                phase2_cameras(0, n_var);
+                            }
+
+                            point_schur_cached = true;
+                            t_schur += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+                        }
+                        active_point_lambda = cached_point_lambda;
+
+                        const auto tsv0 = std::chrono::steady_clock::now();
+                        sparse_blocks = cached_point_blocks;
+                        rhs.noalias() += cached_point_rhs;
+                        if (opt_mono) {
+                            S_ci.noalias() += cached_point_S_ci;
+                            S_ii.noalias() += cached_point_S_ii;
+                            rhs_i.noalias() += cached_point_rhs_i;
+                        }
+                        for (int vc = 0; vc < n_var; ++vc) {
+                            Eigen::Matrix<double, 6, 6> D = H_cc[vc];
+                            for (int k = 0; k < 6; ++k)
+                                D(k, k) += lambda * std::max(1e-5, D(k, k));
+                            const int32_t bi = diag_block_idx[vc];
+                            if (bi >= 0)
+                                sparse_blocks[bi].noalias() += D;
+                        }
+                        for (const auto& rc : rot_cross) {
+                            const int lo = std::min(rc.vi, rc.vj);
+                            const int hi = std::max(rc.vi, rc.vj);
+                            const int32_t bi = lookup_block(lo, hi);
+                            if (bi >= 0) {
+                                if (rc.vi < rc.vj)
+                                    sparse_blocks[bi].topLeftCorner<3, 3>().noalias() += rc.H_ij;
+                                else
+                                    sparse_blocks[bi].topLeftCorner<3, 3>().noalias() += rc.H_ij.transpose();
+                            }
+                        }
+
+                        bool solved = false;
+                        bool reject_indefinite = false;
+                        if (iter_use_pcg) {
+                            // Build 6x6 Block-Jacobi LLT preconditioner in parallel.
+                            std::atomic<bool> diag_spd{true};
+                            tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 16),
+                                              [&](const tbb::blocked_range<int>& r) {
+                                                  const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
+                                                  for (int vc = r.begin(); vc < r.end(); ++vc) {
+                                                      const int32_t bi = diag_block_idx[vc];
+                                                      if (bi < 0) {
+                                                          diag_spd.store(false, std::memory_order_relaxed);
+                                                          continue;
+                                                      }
+                                                      const Eigen::Matrix<double, 6, 6> A_sym =
+                                                          0.5 * (sparse_blocks[bi] + sparse_blocks[bi].transpose());
+                                                      Eigen::LLT<Eigen::Matrix<double, 6, 6>> llt(A_sym);
+                                                      if (llt.info() != Eigen::Success) {
+                                                          diag_spd.store(false, std::memory_order_relaxed);
+                                                          continue;
+                                                      }
+                                                      pcg_precond[vc] = llt.solve(I6);
+                                                  }
+                                              });
+
+                            if (!diag_spd.load(std::memory_order_relaxed)) {
+                                reject_indefinite = true;
+                            } else {
+                                const double rhs_norm = rhs.norm();
+                                if (!(rhs_norm > 1e-15)) {
+                                    delta_c = Eigen::VectorXd::Zero(cam_dim);
+                                    solved = true;
+                                    ++pcg_solves;
+                                } else {
+                                    auto apply_precond = [&](const Eigen::VectorXd& in, Eigen::VectorXd& out) {
+                                        tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 16),
+                                                          [&](const tbb::blocked_range<int>& r) {
+                                                              for (int vc = r.begin(); vc < r.end(); ++vc)
+                                                                  out.segment<6>(6 * vc).noalias() =
+                                                                      pcg_precond[vc] * in.segment<6>(6 * vc);
+                                                          });
+                                    };
+                                    auto spmv = [&](const Eigen::VectorXd& in, Eigen::VectorXd& out) {
+                                        tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 8),
+                                                          [&](const tbb::blocked_range<int>& r) {
+                                                              for (int va = r.begin(); va < r.end(); ++va) {
+                                                                  Eigen::Matrix<double, 6, 1> acc =
+                                                                      Eigen::Matrix<double, 6, 1>::Zero();
+                                                                  const int32_t end_k = csr_row_ptr[va + 1];
+                                                                  for (int32_t k = csr_row_ptr[va]; k < end_k; ++k) {
+                                                                      const auto& blk = sparse_blocks[csr_blk_idx[k]];
+                                                                      const auto x_vb = in.segment<6>(6 * csr_col_idx[k]);
+                                                                      if (csr_blk_trans[k])
+                                                                          acc.noalias() += blk.transpose() * x_vb;
+                                                                      else
+                                                                          acc.noalias() += blk * x_vb;
+                                                                  }
+                                                                  out.segment<6>(6 * va) = acc;
+                                                              }
+                                                          });
+                                    };
+
+                                    pcg_x.setZero();
+                                    pcg_r = rhs;
+                                    apply_precond(pcg_r, pcg_z);
+                                    pcg_p = pcg_z;
+                                    double rz = pcg_r.dot(pcg_z);
+                                    const double tol = 0.02 * rhs_norm;
+                                    const int max_pcg = std::min(600, std::max(200, n_var));
+                                    bool pcg_converged = false;
+                                    if (!std::isfinite(rz) || rz <= 0.0) {
+                                        reject_indefinite = true;
+                                    } else {
+                                        for (int cg = 0; cg < max_pcg; ++cg) {
+                                            spmv(pcg_p, pcg_Ap);
+                                            const double pAp = pcg_p.dot(pcg_Ap);
+                                            if (!std::isfinite(pAp) || pAp <= 1e-30 * pcg_p.squaredNorm()) {
+                                                reject_indefinite = true;
+                                                break;
+                                            }
+                                            const double alpha = rz / pAp;
+                                            pcg_x.noalias() += alpha * pcg_p;
+                                            pcg_r.noalias() -= alpha * pcg_Ap;
+                                            if (pcg_r.norm() <= tol) {
+                                                pcg_converged = true;
+                                                break;
+                                            }
+                                            apply_precond(pcg_r, pcg_z);
+                                            const double rz_new = pcg_r.dot(pcg_z);
+                                            if (!std::isfinite(rz_new) || rz_new <= 0.0)
+                                                break;
+                                            const double beta = rz_new / rz;
+                                            pcg_p = pcg_z + beta * pcg_p;
+                                            rz = rz_new;
+                                        }
+                                    }
+                                    if (!reject_indefinite &&
+                                        (pcg_converged || (pcg_r.norm() <= 0.25 * rhs_norm && pcg_x.dot(rhs) > 0.0)) &&
+                                        pcg_x.allFinite()) {
+                                        delta_c = pcg_x;
+                                        solved = true;
+                                        ++pcg_solves;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (reject_indefinite) {
+                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                            reject_trial();
+                            continue;
+                        }
+
+                        if (!solved) {
+                            if (!ensure_sparse_ldlt()) {
+                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                reject_trial();
+                                continue;
+                            }
+                            // Scatter directly into the pre-analyzed CSC sparse value array (zero triplets/re-ordering).
+                            double* val_ptr = S_sparse.valuePtr();
+                            std::fill_n(val_ptr, S_sparse.nonZeros(), 0.0);
+                            for (size_t bi = 0; bi < sparse_blocks.size(); ++bi) {
+                                const auto& blk = sparse_blocks[bi];
+                                const auto& oa = block_off_a[bi];
+                                const auto& ob = block_off_b[bi];
+                                for (int r = 0; r < 6; ++r) {
+                                    for (int c = 0; c < 6; ++c) {
+                                        const int idx = r * 6 + c;
+                                        const int32_t pa = oa[idx];
+                                        if (pa < 0)
+                                            continue;
+                                        const double val = blk(r, c);
+                                        val_ptr[pa] = val;
+                                        const int32_t pb = ob[idx];
+                                        if (pb >= 0)
+                                            val_ptr[pb] = val;
+                                    }
+                                }
+                            }
+                            sparse_solver.factorize(S_sparse);
+                            if (sparse_solver.info() != Eigen::Success) {
+                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                reject_trial();
+                                continue;
+                            }
+                            if (opt_mono) {
+                                // Exact block Schur complement solve for 5 global intrinsics (zero sparse fill-in!).
+                                const Eigen::MatrixXd U = sparse_solver.solve(S_ci);
+                                const Eigen::VectorXd v = sparse_solver.solve(rhs);
+                                if (sparse_solver.info() != Eigen::Success || !U.allFinite() || !v.allFinite()) {
+                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                    reject_trial();
+                                    continue;
+                                }
+                                const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
+                                Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
+                                if (m_ldlt.info() != Eigen::Success) {
+                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                    reject_trial();
+                                    continue;
+                                }
+                                delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
+                                delta_c = v - U * delta_i;
+                            } else {
+                                delta_c = sparse_solver.solve(rhs);
+                            }
+                            ++ldlt_solves;
+                        }
+                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                    }
+
+                    if (!delta_c.allFinite() || !delta_i.allFinite()) {
+                        reject_trial();
+                        continue;
+                    }
+
+                    const auto te0 = std::chrono::steady_clock::now();
+                    // Candidate intrinsics, poses, back-substituted points, and exact model predicted reduction.
+                    const CameraModel cand_cam = opt_mono ? apply_intrinsics_step(active_cam, delta_i) : active_cam;
+                    std::vector<BaPose> cand_poses = poses;
+                    double pred_cam = 0.0;
+                    for (size_t i = 0; i < poses.size(); ++i) {
+                        const int vc = pose_to_var[i];
+                        if (vc >= 0) {
+                            const auto dc = delta_c.segment<6>(6 * vc);
+                            cand_poses[i].pose_cw = expSE3(dc) * poses[i].pose_cw;
+                            for (int k = 0; k < 6; ++k)
+                                pred_cam += dc[k] * (lambda * std::max(1e-5, H_cc[vc](k, k)) * dc[k] - g_c[vc][k]);
+                        }
+                    }
+                    if (opt_mono) {
+                        for (int k = 0; k < kIntrDim; ++k)
+                            pred_cam += delta_i[k] * (lambda * std::max(1e-5, H_ii(k, k)) * delta_i[k] - g_i[k]);
+                    }
+                    std::vector<BaPoint> cand_points = points;
+                    auto backsub_range = [&](size_t p_begin, size_t p_end) -> double {
+                        double pred_pts = 0.0;
+                        for (size_t p = p_begin; p < p_end; ++p) {
+                            if (!H_pp_ok[p])
+                                continue;
+                            Eigen::Vector3d b_p = -g_p[p];
+                            for (const size_t ei : point_edges[p]) {
+                                const int vc = edge_blocks[ei].var_c;
+                                if (vc >= 0)
+                                    b_p.noalias() -= edge_blocks[ei].W_cp.transpose() * delta_c.segment<6>(6 * vc);
+                                if (opt_mono && edge_blocks[ei].has_intr)
+                                    b_p.noalias() -= edge_blocks[ei].W_ip.transpose() * delta_i;
+                            }
+                            const Eigen::Vector3d dp = H_pp_inv[p] * b_p;
+                            if (dp.allFinite()) {
+                                cand_points[p].pos += dp;
+                                for (int k = 0; k < 3; ++k)
+                                    pred_pts += dp[k] * (active_point_lambda * std::max(1e-5, H_pp[p](k, k)) * dp[k] - g_p[p][k]);
+                            }
+                        }
+                        return pred_pts;
+                    };
+                    double pred_pts = 0.0;
+                    if (points.size() >= 512) {
+                        pred_pts = tbb::parallel_reduce(
+                            tbb::blocked_range<size_t>(0, points.size(), 256), 0.0,
+                            [&](const tbb::blocked_range<size_t>& r, double init) {
+                                return init + backsub_range(r.begin(), r.end());
+                            },
+                            std::plus<double>{});
+                    } else {
+                        pred_pts = backsub_range(0, points.size());
+                    }
+
+                    const double cand_cost = eval_total_cost(cand_poses, cand_points, cand_cam);
+                    t_eval += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
+                    if (std::isfinite(cand_cost) && cand_cost <= current_cost) {
+                        const double actual_gain = current_cost - cand_cost;
+                        const double rel_gain = actual_gain / std::max(1.0, current_cost);
+                        const double pred = std::max(pred_cam + pred_pts, 1e-30);
+                        const double rho = std::clamp(actual_gain / pred, 0.0, 2.0);
+                        const double f = 2.0 * rho - 1.0;
+                        lambda = std::clamp(lambda * std::max(1.0 / 3.0, 1.0 - f * f * f), 1e-8, 1e7);
+                        nu = 2.0;
+                        poses = std::move(cand_poses);
+                        points = std::move(cand_points);
+                        if (opt_mono)
+                            active_cam = cand_cam;
+                        current_cost = cand_cost;
+                        ++stats.iterations;
+                        stats.applied = true;
+                        accepted = true;
+                        if (rel_gain < 1e-5) {
+                            ++small_gain_streak;
+                        } else {
+                            small_gain_streak = 0;
+                        }
+                        if (small_gain_streak >= 3 ||
+                            (rel_gain < 1e-6 && delta_c.norm() < 1e-5 && delta_i.norm() < 1e-5)) {
+                            if (iter_use_pcg && iter + 1 < max_iters) {
+                                // Confirm convergence with one exact LDLT solve before terminating,
+                                // ensuring no low-frequency global scale mode remains stalled in PCG.
+                                force_exact_next = true;
+                                small_gain_streak = 2;
+                            } else {
+                                iter = max_iters;
+                            }
+                        }
+                        break;
+                    }
+                    reject_trial();
+                }
+                if (!accepted)
+                    break;
+            }
+        };
+
+        run_pass(options.max_iterations);
+
+        // Outlier rejection + second polish pass.
+        if (options.reject_outliers && !over_budget()) {
+            size_t newly_rejected = 0;
+            for (auto& e : edges) {
+                if (e.outlier || points[e.point_idx].outlier)
+                    continue;
+                const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
+                Eigen::Vector2d uv;
+                if (!active_cam.projectRig(e.sensor, p_rig, uv, true) ||
+                    e.inv_var * (uv - e.pixel).squaredNorm() > options.outlier_chi2) {
+                    e.outlier = true;
+                    ++newly_rejected;
+                }
+            }
+            stats.outlier_edges = newly_rejected;
+            if (newly_rejected > 0 && options.second_pass_iterations > 0) {
+                current_cost = eval_total_cost(poses, points, active_cam);
+                run_pass(options.second_pass_iterations);
+            }
+        }
+
+        if (opt_mono && stats.applied) {
+            Calibration c = active_cam.monoCalibration();
+            if (cal0.model == Calibration::Model::Pinhole &&
+                std::abs(c.k[0]) <= 1e-4 && std::abs(c.k[1]) <= 1e-4 && std::abs(c.k[2]) <= 1e-4 &&
+                std::abs(c.p1) <= 1e-4 && std::abs(c.p2) <= 1e-4) {
+                c.k[0] = 0.0;
+                c.k[1] = 0.0;
+                c.model = Calibration::Model::Pinhole;
+                active_cam = CameraModel::fromMono(c);
+            }
+            *refined_camera = active_cam;
+        }
+
+        stats.final_cost = current_cost;
+        stats.final_lambda = lambda;
+        stats.budget_exhausted = over_budget();
+        if (n_var >= 80) {
+            const double t_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+            LOG_INFO("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
+                     "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
+                     n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
+                     stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
+                     t_pattern, t_asm, t_schur, t_solve, t_eval,
+                     stats.budget_exhausted ? " [budget_exhausted]" : "");
+        }
+        return stats;
+    }
+
+    bool optimizePoseGraphSim3(
+        std::vector<PoseGraphNode>& nodes,
+        const std::vector<PoseGraphEdge>& edges,
+        const bool fix_scale,
+        const int max_iterations) {
+        std::vector<int> node_to_var(nodes.size(), -1);
+        int n_var = 0;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (!nodes[i].fixed)
+                node_to_var[i] = n_var++;
+        }
+        if (n_var == 0 || edges.empty())
+            return false;
+
+        const int dof = fix_scale ? 6 : 7;
+        const int total_dim = dof * n_var;
+        double lambda = 1e-3;
+
+        auto eval_cost = [&](const std::vector<PoseGraphNode>& state) {
+            double cost = 0.0;
+            for (const auto& e : edges) {
+                const Sim3 err_S = e.S_ij_meas.inverse() * (state[e.idx_i].S_cw * state[e.idx_j].S_cw.inverse());
+                const Eigen::Matrix<double, 7, 1> r = logSim3(err_S);
+                cost += e.weight * r.head<6>().squaredNorm();
+                if (!fix_scale) {
+                    const double ws = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
+                    cost += ws * r[6] * r[6];
+                }
+            }
+            return cost;
+        };
+
+        double cur_cost = eval_cost(nodes);
+        bool any_applied = false;
+
+        for (int iter = 0; iter < max_iterations; ++iter) {
+            std::unordered_map<uint64_t, Eigen::MatrixXd> blocks;
+            blocks.reserve(edges.size() * 2 + size_t(n_var));
+            Eigen::VectorXd g = Eigen::VectorXd::Zero(total_dim);
+
+            auto key_of = [](int a, int b) -> uint64_t {
+                return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+            };
+            auto add_blk = [&](int a, int b, const Eigen::MatrixXd& M) {
+                auto [it, ins] = blocks.emplace(key_of(a, b), Eigen::MatrixXd::Zero(dof, dof));
+                it->second.noalias() += M;
+            };
+
+            for (const auto& e : edges) {
+                const Sim3 E = e.S_ij_meas.inverse() * (nodes[e.idx_i].S_cw * nodes[e.idx_j].S_cw.inverse());
+                const Eigen::Matrix<double, 7, 1> r7 = logSim3(E);
+                const Eigen::VectorXd r = r7.head(dof);
+
+                const Eigen::Matrix<double, 7, 7> Ji7 = adjointSim3(e.S_ij_meas.inverse());
+                const Eigen::Matrix<double, 7, 7> Jj7 = -adjointSim3(E);
+                const Eigen::MatrixXd Ji = Ji7.topLeftCorner(dof, dof);
+                const Eigen::MatrixXd Jj = Jj7.topLeftCorner(dof, dof);
+                Eigen::VectorXd w_diag(dof);
+                w_diag.head<6>().setConstant(e.weight);
+                if (!fix_scale)
+                    w_diag[6] = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
+                const auto W = w_diag.asDiagonal();
+
+                const int vi = node_to_var[e.idx_i];
+                const int vj = node_to_var[e.idx_j];
+                if (vi >= 0) {
+                    add_blk(vi, vi, Ji.transpose() * W * Ji);
+                    g.segment(dof * vi, dof).noalias() += Ji.transpose() * (W * r);
+                }
+                if (vj >= 0) {
+                    add_blk(vj, vj, Jj.transpose() * W * Jj);
+                    g.segment(dof * vj, dof).noalias() += Jj.transpose() * (W * r);
+                }
+                if (vi >= 0 && vj >= 0 && vi != vj) {
+                    const Eigen::MatrixXd Hij = Ji.transpose() * W * Jj;
+                    if (vi < vj)
+                        add_blk(vi, vj, Hij);
+                    else
+                        add_blk(vj, vi, Hij.transpose());
+                }
+            }
+
+            bool accepted = false;
+            for (int trial = 0; trial < 6; ++trial) {
+                std::vector<Eigen::Triplet<double>> triplets;
+                triplets.reserve(blocks.size() * size_t(dof * dof));
+                for (const auto& [k, blk] : blocks) {
+                    const int va = int(uint32_t(k >> 32));
+                    const int vb = int(uint32_t(k));
+                    for (int r = 0; r < dof; ++r) {
+                        for (int c = 0; c < dof; ++c) {
+                            if (va == vb && c < r)
+                                continue;
+                            double val = blk(r, c);
+                            if (va == vb && r == c)
+                                val += lambda * std::max(1e-4, std::abs(val));
+                            if (val == 0.0)
+                                continue;
+                            triplets.emplace_back(dof * va + r, dof * vb + c, val);
+                            if (va != vb || r != c)
+                                triplets.emplace_back(dof * vb + c, dof * va + r, val);
+                        }
+                    }
+                }
+                Eigen::SparseMatrix<double> H_sparse(total_dim, total_dim);
+                H_sparse.setFromTriplets(triplets.begin(), triplets.end());
+                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+                solver.compute(H_sparse);
+                if (solver.info() != Eigen::Success) {
+                    lambda *= 5.0;
+                    continue;
+                }
+                const Eigen::VectorXd dx = solver.solve(-g);
+                if (!dx.allFinite()) {
+                    lambda *= 5.0;
+                    continue;
+                }
+                std::vector<PoseGraphNode> cand = nodes;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    const int vi = node_to_var[i];
+                    if (vi < 0)
+                        continue;
+                    Eigen::Matrix<double, 7, 1> xi = Eigen::Matrix<double, 7, 1>::Zero();
+                    xi.head(dof) = dx.segment(dof * vi, dof);
+                    cand[i].S_cw = expSim3(xi) * nodes[i].S_cw;
+                    if (fix_scale)
+                        cand[i].S_cw.s = 1.0;
+                }
+                const double cand_cost = eval_cost(cand);
+                if (std::isfinite(cand_cost) && cand_cost <= cur_cost) {
+                    const double rel = (cur_cost - cand_cost) / std::max(1.0, cur_cost);
+                    nodes = std::move(cand);
+                    cur_cost = cand_cost;
+                    lambda = std::max(1e-8, lambda * 0.35);
+                    any_applied = true;
+                    accepted = true;
+                    if (rel < 1e-6 && dx.norm() < 1e-5)
+                        iter = max_iterations;
+                    break;
+                }
+                lambda = std::min(1e7, lambda * 5.0);
+            }
+            if (!accepted)
+                break;
+        }
+        return any_applied;
+    }
+
+} // namespace lfs::slam::engine
