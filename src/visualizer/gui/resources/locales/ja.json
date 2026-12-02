@@ -160,6 +160,8 @@
   "io.no_finite_seed_points": "点群に有限の座標を持つ初期点がありません。ランダムに初期化します。",
   "io.dataset_camera_invalid_focal": "焦点距離がゼロ、負、または有限値でないデータセットカメラを {} 台スキップしました（例: {}）。",
   "io.dataset_camera_no_valid_focal": "有効な焦点距離を持つデータセットカメラがありません。カメラの較正値を確認して、データセットを再読み込みしてください。",
+  "io.asog_opacity_tolerance": "ASOG の不透明度しきい値が {:.6g} から {:.6g} に変わります。ガウシアンごとに少なくとも {:.6g} のアルファ誤差を許容してください",
+  "io.asog_unsupported_transition": "未対応の ASOG クリップ遷移",
   "io.mesh_nonfinite_vertices": "メッシュに有限でない頂点座標が含まれています。",
   "io.colmap_skipped_invalid_pose": "COLMAP インポートで姿勢が無効な画像を {} 件スキップしました（サンプル {} 件: {}）",
   "ui.vram_window_1m": "1 分",

@@ -111,6 +111,7 @@ class ExportPanel(Panel):
         self._ssog_bundle = True
         self._ssog_settings = SSOG_DEFAULTS.copy()
         self._selected_temporal = False
+        self._temporal_needs_fps = False
         self._temporal_settings = dict.fromkeys(("output_fps", "motion_tolerance", "opacity_tolerance"), "")
         self._spz_version = 4  # SPZ container: 4 (zstd) or 3 (legacy gzip)
         self._selection_seeded = False
@@ -582,9 +583,9 @@ class ExportPanel(Panel):
         if not self._selected_temporal:
             return False
         if field == "opacity_tolerance":
-            return self._format == ExportFormat.PLY
+            return self._format in (ExportFormat.PLY, ExportFormat.ASOG)
         if field == "output_fps":
-            return self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG)
+            return self._temporal_needs_fps and self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG)
         return self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG, ExportFormat.PLY)
 
     def _set_temporal_setting(self, field, value):
@@ -871,11 +872,14 @@ class ExportPanel(Panel):
         return rows
 
     def _rebuild_model_records(self, nodes):
-        self._selected_temporal = any(
-            data is not None and data.is_temporal
+        temporal_assets = [
+            data
             for node in nodes if node.name in self._selected_nodes
             for data in (node.splat_data(),)
-        )
+            if data is not None and data.is_temporal
+        ]
+        self._selected_temporal = bool(temporal_assets)
+        self._temporal_needs_fps = any(not data.has_temporal_frame_rate for data in temporal_assets)
         self._dirty_model("show_temporal_motion", "show_temporal_fps", "show_temporal_opacity")
         if self._format == ExportFormat.SSOG:
             self._dirty_model("ssog_folder_name")

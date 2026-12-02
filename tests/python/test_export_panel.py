@@ -917,7 +917,7 @@ def test_temporal_ply_export_requires_valid_explicit_precision_settings(export_p
     module, state = export_panel_module
     panel = module.ExportPanel()
     node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
-    node.splat_data = lambda: SimpleNamespace(is_temporal=True, visible_count=lambda: 1)
+    node.splat_data = lambda: SimpleNamespace(is_temporal=True, has_temporal_frame_rate=True, visible_count=lambda: 1)
     state.nodes = [node]
     panel._selected_nodes = {"animated"}
     panel._rebuild_model_records(state.nodes)
@@ -935,3 +935,22 @@ def test_temporal_ply_export_requires_valid_explicit_precision_settings(export_p
     assert calls[0]["motion_tolerance"] == 0.06
     assert calls[0]["opacity_tolerance"] == 0.05
     assert "output_fps" not in calls[0]
+
+
+def test_temporal_asog_export_uses_recorded_frame_rate_when_available(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.ASOG
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    data = SimpleNamespace(is_temporal=True, has_temporal_frame_rate=False, visible_count=lambda: 1)
+    node.splat_data = lambda: data
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._set_temporal_setting("output_fps", "30")
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"output_fps": 30, "opacity_tolerance": 0.05}
+
+    data.has_temporal_frame_rate = True
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"opacity_tolerance": 0.05}

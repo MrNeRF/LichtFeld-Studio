@@ -5,6 +5,7 @@
 #include "io/temporal_export.hpp"
 #include "asog_motion.hpp"
 #include "asog_motion_conversion.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/splat_data.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include <atomic>
@@ -13,6 +14,11 @@
 
 namespace lfs::io {
     using namespace core;
+
+    double asog_opacity_error(const double source_cutoff) {
+        return std::abs(source_cutoff - asog::opacity_cutoff) /
+               (1.0 - std::min(source_cutoff, asog::opacity_cutoff));
+    }
 
     bool temporal_ply_can_omit_cutoff(const TemporalPlaybackTimeline& timeline, double tolerance) {
         return !timeline.audio && timeline.opacity_cutoff <= tolerance &&
@@ -25,17 +31,17 @@ namespace lfs::io {
     }
 
     Result<TemporalExportPrecision> prepare_temporal_export(
-        SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& params,
+        const SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& params,
         const std::function<bool()>& cancelled) {
         TemporalExportPrecision precision;
         if (params.motion_tolerance && (!std::isfinite(*params.motion_tolerance) || *params.motion_tolerance <= 0))
             return make_error(ErrorCode::INVALID_DATASET, "Motion tolerance must be positive and finite");
-        if (params.opacity_tolerance && (format != core::ExportFormat::PLY ||
+        if (params.opacity_tolerance && ((format != core::ExportFormat::PLY && format != core::ExportFormat::ASOG) ||
                                          !std::isfinite(*params.opacity_tolerance) || *params.opacity_tolerance < 0 || *params.opacity_tolerance > 1))
-            return make_error(ErrorCode::INVALID_DATASET, "Opacity tolerance requires PLY output and a value between zero and one");
+            return make_error(ErrorCode::INVALID_DATASET, "Opacity tolerance requires PLY or ASOG output and a value between zero and one");
         if (params.fps && (!std::isfinite(*params.fps) || *params.fps <= 0))
             return make_error(ErrorCode::INVALID_DATASET, "Output FPS must be positive and finite");
-        const bool to_asog = format == core::ExportFormat::ASOG && params.motion_tolerance.has_value();
+        const bool to_asog = format == core::ExportFormat::ASOG;
         if (!model.has_temporal_motion() ||
             (!to_asog && format != core::ExportFormat::TRIGSBIN && format != core::ExportFormat::PLY))
             return precision;
@@ -46,6 +52,24 @@ namespace lfs::io {
         const auto& timeline = model.playback_timeline;
         const bool flatten_cutoff = format == core::ExportFormat::PLY && timeline &&
                                     params.opacity_tolerance && temporal_ply_can_omit_cutoff(*timeline, *params.opacity_tolerance);
+        const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
+        const auto* mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
+        const double original_cutoff = timeline ? timeline->opacity_cutoff : 0;
+        const double alpha_error = to_asog ? asog_opacity_error(original_cutoff) : 0;
+        const auto visible = [&](const auto& row) {
+            return !mask || !mask[&row - original.data()];
+        };
+        if (alpha_error > 0 && std::ranges::any_of(original, [&](const auto& row) { return row[2] != 1 && visible(row); })) {
+            if (alpha_error > params.opacity_tolerance.value_or(0.0)) {
+                constexpr auto key = "io.asog_opacity_tolerance";
+                const auto message = lfs::event::LocalizationManager::getInstance().hasKey(key)
+                                         ? LOCF(key, original_cutoff, asog::opacity_cutoff, alpha_error)
+                                         : std::format("ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {:.6g}",
+                                                       original_cutoff, asog::opacity_cutoff, alpha_error);
+                return make_error(ErrorCode::UNSUPPORTED_FORMAT, message);
+            }
+            precision.opacity_error = alpha_error;
+        }
         // These are wire-format constraints. The normal writers own the
         // errors and still enforce them for GUI and scripting callers.
         if (timeline && ((format == core::ExportFormat::PLY && timeline->requires_clip_playback() && !flatten_cutoff) ||
@@ -56,19 +80,18 @@ namespace lfs::io {
             if (!flatten_cutoff)
                 return;
             precision.opacity_error = timeline->opacity_cutoff;
-            model.playback_timeline.reset();
+            precision.omit_timeline = true;
         };
-        if (!std::ranges::any_of(original, needs_conversion)) {
+        if (!std::ranges::any_of(original, [&](const auto& row) { return needs_conversion(row) && visible(row); })) {
             omit_cutoff();
             return precision;
         }
         const double budget = params.motion_tolerance.value_or(1e-6);
         const auto bounds = *model.temporal_time_range;
         const auto means = model.means_raw().cpu().contiguous();
-        const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
         const auto* positions = means.ptr<float>();
-        const auto* mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
-        const double cutoff = timeline && !flatten_cutoff ? timeline->opacity_cutoff : 0;
+        const double source_cutoff = timeline && !flatten_cutoff ? timeline->opacity_cutoff : 0;
+        const double cutoff = to_asog ? std::min(source_cutoff, asog::opacity_cutoff) : source_cutoff;
         const double radius_factor = cutoff > 0 ? std::sqrt(-2 * std::log(cutoff)) : INFINITY;
         auto converted = std::make_shared<std::vector<TemporalSplatRow>>(original);
         size_t prepared = 0;
@@ -180,7 +203,7 @@ namespace lfs::io {
                    !result) {
             return std::unexpected(std::move(result.error()));
         }
-        model.temporal_rows = std::move(converted);
+        precision.motion_rows = std::move(converted);
         omit_cutoff();
         precision.motion_error = maximum_error;
         return precision;

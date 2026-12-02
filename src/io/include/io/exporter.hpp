@@ -8,6 +8,7 @@
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_export_options.hpp"
 #include "core/temporal_splat_row.hpp"
 #include "io/error.hpp"
 #include "io/export_progress.hpp"
@@ -61,7 +62,9 @@ namespace lfs::io {
      */
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options);
     [[nodiscard]] LFS_IO_API Result<void> save_asog(const SplatData& splat_data, const std::filesystem::path& output,
-                                                    std::optional<double> fps = {}, const ExportProgressCallback& progress = {});
+                                                    std::optional<double> fps = {}, const ExportProgressCallback& progress = {},
+                                                    const core::TemporalExportOptions& precision = {},
+                                                    const std::function<bool()>& cancelled = {});
     [[nodiscard]] LFS_IO_API Result<void> save_trigsbin(const SplatData& splat_data, const std::filesystem::path& output,
                                                         std::optional<double> fps = {}, const ExportProgressCallback& progress = {});
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const PointCloud& point_cloud, const PlySaveOptions& options);

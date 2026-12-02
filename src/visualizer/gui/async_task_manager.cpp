@@ -2832,7 +2832,7 @@ namespace lfs::vis::gui {
                         error_msg = LOC(lichtfeld::Strings::Runtime::EXPORT_CANCELLED);
                     }
 
-                    if (!cancelled && splat_data) {
+                    if (!cancelled && splat_data && format != ExportFormat::ASOG) {
                         const auto precision = lfs::io::prepare_temporal_export(*splat_data, format, temporal, [&] {
                             return stop_token.stop_requested();
                         });
@@ -2841,6 +2841,10 @@ namespace lfs::vis::gui {
                             cancelled = precision.error().code == lfs::io::ErrorCode::CANCELLED;
                             splat_data.reset();
                         } else {
+                            if (precision->motion_rows)
+                                splat_data->temporal_rows = precision->motion_rows;
+                            if (precision->omit_timeline)
+                                splat_data->playback_timeline.reset();
                             if (precision->motion_error)
                                 LOG_INFO("Maximum sampled position error during temporal export: {}", *precision->motion_error);
                             if (precision->opacity_error)
@@ -2852,8 +2856,10 @@ namespace lfs::vis::gui {
                         switch (format) {
                         case ExportFormat::ASOG:
                         case ExportFormat::TRIGSBIN: {
-                            const auto save = format == ExportFormat::ASOG ? lfs::io::save_asog : lfs::io::save_trigsbin;
-                            auto result = save(*splat_data, path, temporal.fps, update_progress);
+                            const auto result = format == ExportFormat::ASOG
+                                                    ? lfs::io::save_asog(*splat_data, path, temporal.fps, update_progress, temporal,
+                                                                         [&] { return stop_token.stop_requested(); })
+                                                    : lfs::io::save_trigsbin(*splat_data, path, temporal.fps, update_progress);
                             success = result.has_value();
                             if (!result) {
                                 error_msg = result.error().message;

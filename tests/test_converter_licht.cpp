@@ -469,6 +469,12 @@ namespace {
         const auto& time_only_splat = std::get<std::shared_ptr<SplatData>>(time_only->data);
         EXPECT_EQ(time_only_splat->playback_timeline->clips[1].active_start, 1);
         EXPECT_NEAR(time_only_splat->temporal_rows->at(1)[0], dynamic[0], 1.0 / 2048);
+        auto unsupported_transition = time_manifest;
+        unsupported_transition["clips"][1]["render"]["fadeCurve"] = "linear";
+        const auto invalid_fade = load_time_manifest(unsupported_transition);
+        ASSERT_FALSE(invalid_fade);
+        EXPECT_NE(invalid_fade.error().message.find("Unsupported ASOG clip transition"), std::string::npos);
+
         auto near_integer = time_manifest;
         near_integer["clips"][1]["global"]["activeTimeStart"] = 0.50000002;
         near_integer["clips"][1]["global"]["activeFrameStart"] = 1;
@@ -618,6 +624,56 @@ namespace {
         const auto portable_ply = Loader::create()->load(params.output_path);
         ASSERT_TRUE(portable_ply);
         EXPECT_TRUE(std::get<std::shared_ptr<SplatData>>(portable_ply->data)->has_temporal_motion());
+    }
+
+    TEST_F(ConverterLichtTest, AsogExportRequiresConsentForDifferentOpacityCutoff) {
+        auto model = make_shaped_splat(1, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(1);
+        rows->front()[0] = 0.5;
+        rows->front()[2] = axial_quartic_motion_tag;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        const auto path = temp_dir / "cutoff.asog";
+
+        const auto strict = save_asog(*model, path, 2.0);
+        ASSERT_FALSE(strict);
+        EXPECT_EQ(strict.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_NE(strict.error().message.find("alpha error of at least 0.05"), std::string::npos);
+        EXPECT_FALSE(fs::exists(path));
+        EXPECT_FALSE(save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.049}));
+        EXPECT_FALSE(fs::exists(path));
+        ASSERT_TRUE(save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.05}));
+        const auto loaded = Loader::create()->load(path);
+        ASSERT_TRUE(loaded);
+        EXPECT_DOUBLE_EQ(std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline->opacity_cutoff, 0.05);
+    }
+
+    TEST_F(ConverterLichtTest, AsogExportChecksMotionBetweenLegacyQuantizationSamples) {
+        auto model = make_shaped_splat(1, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(1);
+        auto& motion = rows->front();
+        motion[0] = 2.0;
+        motion[10] = 1.0; // Translation perpendicular to the rotation axis.
+        motion[12] = -0.0625 * 0.002;
+        motion[18] = 0.4375 * 0.002;
+        motion[24] = 0.9375 * 0.002;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 4};
+        const auto path = temp_dir / "crossing.asog";
+        const auto strict = save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.05});
+        ASSERT_FALSE(strict);
+        EXPECT_EQ(strict.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_NE(strict.error().message.find("sampled position error"), std::string::npos);
+        EXPECT_FALSE(fs::exists(path));
+
+        const TemporalExportOptions options{.motion_tolerance = 2.0, .opacity_tolerance = 0.05};
+        const auto stopped = save_asog(*model, path, 2.0, {}, options, [] { return true; });
+        ASSERT_FALSE(stopped);
+        EXPECT_EQ(stopped.error().code, lfs::io::ErrorCode::CANCELLED);
+        EXPECT_FALSE(fs::exists(path));
+        ASSERT_TRUE(save_asog(*model, path, 2.0, {}, options));
+        EXPECT_TRUE(Loader::create()->load(path));
+        EXPECT_DOUBLE_EQ(model->temporal_rows->front()[2], 0);
     }
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {

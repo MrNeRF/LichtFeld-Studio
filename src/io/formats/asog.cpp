@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "asog.hpp"
+#include "asog_motion.hpp"
 #include "asog_stream.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/splat_data.hpp"
 #include "io/cache_image_loader.hpp"
 #include "sog_quantization.hpp"
@@ -112,6 +114,15 @@ namespace lfs::io::asog {
                 .fade_in = fade("fadeInFrames"),
                 .fade_out = fade("fadeOutFrames"),
             };
+            if (render != clip.end()) {
+                const auto transition = render->value("transitionMode", result.fade_in || result.fade_out ? "opacity_fade" : "hard_cut");
+                if (render->value("fadeCurve", "smoothstep") != std::string_view("smoothstep") ||
+                    render->value("blendMode", "weighted_opacity") != std::string_view("weighted_opacity") ||
+                    (transition != "opacity_fade" && transition != "hard_cut"))
+                    throw std::runtime_error(lfs::event::LocalizationManager::getInstance().hasKey("io.asog_unsupported_transition")
+                                                 ? LOC("io.asog_unsupported_transition")
+                                                 : "Unsupported ASOG clip transition");
+            }
             if (!result.valid(frames))
                 throw std::runtime_error("Invalid ASOG clip interval");
             return result;
@@ -134,7 +145,7 @@ namespace lfs::io::asog {
         } else {
             timeline->frames = animated::integer(clock.at("totalFrames"));
         }
-        timeline->opacity_cutoff = 0.05;
+        timeline->opacity_cutoff = asog::opacity_cutoff;
         if (!std::isfinite(timeline->fps) || timeline->fps <= 0 || timeline->frames < 2)
             throw std::runtime_error("Invalid ASOG playback clock");
         const double last = (timeline->frames - 1) / timeline->fps;

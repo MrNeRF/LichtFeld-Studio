@@ -10,6 +10,7 @@
 #include <numeric>
 
 namespace lfs::io::asog {
+    inline constexpr double opacity_cutoff = 0.05;
     using MotionControl = std::array<double, 3>;
 
     inline std::array<double, 5> axial_coefficients(const std::array<MotionControl, 3>& angular,

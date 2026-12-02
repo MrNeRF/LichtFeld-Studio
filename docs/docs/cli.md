@@ -105,15 +105,17 @@ agree within the parser's numeric tolerance. The capture uses a recorded
 frame rate and frame count. TRiGS export rejects boundaries between frames
 or outside the capture.
 The export accepts
-smoothstep fades and uses the Animated SOG opacity cutoff. It rejects independent
-linear motion around a zero rotation axis. Large SH palettes use the SOG
+smoothstep fades and uses the Animated SOG opacity cutoff of 0.05. If the source
+cutoff differs, export requires explicit consent through `--opacity-tolerance`.
+For a temporal PLY input, `--opacity-tolerance 0.05` accepts this difference. The
+reported bound covers the cutoff change per Gaussian before compression. Large SH palettes use the SOG
 clustering pipeline. Use a frame rate that includes both capture
 endpoints when supplying `--output-fps`.
 
-For TRiGS input with motion near a zero rotation axis, an explicit
-`--motion-tolerance` allows projection onto the ASOG motion model. The
-reported bound measures that projection before ASOG compression. The stock
-ASOG quantization introduces its usual additional loss.
+When converting TRiGS-style motion to ASOG, export checks the sampled position
+difference before compression. The default limit is 0.000001 scene units.
+Pass `--motion-tolerance` to accept a larger approximation. ASOG quantization
+can introduce additional position and opacity error.
 
 To convert a compatible Animated SOG clip to TRiGS, use
 `LichtFeld-Studio convert animation.asog -o animation.trigsbin`.
@@ -131,8 +133,8 @@ error bound.
 The graphical Export panel uses the same motion conversion. Select one animated
 splat and choose TRiGS, ASOG, or PLY. Leave the motion limit blank for the
 default behavior, or enter a positive limit in scene units to allow an
-approximation. For a single temporal PLY, the optional opacity limit accepts
-values from zero to one. For ASOG and TRiGS, enter output FPS when the asset
+approximation. For ASOG and a single temporal PLY, the optional opacity limit
+accepts values from zero to one. For ASOG and TRiGS, enter output FPS when the asset
 has no recorded frame rate. Audio and unsupported clip schedules still block
 export when the destination cannot preserve them.
 
@@ -153,7 +155,7 @@ PLY sequence or preserve the source in a `.licht` project.
 
 ### Sample a temporal model as numbered PLY files
 
-`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
+`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. A PLY sequence contains no soundtrack. When the input includes audio, conversion reports that it stays in the source file. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
 
 In the GUI, a **temporal PLY** is one animated splat. A **PLY sequence** is a collection of separate static splats played in order. The sequence import choices, playback FPS, and supported operations differ. See [Temporal datasets and animated splats](features/temporal-4dgs.md).
 

@@ -4053,7 +4053,7 @@ namespace lfs::vis {
                 ++count;
                 temporal |= node->model->has_temporal_motion();
                 if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) {
-                    if (!timeline && !options.fps)
+                    if ((!timeline && !options.fps) || (timeline && options.fps && *options.fps != timeline->fps))
                         return true;
                     if (format == core::ExportFormat::TRIGSBIN && timeline &&
                         (timeline->audio || timeline->requires_extended_clip_boundaries()))

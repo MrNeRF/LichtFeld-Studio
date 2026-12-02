@@ -1,9 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "asog_motion.hpp"
 #include "asog_stream.hpp"
 #include "core/cuda/sh_layout.cuh"
+#include "core/event_bridge/localization_manager.hpp"
+#include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -11,6 +12,7 @@
 #include "io/atomic_output.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "io/temporal_export.hpp"
 #include "sog_quantization.hpp"
 #include <algorithm>
 #include <cmath>
@@ -86,7 +88,8 @@ namespace lfs::io {
     } // namespace
 
     Result<void> save_asog(const core::SplatData& model, const std::filesystem::path& output,
-                           std::optional<double> fps, const ExportProgressCallback& progress) {
+                           std::optional<double> fps, const ExportProgressCallback& progress,
+                           const core::TemporalExportOptions& options, const std::function<bool()>& cancelled) {
         if (!model.has_temporal_motion() || !model.temporal_time_range->valid())
             return make_error(ErrorCode::INVALID_DATASET, "Animated SOG requires temporal motion and a capture interval", output);
         const auto range = *model.temporal_time_range;
@@ -98,10 +101,24 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "Animated SOG needs a frame rate that matches the capture endpoints", output);
         const auto frames = static_cast<int64_t>(std::llround(intervals)) + 1;
         try {
-            const double end_frame = static_cast<double>(frames);
-            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             if (timeline && !timeline->valid(model.size(), range.first_seconds, range.last_seconds))
                 throw std::runtime_error("Invalid source clip schedule");
+            constexpr auto stage_key = "runtime.export_preparing_data";
+            const auto stage = lfs::event::LocalizationManager::getInstance().hasKey(stage_key)
+                                   ? LOC(stage_key)
+                                   : "Preparing export data";
+            if (!report_export_progress(progress, 0.0f, stage))
+                return make_error(ErrorCode::CANCELLED, "Export cancelled", output);
+            const auto planned = prepare_temporal_export(model, core::ExportFormat::ASOG, options, cancelled);
+            if (!planned)
+                return std::unexpected(planned.error());
+            if (planned->opacity_error)
+                LOG_INFO("ASOG opacity cutoff approximation: per-Gaussian alpha error bounded by {}", *planned->opacity_error);
+            if (planned->motion_error)
+                LOG_INFO("ASOG maximum sampled position error before compression: {}", *planned->motion_error);
+            const auto& motion_rows = planned->motion_rows ? *planned->motion_rows : *model.temporal_rows;
+            const double end_frame = static_cast<double>(frames);
+            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             std::vector<size_t> rows;
             std::vector<int64_t> flags;
             const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : core::Tensor{};
@@ -111,7 +128,7 @@ namespace lfs::io {
                 for (const size_t end = row + count; row < end; ++row) {
                     if (deleted.is_valid() && deleted.ptr<bool>()[row])
                         continue;
-                    const auto& r = model.temporal_rows->at(row);
+                    const auto& r = motion_rows.at(row);
                     if (!core::valid_playback_motion_row(r, true) || (clip < 0 && r[2] != 1))
                         throw std::runtime_error("Invalid source motion row");
                     if (clip < 0 && !backdrop) {
@@ -164,9 +181,9 @@ namespace lfs::io {
                     minimum[axis] = std::min(minimum[axis], value);
                     maximum[axis] = std::max(maximum[axis], value);
                 }
-                if (model.temporal_rows->at(i)[2] != 1) {
-                    duration_min = std::min(duration_min, model.temporal_rows->at(i)[1]);
-                    duration_max = std::max(duration_max, model.temporal_rows->at(i)[1]);
+                if (motion_rows.at(i)[2] != 1) {
+                    duration_min = std::min(duration_min, motion_rows.at(i)[1]);
+                    duration_max = std::max(duration_max, motion_rows.at(i)[1]);
                 }
             }
             if (duration_min == INFINITY)
@@ -303,21 +320,21 @@ namespace lfs::io {
             const auto qduration = [&](double value) { return duration_min == duration_max ? INT64_C(0) : quantize((value - duration_min) * 65535 / (duration_max - duration_min)); };
             add("mu", 1, [&](size_t i, size_t row, auto values) {
                 if (!(flags[i] & 1))
-                    values[0] = quantize((model.temporal_rows->at(row)[0] - range.first_seconds - clips[flags[i] / 2].local_origin / rate) * 2048);
+                    values[0] = quantize((motion_rows.at(row)[0] - range.first_seconds - clips[flags[i] / 2].local_origin / rate) * 2048);
             });
             add("logsigma", 1, [&](size_t i, size_t row, auto values) {
                 if (!(flags[i] & 1))
-                    values[0] = qduration(model.temporal_rows->at(row)[1]);
+                    values[0] = qduration(motion_rows.at(row)[1]);
             });
             add("anchor", 3, [&](size_t, size_t row, auto values) {
-                const auto& motion = model.temporal_rows->at(row);
+                const auto& motion = motion_rows.at(row);
                 if (motion[2] != 1)
                     for (size_t k = 0; k < 3; ++k)
                         values[k] = quantize(motion[3 + k] / anchor_step);
             });
             std::vector<int64_t> translation(rows.size() * 5);
             add("omega", 9, [&](size_t i, size_t row, auto values) {
-                const auto& r = model.temporal_rows->at(row);
+                const auto& r = motion_rows.at(row);
                 if (r[2] == 1)
                     return;
                 const double life = support_scale * std::exp(std::lerp(duration_min, duration_max, qduration(r[1]) / 65535.0));
@@ -327,12 +344,11 @@ namespace lfs::io {
                     relative[k] = std::copysign(std::expm1(std::abs(log)), log) - quantize(r[3 + k] / anchor_step) * anchor_step;
                 }
                 const auto step = position_step / std::max(std::sqrt(dot(relative, relative)), min_radius);
-                std::array<Vec, 3> angular{}, linear{}, scaled{};
+                std::array<Vec, 3> scaled{};
                 for (size_t k = 0; k < 3; ++k) {
                     for (size_t axis = 0; axis < 3; ++axis) {
-                        angular[k][axis] = r[6 + axis] + r[12 + 6 * k + axis];
-                        linear[k][axis] = r[9 + axis] + r[15 + 6 * k + axis];
-                        values[k * 3 + axis] = quantize(angular[k][axis] * life / step);
+                        const double angular = r[6 + axis] + r[12 + 6 * k + axis];
+                        values[k * 3 + axis] = quantize(angular * life / step);
                         scaled[k][axis] = values[k * 3 + axis] * step;
                     }
                 }
@@ -347,22 +363,10 @@ namespace lfs::io {
                     const double t = static_cast<double>(s) / (reference_samples - 1);
                     const auto w = blend(scaled, t);
                     reference = std::min(reference, std::sqrt(dot(w, w)));
-                    if (r[2] != core::axial_quartic_motion_tag) {
-                        const auto a = blend(angular, t), l = blend(linear, t);
-                        if (dot(a, a) < 1e-8 && dot(l, l) > 1e-16)
-                            throw std::runtime_error("Animated SOG cannot represent independent linear motion about a zero rotation axis");
-                    }
                 }
                 const auto qstep = std::max(reference, 1e-9) * position_step / life / life;
-                std::array<double, 5> g{};
-                if (r[2] == core::axial_quartic_motion_tag) {
-                    for (size_t k = 0; k < g.size(); ++k)
-                        g[k] = r[core::axial_quartic_slots[k]];
-                } else {
-                    g = asog::axial_coefficients(angular, linear);
-                }
-                for (size_t k = 0; k < g.size(); ++k)
-                    translation[i * 5 + k] = quantize(g[k] / qstep);
+                for (size_t k = 0; k < core::axial_quartic_slots.size(); ++k)
+                    translation[i * 5 + k] = quantize(r[core::axial_quartic_slots[k]] / qstep);
             });
             push_stream("g", 5, translation);
             push_stream("flags", 1, flags);

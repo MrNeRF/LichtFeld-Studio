@@ -133,12 +133,13 @@ namespace lfs::app {
             const int spz_version,
             const core::ProvenanceStamp& provenance,
             lfs::io::SsogSaveOptions ssog,
-            const lfs::io::ExportProgressCallback& progress = nullptr, std::optional<double> output_fps = {}) {
+            const lfs::io::ExportProgressCallback& progress = nullptr,
+            const core::TemporalExportOptions& temporal = {}) {
             switch (format) {
             case param::OutputFormat::TRIGSBIN:
-                return lfs::io::save_trigsbin(splat, output, output_fps, progress);
+                return lfs::io::save_trigsbin(splat, output, temporal.fps, progress);
             case param::OutputFormat::ASOG:
-                return lfs::io::save_asog(splat, output, output_fps, progress);
+                return lfs::io::save_asog(splat, output, temporal.fps, progress, temporal);
             case param::OutputFormat::PLY:
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::SSOG:
@@ -548,25 +549,36 @@ namespace lfs::app {
                 std::println("  Set SH degree {}", params.sh_degree);
             }
 
-            if (params.sequence_fps)
+            if (params.sequence_fps) {
+                if (splat->playback_timeline && splat->playback_timeline->audio)
+                    std::println(stderr, "  Warning: a sampled PLY sequence contains only splats; the source soundtrack stays in the source file.");
                 return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
+            }
 
             const auto format = params.format == param::OutputFormat::ASOG       ? core::ExportFormat::ASOG
                                 : params.format == param::OutputFormat::TRIGSBIN ? core::ExportFormat::TRIGSBIN
                                 : params.format == param::OutputFormat::PLY      ? core::ExportFormat::PLY
                                                                                  : core::ExportFormat::COUNT;
-            const auto prepared = io::prepare_temporal_export(*splat, format,
-                                                              {.fps = params.output_fps, .motion_tolerance = params.motion_tolerance, .opacity_tolerance = params.opacity_tolerance});
-            if (!prepared) {
-                std::println(stderr, "  Error: {}", prepared.error().message);
-                return false;
+            const core::TemporalExportOptions temporal{
+                .fps = params.output_fps,
+                .motion_tolerance = params.motion_tolerance,
+                .opacity_tolerance = params.opacity_tolerance};
+            if (format != core::ExportFormat::ASOG) {
+                const auto prepared = io::prepare_temporal_export(*splat, format, temporal);
+                if (!prepared) {
+                    std::println(stderr, "  Error: {}", prepared.error().message);
+                    return false;
+                }
+                if (prepared->motion_rows)
+                    splat->temporal_rows = prepared->motion_rows;
+                if (prepared->omit_timeline)
+                    splat->playback_timeline.reset();
+                if (prepared->opacity_error)
+                    std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", *prepared->opacity_error);
+                if (prepared->motion_error)
+                    std::println("  Maximum sampled motion error: {:.6g} scene units (limit {:.6g})",
+                                 *prepared->motion_error, params.motion_tolerance.value_or(1e-6));
             }
-            if (prepared->opacity_error)
-                std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", *prepared->opacity_error);
-            if (prepared->motion_error)
-                std::println("  Maximum sampled motion error{}: {:.6g} scene units (limit {:.6g})",
-                             format == core::ExportFormat::ASOG ? " before ASOG compression" : "",
-                             *prepared->motion_error, params.motion_tolerance.value_or(1e-6));
 
             ConvertProgressBar bar;
             const auto result = saveSplat(
@@ -576,7 +588,7 @@ namespace lfs::app {
                 [&bar](const float progress, const std::string& stage) {
                     return bar.report(progress, stage);
                 },
-                params.output_fps);
+                temporal);
 
             if (!result) {
                 bar.abort();
@@ -660,9 +672,9 @@ namespace lfs::app {
             return 1;
         }
         if (params.opacity_tolerance &&
-            (params.sequence_fps || params.format != param::OutputFormat::PLY ||
+            (params.sequence_fps || (params.format != param::OutputFormat::PLY && params.format != param::OutputFormat::ASOG) ||
              !(*params.opacity_tolerance >= 0 && *params.opacity_tolerance <= 1))) {
-            std::println(stderr, "Error: --opacity-tolerance requires single PLY output and an alpha error from 0 to 1");
+            std::println(stderr, "Error: --opacity-tolerance requires ASOG or single PLY output and an alpha error from 0 to 1");
             return 1;
         }
         if (params.sequence_fps) {

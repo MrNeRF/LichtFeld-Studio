@@ -17,13 +17,16 @@ namespace lfs::io {
     struct TemporalExportPrecision {
         std::optional<double> motion_error;
         std::optional<double> opacity_error;
+        std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion_rows;
+        bool omit_timeline = false;
     };
 
-    // The caller supplies export-owned data. Preparation replaces only the motion
-    // and timeline handles, and only after the fit has passed the requested limit.
+    // Preparation leaves the source model intact and returns only export overrides.
     [[nodiscard]] LFS_IO_API Result<TemporalExportPrecision> prepare_temporal_export(
-        core::SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& options,
+        const core::SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& options,
         const std::function<bool()>& cancelled = {});
+
+    [[nodiscard]] LFS_IO_API double asog_opacity_error(double source_cutoff);
 
     [[nodiscard]] LFS_IO_API bool temporal_ply_can_omit_cutoff(
         const core::TemporalPlaybackTimeline& timeline, double tolerance);

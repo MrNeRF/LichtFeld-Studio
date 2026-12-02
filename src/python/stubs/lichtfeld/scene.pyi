@@ -118,6 +118,10 @@ class SplatData:
         """
 
     @property
+    def has_temporal_frame_rate(self) -> bool:
+        """Whether the temporal asset already defines a frame rate"""
+
+    @property
     def is_temporal(self) -> bool:
         """Whether this splat uses per-Gaussian temporal motion"""
 
