@@ -18,18 +18,15 @@ namespace lfs::io::project {
     using lfs::core::TemporalSplatRow;
 
     inline constexpr size_t temporal_splat_header_bytes = 40;
-    inline constexpr uint16_t temporal_splat_subframe_version = 5;
-    inline constexpr uint16_t temporal_splat_subframe_audio_version = 6;
-
-    [[nodiscard]] inline constexpr bool temporal_splat_version_has_audio(uint16_t version) noexcept {
-        return version == 4 || version == temporal_splat_subframe_audio_version;
-    }
+    inline constexpr uint16_t temporal_splat_extended_version = 3;
+    inline constexpr size_t temporal_splat_extended_header_bytes = temporal_splat_header_bytes + 8;
 
     struct TemporalSplatPayloadHeader {
         size_t canonical_bytes;
         size_t row_count;
         core::TemporalSplatTimeRange time_range;
         size_t timeline_bytes{};
+        size_t envelope_bytes{};
         bool axial_quartic{};
         bool embedded_audio{};
         bool fractional_boundaries{};

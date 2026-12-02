@@ -417,7 +417,7 @@ namespace {
         timeline->clips = {{0, 3, 0, 3}, {1, 3, 2, 3, 1, 1, 0}};
         timeline->groups = {{1, 0}, {1, 1}};
         const auto soundtrack = std::make_shared<TemporalPlaybackAudio>();
-        soundtrack->mime = "audio/wav";
+        soundtrack->mime = "audio/wav; codecs=1";
         soundtrack->bytes = {std::byte{'R'}, std::byte{'I'}, std::byte{'F'}, std::byte{'F'}};
         timeline->audio = soundtrack;
         model->playback_timeline = timeline;
@@ -468,6 +468,16 @@ namespace {
         const auto& time_only_splat = std::get<std::shared_ptr<SplatData>>(time_only->data);
         EXPECT_EQ(time_only_splat->playback_timeline->clips[1].active_start, 1);
         EXPECT_NEAR(time_only_splat->temporal_rows->at(1)[0], dynamic[0], 1.0 / 2048);
+        auto near_integer = time_manifest;
+        near_integer["clips"][1]["global"]["activeTimeStart"] = 0.50000002;
+        near_integer["clips"][1]["global"]["activeFrameStart"] = 1;
+        near_integer["segments"][1]["timeStart"] = 0.50000002;
+        const auto snapped = load_time_manifest(near_integer);
+        ASSERT_TRUE(snapped);
+        EXPECT_FALSE(std::get<std::shared_ptr<SplatData>>(snapped->data)->playback_timeline->requires_extended_clip_boundaries());
+        near_integer["clips"][1]["global"]["activeTimeStart"] = 0.625;
+        near_integer["segments"][1]["timeStart"] = 0.625;
+        EXPECT_FALSE(load_time_manifest(near_integer));
         auto overlap = time_manifest;
         auto& streams = overlap["segments"][0]["streams"];
         streams[1]["byteOffset"] = streams[0]["byteOffset"];
@@ -480,6 +490,10 @@ namespace {
         time_manifest["clips"][1]["global"]["activeTimeStart"] = 0.625;
         time_manifest["clips"][1]["global"]["coreTimeStart"] = 1.125;
         time_manifest["segments"][1]["timeStart"] = 0.625;
+        time_manifest["clips"][0]["global"]["activeTimeStart"] = -0.125;
+        time_manifest["clips"][0]["global"]["activeTimeEnd"] = 1.75;
+        time_manifest["segments"][0]["timeStart"] = -0.125;
+        time_manifest["segments"][0]["timeEnd"] = 1.75;
         ASSERT_TRUE(load_time_manifest(time_manifest));
         const auto subframe_project = temp_dir / "subframe.licht";
         ASSERT_TRUE(create_splat_project(temp_dir / "time-fields.asog", subframe_project, false, true));
@@ -495,6 +509,8 @@ namespace {
         const auto schedule = subframe->splats->playback_timeline;
         ASSERT_TRUE(schedule && schedule->audio);
         EXPECT_EQ(schedule->audio->bytes, soundtrack->bytes);
+        EXPECT_DOUBLE_EQ(schedule->clips[0].active_start, -0.25);
+        EXPECT_DOUBLE_EQ(schedule->clips[0].active_end, 3.5);
         EXPECT_DOUBLE_EQ(schedule->clips[1].active_start, 1.25);
         EXPECT_DOUBLE_EQ(schedule->clips[1].opacity(1.75), 0.5);
         const auto subframe_asset = temp_dir / "subframe-export.asog";
@@ -538,6 +554,14 @@ namespace {
         EXPECT_EQ(trimmed_timeline->clips.front().active_start, 1);
         ASSERT_EQ(trimmed_timeline->groups.size(), 1u);
         EXPECT_EQ(trimmed_timeline->groups.front().clip, 0);
+
+        timeline->audio.reset();
+        const auto quartic_target = temp_dir / "quartic-without-audio.trigsbin";
+        const auto quartic_export = save_trigsbin(*model, quartic_target);
+        ASSERT_FALSE(quartic_export);
+        EXPECT_EQ(quartic_export.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_NE(quartic_export.error().message.find("axial quartic motion"), std::string::npos);
+        EXPECT_FALSE(fs::exists(quartic_target));
     }
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {

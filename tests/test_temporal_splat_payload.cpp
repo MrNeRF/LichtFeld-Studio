@@ -46,11 +46,13 @@ namespace {
         const auto missing_timeline = parse_temporal_splat_payload(future);
         ASSERT_FALSE(missing_timeline);
         EXPECT_EQ(missing_timeline.error().code(), lfs::ErrorCode::DataLoss);
-        future[6] = std::byte{4};
+        future[6] = std::byte{temporal_splat_extended_version};
+        std::fill_n(future.begin() + temporal_splat_header_bytes, 8, std::byte{0});
+        future[temporal_splat_header_bytes] = std::byte{2};
         const auto missing_audio_timeline = parse_temporal_splat_payload(future);
         ASSERT_FALSE(missing_audio_timeline);
         EXPECT_EQ(missing_audio_timeline.error().code(), lfs::ErrorCode::DataLoss);
-        future[6] = std::byte{7};
+        future[6] = std::byte{4};
         const auto unsupported = parse_temporal_splat_payload(future);
         ASSERT_FALSE(unsupported);
         EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::Unsupported);
@@ -85,7 +87,8 @@ namespace {
         input.timeline = timeline;
         const auto encoded = encode_temporal_splat_payload(canonical, input);
         ASSERT_TRUE(encoded);
-        EXPECT_EQ(encoded->at(6), std::byte{temporal_splat_subframe_version});
+        EXPECT_EQ(encoded->at(6), std::byte{temporal_splat_extended_version});
+        EXPECT_EQ(encoded->at(temporal_splat_header_bytes), std::byte{4});
         const auto decoded = parse_temporal_splat_payload(*encoded);
         ASSERT_TRUE(decoded);
         const auto output = decoded->playback().timeline;
@@ -94,5 +97,15 @@ namespace {
         EXPECT_DOUBLE_EQ(output->clips.front().active_end, 2.75);
         EXPECT_DOUBLE_EQ(output->clips.front().opacity(0.75), 0.5);
         EXPECT_DOUBLE_EQ(output->clips.front().opacity(2.75), 0);
+        auto unknown_feature = *encoded;
+        unknown_feature[temporal_splat_header_bytes] |= std::byte{0x80};
+        const auto unsupported = parse_temporal_splat_payload(unknown_feature);
+        ASSERT_FALSE(unsupported);
+        EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::Unsupported);
+        auto invalid_boundary = *encoded;
+        std::fill_n(invalid_boundary.begin() + temporal_splat_extended_header_bytes +
+                        canonical.size() + sizeof(TemporalSplatRow) + 40,
+                    sizeof(double), std::byte{0xff});
+        EXPECT_FALSE(parse_temporal_splat_payload(invalid_boundary));
     }
 } // namespace

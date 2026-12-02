@@ -2,18 +2,21 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "asog.hpp"
-#include "animated_clip_schedule.hpp"
 #include "asog_stream.hpp"
 #include "core/splat_data.hpp"
 #include "io/cache_image_loader.hpp"
 #include "sog_quantization.hpp"
+#include <algorithm>
+#include <cmath>
 #include <map>
+#include <optional>
 #include <unordered_map>
 
 namespace lfs::io::asog {
     namespace {
         using core::Tensor;
         using nlohmann::json;
+        constexpr double frame_tolerance = 1e-5;
 
         struct Fields {
             std::unordered_map<std::string, const json*> fields;
@@ -66,17 +69,17 @@ namespace lfs::io::asog {
             const double frames = seconds * fps;
             const double rounded = std::round(frames);
             if (!std::isfinite(frames) || rounded < 0 || rounded > INT32_MAX ||
-                std::abs(frames - rounded) > 1e-5)
+                std::abs(frames - rounded) > frame_tolerance)
                 throw std::runtime_error("ASOG time does not align with the playback frame clock");
             return static_cast<int64_t>(rounded);
         }
 
         double subframe_at(double seconds, double fps) {
             const auto frame = seconds * fps;
-            if (!std::isfinite(frame) || frame < 0 || frame > INT32_MAX)
+            if (!std::isfinite(frame) || frame < INT32_MIN || frame > INT32_MAX)
                 throw std::runtime_error("Invalid ASOG clip time");
             const auto integral = std::round(frame);
-            return std::abs(frame - integral) <= 4 * std::numeric_limits<double>::epsilon() * std::max(1.0, frame)
+            return std::abs(frame - integral) <= frame_tolerance
                        ? integral
                        : frame;
         }
@@ -86,7 +89,7 @@ namespace lfs::io::asog {
             if (time == clip.end())
                 return animated::integer(clip.at(frames));
             const auto index = subframe_at(time->get<double>(), fps);
-            if (index == std::trunc(index) && clip.contains(frames) && animated::integer(clip.at(frames)) != index)
+            if (clip.contains(frames) && std::abs(animated::integer(clip.at(frames)) - index) > frame_tolerance)
                 throw std::runtime_error(std::string("Conflicting ASOG clip boundary: ") + seconds);
             return index;
         }
@@ -229,7 +232,7 @@ namespace lfs::io::asog {
                 }
                 const auto& segment = m.at("segments").at(block_index);
                 const auto matches = [&](const char* key, double frame) {
-                    return std::abs(subframe_at(segment.at(key).get<double>(), timeline->fps) - frame) <= 1e-9;
+                    return std::abs(subframe_at(segment.at(key).get<double>(), timeline->fps) - frame) <= frame_tolerance;
                 };
                 if (!matches("timeStart", first) || !matches("timeEnd", end))
                     throw std::runtime_error("ASOG segment times do not match its clips");

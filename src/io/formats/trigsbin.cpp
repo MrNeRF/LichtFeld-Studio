@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trigsbin.hpp"
-#include "animated_clip_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "io/atomic_output.hpp"
@@ -30,8 +29,33 @@ namespace lfs::io::trigsbin {
             int clip{};
         };
 
-        using animated::clip_schedule;
         using animated::integer;
+
+        core::TemporalPlaybackClip clip_schedule(const json& clip, int64_t frames) {
+            const auto& g = clip.at("global");
+            const auto& l = clip.at("local");
+            const auto& r = clip.at("render");
+            const auto curve = r.value("fadeCurve", std::string("smoothstep"));
+            if (curve != "linear" && curve != "smoothstep")
+                throw std::runtime_error("Unsupported TRiGS clip fade curve");
+            core::TemporalPlaybackClip c{
+                .active_start = static_cast<double>(integer(g.at("activeFrameStart"))),
+                .active_end = static_cast<double>(integer(g.at("activeFrameEndExclusive"))),
+                .core_start = static_cast<double>(integer(g.at("coreFrameStart"))),
+                .core_end = static_cast<double>(integer(g.at("coreFrameEndExclusive"))),
+                .local_origin = integer(g.at("frameStart")) - integer(l.at("frameStart")),
+                .fade_in = integer(r.at("fadeInFrames")),
+                .fade_out = integer(r.at("fadeOutFrames")),
+                .smooth_fade = curve == "smoothstep"};
+            if (!c.valid(frames) || c.active_start < 0 || c.active_end > frames)
+                throw std::runtime_error("Invalid TRiGS clip interval");
+            const auto transition = r.value("transitionMode", c.fade_in || c.fade_out ? std::string("opacity_fade") : std::string("hard_cut"));
+            if (r.value("blendMode", std::string("weighted_opacity")) != "weighted_opacity" ||
+                (transition != "opacity_fade" && transition != "hard_cut") ||
+                (transition == "hard_cut" && (c.fade_in || c.fade_out)))
+                throw std::runtime_error("Unsupported TRiGS clip compositing or transition");
+            return c;
+        }
 
         std::vector<size_t> shape(size_t rows, size_t rest, size_t field) {
             if (field == 3 || field == 6 || field == 7)
@@ -230,8 +254,8 @@ namespace lfs::io {
         const auto stored = model.playback_timeline;
         if (stored && stored->audio)
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve the embedded soundtrack", output);
-        if (stored && stored->has_fractional_boundaries())
-            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve sub-frame clip boundaries", output);
+        if (stored && stored->requires_extended_clip_boundaries())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve extended clip boundaries", output);
         if (!stored && !fps)
             return make_error(ErrorCode::INVALID_DATASET, "Specify --output-fps for a temporal model without a recorded frame rate", output);
         if (stored && fps && *fps != stored->fps)
@@ -242,8 +266,8 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "The selected frame rate must include both ends of the capture interval", output);
         const auto frames = static_cast<int64_t>(std::llround(last)) + 1;
         try {
-            const double last_frame = static_cast<double>(frames);
-            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, last_frame, 0, last_frame}};
+            const double end_frame = static_cast<double>(frames);
+            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             if (clips.empty() || (stored && stored->frames != frames))
                 throw std::runtime_error("Invalid animated model clip schedule");
             struct OutputGroup {
@@ -259,24 +283,28 @@ namespace lfs::io {
             }
             const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : core::Tensor{};
             size_t row = 0;
-            const auto assign = [&](size_t count, int clip) {
+            const auto assign = [&](size_t count, int clip) -> Result<void> {
                 if (count > model.size() - row || clip < -1 || clip >= static_cast<int>(clips.size()))
                     throw std::runtime_error("Invalid animated model row group");
                 for (const size_t end = row + count; row < end; ++row) {
                     if (deleted.is_valid() && deleted.ptr<bool>()[row])
                         continue;
                     const auto& motion = (*model.temporal_rows)[row];
+                    if (motion[2] == core::axial_quartic_motion_tag)
+                        return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve axial quartic motion", output);
                     if (!core::valid_temporal_splat_row(motion) || (clip < 0 && motion[2] == 0))
                         throw std::runtime_error("Invalid TRiGS motion row");
                     const size_t group = clip < 0 ? 0 : 1 + 2 * static_cast<size_t>(clip) + (motion[2] == 0);
                     groups[group].rows.push_back(row);
                 }
+                return {};
             };
             if (stored) {
                 for (const auto& group : stored->groups)
-                    assign(group.rows, group.clip);
-            } else {
-                assign(model.size(), 0);
+                    if (auto result = assign(group.rows, group.clip); !result)
+                        return result;
+            } else if (auto result = assign(model.size(), 0); !result) {
+                return result;
             }
             if (row != model.size())
                 throw std::runtime_error("Incomplete animated model row groups");

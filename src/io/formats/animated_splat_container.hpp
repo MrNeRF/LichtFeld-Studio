@@ -30,6 +30,15 @@ namespace lfs::io::animated {
         return offset <= extent && bytes <= extent - offset;
     }
 
+    inline int64_t integer(const nlohmann::json& value) {
+        if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX))
+            throw std::runtime_error("Invalid animated splat timeline or row count");
+        const auto v = value.get<int64_t>();
+        if (v < INT32_MIN || v > INT32_MAX)
+            throw std::runtime_error("Invalid animated splat timeline index");
+        return v;
+    }
+
     struct Container {
         Header header;
         nlohmann::json manifest;

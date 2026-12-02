@@ -3,6 +3,7 @@
 
 #include "asog_stream.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <zlib.h>

@@ -97,8 +97,8 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "Animated SOG needs a frame rate that matches the capture endpoints", output);
         const auto frames = static_cast<int64_t>(std::llround(intervals)) + 1;
         try {
-            const double last_frame = static_cast<double>(frames);
-            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, last_frame, 0, last_frame}};
+            const double end_frame = static_cast<double>(frames);
+            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             if (timeline && !timeline->valid(model.size(), range.first_seconds, range.last_seconds))
                 throw std::runtime_error("Invalid source clip schedule");
             std::vector<size_t> rows;
@@ -115,7 +115,7 @@ namespace lfs::io {
                         throw std::runtime_error("Invalid source motion row");
                     if (clip < 0 && !backdrop) {
                         backdrop = clips.size();
-                        clips.push_back({0, last_frame, 0, last_frame});
+                        clips.push_back({0, end_frame, 0, end_frame});
                     }
                     rows.push_back(row);
                     flags.push_back(2 * static_cast<int64_t>(clip < 0 ? *backdrop : static_cast<size_t>(clip)) + (r[2] == 1));

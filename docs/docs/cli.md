@@ -99,9 +99,11 @@ version 1 and multiple clips as version 2. File imports read the segments into
 one playback model. Embedded audio is preserved byte for byte in `.licht`
 projects and Animated SOG exports. LichtFeld playback is currently silent.
 Clip boundaries can fall between recorded frames. ASOG times in seconds are
-preserved throughout playback and project saves. The capture still uses a
-recorded frame rate and frame count. A TRiGS export rejects fractional clip
-boundaries.
+preserved throughout playback and project saves. Background clips can extend
+beyond the capture. If both seconds and frame fields are supplied, they must
+agree within the parser's numeric tolerance. The capture uses a recorded
+frame rate and frame count. TRiGS export rejects boundaries between frames
+or outside the capture.
 The export accepts
 smoothstep fades and uses the Animated SOG opacity cutoff. It rejects independent
 linear motion around a zero rotation axis. Large SH palettes use the SOG

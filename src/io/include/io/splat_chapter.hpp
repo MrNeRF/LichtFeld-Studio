@@ -63,10 +63,7 @@ namespace lfs::io::project {
         capture_temporal(const lfs::core::SplatData& model, const TemporalSplatPlayback& playback);
 
         [[nodiscard]] bool is_temporal() const noexcept;
-        [[nodiscard]] bool has_playback_timeline() const noexcept;
-        [[nodiscard]] bool has_axial_quartic_motion() const noexcept;
-        [[nodiscard]] bool has_embedded_audio() const noexcept;
-        [[nodiscard]] bool has_fractional_boundaries() const noexcept;
+        [[nodiscard]] std::optional<TemporalSplatPayloadHeader> temporal_header() const;
         [[nodiscard]] lfs::Result<HydratedTemporalSplat>
         hydrate_temporal(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
 

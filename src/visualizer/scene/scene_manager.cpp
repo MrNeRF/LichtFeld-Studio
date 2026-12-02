@@ -4054,7 +4054,11 @@ namespace lfs::vis {
                     return true;
                 if (format == core::ExportFormat::TRIGSBIN &&
                     (node->model->playback_timeline->audio ||
-                     node->model->playback_timeline->has_fractional_boundaries()))
+                     node->model->playback_timeline->requires_extended_clip_boundaries() ||
+                     (node->model->has_temporal_motion() && node->model->deleted_count() == 0 &&
+                      std::ranges::any_of(*node->model->temporal_rows, [](const auto& row) {
+                          return row[2] == core::axial_quartic_motion_tag;
+                      }))))
                     return true;
             }
         }

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lfs::core {
@@ -26,7 +27,8 @@ namespace lfs::core {
         }
 
         [[nodiscard]] bool valid(int64_t frames) const noexcept {
-            return active_start >= 0 && active_start < active_end && active_end <= frames &&
+            return active_start >= INT32_MIN && active_end <= INT32_MAX &&
+                   active_start < active_end && active_start < frames && active_end > 0 &&
                    core_start >= active_start && core_end <= active_end && core_start <= core_end &&
                    fade_in >= 0 && fade_out >= 0;
         }
@@ -55,9 +57,13 @@ namespace lfs::core {
         std::vector<std::byte> bytes;
 
         [[nodiscard]] bool valid() const noexcept {
-            return mime.starts_with("audio/") && mime.size() > 6 && mime.size() <= 255 &&
-                   std::ranges::all_of(mime, [](unsigned char ch) { return ch > 32 && ch < 127; }) &&
-                   !bytes.empty() && bytes.size() <= max_bytes;
+            const auto type = std::string_view(mime).substr(0, mime.find(';'));
+            return type.starts_with("audio/") && type.size() > 6 && mime.size() <= 255 &&
+                   std::ranges::all_of(type.substr(6), [](unsigned char ch) {
+                       return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                              (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == '_';
+                   }) &&
+                   std::ranges::all_of(mime, [](unsigned char ch) { return ch >= 32 && ch < 127; }) && !bytes.empty() && bytes.size() <= max_bytes;
         }
     };
 
@@ -69,8 +75,10 @@ namespace lfs::core {
         std::vector<TemporalPlaybackGroup> groups;
         std::shared_ptr<const TemporalPlaybackAudio> audio;
 
-        [[nodiscard]] bool has_fractional_boundaries() const noexcept {
-            return std::ranges::any_of(clips, &TemporalPlaybackClip::has_fractional_boundaries);
+        [[nodiscard]] bool requires_extended_clip_boundaries() const noexcept {
+            return std::ranges::any_of(clips, [&](const auto& clip) {
+                return clip.has_fractional_boundaries() || clip.active_start < 0 || clip.active_end > frames;
+            });
         }
 
         [[nodiscard]] bool requires_clip_playback() const noexcept {
