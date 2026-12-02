@@ -3,7 +3,8 @@
 #define LFS_EQUIRECT_GLSL
 #include "../../../../rendering/rasterizer/vulkan/shader/src/slang/equirect_projection.inc"
 
-// Generates thick frustum-edge quads for each camera instance.
+// Generates thick lens-accurate camera wireframe quads for each camera instance
+// (pinhole pyramid, orthographic prism, fisheye spherical dome, equirectangular sphere).
 
 layout(location = 0) out vec2 ScreenPos;
 layout(location = 1) out vec2 P0;
@@ -15,6 +16,11 @@ layout(location = 5) out float ViewDepth;
 struct FrustumInstance {
     mat4 model;
     vec4 color;
+    // x: shape (0 = pinhole, 1 = ortho, 2 = fisheye, 3 = equirectangular)
+    // y: theta_x (fisheye) or half_width
+    // z: theta_y (fisheye) or half_height
+    // w: radius (fisheye dome / equirectangular sphere)
+    vec4 lens_params;
 };
 
 layout(std430, set = 1, binding = 0) readonly buffer FrustumInstances {
@@ -34,8 +40,12 @@ layout(push_constant) uniform FrustumPush {
     vec4 projection;
 } pc;
 
+const float kPi = 3.14159265359;
+const float kTwoPi = 6.28318530718;
+const float kFisheyeMaxHalfAngle = 2.18166156;
+
 // Visualizer cameras look along -Z; the scene transform converts optical +Z.
-const vec3 PTS[10] = vec3[10](
+const vec3 PINHOLE_PTS[10] = vec3[10](
     vec3(-0.5, -0.5, -1.0),
     vec3( 0.5, -0.5, -1.0),
     vec3( 0.5,  0.5, -1.0),
@@ -45,14 +55,211 @@ const vec3 PTS[10] = vec3[10](
     vec3(-0.09, 0.0, -1.4), vec3(0.09, 0.0, -1.4),
     vec3(0.0, -0.09, -1.4), vec3(0.0, 0.09, -1.4));
 
-const ivec2 EDGES[13] = ivec2[13](
+const ivec2 PINHOLE_EDGES[13] = ivec2[13](
     ivec2(0, 1), ivec2(1, 2), ivec2(2, 3), ivec2(3, 0),
     ivec2(0, 4), ivec2(1, 4), ivec2(2, 4), ivec2(3, 4),
     ivec2(4, 5), ivec2(5, 6), ivec2(5, 7), ivec2(5, 8), ivec2(5, 9));
 
+const vec3 ORTHO_PTS[14] = vec3[14](
+    vec3(-0.5, -0.5, -1.0),
+    vec3( 0.5, -0.5, -1.0),
+    vec3( 0.5,  0.5, -1.0),
+    vec3(-0.5,  0.5, -1.0),
+    vec3(-0.5, -0.5,  0.0),
+    vec3( 0.5, -0.5,  0.0),
+    vec3( 0.5,  0.5,  0.0),
+    vec3(-0.5,  0.5,  0.0),
+    vec3( 0.0,  0.0,  0.0),
+    vec3( 0.0,  0.0, -1.6),
+    vec3(-0.09, 0.0, -1.35), vec3(0.09, 0.0, -1.35),
+    vec3(0.0, -0.09, -1.35), vec3(0.0, 0.09, -1.35));
+
+const ivec2 ORTHO_EDGES[17] = ivec2[17](
+    ivec2(0, 1), ivec2(1, 2), ivec2(2, 3), ivec2(3, 0),
+    ivec2(4, 5), ivec2(5, 6), ivec2(6, 7), ivec2(7, 4),
+    ivec2(0, 4), ivec2(1, 5), ivec2(2, 6), ivec2(3, 7),
+    ivec2(8, 9), ivec2(9, 10), ivec2(9, 11), ivec2(9, 12), ivec2(9, 13));
+
 const vec2 QUAD[6] = vec2[6](
     vec2(0.0,  1.0), vec2(1.0,  1.0), vec2(1.0, -1.0),
     vec2(0.0,  1.0), vec2(1.0, -1.0), vec2(0.0, -1.0));
+
+vec3 fisheyeDomePoint(float radial_fraction, float phi, float theta_x, float theta_y, float radius) {
+    float c = cos(phi);
+    float s = sin(phi);
+    float tx = max(theta_x, 1e-4);
+    float ty = max(theta_y, 1e-4);
+    float inv_r = length(vec2(c / tx, s / ty));
+    float theta_rim = clamp(1.0 / max(inv_r, 1e-4), 0.05, kFisheyeMaxHalfAngle);
+    float theta = radial_fraction * theta_rim;
+    float st = sin(theta);
+    return vec3(radius * st * c, radius * st * s, -radius * cos(theta));
+}
+
+bool lensEdgeLocal(vec4 lens_params, uint edge, out vec3 a, out vec3 b, out bool is_arrow) {
+    uint shape = uint(lens_params.x + 0.5);
+    is_arrow = false;
+
+    if (shape == 0u) {
+        if (edge >= 13u) {
+            return false;
+        }
+        ivec2 e = PINHOLE_EDGES[edge];
+        a = PINHOLE_PTS[e.x];
+        b = PINHOLE_PTS[e.y];
+        is_arrow = edge >= 8u;
+        return true;
+    }
+
+    if (shape == 1u) {
+        if (edge >= 17u) {
+            return false;
+        }
+        ivec2 e = ORTHO_EDGES[edge];
+        a = ORTHO_PTS[e.x];
+        b = ORTHO_PTS[e.y];
+        is_arrow = edge >= 12u;
+        return true;
+    }
+
+    if (shape == 2u) {
+        const uint kRingSegs = 24u;
+        const uint kMeridianSegs = 5u;
+        float tx = max(lens_params.y, 0.15);
+        float ty = max(lens_params.z, 0.15);
+        float r = lens_params.w > 0.0 ? lens_params.w : 0.75;
+
+        if (edge < kRingSegs) {
+            float phi0 = float(edge) * (kTwoPi / float(kRingSegs));
+            float phi1 = float(edge + 1u) * (kTwoPi / float(kRingSegs));
+            a = fisheyeDomePoint(1.0, phi0, tx, ty, r);
+            b = fisheyeDomePoint(1.0, phi1, tx, ty, r);
+            return true;
+        }
+        uint idx = edge - kRingSegs;
+        if (idx < kRingSegs) {
+            float phi0 = float(idx) * (kTwoPi / float(kRingSegs));
+            float phi1 = float(idx + 1u) * (kTwoPi / float(kRingSegs));
+            a = fisheyeDomePoint(0.55, phi0, tx, ty, r);
+            b = fisheyeDomePoint(0.55, phi1, tx, ty, r);
+            return true;
+        }
+        idx -= kRingSegs;
+        if (idx < 4u * kMeridianSegs) {
+            uint m = idx / kMeridianSegs;
+            uint seg = idx % kMeridianSegs;
+            float phi = float(m) * (0.5 * kPi);
+            float s0 = float(seg) / float(kMeridianSegs);
+            float s1 = float(seg + 1u) / float(kMeridianSegs);
+            a = fisheyeDomePoint(s0, phi, tx, ty, r);
+            b = fisheyeDomePoint(s1, phi, tx, ty, r);
+            return true;
+        }
+        idx -= 4u * kMeridianSegs;
+        if (idx < 4u) {
+            float phi = (float(idx) + 0.5) * (0.5 * kPi);
+            a = vec3(0.0);
+            b = fisheyeDomePoint(1.0, phi, tx, ty, r);
+            return true;
+        }
+        idx -= 4u;
+        if (idx < 5u) {
+            is_arrow = true;
+            vec3 tail = vec3(0.0, 0.0, -r);
+            vec3 tip = vec3(0.0, 0.0, -r * 1.55);
+            float wing_z = -r * 1.32;
+            float wing_w = r * 0.10;
+            if (idx == 0u) {
+                a = tail;
+                b = tip;
+            } else if (idx == 1u) {
+                a = tip;
+                b = vec3(-wing_w, 0.0, wing_z);
+            } else if (idx == 2u) {
+                a = tip;
+                b = vec3(wing_w, 0.0, wing_z);
+            } else if (idx == 3u) {
+                a = tip;
+                b = vec3(0.0, -wing_w, wing_z);
+            } else {
+                a = tip;
+                b = vec3(0.0, wing_w, wing_z);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (shape == 3u) {
+        const uint kRingSegs = 24u;
+        const uint kLatSegs = 16u;
+        float r = lens_params.w > 0.0 ? lens_params.w : 0.55;
+
+        if (edge < kRingSegs) {
+            float phi0 = float(edge) * (kTwoPi / float(kRingSegs));
+            float phi1 = float(edge + 1u) * (kTwoPi / float(kRingSegs));
+            a = vec3(r * sin(phi0), 0.0, -r * cos(phi0));
+            b = vec3(r * sin(phi1), 0.0, -r * cos(phi1));
+            return true;
+        }
+        uint idx = edge - kRingSegs;
+        if (idx < kRingSegs) {
+            float phi0 = float(idx) * (kTwoPi / float(kRingSegs));
+            float phi1 = float(idx + 1u) * (kTwoPi / float(kRingSegs));
+            a = vec3(0.0, r * sin(phi0), -r * cos(phi0));
+            b = vec3(0.0, r * sin(phi1), -r * cos(phi1));
+            return true;
+        }
+        idx -= kRingSegs;
+        if (idx < kRingSegs) {
+            float phi0 = float(idx) * (kTwoPi / float(kRingSegs));
+            float phi1 = float(idx + 1u) * (kTwoPi / float(kRingSegs));
+            a = vec3(r * cos(phi0), r * sin(phi0), 0.0);
+            b = vec3(r * cos(phi1), r * sin(phi1), 0.0);
+            return true;
+        }
+        idx -= kRingSegs;
+        if (idx < kLatSegs * 2u) {
+            float sign_y = idx < kLatSegs ? 1.0 : -1.0;
+            uint seg = idx % kLatSegs;
+            float phi0 = float(seg) * (kTwoPi / float(kLatSegs));
+            float phi1 = float(seg + 1u) * (kTwoPi / float(kLatSegs));
+            float ring_r = r * 0.70710678;
+            float ring_y = sign_y * r * 0.70710678;
+            a = vec3(ring_r * sin(phi0), ring_y, -ring_r * cos(phi0));
+            b = vec3(ring_r * sin(phi1), ring_y, -ring_r * cos(phi1));
+            return true;
+        }
+        idx -= kLatSegs * 2u;
+        if (idx < 5u) {
+            is_arrow = true;
+            vec3 tail = vec3(0.0, 0.0, -r);
+            vec3 tip = vec3(0.0, 0.0, -r * 1.55);
+            float wing_z = -r * 1.32;
+            float wing_w = r * 0.12;
+            if (idx == 0u) {
+                a = tail;
+                b = tip;
+            } else if (idx == 1u) {
+                a = tip;
+                b = vec3(-wing_w, 0.0, wing_z);
+            } else if (idx == 2u) {
+                a = tip;
+                b = vec3(wing_w, 0.0, wing_z);
+            } else if (idx == 3u) {
+                a = tip;
+                b = vec3(0.0, -wing_w, wing_z);
+            } else {
+                a = tip;
+                b = vec3(0.0, wing_w, wing_z);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
 
 void emitDegenerate() {
     ScreenPos = vec2(0.0);
@@ -89,9 +296,16 @@ void main() {
     uint corner = uint(gl_VertexIndex) % 6u;
     FrustumInstance inst = frustums.items[gl_InstanceIndex];
 
-    ivec2 e = EDGES[edge];
-    vec4 world_a = inst.model * vec4(PTS[e.x], 1.0);
-    vec4 world_b = inst.model * vec4(PTS[e.y], 1.0);
+    vec3 local_a;
+    vec3 local_b;
+    bool is_arrow = false;
+    if (!lensEdgeLocal(inst.lens_params, edge, local_a, local_b, is_arrow)) {
+        emitDegenerate();
+        return;
+    }
+
+    vec4 world_a = inst.model * vec4(local_a, 1.0);
+    vec4 world_b = inst.model * vec4(local_b, 1.0);
     vec3 view_a = (pc.view * world_a).xyz;
     vec3 view_b = (pc.view * world_b).xyz;
 
@@ -176,7 +390,7 @@ void main() {
     ScreenPos = screen;
     P0 = screen_a;
     P1 = screen_b;
-    Color = edge >= 8u ? vec4(0.15, 0.8, 1.0, inst.color.a) : inst.color;
+    Color = is_arrow ? vec4(0.15, 0.8, 1.0, inst.color.a) : inst.color;
     Params = vec4(0.0, thickness, 0.0, 1.0);
     ViewDepth = (end_sel < 0.5) ? depth_a : depth_b;
 

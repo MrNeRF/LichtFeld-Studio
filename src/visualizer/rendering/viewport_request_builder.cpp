@@ -4,6 +4,7 @@
 
 #include "viewport_request_builder.hpp"
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/editor_context.hpp"
 #include "frustum_depth_coverage.hpp"
 #include "rendering/model_renderability.hpp"
@@ -42,6 +43,7 @@ namespace lfs::vis {
                 std::vector<std::weak_ptr<const lfs::core::Camera>> cameras;
                 std::vector<glm::mat4> transforms;
                 std::vector<std::array<glm::vec3, 5>> points;
+                std::vector<std::vector<glm::vec3>> lens_bounds;
                 bool full = false;
             };
             // Camera extrinsics may be on the GPU. Rebuild only when the scene
@@ -54,17 +56,18 @@ namespace lfs::vis {
                 !std::equal(cache.cameras.begin(), cache.cameras.end(), cameras.begin(),
                             [](const auto& cached, const auto& camera) { return cached.lock() == camera; }) ||
                 cache.transforms != transforms) {
-                cache = {.scene = &scene, .generation = scene.renderGeneration(), .camera_generation = scene.cameraListGeneration(), .scale = scale, .cameras = {}, .transforms = transforms, .points = {}};
+                cache = {.scene = &scene, .generation = scene.renderGeneration(), .camera_generation = scene.cameraListGeneration(), .scale = scale, .cameras = {}, .transforms = transforms, .points = {}, .lens_bounds = {}};
                 cache.cameras.assign(cameras.begin(), cameras.end());
                 for (size_t i = 0; i < cameras.size(); ++i) {
                     if (!cameras[i] || scale <= 0)
                         continue;
                     const auto& camera = *cameras[i];
-                    if (camera.camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR) {
-                        cache.full = true;
-                        break;
-                    }
-                    if (camera.camera_width() <= 0 || camera.camera_height() <= 0 || camera.FoVy() <= 0)
+                    const auto model_type = camera.camera_model_type();
+                    const bool requires_fov =
+                        model_type != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                        model_type != lfs::core::CameraModelType::ORTHO;
+                    if (camera.camera_width() <= 0 || camera.camera_height() <= 0 ||
+                        (requires_fov && camera.FoVy() <= 0))
                         continue;
                     auto r = camera.R();
                     auto t = camera.T();
@@ -81,19 +84,30 @@ namespace lfs::vis {
                             world_to_camera[col][row] = r.ptr<float>()[row * 3 + col];
                         world_to_camera[3][row] = t.ptr<float>()[row];
                     }
-                    const auto model = transforms[i] * glm::inverse(world_to_camera) *
-                                       lfs::rendering::DATA_TO_VISUALIZER_CAMERA_AXES_4;
-                    const float h = std::tan(camera.FoVy() * 0.5f) * scale;
-                    const float w = h * float(camera.camera_width()) / camera.camera_height();
-                    std::array<glm::vec3, 5> points{
-                        glm::vec3(0),
-                        {-w, -h, -scale},
-                        {w, -h, -scale},
-                        {w, h, -scale},
-                        {-w, h, -scale}};
-                    for (auto& point : points)
-                        point = glm::vec3(model * glm::vec4(point, 1));
-                    cache.points.push_back(points);
+                    const auto vis_c2w = transforms[i] * glm::inverse(world_to_camera) *
+                                         lfs::rendering::DATA_TO_VISUALIZER_CAMERA_AXES_4;
+                    const auto lens_spec = lfs::core::computeCameraLensSpec(camera);
+                    const auto lens_model = lfs::core::cameraLensModelMatrix(lens_spec, vis_c2w, scale);
+                    if (lens_spec.shape == lfs::core::CameraLensShape::Pinhole) {
+                        std::array<glm::vec3, 5> points{
+                            glm::vec3(0.0f),
+                            {-0.5f, -0.5f, -1.0f},
+                            {0.5f, -0.5f, -1.0f},
+                            {0.5f, 0.5f, -1.0f},
+                            {-0.5f, 0.5f, -1.0f}};
+                        for (auto& point : points)
+                            point = glm::vec3(lens_model * glm::vec4(point, 1.0f));
+                        cache.points.push_back(points);
+                    } else {
+                        auto bound_pts = lfs::core::cameraLensBoundPointsLocal(lens_spec);
+                        const float arrow_z = lens_spec.shape == lfs::core::CameraLensShape::Orthographic
+                                                  ? -1.6f
+                                                  : -lens_spec.radius * 1.55f;
+                        bound_pts.emplace_back(0.0f, 0.0f, arrow_z);
+                        for (auto& point : bound_pts)
+                            point = glm::vec3(lens_model * glm::vec4(point, 1.0f));
+                        cache.lens_bounds.push_back(std::move(bound_pts));
+                    }
                 }
             }
             if (cache.full)
@@ -149,6 +163,41 @@ namespace lfs::vis {
                     if (!std::isfinite(pa.x) || !std::isfinite(pa.y) || !std::isfinite(pb.x) || !std::isfinite(pb.y))
                         return {};
                     coverage.line(pa, pb);
+                }
+            }
+            for (const auto& bound_pts : cache.lens_bounds) {
+                if (bound_pts.empty())
+                    continue;
+                if (glm::distance(bound_pts[0], view.translation) < scale * 0.1f)
+                    continue;
+                glm::vec2 smin(std::numeric_limits<float>::max());
+                glm::vec2 smax(std::numeric_limits<float>::lowest());
+                bool any_in_front = false;
+                bool any_behind = false;
+                for (const auto& world_pt : bound_pts) {
+                    const glm::vec3 p = glm::transpose(view.rotation) * (world_pt - view.translation);
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                        return {};
+                    if (p.z >= near_z) {
+                        any_behind = true;
+                        continue;
+                    }
+                    any_in_front = true;
+                    const glm::vec2 sp = project(p);
+                    if (!std::isfinite(sp.x) || !std::isfinite(sp.y))
+                        return {};
+                    smin = glm::min(smin, sp);
+                    smax = glm::max(smax, sp);
+                }
+                if (any_in_front && any_behind)
+                    return {}; // Camera straddles near plane: retain full depth safely.
+                if (any_in_front) {
+                    coverage.quad({{
+                        {smin.x, smin.y},
+                        {smax.x, smin.y},
+                        {smax.x, smax.y},
+                        {smin.x, smax.y},
+                    }});
                 }
             }
             return coverage.take();

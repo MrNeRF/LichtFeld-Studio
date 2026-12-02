@@ -570,6 +570,10 @@ namespace lfs::slam {
                 live_s.fy = cam.fy;
                 live_s.cx = cam.cx;
                 live_s.cy = cam.cy;
+                live_s.colmap_model_id = 5; // OPENCV_FISHEYE
+                live_s.colmap_width = cam.width;
+                live_s.colmap_height = cam.height;
+                live_s.colmap_params = {cam.fx, cam.fy, cam.cx, cam.cy, cam.k[0], cam.k[1], cam.k[2], cam.k[3]};
                 state.cameras.push_back(live_s);
             }
         };

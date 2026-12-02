@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "core/camera.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
@@ -412,4 +413,107 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     overlay = lfs::vis::getSlamLiveOverlayData();
     EXPECT_TRUE(overlay.active);
     EXPECT_FALSE(overlay.trajectory_segments.empty());
+}
+
+TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVisibility) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setLidarColor(false);
+
+    auto s = makeSnapshot(1, 0, lfs::core::Tensor{}, 0);
+    s->running = true;
+    s->fisheye = true;
+    s->lens_count = 2;
+    s->image_width = 2880;
+    s->image_height = 2880;
+    s->fx = 825.0;
+    s->fy = 825.0;
+    s->cx = 1440.0;
+    s->cy = 1440.0;
+
+    // Sparse map has points in front of lens 0 (+Z), wide to the side slightly behind lens 0's equator
+    // (angle ~94.6 deg from +Z, visible to a 200-deg fisheye), and directly behind the rig (-Z, seen by lens 1).
+    s->points = lfs::core::Tensor::from_vector(
+        std::vector<float>{
+            0.0f, 0.0f, 2.5f,  // in front of lens 0
+            2.5f, 0.0f, -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
+            0.0f, 0.0f, -2.5f, // directly in front of rear lens 1
+        },
+        {3, 3}, lfs::core::Device::CPU);
+    s->colors = lfs::core::Tensor::from_vector(
+        std::vector<float>{
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
+        },
+        {3, 3}, lfs::core::Device::CPU);
+
+    // Lens 0: 200-deg THIN_PRISM_FISHEYE facing +Z.
+    lfs::slam::CameraSample lens0;
+    lens0.id = UINT32_MAX;
+    lens0.lens_index = 0;
+    lens0.center = {0.0, 0.0, 0.0};
+    lens0.rotation = glm::dmat3(1.0);
+    lens0.image_width = 2880;
+    lens0.image_height = 2880;
+    lens0.fx = 825.0;
+    lens0.fy = 825.0;
+    lens0.cx = 1440.0;
+    lens0.cy = 1440.0;
+    lens0.colmap_model_id = 10; // THIN_PRISM_FISHEYE
+    lens0.colmap_width = 2880;
+    lens0.colmap_height = 2880;
+    lens0.colmap_params = {825.0, 825.0, 1440.0, 1440.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    // Lens 1: 150-deg OPENCV_FISHEYE facing -Z (rotated 180 deg around Y), with distinct intrinsics.
+    lfs::slam::CameraSample lens1;
+    lens1.id = UINT32_MAX - 1;
+    lens1.lens_index = 1;
+    lens1.center = {0.0, 0.0, -0.05};
+    lens1.rotation = glm::dmat3(
+        -1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, -1.0);
+    lens1.image_width = 1920;
+    lens1.image_height = 1200;
+    lens1.fx = 740.0;
+    lens1.fy = 740.0;
+    lens1.cx = 960.0;
+    lens1.cy = 600.0;
+    lens1.colmap_model_id = 5; // OPENCV_FISHEYE
+    lens1.colmap_width = 1920;
+    lens1.colmap_height = 1200;
+    lens1.colmap_params = {740.0, 740.0, 960.0, 600.0, 0.0, 0.0, 0.0, 0.0};
+
+    s->cameras = {lens1, lens0};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, false));
+
+    // Verify published live core::Camera nodes carry exact per-lens camera model types.
+    const auto* cam_node_0 = scene.getNode("Live camera lens 1");
+    const auto* cam_node_1 = scene.getNode("Live camera lens 2");
+    ASSERT_NE(cam_node_0, nullptr);
+    ASSERT_NE(cam_node_1, nullptr);
+    ASSERT_NE(cam_node_0->camera, nullptr);
+    ASSERT_NE(cam_node_1->camera, nullptr);
+    EXPECT_EQ(cam_node_0->camera->camera_model_type(), lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
+    EXPECT_EQ(cam_node_1->camera->camera_model_type(), lfs::core::CameraModelType::FISHEYE);
+
+    // Verify live overlay frustums preserve per-lens model types and true angular FOVs.
+    const auto overlay = lfs::vis::getSlamLiveOverlayData();
+    ASSERT_EQ(overlay.live_frustums.size(), 2u);
+    EXPECT_EQ(overlay.live_frustums[0].model_type, lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
+    EXPECT_EQ(overlay.live_frustums[1].model_type, lfs::core::CameraModelType::FISHEYE);
+    EXPECT_GT(overlay.live_frustums[0].theta_x_rad, 1.57f); // > 90 deg half-FOV (200 deg lens)
+    EXPECT_GT(overlay.live_frustums[1].theta_x_rad, overlay.live_frustums[1].theta_y_rad + 0.3f);
+
+    // All 3 landmarks (front, wide side past 90 deg, and rear seen by lens 1) must be visible.
+    EXPECT_EQ(overlay.active_landmarks.size(), 3u);
+    EXPECT_EQ(overlay.sighting_ray_targets.size(), 3u);
+    EXPECT_EQ(overlay.sighting_ray_origins.size(), 3u);
 }

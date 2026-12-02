@@ -134,6 +134,7 @@ namespace lfs::slam {
             const auto principal = lens.image.forward(lens.calibration.camera_matrix.block<2, 1>(0, 2));
             sample.cx = principal.x();
             sample.cy = principal.y();
+            sample.theta_max_rad = lens.calibration.theta_max;
             return sample;
         }
         glm::dmat2 glmCovariance(const Eigen::Matrix2d& m) {
@@ -1839,6 +1840,12 @@ namespace lfs::slam {
                     if (!cameras.uses_camera(lens))
                         continue;
                     auto camera = cameraSample(pose, cameras.cameras[lens], lens, UINT32_MAX - lens);
+                    if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
+                        camera.colmap_model_id = native_colmap[lens].model_id;
+                        camera.colmap_params = native_colmap[lens].params;
+                        camera.colmap_width = native_colmap[lens].width;
+                        camera.colmap_height = native_colmap[lens].height;
+                    }
                     camera.image_rgb = frame.cameras[lens].preview_rgb;
                     state.cameras.push_back(std::move(camera));
                 }
@@ -1922,11 +1929,27 @@ namespace lfs::slam {
         state.source_image_width = p.source_width[p.primaryLens()];
         state.source_image_height = p.source_height[p.primaryLens()];
         state.fisheye = true;
-        const auto primary = cameraSample({}, p.cameras.cameras[p.primaryLens()], p.primaryLens(), 0);
+        const unsigned primary_lens = p.primaryLens();
+        const auto primary = cameraSample({}, p.cameras.cameras[primary_lens], primary_lens, 0);
         state.fx = primary.fx;
         state.fy = primary.fy;
         state.cx = primary.cx;
         state.cy = primary.cy;
+        const auto& primary_native = p.native_colmap[primary_lens];
+        if (primary_native.model_id == 5 && primary_native.params.size() >= 8) {
+            state.radial_distortion = {
+                primary_native.params[4], primary_native.params[5],
+                primary_native.params[6], primary_native.params[7]};
+            state.tangential_distortion = {0.0, 0.0};
+        } else if (primary_native.model_id == 10 && primary_native.params.size() >= 10) {
+            state.radial_distortion = {
+                primary_native.params[4], primary_native.params[5],
+                primary_native.params[8], primary_native.params[9]};
+            state.tangential_distortion = {primary_native.params[6], primary_native.params[7]};
+        } else if (p.cameras.cameras[primary_lens].calibration.model == rig::LensModel::ThetaPolynomial4) {
+            state.radial_distortion = p.cameras.cameras[primary_lens].calibration.theta_polynomial;
+            state.tangential_distortion = {0.0, 0.0};
+        }
         const auto processing_begin = Clock::now();
         if (!prepared.features_prepared) {
             timing.feature_started_ns = now_ns();

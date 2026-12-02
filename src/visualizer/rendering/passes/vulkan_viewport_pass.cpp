@@ -539,6 +539,13 @@ namespace lfs::vis {
                        : params.textured_overlays;
         }
 
+        [[nodiscard]] const std::vector<VulkanViewportTexturedOverlayVertex>& texturedMeshVertices(
+            const VulkanViewportPassParams& params) const {
+            return params.frustum_overlay_data
+                       ? params.frustum_overlay_data->textured_mesh_vertices
+                       : params.textured_mesh_vertices;
+        }
+
         [[nodiscard]] const std::vector<VulkanViewportFrustumInstance>& frustumInstances(
             const VulkanViewportPassParams& params) const {
             return params.frustum_overlay_data
@@ -1797,6 +1804,7 @@ namespace lfs::vis {
         }
 
         void updateTexturedOverlayBuffer(const std::vector<VulkanViewportTexturedOverlay>& overlays,
+                                         const std::vector<VulkanViewportTexturedOverlayVertex>& mesh_vertices,
                                          DynamicBuffer& resource,
                                          const std::size_t frame_slot,
                                          const std::string_view label) {
@@ -1804,7 +1812,19 @@ namespace lfs::vis {
             if (overlays.empty()) {
                 return;
             }
-            const std::size_t vertex_count = overlays.size() * 6u;
+            std::size_t vertex_count = 0;
+            for (const auto& overlay : overlays) {
+                if (overlay.mesh_vertex_count > 0 &&
+                    static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                        mesh_vertices.size()) {
+                    vertex_count += overlay.mesh_vertex_count;
+                } else {
+                    vertex_count += 6u;
+                }
+            }
+            if (vertex_count == 0) {
+                return;
+            }
             const VkBuffer previous_buffer = resource.buffer;
             if (!ensureDynamicBuffer(resource,
                                      vertex_count,
@@ -1825,7 +1845,14 @@ namespace lfs::vis {
             std::vector<VulkanViewportTexturedOverlayVertex> vertices;
             vertices.reserve(vertex_count);
             for (const auto& overlay : overlays) {
-                vertices.insert(vertices.end(), overlay.vertices.begin(), overlay.vertices.end());
+                if (overlay.mesh_vertex_count > 0 &&
+                    static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                        mesh_vertices.size()) {
+                    const auto begin = mesh_vertices.begin() + static_cast<std::ptrdiff_t>(overlay.mesh_vertex_offset);
+                    vertices.insert(vertices.end(), begin, begin + static_cast<std::ptrdiff_t>(overlay.mesh_vertex_count));
+                } else {
+                    vertices.insert(vertices.end(), overlay.vertices.begin(), overlay.vertices.end());
+                }
             }
 
             const VkDeviceSize bytes =
@@ -2098,6 +2125,7 @@ namespace lfs::vis {
             if (!frustum_overlay_unchanged) {
                 updateFrustumInstances(params);
                 updateTexturedOverlayBuffer(texturedOverlays(params),
+                                            texturedMeshVertices(params),
                                             frame.textured_overlay,
                                             params.frame_slot,
                                             "textured_overlay");
@@ -2105,7 +2133,9 @@ namespace lfs::vis {
                 frame.uploaded_frustum_overlay_generation =
                     frustum_overlay ? frustum_overlay->generation : 0;
             }
+            static const std::vector<VulkanViewportTexturedOverlayVertex> kEmptyMeshVertices;
             updateTexturedOverlayBuffer(params.ui_textured_overlays,
+                                        kEmptyMeshVertices,
                                         frame.ui_textured_overlay,
                                         params.frame_slot,
                                         "ui_textured_overlay");
@@ -2617,15 +2647,21 @@ namespace lfs::vis {
                                         0,
                                         nullptr);
             }
+            const auto& mesh_vertices = texturedMeshVertices(params);
             std::uint32_t first_vertex = 0;
             for (const auto& overlay : overlays) {
-                if (overlay.texture_id == 0 || first_vertex + 6u > resource.count) {
-                    first_vertex += 6u;
+                const bool valid_mesh =
+                    overlay.mesh_vertex_count > 0 &&
+                    static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                        mesh_vertices.size();
+                const std::uint32_t draw_vertices = valid_mesh ? overlay.mesh_vertex_count : 6u;
+                if (overlay.texture_id == 0 || first_vertex + draw_vertices > resource.count) {
+                    first_vertex += draw_vertices;
                     continue;
                 }
                 const VkDescriptorSet descriptor_set = descriptorSetFromId(overlay.texture_id);
                 if (descriptor_set == VK_NULL_HANDLE) {
-                    first_vertex += 6u;
+                    first_vertex += draw_vertices;
                     continue;
                 }
                 TexturedOverlayPush push{};
@@ -2650,8 +2686,8 @@ namespace lfs::vis {
                                    0,
                                    sizeof(push),
                                    &push);
-                vkCmdDraw(command_buffer, 6, 1, first_vertex, 0);
-                first_vertex += 6u;
+                vkCmdDraw(command_buffer, draw_vertices, 1, first_vertex, 0);
+                first_vertex += draw_vertices;
             }
         }
 
@@ -2746,7 +2782,9 @@ namespace lfs::vis {
                                    0,
                                    sizeof(push),
                                    &push);
-                vkCmdDraw(command_buffer, kFrustumVertexCount, batch.instance_count, 0, batch.first_instance);
+                const std::uint32_t vertex_count =
+                    batch.edge_count > 0 ? batch.edge_count * 6u : kFrustumVertexCount;
+                vkCmdDraw(command_buffer, vertex_count, batch.instance_count, 0, batch.first_instance);
             }
         }
 

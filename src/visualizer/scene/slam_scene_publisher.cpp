@@ -5,6 +5,7 @@
 #include "scene/slam_scene_publisher.hpp"
 
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
@@ -44,6 +45,111 @@ namespace lfs::vis {
         bool sameBuffer(const core::Tensor& a, const core::Tensor& b) {
             return a.is_valid() && b.is_valid() && a.data_ptr() == b.data_ptr() &&
                    a.shape() == b.shape() && a.dtype() == b.dtype();
+        }
+
+        struct ResolvedSlamLens {
+            core::CameraModelType model_type = core::CameraModelType::PINHOLE;
+            core::CameraLensSpec spec{};
+            std::vector<float> radial;
+            std::vector<float> tangential;
+        };
+
+        [[nodiscard]] ResolvedSlamLens resolveSlamSampleLens(
+            const slam::CameraSample* const sample,
+            const slam::Snapshot* const latest) {
+            ResolvedSlamLens out{};
+            const bool fallback_fisheye = latest && latest->fisheye;
+            const int colmap_id = sample ? sample->colmap_model_id : 0;
+            out.model_type = colmap_id > 0
+                                 ? core::cameraModelTypeFromColmapId(colmap_id, fallback_fisheye)
+                                 : (fallback_fisheye ? core::CameraModelType::FISHEYE : core::CameraModelType::PINHOLE);
+
+            int width = (sample && sample->image_width > 0)
+                            ? sample->image_width
+                            : (latest ? latest->image_width : 0);
+            int height = (sample && sample->image_height > 0)
+                             ? sample->image_height
+                             : (latest ? latest->image_height : 0);
+            float fx = (sample && sample->fx > 1.0)
+                           ? static_cast<float>(sample->fx)
+                           : (latest && latest->fx > 1.0 ? static_cast<float>(latest->fx) : 0.0f);
+            float fy = (sample && sample->fy > 1.0)
+                           ? static_cast<float>(sample->fy)
+                           : (latest && latest->fy > 1.0 ? static_cast<float>(latest->fy) : 0.0f);
+            float cx = (sample && sample->fx > 1.0)
+                           ? static_cast<float>(sample->cx)
+                           : (latest ? static_cast<float>(latest->cx) : 0.0f);
+            float cy = (sample && sample->fy > 1.0)
+                           ? static_cast<float>(sample->cy)
+                           : (latest ? static_cast<float>(latest->cy) : 0.0f);
+
+            std::array<float, 12> dist{};
+            int num_dist = 0;
+
+            if (sample && sample->colmap_model_id > 0 && !sample->colmap_params.empty()) {
+                if (sample->colmap_width > 0 && sample->colmap_height > 0) {
+                    width = sample->colmap_width;
+                    height = sample->colmap_height;
+                }
+                const auto& p = sample->colmap_params;
+                if ((sample->colmap_model_id == 5 || sample->colmap_model_id == 10) && p.size() >= 4) {
+                    fx = static_cast<float>(p[0]);
+                    fy = static_cast<float>(p[1]);
+                    cx = static_cast<float>(p[2]);
+                    cy = static_cast<float>(p[3]);
+                } else if ((sample->colmap_model_id == 8 || sample->colmap_model_id == 9) && p.size() >= 3) {
+                    fx = static_cast<float>(p[0]);
+                    fy = static_cast<float>(p[0]);
+                    cx = static_cast<float>(p[1]);
+                    cy = static_cast<float>(p[2]);
+                }
+                num_dist = core::packColmapCameraDistortion(
+                    sample->colmap_model_id,
+                    std::span<const double>(p.data(), p.size()),
+                    dist);
+
+                if (sample->colmap_model_id == 5 && p.size() >= 8) {
+                    out.radial = {
+                        static_cast<float>(p[4]), static_cast<float>(p[5]),
+                        static_cast<float>(p[6]), static_cast<float>(p[7])};
+                } else if (sample->colmap_model_id == 10 && p.size() >= 12) {
+                    out.radial = {
+                        static_cast<float>(p[4]), static_cast<float>(p[5]),
+                        static_cast<float>(p[8]), static_cast<float>(p[9])};
+                    out.tangential = {
+                        static_cast<float>(p[6]), static_cast<float>(p[7]),
+                        static_cast<float>(p[10]), static_cast<float>(p[11])};
+                } else if (sample->colmap_model_id == 8 && p.size() >= 4) {
+                    out.radial = {static_cast<float>(p[3])};
+                } else if (sample->colmap_model_id == 9 && p.size() >= 5) {
+                    out.radial = {static_cast<float>(p[3]), static_cast<float>(p[4])};
+                }
+            } else if (latest) {
+                out.radial.assign(latest->radial_distortion.begin(), latest->radial_distortion.end());
+                out.tangential.assign(latest->tangential_distortion.begin(), latest->tangential_distortion.end());
+                num_dist = core::packCameraDistortion(
+                    out.model_type,
+                    std::span<const float>(out.radial),
+                    std::span<const float>(out.tangential),
+                    std::span<float, 12>(dist));
+            }
+
+            const float explicit_theta_max =
+                (sample && sample->theta_max_rad > 0.0) ? static_cast<float>(sample->theta_max_rad) : 0.0f;
+            out.spec = core::computeCameraLensSpec(
+                out.model_type,
+                width,
+                height,
+                fx,
+                fy,
+                cx,
+                cy,
+                dist.data(),
+                num_dist,
+                0.0f,
+                0.0f,
+                explicit_theta_max);
+            return out;
         }
 
         bool exactPoseEqual(const slam::CameraSample& a, const slam::CameraSample& b) {
@@ -824,11 +930,19 @@ namespace lfs::vis {
             overlay.scale_unit = std::max(0.15f, scene_h_cam_ * world_scale);
             overlay.options = visual_options_;
 
-            // 1. Live camera frustums in visualizer world space.
+            // 1. Live camera representations in visualizer world space (lens-accurate per lens).
             const bool need_frustums = visual_options_.show_camera_frustum || visual_options_.show_scan_beam ||
                                        visual_options_.show_active_landmarks || visual_options_.show_sighting_rays;
-            const auto push_live_frustum = [&](uint32_t cam_id, unsigned lens_index,
-                                               float half_w_ratio, float half_h_ratio) {
+            const auto find_live_sample = [&](const uint32_t cam_id) -> const slam::CameraSample* {
+                if (!latest)
+                    return nullptr;
+                for (auto it = latest->cameras.rbegin(); it != latest->cameras.rend(); ++it) {
+                    if (it->id == cam_id)
+                        return &(*it);
+                }
+                return nullptr;
+            };
+            const auto push_live_frustum = [&](const uint32_t cam_id, const unsigned lens_index) {
                 auto it = camera_nodes_.find(cam_id);
                 if (it == camera_nodes_.end())
                     return;
@@ -837,26 +951,30 @@ namespace lfs::vis {
                     return;
                 const glm::mat4 cam_vis =
                     rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(cam_node->id));
+                const auto* sample = find_live_sample(cam_id);
+                const auto resolved = resolveSlamSampleLens(sample, latest);
+
                 SlamLiveOverlayData::LiveFrustum fr;
                 fr.center = glm::vec3(cam_vis[3]);
                 fr.right = glm::normalize(glm::vec3(cam_vis[0]));
                 fr.down = glm::normalize(glm::vec3(cam_vis[1]));
                 fr.forward = glm::normalize(glm::vec3(cam_vis[2]));
-                fr.half_w_ratio = half_w_ratio;
-                fr.half_h_ratio = half_h_ratio;
                 fr.lens_index = lens_index;
+                fr.model_type = resolved.model_type;
+                if (resolved.spec.shape == core::CameraLensShape::Fisheye) {
+                    fr.theta_x_rad = resolved.spec.theta_x;
+                    fr.theta_y_rad = resolved.spec.theta_y;
+                    fr.half_w_ratio = std::clamp(std::tan(std::min(fr.theta_x_rad, 1.25f)), 0.35f, 3.0f);
+                    fr.half_h_ratio = std::clamp(std::tan(std::min(fr.theta_y_rad, 1.25f)), 0.25f, 3.0f);
+                } else {
+                    fr.half_w_ratio = std::clamp(resolved.spec.half_width, 0.25f, 1.6f);
+                    fr.half_h_ratio = std::clamp(resolved.spec.half_height, 0.20f, 1.2f);
+                }
                 overlay.live_frustums.push_back(fr);
             };
             if (need_frustums) {
-                float hw = 0.78f;
-                float hh = 0.45f;
-                if (latest && latest->fx > 1.0 && latest->fy > 1.0 &&
-                    latest->image_width > 0 && latest->image_height > 0) {
-                    hw = std::clamp(static_cast<float>(0.5 * latest->image_width / latest->fx), 0.35f, 1.05f);
-                    hh = std::clamp(static_cast<float>(0.5 * latest->image_height / latest->fy), 0.25f, 0.78f);
-                }
-                push_live_frustum(UINT32_MAX, 0, hw, hh);
-                push_live_frustum(UINT32_MAX - 1, 1, hw, hh);
+                push_live_frustum(UINT32_MAX, 0);
+                push_live_frustum(UINT32_MAX - 1, 1);
             }
 
             // 2. Smooth connected trajectory ribbons (subsampled cleanly to <= ~1000 points total).
@@ -886,54 +1004,86 @@ namespace lfs::vis {
                     overlay.trajectory_segments.push_back(std::move(seg));
             }
 
-            // 3. Active tracked 3D sparse SLAM landmarks in front of live camera + sighting rays!
+            // 3. Active tracked 3D sparse SLAM landmarks visible across all live lenses + sighting rays.
             if ((visual_options_.show_active_landmarks || visual_options_.show_sighting_rays) &&
                 overlay.running && !overlay.live_frustums.empty() && !cached_sparse_map_pts_.empty()) {
-                const auto& fr = overlay.live_frustums.front();
                 const float max_d = std::clamp(overlay.scale_unit * 8.5f, 2.5f, 45.0f);
                 const float min_d = std::max(0.08f, overlay.scale_unit * 0.14f);
                 const float max_d2 = max_d * max_d;
                 const float min_d2 = min_d * min_d;
 
-                std::vector<glm::vec3> visible;
+                struct VisibleLandmark {
+                    glm::vec3 point;
+                    glm::vec3 origin;
+                };
+                std::vector<VisibleLandmark> visible;
                 visible.reserve(256);
                 const size_t n_sp = cached_sparse_map_pts_.size();
                 const size_t stride = std::max<size_t>(1, n_sp / 6000);
                 for (size_t i = 0; i < n_sp; i += stride) {
                     const glm::vec3 pw = glm::vec3(root_world * glm::vec4(cached_sparse_map_pts_[i], 1.0f));
-                    const glm::vec3 d = pw - fr.center;
-                    const float d2 = glm::dot(d, d);
-                    if (d2 < min_d2 || d2 > max_d2)
-                        continue;
-                    const float z = glm::dot(d, fr.forward);
-                    if (z < min_d)
-                        continue;
-                    const float x = glm::dot(d, fr.right);
-                    const float y = glm::dot(d, fr.down);
-                    if (std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
-                        std::abs(y) <= z * (fr.half_h_ratio * 1.35f)) {
-                        visible.push_back(pw);
+                    for (const auto& fr : overlay.live_frustums) {
+                        const glm::vec3 d = pw - fr.center;
+                        const float d2 = glm::dot(d, d);
+                        if (d2 < min_d2 || d2 > max_d2)
+                            continue;
+                        bool in_fov = false;
+                        const auto shape = core::cameraLensShapeForModel(fr.model_type);
+                        if (shape == core::CameraLensShape::Equirectangular) {
+                            in_fov = true;
+                        } else if (shape == core::CameraLensShape::Fisheye) {
+                            const float inv_len = 1.0f / std::sqrt(d2);
+                            const float z = glm::dot(d, fr.forward) * inv_len;
+                            const float x = glm::dot(d, fr.right) * inv_len;
+                            const float y = -glm::dot(d, fr.down) * inv_len;
+                            const float theta = std::acos(std::clamp(z, -1.0f, 1.0f));
+                            const float phi = std::atan2(y, x);
+                            const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
+                            const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
+                            const float limit = std::min(core::fisheyeRimTheta(phi, tx, ty) * 1.15f,
+                                                         core::kFisheyeMaxHalfAngleRad);
+                            in_fov = theta <= limit;
+                        } else {
+                            const float z = glm::dot(d, fr.forward);
+                            if (z >= min_d) {
+                                const float x = glm::dot(d, fr.right);
+                                const float y = glm::dot(d, fr.down);
+                                in_fov = std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
+                                         std::abs(y) <= z * (fr.half_h_ratio * 1.35f);
+                            }
+                        }
+                        if (in_fov) {
+                            visible.push_back({pw, fr.center});
+                            break;
+                        }
                     }
                 }
                 constexpr size_t kMaxActiveLandmarks = 120;
+                std::vector<VisibleLandmark> selected;
                 if (visible.size() > kMaxActiveLandmarks) {
-                    overlay.active_landmarks.reserve(kMaxActiveLandmarks);
+                    selected.reserve(kMaxActiveLandmarks);
                     for (size_t k = 0; k < kMaxActiveLandmarks; ++k) {
                         const size_t idx = (k * (visible.size() - 1)) / (kMaxActiveLandmarks - 1);
-                        overlay.active_landmarks.push_back(visible[idx]);
+                        selected.push_back(visible[idx]);
                     }
                 } else {
-                    overlay.active_landmarks = visible;
+                    selected = std::move(visible);
                 }
+                overlay.active_landmarks.reserve(selected.size());
+                for (const auto& item : selected)
+                    overlay.active_landmarks.push_back(item.point);
+
                 constexpr size_t kMaxSightingRays = 26;
-                if (visual_options_.show_sighting_rays && !overlay.active_landmarks.empty()) {
-                    overlay.sighting_origin = fr.center;
+                if (visual_options_.show_sighting_rays && !selected.empty()) {
+                    overlay.sighting_origin = overlay.live_frustums.front().center;
                     overlay.has_sighting_origin = true;
-                    const size_t n_rays = std::min(kMaxSightingRays, overlay.active_landmarks.size());
+                    const size_t n_rays = std::min(kMaxSightingRays, selected.size());
                     overlay.sighting_ray_targets.reserve(n_rays);
+                    overlay.sighting_ray_origins.reserve(n_rays);
                     for (size_t k = 0; k < n_rays; ++k) {
-                        const size_t idx = n_rays == 1 ? 0 : (k * (overlay.active_landmarks.size() - 1)) / (n_rays - 1);
-                        overlay.sighting_ray_targets.push_back(overlay.active_landmarks[idx]);
+                        const size_t idx = n_rays == 1 ? 0 : (k * (selected.size() - 1)) / (n_rays - 1);
+                        overlay.sighting_ray_targets.push_back(selected[idx].point);
+                        overlay.sighting_ray_origins.push_back(selected[idx].origin);
                     }
                 }
                 if (!visual_options_.show_active_landmarks)
@@ -1718,19 +1868,25 @@ namespace lfs::vis {
                     const std::string image_name =
                         "zz_live_lens" + std::to_string(pose.lens_index + 1) + ".jpg";
                     const bool per_lens = pose.fx > 0 && pose.fy > 0;
+                    const auto resolved = resolveSlamSampleLens(&pose, s.get());
+                    core::Tensor radial_tensor =
+                        resolved.radial.empty()
+                            ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
+                            : core::Tensor::from_vector(resolved.radial, {resolved.radial.size()}, core::Device::CPU);
+                    core::Tensor tangential_tensor =
+                        resolved.tangential.empty()
+                            ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
+                            : core::Tensor::from_vector(
+                                  resolved.tangential, {resolved.tangential.size()}, core::Device::CPU);
                     auto camera = std::make_shared<core::Camera>(
                         std::move(r), std::move(t),
                         static_cast<float>(per_lens ? pose.fx : s->fx * sx),
                         static_cast<float>(per_lens ? pose.fy : s->fy * sy),
                         static_cast<float>(per_lens ? pose.cx : (s->cx + 0.5) * sx - 0.5),
                         static_cast<float>(per_lens ? pose.cy : (s->cy + 0.5) * sy - 0.5),
-                        core::Tensor::from_vector(
-                            std::vector<float>(s->radial_distortion.begin(), s->radial_distortion.end()),
-                            {4}, core::Device::CPU),
-                        core::Tensor::from_vector(
-                            std::vector<float>(s->tangential_distortion.begin(), s->tangential_distortion.end()),
-                            {2}, core::Device::CPU),
-                        s->fisheye ? core::CameraModelType::FISHEYE : core::CameraModelType::PINHOLE,
+                        std::move(radial_tensor),
+                        std::move(tangential_tensor),
+                        resolved.model_type,
                         image_name, pose.image_path, std::filesystem::path{}, width, height, uid);
                     camera->set_has_image(!pose.image_path.empty());
                     const auto id = scene->addCamera(camera_name, group->id, std::move(camera));

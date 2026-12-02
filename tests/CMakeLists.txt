@@ -1156,7 +1156,10 @@ set(TEST_FILES
 # target is enabled (notably on Windows CI), and remain in the full suite on
 # configurations that do not build the focused target.
 if(NOT BUILD_VISUALIZER_TESTS)
-    list(APPEND TEST_FILES test_preferences_migration.cpp)
+    list(APPEND TEST_FILES
+        test_camera_frustum_pick.cpp
+        test_preferences_migration.cpp
+    )
 endif()
 list(APPEND TEST_FILES test_vksplat_input_packer.cpp)
 list(APPEND TEST_FILES test_viewer_sh_zerocopy_triad.cpp)

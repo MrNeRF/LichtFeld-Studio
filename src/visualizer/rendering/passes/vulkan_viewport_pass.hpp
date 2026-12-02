@@ -63,6 +63,10 @@ namespace lfs::vis {
         glm::vec4 tint_opacity{1.0f, 1.0f, 1.0f, 0.8f};
         glm::vec4 effects{0.0f};
         std::array<VulkanViewportTexturedOverlayVertex, 6> vertices{};
+        // When mesh_vertex_count > 0, vertices are drawn from the companion
+        // textured_mesh_vertices array instead of the inline 6-vertex quad.
+        std::uint32_t mesh_vertex_offset = 0;
+        std::uint32_t mesh_vertex_count = 0;
     };
 
     struct VulkanViewportGridOverlay {
@@ -83,7 +87,13 @@ namespace lfs::vis {
     struct VulkanViewportFrustumInstance {
         glm::mat4 model{1.0f};
         glm::vec4 color{1.0f};
+        // x: lens shape (0 = pinhole, 1 = ortho, 2 = fisheye, 3 = equirectangular)
+        // y: theta_x (fisheye) or half_width
+        // z: theta_y (fisheye) or half_height
+        // w: radius (fisheye dome / equirectangular sphere)
+        glm::vec4 lens_params{0.0f, 0.5f, 0.5f, 1.0f};
     };
+    static_assert(sizeof(VulkanViewportFrustumInstance) == 96);
 
     // One instanced draw range for a viewport panel.
     struct VulkanViewportFrustumBatch {
@@ -97,12 +107,15 @@ namespace lfs::vis {
         bool equirectangular = false;
         std::uint32_t first_instance = 0;
         std::uint32_t instance_count = 0;
+        std::uint32_t edge_count = 13;
     };
 
     struct VulkanViewportFrustumOverlayData {
         std::uint64_t generation = 0;
         std::vector<VulkanViewportOverlayVertex> overlay_triangles;
+        std::vector<VulkanViewportShapeOverlayVertex> shape_overlay_triangles;
         std::vector<VulkanViewportTexturedOverlay> textured_overlays;
+        std::vector<VulkanViewportTexturedOverlayVertex> textured_mesh_vertices;
         std::vector<VulkanViewportFrustumInstance> frustum_instances;
         std::vector<VulkanViewportFrustumBatch> frustum_batches;
     };
@@ -156,6 +169,7 @@ namespace lfs::vis {
         std::uint32_t post_ui_overlay_vertex_count = 0;
         std::vector<VulkanViewportPivotOverlay> pivot_overlays;
         std::vector<VulkanViewportTexturedOverlay> textured_overlays;
+        std::vector<VulkanViewportTexturedOverlayVertex> textured_mesh_vertices;
         // Textured overlays drawn in the UI phase (after ui_shape_overlay): screen-space
         // text and icons that must layer above overlay fills and gizmo shapes.
         std::vector<VulkanViewportTexturedOverlay> ui_textured_overlays;
