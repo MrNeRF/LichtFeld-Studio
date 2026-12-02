@@ -1587,6 +1587,29 @@ namespace {
         std::filesystem::remove_all(temp_dir, ec);
     }
 
+    TEST(TrainerCheckpointResumeTest, InitializeRestoresStandaloneCheckpoint) {
+        const lfs::test::licht::TemporaryDirectory directory("lfs-trainer-standalone-resume");
+        auto params = make_params_json_test_params(directory.path);
+        params.dataset.data_path = directory.path;
+        auto source = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+        lfs::training::MCMC strategy(*source);
+        strategy.initialize(params.optimization);
+        constexpr int iteration = 5;
+        const auto saved = lfs::test::write_checkpoint_fixture(
+            directory.path, iteration, strategy, params, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(saved.has_value()) << saved.error();
+
+        lfs::core::Scene scene;
+        add_checkpoint_test_camera(scene);
+        scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(1, lfs::core::Device::CUDA)));
+        lfs::training::Trainer trainer(scene);
+        params.resume_checkpoint = lfs::test::checkpoint_fixture_path(directory.path);
+        const auto initialized = trainer.initialize(params);
+        ASSERT_TRUE(initialized.has_value()) << initialized.error();
+        EXPECT_EQ(trainer.get_current_iteration(), iteration);
+        EXPECT_EQ(trainer.get_strategy().get_model().size(), source->size());
+    }
+
     TEST(TrainerCheckpointFrozenMaskTest, LoadedRangesReplacePreexistingOptimizerMask) {
         const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_trainer_checkpoint_frozen_mask";
         std::error_code ec;
