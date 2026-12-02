@@ -101,7 +101,3 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(lfs_slam INTERFACE
         "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
 endif()
-
-# Standalone runner using the same Session as the live panel.
-add_executable(lfs_slam_cli EXCLUDE_FROM_ALL cli.cpp)
-target_link_libraries(lfs_slam_cli PRIVATE lfs_slam nlohmann_json::nlohmann_json spdlog::spdlog)

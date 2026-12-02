@@ -10,6 +10,11 @@ def inspect_recording(video: str, vendor: str = 'auto') -> object:
     Read embedded vendor calibration and sensor metadata without decoding video.
     """
 
+def resolve_capture_path(path: str) -> str:
+    """
+    Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, or image sequence) without matching training datasets.
+    """
+
 class Session:
     def __init__(self) -> None: ...
 

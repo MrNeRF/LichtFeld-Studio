@@ -70,16 +70,31 @@ def _run_import(path: str, callback) -> bool:
         return False
 
 
+def _resolve_slam_capture(path: str) -> str:
+    slam = getattr(lf, "slam", None)
+    resolver = getattr(slam, "resolve_capture_path", None) if slam is not None else None
+    if callable(resolver):
+        return str(resolver(path) or "")
+    return ""
+
+
 def _open_dataset_import_checked(path: str) -> None:
     from .import_panels import open_new_project_panel
 
-    if not lf.is_dataset_path(path):
-        raise _ImportRejected(
-            "dataset format was not recognized",
-            "menu.file.dataset_not_recognized",
-        )
-    if not open_new_project_panel(path):
-        raise RuntimeError("dataset import dialog is unavailable")
+    if lf.is_dataset_path(path):
+        if not open_new_project_panel(path):
+            raise RuntimeError("dataset import dialog is unavailable")
+        return
+    resolved_capture = _resolve_slam_capture(path)
+    if resolved_capture:
+        from .slam_panel import open_video
+
+        open_video(resolved_capture)
+        return
+    raise _ImportRejected(
+        "dataset format was not recognized",
+        "menu.file.dataset_not_recognized",
+    )
 
 
 def _open_checkpoint_import_checked(path: str) -> None:
@@ -306,7 +321,7 @@ class EmbedDatasetOperator(Operator):
 
 class ImportDatasetOperator(Operator):
     label = "menu.file.import_dataset"
-    description = "Import a dataset folder"
+    description = "Import a dataset or capture folder"
 
     def execute(self, context) -> set:
         path = lf.ui.open_dataset_folder_dialog()
@@ -314,6 +329,21 @@ class ImportDatasetOperator(Operator):
             path, lambda: _open_dataset_import_checked(path)
         ):
             return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class ImportSlamCaptureOperator(Operator):
+    label = "menu.file.video_or_mcap"
+    description = "Import a video (.mp4, .insv, .osv) or .mcap capture into Camera Tracking"
+
+    def execute(self, context) -> set:
+        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
+        path = picker()
+        if path:
+            from .slam_panel import open_video
+
+            if not _run_import(path, lambda: open_video(path)):
+                return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -960,6 +990,7 @@ class FileMenu:
                 lf.ui.tr("menu.file.import"),
                 [
                     menu_operator(ImportDatasetOperator, label=lf.ui.tr("menu.file.dataset")),
+                    menu_operator(ImportSlamCaptureOperator, label=lf.ui.tr("menu.file.video_or_mcap")),
                     menu_operator(ImportPlyOperator, label=lf.ui.tr("menu.file.splat_file")),
                     menu_operator(ImportSsogOperator, label=lf.ui.tr("menu.file.ssog_folder")),
                     menu_operator(ImportMeshOperator, label=lf.ui.tr("menu.file.mesh")),
@@ -1021,6 +1052,7 @@ _operator_classes = [
     CleanProjectOperator,
     CompactProjectOperator,
     ImportDatasetOperator,
+    ImportSlamCaptureOperator,
     ImportPlyOperator,
     ImportSsogOperator,
     ImportMeshOperator,
