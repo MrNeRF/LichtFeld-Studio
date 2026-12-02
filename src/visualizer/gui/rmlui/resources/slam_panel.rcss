@@ -4,7 +4,7 @@ body { width: 100%; height: 100%; }
 .slam-shell { display: flex; flex-direction: row; gap: 8dp; flex: 1; min-height: 0; height: 100%; overflow: hidden; }
 .slam-controls { display: flex; flex-direction: column; flex: 0 1 360dp; max-width: 44%; min-width: 260dp; overflow-y: auto; padding-right: 4dp; }
 .slam-visuals { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
-.slam-settings-drawer { border-top-width: 1dp; border-bottom-width: 1dp; border-color: #333; padding: 5dp 0; margin-bottom: 4dp; }
+.slam-settings-drawer { border-top-width: 1dp; border-bottom-width: 1dp; padding: 5dp 0; margin-bottom: 4dp; }
 .slam-row { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4dp; flex-shrink: 0; margin-bottom: 4dp; }
 .slam-row .btn { padding: 3dp 6dp; }
 .slam-path { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -12,13 +12,13 @@ body { width: 100%; height: 100%; }
 .slam-mini-hint { font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .slam-status { margin-top: 1dp; height: 16dp; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
 .slam-status-message { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.slam-preview-wrap { position: relative; display: flex; flex-direction: row; flex: 1; min-height: 140dp; background-color: #14161a; border-radius: 4dp; overflow: hidden; }
+.slam-preview-wrap { position: relative; display: flex; flex-direction: row; flex: 1; min-height: 140dp; background-color: #14161a; overflow: hidden; }
 #slam-preview { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
 #slam-preview-right { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
 .slam-preview-lens { position: relative; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; }
-.slam-preview-lens + .slam-preview-lens { border-left-width: 1dp; border-left-color: #444; }
+.slam-preview-lens + .slam-preview-lens { border-left-width: 1dp; }
 .slam-preview-slider { width: 100%; height: 14dp; flex-shrink: 0; margin: 3dp 0; }
-.slam-lens-label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; position: absolute; z-index: 2; left: 6dp; right: 6dp; top: 4dp; height: 17dp; font-size: 11dp; color: #eeeeee; background-color: #16181dcc; padding: 1dp 5dp; border-radius: 3dp; }
+.slam-lens-label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; position: absolute; z-index: 2; left: 6dp; right: 6dp; top: 4dp; height: 17dp; font-size: 11dp; color: #eeeeee; background-color: #16181dcc; padding: 1dp 5dp; }
 .slam-empty { position: absolute; left: 10dp; right: 10dp; top: 44%; text-align: center; }
 .slam-legend { font-size: 10dp; margin-top: 3dp; margin-bottom: 0; height: 15dp; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; gap: 8dp; }
 .slam-legend > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

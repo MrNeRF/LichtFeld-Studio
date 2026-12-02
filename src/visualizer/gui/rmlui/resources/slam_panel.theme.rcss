@@ -1,0 +1,17 @@
+/* Use the active theme's border and shape roles. */
+
+.slam-settings-drawer {
+    border-color: @{border};
+}
+
+.slam-preview-wrap {
+    border-radius: @{radius.surface}dp;
+}
+
+.slam-preview-lens + .slam-preview-lens {
+    border-left-color: @{border};
+}
+
+.slam-lens-label {
+    border-radius: @{radius.control}dp;
+}
