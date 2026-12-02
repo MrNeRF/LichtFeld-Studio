@@ -115,7 +115,9 @@ endpoints when supplying `--output-fps`.
 When converting TRiGS-style motion to ASOG, export checks the sampled position
 difference before compression. The default limit is 0.000001 scene units.
 Pass `--motion-tolerance` to accept a larger approximation. ASOG quantization
-can introduce additional position and opacity error.
+can introduce additional position and opacity error. If export is rejected for exceeding the
+position limit, the diagnostic reports the largest sampled error across the
+asset. A cutoff rejection reports the minimum opacity tolerance required.
 
 To convert a compatible Animated SOG clip to TRiGS, use
 `LichtFeld-Studio convert animation.asog -o animation.trigsbin`.

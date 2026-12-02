@@ -4047,6 +4047,8 @@ namespace lfs::vis {
                 if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
                     return true;
                 const auto& timeline = node->model->playback_timeline;
+                if (format == core::ExportFormat::ASOG && io::asog_opacity_error(*node->model) > options.opacity_tolerance.value_or(0.0))
+                    return true;
                 if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
                     (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
                     return true;

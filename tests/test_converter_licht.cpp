@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -627,10 +629,11 @@ namespace {
     }
 
     TEST_F(ConverterLichtTest, AsogExportRequiresConsentForDifferentOpacityCutoff) {
-        auto model = make_shaped_splat(1, 0);
-        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(1);
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
         rows->front()[0] = 0.5;
         rows->front()[2] = axial_quartic_motion_tag;
+        rows->back()[2] = 1;
         model->temporal_rows = rows;
         model->temporal_time_range = TemporalSplatTimeRange{0, 1};
         const auto path = temp_dir / "cutoff.asog";
@@ -646,32 +649,68 @@ namespace {
         const auto loaded = Loader::create()->load(path);
         ASSERT_TRUE(loaded);
         EXPECT_DOUBLE_EQ(std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline->opacity_cutoff, 0.05);
+
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.01;
+        timeline->clips = {{0, 3, 0, 3}};
+        timeline->groups = {{2, 0}};
+        model->playback_timeline = timeline;
+        const auto fractional_path = temp_dir / "fractional-cutoff.asog";
+        const auto fractional = save_asog(*model, fractional_path);
+        ASSERT_FALSE(fractional);
+        const std::string marker = "at least ";
+        const auto offset = fractional.error().message.find(marker);
+        ASSERT_NE(offset, std::string::npos);
+        EXPECT_FALSE(fs::exists(fractional_path));
+        const auto& diagnostic = fractional.error().message;
+        double suggested = 0;
+        const auto parsed = std::from_chars(diagnostic.data() + offset + marker.size(), diagnostic.data() + diagnostic.size(), suggested);
+        ASSERT_EQ(parsed.ec, std::errc{});
+        const auto retried = save_asog(*model, fractional_path, {}, {}, {.opacity_tolerance = suggested});
+        ASSERT_TRUE(retried) << retried.error().format();
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        ASSERT_TRUE(save_asog(*model, temp_dir / "only-static.asog"));
     }
 
     TEST_F(ConverterLichtTest, AsogExportChecksMotionBetweenLegacyQuantizationSamples) {
-        auto model = make_shaped_splat(1, 0);
-        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(1);
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
         auto& motion = rows->front();
         motion[0] = 2.0;
         motion[10] = 1.0; // Translation perpendicular to the rotation axis.
         motion[12] = -0.0625 * 0.002;
         motion[18] = 0.4375 * 0.002;
         motion[24] = 0.9375 * 0.002;
+        rows->back() = motion;
+        motion[10] = 0.25;
         model->temporal_rows = rows;
         model->temporal_time_range = TemporalSplatTimeRange{0, 4};
         const auto path = temp_dir / "crossing.asog";
         const auto strict = save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.05});
         ASSERT_FALSE(strict);
         EXPECT_EQ(strict.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
-        EXPECT_NE(strict.error().message.find("sampled position error"), std::string::npos);
+        const std::string marker = "Gaussian 1 has the maximum sampled position error ";
+        const auto offset = strict.error().message.find(marker);
+        ASSERT_NE(offset, std::string::npos);
         EXPECT_FALSE(fs::exists(path));
 
-        const TemporalExportOptions options{.motion_tolerance = 2.0, .opacity_tolerance = 0.05};
-        const auto stopped = save_asog(*model, path, 2.0, {}, options, [] { return true; });
+        const auto& diagnostic = strict.error().message;
+        double suggested = 0;
+        const auto parsed = std::from_chars(diagnostic.data() + offset + marker.size(), diagnostic.data() + diagnostic.size(), suggested);
+        ASSERT_EQ(parsed.ec, std::errc{});
+        const TemporalExportOptions options{.motion_tolerance = suggested, .opacity_tolerance = 0.05};
+        std::atomic<int> checked{0};
+        const auto stopped = save_asog(*model, path, 2.0, {}, options, [&] { return checked.fetch_add(1) > 0; });
         ASSERT_FALSE(stopped);
         EXPECT_EQ(stopped.error().code, lfs::io::ErrorCode::CANCELLED);
         EXPECT_FALSE(fs::exists(path));
-        ASSERT_TRUE(save_asog(*model, path, 2.0, {}, options));
+        const auto retried = save_asog(*model, path, 2.0, {}, options);
+        ASSERT_TRUE(retried) << retried.error().format();
         EXPECT_TRUE(Loader::create()->load(path));
         EXPECT_DOUBLE_EQ(model->temporal_rows->front()[2], 0);
     }

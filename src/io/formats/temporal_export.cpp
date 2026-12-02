@@ -15,9 +15,22 @@
 namespace lfs::io {
     using namespace core;
 
-    double asog_opacity_error(const double source_cutoff) {
-        return std::abs(source_cutoff - asog::opacity_cutoff) /
-               (1.0 - std::min(source_cutoff, asog::opacity_cutoff));
+    double asog_opacity_error(const SplatData& model) {
+        const double cutoff = model.playback_timeline ? model.playback_timeline->opacity_cutoff : 0;
+        if (cutoff == asog::opacity_cutoff || !model.has_temporal_motion())
+            return 0;
+        const auto& rows = *model.temporal_rows;
+        const auto it = std::ranges::find_if(rows, [](const auto& row) { return row[2] != 1; });
+        if (it == rows.end())
+            return 0;
+        if (model.has_deleted_mask()) {
+            const auto deleted = model.deleted().cpu().contiguous();
+            const auto* mask = deleted.ptr<bool>();
+            if (std::none_of(it, rows.end(), [&](const auto& row) { return row[2] != 1 && !mask[&row - rows.data()]; }))
+                return 0;
+        }
+        return std::abs(cutoff - asog::opacity_cutoff) /
+               (1.0 - std::min(cutoff, asog::opacity_cutoff));
     }
 
     bool temporal_ply_can_omit_cutoff(const TemporalPlaybackTimeline& timeline, double tolerance) {
@@ -55,16 +68,16 @@ namespace lfs::io {
         const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
         const auto* mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
         const double original_cutoff = timeline ? timeline->opacity_cutoff : 0;
-        const double alpha_error = to_asog ? asog_opacity_error(original_cutoff) : 0;
+        const double alpha_error = to_asog ? asog_opacity_error(model) : 0;
         const auto visible = [&](const auto& row) {
             return !mask || !mask[&row - original.data()];
         };
-        if (alpha_error > 0 && std::ranges::any_of(original, [&](const auto& row) { return row[2] != 1 && visible(row); })) {
+        if (alpha_error > 0) {
             if (alpha_error > params.opacity_tolerance.value_or(0.0)) {
                 constexpr auto key = "io.asog_opacity_tolerance";
                 const auto message = lfs::event::LocalizationManager::getInstance().hasKey(key)
                                          ? LOCF(key, original_cutoff, asog::opacity_cutoff, alpha_error)
-                                         : std::format("ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {:.6g}",
+                                         : std::format("ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {}",
                                                        original_cutoff, asog::opacity_cutoff, alpha_error);
                 return make_error(ErrorCode::UNSUPPORTED_FORMAT, message);
             }
@@ -95,14 +108,16 @@ namespace lfs::io {
         const double radius_factor = cutoff > 0 ? std::sqrt(-2 * std::log(cutoff)) : INFINITY;
         auto converted = std::make_shared<std::vector<TemporalSplatRow>>(original);
         size_t prepared = 0;
-        double maximum_error = 0;
+        struct Check {
+            size_t row = SIZE_MAX;
+            double error = 0;
+        };
+        const auto worst = [](Check a, Check b) {
+            return b.error > a.error || (b.error == a.error && b.row < a.row) ? b : a;
+        };
+        Check maximum;
         const auto convert_group = [&](size_t count, double first, double last, double time_origin) -> Result<void> {
             std::atomic<bool> interrupted{false};
-            struct Check {
-                size_t bad = SIZE_MAX;
-                double error = 0;
-                double maximum = 0;
-            };
             const auto check = tbb::parallel_reduce(
                 tbb::blocked_range<size_t>(prepared, prepared + count, 512), Check{},
                 [&](const tbb::blocked_range<size_t>& indices, Check result) {
@@ -157,29 +172,16 @@ namespace lfs::io {
                                 error = sampled_error;
                             }
                         }
-                        if (error > budget) {
-                            result.bad = row_index;
-                            result.error = error;
-                            return result;
-                        }
-                        result.maximum = std::max(result.maximum, error);
+                        result = worst(result, {row_index, error});
                         (*converted)[row_index] = fitted;
                     }
                     return result;
                 },
-                [](Check a, Check b) {
-                    auto first_failure = a.bad < b.bad ? a : b;
-                    first_failure.maximum = std::max(a.maximum, b.maximum);
-                    return first_failure;
-                });
+                worst);
             if (interrupted.load(std::memory_order_relaxed))
                 return make_error(ErrorCode::CANCELLED, "Export cancelled");
-            if (check.bad != SIZE_MAX)
-                return make_error(ErrorCode::UNSUPPORTED_FORMAT,
-                                  std::format("Gaussian {} has sampled position error {:.6g}, above the {:.6g} scene-unit limit",
-                                              check.bad, check.error, budget));
             prepared += count;
-            maximum_error = std::max(maximum_error, check.maximum);
+            maximum = worst(maximum, check);
             return {};
         };
         if (timeline) {
@@ -203,9 +205,13 @@ namespace lfs::io {
                    !result) {
             return std::unexpected(std::move(result.error()));
         }
+        if (maximum.error > budget)
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT,
+                              std::format("Gaussian {} has the maximum sampled position error {}, above the {} scene-unit limit",
+                                          maximum.row, maximum.error, budget));
         precision.motion_rows = std::move(converted);
         omit_cutoff();
-        precision.motion_error = maximum_error;
+        precision.motion_error = maximum.error;
         return precision;
     }
 } // namespace lfs::io

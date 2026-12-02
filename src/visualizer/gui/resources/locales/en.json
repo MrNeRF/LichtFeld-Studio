@@ -173,7 +173,7 @@
   "io.no_finite_seed_points": "The point cloud contains no finite seed points. Using random initialization.",
   "io.dataset_camera_invalid_focal": "Skipped {} dataset camera(s) with zero, negative or non-finite focal lengths (examples: {}).",
   "io.dataset_camera_no_valid_focal": "No dataset cameras have valid focal lengths. Check the camera calibration values and load the dataset again.",
-  "io.asog_opacity_tolerance": "ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {:.6g}",
+  "io.asog_opacity_tolerance": "ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {}",
   "io.asog_unsupported_transition": "Unsupported ASOG clip transition",
   "io.mesh_nonfinite_vertices": "Mesh contains non-finite vertex coordinates.",
   "io.colmap_skipped_invalid_pose": "COLMAP import skipped {} image(s) with an invalid pose ({} sampled: {})",
