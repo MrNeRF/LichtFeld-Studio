@@ -20,6 +20,8 @@
 namespace lfs::slam::engine {
 
     namespace {
+        constexpr int kIntrDim = 5;
+
         inline void huberLoss(double e2, double delta2, double& rho, double& weight) {
             if (e2 <= delta2) {
                 rho = e2;
@@ -422,7 +424,6 @@ namespace lfs::slam::engine {
             return stats;
 
         // Joint monocular perspective intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block.
-        constexpr int kIntrDim = 5;
         const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
                               !camera.isRig() && !camera.isFisheye() &&
                               poses.size() >= 6 && points.size() >= 40;

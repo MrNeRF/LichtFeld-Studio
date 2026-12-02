@@ -72,7 +72,9 @@ set_target_properties(lfs_slam_sift_kernels PROPERTIES
     CUDA_STANDARD 20
     POSITION_INDEPENDENT_CODE ON)
 target_include_directories(lfs_slam_sift_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(lfs_slam_sift_kernels PUBLIC lfs_core CUDA::cudart)
+target_link_libraries(lfs_slam_sift_kernels PUBLIC lfs_core CUDA::cudart PRIVATE fmt::fmt)
+target_compile_definitions(lfs_slam_sift_kernels PRIVATE
+    $<$<PLATFORM_ID:Windows>:FMT_UNICODE=0>)
 target_compile_options(lfs_slam_sift_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda --expt-relaxed-constexpr>)
 

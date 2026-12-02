@@ -30,24 +30,45 @@ extern "C" {
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
-#include <sched.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
 namespace lfs::slam {
     namespace {
         std::atomic<bool> g_video_worker_affinity{false};
 
         void pin_calling_thread(int cpu_begin, int cpu_end) {
+#if defined(_WIN32)
+            DWORD_PTR process_mask = 0;
+            DWORD_PTR system_mask = 0;
+            if (!GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask))
+                return;
+            DWORD_PTR requested_mask = 0;
+            for (int cpu = cpu_begin; cpu < cpu_end && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8); ++cpu)
+                requested_mask |= DWORD_PTR{1} << cpu;
+            requested_mask &= process_mask;
+            if (requested_mask != 0)
+                SetThreadAffinityMask(GetCurrentThread(), requested_mask);
+#elif defined(__linux__)
             cpu_set_t set;
             CPU_ZERO(&set);
             for (int cpu = cpu_begin; cpu < cpu_end; ++cpu)
                 CPU_SET(cpu, &set);
             pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+            (void)cpu_begin;
+            (void)cpu_end;
+#endif
         }
     } // namespace
 

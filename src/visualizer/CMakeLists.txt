@@ -280,14 +280,9 @@ target_link_libraries(lfs_visualizer
         Freetype::Freetype
         nfd::nfd
         vterm
-        fmt::fmt-header-only
+        fmt::fmt
         OpenXR::openxr_loader
 )
-
-set_property(SOURCE
-    gui/gui_manager.cpp
-    rendering/passes/vulkan_environment_pass.cpp
-    APPEND PROPERTY COMPILE_DEFINITIONS FMT_HEADER_ONLY=1)
 
 # Linux folder pickers bypass NFD and call GTK directly so they can return
 # the currently-open folder rather than the highlighted child. Set up by
