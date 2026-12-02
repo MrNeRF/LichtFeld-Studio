@@ -27,6 +27,7 @@
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/splat_path.hpp"
+#include "io/temporal_export.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
@@ -4028,7 +4029,7 @@ namespace lfs::vis {
         return scene_.getNode(scene_.getTrainingModelNodeName());
     }
 
-    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names) const {
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
         const bool is_gallery_format = format == core::ExportFormat::GALLERY_SCENE ||
                                        format == core::ExportFormat::GALLERY_SOG ||
                                        format == core::ExportFormat::GALLERY_SSOG ||
@@ -4045,21 +4046,19 @@ namespace lfs::vis {
             if (node && node->type == core::NodeType::SPLAT && node->model) {
                 if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
                     return true;
-                if (format == core::ExportFormat::PLY && node->model->playback_timeline &&
-                    node->model->playback_timeline->requires_clip_playback())
+                const auto& timeline = node->model->playback_timeline;
+                if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
+                    (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
                     return true;
                 ++count;
                 temporal |= node->model->has_temporal_motion();
-                if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && !node->model->playback_timeline)
-                    return true;
-                if (format == core::ExportFormat::TRIGSBIN &&
-                    (node->model->playback_timeline->audio ||
-                     node->model->playback_timeline->requires_extended_clip_boundaries() ||
-                     (node->model->has_temporal_motion() && node->model->deleted_count() == 0 &&
-                      std::ranges::any_of(*node->model->temporal_rows, [](const auto& row) {
-                          return row[2] == core::axial_quartic_motion_tag;
-                      }))))
-                    return true;
+                if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) {
+                    if (!timeline && !options.fps)
+                        return true;
+                    if (format == core::ExportFormat::TRIGSBIN && timeline &&
+                        (timeline->audio || timeline->requires_extended_clip_boundaries()))
+                        return true;
+                }
             }
         }
         if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)

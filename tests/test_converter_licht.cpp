@@ -564,6 +564,21 @@ namespace {
         EXPECT_NE(quartic_export.error().message.find("axial quartic motion"), std::string::npos);
         EXPECT_FALSE(fs::exists(quartic_target));
 
+        auto quartic_ply_model = model->clone();
+        quartic_ply_model.playback_timeline.reset();
+        const auto quartic_ply = temp_dir / "unsupported-quartic.ply";
+        const auto rejected_ply = save_ply(quartic_ply_model, {.output_path = quartic_ply});
+        ASSERT_FALSE(rejected_ply);
+        EXPECT_NE(rejected_ply.error().message.find("axial quartic motion"), std::string::npos);
+        EXPECT_FALSE(fs::exists(quartic_ply));
+        quartic_ply_model.deleted().ptr<bool>()[0] = false;
+        quartic_ply_model.deleted().ptr<bool>()[1] = true;
+        quartic_ply_model.refresh_deleted_count();
+        ASSERT_TRUE(save_ply(quartic_ply_model, {.output_path = quartic_ply}));
+        const auto reopened_ply = Loader::create()->load(quartic_ply);
+        ASSERT_TRUE(reopened_ply);
+        EXPECT_EQ(std::get<std::shared_ptr<SplatData>>(reopened_ply->data)->size(), 1u);
+
         timeline->clips[1] = {0, 3, 0, 3};
         const auto compatible_asog = temp_dir / "compatible.asog";
         ASSERT_TRUE(save_asog(*model, compatible_asog));

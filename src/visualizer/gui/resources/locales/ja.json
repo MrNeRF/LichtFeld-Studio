@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "プロジェクトの操作が開始されたため、ドロップしたファイルは読み込まれませんでした。読み込むにはもう一度ドロップしてください。"
   },
   "export_dialog": {
+    "motion_tolerance": "モーション誤差の上限（シーン単位）",
+    "output_fps": "出力フレームレート（FPS）",
+    "opacity_tolerance": "不透明度誤差の上限（0–1）",
     "folder_name": "フォルダー名",
     "lod_levels": "LOD レベル数",
     "lod_ratio": "LOD 比率",

@@ -3,6 +3,7 @@
 """Export panel for exporting scene nodes."""
 
 import html
+import math
 from _lfs_path_io import Path
 from typing import Set
 from enum import IntEnum
@@ -109,6 +110,8 @@ class ExportPanel(Panel):
         self._ssog_folder_name = ""
         self._ssog_bundle = True
         self._ssog_settings = SSOG_DEFAULTS.copy()
+        self._selected_temporal = False
+        self._temporal_settings = dict.fromkeys(("output_fps", "motion_tolerance", "opacity_tolerance"), "")
         self._spz_version = 4  # SPZ container: 4 (zstd) or 3 (legacy gzip)
         self._selection_seeded = False
         self._handle = None
@@ -183,6 +186,12 @@ class ExportPanel(Panel):
         for field in self._ssog_settings:
             model.bind(field, lambda f=field: str(self._ssog_settings[f]),
                        lambda value, f=field: self._set_ssog_setting(f, value))
+        model.bind_func("show_temporal_motion", lambda: self._show_temporal_setting("motion_tolerance"))
+        model.bind_func("show_temporal_fps", lambda: self._show_temporal_setting("output_fps"))
+        model.bind_func("show_temporal_opacity", lambda: self._show_temporal_setting("opacity_tolerance"))
+        for field in self._temporal_settings:
+            model.bind(field, lambda f=field: self._temporal_settings[f],
+                       lambda value, f=field: self._set_temporal_setting(f, value))
         model.bind_func("show_spz_version", lambda: self._format == ExportFormat.SPZ)
         model.bind_func("export_error_text", self._get_export_error_text)
         model.bind_func("can_export", self._can_export)
@@ -569,13 +578,50 @@ class ExportPanel(Panel):
                 return True
         return False
 
+    def _show_temporal_setting(self, field):
+        if not self._selected_temporal:
+            return False
+        if field == "opacity_tolerance":
+            return self._format == ExportFormat.PLY
+        if field == "output_fps":
+            return self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG)
+        return self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG, ExportFormat.PLY)
+
+    def _set_temporal_setting(self, field, value):
+        self._temporal_settings[field] = str(value)
+        self._dirty_model("can_export", "export_error_text")
+
+    def _temporal_options(self):
+        options = {}
+        for field, text in self._temporal_settings.items():
+            if not self._show_temporal_setting(field) or not text.strip():
+                continue
+            try:
+                value = float(text)
+            except ValueError:
+                return None
+            if not math.isfinite(value):
+                return None
+            if field == "opacity_tolerance":
+                if not 0 <= value <= 1:
+                    return None
+            elif value <= 0:
+                return None
+            options[field] = value
+        return options
+
     def _temporal_export_blocked(self):
-        return lf.ui.is_temporal_splat_export_blocked(int(self._format), self._get_selected_node_names())
+        options = self._temporal_options() or {}
+        return lf.ui.is_temporal_splat_export_blocked(
+            int(self._format), self._get_selected_node_names(),
+            options.get("output_fps"), options.get("opacity_tolerance"))
 
     def _get_export_error_text(self):
         if self._can_export():
             return ""
         tr = lf.ui.tr
+        if self._temporal_options() is None:
+            return tr("shader.invalid_value")
         if self._temporal_export_blocked():
             return tr("scene.temporal_operation_unavailable")
         if self._format == ExportFormat.SSOG and not self._ssog_bundle and not self._valid_ssog_folder_name():
@@ -825,6 +871,12 @@ class ExportPanel(Panel):
         return rows
 
     def _rebuild_model_records(self, nodes):
+        self._selected_temporal = any(
+            data is not None and data.is_temporal
+            for node in nodes if node.name in self._selected_nodes
+            for data in (node.splat_data(),)
+        )
+        self._dirty_model("show_temporal_motion", "show_temporal_fps", "show_temporal_opacity")
         if self._format == ExportFormat.SSOG:
             self._dirty_model("ssog_folder_name")
         rows = self._model_rows(nodes)
@@ -859,6 +911,9 @@ class ExportPanel(Panel):
             "selected_format_description",
             "show_splat_settings",
             "show_ssog_settings",
+            "show_temporal_motion",
+            "show_temporal_fps",
+            "show_temporal_opacity",
             "ssog_bundle",
             "show_ssog_folder",
             "ssog_folder_name",
@@ -969,7 +1024,7 @@ class ExportPanel(Panel):
     def _can_export(self):
         if self._format == ExportFormat.COLMAP:
             return self._can_export_colmap()
-        return bool(self._selected_nodes) and not self._temporal_export_blocked() and (
+        return bool(self._selected_nodes) and self._temporal_options() is not None and not self._temporal_export_blocked() and (
             self._format != ExportFormat.SSOG or self._ssog_bundle or self._valid_ssog_folder_name())
 
     def _get_selected_node_names(self):
@@ -1108,6 +1163,7 @@ class ExportPanel(Panel):
                     spz_version=self._spz_version,
                     include_provenance=self._include_provenance,
                     **self._ssog_settings,
+                    **(self._temporal_options() or {}),
                 )
             finally:
                 self._request_reactive_update()

@@ -1846,6 +1846,9 @@
     "cancelled_by_project_switch": "Il file rilasciato non è stato caricato perché è iniziata un’operazione sul progetto. Rilascialo di nuovo per caricarlo."
   },
   "export_dialog": {
+    "motion_tolerance": "Limite errore del moto (unità di scena)",
+    "output_fps": "FPS di esportazione",
+    "opacity_tolerance": "Limite errore di opacità (0–1)",
     "folder_name": "Nome della cartella",
     "lod_levels": "Livelli LOD",
     "lod_ratio": "Rapporto LOD",

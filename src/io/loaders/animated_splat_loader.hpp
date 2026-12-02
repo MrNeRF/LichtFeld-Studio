@@ -11,6 +11,6 @@ namespace lfs::io {
         Result<LoadResult> load(const std::filesystem::path&, const LoadOptions&) override;
         bool canLoad(const std::filesystem::path& path) const override;
         std::string name() const override { return "Animated splat"; }
-        std::vector<std::string> supportedExtensions() const override { return {".trigsbin"}; }
+        std::vector<std::string> supportedExtensions() const override { return {".trigsbin", ".asog"}; }
     };
 } // namespace lfs::io

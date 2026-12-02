@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "Die abgelegte Datei wurde nicht geladen, weil ein Projektvorgang gestartet wurde. Legen Sie sie erneut ab, um sie zu laden."
   },
   "export_dialog": {
+    "motion_tolerance": "Bewegungsfehlergrenze (Szeneneinheiten)",
+    "output_fps": "Export-Bildrate (FPS)",
+    "opacity_tolerance": "Grenze für Deckkraftfehler (0–1)",
     "folder_name": "Ordnername",
     "lod_levels": "LOD-Stufen",
     "lod_ratio": "LOD-Verhältnis",

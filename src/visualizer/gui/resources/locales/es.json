@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "El archivo soltado no se cargó porque se inició una operación de proyecto. Suéltalo de nuevo para cargarlo."
   },
   "export_dialog": {
+    "motion_tolerance": "Límite de error de movimiento (unidades de escena)",
+    "output_fps": "FPS de exportación",
+    "opacity_tolerance": "Límite de error de opacidad (0–1)",
     "folder_name": "Nombre de carpeta",
     "lod_levels": "Niveles LOD",
     "lod_ratio": "Proporción LOD",

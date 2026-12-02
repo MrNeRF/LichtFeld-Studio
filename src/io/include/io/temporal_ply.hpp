@@ -71,6 +71,13 @@ namespace lfs::io {
         auto* values = attributes.ptr<float>();
         for (size_t i = 0; i < n; ++i) {
             const auto row = row_at(i);
+            if (row[2] == core::axial_quartic_motion_tag)
+                return lfs::make_error({
+                    .code = lfs::ErrorCode::Unsupported,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "Temporal PLY cannot preserve axial quartic motion",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
             for (size_t column = 0; column < columns; ++column) {
                 const double value = row[column];
                 if (!(std::abs(value) <= std::numeric_limits<float>::max()))

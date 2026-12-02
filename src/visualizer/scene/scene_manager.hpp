@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
@@ -65,7 +66,7 @@ namespace lfs::vis {
 
         [[nodiscard]] bool canClearScene() const;
         [[nodiscard]] bool hasVisibleTemporalSplats() const;
-        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names) const;
+        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
 
         bool hasDataset() const {

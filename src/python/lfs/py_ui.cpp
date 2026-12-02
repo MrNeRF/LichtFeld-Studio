@@ -78,6 +78,7 @@
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -6415,14 +6416,14 @@ namespace lfs::python {
 
         m.def(
             "is_temporal_splat_export_blocked",
-            [](const int format, const std::vector<std::string>& names) {
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
                 return invoke_on_viewer([&] {
                     const auto* sm = get_scene_manager();
-                    return sm && sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names);
+                    return sm && sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
                 },
                                         true);
             },
-            nb::arg("format"), nb::arg("names"),
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
             "Check the native export policy for the selected splat nodes");
 
         m.def(

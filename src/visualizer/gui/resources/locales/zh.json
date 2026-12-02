@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "由于启动了项目操作，拖放的文件未加载。请再次拖放该文件以加载。"
   },
   "export_dialog": {
+    "motion_tolerance": "运动误差上限（场景单位）",
+    "output_fps": "导出帧率（FPS）",
+    "opacity_tolerance": "不透明度误差上限（0–1）",
     "folder_name": "文件夹名称",
     "lod_levels": "LOD 层级",
     "lod_ratio": "LOD 比率",

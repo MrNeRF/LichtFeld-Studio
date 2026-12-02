@@ -20,7 +20,7 @@ def _confirm_reply(state, buttons):
 
 
 def _make_node(node_type, name, gaussian_count):
-    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False)
+    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False, splat_data=lambda: None)
 
 
 def _install_lf_stub(monkeypatch):
@@ -62,7 +62,7 @@ def _install_lf_stub(monkeypatch):
         get_current_language=lambda: state.language[0],
         take_splat_export_request=lambda: state.splat_export_requests.pop(0) if state.splat_export_requests else [],
         get_export_state=lambda: dict(state.export_state),
-        is_temporal_splat_export_blocked=lambda _format, _names: False,
+        is_temporal_splat_export_blocked=lambda _format, _names, *_options: False,
         set_panel_enabled=lambda panel_id, enabled: state.set_panel_enabled_calls.append((panel_id, enabled)),
         cancel_export=lambda: setattr(state, "cancel_calls", state.cancel_calls + 1),
         save_ply_file_dialog=lambda default_name: f"/tmp/{default_name}.ply",
@@ -202,7 +202,7 @@ def test_export_panel_counts_only_splats_that_are_not_deleted(export_panel_modul
     panel._handle = _HandleStub()
     panel._selected_nodes = {"Tree"}
     tree = _make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)
-    tree.splat_data = lambda: SimpleNamespace(visible_count=lambda: 96)
+    tree.splat_data = lambda: SimpleNamespace(is_temporal=False, visible_count=lambda: 96)
     state.nodes = [tree]
 
     panel._rebuild_model_records(state.nodes)
@@ -619,7 +619,7 @@ def _linked(node_type, name, count, node_id, parent_id=-1, children=()):
     node = _make_node(node_type, name, count)
     node.id, node.parent_id, node.children = node_id, parent_id, list(children)
     degree = 1 if name == "A" else 3
-    node.splat_data = lambda n=node, d=degree: SimpleNamespace(max_sh_degree=d, visible_count=lambda: n.gaussian_count)
+    node.splat_data = lambda n=node, d=degree: SimpleNamespace(is_temporal=False, max_sh_degree=d, visible_count=lambda: n.gaussian_count)
     return node
 
 def _toggle(panel, name, checked, group_id=""):
@@ -911,3 +911,27 @@ def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
     panel._on_select_none(None)
     assert getters["export_error_text"]() == "export.select_at_least_one"
     assert not getters["hide_export_error"]()
+
+
+def test_temporal_ply_export_requires_valid_explicit_precision_settings(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    node.splat_data = lambda: SimpleNamespace(is_temporal=True, visible_count=lambda: 1)
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._rebuild_model_records(state.nodes)
+    calls = []
+    module.lf.export_scene = lambda *args, **kwargs: calls.append(kwargs)
+    module.lf.ui.is_temporal_splat_export_blocked = lambda _f, _n, _fps, opacity: opacity is None
+
+    assert not panel._can_export()
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._set_temporal_setting("motion_tolerance", "nan")
+    assert not panel._can_export()
+    panel._set_temporal_setting("motion_tolerance", "0.06")
+    assert panel._can_export()
+    panel._start_export("animated.ply", ["animated"])
+    assert calls[0]["motion_tolerance"] == 0.06
+    assert calls[0]["opacity_tolerance"] == 0.05
+    assert "output_fps" not in calls[0]

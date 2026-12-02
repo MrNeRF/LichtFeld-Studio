@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "Le fichier déposé n’a pas été chargé, car une opération sur le projet a commencé. Déposez-le à nouveau pour le charger."
   },
   "export_dialog": {
+    "motion_tolerance": "Limite d’erreur du mouvement (unités de scène)",
+    "output_fps": "Fréquence d’export (IPS)",
+    "opacity_tolerance": "Limite d’erreur d’opacité (0–1)",
     "folder_name": "Nom du dossier",
     "lod_levels": "Niveaux LOD",
     "lod_ratio": "Ratio LOD",

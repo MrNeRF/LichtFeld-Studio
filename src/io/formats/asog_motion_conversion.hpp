@@ -11,7 +11,7 @@
 #include <cmath>
 #include <numeric>
 
-namespace lfs::app {
+namespace lfs::io {
     namespace motion_fit {
         inline double dot(const auto& a, const auto& b) {
             return std::inner_product(a.begin(), a.end(), b.begin(), 0.0);
@@ -156,4 +156,4 @@ namespace lfs::app {
         }
         return with_linear_controls(row, linear);
     }
-} // namespace lfs::app
+} // namespace lfs::io

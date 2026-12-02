@@ -128,6 +128,14 @@ maximum and rejects an over-budget file before writing. The limit covers
 sampled positions and does not guarantee a continuous-time or rendered-image
 error bound.
 
+The graphical Export panel uses the same motion conversion. Select one animated
+splat and choose TRiGS, ASOG, or PLY. Leave the motion limit blank for the
+default behavior, or enter a positive limit in scene units to allow an
+approximation. For a single temporal PLY, the optional opacity limit accepts
+values from zero to one. For ASOG and TRiGS, enter output FPS when the asset
+has no recorded frame rate. Audio and unsupported clip schedules still block
+export when the destination cannot preserve them.
+
 The resulting file uses the standard TRiGS layout. Audio and unsupported clip
 boundaries still prevent that export. A single temporal PLY requires a
 schedule that its format can represent. For a full-span clip without fades

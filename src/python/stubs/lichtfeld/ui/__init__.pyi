@@ -3209,7 +3209,7 @@ def get_mcp_access_token() -> str:
 def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_logging: bool = False) -> bool:
     """Persist and immediately apply MCP HTTP server preferences"""
 
-def is_temporal_splat_export_blocked(format: int, names: Sequence[str]) -> bool:
+def is_temporal_splat_export_blocked(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> bool:
     """Check the native export policy for the selected splat nodes"""
 
 def get_vr_state() -> dict:

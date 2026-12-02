@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "Het neergezette bestand is niet geladen omdat een projectbewerking is gestart. Zet het opnieuw neer om het te laden."
   },
   "export_dialog": {
+    "motion_tolerance": "Grens voor bewegingsfout (scène-eenheden)",
+    "output_fps": "Uitvoerframesnelheid (FPS)",
+    "opacity_tolerance": "Grens voor dekkingsfout (0–1)",
     "folder_name": "Mapnaam",
     "lod_levels": "LOD-niveaus",
     "lod_ratio": "LOD-verhouding",

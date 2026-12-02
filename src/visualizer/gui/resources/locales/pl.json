@@ -1833,6 +1833,9 @@
     "cancelled_by_project_switch": "Upuszczony plik nie został wczytany, ponieważ rozpoczęto operację na projekcie. Upuść go ponownie, aby go wczytać."
   },
   "export_dialog": {
+    "motion_tolerance": "Limit błędu ruchu (jednostki sceny)",
+    "output_fps": "Liczba klatek eksportu na sekundę",
+    "opacity_tolerance": "Limit błędu krycia (0–1)",
     "folder_name": "Nazwa folderu",
     "lod_levels": "Poziomy LOD",
     "lod_ratio": "Współczynnik LOD",

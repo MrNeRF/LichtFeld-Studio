@@ -7,7 +7,6 @@
 #include "app/converter_overwrite.hpp"
 #include "app/headless_run_coordinator.hpp"
 #include "app/terminal_progress_bar.hpp"
-#include "asog_motion_conversion.hpp"
 #include "core/argument_parser.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
@@ -22,13 +21,13 @@
 #include "io/atomic_output.hpp"
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
-#include "io/formats/asog_motion.hpp"
 #include "io/formats/rad.hpp"
 #include "io/formats/ssog.hpp"
 #include "io/loader.hpp"
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
+#include "io/temporal_export.hpp"
 #include "rendering/mesh2splat.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include <algorithm>
@@ -41,166 +40,12 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <print>
-#include <tbb/blocked_range.h>
-#include <tbb/parallel_reduce.h>
 
 namespace lfs::app {
 
     using namespace lfs::core;
 
     namespace {
-        bool prepare_conversion_motion(SplatData& model, const param::ConvertParameters& params) {
-            const auto format = params.format;
-            const bool to_asog = format == param::OutputFormat::ASOG && params.motion_tolerance.has_value();
-            if (!model.has_temporal_motion() ||
-                (!to_asog && format != param::OutputFormat::TRIGSBIN && format != param::OutputFormat::PLY))
-                return true;
-            const auto& original = *model.temporal_rows;
-            const auto needs_conversion = [&](const auto& row) {
-                return row[2] == (to_asog ? 0.0 : axial_quartic_motion_tag);
-            };
-            const auto& timeline = model.playback_timeline;
-            const bool flatten_cutoff = format == param::OutputFormat::PLY && timeline &&
-                                        params.opacity_tolerance && !timeline->audio &&
-                                        timeline->opacity_cutoff <= *params.opacity_tolerance &&
-                                        std::ranges::all_of(timeline->groups, [&](const auto& group) {
-                                            if (group.clip < 0)
-                                                return true;
-                                            const auto& clip = timeline->clips.at(group.clip);
-                                            return clip.active_start <= 0 && clip.active_end >= timeline->frames &&
-                                                   !clip.fade_in && !clip.fade_out;
-                                        });
-            // These are wire-format constraints. The normal writers own the
-            // errors and still enforce them for GUI and scripting callers.
-            if (timeline && ((format == param::OutputFormat::PLY && timeline->requires_clip_playback() && !flatten_cutoff) ||
-                             (format == param::OutputFormat::TRIGSBIN &&
-                              (timeline->audio || timeline->requires_extended_clip_boundaries()))))
-                return true;
-            const auto omit_cutoff = [&] {
-                if (!flatten_cutoff)
-                    return;
-                std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", timeline->opacity_cutoff);
-                model.playback_timeline.reset();
-            };
-            if (!std::ranges::any_of(original, needs_conversion)) {
-                omit_cutoff();
-                return true;
-            }
-            const double budget = params.motion_tolerance.value_or(1e-6);
-            const auto bounds = *model.temporal_time_range;
-            const auto means = model.means_raw().cpu().contiguous();
-            const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
-            const auto* positions = means.ptr<float>();
-            const auto* mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
-            const double cutoff = timeline && !flatten_cutoff ? timeline->opacity_cutoff : 0;
-            const double radius_factor = cutoff > 0 ? std::sqrt(-2 * std::log(cutoff)) : INFINITY;
-            auto converted = std::make_shared<std::vector<TemporalSplatRow>>(original);
-            size_t prepared = 0;
-            double maximum_error = 0;
-            const auto convert_group = [&](size_t count, double first, double last, double time_origin) {
-                struct Check {
-                    size_t bad = SIZE_MAX;
-                    double error = 0;
-                    double maximum = 0;
-                };
-                const auto check = tbb::parallel_reduce(
-                    tbb::blocked_range<size_t>(prepared, prepared + count, 512), Check{},
-                    [&](const tbb::blocked_range<size_t>& indices, Check result) {
-                        for (size_t row_index = indices.begin(); row_index != indices.end(); ++row_index) {
-                            if (!needs_conversion(original[row_index]) || (mask && mask[row_index]))
-                                continue;
-                            const auto& row = original[row_index];
-                            const auto from = training::decode_temporal_motion_row(row);
-                            const auto duration = std::exp(row[1]);
-                            const auto radius = radius_factor * std::max(1e-6, duration);
-                            const double begin = std::max(first, row[0] - radius);
-                            const double end_time = std::min(last, row[0] + radius);
-                            const auto* xyz = positions + 3 * row_index;
-                            const glm::dvec3 position(xyz[0], xyz[1], xyz[2]);
-                            const glm::dquat identity(1, 0, 0, 0);
-                            const auto measure = [&](TemporalSplatRow wire) -> double {
-                                if (!to_asog) {
-                                    wire[0] -= time_origin;
-                                    for (auto& coefficient : wire)
-                                        coefficient = static_cast<float>(coefficient);
-                                    wire[0] += time_origin;
-                                }
-                                if (!valid_playback_motion_row(wire, to_asog))
-                                    return INFINITY;
-                                const auto to = training::decode_temporal_motion_row(wire);
-                                double maximum = 0;
-                                if (begin <= end_time) {
-                                    constexpr size_t intervals = 128;
-                                    for (size_t sample = 0; sample <= intervals; ++sample) {
-                                        const double time = std::lerp(begin, end_time, static_cast<double>(sample) / intervals);
-                                        const auto a = training::evaluate_temporal_motion(position, identity, from, time);
-                                        const auto b = training::evaluate_temporal_motion(position, identity, to, time);
-                                        const double error = glm::length(a.mean - b.mean);
-                                        if (!std::isfinite(error))
-                                            return INFINITY;
-                                        maximum = std::max(maximum, error);
-                                    }
-                                }
-                                return maximum;
-                            };
-                            auto fitted = to_asog ? lfs::io::asog::project_axial_motion(row) : fit_axial_motion(row);
-                            auto error = measure(fitted);
-                            if (!to_asog && params.motion_tolerance && error > 1e-6 && begin < end_time) {
-                                auto sampled = fit_sampled_axial_motion(row, begin, end_time);
-                                const double sampled_error = measure(sampled);
-                                if (sampled_error < error) {
-                                    fitted = std::move(sampled);
-                                    error = sampled_error;
-                                }
-                            }
-                            if (error > budget) {
-                                result.bad = row_index;
-                                result.error = error;
-                                return result;
-                            }
-                            result.maximum = std::max(result.maximum, error);
-                            (*converted)[row_index] = fitted;
-                        }
-                        return result;
-                    },
-                    [](Check a, Check b) {
-                        auto first_failure = a.bad < b.bad ? a : b;
-                        first_failure.maximum = std::max(a.maximum, b.maximum);
-                        return first_failure;
-                    });
-                if (check.bad != SIZE_MAX) {
-                    std::println(stderr, "  Error: Gaussian {} has sampled position error {:.6g}, above the {:.6g} scene-unit limit",
-                                 check.bad, check.error, budget);
-                    return false;
-                }
-                prepared += count;
-                maximum_error = std::max(maximum_error, check.maximum);
-                return true;
-            };
-            if (timeline) {
-                for (const auto& group : timeline->groups) {
-                    if (group.clip < 0) {
-                        if (!convert_group(group.rows, bounds.first_seconds, bounds.last_seconds, bounds.first_seconds))
-                            return false;
-                    } else {
-                        const auto& clip = timeline->clips.at(group.clip);
-                        if (!convert_group(group.rows, std::max(bounds.first_seconds, clip.active_start / timeline->fps),
-                                           std::min(bounds.last_seconds, clip.active_end / timeline->fps),
-                                           format == param::OutputFormat::TRIGSBIN ? bounds.first_seconds + clip.local_origin / timeline->fps : 0))
-                            return false;
-                    }
-                }
-            } else if (!convert_group(model.size(), bounds.first_seconds, bounds.last_seconds,
-                                      format == param::OutputFormat::TRIGSBIN ? bounds.first_seconds : 0)) {
-                return false;
-            }
-            model.temporal_rows = std::move(converted);
-            omit_cutoff();
-            std::println("  Maximum sampled motion error{}: {:.6g} scene units (limit {:.6g})",
-                         to_asog ? " before ASOG compression" : "", maximum_error, budget);
-            return true;
-        }
-
         constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".asog", ".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
         constexpr const char* MESH_EXTENSIONS[] = {".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".mesh", ".ply"};
 
@@ -706,8 +551,22 @@ namespace lfs::app {
             if (params.sequence_fps)
                 return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
 
-            if (!prepare_conversion_motion(*splat, params))
+            const auto format = params.format == param::OutputFormat::ASOG       ? core::ExportFormat::ASOG
+                                : params.format == param::OutputFormat::TRIGSBIN ? core::ExportFormat::TRIGSBIN
+                                : params.format == param::OutputFormat::PLY      ? core::ExportFormat::PLY
+                                                                                 : core::ExportFormat::COUNT;
+            const auto prepared = io::prepare_temporal_export(*splat, format,
+                                                              {.fps = params.output_fps, .motion_tolerance = params.motion_tolerance, .opacity_tolerance = params.opacity_tolerance});
+            if (!prepared) {
+                std::println(stderr, "  Error: {}", prepared.error().message);
                 return false;
+            }
+            if (prepared->opacity_error)
+                std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", *prepared->opacity_error);
+            if (prepared->motion_error)
+                std::println("  Maximum sampled motion error{}: {:.6g} scene units (limit {:.6g})",
+                             format == core::ExportFormat::ASOG ? " before ASOG compression" : "",
+                             *prepared->motion_error, params.motion_tolerance.value_or(1e-6));
 
             ConvertProgressBar bar;
             const auto result = saveSplat(

@@ -110,6 +110,12 @@ namespace lfs::app {
             return "rad";
         case core::ExportFormat::COLMAP:
             return "colmap";
+        case core::ExportFormat::TRIGSBIN:
+            return "trigsbin";
+        case core::ExportFormat::ASOG:
+            return "asog";
+        case core::ExportFormat::GLB:
+            return "glb";
         case core::ExportFormat::GALLERY_SCENE:
         case core::ExportFormat::GALLERY_SOG:
         case core::ExportFormat::GALLERY_SSOG:
