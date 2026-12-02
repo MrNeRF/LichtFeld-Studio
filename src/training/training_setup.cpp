@@ -89,24 +89,58 @@ namespace lfs::training {
                 return;
             }
 
-            std::vector<int> all_indices(static_cast<std::size_t>(source_count));
-            std::iota(all_indices.begin(), all_indices.end(), 0);
+            const std::size_t n = static_cast<std::size_t>(source_count);
+            const std::size_t k = static_cast<std::size_t>(target_count);
+            std::vector<int> selected_indices;
+            selected_indices.reserve(k);
             std::mt19937 rng(seed);
-            std::shuffle(all_indices.begin(), all_indices.end(), rng);
-            std::vector<int> selected_indices(
-                all_indices.begin(),
-                all_indices.begin() + target_count);
+            if (k * 4 < n) {
+                // O(K) sparse partial Fisher-Yates avoids allocating O(N) index arrays on 50M+ clouds.
+                std::unordered_map<std::size_t, std::size_t> swapped;
+                swapped.reserve(k * 2);
+                for (std::size_t i = 0; i < k; ++i) {
+                    std::uniform_int_distribution<std::size_t> dist(i, n - 1);
+                    const std::size_t j = dist(rng);
+                    const auto it_j = swapped.find(j);
+                    const std::size_t val_j = it_j != swapped.end() ? it_j->second : j;
+                    const auto it_i = swapped.find(i);
+                    const std::size_t val_i = it_i != swapped.end() ? it_i->second : i;
+                    swapped[j] = val_i;
+                    selected_indices.push_back(static_cast<int>(val_j));
+                }
+            } else {
+                std::vector<int> all_indices(n);
+                std::iota(all_indices.begin(), all_indices.end(), 0);
+                for (std::size_t i = 0; i < k; ++i) {
+                    std::uniform_int_distribution<std::size_t> dist(i, n - 1);
+                    std::swap(all_indices[i], all_indices[dist(rng)]);
+                }
+                selected_indices.assign(all_indices.begin(), all_indices.begin() + static_cast<std::ptrdiff_t>(k));
+            }
+
+            lfs::core::Tensor indices_cpu;
+            lfs::core::Tensor indices_cuda;
+            const auto indices_for = [&](const lfs::core::Device device) -> const lfs::core::Tensor& {
+                if (device == lfs::core::Device::CUDA) {
+                    if (!indices_cuda.is_valid()) {
+                        indices_cuda = lfs::core::Tensor::from_vector(
+                            selected_indices, lfs::core::TensorShape({k}), lfs::core::Device::CUDA);
+                    }
+                    return indices_cuda;
+                }
+                if (!indices_cpu.is_valid()) {
+                    indices_cpu = lfs::core::Tensor::from_vector(
+                        selected_indices, lfs::core::TensorShape({k}), lfs::core::Device::CPU);
+                }
+                return indices_cpu;
+            };
 
             auto select_rows = [&](lfs::core::Tensor& tensor) {
                 if (!tensor.is_valid() || tensor.numel() == 0 || tensor.ndim() == 0 ||
                     static_cast<int64_t>(tensor.size(0)) != source_count) {
                     return;
                 }
-                auto indices = lfs::core::Tensor::from_vector(
-                    selected_indices,
-                    lfs::core::TensorShape({static_cast<std::size_t>(target_count)}),
-                    tensor.device());
-                tensor = tensor.index_select(0, indices).contiguous();
+                tensor = tensor.index_select(0, indices_for(tensor.device())).contiguous();
             };
 
             select_rows(point_cloud.means);
@@ -1306,10 +1340,6 @@ namespace lfs::training {
             // An enabled crop box previews the region and supplies ROI weights.
             // Only an explicit Apply removes seed points before training.
             point_cloud_to_use = *point_cloud;
-            if (max_cap > 0) {
-                point_cloud_to_use.means = point_cloud_to_use.means.cpu();
-                point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
-            }
         } else {
             LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
                      params.optimization.init_num_pts, params.optimization.init_extent);
@@ -1328,14 +1358,17 @@ namespace lfs::training {
         if (!scene_center.is_valid() || scene_center.numel() == 0) {
             LOG_WARN("No scene center from loader, computing from point cloud");
             if (point_cloud_to_use.size() > 0) {
-                auto means_cpu = point_cloud_to_use.means.cpu();
-                auto mean = means_cpu.mean({0});
-                scene_center = max_cap > 0 ? mean : mean.cuda();
+                auto mean = point_cloud_to_use.means.mean({0});
+                scene_center = max_cap > 0
+                                   ? (mean.device() == lfs::core::Device::CPU ? mean : mean.cpu())
+                                   : (mean.device() == lfs::core::Device::CUDA ? mean : mean.cuda());
             } else {
                 scene_center = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
             }
         } else {
-            scene_center = max_cap > 0 ? scene_center.cpu() : scene_center.cuda();
+            scene_center = max_cap > 0
+                               ? (scene_center.device() == lfs::core::Device::CPU ? scene_center : scene_center.cpu())
+                               : (scene_center.device() == lfs::core::Device::CUDA ? scene_center : scene_center.cuda());
         }
 
         auto splat_result = lfs::core::init_model_from_pointcloud(

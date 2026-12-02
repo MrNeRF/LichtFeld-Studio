@@ -1,0 +1,289 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct ChunkMeta {
+    float min_x;
+    float min_y;
+    float min_z;
+    uint count;
+    float max_x;
+    float max_y;
+    float max_z;
+    int node_id;
+};
+
+struct DrawIndirectCommand {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) readonly buffer ChunkMetas {
+    ChunkMeta chunks[];
+};
+
+layout(set = 0, binding = 1) readonly buffer ModelTransforms {
+    mat4 model_transforms[];
+};
+
+layout(set = 0, binding = 2) readonly buffer Visibility {
+    uint visibility_mask[];
+};
+
+layout(set = 0, binding = 3) writeonly buffer FastDraws {
+    DrawIndirectCommand fast_draws[];
+};
+
+layout(set = 0, binding = 4) writeonly buffer DiskDraws {
+    DrawIndirectCommand disk_draws[];
+};
+
+layout(set = 0, binding = 5) buffer DrawCounts {
+    uint draw_counts[]; // [0] = fast count, [1] = disk count
+};
+
+layout(push_constant) uniform CullPushConstants {
+    mat4 view_proj;
+    mat4 view;
+    mat4 crop_to_local;
+    vec4 crop_min;          // xyz = min (polygon: x = half_depth)
+    vec4 crop_max;          // xyz = max
+    vec4 voxel_focal_ortho; // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels_per_world, w = unused
+    ivec4 counts;           // x = n_transforms, y = n_visibility, z = flags, w = chunk_count
+} pc;
+
+const int FLAG_HAS_CROP        = 1 << 0;
+const int FLAG_CROP_INVERSE    = 1 << 1;
+const int FLAG_CROP_DESATURATE = 1 << 2;
+const int FLAG_ORTHOGRAPHIC    = 1 << 3;
+const int FLAG_HAS_SELECTION   = 1 << 5;
+const int FLAG_HAS_PREVIEW     = 1 << 6;
+const int FLAG_CROP_ELLIPSOID  = 1 << 10;
+const int FLAG_EQUIRECTANGULAR = 1 << 11;
+const int FLAG_CROP_POLYGON    = 1 << 12;
+const int FLAG_DISABLE_LOD     = 1 << 14;
+const int FLAG_COMPACT_INDIRECT = 1 << 15;
+
+const uint CHUNK_SIZE = 4096u;
+
+void emitEmpty(uint chunk_idx) {
+    if ((pc.counts.z & FLAG_COMPACT_INDIRECT) == 0) {
+        DrawIndirectCommand empty_cmd;
+        empty_cmd.vertexCount = 0u;
+        empty_cmd.instanceCount = 0u;
+        empty_cmd.firstVertex = 0u;
+        empty_cmd.firstInstance = 0u;
+        fast_draws[chunk_idx] = empty_cmd;
+        disk_draws[chunk_idx] = empty_cmd;
+    }
+}
+
+void main() {
+    uint chunk_idx = gl_GlobalInvocationID.x;
+    uint chunk_count = uint(pc.counts.w);
+    if (chunk_idx >= chunk_count) {
+        return;
+    }
+
+    ChunkMeta chunk = chunks[chunk_idx];
+    if (chunk.count == 0u) {
+        emitEmpty(chunk_idx);
+        return;
+    }
+
+    int flags = pc.counts.z;
+    int n_transforms = pc.counts.x;
+    int n_visibility = pc.counts.y;
+    bool compact = (flags & FLAG_COMPACT_INDIRECT) != 0;
+
+    // Mixed-node boundary chunk (node_id < 0): skip single-transform culling, draw full chunk safely.
+    if (chunk.node_id < 0) {
+        DrawIndirectCommand cmd;
+        cmd.vertexCount = chunk.count;
+        cmd.instanceCount = 1u;
+        cmd.firstVertex = chunk_idx * CHUNK_SIZE;
+        cmd.firstInstance = 0u;
+        if (compact) {
+            uint slot = atomicAdd(draw_counts[1], 1u);
+            disk_draws[slot] = cmd;
+        } else {
+            DrawIndirectCommand empty_cmd;
+            empty_cmd.vertexCount = 0u;
+            empty_cmd.instanceCount = 0u;
+            empty_cmd.firstVertex = 0u;
+            empty_cmd.firstInstance = 0u;
+            fast_draws[chunk_idx] = empty_cmd;
+            disk_draws[chunk_idx] = cmd;
+        }
+        return;
+    }
+
+    int t_idx = 0;
+    if (n_transforms > 0) {
+        t_idx = clamp(chunk.node_id, 0, n_transforms - 1);
+        if (n_visibility > 0 && t_idx < n_visibility && visibility_mask[t_idx] == 0u) {
+            emitEmpty(chunk_idx);
+            return;
+        }
+    }
+
+    vec3 bmin = vec3(chunk.min_x, chunk.min_y, chunk.min_z);
+    vec3 bmax = vec3(chunk.max_x, chunk.max_y, chunk.max_z);
+    vec3 local_center = 0.5 * (bmin + bmax);
+    vec3 local_half = 0.5 * (bmax - bmin);
+
+    vec3 w_center = local_center;
+    vec3 w_half = local_half;
+    if (n_transforms > 0) {
+        mat4 M = model_transforms[t_idx];
+        w_center = (M * vec4(local_center, 1.0)).xyz;
+        w_half = abs(M[0].xyz) * local_half.x +
+                 abs(M[1].xyz) * local_half.y +
+                 abs(M[2].xyz) * local_half.z;
+    }
+
+    // Conservative crop-volume culling (only when non-inverted and non-desaturated).
+    if ((flags & FLAG_HAS_CROP) != 0 &&
+        (flags & FLAG_CROP_INVERSE) == 0 &&
+        (flags & FLAG_CROP_DESATURATE) == 0) {
+        mat4 C = pc.crop_to_local;
+        vec3 c_center = (C * vec4(w_center, 1.0)).xyz;
+        vec3 c_half = abs(C[0].xyz) * w_half.x +
+                      abs(C[1].xyz) * w_half.y +
+                      abs(C[2].xyz) * w_half.z;
+        if ((flags & FLAG_CROP_ELLIPSOID) != 0) {
+            vec3 radii = max(abs(pc.crop_min.xyz), vec3(1e-8));
+            if (any(lessThan(c_center + c_half, -radii)) ||
+                any(greaterThan(c_center - c_half, radii))) {
+                emitEmpty(chunk_idx);
+                return;
+            }
+        } else if ((flags & FLAG_CROP_POLYGON) != 0) {
+            float half_depth = pc.crop_min.x;
+            if (c_center.z + c_half.z < -half_depth || c_center.z - c_half.z > half_depth) {
+                emitEmpty(chunk_idx);
+                return;
+            }
+        } else {
+            if (any(lessThan(c_center + c_half, pc.crop_min.xyz)) ||
+                any(greaterThan(c_center - c_half, pc.crop_max.xyz))) {
+                emitEmpty(chunk_idx);
+                return;
+            }
+        }
+    }
+
+    bool equirect = (flags & FLAG_EQUIRECTANGULAR) != 0;
+    bool ortho = (flags & FLAG_ORTHOGRAPHIC) != 0;
+
+    // Exact conservative 6-plane Vulkan clip-space frustum test on the 8 world AABB corners.
+    if (!equirect) {
+        uint out_mask = 0x3Fu;
+        for (int i = 0; i < 8; ++i) {
+            vec3 corner = w_center + vec3(
+                (i & 1) != 0 ? w_half.x : -w_half.x,
+                (i & 2) != 0 ? w_half.y : -w_half.y,
+                (i & 4) != 0 ? w_half.z : -w_half.z);
+            vec4 clip = pc.view_proj * vec4(corner, 1.0);
+            float wx = clip.w * 1.15;
+            uint cm = 0u;
+            if (clip.x < -wx) cm |= 1u;
+            if (clip.x >  wx) cm |= 2u;
+            if (clip.y < -wx) cm |= 4u;
+            if (clip.y >  wx) cm |= 8u;
+            if (clip.z < 0.0) cm |= 16u;
+            if (clip.z > clip.w) cm |= 32u;
+            out_mask &= cm;
+            if (out_mask == 0u) {
+                break;
+            }
+        }
+        if (out_mask != 0u) {
+            emitEmpty(chunk_idx);
+            return;
+        }
+    }
+
+    vec3 view_center = (pc.view * vec4(w_center, 1.0)).xyz;
+    float R = length(w_half);
+    float view_depth = equirect ? length(view_center) : -view_center.z;
+    float d_near = max(view_depth - R, 1e-3);
+    float d_mid = max(view_depth, max(R * 0.5, 1e-3));
+
+    float voxel = max(pc.voxel_focal_ortho.x, 1e-5);
+    float focal_y = max(pc.voxel_focal_ortho.y, 1.0);
+    float pixels_per_world = max(pc.voxel_focal_ortho.z, 1e-5);
+
+    float max_diam_px;
+    float avg_diam_px;
+    float px_radius;
+    if (ortho && !equirect) {
+        max_diam_px = clamp(max(2.0, voxel * pixels_per_world), 2.0, 64.0);
+        avg_diam_px = max_diam_px;
+        px_radius = R * pixels_per_world;
+    } else {
+        max_diam_px = clamp(max(2.0, 2.0 * voxel * focal_y / d_near), 2.0, 64.0);
+        avg_diam_px = clamp(max(2.0, 2.0 * voxel * focal_y / d_mid), 2.0, 64.0);
+        px_radius = R * focal_y / d_mid;
+    }
+
+    // Continuous screen-space density LOD using bit-reversed intra-chunk progressive order.
+    // Partial tail chunks (< CHUNK_SIZE) are not bit-reversed and always draw in full.
+    uint draw_count = chunk.count;
+    bool lod_allowed = (chunk.count == CHUNK_SIZE) &&
+                       ((flags & (FLAG_DISABLE_LOD | FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) == 0);
+    if (lod_allowed && R > 1e-6) {
+        float vc_len = length(view_center);
+        vec3 v_dir = (ortho || vc_len < 1e-4) ? vec3(0.0, 0.0, -1.0) : (view_center / vc_len);
+        float cos_x = abs(dot(pc.view[0].xyz, v_dir));
+        float cos_y = abs(dot(pc.view[1].xyz, v_dir));
+        float cos_z = abs(dot(pc.view[2].xyz, v_dir));
+        float proj_world_area = 4.0 * (
+            w_half.y * w_half.z * cos_x +
+            w_half.x * w_half.z * cos_y +
+            w_half.x * w_half.y * cos_z);
+        float world_to_px = (ortho && !equirect) ? pixels_per_world : (focal_y / d_mid);
+        float surface_px = max(proj_world_area * world_to_px * world_to_px, 2.0 * px_radius);
+        float pt_cover = max(1.0, 0.35 * avg_diam_px * avg_diam_px);
+        float desired = (surface_px * 3.0) / pt_cover;
+        uint min_pts = min(chunk.count, 32u);
+        draw_count = uint(clamp(ceil(desired), float(min_pts), float(chunk.count)));
+    }
+
+    bool use_fast = (max_diam_px <= 2.05) && ((flags & (FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) == 0);
+
+    DrawIndirectCommand cmd;
+    cmd.vertexCount = draw_count;
+    cmd.instanceCount = 1u;
+    cmd.firstVertex = chunk_idx * CHUNK_SIZE;
+    cmd.firstInstance = 0u;
+
+    if (compact) {
+        if (use_fast) {
+            uint slot = atomicAdd(draw_counts[0], 1u);
+            fast_draws[slot] = cmd;
+        } else {
+            uint slot = atomicAdd(draw_counts[1], 1u);
+            disk_draws[slot] = cmd;
+        }
+    } else {
+        DrawIndirectCommand empty_cmd;
+        empty_cmd.vertexCount = 0u;
+        empty_cmd.instanceCount = 0u;
+        empty_cmd.firstVertex = 0u;
+        empty_cmd.firstInstance = 0u;
+        if (use_fast) {
+            fast_draws[chunk_idx] = cmd;
+            disk_draws[chunk_idx] = empty_cmd;
+        } else {
+            fast_draws[chunk_idx] = empty_cmd;
+            disk_draws[chunk_idx] = cmd;
+        }
+    }
+}

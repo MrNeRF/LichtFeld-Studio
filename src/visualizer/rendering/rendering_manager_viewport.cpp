@@ -1234,20 +1234,30 @@ namespace lfs::vis {
                 }
                 PointCloudVulkanRenderer::RenderRequest vk_req{};
                 fillPointCloudVulkanRequest(vk_req, pc_request, preview_settings);
+                const std::uint64_t pc_revision =
+                    use_multi_pc ? render_state.point_cloud_revision : cloud->render_cache_revision;
                 vk_req.positions = &cloud->means;
                 vk_req.colors = &cloud->colors;
+                vk_req.positions_revision = pc_revision;
+                vk_req.colors_revision = pc_revision;
                 vk_req.transparent_background = transparent;
                 vk_req.equirectangular = false;
+                vk_req.disable_lod = true;
                 if (transparent) {
                     vk_req.background_color = glm::vec3(0.0f);
                 }
 
-                PointCloudVulkanRenderer renderer;
-                if (auto rendered_points = renderer.render(*last_vulkan_context_, vk_req); !rendered_points) {
+                if (!point_cloud_vulkan_renderer_) {
+                    point_cloud_vulkan_renderer_ = std::make_unique<PointCloudVulkanRenderer>();
+                }
+                constexpr auto kExportSlot = PointCloudVulkanRenderer::OutputSlot::SplitRight;
+                if (auto rendered_points = point_cloud_vulkan_renderer_->render(
+                        *last_vulkan_context_, vk_req, kExportSlot);
+                    !rendered_points) {
                     return {.image = {}, .present = false, .error = rendered_points.error()};
                 }
-                auto readback = renderer.readOutputImage(
-                    *last_vulkan_context_, PointCloudVulkanRenderer::OutputSlot::Main, true);
+                auto readback = point_cloud_vulkan_renderer_->readOutputImage(
+                    *last_vulkan_context_, kExportSlot, true);
                 if (!readback || !*readback || !(*readback)->is_valid()) {
                     return {.image = {},
                             .present = false,

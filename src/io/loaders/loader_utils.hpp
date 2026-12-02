@@ -149,28 +149,49 @@ namespace lfs::io {
         lfs::core::Tensor center;
 
         auto build_pts = [&]() {
-            auto positions = point_cloud->means.cpu().contiguous();
-            const int64_t N = static_cast<int64_t>(positions.shape()[0]);
-            auto pos_acc = positions.accessor<float, 2>();
+            const auto& src_means = point_cloud->means;
+            const int64_t N = static_cast<int64_t>(src_means.shape()[0]);
             constexpr int64_t MAX_SAMPLES = 50000;
             std::vector<glm::dvec3> pts;
             if (N <= MAX_SAMPLES) {
+                const auto positions =
+                    (src_means.device() == lfs::core::Device::CPU ? src_means : src_means.cpu()).contiguous();
+                const float* const p = positions.ptr<float>();
                 pts.resize(static_cast<size_t>(N));
-                for (int64_t i = 0; i < N; ++i)
+                for (int64_t i = 0; i < N; ++i) {
                     pts[static_cast<size_t>(i)] = {
-                        static_cast<double>(pos_acc(i, 0)),
-                        static_cast<double>(pos_acc(i, 1)),
-                        static_cast<double>(pos_acc(i, 2))};
+                        static_cast<double>(p[static_cast<size_t>(i) * 3 + 0]),
+                        static_cast<double>(p[static_cast<size_t>(i) * 3 + 1]),
+                        static_cast<double>(p[static_cast<size_t>(i) * 3 + 2])};
+                }
             } else {
-                pts.resize(MAX_SAMPLES);
+                std::vector<int> sample_indices(MAX_SAMPLES);
                 std::mt19937 rng(33550336);
                 std::uniform_int_distribution<int64_t> dist(0, N - 1);
-                for (int64_t i = 0; i < MAX_SAMPLES; ++i) {
-                    int64_t idx = dist(rng);
-                    pts[static_cast<size_t>(i)] = {
-                        static_cast<double>(pos_acc(idx, 0)),
-                        static_cast<double>(pos_acc(idx, 1)),
-                        static_cast<double>(pos_acc(idx, 2))};
+                for (int64_t i = 0; i < MAX_SAMPLES; ++i)
+                    sample_indices[static_cast<size_t>(i)] = static_cast<int>(dist(rng));
+
+                pts.resize(MAX_SAMPLES);
+                if (src_means.device() == lfs::core::Device::CPU && src_means.is_contiguous()) {
+                    const float* const p = src_means.ptr<float>();
+                    for (int64_t i = 0; i < MAX_SAMPLES; ++i) {
+                        const size_t idx = static_cast<size_t>(sample_indices[static_cast<size_t>(i)]);
+                        pts[static_cast<size_t>(i)] = {
+                            static_cast<double>(p[idx * 3 + 0]),
+                            static_cast<double>(p[idx * 3 + 1]),
+                            static_cast<double>(p[idx * 3 + 2])};
+                    }
+                } else {
+                    const auto idx_t = lfs::core::Tensor::from_vector(
+                        sample_indices, {static_cast<size_t>(MAX_SAMPLES)}, src_means.device());
+                    const auto sampled = src_means.index_select(0, idx_t).cpu().contiguous();
+                    const float* const p = sampled.ptr<float>();
+                    for (int64_t i = 0; i < MAX_SAMPLES; ++i) {
+                        pts[static_cast<size_t>(i)] = {
+                            static_cast<double>(p[static_cast<size_t>(i) * 3 + 0]),
+                            static_cast<double>(p[static_cast<size_t>(i) * 3 + 1]),
+                            static_cast<double>(p[static_cast<size_t>(i) * 3 + 2])};
+                    }
                 }
             }
             return pts;
@@ -229,8 +250,10 @@ namespace lfs::io {
 
         if (center.is_valid()) {
             if (point_cloud && point_cloud->size() > 0 && point_cloud->means.is_valid()) {
-                auto center_dev = center.to(point_cloud->means.device());
-                point_cloud->means = point_cloud->means - center_dev;
+                auto center_dev = center.device() == point_cloud->means.device()
+                                      ? center
+                                      : center.to(point_cloud->means.device());
+                point_cloud->means.sub_(center_dev);
             }
 
             auto neg_center = center.neg();

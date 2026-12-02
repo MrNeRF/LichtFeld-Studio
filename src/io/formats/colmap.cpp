@@ -30,6 +30,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -51,6 +52,8 @@
 #elif defined(__unix__) || defined(__APPLE__)
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 
 #ifdef __linux__
@@ -1629,7 +1632,9 @@ namespace lfs::io {
             parsed[i].track.resize(static_cast<size_t>(records[i].track_length));
         }
         std::vector<uint8_t> valid(N, 0);
-        std::vector<SkipTally> local_tallies(tally ? N : 0);
+        std::vector<std::string> invalid_samples;
+        size_t invalid_count = 0;
+        std::mutex tally_mutex;
         std::atomic<bool> cancelled = false;
         {
             tbb::parallel_for(size_t{0}, static_cast<size_t>(N), [&](const size_t i) {
@@ -1659,21 +1664,28 @@ namespace lfs::io {
                 }
                 valid[i] = point_valid ? 1 : 0;
                 if (!point_valid && tally) {
-                    local_tallies[i].record(std::format("point_id={}", point.point3D_id));
+                    std::lock_guard lock(tally_mutex);
+                    ++invalid_count;
+                    if (invalid_samples.size() < 16) {
+                        invalid_samples.push_back(std::format("point_id={}", point.point3D_id));
+                    }
                 }
             });
         }
         if (cancelled.load(std::memory_order_relaxed)) {
             throw_if_load_cancel_requested(options, "COLMAP point cloud load cancelled");
         }
+        if (tally && invalid_count > 0) {
+            for (size_t k = 0; k < invalid_count; ++k) {
+                tally->record(k < invalid_samples.size() ? invalid_samples[k] : std::string{});
+            }
+        }
 
         std::vector<Point3DData> points;
         points.reserve(N);
         std::unordered_set<uint64_t> point_ids;
+        point_ids.reserve(N);
         for (size_t i = 0; i < parsed.size(); ++i) {
-            if (tally) {
-                tally->merge(local_tallies[i]);
-            }
             auto& point = parsed[i];
             if (!valid[i]) {
                 continue;
@@ -1694,6 +1706,238 @@ namespace lfs::io {
         }
         return points;
     }
+
+    namespace {
+        struct ColmapMappedFile {
+            const char* data = nullptr;
+            size_t size = 0;
+
+#ifdef _WIN32
+            HANDLE file_handle = INVALID_HANDLE_VALUE;
+            HANDLE mapping_handle = INVALID_HANDLE_VALUE;
+
+            ~ColmapMappedFile() {
+                if (data)
+                    UnmapViewOfFile(data);
+                if (mapping_handle != INVALID_HANDLE_VALUE)
+                    CloseHandle(mapping_handle);
+                if (file_handle != INVALID_HANDLE_VALUE)
+                    CloseHandle(file_handle);
+            }
+
+            bool map(const std::filesystem::path& filepath) {
+                file_handle = CreateFileW(lfs::core::native_fs::native_path(filepath).c_str(), GENERIC_READ,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (file_handle == INVALID_HANDLE_VALUE)
+                    return false;
+                LARGE_INTEGER li{};
+                if (!GetFileSizeEx(file_handle, &li) || li.QuadPart <= 0)
+                    return false;
+                size = static_cast<size_t>(li.QuadPart);
+                mapping_handle = CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (!mapping_handle)
+                    return false;
+                void* view = MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, 0);
+                if (!view)
+                    return false;
+                data = static_cast<const char*>(view);
+                return true;
+            }
+#else
+            int fd = -1;
+
+            ~ColmapMappedFile() {
+                if (data && data != MAP_FAILED)
+                    munmap(const_cast<char*>(data), size);
+                if (fd >= 0)
+                    close(fd);
+            }
+
+            bool map(const std::filesystem::path& filepath) {
+                fd = open(filepath.c_str(), O_RDONLY);
+                if (fd < 0)
+                    return false;
+                struct stat st {};
+                if (fstat(fd, &st) < 0 || st.st_size <= 0)
+                    return false;
+                size = static_cast<size_t>(st.st_size);
+                void* view = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (view == MAP_FAILED)
+                    return false;
+                data = static_cast<const char*>(view);
+                if (size >= (16ull << 20)) {
+                    madvise(view, size, MADV_SEQUENTIAL);
+                    madvise(view, size, MADV_WILLNEED);
+                }
+                return true;
+            }
+#endif
+        };
+
+        // Direct single-pass memory-mapped reader for points3D.bin -> PointCloud when
+        // per-point track records are not requested. Avoids PointRecordSpan, Point3DData,
+        // per-point track vector allocations, and hash table overhead for sorted IDs.
+        PointCloud read_point3D_binary_direct(const std::filesystem::path& file_path,
+                                              const LoadOptions& options = {},
+                                              SkipTally* tally = nullptr) {
+            LOG_TIMER_TRACE("Read points3D.bin direct");
+            ColmapMappedFile mapped;
+            std::unique_ptr<BinaryBuffer> fallback_buf;
+            const char* cur = nullptr;
+            const char* end = nullptr;
+            if (mapped.map(file_path)) {
+                cur = mapped.data;
+                end = cur + mapped.size;
+            } else {
+                fallback_buf = read_binary(file_path);
+                cur = fallback_buf->data();
+                end = cur + fallback_buf->size();
+            }
+
+            const uint64_t N = read_u64(cur, end, "points3D.bin point count");
+            constexpr size_t MIN_POINT3D_RECORD_BYTES =
+                sizeof(uint64_t) + 3 * sizeof(double) + 3 + sizeof(double) + sizeof(uint64_t);
+            if (N > static_cast<uint64_t>(end - cur) / MIN_POINT3D_RECORD_BYTES) {
+                throw_colmap_error(
+                    lfs::ErrorCode::DataLoss,
+                    std::format("points3D.bin point count must fit the remaining payload "
+                                "(point_count={}, remaining_bytes={}, minimum_record_bytes={}, path='{}')",
+                                N, static_cast<size_t>(end - cur), MIN_POINT3D_RECORD_BYTES,
+                                lfs::core::path_to_utf8(file_path)),
+                    lfs::SmallFields{}
+                        .add("point_count", N)
+                        .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
+            }
+            if (N == 0) {
+                if (cur != end) {
+                    throw_colmap_error(lfs::ErrorCode::DataLoss,
+                                       "points3D.bin: trailing bytes",
+                                       lfs::SmallFields{}.add("points_read", uint64_t{0}));
+                }
+                return {};
+            }
+
+            Tensor means = Tensor::empty({static_cast<size_t>(N), size_t{3}}, Device::CPU, DataType::Float32);
+            Tensor colors = Tensor::empty({static_cast<size_t>(N), size_t{3}}, Device::CPU, DataType::UInt8);
+            float* const means_ptr = means.ptr<float>();
+            uint8_t* const colors_ptr = colors.ptr<uint8_t>();
+
+            std::vector<uint64_t> kept_ids;
+            kept_ids.reserve(static_cast<size_t>(N));
+            bool strictly_increasing = true;
+            uint64_t prev_id = 0;
+            size_t kept = 0;
+
+            for (uint64_t i = 0; i < N; ++i) {
+                if (should_poll_cancel(static_cast<size_t>(i))) {
+                    throw_if_load_cancel_requested(options, "COLMAP point cloud load cancelled");
+                }
+                uint64_t point_id = 0;
+                double xyz[3] = {0.0, 0.0, 0.0};
+                uint8_t rgb[3] = {0, 0, 0};
+                double err = 0.0;
+                uint64_t track_len = 0;
+
+                if (static_cast<size_t>(end - cur) >= MIN_POINT3D_RECORD_BYTES) {
+                    std::memcpy(&point_id, cur, sizeof(uint64_t));
+                    std::memcpy(xyz, cur + 8, 3 * sizeof(double));
+                    rgb[0] = static_cast<uint8_t>(cur[32]);
+                    rgb[1] = static_cast<uint8_t>(cur[33]);
+                    rgb[2] = static_cast<uint8_t>(cur[34]);
+                    std::memcpy(&err, cur + 35, sizeof(double));
+                    std::memcpy(&track_len, cur + 43, sizeof(uint64_t));
+                    cur += MIN_POINT3D_RECORD_BYTES;
+                } else {
+                    point_id = read_u64(cur, end, "points3D.bin point id");
+                    xyz[0] = read_f64(cur, end, "points3D.bin x");
+                    xyz[1] = read_f64(cur, end, "points3D.bin y");
+                    xyz[2] = read_f64(cur, end, "points3D.bin z");
+                    if (static_cast<size_t>(end - cur) < 3) {
+                        throw_colmap_error(
+                            lfs::ErrorCode::DataLoss,
+                            std::format("points3D.bin color payload requires three remaining bytes "
+                                        "(point_id={}, remaining_bytes={}, required_bytes=3, record_index={})",
+                                        point_id, static_cast<size_t>(end - cur), i),
+                            lfs::SmallFields{}.add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
+                    }
+                    rgb[0] = static_cast<uint8_t>(*cur++);
+                    rgb[1] = static_cast<uint8_t>(*cur++);
+                    rgb[2] = static_cast<uint8_t>(*cur++);
+                    err = read_f64(cur, end, "points3D.bin error");
+                    track_len = read_u64(cur, end, "points3D.bin track length");
+                }
+
+                if (track_len > static_cast<uint64_t>(end - cur) / (2 * sizeof(uint32_t))) {
+                    throw_colmap_error(
+                        lfs::ErrorCode::DataLoss,
+                        std::format("points3D.bin track length must fit the remaining payload "
+                                    "(point_id={}, track_length={}, remaining_bytes={}, track_record_bytes={})",
+                                    point_id, track_len, static_cast<size_t>(end - cur),
+                                    2 * sizeof(uint32_t)),
+                        lfs::SmallFields{}
+                            .add("track_length", track_len)
+                            .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
+                }
+                cur += static_cast<size_t>(track_len) * 2 * sizeof(uint32_t);
+
+                const bool point_valid =
+                    std::isfinite(xyz[0]) && std::isfinite(xyz[1]) &&
+                    std::isfinite(xyz[2]) && std::isfinite(err);
+                if (!point_valid) {
+                    if (tally) {
+                        tally->record(std::format("point_id={}", point_id));
+                    }
+                    continue;
+                }
+
+                if (kept > 0 && point_id <= prev_id) {
+                    strictly_increasing = false;
+                }
+                prev_id = point_id;
+                kept_ids.push_back(point_id);
+
+                means_ptr[kept * 3 + 0] = static_cast<float>(xyz[0]);
+                means_ptr[kept * 3 + 1] = static_cast<float>(xyz[1]);
+                means_ptr[kept * 3 + 2] = static_cast<float>(xyz[2]);
+                colors_ptr[kept * 3 + 0] = rgb[0];
+                colors_ptr[kept * 3 + 1] = rgb[1];
+                colors_ptr[kept * 3 + 2] = rgb[2];
+                ++kept;
+            }
+
+            if (!strictly_increasing) {
+                std::unordered_set<uint64_t> seen;
+                seen.reserve(kept);
+                for (size_t idx = 0; idx < kept; ++idx) {
+                    if (!seen.insert(kept_ids[idx]).second) {
+                        throw_colmap_error(
+                            lfs::ErrorCode::DataLoss,
+                            std::format("points3D.bin point ids must be unique among kept points "
+                                        "(point_id={}, record_index={}, point_count={}, unique_count={})",
+                                        kept_ids[idx], idx, N, seen.size()),
+                            lfs::SmallFields{}.add("point_id", kept_ids[idx]));
+                    }
+                }
+            }
+
+            if (cur != end) {
+                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                                   "points3D.bin: trailing bytes",
+                                   lfs::SmallFields{}.add("points_read", kept));
+            }
+            if (kept == 0) {
+                return {};
+            }
+            if (kept < static_cast<size_t>(N)) {
+                means = means.slice(0, 0, kept).contiguous();
+                colors = colors.slice(0, 0, kept).contiguous();
+            }
+            PointCloud cloud(std::move(means), std::move(colors));
+            cloud.render_cache_revision = 1;
+            return cloud;
+        }
+    } // namespace
 
     // Parallax a track must still resolve at a point's depth, in pixels.
     constexpr double kResolvedParallaxPixels = 0.25;
@@ -1770,23 +2014,22 @@ namespace lfs::io {
             return {};
         }
 
-        std::vector<float> positions(N * 3);
-        std::vector<uint8_t> colors(N * 3);
+        Tensor means = Tensor::empty({static_cast<size_t>(N), size_t{3}}, Device::CPU, DataType::Float32);
+        Tensor colors_tensor = Tensor::empty({static_cast<size_t>(N), size_t{3}}, Device::CPU, DataType::UInt8);
+        float* const pos_ptr = means.ptr<float>();
+        uint8_t* const col_ptr = colors_tensor.ptr<uint8_t>();
 
         for (uint64_t i = 0; i < N; ++i) {
-            positions[i * 3 + 0] = static_cast<float>(points[i].xyz[0]);
-            positions[i * 3 + 1] = static_cast<float>(points[i].xyz[1]);
-            positions[i * 3 + 2] = static_cast<float>(points[i].xyz[2]);
-            colors[i * 3 + 0] = points[i].color[0];
-            colors[i * 3 + 1] = points[i].color[1];
-            colors[i * 3 + 2] = points[i].color[2];
+            pos_ptr[i * 3 + 0] = static_cast<float>(points[i].xyz[0]);
+            pos_ptr[i * 3 + 1] = static_cast<float>(points[i].xyz[1]);
+            pos_ptr[i * 3 + 2] = static_cast<float>(points[i].xyz[2]);
+            col_ptr[i * 3 + 0] = points[i].color[0];
+            col_ptr[i * 3 + 1] = points[i].color[1];
+            col_ptr[i * 3 + 2] = points[i].color[2];
         }
 
-        Tensor means = Tensor::from_vector(positions, {N, 3}, Device::CPU);
-        Tensor colors_tensor = Tensor::empty({N, 3}, Device::CPU, DataType::UInt8);
-        std::memcpy(colors_tensor.data_ptr(), colors.data(), colors.size());
-
         PointCloud cloud(std::move(means), std::move(colors_tensor));
+        cloud.render_cache_revision = 1;
         return cloud;
     }
 
@@ -1815,7 +2058,7 @@ namespace lfs::io {
 
     PointCloud read_point3D_binary(const std::filesystem::path& file_path,
                                    const LoadOptions& options = {}) {
-        return point3D_records_to_point_cloud(read_point3D_binary_records(file_path, options));
+        return read_point3D_binary_direct(file_path, options);
     }
 
     Result<LoadOutcome<std::vector<ImageData>>> read_colmap_images_binary(
@@ -2528,6 +2771,7 @@ namespace lfs::io {
                                    .contiguous();
 
         PointCloud cloud(std::move(means), std::move(colors_tensor));
+        cloud.render_cache_revision = 1;
         return cloud;
     }
 
@@ -4398,9 +4642,16 @@ namespace lfs::io {
         try {
             const fs::path points3d_file = get_sparse_file_path(filepath, "points3D.bin");
             SkipTally tally;
-            std::vector<Point3DData> records;
             std::vector<Diagnostic> warnings;
-            if (point_records && point_records->loaded) {
+            if (!point_records) {
+                auto cloud = read_point3D_binary_direct(points3d_file, options, &tally);
+                if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+                    warnings.push_back(std::move(*diagnostic));
+                }
+                return LoadOutcome<PointCloud>{std::move(cloud), std::move(warnings)};
+            }
+            std::vector<Point3DData> records;
+            if (point_records->loaded) {
                 records = std::move(point_records->records);
                 warnings = std::move(point_records->warnings);
                 point_records->records.clear();
@@ -4412,8 +4663,7 @@ namespace lfs::io {
                     warnings.push_back(std::move(*diagnostic));
                 }
             }
-            if (point_records)
-                clamp_unresolved_depths(records, point_records->views);
+            clamp_unresolved_depths(records, point_records->views);
             auto cloud = point3D_records_to_point_cloud(records);
             return LoadOutcome<PointCloud>{std::move(cloud), std::move(warnings)};
         } catch (const LoadCancelledError& e) {

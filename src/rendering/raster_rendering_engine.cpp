@@ -456,11 +456,43 @@ namespace lfs::rendering {
                 request.viewport_pos.y + projected->y * scale_y);
         }
 
+        struct SoftwarePointCloudCache {
+            Tensor positions_gpu;
+            const void* pos_ptr = nullptr;
+            std::size_t pos_count = 0;
+            std::uint64_t pos_rev = 0;
+
+            Tensor colors_gpu;
+            const void* col_ptr = nullptr;
+            std::size_t col_count = 0;
+            lfs::core::DataType col_dtype = lfs::core::DataType::Float32;
+            std::uint64_t col_rev = 0;
+
+            Tensor packed_scratch;
+            std::size_t packed_pixels = 0;
+
+            void reset() {
+                positions_gpu = {};
+                pos_ptr = nullptr;
+                pos_count = 0;
+                pos_rev = 0;
+                colors_gpu = {};
+                col_ptr = nullptr;
+                col_count = 0;
+                col_dtype = lfs::core::DataType::Float32;
+                col_rev = 0;
+                packed_scratch = {};
+                packed_pixels = 0;
+            }
+        };
+
         Result<RasterImageResult> renderSoftwarePointCloud(
             const Tensor& positions_source,
             const Tensor& colors_source,
             const PointCloudRenderRequest& request,
-            const Tensor* const deleted_mask_source) {
+            const Tensor* const deleted_mask_source,
+            SoftwarePointCloudCache* const cache = nullptr,
+            const std::uint64_t content_revision = 0) {
             if (request.frame_view.size.x <= 0 || request.frame_view.size.y <= 0) {
                 return std::unexpected("Invalid viewport dimensions");
             }
@@ -481,23 +513,82 @@ namespace lfs::rendering {
                 return std::unexpected("Point cloud deleted mask must match point count");
             }
 
-            Tensor positions_cuda = positions_source;
-            if (positions_cuda.device() != lfs::core::Device::CUDA) {
-                positions_cuda = positions_cuda.cuda();
-            }
-            positions_cuda = positions_cuda.contiguous();
+            const std::size_t n_points = static_cast<std::size_t>(positions_source.size(0));
+            const std::uint64_t effective_rev =
+                request.scene.data_revision != 0 ? request.scene.data_revision : content_revision;
 
-            Tensor colors_cuda = colors_source;
-            if (colors_cuda.dtype() == lfs::core::DataType::UInt8) {
-                colors_cuda = colors_cuda.to(lfs::core::DataType::Float32) / 255.0f;
+            Tensor positions_cuda;
+            if (positions_source.device() == lfs::core::Device::CUDA) {
+                positions_cuda = positions_source.dtype() == lfs::core::DataType::Float32
+                                     ? positions_source
+                                     : positions_source.to(lfs::core::DataType::Float32);
+                if (!positions_cuda.is_contiguous()) {
+                    positions_cuda = positions_cuda.contiguous();
+                }
+            } else {
+                const void* const pos_key = positions_source.data_ptr();
+                if (cache && effective_rev != 0 &&
+                    cache->positions_gpu.is_valid() &&
+                    cache->pos_ptr == pos_key &&
+                    cache->pos_count == n_points &&
+                    cache->pos_rev == effective_rev) {
+                    positions_cuda = cache->positions_gpu;
+                } else {
+                    Tensor src = positions_source.dtype() == lfs::core::DataType::Float32
+                                     ? positions_source
+                                     : positions_source.to(lfs::core::DataType::Float32);
+                    if (!src.is_contiguous()) {
+                        src = src.contiguous();
+                    }
+                    positions_cuda = src.cuda();
+                    if (cache && effective_rev != 0) {
+                        cache->positions_gpu = positions_cuda;
+                        cache->pos_ptr = pos_key;
+                        cache->pos_count = n_points;
+                        cache->pos_rev = effective_rev;
+                    }
+                }
             }
-            if (colors_cuda.dtype() != lfs::core::DataType::Float32) {
-                colors_cuda = colors_cuda.to(lfs::core::DataType::Float32);
+
+            // Keep UInt8 colors raw on GPU (4x less PCIe & VRAM than Float32 expansion).
+            const bool is_u8_colors = colors_source.dtype() == lfs::core::DataType::UInt8;
+            Tensor colors_cuda;
+            if (colors_source.device() == lfs::core::Device::CUDA) {
+                if (is_u8_colors || colors_source.dtype() == lfs::core::DataType::Float32) {
+                    colors_cuda = colors_source;
+                } else {
+                    colors_cuda = colors_source.to(lfs::core::DataType::Float32);
+                }
+                if (!colors_cuda.is_contiguous()) {
+                    colors_cuda = colors_cuda.contiguous();
+                }
+            } else {
+                const void* const col_key = colors_source.data_ptr();
+                const auto col_dtype = colors_source.dtype();
+                if (cache && effective_rev != 0 &&
+                    cache->colors_gpu.is_valid() &&
+                    cache->col_ptr == col_key &&
+                    cache->col_count == n_points &&
+                    cache->col_dtype == col_dtype &&
+                    cache->col_rev == effective_rev) {
+                    colors_cuda = cache->colors_gpu;
+                } else {
+                    Tensor src = (is_u8_colors || col_dtype == lfs::core::DataType::Float32)
+                                     ? colors_source
+                                     : colors_source.to(lfs::core::DataType::Float32);
+                    if (!src.is_contiguous()) {
+                        src = src.contiguous();
+                    }
+                    colors_cuda = src.cuda();
+                    if (cache && effective_rev != 0) {
+                        cache->colors_gpu = colors_cuda;
+                        cache->col_ptr = col_key;
+                        cache->col_count = n_points;
+                        cache->col_dtype = col_dtype;
+                        cache->col_rev = effective_rev;
+                    }
+                }
             }
-            if (colors_cuda.device() != lfs::core::Device::CUDA) {
-                colors_cuda = colors_cuda.cuda();
-            }
-            colors_cuda = colors_cuda.contiguous();
 
             Tensor transform_indices_cuda;
             const std::int32_t* transform_indices_ptr = nullptr;
@@ -609,10 +700,24 @@ namespace lfs::rendering {
                 {static_cast<size_t>(1), static_cast<size_t>(height), static_cast<size_t>(width)},
                 lfs::core::Device::CUDA, lfs::core::DataType::Float32);
 
+            std::uint64_t* packed_scratch_ptr = nullptr;
+            if (cache) {
+                const std::size_t pixels = width_pixels * height_pixels;
+                if (!cache->packed_scratch.is_valid() || cache->packed_pixels < pixels) {
+                    cache->packed_scratch =
+                        Tensor::empty({pixels}, lfs::core::Device::CUDA, lfs::core::DataType::Int64);
+                    cache->packed_pixels = pixels;
+                }
+                packed_scratch_ptr = reinterpret_cast<std::uint64_t*>(
+                    cache->packed_scratch.ptr<std::int64_t>());
+            }
+
             lfs::core::pin_operands({&positions_cuda, &colors_cuda});
             pcraster::LaunchParams params{};
             params.positions = positions_cuda.ptr<float>();
-            params.colors = colors_cuda.ptr<float>();
+            params.colors = is_u8_colors ? nullptr : colors_cuda.ptr<float>();
+            params.colors_u8 = is_u8_colors ? colors_cuda.ptr<std::uint8_t>() : nullptr;
+            params.packed_scratch = packed_scratch_ptr;
             params.transforms = transforms_device;
             params.transform_indices = transform_indices_ptr;
             params.visibility_mask = visibility_device;
@@ -858,6 +963,7 @@ namespace lfs::rendering {
         }
 
         void shutdown() override {
+            software_pc_cache_.reset();
             initialized_ = false;
         }
 
@@ -891,7 +997,8 @@ namespace lfs::rendering {
                 splat_data.get_means(),
                 colors,
                 request,
-                splat_data.has_deleted_mask() ? &splat_data.deleted() : nullptr);
+                splat_data.has_deleted_mask() ? &splat_data.deleted() : nullptr,
+                &software_pc_cache_);
             if (!result) {
                 return std::unexpected(result.error());
             }
@@ -904,7 +1011,13 @@ namespace lfs::rendering {
         Result<PointCloudImageResult> renderPointCloudImage(
             const lfs::core::PointCloud& point_cloud,
             const PointCloudRenderRequest& request) override {
-            auto result = renderSoftwarePointCloud(point_cloud.means, point_cloud.colors, request, nullptr);
+            auto result = renderSoftwarePointCloud(
+                point_cloud.means,
+                point_cloud.colors,
+                request,
+                nullptr,
+                &software_pc_cache_,
+                point_cloud.render_cache_revision);
             if (!result) {
                 return std::unexpected(result.error());
             }
@@ -1160,6 +1273,7 @@ namespace lfs::rendering {
         unsigned int cached_tensor_frame_id_ = 0;
         std::shared_ptr<lfs::core::Tensor> cached_tensor_frame_image_;
         FrameMetadata cached_tensor_frame_metadata_{};
+        SoftwarePointCloudCache software_pc_cache_;
         ScreenOverlayRenderer overlay_renderer_;
     };
 

@@ -256,9 +256,21 @@ namespace lfs::core {
             bool valid = false;
             bool has_bounds = false;
         };
+        struct PointCloudBoundsCache {
+            const PointCloud* point_cloud = nullptr;
+            const void* means = nullptr;
+            size_t count = 0;
+            uint64_t content_generation = 0;
+            uint64_t revision = 0;
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+            bool valid = false;
+            bool has_bounds = false;
+        };
         mutable std::mutex model_bounds_mutex_;
         mutable ModelBoundsCache model_bounds_cache_;
         mutable ModelBoundsCache reveal_bounds_cache_;
+        mutable PointCloudBoundsCache point_cloud_bounds_cache_;
         Scene* scene_ = nullptr;
     };
 

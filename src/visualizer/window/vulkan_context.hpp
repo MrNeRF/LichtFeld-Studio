@@ -394,6 +394,8 @@ namespace lfs::vis {
         [[nodiscard]] bool sparseBindingEnabled() const { return sparse_binding_enabled_; }
         [[nodiscard]] bool bufferDeviceAddressEnabled() const { return buffer_device_address_enabled_; }
         [[nodiscard]] bool geometryShaderEnabled() const { return geometry_shader_enabled_; }
+        [[nodiscard]] bool multiDrawIndirectEnabled() const { return multi_draw_indirect_enabled_; }
+        [[nodiscard]] bool drawIndirectCountEnabled() const { return draw_indirect_count_enabled_; }
         [[nodiscard]] bool createExternalTimelineSemaphore(
             std::uint64_t initial_value,
             ExternalSemaphore& out,
@@ -638,6 +640,8 @@ namespace lfs::vis {
         bool sparse_binding_enabled_ = false;
         bool buffer_device_address_enabled_ = false;
         bool geometry_shader_enabled_ = false;
+        bool multi_draw_indirect_enabled_ = false;
+        bool draw_indirect_count_enabled_ = false;
         std::mutex graphics_queue_mutex_;
         std::shared_mutex device_queue_access_mutex_;
         VulkanDeviceHooks device_hooks_;

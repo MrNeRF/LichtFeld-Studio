@@ -4227,6 +4227,408 @@ namespace lfs::io {
         return complete_header && has_opacity && has_scale && has_rotation;
     }
 
+    namespace {
+        enum class PointCloudScalarType : uint8_t {
+            None = 0,
+            UInt8,
+            Float32,
+            Float64,
+            Other,
+        };
+
+        [[nodiscard]] PointCloudScalarType classify_pc_scalar_type(const std::string_view type) {
+            if (is_float32_ply_type(type))
+                return PointCloudScalarType::Float32;
+            if (type == "double" || type == "float64")
+                return PointCloudScalarType::Float64;
+            if (type == "uchar" || type == "uint8")
+                return PointCloudScalarType::UInt8;
+            return PointCloudScalarType::Other;
+        }
+
+        // Fast memory-mapped + parallel TBB reader for binary_little_endian PLY point clouds.
+        // Returns std::nullopt when the file uses ASCII, big-endian, list properties, or an
+        // unsupported/exotic header layout so the caller falls back to tinyply.
+        [[nodiscard]] std::optional<std::expected<lfs::core::PointCloud, std::string>>
+        try_load_binary_ply_point_cloud_fast(const std::filesystem::path& filepath,
+                                             const LoadOptions& options) {
+            constexpr uint8_t DEFAULT_COLOR = 255;
+
+            MMappedFile mapped;
+            if (!mapped.map(filepath)) {
+                return std::nullopt;
+            }
+            const char* const base = static_cast<const char*>(mapped.data);
+            const size_t file_size = mapped.size;
+            if (file_size < ply_constants::PLY_MIN_SIZE) {
+                return std::nullopt;
+            }
+
+            size_t pos = 0;
+            if (std::strncmp(base, "ply\r\n", 5) == 0) {
+                pos = 5;
+            } else if (std::strncmp(base, "ply\n", 4) == 0) {
+                pos = 4;
+            } else {
+                return std::nullopt;
+            }
+
+            const size_t header_limit = std::min(file_size, ply_constants::MAX_HEADER_BYTES);
+            bool has_format = false;
+            bool has_vertex = false;
+            bool in_vertex = false;
+            bool found_end_header = false;
+            size_t vertex_count = 0;
+            size_t vertex_stride = 0;
+            size_t data_offset = 0;
+
+            size_t pos_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType pos_type[3] = {};
+            size_t col_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType col_type[3] = {};
+            size_t nrm_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType nrm_type[3] = {};
+
+            std::unordered_set<std::string_view> prop_names;
+            size_t lines = 0;
+            constexpr size_t MAX_HEADER_LINES = 10000;
+
+            while (pos < header_limit && lines < MAX_HEADER_LINES) {
+                const size_t line_start = pos;
+                size_t line_end = pos;
+                bool found_nl = false;
+                while (pos < header_limit) {
+                    if (base[pos] == '\n') {
+                        line_end = pos;
+                        ++pos;
+                        found_nl = true;
+                        break;
+                    }
+                    if (base[pos] == '\r' && pos + 1 < header_limit && base[pos + 1] == '\n') {
+                        line_end = pos;
+                        pos += 2;
+                        found_nl = true;
+                        break;
+                    }
+                    ++pos;
+                }
+                if (!found_nl) {
+                    return std::nullopt;
+                }
+                ++lines;
+                const std::string_view line = trim_ascii_whitespace(
+                    std::string_view(base + line_start, line_end - line_start));
+                if (line.empty() || line[0] == '#' || line.starts_with("comment")) {
+                    continue;
+                }
+                if (line == "end_header") {
+                    found_end_header = true;
+                    data_offset = pos;
+                    break;
+                }
+                if (line.starts_with("format ")) {
+                    if (has_format || line != "format binary_little_endian 1.0") {
+                        return std::nullopt;
+                    }
+                    has_format = true;
+                } else if (line.starts_with("element ")) {
+                    if (!has_format) {
+                        return std::nullopt;
+                    }
+                    const std::string_view decl = trim_ascii_whitespace(line.substr(8));
+                    const size_t sep = decl.find_first_of(" \t");
+                    if (sep == std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    const std::string_view elem_name = decl.substr(0, sep);
+                    size_t elem_count = 0;
+                    if (!parse_size_token(decl.substr(sep), elem_count)) {
+                        return std::nullopt;
+                    }
+                    if (elem_name == "vertex") {
+                        if (has_vertex) {
+                            return std::nullopt;
+                        }
+                        has_vertex = true;
+                        in_vertex = true;
+                        vertex_count = elem_count;
+                        vertex_stride = 0;
+                    } else {
+                        if (!has_vertex && elem_count != 0) {
+                            return std::nullopt;
+                        }
+                        in_vertex = false;
+                    }
+                } else if (line.starts_with("property ") && in_vertex) {
+                    const std::string_view p = trim_ascii_whitespace(line.substr(9));
+                    if (p.starts_with("list ")) {
+                        return std::nullopt;
+                    }
+                    const size_t sep = p.find_first_of(" \t");
+                    if (sep == std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    const std::string_view ptype = p.substr(0, sep);
+                    const std::string_view pname = trim_ascii_whitespace(p.substr(sep));
+                    if (pname.empty() || pname.find_first_of(" \t") != std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    if (!prop_names.emplace(pname).second) {
+                        return std::nullopt;
+                    }
+                    size_t psize = 0;
+                    if (!ply_scalar_property_size(ptype, psize)) {
+                        return std::nullopt;
+                    }
+                    const auto stype = classify_pc_scalar_type(ptype);
+                    if (pname == "x") {
+                        pos_off[0] = vertex_stride;
+                        pos_type[0] = stype;
+                    } else if (pname == "y") {
+                        pos_off[1] = vertex_stride;
+                        pos_type[1] = stype;
+                    } else if (pname == "z") {
+                        pos_off[2] = vertex_stride;
+                        pos_type[2] = stype;
+                    } else if (pname == "red") {
+                        col_off[0] = vertex_stride;
+                        col_type[0] = stype;
+                    } else if (pname == "green") {
+                        col_off[1] = vertex_stride;
+                        col_type[1] = stype;
+                    } else if (pname == "blue") {
+                        col_off[2] = vertex_stride;
+                        col_type[2] = stype;
+                    } else if (pname == "nx") {
+                        nrm_off[0] = vertex_stride;
+                        nrm_type[0] = stype;
+                    } else if (pname == "ny") {
+                        nrm_off[1] = vertex_stride;
+                        nrm_type[1] = stype;
+                    } else if (pname == "nz") {
+                        nrm_off[2] = vertex_stride;
+                        nrm_type[2] = stype;
+                    }
+                    if (vertex_stride > std::numeric_limits<size_t>::max() - psize) {
+                        return std::nullopt;
+                    }
+                    vertex_stride += psize;
+                }
+            }
+
+            if (!found_end_header || !has_format || !has_vertex) {
+                return std::nullopt;
+            }
+            if (pos_off[0] == SIZE_MAX || pos_off[1] == SIZE_MAX || pos_off[2] == SIZE_MAX) {
+                return std::nullopt;
+            }
+            if (pos_type[0] != pos_type[1] || pos_type[0] != pos_type[2]) {
+                return std::nullopt;
+            }
+            if (pos_type[0] != PointCloudScalarType::Float32 &&
+                pos_type[0] != PointCloudScalarType::Float64) {
+                return std::nullopt;
+            }
+
+            const bool has_colors =
+                col_off[0] != SIZE_MAX && col_off[1] != SIZE_MAX && col_off[2] != SIZE_MAX;
+            if (has_colors && (col_type[0] != col_type[1] || col_type[0] != col_type[2])) {
+                return std::nullopt;
+            }
+            const PointCloudScalarType effective_col_type =
+                has_colors ? col_type[0] : PointCloudScalarType::None;
+
+            const bool has_normals =
+                nrm_off[0] != SIZE_MAX && nrm_off[1] != SIZE_MAX && nrm_off[2] != SIZE_MAX;
+            if (has_normals && (nrm_type[0] != nrm_type[1] || nrm_type[0] != nrm_type[2])) {
+                return std::nullopt;
+            }
+            const PointCloudScalarType effective_nrm_type =
+                has_normals ? nrm_type[0] : PointCloudScalarType::None;
+
+            const size_t N = vertex_count;
+            if (N == 0) {
+                return std::unexpected(std::format(
+                    "PLY point cloud must contain at least one vertex (vertex_count={})", N));
+            }
+
+            const size_t remaining_bytes = file_size >= data_offset ? (file_size - data_offset) : 0;
+            if (vertex_stride == 0 || N > remaining_bytes / vertex_stride) {
+                const size_t available_rows = vertex_stride > 0 ? remaining_bytes / vertex_stride : 0;
+                return std::unexpected(std::format(
+                    "PLY binary vertex payload is truncated: file holds {} of {} rows",
+                    available_rows, N));
+            }
+
+            throw_if_load_cancel_requested(options, "PLY read cancelled");
+
+            using namespace lfs::core;
+            Tensor positions = Tensor::empty({N, 3}, Device::CPU, DataType::Float32);
+            float* const pos_dst = positions.ptr<float>();
+
+            const bool decode_u8_colors = effective_col_type == PointCloudScalarType::UInt8;
+            const bool decode_f32_colors = effective_col_type == PointCloudScalarType::Float32;
+            Tensor color_tensor = (decode_u8_colors || decode_f32_colors)
+                                      ? Tensor::empty({N, 3}, Device::CPU, DataType::UInt8)
+                                      : Tensor::full({N, 3}, DEFAULT_COLOR, Device::CPU, DataType::UInt8);
+            uint8_t* const col_dst =
+                (decode_u8_colors || decode_f32_colors) ? color_tensor.ptr<uint8_t>() : nullptr;
+
+            const bool decode_f32_normals = effective_nrm_type == PointCloudScalarType::Float32;
+            const bool decode_f64_normals = effective_nrm_type == PointCloudScalarType::Float64;
+            Tensor normal_tensor = (decode_f32_normals || decode_f64_normals)
+                                       ? Tensor::empty({N, 3}, Device::CPU, DataType::Float32)
+                                       : Tensor();
+            float* const nrm_dst = normal_tensor.is_valid() ? normal_tensor.ptr<float>() : nullptr;
+
+            const char* const payload = base + data_offset;
+            const bool pos_is_f32 = pos_type[0] == PointCloudScalarType::Float32;
+            const bool fast_xyz_rgb_u8 =
+                pos_is_f32 && decode_u8_colors && !nrm_dst &&
+                pos_off[0] == 0 && pos_off[1] == 4 && pos_off[2] == 8 &&
+                col_off[0] == 12 && col_off[1] == 13 && col_off[2] == 14;
+
+            std::atomic<bool> cancelled{false};
+            std::atomic<size_t> bad_pos_idx{SIZE_MAX};
+            std::atomic<size_t> bad_col_idx{SIZE_MAX};
+            std::atomic<size_t> bad_nrm_idx{SIZE_MAX};
+            std::mutex bad_val_mutex;
+            float bad_pos_val = 0.0f;
+            float bad_col_val = 0.0f;
+            float bad_nrm_val = 0.0f;
+
+            const auto record_bad = [&](std::atomic<size_t>& slot, float& out_val,
+                                        const size_t flat_idx, const float val) {
+                size_t prev = slot.load(std::memory_order_relaxed);
+                while (flat_idx < prev && !slot.compare_exchange_weak(
+                                              prev, flat_idx, std::memory_order_relaxed)) {}
+                if (flat_idx < prev) {
+                    std::lock_guard lock(bad_val_mutex);
+                    if (slot.load(std::memory_order_relaxed) == flat_idx) {
+                        out_val = val;
+                    }
+                }
+            };
+
+            const auto read_f32 = [](const char* p) -> float {
+                float v;
+                std::memcpy(&v, p, sizeof(float));
+                return v;
+            };
+            const auto read_f64_as_f32 = [](const char* p) -> float {
+                double v;
+                std::memcpy(&v, p, sizeof(double));
+                return static_cast<float>(v);
+            };
+
+            constexpr size_t kGrain = 16384;
+            tbb::parallel_for(
+                tbb::blocked_range<size_t>(0, N, kGrain),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    if (cancelled.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    if (is_load_cancel_requested(options)) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const size_t begin = range.begin();
+                    const size_t end = range.end();
+                    if (fast_xyz_rgb_u8) {
+                        const char* src = payload + begin * vertex_stride;
+                        float* p_out = pos_dst + begin * 3;
+                        uint8_t* c_out = col_dst + begin * 3;
+                        for (size_t i = begin; i < end; ++i, src += vertex_stride, p_out += 3, c_out += 3) {
+                            float x, y, z;
+                            std::memcpy(&x, src, 4);
+                            std::memcpy(&y, src + 4, 4);
+                            std::memcpy(&z, src + 8, 4);
+                            p_out[0] = x;
+                            p_out[1] = y;
+                            p_out[2] = z;
+                            if (!std::isfinite(x)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 0, x);
+                            } else if (!std::isfinite(y)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 1, y);
+                            } else if (!std::isfinite(z)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 2, z);
+                            }
+                            c_out[0] = static_cast<uint8_t>(src[12]);
+                            c_out[1] = static_cast<uint8_t>(src[13]);
+                            c_out[2] = static_cast<uint8_t>(src[14]);
+                        }
+                        return;
+                    }
+
+                    for (size_t i = begin; i < end; ++i) {
+                        const char* const row = payload + i * vertex_stride;
+                        float* const p_out = pos_dst + i * 3;
+                        for (int a = 0; a < 3; ++a) {
+                            const float v = pos_is_f32 ? read_f32(row + pos_off[a])
+                                                       : read_f64_as_f32(row + pos_off[a]);
+                            p_out[a] = v;
+                            if (!std::isfinite(v)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + static_cast<size_t>(a), v);
+                            }
+                        }
+                        if (decode_u8_colors) {
+                            uint8_t* const c_out = col_dst + i * 3;
+                            c_out[0] = static_cast<uint8_t>(row[col_off[0]]);
+                            c_out[1] = static_cast<uint8_t>(row[col_off[1]]);
+                            c_out[2] = static_cast<uint8_t>(row[col_off[2]]);
+                        } else if (decode_f32_colors) {
+                            uint8_t* const c_out = col_dst + i * 3;
+                            for (int a = 0; a < 3; ++a) {
+                                const float cf = read_f32(row + col_off[a]);
+                                if (!std::isfinite(cf)) {
+                                    record_bad(bad_col_idx, bad_col_val, i * 3 + static_cast<size_t>(a), cf);
+                                    c_out[a] = 0;
+                                } else {
+                                    c_out[a] = static_cast<uint8_t>(std::clamp(cf * 255.0f, 0.0f, 255.0f));
+                                }
+                            }
+                        }
+                        if (nrm_dst) {
+                            float* const n_out = nrm_dst + i * 3;
+                            for (int a = 0; a < 3; ++a) {
+                                const float nv = decode_f32_normals
+                                                     ? read_f32(row + nrm_off[a])
+                                                     : read_f64_as_f32(row + nrm_off[a]);
+                                n_out[a] = nv;
+                                if (!std::isfinite(nv)) {
+                                    record_bad(bad_nrm_idx, bad_nrm_val, i * 3 + static_cast<size_t>(a), nv);
+                                }
+                            }
+                        }
+                    }
+                });
+
+            if (cancelled.load(std::memory_order_relaxed) || is_load_cancel_requested(options)) {
+                return std::unexpected(std::string("PLY read cancelled"));
+            }
+            if (const size_t idx = bad_pos_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return std::unexpected(std::format(
+                    "PLY point positions must be finite (flat_index={}, value={}, shape={})",
+                    idx, bad_pos_val, positions.shape().str()));
+            }
+            if (const size_t idx = bad_col_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return std::unexpected(std::format(
+                    "PLY Float32 colors must be finite (flat_index={}, value={}, shape={})",
+                    idx, bad_col_val, color_tensor.shape().str()));
+            }
+            if (const size_t idx = bad_nrm_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return std::unexpected(std::format(
+                    "PLY normals must be finite (flat_index={}, value={}, shape={})",
+                    idx, bad_nrm_val, normal_tensor.shape().str()));
+            }
+
+            PointCloud point_cloud(std::move(positions), std::move(color_tensor));
+            point_cloud.normals = std::move(normal_tensor);
+            point_cloud.render_cache_revision = 1;
+            return point_cloud;
+        }
+    } // namespace
+
     std::expected<lfs::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options) {
         constexpr uint8_t DEFAULT_COLOR = 255;
@@ -4242,6 +4644,10 @@ namespace lfs::io {
         try {
             if (!visit_bounded_ply_header(filepath, [](const std::string_view) {}))
                 return std::unexpected("PLY header is missing, malformed, or exceeds the 1 MiB byte budget");
+
+            if (auto fast = try_load_binary_ply_point_cloud_fast(filepath, options)) {
+                return std::move(*fast);
+            }
 
             std::ifstream file;
             if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file)) {
@@ -4392,6 +4798,7 @@ namespace lfs::io {
             throw_if_load_cancel_requested(options, "PLY point cloud load cancelled");
             PointCloud point_cloud(std::move(positions), std::move(color_tensor));
             point_cloud.normals = std::move(normal_tensor);
+            point_cloud.render_cache_revision = 1;
             return point_cloud;
         } catch (const LoadCancelledError& e) {
             return std::unexpected(std::string(e.what()));

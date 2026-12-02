@@ -39,7 +39,8 @@ namespace lfs::rendering::pcraster {
     struct LaunchParams {
         const float* positions;
         const float* colors;
-        const float* transforms; // [n_transforms, 16] column-major or null
+        const std::uint8_t* colors_u8; // optional packed [N, 3] uint8 colors (avoids Float32 expansion)
+        const float* transforms;       // [n_transforms, 16] column-major or null
         const std::int32_t* transform_indices;
         const std::uint8_t* visibility_mask;
         const bool* deleted_mask;
@@ -82,6 +83,7 @@ namespace lfs::rendering::pcraster {
         bool transparent_background;
         float* image;
         float* depth;
+        std::uint64_t* packed_scratch; // optional caller-owned [width * height] scratch buffer
         cudaStream_t stream;
     };
 

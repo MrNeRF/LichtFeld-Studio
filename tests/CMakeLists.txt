@@ -2497,3 +2497,23 @@ if(TARGET lfs_slam)
         set_tests_properties(slam_scene_publisher_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;visualizer" TIMEOUT 120)
     endif()
 endif()
+
+if(TARGET lfs_visualizer AND TARGET lfs_io AND TARGET lfs_rendering)
+    add_executable(point_cloud_large_scale_tests test_point_cloud_large_scale.cpp)
+    target_include_directories(point_cloud_large_scale_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/visualizer
+        ${PROJECT_SOURCE_DIR}/src/rendering)
+    target_link_libraries(point_cloud_large_scale_tests PRIVATE
+        lfs_visualizer
+        lfs_training
+        lfs_io
+        lfs_rendering
+        lfs_core
+        GTest::gtest_main
+        CUDA::cudart
+        SDL3::SDL3)
+    target_compile_features(point_cloud_large_scale_tests PRIVATE cxx_std_23)
+    add_test(NAME point_cloud_large_scale_tests COMMAND $<TARGET_FILE:point_cloud_large_scale_tests> --gtest_color=no)
+    set_tests_properties(point_cloud_large_scale_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "point_cloud;visualizer;cuda" TIMEOUT 180)
+endif()

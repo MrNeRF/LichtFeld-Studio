@@ -123,6 +123,8 @@ namespace lfs::vis {
             float depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
+            // Disables screen-space LOD subsampling (keeps frustum/visibility culling).
+            bool disable_lod = false;
         };
 
         enum class OutputSlot : std::size_t {

@@ -2902,6 +2902,7 @@ namespace lfs::vis {
         features12.timelineSemaphore = VK_TRUE;
         features12.shaderFloat16 = supported_features12.shaderFloat16;
         features12.bufferDeviceAddress = supported_features12.bufferDeviceAddress;
+        features12.drawIndirectCount = supported_features12.drawIndirectCount;
 
         // Optional feature structs are prepended to the Vulkan 1.2 chain.
         void* enabled_chain_head = features12.pNext;
@@ -2990,6 +2991,7 @@ namespace lfs::vis {
         features2.features.fillModeNonSolid = supported_features2.features.fillModeNonSolid;
         features2.features.wideLines = supported_features2.features.wideLines;
         features2.features.geometryShader = supported_features2.features.geometryShader;
+        features2.features.multiDrawIndirect = supported_features2.features.multiDrawIndirect;
         features2.features.sparseBinding =
             (sparse_binding_supported && graphics_queue_sparse) ? VK_TRUE : VK_FALSE;
 
@@ -3073,6 +3075,8 @@ namespace lfs::vis {
         sparse_binding_enabled_ = features2.features.sparseBinding == VK_TRUE;
         buffer_device_address_enabled_ = features12.bufferDeviceAddress == VK_TRUE;
         geometry_shader_enabled_ = features2.features.geometryShader == VK_TRUE;
+        multi_draw_indirect_enabled_ = features2.features.multiDrawIndirect == VK_TRUE;
+        draw_indirect_count_enabled_ = features12.drawIndirectCount == VK_TRUE;
         if (owns_scene_runtimes_)
             lfs::rendering::set_graphics_queue_external_sync(
                 &graphics_queue_mutex_, graphics_queue_, present_queue_, &device_queue_access_mutex_);

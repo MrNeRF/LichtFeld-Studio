@@ -43,6 +43,11 @@ layout(set = 0, binding = 7) readonly buffer CropPolygon {
     vec2 crop_polygon[];
 };
 
+// Optional original-vertex index map when points are spatially reordered into chunks.
+layout(set = 0, binding = 8) readonly buffer PointOrder {
+    uint point_order[];
+};
+
 layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     mat4 view;
@@ -65,6 +70,7 @@ const int FLAG_HAS_DELETED     = 1 << 9;
 const int FLAG_CROP_ELLIPSOID  = 1 << 10;
 const int FLAG_EQUIRECTANGULAR = 1 << 11;
 const int FLAG_CROP_POLYGON    = 1 << 12;
+const int FLAG_HAS_POINT_ORDER = 1 << 13;
 const uint SELECTION_GROUP_MAX = 255u;
 const uint SELECTION_PREVIEW_COLOR_INDEX = 256u;
 const float SELECTION_COMMITTED_BLEND = 0.75;
@@ -96,8 +102,14 @@ void main() {
         return;
     }
 
+    uint mask_idx = uint(gl_VertexIndex);
+    if ((PC_FLAGS & FLAG_HAS_POINT_ORDER) != 0 &&
+        (PC_FLAGS & (FLAG_HAS_DELETED | FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) != 0) {
+        mask_idx = point_order[gl_VertexIndex];
+    }
+
     if ((PC_FLAGS & FLAG_HAS_DELETED) != 0 &&
-        deleted_mask[gl_VertexIndex] != 0u) {
+        ((deleted_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u) {
         reject();
         return;
     }
@@ -208,7 +220,7 @@ void main() {
     }
 
     float max_size = float(PC_MAX_POINT_SIZE > 0 ? PC_MAX_POINT_SIZE : 64);
-    float diameter_px = clamp(2.0 * radius_px, 1.0, max_size);
+    float diameter_px = clamp(2.0 * radius_px, 2.0, max_size);
 
     vec3 color = clamp(in_color, vec3(0.0), vec3(1.0));
     if (desaturate) {
@@ -218,12 +230,12 @@ void main() {
 
     uint selection_group = 0u;
     if ((PC_FLAGS & FLAG_HAS_SELECTION) != 0) {
-        selection_group = min(selection_mask[gl_VertexIndex], SELECTION_GROUP_MAX);
+        selection_group = min((selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu, SELECTION_GROUP_MAX);
     }
     bool is_committed = selection_group > 0u;
     bool is_preview = false;
     if ((PC_FLAGS & FLAG_HAS_PREVIEW) != 0) {
-        bool in_preview = preview_selection_mask[gl_VertexIndex] != 0u;
+        bool in_preview = ((preview_selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u;
         bool add_preview = (PC_FLAGS & FLAG_PREVIEW_ADD) != 0;
         is_preview = (in_preview && !is_committed && add_preview) ||
                      (in_preview && is_committed && !add_preview);

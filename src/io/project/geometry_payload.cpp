@@ -2164,6 +2164,7 @@ namespace lfs::io::project {
 
         auto point_cloud =
             std::make_shared<lfs::core::PointCloud>();
+        point_cloud->render_cache_revision = 1;
         PointCloudPayload result(point_cloud);
         result.retained_properties_.reserve(descriptors->size());
         for (const auto& descriptor : *descriptors) {

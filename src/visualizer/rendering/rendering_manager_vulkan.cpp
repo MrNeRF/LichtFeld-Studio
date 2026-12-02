@@ -4443,14 +4443,20 @@ namespace lfs::vis {
                 PointCloudVulkanRenderer::RenderRequest vk_req{};
                 const glm::mat4 projection =
                     fillPointCloudVulkanRequest(vk_req, pc_request, frame_settings);
+                const bool rendering_standalone_point_cloud =
+                    !(frame_settings.point_cloud_mode && has_visible_gaussian_model);
+                const std::uint64_t pc_content_revision =
+                    pc_request.scene.data_revision != 0
+                        ? pc_request.scene.data_revision
+                    : (rendering_standalone_point_cloud &&
+                       frame_ctx.scene_state.point_cloud &&
+                       frame_ctx.scene_state.point_cloud->render_cache_revision != 0)
+                        ? frame_ctx.scene_state.point_cloud->render_cache_revision
+                        : data_revision;
                 vk_req.positions = positions_ptr;
                 vk_req.colors = colors_ptr;
-                vk_req.positions_revision = pc_request.scene.data_revision != 0
-                                                ? pc_request.scene.data_revision
-                                                : data_revision;
-                vk_req.colors_revision = pc_request.scene.data_revision != 0
-                                             ? pc_request.scene.data_revision
-                                             : data_revision;
+                vk_req.positions_revision = pc_content_revision;
+                vk_req.colors_revision = pc_content_revision;
                 vk_req.dirty_ranges = pc_request.scene.dirty_ranges;
                 vk_req.force_full_upload = pc_request.scene.force_full_upload;
                 if (frame_settings.point_cloud_mode && has_visible_gaussian_model &&
