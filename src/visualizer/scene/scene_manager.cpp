@@ -3671,11 +3671,6 @@ namespace lfs::vis {
                 throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
             }
 
-            const auto ckpt_load_result = trainer->load_checkpoint(path);
-            if (!ckpt_load_result) {
-                LOG_WARN("Failed to restore checkpoint state: {}", ckpt_load_result.error());
-            }
-
             if (!services().trainerOrNull()) {
                 throw std::runtime_error("No trainer manager available");
             }
