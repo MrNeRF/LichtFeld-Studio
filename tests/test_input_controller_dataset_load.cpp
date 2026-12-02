@@ -425,4 +425,53 @@ namespace lfs::vis {
         EXPECT_NE(failure->error.find(".mp4"), std::string::npos);
     }
 
+    TEST_F(InputControllerDatasetLoadTest, SingleDroppedMcapInsvOsvOpensSlamCapture) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+
+        for (const char* name : {"scan.mcap", "rig.insv", "osmo.osv"}) {
+            std::optional<std::filesystem::path> opened;
+            core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened = e.path; });
+
+            const auto drop_path = std::filesystem::temp_directory_path() / name;
+            controller.handleFileDrop({lfs::core::path_to_utf8(drop_path)});
+
+            ASSERT_TRUE(opened.has_value()) << name;
+            EXPECT_EQ(*opened, drop_path) << name;
+        }
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, DroppedSlamCaptureFoldersOpenSlamWithoutHijackingDatasets) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+
+        const auto base = std::filesystem::temp_directory_path() / "lfs_drop_slam_folders_test";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+
+        // 1. Tersus MCAP folder -> OpenSlamCapture
+        const auto tersus_dir = base / "tersus_capture";
+        std::filesystem::create_directories(tersus_dir / "data");
+        std::ofstream(tersus_dir / "data" / "recording.mcap").put('\0');
+
+        std::optional<std::filesystem::path> opened;
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened = e.path; });
+        controller.handleFileDrop({lfs::core::path_to_utf8(tersus_dir)});
+        ASSERT_TRUE(opened.has_value());
+        EXPECT_EQ(*opened, tersus_dir);
+
+        // 2. Raw image sequence folder (no COLMAP/transforms) -> OpenSlamCapture
+        const auto seq_dir = base / "raw_photos";
+        std::filesystem::create_directories(seq_dir);
+        std::ofstream(seq_dir / "0001.jpg").put('\0');
+        std::ofstream(seq_dir / "0002.jpg").put('\0');
+
+        opened.reset();
+        controller.handleFileDrop({lfs::core::path_to_utf8(seq_dir)});
+        ASSERT_TRUE(opened.has_value());
+        EXPECT_EQ(*opened, seq_dir);
+
+        std::filesystem::remove_all(base, ec);
+    }
+
 } // namespace lfs::vis

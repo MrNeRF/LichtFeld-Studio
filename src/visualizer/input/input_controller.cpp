@@ -10,6 +10,7 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/slam_capture_path.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data_transform.hpp"
 #include "gui/bounds_gizmo.hpp"
@@ -3414,7 +3415,19 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
+            if (extension == ".mcap" || extension == ".insv" || extension == ".osv") {
+                cmd::OpenSlamCapture{.path = dropped_path}.emit();
+                LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
+                         lfs::core::path_to_utf8(dropped_path.filename()));
+                return;
+            }
             if (lfs::io::video::is_supported_video_extension(extension)) {
+                if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                    cmd::OpenSlamCapture{.path = dropped_path}.emit();
+                    LOG_INFO("Opening video in Camera Tracking via drag-and-drop: {}",
+                             lfs::core::path_to_utf8(dropped_path.filename()));
+                    return;
+                }
                 cmd::ShowVideoExtractor{.video_path = dropped_path}.emit();
                 LOG_INFO("Opening video extractor via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
@@ -3432,7 +3445,8 @@ namespace lfs::vis {
                     return static_cast<char>(std::tolower(character));
                 });
 
-            if ((ext == ".licht" || lfs::io::video::is_supported_video_extension(ext)) &&
+            if ((ext == ".licht" || ext == ".mcap" || ext == ".insv" || ext == ".osv" ||
+                 lfs::io::video::is_supported_video_extension(ext)) &&
                 !lfs::core::native_fs::is_directory(filepath)) {
                 skipped_files.push_back(path_str);
                 skipped_video_or_project = true;
@@ -3507,6 +3521,11 @@ namespace lfs::vis {
                         lfs::core::native_fs::exists(filepath / "means_l.webp")) {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
+                    } else if (const auto slam_capture = lfs::core::resolve_slam_capture_path(filepath)) {
+                        cmd::OpenSlamCapture{.path = *slam_capture}.emit();
+                        LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
+                                 lfs::core::path_to_utf8(*slam_capture));
+                        continue;
                     } else {
                         skipped_files.push_back(path_str);
                         has_unrecognized_files = true;

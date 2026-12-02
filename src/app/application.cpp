@@ -30,6 +30,7 @@
 #include "io/embedded_dataset.hpp"
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
+#include "slam/session.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
 #include "training/session_colors.hpp"
@@ -1052,7 +1053,55 @@ namespace lfs::app {
             return exit_code;
         }
 
+        int runHeadlessSlam(const lfs::core::param::TrainingParameters& params) {
+            const auto& capture_path = *params.slam_capture_path;
+            if (!lfs::core::native_fs::exists(capture_path)) {
+                LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(capture_path));
+                return 1;
+            }
+            HeadlessRunCoordinator coordinator;
+            lfs::slam::Options slam_options;
+            slam_options.video = capture_path;
+            lfs::slam::Session session;
+            session.start(slam_options);
+
+            bool stop_sent = false;
+            while (true) {
+                if (!stop_sent && coordinator.stop_token().stop_requested()) {
+                    stop_sent = true;
+                    LOG_INFO("Stopping SLAM reconstruction...");
+                    session.stop();
+                    break;
+                }
+                const auto snap = session.snapshot();
+                if (!snap->running)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            session.stop();
+            const auto final_snap = session.snapshot();
+            if (!final_snap->error.empty()) {
+                LOG_ERROR("SLAM reconstruction failed: {}", final_snap->error);
+                return 1;
+            }
+            if (final_snap->state == "Stopped" || coordinator.stop_token().stop_requested()) {
+                LOG_WARN("SLAM reconstruction stopped before completion");
+                return 130;
+            }
+            LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
+                     final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                     final_snap->image_rmse, final_snap->message);
+            if (!params.dataset.output_path.empty()) {
+                LOG_INFO("Exporting COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
+                session.exportColmap(params.dataset.output_path);
+            }
+            return 0;
+        }
+
         int runHeadless(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
+            if (params->slam_capture_path) {
+                return runHeadlessSlam(*params);
+            }
             if (params->dataset.data_path.empty() &&
                 !params->resume_checkpoint &&
                 !params->resume_project) {
@@ -1773,6 +1822,10 @@ namespace lfs::app {
             }
             if (!params->dataset.data_path.empty() && !lfs::core::native_fs::exists(params->dataset.data_path)) {
                 LOG_ERROR("Dataset not found: {}", lfs::core::path_to_utf8(params->dataset.data_path));
+                return 1;
+            }
+            if (params->slam_capture_path && !lfs::core::native_fs::exists(*params->slam_capture_path)) {
+                LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(*params->slam_capture_path));
                 return 1;
             }
 

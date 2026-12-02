@@ -2484,4 +2484,48 @@ def _lfs_format_code(code, comment_preamble):
         return result;
     }
 
+    bool open_slam_capture(const std::filesystem::path& path,
+                           const bool auto_start,
+                           const std::filesystem::path& output_path) {
+        if (const auto init = ensure_initialized(); !init) {
+            LOG_ERROR("Cannot open SLAM capture: Python initialization failed");
+            return false;
+        }
+        ensure_builtin_ui_registered();
+        const GilAcquire gil;
+
+        PyObject* slam_mod = PyImport_ImportModule("lfs_plugins.slam_panel");
+        if (!slam_mod) {
+            PyErr_Print();
+            LOG_ERROR("Failed to import lfs_plugins.slam_panel");
+            return false;
+        }
+        PyObject* open_fn = PyObject_GetAttrString(slam_mod, "open_video");
+        Py_DECREF(slam_mod);
+        if (!open_fn || !PyCallable_Check(open_fn)) {
+            Py_XDECREF(open_fn);
+            PyErr_Clear();
+            LOG_ERROR("lfs_plugins.slam_panel.open_video is unavailable");
+            return false;
+        }
+
+        const std::string path_utf8 = lfs::core::path_to_utf8(path);
+        const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
+        PyObject* py_args = PyTuple_New(3);
+        PyTuple_SET_ITEM(py_args, 0, PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size())));
+        PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
+        PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
+
+        PyObject* py_res = PyObject_CallObject(open_fn, py_args);
+        Py_DECREF(py_args);
+        Py_DECREF(open_fn);
+        if (!py_res) {
+            PyErr_Print();
+            LOG_ERROR("Failed to open SLAM capture '{}' in Camera Tracking panel", path_utf8);
+            return false;
+        }
+        Py_DECREF(py_res);
+        return true;
+    }
+
 } // namespace lfs::python

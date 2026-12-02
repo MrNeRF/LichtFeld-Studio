@@ -565,11 +565,30 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] std::vector<DialogFilter> slamCaptureFilters() {
             std::vector<std::string> extensions;
-            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 1);
+            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 3);
             for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
                 extensions.emplace_back(ext);
+            extensions.emplace_back(".insv");
+            extensions.emplace_back(".osv");
             extensions.emplace_back(".mcap");
             return {makeFilter("Video & MCAP Captures", std::move(extensions))};
+        }
+
+        [[nodiscard]] std::vector<DialogFilter> newProjectSourceFilters() {
+            std::vector<std::string> all_extensions{
+                ".ply", ".sog", ".ssog", ".spz", ".glb", ".rad",
+                ".usd", ".usda", ".usdc", ".usdz"};
+            for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
+                all_extensions.emplace_back(ext);
+            all_extensions.emplace_back(".insv");
+            all_extensions.emplace_back(".osv");
+            all_extensions.emplace_back(".mcap");
+            auto filters = std::vector<DialogFilter>{makeFilter("Supported Files", std::move(all_extensions))};
+            auto splat = pointCloudFilters();
+            auto captures = slamCaptureFilters();
+            filters.insert(filters.end(), splat.begin(), splat.end());
+            filters.insert(filters.end(), captures.begin(), captures.end());
+            return filters;
         }
 
         [[nodiscard]] std::vector<DialogFilter> editorFilters(const editor::DocumentKind kind, const bool save) {
@@ -826,6 +845,12 @@ namespace lfs::vis::gui {
     std::filesystem::path OpenSlamCaptureFileDialog(const std::filesystem::path& defaultPath) {
         std::filesystem::path result;
         runDialog(makeOpenFileRequest(slamCaptureFilters(), defaultPath), result);
+        return result;
+    }
+
+    std::filesystem::path OpenNewProjectFileDialog(const std::filesystem::path& defaultPath) {
+        std::filesystem::path result;
+        runDialog(makeOpenFileRequest(newProjectSourceFilters(), defaultPath), result);
         return result;
     }
 

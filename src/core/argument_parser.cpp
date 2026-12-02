@@ -11,6 +11,7 @@
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
+#include "core/slam_capture_path.hpp"
 #include "core/user_paths.hpp"
 #include "io/exporter.hpp"
 #include "io/project_path.hpp"
@@ -776,7 +777,7 @@ namespace {
             // =============================================================================
             ::args::Group paths_sep(parser, " ");
             ::args::Group paths_group(parser, "TRAINING PATHS:");
-            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data: a dataset folder or an untrained .licht project", {'d', "data-path"});
+            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)", {'d', "data-path"});
             ::args::ValueFlag<std::string> output_path(paths_group, "output_path", "Directory for the project file and --export files", {'o', "output-path"});
             ::args::ValueFlag<std::string> output_name(paths_group, "output_name", "Name of the project file and --export files (default project.licht and splat_ITER)", {"output-name"});
             ::args::ValueFlag<std::string> config_file(paths_group, "config_file", "LichtFeldStudio config file (json)", {"config"});
@@ -999,7 +1000,7 @@ namespace {
             ::args::Group ui_sep(parser, " ");
             ::args::Group ui_group(parser, "UI OPTIONS:");
             ::args::Flag headless(ui_group, "headless", lfs::core::args::optimization_cli_help("--headless"), {"headless"});
-            ::args::Flag auto_train(ui_group, "train", "Start training immediately on startup", {"train"});
+            ::args::Flag auto_train(ui_group, "start", "Start training or SLAM reconstruction immediately on startup", {"train", "start"});
             ::args::Flag safe_mode(ui_group, "safe_mode", "Start with user plugins disabled (recovery mode)", {"safe-mode"});
             ::args::Flag reset_preferences(ui_group, "reset_preferences", "Back up and reset application preferences", {"reset-preferences"});
             ::args::Flag reset_layout(ui_group, "reset_layout", "Back up and reset the UI layout", {"reset-layout"});
@@ -1434,11 +1435,30 @@ namespace {
                     return static_cast<char>(std::tolower(character));
                 });
             const bool data_path_is_project = data_extension == ".licht";
+            const auto resolved_slam_capture =
+                (has_data_path && !data_path_is_project && !has_resume)
+                    ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
+                    : std::nullopt;
 
             // Training mode requires both data-path and output-path.
-            // Exceptions: a .licht carries its own destination, and resume mode
-            // can work without explicit paths (extracted from checkpoint).
-            if (has_data_path && (has_output_path || data_path_is_project)) {
+            // Exceptions: a .licht carries its own destination, a SLAM capture
+            // opens directly in Camera Tracking (or exports to -o when given),
+            // and resume mode can work without explicit paths (extracted from checkpoint).
+            if (resolved_slam_capture) {
+                params.slam_capture_path = *resolved_slam_capture;
+                if (has_output_path) {
+                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                    if (create_output_directory && !validate_only) {
+                        std::error_code ec;
+                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
+                        if (ec) {
+                            return std::unexpected(std::format(
+                                "Failed to create output directory '{}': {}",
+                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
+                        }
+                    }
+                }
+            } else if (has_data_path && (has_output_path || data_path_is_project)) {
                 if (data_path_is_project) {
                     if (!lfs::io::project::isPublishedLichtPath(data_path_value)) {
                         return std::unexpected(
@@ -2584,7 +2604,7 @@ Evaluation options:
                 return arg == flag || (arg.starts_with(flag) && arg.size() > flag.size() && arg[flag.size()] == '=');
             });
         };
-        for (const std::string_view flag : {"-i", "--iter", "--eval-steps", "--resume", "--init", "--train", "-v",
+        for (const std::string_view flag : {"-i", "--iter", "--eval-steps", "--resume", "--init", "--train", "--start", "-v",
                                             "--view", "--export", "--save-project-at-iter", "--render-camera-path"}) {
             if (given(flag)) {
                 error = std::format(

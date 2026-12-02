@@ -8,6 +8,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <core/logger.hpp>
+#include <core/native_fs.hpp>
+#include <core/slam_capture_path.hpp>
 #include <mutex>
 #include <optional>
 #include <slam/recording_playback.hpp>
@@ -348,10 +350,16 @@ namespace lfs::slam {
 
     RecordingPlayback::RecordingPlayback(std::function<void()> callback) : impl_(std::make_unique<Impl>(std::move(callback))) {}
     RecordingPlayback::~RecordingPlayback() = default;
-    void RecordingPlayback::open(const std::filesystem::path& video, CameraVendor vendor, int width) {
-        if (video.empty() || width <= 0 || width > 4096)
+    void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width) {
+        if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
+        std::filesystem::path video = requested_video;
+        std::error_code resolve_ec;
+        if (lfs::core::native_fs::is_directory(video, resolve_ec)) {
+            if (const auto resolved = lfs::core::resolve_slam_capture_path(video); resolved && *resolved != video)
+                video = *resolved;
+        }
         auto& d = *impl_;
         {
             std::lock_guard lock(d.mutex);
