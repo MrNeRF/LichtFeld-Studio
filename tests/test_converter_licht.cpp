@@ -22,6 +22,7 @@
 #include "core/splat_data_transform.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/animated_splat_container.hpp"
+#include "io/formats/asog_stream.hpp"
 #include "io/formats/ply.hpp"
 #include "io/loader.hpp"
 #include "io/project_document.hpp"
@@ -341,6 +342,58 @@ namespace {
         params.output_path = temp_dir / "rejected";
         EXPECT_NE(lfs::app::run_converter(params), 0);
         EXPECT_FALSE(fs::exists(params.output_path));
+    }
+
+    TEST_F(ConverterLichtTest, AsogReadsSegmentBoundsAndFivePlaneSignedValues) {
+        constexpr unsigned char compressed[]{120, 156, 99, 248, 207, 200, 248, 159, 129,
+                                             17, 8, 1, 15, 16, 2, 3};
+        const nlohmann::json descriptor{{"count", 2u}, {"channels", 1u}, {"planes", 5u},
+                                        {"byteOffset", 0u}, {"byteLength", sizeof(compressed)},
+                                        {"delta", true}, {"zigzag", true}};
+        const nlohmann::json manifest{
+            {"format", "asog"}, {"version", 2}, {"count", 2u}, {"streams", nlohmann::json::array()},
+            {"segments", nlohmann::json::array({{{"count", 2u}, {"byteOffset", 0u}, {"byteLength", sizeof(compressed)},
+                                                {"streams", nlohmann::json::array({descriptor})}}})}};
+        const auto metadata = manifest.dump();
+        const uint64_t payload_offset = (64 + metadata.size() + 63) & ~uint64_t{63};
+        const animated::Header header{{'A', 'S', 'O', 'G'}, 0, 0, 64, metadata.size(), payload_offset, sizeof(compressed), 0, 0};
+        std::string bytes(reinterpret_cast<const char*>(&header), sizeof(header));
+        bytes += metadata;
+        bytes.resize(payload_offset, '\0');
+        bytes.append(reinterpret_cast<const char*>(compressed), sizeof(compressed));
+        std::istringstream input(bytes);
+        const auto file = asog::open(input);
+        const auto blocks = asog::stream_blocks(file);
+        ASSERT_EQ(blocks.size(), 1u);
+        const auto& block = blocks.front();
+        const auto stream = asog::Stream::parse(block.descriptors->at(0), block.rows, 1, block.offset, block.length);
+        const auto decoded = stream.inflate(input, file);
+        const auto first = stream.value(decoded, 0, 0, 0);
+        EXPECT_EQ(first, 0x101ff0100LL / 2);
+        EXPECT_EQ(stream.value(decoded, 1, 0, first), first - 256);
+        EXPECT_THROW((void)asog::Stream::parse(descriptor, 2, 1, 0, sizeof(compressed) - 1), std::runtime_error);
+        auto wrong_size = stream;
+        wrong_size.rows = 1;
+        EXPECT_THROW((void)wrong_size.inflate(input, file), std::runtime_error);
+    }
+
+    TEST_F(ConverterLichtTest, AsogDequantizesAxialTranslationSeparatelyFromAngularMotion) {
+        const nlohmann::json manifest = nlohmann::json::parse(R"({
+            "mu":{"scale":2048},"logsigma":{"min":0,"max":0,"bits":8},
+            "motion":{"qp":2,"qa":8,"sm":2,"midO":3,"midG":2,"r_min":0.02,"mref_samples":9}
+        })");
+        const auto q = asog::MotionQuantization::parse(manifest);
+        asog::QuantizedMotion encoded{.center = 512, .duration = 255,
+                                      .rotation = {3, 0, 0, 1, 0, 0, 3, 0, 0},
+                                      .translation = {1, 1, 1, 1, 1}};
+        const auto decoded = asog::decode_motion(q, encoded, {1, 0, 0});
+        EXPECT_DOUBLE_EQ(decoded.center, 0.25);
+        EXPECT_DOUBLE_EQ(decoded.rotation[0], 0.003);
+        EXPECT_DOUBLE_EQ(decoded.rotation[3], 0.003);
+        EXPECT_NEAR(decoded.axial_dot[0], 0.000003, 1e-14);
+        EXPECT_NEAR(decoded.axial_dot[2], 0.000006, 1e-14);
+        encoded.duration = 256;
+        EXPECT_THROW((void)asog::decode_motion(q, encoded, {1, 0, 0}), std::runtime_error);
     }
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {
