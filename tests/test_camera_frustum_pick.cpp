@@ -2,14 +2,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "io/formats/colmap.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <numbers>
 #include <tuple>
 #include <vector>
 
@@ -117,6 +120,166 @@ namespace {
             camera->prepare_undistortion();
         }
         expect_changed_and_uncached();
+    }
+
+    namespace {
+        std::shared_ptr<Camera> makeSyntheticCamera(
+            const lfs::core::CameraModelType model,
+            const int width,
+            const int height,
+            const float fx,
+            const float fy,
+            const std::vector<float>& radial,
+            const std::vector<float>& tangential,
+            const int uid) {
+            auto r = lfs::core::Tensor::eye(3, lfs::core::Device::CPU);
+            auto t = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
+            auto rad = radial.empty()
+                           ? lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32)
+                           : lfs::core::Tensor::from_vector(radial, {radial.size()}, lfs::core::Device::CPU);
+            auto tan = tangential.empty()
+                           ? lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32)
+                           : lfs::core::Tensor::from_vector(tangential, {tangential.size()}, lfs::core::Device::CPU);
+            return std::make_shared<Camera>(
+                r, t, fx, fy, width * 0.5f, height * 0.5f,
+                std::move(rad), std::move(tan), model,
+                "cam_" + std::to_string(uid), std::filesystem::path{}, std::filesystem::path{},
+                width, height, uid);
+        }
+    } // namespace
+
+    TEST(CameraLensGeometryTest, AllLensModelsProduceDistinctOpticallyAccurateShapes) {
+        using namespace lfs::core;
+        constexpr float kPi = std::numbers::pi_v<float>;
+
+        // 1. Anisotropic pinhole respects both FoVx and FoVy.
+        const auto pinhole = makeSyntheticCamera(
+            CameraModelType::PINHOLE, 1600, 900, 800.0f, 900.0f, {}, {}, 1);
+        const auto pinhole_spec = computeCameraLensSpec(*pinhole);
+        EXPECT_EQ(pinhole_spec.shape, CameraLensShape::Pinhole);
+        EXPECT_EQ(cameraLensEdgeCount(pinhole_spec.shape), kPinholeLensEdgeCount);
+        EXPECT_NEAR(pinhole_spec.half_width, 1.0f, 1e-3f);
+        EXPECT_NEAR(pinhole_spec.half_height, 0.5f, 1e-3f);
+
+        // 2. Orthographic produces parallel box prism (front and back faces identical size).
+        const auto ortho = makeSyntheticCamera(
+            CameraModelType::ORTHO, 1600, 800, 800.0f, 800.0f, {}, {}, 2);
+        const auto ortho_spec = computeCameraLensSpec(*ortho);
+        EXPECT_EQ(ortho_spec.shape, CameraLensShape::Orthographic);
+        EXPECT_EQ(cameraLensEdgeCount(ortho_spec.shape), kOrthoLensEdgeCount);
+        glm::vec3 front_a{}, front_b{}, back_a{}, back_b{};
+        bool is_arrow = false;
+        ASSERT_TRUE(cameraLensEdgeLocal(ortho_spec, 0, front_a, front_b, is_arrow));
+        ASSERT_TRUE(cameraLensEdgeLocal(ortho_spec, 4, back_a, back_b, is_arrow));
+        EXPECT_FLOAT_EQ(front_a.x, back_a.x);
+        EXPECT_FLOAT_EQ(front_a.y, back_a.y);
+        EXPECT_FLOAT_EQ(front_a.z, -1.0f);
+        EXPECT_FLOAT_EQ(back_a.z, 0.0f);
+
+        // 3. Super-hemispherical 200-degree circular fisheye wraps past equator (z > 0 at rim).
+        // Equidistant: half_px / f = theta_rad -> 1440 / 825 = 1.745 rad (~100 deg half-FOV, 200 deg full FOV).
+        const auto fisheye_200 = makeSyntheticCamera(
+            CameraModelType::FISHEYE, 2880, 2880, 825.0f, 825.0f, {0.0f, 0.0f, 0.0f, 0.0f}, {}, 3);
+        const auto fe200_spec = computeCameraLensSpec(*fisheye_200);
+        EXPECT_EQ(fe200_spec.shape, CameraLensShape::Fisheye);
+        EXPECT_EQ(cameraLensEdgeCount(fe200_spec.shape), kFisheyeLensEdgeCount);
+        EXPECT_GT(fe200_spec.theta_x, kPi * 0.5f);
+        EXPECT_NEAR(fe200_spec.theta_x, 1440.0f / 825.0f, 1e-2f);
+        EXPECT_NEAR(fe200_spec.theta_y, 1440.0f / 825.0f, 1e-2f);
+        const glm::vec3 rim_pt = fisheyeDomePointLocal(1.0f, 0.0f, fe200_spec.theta_x, fe200_spec.theta_y);
+        EXPECT_GT(rim_pt.z, 0.0f); // Super-hemispherical rim curves behind optical center plane!
+        EXPECT_NEAR(glm::length(rim_pt), kFisheyeDomeRadius, 1e-4f);
+
+        // 4. Wide 16:10 thin-prism fisheye produces an elliptical spherical cap (theta_x > theta_y).
+        const auto tp_fisheye = makeSyntheticCamera(
+            CameraModelType::THIN_PRISM_FISHEYE, 1920, 1200, 720.0f, 720.0f,
+            {-0.03f, 0.005f, 0.0f, 0.0f}, {0.001f, -0.001f, 0.0f, 0.0f}, 4);
+        const auto tp_spec = computeCameraLensSpec(*tp_fisheye);
+        EXPECT_EQ(tp_spec.shape, CameraLensShape::Fisheye);
+        EXPECT_GT(tp_spec.theta_x, tp_spec.theta_y + 0.25f);
+
+        // 5. Equirectangular produces a UNIFORM 360-degree sphere (no 2:1 ellipsoid stretch).
+        const auto equirect = makeSyntheticCamera(
+            CameraModelType::EQUIRECTANGULAR, 4096, 2048, 20.0f, 20.0f, {}, {}, 5);
+        const auto eq_spec = computeCameraLensSpec(*equirect);
+        EXPECT_EQ(eq_spec.shape, CameraLensShape::Equirectangular);
+        EXPECT_EQ(cameraLensEdgeCount(eq_spec.shape), kEquirectLensEdgeCount);
+        const glm::mat4 eq_model = cameraLensModelMatrix(eq_spec, glm::mat4(1.0f), 1.0f);
+        EXPECT_NEAR(glm::length(glm::vec3(eq_model[0])), 1.0f, 1e-5f);
+        EXPECT_NEAR(glm::length(glm::vec3(eq_model[1])), 1.0f, 1e-5f);
+        EXPECT_NEAR(glm::length(glm::vec3(eq_model[2])), 1.0f, 1e-5f);
+        float max_x = 0.0f, max_y = 0.0f, max_z = 0.0f;
+        for (uint32_t e = 0; e < kEquirectLensRingSegments * 3u; ++e) {
+            glm::vec3 a{}, b{};
+            ASSERT_TRUE(cameraLensEdgeLocal(eq_spec, e, a, b, is_arrow));
+            EXPECT_NEAR(glm::length(a), kEquirectSphereRadius, 1e-4f);
+            max_x = std::max(max_x, std::abs(a.x));
+            max_y = std::max(max_y, std::abs(a.y));
+            max_z = std::max(max_z, std::abs(a.z));
+        }
+        EXPECT_NEAR(max_x, kEquirectSphereRadius, 1e-3f);
+        EXPECT_NEAR(max_y, kEquirectSphereRadius, 1e-3f);
+        EXPECT_NEAR(max_z, kEquirectSphereRadius, 1e-3f);
+    }
+
+    TEST(CameraLensPickTest, PickingMatchesRenderedLensGeometryAcrossAllModels) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "requires CUDA";
+
+        using namespace lfs::core;
+        const auto engine = RenderingEngine::create();
+
+        // Viewer at (0, 0, 4) looking along -Z toward origin.
+        CameraFrustumPickRequest req;
+        req.viewport_size = {1280.0f, 720.0f};
+        req.viewport.size = {1280, 720};
+        req.viewport.rotation = glm::mat3(1.0f);
+        req.viewport.translation = {0.0f, 0.0f, 4.0f};
+        req.viewport.focal_length_mm = 35.0f;
+        req.scale = 1.0f;
+
+        const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(req.viewport.size, req.viewport.focal_length_mm);
+        const auto project_world = [&](const glm::vec3& world) -> glm::vec2 {
+            const glm::vec3 v = world - req.viewport.translation;
+            return {
+                req.viewport_size.x * 0.5f + v.x * fx / -v.z,
+                req.viewport_size.y * 0.5f - v.y * fy / -v.z,
+            };
+        };
+
+        // 1. 200-deg circular fisheye: rim wraps behind z = 0 (z = +r*sin(10 deg)), radius = 0.75 at scale=1.
+        const auto fe_cam = makeSyntheticCamera(
+            CameraModelType::FISHEYE, 2880, 2880, 825.0f, 825.0f, {0.0f, 0.0f, 0.0f, 0.0f}, {}, 10);
+        const auto fe_spec = computeCameraLensSpec(*fe_cam);
+        const glm::vec3 fe_rim = fisheyeDomePointLocal(1.0f, 0.0f, fe_spec.theta_x, fe_spec.theta_y);
+        req.mouse_pos = project_world(fe_rim);
+        auto picked = engine->pickCameraFrustum({fe_cam}, req);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(*picked, 10);
+
+        // 2. Orthographic camera: picking its back sensor rectangle edge (z = 0, y = +half_h) hits it.
+        const auto ortho_cam = makeSyntheticCamera(
+            CameraModelType::ORTHO, 1600, 800, 800.0f, 800.0f, {}, {}, 20);
+        const auto ortho_spec = computeCameraLensSpec(*ortho_cam);
+        req.mouse_pos = project_world({0.0f, ortho_spec.half_height, 0.0f});
+        picked = engine->pickCameraFrustum({ortho_cam}, req);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(*picked, 20);
+
+        // 3. Equirectangular 360 camera: picking exact sphere equator (x = +kEquirectSphereRadius, y = 0, z = 0) hits it,
+        // and picking well outside the uniform sphere radius misses it.
+        const auto eq_cam = makeSyntheticCamera(
+            CameraModelType::EQUIRECTANGULAR, 4096, 2048, 20.0f, 20.0f, {}, {}, 30);
+        req.mouse_pos = project_world({kEquirectSphereRadius, 0.0f, 0.0f});
+        picked = engine->pickCameraFrustum({eq_cam}, req);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(*picked, 30);
+
+        req.mouse_pos = project_world({kEquirectSphereRadius * 2.2f, 0.0f, 0.0f});
+        picked = engine->pickCameraFrustum({eq_cam}, req);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(*picked, -1);
     }
 
 } // namespace

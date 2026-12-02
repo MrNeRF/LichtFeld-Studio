@@ -5,6 +5,7 @@
 #include "gui/gui_manager.hpp"
 #include "control/command_api.hpp"
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
@@ -1706,8 +1707,12 @@ namespace lfs::vis::gui {
             // 2. Active tracked 3D sparse SLAM sighting rays + delicate glowing emerald landmark sparks.
             if (overlay.options.show_sighting_rays && overlay.has_sighting_origin) {
                 const glm::vec4 ray_col(0.16f, 0.96f, 0.62f, 0.24f);
-                for (const auto& target : overlay.sighting_ray_targets) {
-                    addProjectedOverlayLine(params, panel, settings, overlay.sighting_origin, target,
+                const bool per_ray_origin =
+                    overlay.sighting_ray_origins.size() == overlay.sighting_ray_targets.size();
+                for (size_t i = 0; i < overlay.sighting_ray_targets.size(); ++i) {
+                    const glm::vec3 origin = per_ray_origin ? overlay.sighting_ray_origins[i]
+                                                            : overlay.sighting_origin;
+                    addProjectedOverlayLine(params, panel, settings, origin, overlay.sighting_ray_targets[i],
                                             ray_col, 1.05f, true);
                 }
             }
@@ -1718,55 +1723,241 @@ namespace lfs::vis::gui {
                 }
             }
 
-            // 3. Live 3D camera frustum + translucent electric-cyan forward scanning beam cone.
+            // 3. Live lens-accurate 3D camera representation + translucent forward scanning beam.
             if (overlay.options.show_scan_beam || overlay.options.show_camera_frustum) {
                 for (const auto& fr : overlay.live_frustums) {
-                    if (overlay.options.show_scan_beam) {
-                        const float beam_d = unit * 1.85f;
-                        const float bw = beam_d * fr.half_w_ratio;
-                        const float bh = beam_d * fr.half_h_ratio;
-                        const glm::vec3 b_tl = fr.center + fr.forward * beam_d - fr.right * bw - fr.down * bh;
-                        const glm::vec3 b_tr = fr.center + fr.forward * beam_d + fr.right * bw - fr.down * bh;
-                        const glm::vec3 b_br = fr.center + fr.forward * beam_d + fr.right * bw + fr.down * bh;
-                        const glm::vec3 b_bl = fr.center + fr.forward * beam_d - fr.right * bw + fr.down * bh;
+                    const auto shape = lfs::core::cameraLensShapeForModel(fr.model_type);
+                    const glm::vec3 up = -fr.down;
+                    const glm::vec4 c_near = fr.lens_index == 0
+                                                 ? glm::vec4(0.14f, 0.92f, 1.00f, 0.21f)
+                                                 : glm::vec4(0.32f, 0.85f, 1.00f, 0.15f);
+                    const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
+                    const glm::vec4 fc = fr.lens_index == 0 ? glm::vec4(1.00f, 0.78f, 0.22f, 1.00f)
+                                                            : glm::vec4(0.14f, 0.90f, 1.00f, 1.00f);
+                    const glm::vec4 fc2 = fr.lens_index == 0 ? glm::vec4(1.00f, 0.95f, 0.76f, 1.00f)
+                                                             : glm::vec4(0.75f, 0.98f, 1.00f, 1.00f);
 
-                        const glm::vec4 c_near = fr.lens_index == 0
-                                                     ? glm::vec4(0.14f, 0.92f, 1.00f, 0.21f)
-                                                     : glm::vec4(0.32f, 0.85f, 1.00f, 0.15f);
-                        const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
-                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tl, b_tr, c_near, c_far, c_far, true);
-                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tr, b_br, c_near, c_far, c_far, true);
-                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_br, b_bl, c_near, c_far, c_far, true);
-                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_bl, b_tl, c_near, c_far, c_far, true);
-                    }
+                    if (shape == lfs::core::CameraLensShape::Fisheye) {
+                        const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
+                        const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
+                        const auto dome_dir = [&](const float s_frac, const float phi) -> glm::vec3 {
+                            const float theta = s_frac * lfs::core::fisheyeRimTheta(phi, tx, ty);
+                            const float st = std::sin(theta);
+                            return fr.right * (st * std::cos(phi)) +
+                                   up * (st * std::sin(phi)) +
+                                   fr.forward * std::cos(theta);
+                        };
 
-                    if (overlay.options.show_camera_frustum) {
-                        // Crisp amber-gold frustum pyramid with bright cream-gold front aperture.
+                        const float dome_r = unit * 0.34f;
+                        if (overlay.options.show_scan_beam) {
+                            constexpr int kBeamSegs = 24;
+                            const float beam_near = dome_r * 0.85f;
+                            const float beam_far = unit * 1.48f;
+                            const glm::vec4 dome_sheen(c_near.r, c_near.g, c_near.b, c_near.a * 0.55f);
+                            const glm::vec3 pole_near = fr.center + fr.forward * beam_near;
+                            for (int i = 0; i < kBeamSegs; ++i) {
+                                const float phi0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const float phi1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const glm::vec3 d0 = dome_dir(1.0f, phi0);
+                                const glm::vec3 d1 = dome_dir(1.0f, phi1);
+                                const glm::vec3 m0 = dome_dir(0.55f, phi0);
+                                const glm::vec3 m1 = dome_dir(0.55f, phi1);
+                                // Outer translucent spherical scan skirt expanding along the lens FOV boundary.
+                                const glm::vec3 n0 = fr.center + d0 * beam_near;
+                                const glm::vec3 n1 = fr.center + d1 * beam_near;
+                                const glm::vec3 f0 = fr.center + d0 * beam_far;
+                                const glm::vec3 f1 = fr.center + d1 * beam_far;
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f0, f1, c_near, c_far, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f1, n1, c_near, c_far, c_near, true);
+                                // Soft glowing dome sheen across the curved lens cap.
+                                appendProjectedFilledTriangle(
+                                    params, panel, settings,
+                                    pole_near,
+                                    fr.center + m0 * beam_near,
+                                    fr.center + m1 * beam_near,
+                                    dome_sheen,
+                                    glm::vec4(c_near.r, c_near.g, c_near.b, c_near.a * 0.30f),
+                                    glm::vec4(c_near.r, c_near.g, c_near.b, c_near.a * 0.30f),
+                                    true);
+                            }
+                        }
+
+                        if (overlay.options.show_camera_frustum) {
+                            constexpr int kRingSegs = 24;
+                            constexpr int kMeridianSegs = 5;
+                            // Bright outer aperture rim ring and mid-dome latitude ring.
+                            glm::vec3 prev_rim = fr.center + dome_dir(1.0f, 0.0f) * dome_r;
+                            glm::vec3 prev_mid = fr.center + dome_dir(0.55f, 0.0f) * dome_r;
+                            for (int i = 1; i <= kRingSegs; ++i) {
+                                const float phi = static_cast<float>(i) * (2.0f * glm::pi<float>() / kRingSegs);
+                                const glm::vec3 cur_rim = fr.center + dome_dir(1.0f, phi) * dome_r;
+                                const glm::vec3 cur_mid = fr.center + dome_dir(0.55f, phi) * dome_r;
+                                addProjectedOverlayLine(params, panel, settings, prev_rim, cur_rim, fc2, 2.8f, false);
+                                addProjectedOverlayLine(params, panel, settings, prev_mid, cur_mid, fc, 2.0f, false);
+                                prev_rim = cur_rim;
+                                prev_mid = cur_mid;
+                            }
+                            // 4 curved meridian dome ribs sweeping from pole to rim.
+                            for (int m = 0; m < 4; ++m) {
+                                const float phi = static_cast<float>(m) * (0.5f * glm::pi<float>());
+                                glm::vec3 prev = fr.center + fr.forward * dome_r;
+                                for (int s = 1; s <= kMeridianSegs; ++s) {
+                                    const float s_frac = static_cast<float>(s) / static_cast<float>(kMeridianSegs);
+                                    const glm::vec3 cur = fr.center + dome_dir(s_frac, phi) * dome_r;
+                                    addProjectedOverlayLine(params, panel, settings, prev, cur, fc, 2.4f, false);
+                                    prev = cur;
+                                }
+                            }
+                            // 4 optical-center boundary rays + optical-axis forward tick.
+                            for (int b = 0; b < 4; ++b) {
+                                const float phi = (static_cast<float>(b) + 0.5f) * (0.5f * glm::pi<float>());
+                                addProjectedOverlayLine(params, panel, settings,
+                                                        fr.center, fr.center + dome_dir(1.0f, phi) * dome_r,
+                                                        fc, 2.1f, false);
+                            }
+                            addProjectedOverlayLine(params, panel, settings,
+                                                    fr.center + fr.forward * dome_r,
+                                                    fr.center + fr.forward * (dome_r * 1.42f),
+                                                    fc2, 2.2f, false);
+                            // Glowing camera origin core dot.
+                            appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
+                                                  glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
+                                                  glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                        }
+                    } else if (shape == lfs::core::CameraLensShape::Equirectangular) {
+                        const float sphere_r = unit * 0.28f;
+                        if (overlay.options.show_scan_beam) {
+                            constexpr int kHaloSegs = 24;
+                            const float r_far = unit * 1.20f;
+                            for (int i = 0; i < kHaloSegs; ++i) {
+                                const float phi0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kHaloSegs);
+                                const float phi1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kHaloSegs);
+                                const glm::vec3 d0 = fr.right * std::sin(phi0) + fr.forward * std::cos(phi0);
+                                const glm::vec3 d1 = fr.right * std::sin(phi1) + fr.forward * std::cos(phi1);
+                                appendProjectedFilledTriangle(params, panel, settings,
+                                                              fr.center + d0 * sphere_r,
+                                                              fr.center + d0 * r_far,
+                                                              fr.center + d1 * r_far,
+                                                              c_near, c_far, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings,
+                                                              fr.center + d0 * sphere_r,
+                                                              fr.center + d1 * r_far,
+                                                              fr.center + d1 * sphere_r,
+                                                              c_near, c_far, c_near, true);
+                            }
+                        }
+                        if (overlay.options.show_camera_frustum) {
+                            constexpr int kRingSegs = 24;
+                            const auto draw_ring = [&](const glm::vec3& axis_u, const glm::vec3& axis_v,
+                                                       const glm::vec4& col, const float thick) {
+                                glm::vec3 prev = fr.center + axis_u * sphere_r;
+                                for (int i = 1; i <= kRingSegs; ++i) {
+                                    const float a = static_cast<float>(i) * (2.0f * glm::pi<float>() / kRingSegs);
+                                    const glm::vec3 cur = fr.center + (axis_u * std::cos(a) + axis_v * std::sin(a)) * sphere_r;
+                                    addProjectedOverlayLine(params, panel, settings, prev, cur, col, thick, false);
+                                    prev = cur;
+                                }
+                            };
+                            draw_ring(fr.forward, fr.right, fc2, 2.6f);
+                            draw_ring(fr.forward, up, fc, 2.2f);
+                            draw_ring(fr.right, up, fc, 2.2f);
+                            addProjectedOverlayLine(params, panel, settings,
+                                                    fr.center + fr.forward * sphere_r,
+                                                    fr.center + fr.forward * (sphere_r * 1.55f),
+                                                    fc2, 2.4f, false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
+                                                  glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
+                                                  glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                        }
+                    } else if (shape == lfs::core::CameraLensShape::Orthographic) {
                         const float fr_sz = unit * 0.34f;
                         const float fw = fr_sz * fr.half_w_ratio;
                         const float fh = fr_sz * fr.half_h_ratio;
-                        const glm::vec3 p_tl = fr.center + fr.forward * fr_sz - fr.right * fw - fr.down * fh;
-                        const glm::vec3 p_tr = fr.center + fr.forward * fr_sz + fr.right * fw - fr.down * fh;
-                        const glm::vec3 p_br = fr.center + fr.forward * fr_sz + fr.right * fw + fr.down * fh;
-                        const glm::vec3 p_bl = fr.center + fr.forward * fr_sz - fr.right * fw + fr.down * fh;
-                        const glm::vec4 fc = fr.lens_index == 0 ? glm::vec4(1.00f, 0.78f, 0.22f, 1.00f)
-                                                                : glm::vec4(0.14f, 0.90f, 1.00f, 1.00f);
-                        const glm::vec4 fc2 = fr.lens_index == 0 ? glm::vec4(1.00f, 0.95f, 0.76f, 1.00f)
-                                                                 : glm::vec4(0.75f, 0.98f, 1.00f, 1.00f);
-                        addProjectedOverlayLine(params, panel, settings, fr.center, p_tl, fc, 2.6f, false);
-                        addProjectedOverlayLine(params, panel, settings, fr.center, p_tr, fc, 2.6f, false);
-                        addProjectedOverlayLine(params, panel, settings, fr.center, p_br, fc, 2.6f, false);
-                        addProjectedOverlayLine(params, panel, settings, fr.center, p_bl, fc, 2.6f, false);
-                        addProjectedOverlayLine(params, panel, settings, p_tl, p_tr, fc2, 2.8f, false);
-                        addProjectedOverlayLine(params, panel, settings, p_tr, p_br, fc2, 2.8f, false);
-                        addProjectedOverlayLine(params, panel, settings, p_br, p_bl, fc2, 2.8f, false);
-                        addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, fc2, 2.8f, false);
+                        const glm::vec3 b_tl = fr.center - fr.right * fw - fr.down * fh;
+                        const glm::vec3 b_tr = fr.center + fr.right * fw - fr.down * fh;
+                        const glm::vec3 b_br = fr.center + fr.right * fw + fr.down * fh;
+                        const glm::vec3 b_bl = fr.center - fr.right * fw + fr.down * fh;
+                        const glm::vec3 p_tl = b_tl + fr.forward * fr_sz;
+                        const glm::vec3 p_tr = b_tr + fr.forward * fr_sz;
+                        const glm::vec3 p_br = b_br + fr.forward * fr_sz;
+                        const glm::vec3 p_bl = b_bl + fr.forward * fr_sz;
 
-                        // Glowing camera origin core dot.
-                        appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
-                                              glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
-                        appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
-                                              glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                        if (overlay.options.show_scan_beam) {
+                            const float beam_d = unit * 1.85f;
+                            const glm::vec3 f_tl = b_tl + fr.forward * beam_d;
+                            const glm::vec3 f_tr = b_tr + fr.forward * beam_d;
+                            const glm::vec3 f_br = b_br + fr.forward * beam_d;
+                            const glm::vec3 f_bl = b_bl + fr.forward * beam_d;
+                            const auto emit_quad = [&](const glm::vec3& a, const glm::vec3& b,
+                                                       const glm::vec3& c, const glm::vec3& d) {
+                                appendProjectedFilledTriangle(params, panel, settings, a, b, c, c_near, c_near, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings, a, c, d, c_near, c_far, c_far, true);
+                            };
+                            emit_quad(p_tl, p_tr, f_tr, f_tl);
+                            emit_quad(p_tr, p_br, f_br, f_tr);
+                            emit_quad(p_br, p_bl, f_bl, f_br);
+                            emit_quad(p_bl, p_tl, f_tl, f_bl);
+                        }
+                        if (overlay.options.show_camera_frustum) {
+                            addProjectedOverlayLine(params, panel, settings, b_tl, b_tr, fc, 2.2f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_tr, b_br, fc, 2.2f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_br, b_bl, fc, 2.2f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_bl, b_tl, fc, 2.2f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_tl, p_tl, fc, 2.5f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_tr, p_tr, fc, 2.5f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_br, p_br, fc, 2.5f, false);
+                            addProjectedOverlayLine(params, panel, settings, b_bl, p_bl, fc, 2.5f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_tl, p_tr, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_tr, p_br, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_br, p_bl, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, fc2, 2.8f, false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
+                                                  glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
+                                                  glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                        }
+                    } else {
+                        if (overlay.options.show_scan_beam) {
+                            const float beam_d = unit * 1.85f;
+                            const float bw = beam_d * fr.half_w_ratio;
+                            const float bh = beam_d * fr.half_h_ratio;
+                            const glm::vec3 b_tl = fr.center + fr.forward * beam_d - fr.right * bw - fr.down * bh;
+                            const glm::vec3 b_tr = fr.center + fr.forward * beam_d + fr.right * bw - fr.down * bh;
+                            const glm::vec3 b_br = fr.center + fr.forward * beam_d + fr.right * bw + fr.down * bh;
+                            const glm::vec3 b_bl = fr.center + fr.forward * beam_d - fr.right * bw + fr.down * bh;
+
+                            appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tl, b_tr, c_near, c_far, c_far, true);
+                            appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tr, b_br, c_near, c_far, c_far, true);
+                            appendProjectedFilledTriangle(params, panel, settings, fr.center, b_br, b_bl, c_near, c_far, c_far, true);
+                            appendProjectedFilledTriangle(params, panel, settings, fr.center, b_bl, b_tl, c_near, c_far, c_far, true);
+                        }
+
+                        if (overlay.options.show_camera_frustum) {
+                            // Crisp amber-gold frustum pyramid with bright cream-gold front aperture.
+                            const float fr_sz = unit * 0.34f;
+                            const float fw = fr_sz * fr.half_w_ratio;
+                            const float fh = fr_sz * fr.half_h_ratio;
+                            const glm::vec3 p_tl = fr.center + fr.forward * fr_sz - fr.right * fw - fr.down * fh;
+                            const glm::vec3 p_tr = fr.center + fr.forward * fr_sz + fr.right * fw - fr.down * fh;
+                            const glm::vec3 p_br = fr.center + fr.forward * fr_sz + fr.right * fw + fr.down * fh;
+                            const glm::vec3 p_bl = fr.center + fr.forward * fr_sz - fr.right * fw + fr.down * fh;
+                            addProjectedOverlayLine(params, panel, settings, fr.center, p_tl, fc, 2.6f, false);
+                            addProjectedOverlayLine(params, panel, settings, fr.center, p_tr, fc, 2.6f, false);
+                            addProjectedOverlayLine(params, panel, settings, fr.center, p_br, fc, 2.6f, false);
+                            addProjectedOverlayLine(params, panel, settings, fr.center, p_bl, fc, 2.6f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_tl, p_tr, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_tr, p_br, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_br, p_bl, fc2, 2.8f, false);
+                            addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, fc2, 2.8f, false);
+
+                            // Glowing camera origin core dot.
+                            appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
+                                                  glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
+                            appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
+                                                  glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                        }
                     }
                 }
             }
@@ -2673,8 +2864,8 @@ namespace lfs::vis::gui {
             const lfs::core::Camera& camera,
             const glm::mat4& visualizer_camera_to_world,
             const float scale) {
-            // The frustum represents the calibrated camera rather than the
-            // resolution selected for loading training images. Undistortion
+            // The camera representation reflects the calibrated lens model rather
+            // than the resolution selected for loading training images. Undistortion
             // updates these calibration dimensions and FoVy together, while
             // training downscaling only changes operational decode dimensions.
             const int calibration_width = camera.camera_width();
@@ -2683,30 +2874,24 @@ namespace lfs::vis::gui {
                 return std::nullopt;
             }
 
-            constexpr float kEquirectangularDisplayFov = 1.0472f;
-            const bool equirectangular =
-                camera.camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
-            if (!equirectangular && camera.FoVy() <= 0.0f) {
+            const auto model_type = camera.camera_model_type();
+            const bool requires_fov =
+                model_type != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                model_type != lfs::core::CameraModelType::ORTHO;
+            if (requires_fov && camera.FoVy() <= 0.0f) {
                 return std::nullopt;
             }
 
-            const float aspect = static_cast<float>(calibration_width) /
-                                 static_cast<float>(calibration_height);
-            const float fov_y = equirectangular
-                                    ? kEquirectangularDisplayFov
-                                    : camera.FoVy();
-            const float half_height = std::tan(fov_y * 0.5f);
-            const float half_width = half_height * aspect;
-
-            const glm::mat4 fov_scale = glm::scale(
-                glm::mat4(1.0f),
-                glm::vec3(half_width * 2.0f * scale, half_height * 2.0f * scale, scale));
-            return visualizer_camera_to_world * fov_scale;
+            const lfs::core::CameraLensSpec spec = lfs::core::computeCameraLensSpec(camera);
+            return lfs::core::cameraLensModelMatrix(spec, visualizer_camera_to_world, scale);
         }
 
         struct CachedCameraFrustum {
             std::optional<glm::mat4> visualizer_camera_to_world;
             std::optional<glm::mat4> model;
+            lfs::core::CameraLensSpec lens_spec{};
+            std::array<double, 12> fisheye_distortion{};
+            int fisheye_distortion_count = 0;
         };
 
         class CameraFrustumCache {
@@ -2735,9 +2920,22 @@ namespace lfs::vis::gui {
                     it->second.visualizer_camera_to_world =
                         cameraVisualizerTransform(camera, scene_transform);
                     if (it->second.visualizer_camera_to_world) {
+                        it->second.lens_spec = lfs::core::computeCameraLensSpec(camera);
                         it->second.model = cameraFrustumModelMatrix(
                             camera, *it->second.visualizer_camera_to_world,
                             cameraFrustumStyle(camera).displayScale(scale_));
+                        if (it->second.lens_spec.shape == lfs::core::CameraLensShape::Fisheye) {
+                            std::array<float, 12> dist_f{};
+                            it->second.fisheye_distortion_count = lfs::core::packCameraDistortionFromTensors(
+                                camera.camera_model_type(),
+                                camera.radial_distortion(),
+                                camera.tangential_distortion(),
+                                dist_f);
+                            for (int d = 0; d < 12; ++d) {
+                                it->second.fisheye_distortion[static_cast<std::size_t>(d)] =
+                                    static_cast<double>(dist_f[static_cast<std::size_t>(d)]);
+                            }
+                        }
                     }
                 }
                 return it->second;
@@ -2762,7 +2960,6 @@ namespace lfs::vis::gui {
         enum class FrustumEmit : std::uint8_t {
             None,
             Instance,
-            Equirectangular,
         };
 
         struct CachedFrustumOverlay {
@@ -2782,8 +2979,10 @@ namespace lfs::vis::gui {
             std::vector<glm::mat4> models;
             std::vector<glm::vec3> positions;
             std::vector<CameraFrustumStyle> styles;
+            std::vector<lfs::core::CameraLensSpec> lens_specs;
+            std::vector<std::array<double, 12>> fisheye_distortions;
+            std::vector<int> fisheye_distortion_counts;
             std::vector<std::uint8_t> valid_cameras;
-            std::vector<std::uint8_t> equirectangular_cameras;
             std::vector<std::uint8_t> validation_cameras;
             std::vector<std::uint8_t> disabled_cameras;
             std::vector<std::uint8_t> emphasized_cameras;
@@ -2798,7 +2997,6 @@ namespace lfs::vis::gui {
             std::vector<std::uint32_t> instance_camera_indices;
             std::vector<std::uint32_t> textured_camera_indices;
             std::vector<FrustumEmit> emitted;
-            bool has_equirectangular_lines = false;
             std::shared_ptr<VulkanViewportFrustumOverlayData> data =
                 std::make_shared<VulkanViewportFrustumOverlayData>();
             std::chrono::steady_clock::time_point last_rebuild_log_at{};
@@ -2890,58 +3088,267 @@ namespace lfs::vis::gui {
             return glm::vec4(color, std::clamp(final_alpha, 0.0f, 1.0f));
         }
 
-        void appendEquirectangularCameraFrustum(VulkanViewportPassParams& params,
-                                                const VulkanGuidePanelTarget& panel,
-                                                const RenderSettings& settings,
-                                                const glm::mat4& model,
-                                                const glm::vec4& color) {
-            constexpr int kLatSegments = 16;
-            constexpr int kLonSegments = 24;
-            constexpr float kRadius = 0.5f;
-
-            const auto point = [&](const int lat, const int lon) {
-                const float theta = static_cast<float>(lat) /
-                                    static_cast<float>(kLatSegments) * glm::pi<float>();
-                const float phi = static_cast<float>(lon) /
-                                  static_cast<float>(kLonSegments) * 2.0f * glm::pi<float>();
-                const float sin_theta = std::sin(theta);
-                const float cos_theta = std::cos(theta);
-                const glm::vec3 local(kRadius * sin_theta * std::sin(phi),
-                                      kRadius * cos_theta,
-                                      -kRadius * sin_theta * std::cos(phi));
-                return glm::vec3(model * glm::vec4(local, 1.0f));
+        [[maybe_unused]] void appendEquirectangularCameraFrustum(VulkanViewportPassParams& params,
+                                                                 const VulkanGuidePanelTarget& panel,
+                                                                 const RenderSettings& settings,
+                                                                 const glm::mat4& model,
+                                                                 const glm::vec4& color) {
+            const lfs::core::CameraLensSpec spec{
+                .shape = lfs::core::CameraLensShape::Equirectangular,
+                .half_width = lfs::core::kEquirectSphereRadius,
+                .half_height = lfs::core::kEquirectSphereRadius,
+                .radius = lfs::core::kEquirectSphereRadius,
             };
-
-            for (int lat = 0; lat <= kLatSegments; lat += 4) {
-                glm::vec3 previous = point(lat, 0);
-                for (int lon = 1; lon <= kLonSegments; ++lon) {
-                    const glm::vec3 current = point(lat, lon);
-                    addProjectedOverlayLine(params, panel, settings,
-                                            previous, current, color, 1.5f, true);
-                    previous = current;
-                }
-            }
-            for (int lon = 0; lon < kLonSegments; lon += 4) {
-                glm::vec3 previous = point(0, lon);
-                for (int lat = 1; lat <= kLatSegments; ++lat) {
-                    const glm::vec3 current = point(lat, lon);
-                    addProjectedOverlayLine(params, panel, settings,
-                                            previous, current, color, 1.5f, true);
-                    previous = current;
-                }
-            }
-
-            const glm::vec3 apex = glm::vec3(model * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
-            for (int lon = 0; lon < kLonSegments; lon += kLonSegments / 4) {
+            const std::uint32_t edge_count = lfs::core::cameraLensEdgeCount(spec.shape);
+            for (std::uint32_t edge = 0; edge < edge_count; ++edge) {
+                glm::vec3 local_a(0.0f);
+                glm::vec3 local_b(0.0f);
+                bool is_arrow = false;
+                if (!lfs::core::cameraLensEdgeLocal(spec, edge, local_a, local_b, is_arrow))
+                    break;
+                const glm::vec4 edge_color = is_arrow ? glm::vec4(0.15f, 0.8f, 1.0f, color.a) : color;
                 addProjectedOverlayLine(params,
                                         panel,
                                         settings,
-                                        apex,
-                                        point(kLatSegments / 2, lon),
-                                        color,
+                                        glm::vec3(model * glm::vec4(local_a, 1.0f)),
+                                        glm::vec3(model * glm::vec4(local_b, 1.0f)),
+                                        edge_color,
                                         1.5f,
                                         true);
             }
+        }
+
+        [[nodiscard]] bool appendCurvedCameraThumbnail(
+            const VulkanViewportPassParams& params,
+            const VulkanGuidePanelTarget& panel,
+            const RenderSettings& settings,
+            const lfs::core::Camera& camera,
+            const lfs::core::CameraLensSpec& spec,
+            const std::array<double, 12>& fisheye_dist,
+            const int fisheye_dist_count,
+            const glm::mat4& model,
+            const ThumbnailPlacement& placement,
+            const glm::vec4& tint_opacity,
+            const glm::vec4& effects,
+            std::vector<VulkanViewportTexturedOverlay>& out_overlays,
+            std::vector<VulkanViewportTexturedOverlayVertex>& out_mesh_vertices) {
+            if (placement.texture_id == 0 || tint_opacity.a <= 0.0f ||
+                params.viewport_size.x <= 0.0f || params.viewport_size.y <= 0.0f ||
+                !panel.valid()) {
+                return false;
+            }
+
+            const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+            const glm::mat3 rotation = panel.viewport->getRotationMatrix();
+            const glm::vec3 translation = panel.viewport->getTranslation();
+            const glm::mat3 world_to_panel_rotation = glm::transpose(rotation);
+            const float width = static_cast<float>(std::max(panel.render_size.x, 1));
+            const float height = static_cast<float>(std::max(panel.render_size.y, 1));
+            const float cx = width * 0.5f;
+            const float cy = height * 0.5f;
+            const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+                panel.render_size, settings.focal_length_mm);
+
+            struct ProjectedVertex {
+                glm::vec2 ndc{0.0f};
+                glm::vec2 screen{0.0f};
+                glm::vec2 uv{0.0f};
+                float depth = 0.0f;
+                bool valid = false;
+            };
+
+            const auto project_vertex = [&](const glm::vec3& local_pos,
+                                            const glm::vec2& tex_uv) -> ProjectedVertex {
+                ProjectedVertex v{};
+                const glm::vec3 world = glm::vec3(model * glm::vec4(local_pos, 1.0f));
+                const glm::vec3 view = world_to_panel_rotation * (world - translation);
+                if (settings.equirectangular) {
+                    const float len = glm::length(view);
+                    if (!std::isfinite(len) || len <= 1e-6f)
+                        return v;
+                    const glm::vec3 dir = view / len;
+                    const auto eq_uv = lfs::rendering::envmath::equirectUvForDirection(
+                        {dir.x, dir.y, dir.z});
+                    v.screen = panel.pos + glm::vec2(eq_uv.u * panel.size.x, eq_uv.v * panel.size.y);
+                    v.depth = len;
+                } else {
+                    if (view.z >= -1e-4f)
+                        return v;
+                    const glm::vec2 projected = settings.orthographic
+                                                    ? glm::vec2(cx + view.x * ortho_scale,
+                                                                cy - view.y * ortho_scale)
+                                                    : glm::vec2(cx + view.x * fx / -view.z,
+                                                                cy - view.y * fy / -view.z);
+                    v.screen = renderToPanelScreen(panel, projected);
+                    v.depth = -view.z;
+                }
+                if (!std::isfinite(v.screen.x) || !std::isfinite(v.screen.y))
+                    return v;
+                v.ndc = screenToViewportNdc(v.screen, params.viewport_pos, params.viewport_size);
+                v.uv = glm::mix(placement.uv_min, placement.uv_max, glm::clamp(tex_uv, glm::vec2(0.0f), glm::vec2(1.0f)));
+                v.valid = true;
+                return v;
+            };
+
+            const auto emit_triangle = [&](const ProjectedVertex& a,
+                                           const ProjectedVertex& b,
+                                           const ProjectedVertex& c) {
+                if (!a.valid || !b.valid || !c.valid)
+                    return;
+                if (settings.equirectangular) {
+                    const float max_x = std::max({a.screen.x, b.screen.x, c.screen.x});
+                    const float min_x = std::min({a.screen.x, b.screen.x, c.screen.x});
+                    if (max_x - min_x > panel.size.x * 0.5f)
+                        return;
+                }
+                const float panel_limit = std::max(panel.size.x, panel.size.y) * 8.0f;
+                const glm::vec2 smin = glm::min(glm::min(a.screen, b.screen), c.screen);
+                const glm::vec2 smax = glm::max(glm::max(a.screen, b.screen), c.screen);
+                if (smax.x < panel.pos.x || smax.y < panel.pos.y ||
+                    smin.x > panel.pos.x + panel.size.x || smin.y > panel.pos.y + panel.size.y ||
+                    smax.x - smin.x > panel_limit || smax.y - smin.y > panel_limit) {
+                    return;
+                }
+                out_mesh_vertices.push_back({.position = a.ndc, .uv = a.uv, .view_depth = a.depth});
+                out_mesh_vertices.push_back({.position = b.ndc, .uv = b.uv, .view_depth = b.depth});
+                out_mesh_vertices.push_back({.position = c.ndc, .uv = c.uv, .view_depth = c.depth});
+            };
+
+            const std::uint32_t start_offset = static_cast<std::uint32_t>(out_mesh_vertices.size());
+
+            if (spec.shape == lfs::core::CameraLensShape::Fisheye) {
+                constexpr int kRings = 5;
+                constexpr int kSectors = 12;
+                const float r_mesh = spec.radius * 0.985f;
+                const float cal_w = static_cast<float>(std::max(camera.camera_width(), 1));
+                const float cal_h = static_cast<float>(std::max(camera.camera_height(), 1));
+                const float cam_fx = camera.focal_x();
+                const float cam_fy = camera.focal_y();
+                const float cam_cx = (camera.center_x() > 0.0f && camera.center_x() < cal_w)
+                                         ? camera.center_x()
+                                         : cal_w * 0.5f;
+                const float cam_cy = (camera.center_y() > 0.0f && camera.center_y() < cal_h)
+                                         ? camera.center_y()
+                                         : cal_h * 0.5f;
+                const bool use_optical_uv = cam_fx > 1e-4f && cam_fy > 1e-4f;
+                const auto cam_model = camera.camera_model_type();
+
+                const auto fisheye_uv = [&](const glm::vec3& local_pt,
+                                            const float s_frac,
+                                            const float phi) -> glm::vec2 {
+                    if (use_optical_uv) {
+                        const glm::vec3 dir = glm::normalize(local_pt);
+                        // Convert visualizer camera axes (+X right, +Y up, -Z forward) to OpenCV (+X right, +Y down, +Z forward).
+                        double dx = 0.0;
+                        double dy = 0.0;
+                        lfs::core::detail::project_fisheye_ray(
+                            static_cast<double>(dir.x),
+                            static_cast<double>(-dir.y),
+                            static_cast<double>(-dir.z),
+                            cam_model,
+                            fisheye_dist.data(),
+                            fisheye_dist_count,
+                            dx,
+                            dy);
+                        const float u = (cam_fx * static_cast<float>(dx) + cam_cx) / cal_w;
+                        const float v = 1.0f - (cam_fy * static_cast<float>(dy) + cam_cy) / cal_h;
+                        if (std::isfinite(u) && std::isfinite(v))
+                            return {std::clamp(u, 0.0f, 1.0f), std::clamp(v, 0.0f, 1.0f)};
+                    }
+                    return {0.5f + 0.5f * s_frac * std::cos(phi), 0.5f + 0.5f * s_frac * std::sin(phi)};
+                };
+
+                const glm::vec3 center_local(0.0f, 0.0f, -r_mesh);
+                const ProjectedVertex center_v = project_vertex(center_local, fisheye_uv(center_local, 0.0f, 0.0f));
+                std::array<std::array<ProjectedVertex, kSectors + 1>, kRings> grid{};
+                for (int ring = 0; ring < kRings; ++ring) {
+                    const float s_frac = static_cast<float>(ring + 1) / static_cast<float>(kRings);
+                    for (int sec = 0; sec <= kSectors; ++sec) {
+                        const float phi = static_cast<float>(sec) * (2.0f * glm::pi<float>() / static_cast<float>(kSectors));
+                        const glm::vec3 local = lfs::core::fisheyeDomePointLocal(
+                            s_frac, phi, spec.theta_x, spec.theta_y, r_mesh);
+                        grid[static_cast<std::size_t>(ring)][static_cast<std::size_t>(sec)] =
+                            project_vertex(local, fisheye_uv(local, s_frac, phi));
+                    }
+                }
+                for (int sec = 0; sec < kSectors; ++sec) {
+                    emit_triangle(center_v, grid[0][static_cast<std::size_t>(sec)],
+                                  grid[0][static_cast<std::size_t>(sec + 1)]);
+                }
+                for (int ring = 0; ring + 1 < kRings; ++ring) {
+                    for (int sec = 0; sec < kSectors; ++sec) {
+                        const auto& p00 = grid[static_cast<std::size_t>(ring)][static_cast<std::size_t>(sec)];
+                        const auto& p01 = grid[static_cast<std::size_t>(ring)][static_cast<std::size_t>(sec + 1)];
+                        const auto& p10 = grid[static_cast<std::size_t>(ring + 1)][static_cast<std::size_t>(sec)];
+                        const auto& p11 = grid[static_cast<std::size_t>(ring + 1)][static_cast<std::size_t>(sec + 1)];
+                        emit_triangle(p00, p10, p11);
+                        emit_triangle(p00, p11, p01);
+                    }
+                }
+            } else if (spec.shape == lfs::core::CameraLensShape::Equirectangular) {
+                constexpr int kLat = 6;
+                constexpr int kLon = 12;
+                const float r_mesh = spec.radius * 0.97f;
+                const glm::vec3 sphere_center = glm::vec3(model[3]);
+                const glm::mat3 model_linear(model);
+
+                std::array<std::array<ProjectedVertex, kLon + 1>, kLat + 1> grid{};
+                std::array<std::array<glm::vec3, kLon + 1>, kLat + 1> world_dirs{};
+                for (int lat = 0; lat <= kLat; ++lat) {
+                    const float lat_frac = static_cast<float>(lat) / static_cast<float>(kLat);
+                    const float latitude = (0.5f - lat_frac) * glm::pi<float>();
+                    const float cos_lat = std::cos(latitude);
+                    const float sin_lat = std::sin(latitude);
+                    for (int lon = 0; lon <= kLon; ++lon) {
+                        const float lon_frac = static_cast<float>(lon) / static_cast<float>(kLon);
+                        const float longitude = (lon_frac - 0.5f) * 2.0f * glm::pi<float>();
+                        const glm::vec3 local_dir(
+                            cos_lat * std::sin(longitude),
+                            sin_lat,
+                            -cos_lat * std::cos(longitude));
+                        world_dirs[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon)] =
+                            glm::normalize(model_linear * local_dir);
+                        grid[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon)] =
+                            project_vertex(local_dir * r_mesh, {lon_frac, 1.0f - lat_frac});
+                    }
+                }
+
+                const glm::vec3 to_viewer = glm::normalize(translation - sphere_center);
+                for (int lat = 0; lat < kLat; ++lat) {
+                    for (int lon = 0; lon < kLon; ++lon) {
+                        const glm::vec3 cell_normal = glm::normalize(
+                            world_dirs[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon)] +
+                            world_dirs[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon + 1)] +
+                            world_dirs[static_cast<std::size_t>(lat + 1)][static_cast<std::size_t>(lon)] +
+                            world_dirs[static_cast<std::size_t>(lat + 1)][static_cast<std::size_t>(lon + 1)]);
+                        // Render only the front-facing hemisphere so semi-transparent 360 previews stay crisp.
+                        if (glm::dot(cell_normal, to_viewer) <= -0.15f)
+                            continue;
+                        const auto& p00 = grid[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon)];
+                        const auto& p01 = grid[static_cast<std::size_t>(lat)][static_cast<std::size_t>(lon + 1)];
+                        const auto& p10 = grid[static_cast<std::size_t>(lat + 1)][static_cast<std::size_t>(lon)];
+                        const auto& p11 = grid[static_cast<std::size_t>(lat + 1)][static_cast<std::size_t>(lon + 1)];
+                        if (lat > 0)
+                            emit_triangle(p00, p10, p01);
+                        if (lat + 1 < kLat)
+                            emit_triangle(p01, p10, p11);
+                    }
+                }
+            }
+
+            const std::uint32_t emitted_count =
+                static_cast<std::uint32_t>(out_mesh_vertices.size()) - start_offset;
+            if (emitted_count == 0) {
+                return false;
+            }
+            VulkanViewportTexturedOverlay overlay{};
+            overlay.texture_id = placement.texture_id;
+            overlay.tint_opacity = tint_opacity;
+            overlay.effects = effects;
+            overlay.mesh_vertex_offset = start_offset;
+            overlay.mesh_vertex_count = emitted_count;
+            out_overlays.push_back(overlay);
+            return true;
         }
 
         void appendCameraFrustumOverlays(VulkanViewportPassParams& params,
@@ -2998,8 +3405,10 @@ namespace lfs::vis::gui {
                 cache.models.resize(cameras.size(), glm::mat4(1.0f));
                 cache.positions.resize(cameras.size(), glm::vec3(0.0f));
                 cache.styles.resize(cameras.size());
+                cache.lens_specs.resize(cameras.size());
+                cache.fisheye_distortions.assign(cameras.size(), {});
+                cache.fisheye_distortion_counts.assign(cameras.size(), 0);
                 cache.valid_cameras.assign(cameras.size(), 0);
-                cache.equirectangular_cameras.assign(cameras.size(), 0);
                 cache.validation_cameras.assign(cameras.size(), 0);
                 cache.disabled_cameras.assign(cameras.size(), 0);
                 cache.emphasized_cameras.assign(cameras.size(), 0);
@@ -3010,8 +3419,6 @@ namespace lfs::vis::gui {
                     cache.styles[i] = cameraFrustumStyle(*camera);
                     cache.uids[i] = camera->uid();
                     cache.all_uid_list.push_back(cache.uids[i]);
-                    cache.equirectangular_cameras[i] =
-                        camera->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
                     cache.validation_cameras[i] = camera->image_name().find("test") != std::string::npos;
                     cache.disabled_cameras[i] = disabled_uids.contains(camera->uid());
                     const auto& cached_frustum = frustum_cache.getOrBuild(*camera, scene_transforms[i]);
@@ -3019,6 +3426,9 @@ namespace lfs::vis::gui {
                         continue;
                     cache.models[i] = *cached_frustum.model;
                     cache.positions[i] = glm::vec3((*cached_frustum.visualizer_camera_to_world)[3]);
+                    cache.lens_specs[i] = cached_frustum.lens_spec;
+                    cache.fisheye_distortions[i] = cached_frustum.fisheye_distortion;
+                    cache.fisheye_distortion_counts[i] = cached_frustum.fisheye_distortion_count;
                     cache.valid_cameras[i] = 1;
                 }
                 cache.scene = &scene;
@@ -3115,8 +3525,7 @@ namespace lfs::vis::gui {
             const bool atlas_changed = cache.thumbnail_atlas_generation == thumbnail_atlas_generation &&
                                        cache.key.thumbnail_atlas_generation != thumbnail_atlas_generation;
             const bool geometry_changed = !cache.valid ||
-                                          frustumOverlayNeedsRebuild(previous_geometry_key, geometry_key) ||
-                                          (loss_changed && cache.has_equirectangular_lines);
+                                          frustumOverlayNeedsRebuild(previous_geometry_key, geometry_key);
             const bool output_rebuild = geometry_changed || loss_changed || atlas_changed;
             if (output_rebuild) {
                 const auto now = std::chrono::steady_clock::now();
@@ -3134,22 +3543,72 @@ namespace lfs::vis::gui {
                 params.overlay_triangles.insert(params.overlay_triangles.end(),
                                                 cache.data->overlay_triangles.begin(),
                                                 cache.data->overlay_triangles.end());
+                params.shape_overlay_triangles.insert(params.shape_overlay_triangles.end(),
+                                                      cache.data->shape_overlay_triangles.begin(),
+                                                      cache.data->shape_overlay_triangles.end());
                 return;
             }
 
             const size_t camera_count = cache.cameras.size();
             const size_t panel_count = panels.size();
+            const auto emit_camera_thumbnail = [&](const size_t panel_index,
+                                                   const size_t camera_index,
+                                                   const size_t projected_index,
+                                                   const glm::vec4& color) {
+                const auto& placement = cache.thumbnail_placements[camera_index];
+                const glm::vec4 tint_opacity{
+                    color.r, color.g, color.b,
+                    cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)};
+                const glm::vec4 effects{
+                    cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
+                    0.0f, 0.0f, 0.0f};
+                const auto& spec = cache.lens_specs[camera_index];
+                if (spec.shape == lfs::core::CameraLensShape::Fisheye ||
+                    spec.shape == lfs::core::CameraLensShape::Equirectangular) {
+                    if (panel_index < panel_count && cache.cameras[camera_index] &&
+                        appendCurvedCameraThumbnail(
+                            params,
+                            panels[panel_index],
+                            settings,
+                            *cache.cameras[camera_index],
+                            spec,
+                            cache.fisheye_distortions[camera_index],
+                            cache.fisheye_distortion_counts[camera_index],
+                            cache.models[camera_index],
+                            placement,
+                            tint_opacity,
+                            effects,
+                            cache.data->textured_overlays,
+                            cache.data->textured_mesh_vertices)) {
+                        cache.textured_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
+                    }
+                } else {
+                    appendTexturedOverlayQuad(
+                        params,
+                        cache.data->textured_overlays,
+                        placement.texture_id,
+                        cache.projected_points[projected_index],
+                        placement.uv_min,
+                        placement.uv_max,
+                        tint_opacity,
+                        effects,
+                        cache.projected_depths[projected_index]);
+                    cache.textured_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
+                }
+            };
+
             if (geometry_changed) {
                 cache.data->overlay_triangles.clear();
+                cache.data->shape_overlay_triangles.clear();
                 cache.data->textured_overlays.clear();
+                cache.data->textured_mesh_vertices.clear();
                 cache.data->frustum_instances.clear();
                 cache.data->frustum_batches.clear();
                 cache.instance_camera_indices.clear();
                 cache.textured_camera_indices.clear();
-                cache.has_equirectangular_lines = false;
                 cache.data->textured_overlays.reserve(camera_count * panel_count);
                 cache.data->frustum_instances.reserve(camera_count * panel_count);
-                cache.data->frustum_batches.reserve(panel_count);
+                cache.data->frustum_batches.reserve(panel_count * 4);
                 cache.instance_camera_indices.reserve(camera_count * panel_count);
                 cache.textured_camera_indices.reserve(camera_count * panel_count);
                 cache.projected_points.resize(panel_count * camera_count);
@@ -3157,12 +3616,6 @@ namespace lfs::vis::gui {
                 cache.projected_visible.assign(panel_count * camera_count, 0);
                 cache.camera_colors.resize(panel_count * camera_count);
 
-                VulkanViewportPassParams line_params{};
-                line_params.viewport_pos = params.viewport_pos;
-                line_params.viewport_size = params.viewport_size;
-                line_params.framebuffer_scale = params.framebuffer_scale;
-                line_params.overlay_triangles.swap(cache.data->overlay_triangles);
-                line_params.overlay_triangles.clear();
                 for (size_t panel_index = 0; panel_index < panel_count; ++panel_index) {
                     const auto& panel = panels[panel_index];
                     if (!panel.valid())
@@ -3177,8 +3630,6 @@ namespace lfs::vis::gui {
                     const float cy = height * 0.5f;
                     const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
                         panel.render_size, settings.focal_length_mm);
-                    const std::uint32_t first_instance =
-                        static_cast<std::uint32_t>(cache.data->frustum_instances.size());
                     const auto project_camera = [&](const size_t camera_index) {
                         if (!cache.valid_cameras[camera_index])
                             return FrustumEmit::None;
@@ -3216,24 +3667,22 @@ namespace lfs::vis::gui {
                             return FrustumEmit::None;
                         const size_t projected_index = panel_index * camera_count + camera_index;
                         cache.camera_colors[projected_index] = color;
-                        if (cache.equirectangular_cameras[camera_index])
-                            return FrustumEmit::Equirectangular;
 
-                        constexpr std::array image_corners{
-                            glm::vec3(-0.5f, -0.5f, -1.0f),
-                            glm::vec3(0.5f, -0.5f, -1.0f),
-                            glm::vec3(0.5f, 0.5f, -1.0f),
-                            glm::vec3(-0.5f, 0.5f, -1.0f),
-                        };
-                        std::array<glm::vec2, 4> screen_points{};
-                        std::array<float, 4> depths{};
-                        bool quad_visible = true;
-                        const glm::vec3 center = glm::vec3(
-                            cache.models[camera_index] * glm::vec4(0.0f, 0.0f, -0.5f, 1.0f));
-                        const float radius = 0.5f * std::sqrt(
-                                                        glm::dot(glm::vec3(cache.models[camera_index][0]), glm::vec3(cache.models[camera_index][0])) +
-                                                        glm::dot(glm::vec3(cache.models[camera_index][1]), glm::vec3(cache.models[camera_index][1])) +
-                                                        glm::dot(glm::vec3(cache.models[camera_index][2]), glm::vec3(cache.models[camera_index][2])));
+                        const auto& spec = cache.lens_specs[camera_index];
+                        const bool curved_lens =
+                            spec.shape == lfs::core::CameraLensShape::Fisheye ||
+                            spec.shape == lfs::core::CameraLensShape::Equirectangular;
+
+                        const glm::vec3 center = curved_lens
+                                                     ? glm::vec3(cache.models[camera_index][3])
+                                                     : glm::vec3(cache.models[camera_index] * glm::vec4(0.0f, 0.0f, -0.5f, 1.0f));
+                        const float radius = curved_lens
+                                                 ? glm::length(glm::vec3(cache.models[camera_index][2])) *
+                                                       spec.radius * 1.55f
+                                                 : 0.5f * std::sqrt(
+                                                              glm::dot(glm::vec3(cache.models[camera_index][0]), glm::vec3(cache.models[camera_index][0])) +
+                                                              glm::dot(glm::vec3(cache.models[camera_index][1]), glm::vec3(cache.models[camera_index][1])) +
+                                                              glm::dot(glm::vec3(cache.models[camera_index][2]), glm::vec3(cache.models[camera_index][2])));
                         const glm::vec3 center_view = world_to_panel_rotation * (center - translation);
                         if (!settings.equirectangular && center_view.z - radius >= -1e-4f) {
                             return FrustumEmit::None;
@@ -3264,6 +3713,21 @@ namespace lfs::vis::gui {
                                 }
                             }
                         }
+
+                        if (curved_lens) {
+                            cache.projected_visible[projected_index] = 1;
+                            return FrustumEmit::Instance;
+                        }
+
+                        constexpr std::array image_corners{
+                            glm::vec3(-0.5f, -0.5f, -1.0f),
+                            glm::vec3(0.5f, -0.5f, -1.0f),
+                            glm::vec3(0.5f, 0.5f, -1.0f),
+                            glm::vec3(-0.5f, 0.5f, -1.0f),
+                        };
+                        std::array<glm::vec2, 4> screen_points{};
+                        std::array<float, 4> depths{};
+                        bool quad_visible = true;
                         for (size_t corner = 0; corner < image_corners.size(); ++corner) {
                             const glm::vec3 world_point = glm::vec3(
                                 cache.models[camera_index] * glm::vec4(image_corners[corner], 1.0f));
@@ -3304,50 +3768,47 @@ namespace lfs::vis::gui {
                         return FrustumEmit::Instance;
                     };
                     // Cameras are culled and projected in parallel, each into its own slots; appending runs in camera
-                    // order below, so the instances, thumbnails and lines are those of a sequential pass.
+                    // order below, grouped by lens shape so each shape draws at its exact GPU edge count.
                     cache.emitted.resize(camera_count);
                     tbb::parallel_for(tbb::blocked_range<size_t>(0, camera_count, 512), [&](const tbb::blocked_range<size_t>& range) {
                         for (size_t camera_index = range.begin(); camera_index != range.end(); ++camera_index)
                             cache.emitted[camera_index] = project_camera(camera_index);
                     });
+
+                    std::array<std::vector<size_t>, 4> shape_buckets{};
                     for (size_t camera_index = 0; camera_index < camera_count; ++camera_index) {
-                        const size_t projected_index = panel_index * camera_count + camera_index;
-                        const glm::vec4 color = cache.camera_colors[projected_index];
-                        if (cache.emitted[camera_index] == FrustumEmit::Equirectangular) {
-                            appendEquirectangularCameraFrustum(
-                                line_params, panel, settings, cache.models[camera_index], color);
-                            cache.has_equirectangular_lines = true;
-                            continue;
-                        }
                         if (cache.emitted[camera_index] != FrustumEmit::Instance)
                             continue;
+                        const size_t projected_index = panel_index * camera_count + camera_index;
+                        const glm::vec4 color = cache.camera_colors[projected_index];
                         if (cache.projected_visible[projected_index] && cache.thumbnail_indices[camera_index] >= 0) {
-                            const auto& placement = cache.thumbnail_placements[camera_index];
-                            appendTexturedOverlayQuad(
-                                params,
-                                cache.data->textured_overlays,
-                                placement.texture_id,
-                                cache.projected_points[projected_index],
-                                placement.uv_min,
-                                placement.uv_max,
-                                {color.r, color.g, color.b,
-                                 cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
-                                {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                                 0.0f,
-                                 0.0f,
-                                 0.0f},
-                                cache.projected_depths[projected_index]);
-                            cache.textured_camera_indices.push_back(
-                                static_cast<std::uint32_t>(projected_index));
+                            emit_camera_thumbnail(panel_index, camera_index, projected_index, color);
                         }
-                        cache.data->frustum_instances.push_back({.model = cache.models[camera_index], .color = color});
-                        cache.instance_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
+                        const auto shape_idx = static_cast<std::size_t>(cache.lens_specs[camera_index].shape);
+                        if (shape_idx < shape_buckets.size()) {
+                            shape_buckets[shape_idx].push_back(camera_index);
+                        }
                     }
-                    const auto instance_count = static_cast<std::uint32_t>(
-                                                    cache.data->frustum_instances.size()) -
-                                                first_instance;
-                    if (instance_count > 0) {
-                        const glm::mat4 view = lfs::rendering::makeViewMatrix(rotation, translation);
+
+                    const glm::mat4 view = lfs::rendering::makeViewMatrix(rotation, translation);
+                    for (std::size_t s = 0; s < shape_buckets.size(); ++s) {
+                        const auto& bucket = shape_buckets[s];
+                        if (bucket.empty())
+                            continue;
+                        const std::uint32_t first_instance =
+                            static_cast<std::uint32_t>(cache.data->frustum_instances.size());
+                        for (const size_t camera_index : bucket) {
+                            const size_t projected_index = panel_index * camera_count + camera_index;
+                            cache.data->frustum_instances.push_back({
+                                .model = cache.models[camera_index],
+                                .color = cache.camera_colors[projected_index],
+                                .lens_params = lfs::core::cameraLensParamsVec(cache.lens_specs[camera_index]),
+                            });
+                            cache.instance_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
+                        }
+                        const auto instance_count = static_cast<std::uint32_t>(
+                                                        cache.data->frustum_instances.size()) -
+                                                    first_instance;
                         cache.data->frustum_batches.push_back({
                             .view = view,
                             .viewport_pos = panel.pos,
@@ -3359,13 +3820,11 @@ namespace lfs::vis::gui {
                             .equirectangular = settings.equirectangular,
                             .first_instance = first_instance,
                             .instance_count = instance_count,
+                            .edge_count = lfs::core::cameraLensEdgeCount(
+                                static_cast<lfs::core::CameraLensShape>(s)),
                         });
                     }
                 }
-                cache.data->overlay_triangles.swap(line_params.overlay_triangles);
-                params.overlay_triangles.insert(params.overlay_triangles.end(),
-                                                cache.data->overlay_triangles.begin(),
-                                                cache.data->overlay_triangles.end());
             } else if (loss_changed) {
                 for (size_t panel_index = 0; panel_index < panel_count; ++panel_index) {
                     const auto& panel = panels[panel_index];
@@ -3419,31 +3878,20 @@ namespace lfs::vis::gui {
             }
             if (!geometry_changed && atlas_changed) {
                 cache.data->textured_overlays.clear();
+                cache.data->textured_mesh_vertices.clear();
                 cache.textured_camera_indices.clear();
-                for (size_t projected_index = 0; projected_index < cache.projected_points.size(); ++projected_index) {
-                    if (!cache.projected_visible[projected_index])
-                        continue;
-                    const size_t camera_index = projected_index % camera_count;
-                    if (camera_index >= cache.thumbnail_indices.size() ||
-                        cache.thumbnail_indices[camera_index] < 0)
-                        continue;
-                    const glm::vec4 color = cache.camera_colors[projected_index];
-                    const auto& placement = cache.thumbnail_placements[camera_index];
-                    appendTexturedOverlayQuad(
-                        params,
-                        cache.data->textured_overlays,
-                        placement.texture_id,
-                        cache.projected_points[projected_index],
-                        placement.uv_min,
-                        placement.uv_max,
-                        {color.r, color.g, color.b,
-                         cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
-                        {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                         0.0f,
-                         0.0f,
-                         0.0f},
-                        cache.projected_depths[projected_index]);
-                    cache.textured_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
+                if (camera_count > 0) {
+                    for (size_t projected_index = 0; projected_index < cache.projected_visible.size(); ++projected_index) {
+                        if (!cache.projected_visible[projected_index])
+                            continue;
+                        const size_t panel_index = projected_index / camera_count;
+                        const size_t camera_index = projected_index % camera_count;
+                        if (camera_index >= cache.thumbnail_indices.size() ||
+                            cache.thumbnail_indices[camera_index] < 0)
+                            continue;
+                        emit_camera_thumbnail(panel_index, camera_index, projected_index,
+                                              cache.camera_colors[projected_index]);
+                    }
                 }
             }
 

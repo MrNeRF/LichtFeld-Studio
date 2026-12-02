@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/crop_polygon.hpp"
 #include "core/executable_path.hpp"
 #include "core/image_codecs.hpp"
@@ -356,9 +357,9 @@ namespace lfs::rendering {
             const glm::mat4& visualizer_camera_to_world,
             const float scale) {
             std::vector<glm::vec3> points;
-            // Picking must follow the calibrated frustum, not the resolution
-            // selected for loading training images. Undistortion updates these
-            // calibration dimensions and FoVy together; training downscaling
+            // Picking must follow the calibrated camera lens geometry, not the
+            // resolution selected for loading training images. Undistortion updates
+            // these calibration dimensions and FoVy together; training downscaling
             // only changes the operational decode dimensions.
             const int calibration_width = camera.camera_width();
             const int calibration_height = camera.camera_height();
@@ -366,55 +367,28 @@ namespace lfs::rendering {
                 return points;
             }
 
-            const bool equirectangular =
-                camera.camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
-            if (equirectangular) {
-                constexpr int SEGMENTS = 48;
-                points.reserve(SEGMENTS * 3);
-                for (int circle = 0; circle < 3; ++circle) {
-                    for (int i = 0; i < SEGMENTS; ++i) {
-                        const float a = static_cast<float>(i) / static_cast<float>(SEGMENTS) *
-                                        2.0f * glm::pi<float>();
-                        glm::vec3 local(0.0f);
-                        if (circle == 0) {
-                            local = {std::cos(a), std::sin(a), 0.0f};
-                        } else if (circle == 1) {
-                            local = {std::cos(a), 0.0f, std::sin(a)};
-                        } else {
-                            local = {0.0f, std::cos(a), std::sin(a)};
-                        }
-                        points.push_back(glm::vec3(
-                            visualizer_camera_to_world * glm::vec4(local * scale, 1.0f)));
-                    }
+            const auto model_type = camera.camera_model_type();
+            const bool requires_fov =
+                model_type != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                model_type != lfs::core::CameraModelType::ORTHO;
+            if (requires_fov && camera.FoVy() <= 0.0f) {
+                return points;
+            }
+
+            const lfs::core::CameraLensSpec spec = lfs::core::computeCameraLensSpec(camera);
+            const glm::mat4 model =
+                lfs::core::cameraLensModelMatrix(spec, visualizer_camera_to_world, scale);
+            const std::uint32_t edge_count = lfs::core::cameraLensEdgeCount(spec.shape);
+            points.reserve(static_cast<std::size_t>(edge_count) * 2u);
+            for (std::uint32_t edge = 0; edge < edge_count; ++edge) {
+                glm::vec3 local_a(0.0f);
+                glm::vec3 local_b(0.0f);
+                bool is_arrow = false;
+                if (!lfs::core::cameraLensEdgeLocal(spec, edge, local_a, local_b, is_arrow)) {
+                    break;
                 }
-                return points;
-            }
-
-            if (camera.FoVy() <= 0.0f) {
-                return points;
-            }
-
-            const float aspect = static_cast<float>(calibration_width) /
-                                 static_cast<float>(calibration_height);
-            const float fov_y = camera.FoVy();
-            const float half_height = std::tan(fov_y * 0.5f) * scale;
-            const float half_width = half_height * aspect;
-
-            const std::array local_points{
-                glm::vec3(0.0f, 0.0f, 0.0f),
-                glm::vec3(-half_width, half_height, -scale),
-                glm::vec3(half_width, half_height, -scale),
-                glm::vec3(half_width, -half_height, -scale),
-                glm::vec3(-half_width, -half_height, -scale),
-                glm::vec3(0.0f, 0.0f, -1.7f * scale),
-                glm::vec3(-0.18f * half_width, 0.0f, -1.4f * scale),
-                glm::vec3(0.18f * half_width, 0.0f, -1.4f * scale),
-                glm::vec3(0.0f, -0.18f * half_height, -1.4f * scale),
-                glm::vec3(0.0f, 0.18f * half_height, -1.4f * scale),
-            };
-            points.reserve(local_points.size());
-            for (const glm::vec3& local : local_points) {
-                points.push_back(glm::vec3(visualizer_camera_to_world * glm::vec4(local, 1.0f)));
+                points.push_back(glm::vec3(model * glm::vec4(local_a, 1.0f)));
+                points.push_back(glm::vec3(model * glm::vec4(local_b, 1.0f)));
             }
             return points;
         }
@@ -1017,10 +991,17 @@ namespace lfs::rendering {
             glm::mat4 scene_transform{1.0f};
             int width = 0;
             int height = 0;
+            float fov_x = 0.0f;
             float fov_y = 0.0f;
+            float focal_x = 0.0f;
+            float focal_y = 0.0f;
+            float center_x = 0.0f;
+            float center_y = 0.0f;
             lfs::core::CameraModelType model = lfs::core::CameraModelType::PINHOLE;
             std::vector<glm::vec3> points;
             glm::vec3 position{0.0f};
+            glm::vec3 bounds_center{0.0f};
+            float bounds_radius = 0.0f;
             int uid = -1;
         };
 
@@ -1031,8 +1012,10 @@ namespace lfs::rendering {
                                                    const glm::mat4& scene_transform) {
             return !frustum.camera.owner_before(camera) && !camera.owner_before(frustum.camera) &&
                    frustum.scene_transform == scene_transform && frustum.width == camera->camera_width() &&
-                   frustum.height == camera->camera_height() && frustum.fov_y == camera->FoVy() &&
-                   frustum.model == camera->camera_model_type();
+                   frustum.height == camera->camera_height() && frustum.fov_x == camera->FoVx() &&
+                   frustum.fov_y == camera->FoVy() && frustum.focal_x == camera->focal_x() &&
+                   frustum.focal_y == camera->focal_y() && frustum.center_x == camera->center_x() &&
+                   frustum.center_y == camera->center_y() && frustum.model == camera->camera_model_type();
         }
 
         [[nodiscard]] const std::vector<PickFrustum>& pickFrustums(
@@ -1058,13 +1041,28 @@ namespace lfs::rendering {
                            .scene_transform = scene_transform,
                            .width = camera->camera_width(),
                            .height = camera->camera_height(),
+                           .fov_x = camera->FoVx(),
                            .fov_y = camera->FoVy(),
+                           .focal_x = camera->focal_x(),
+                           .focal_y = camera->focal_y(),
+                           .center_x = camera->center_x(),
+                           .center_y = camera->center_y(),
                            .model = camera->camera_model_type()};
                 const auto transform = cameraVisualizerTransform(*camera, scene_transform);
                 if (!transform)
                     continue;
                 frustum.points = cameraFrustumWorldPoints(*camera, *transform, request.scale);
                 frustum.position = glm::vec3((*transform)[3]);
+                if (!frustum.points.empty()) {
+                    glm::vec3 min_p(std::numeric_limits<float>::max());
+                    glm::vec3 max_p(std::numeric_limits<float>::lowest());
+                    for (const auto& p : frustum.points) {
+                        min_p = glm::min(min_p, p);
+                        max_p = glm::max(max_p, p);
+                    }
+                    frustum.bounds_center = 0.5f * (min_p + max_p);
+                    frustum.bounds_radius = 0.5f * glm::length(max_p - min_p);
+                }
                 frustum.uid = camera->uid();
             }
             return pick_frustums_;
@@ -1076,56 +1074,39 @@ namespace lfs::rendering {
             const glm::vec2 mouse = request.mouse_pos;
             const auto& points = frustum.points;
             float best = hit_radius;
-            if (frustum.model == lfs::core::CameraModelType::EQUIRECTANGULAR) {
-                constexpr int SEGMENTS = 48;
-                for (int circle = 0; circle < 3; ++circle) {
-                    const int offset = circle * SEGMENTS;
-                    if (offset + SEGMENTS > static_cast<int>(points.size()))
-                        break;
-                    for (int segment = 0; segment < SEGMENTS; ++segment) {
-                        const auto a = projectFrustumPoint(points[offset + segment], request);
-                        const auto b = projectFrustumPoint(points[offset + ((segment + 1) % SEGMENTS)], request);
-                        if (a && b)
-                            best = std::min(best, pointSegmentDistance(mouse, *a, *b));
+            if (points.size() < 2)
+                return best;
+
+            // Fast bounding-sphere screen rejection when the entire lens shape lies in front of the viewer.
+            const glm::vec3 center_view =
+                glm::transpose(request.viewport.rotation) * (frustum.bounds_center - request.viewport.translation);
+            if (center_view.z + frustum.bounds_radius < -1e-4f) {
+                if (const auto center_screen = projectFrustumPoint(frustum.bounds_center, request)) {
+                    const float sx = request.viewport_size.x /
+                                     static_cast<float>(std::max(request.viewport.size.x, 1));
+                    const float sy = request.viewport_size.y /
+                                     static_cast<float>(std::max(request.viewport.size.y, 1));
+                    float screen_radius = 0.0f;
+                    if (request.viewport.orthographic) {
+                        screen_radius = frustum.bounds_radius * request.viewport.ortho_scale * std::max(sx, sy);
+                    } else {
+                        const auto [fx, fy] = computePixelFocalLengths(
+                            request.viewport.size, request.viewport.focal_length_mm);
+                        const float min_depth = std::max(-center_view.z - frustum.bounds_radius, 1e-4f);
+                        screen_radius = frustum.bounds_radius * std::max(fx * sx, fy * sy) / min_depth;
+                    }
+                    const float margin = screen_radius + hit_radius + 2.0f;
+                    if (std::abs(mouse.x - center_screen->x) > margin ||
+                        std::abs(mouse.y - center_screen->y) > margin) {
+                        return best;
                     }
                 }
-                return best;
             }
-            if (points.size() < 10)
-                return best;
-            std::array<std::optional<glm::vec2>, 10> projected;
-            glm::vec2 low(std::numeric_limits<float>::max());
-            glm::vec2 high(std::numeric_limits<float>::lowest());
-            for (size_t k = 0; k < projected.size(); ++k) {
-                projected[k] = projectFrustumPoint(points[k], request);
-                if (projected[k]) {
-                    low = glm::min(low, *projected[k]);
-                    high = glm::max(high, *projected[k]);
-                }
-            }
-            // Every edge lies within the bounds of its projected corners, so a cursor farther than the hit radius
-            // from those bounds misses all of them.
-            if (mouse.x < low.x - hit_radius || mouse.x > high.x + hit_radius ||
-                mouse.y < low.y - hit_radius || mouse.y > high.y + hit_radius)
-                return best;
-            constexpr std::array<std::pair<int, int>, 13> EDGES{{
-                {0, 1},
-                {0, 2},
-                {0, 3},
-                {0, 4},
-                {1, 2},
-                {2, 3},
-                {3, 4},
-                {4, 1},
-                {0, 5},
-                {5, 6},
-                {5, 7},
-                {5, 8},
-                {5, 9},
-            }};
-            for (const auto& [a_index, b_index] : EDGES) {
-                const auto& a = projected[static_cast<size_t>(a_index)];
-                const auto& b = projected[static_cast<size_t>(b_index)];
+
+            const size_t edge_count = points.size() / 2;
+            for (size_t e = 0; e < edge_count; ++e) {
+                const auto a = projectFrustumPoint(points[e * 2], request);
+                const auto b = projectFrustumPoint(points[e * 2 + 1], request);
                 if (a && b)
                     best = std::min(best, pointSegmentDistance(mouse, *a, *b));
             }

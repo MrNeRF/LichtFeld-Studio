@@ -198,6 +198,7 @@ namespace lfs::slam {
         int image_width = 0, image_height = 0;
         unsigned lens_index = 0;
         double fx = 0, fy = 0, cx = 0, cy = 0; // Optional per-lens frustum intrinsics, in image pixels.
+        double theta_max_rad = 0;              // Optional calibrated half-FOV limit (radians) for fisheye lenses.
         int colmap_model_id = 0;               // Optional per-camera native COLMAP model id (e.g. 5=OPENCV_FISHEYE, 10=THIN_PRISM_FISHEYE).
         std::vector<double> colmap_params;     // Optional per-camera native COLMAP parameters at native resolution.
         int colmap_width = 0, colmap_height = 0;

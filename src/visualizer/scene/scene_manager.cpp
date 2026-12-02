@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "scene/scene_manager.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/editor_context.hpp"
@@ -2746,61 +2747,29 @@ namespace lfs::vis {
 
             const bool is_equirect =
                 node->camera->camera_model_type() == core::CameraModelType::EQUIRECTANGULAR;
+            const bool is_ortho =
+                node->camera->camera_model_type() == core::CameraModelType::ORTHO;
             if (camera_frustum_scale > 0.0f &&
                 node->camera->camera_width() > 0 &&
                 node->camera->camera_height() > 0 &&
-                (is_equirect || node->camera->FoVy() > 0.0f)) {
+                (is_equirect || is_ortho || node->camera->FoVy() > 0.0f)) {
                 // Match selection bounds to the calibrated (or rectified)
-                // frustum independently of the training image resolution.
-                const float aspect = static_cast<float>(node->camera->camera_width()) /
-                                     static_cast<float>(node->camera->camera_height());
-                const float fov_y = is_equirect
-                                        ? glm::radians(60.0f)
-                                        : node->camera->FoVy();
-                const float half_height = std::tan(fov_y * 0.5f);
-                const float half_width = half_height * aspect;
-
-                glm::mat4 frustum_scale(1.0f);
-                frustum_scale[0][0] = half_width * 2.0f * camera_frustum_scale;
-                frustum_scale[1][1] = half_height * 2.0f * camera_frustum_scale;
-                frustum_scale[2][2] = camera_frustum_scale;
-
-                const glm::mat4 frustum_model = visualizer_c2w * frustum_scale;
+                // lens shape independently of the training image resolution.
+                const auto lens_spec = core::computeCameraLensSpec(*node->camera);
+                const glm::mat4 frustum_model =
+                    core::cameraLensModelMatrix(lens_spec, visualizer_c2w, camera_frustum_scale);
 
                 glm::vec2 screen_min(1e10f);
                 glm::vec2 screen_max(-1e10f);
                 bool any_visible = false;
 
-                if (is_equirect) {
-                    for (int i = 0; i < BBOX_CORNERS; ++i) {
-                        const glm::vec3 local_corner(
-                            (i & 1) ? 0.5f : -0.5f,
-                            (i & 2) ? 0.5f : -0.5f,
-                            (i & 4) ? 0.5f : -0.5f);
-                        const glm::vec2 screen_pos = projectToScreen(
-                            glm::vec3(frustum_model * glm::vec4(local_corner, 1.0f)));
-                        if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
-                            screen_min = glm::min(screen_min, screen_pos);
-                            screen_max = glm::max(screen_max, screen_pos);
-                            any_visible = true;
-                        }
-                    }
-                } else {
-                    constexpr glm::vec3 FRUSTUM_POINTS[] = {
-                        {-0.5f, -0.5f, -1.0f},
-                        {0.5f, -0.5f, -1.0f},
-                        {0.5f, 0.5f, -1.0f},
-                        {-0.5f, 0.5f, -1.0f},
-                        {0.0f, 0.0f, 0.0f},
-                    };
-                    for (const auto& local_point : FRUSTUM_POINTS) {
-                        const glm::vec2 screen_pos = projectToScreen(
-                            glm::vec3(frustum_model * glm::vec4(local_point, 1.0f)));
-                        if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
-                            screen_min = glm::min(screen_min, screen_pos);
-                            screen_max = glm::max(screen_max, screen_pos);
-                            any_visible = true;
-                        }
+                for (const auto& local_point : core::cameraLensBoundPointsLocal(lens_spec)) {
+                    const glm::vec2 screen_pos = projectToScreen(
+                        glm::vec3(frustum_model * glm::vec4(local_point, 1.0f)));
+                    if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
+                        screen_min = glm::min(screen_min, screen_pos);
+                        screen_max = glm::max(screen_max, screen_pos);
+                        any_visible = true;
                     }
                 }
 

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/camera_types.h"
 #include "core/export.hpp"
 
 #include <glm/glm.hpp>
@@ -41,6 +42,9 @@ namespace lfs::vis {
             float half_w_ratio = 0.78f;
             float half_h_ratio = 0.45f;
             unsigned lens_index = 0;
+            core::CameraModelType model_type = core::CameraModelType::PINHOLE;
+            float theta_x_rad = 0.0f;
+            float theta_y_rad = 0.0f;
         };
         std::vector<LiveFrustum> live_frustums;
 
@@ -50,6 +54,7 @@ namespace lfs::vis {
         // Active tracked 3D sparse SLAM landmarks in front of the live camera (visualizer world).
         std::vector<glm::vec3> active_landmarks;
         std::vector<glm::vec3> sighting_ray_targets;
+        std::vector<glm::vec3> sighting_ray_origins;
         glm::vec3 sighting_origin{0.0f};
         bool has_sighting_origin = false;
 
