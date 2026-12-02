@@ -1777,10 +1777,12 @@
     "format": "Formato",
     "models": "Modelos",
     "no_splat_models": "No hay modelos de splats exportables",
-    "empty_hint": "Carga o entrena un modelo de splats para exportarlo.",
+    "empty_hint": "Importa o entrena un splat, o arrastra un splat, un conjunto de datos COLMAP, un video (.mp4, .insv, .osv) o una captura .mcap al visor.",
+    "import_splat_action": "Importar splat...",
+    "new_project_action": "Nuevo proyecto...",
     "format_description": {
       "ply": "Edición e intercambio",
-      "sog": "Splats comprimidos de SuperSplat",
+      "sog": "Formato SuperSplat comprimido",
       "ssog": "Niveles de detalle en streaming",
       "spz": "Splats compactos para visores",
       "glb": "Escena glTF portátil",
@@ -1790,7 +1792,6 @@
       "html_viewer": "Visor web autónomo",
       "colmap": "Cámaras y puntos, no splats"
     },
-    "no_models": "No hay modelos en la escena",
     "sh_degree": "Grado SH",
     "spz_version": "Versión de SPZ",
     "spz_version_v4": "v4",

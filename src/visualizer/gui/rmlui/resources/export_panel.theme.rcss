@@ -4,6 +4,7 @@
     border-radius: 4dp;
 }
 
+.ep-format-list,
 .ep-model-list {
     border-radius: 2dp;
 }
@@ -58,6 +59,7 @@
     background-color: @{alpha(text,0.04)};
 }
 
+.ep-format-list,
 .ep-model-list,
 .export-panel .ep-buttons {
     border-color: @{border};

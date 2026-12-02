@@ -1777,10 +1777,12 @@
     "format": "格式",
     "models": "模型",
     "no_splat_models": "没有可导出的高斯泼溅模型",
-    "empty_hint": "加载或训练高斯泼溅模型以进行导出。",
+    "empty_hint": "导入或训练高斯泼溅模型，或将模型、COLMAP 数据集、视频 (.mp4, .insv, .osv) 或 .mcap 采集拖放到视口中。",
+    "import_splat_action": "导入模型...",
+    "new_project_action": "新建项目...",
     "format_description": {
       "ply": "编辑与数据交换",
-      "sog": "压缩的 SuperSplat 高斯泼溅",
+      "sog": "压缩的 SuperSplat 格式",
       "ssog": "流式传输的细节层级",
       "spz": "适用于查看器的紧凑高斯泼溅",
       "glb": "可移植的 glTF 场景",
@@ -1790,7 +1792,6 @@
       "html_viewer": "独立运行的网页查看器",
       "colmap": "相机和点，不包含高斯泼溅"
     },
-    "no_models": "场景中无模型",
     "sh_degree": "SH 阶数",
     "include_provenance": "来源元数据",
     "include_provenance_hint": "关闭后会去掉标识字段，但仍会始终嵌入最小构建标识（应用版本 + 构建提交）",

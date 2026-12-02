@@ -33,22 +33,20 @@ class ExportFormat(IntEnum):
 
 
 FORMAT_INFO = (
-    (ExportFormat.PLY, "export.format.ply_standard"),
-    (ExportFormat.SOG, "export.format.sog_supersplat"),
-    (ExportFormat.SSOG, "export.format.ssog"),
-    (ExportFormat.SPZ, "export.format.spz_niantic"),
-    (ExportFormat.GLB, "export.format.glb_gltf"),
-    (ExportFormat.RAD, "export.format.rad_random_access"),
-    (ExportFormat.USD, "export.format.usd_openusd"),
-    (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec"),
-    (ExportFormat.HTML_VIEWER, "export.format.html_viewer"),
-    (ExportFormat.COLMAP, "export.format.colmap_sparse"),
+    (ExportFormat.PLY, "export.format.ply_standard", "export_dialog.format_description.ply"),
+    (ExportFormat.SOG, "export.format.sog_supersplat", "export_dialog.format_description.sog"),
+    (ExportFormat.SSOG, "export.format.ssog", "export_dialog.format_description.ssog"),
+    (ExportFormat.SPZ, "export.format.spz_niantic", "export_dialog.format_description.spz"),
+    (ExportFormat.GLB, "export.format.glb_gltf", "export_dialog.format_description.glb"),
+    (ExportFormat.RAD, "export.format.rad_random_access", "export_dialog.format_description.rad"),
+    (ExportFormat.USD, "export.format.usd_openusd", "export_dialog.format_description.usd"),
+    (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec", "export_dialog.format_description.nurec_usdz"),
+    (ExportFormat.HTML_VIEWER, "export.format.html_viewer", "export_dialog.format_description.html_viewer"),
+    (ExportFormat.COLMAP, "export.format.colmap_sparse", "export_dialog.format_description.colmap"),
 )
 
-# Keep descriptions keyed by format so display order and exporter ids stay independent.
-FORMAT_DESCRIPTION_KEYS = {
-    fmt: f"export_dialog.format_description.{fmt.name.lower()}" for fmt, _key in FORMAT_INFO
-}
+_FORMAT_LABEL_KEYS = {fmt: label_key for fmt, label_key, _desc_key in FORMAT_INFO}
+FORMAT_DESCRIPTION_KEYS = {fmt: desc_key for fmt, _label_key, desc_key in FORMAT_INFO}
 
 EXPORT_PROGRESS_FORMAT_NAMES = {
     ExportFormat.PLY: "PLY",
@@ -163,11 +161,10 @@ class ExportPanel(Panel):
 
         model.bind_func("panel_label", lambda: lf.ui.tr("export.export"))
         model.bind_func("export_label", self._get_export_label)
-        model.bind_func("selected_format_label", lambda: lf.ui.tr(dict(FORMAT_INFO)[self._format]))
+        model.bind_func("selected_format_label", lambda: lf.ui.tr(_FORMAT_LABEL_KEYS[self._format]))
         model.bind_func("selected_format_description", lambda: lf.ui.tr(FORMAT_DESCRIPTION_KEYS[self._format]))
         model.bind_func("show_splat_settings", lambda: self._has_models and self._format != ExportFormat.COLMAP)
-        model.bind_func("hide_export_error", lambda: self._can_export() or (
-            not self._has_models and self._format != ExportFormat.COLMAP))
+        model.bind_func("hide_export_error", lambda: not self._get_export_error_text())
         model.bind_func("show_no_models", lambda: not self._has_models)
         model.bind_func("show_new_project", lambda: self._show_new_project)
         model.bind_func("show_model_selection", lambda: self._format != ExportFormat.COLMAP)
@@ -215,6 +212,7 @@ class ExportPanel(Panel):
         model.bind_func("show_include_provenance", self._show_include_provenance)
         model.bind_event("toggle_include_provenance", self._on_toggle_include_provenance)
 
+        model.bind_event("do_import_splat", self._on_import_splat)
         model.bind_event("do_new_project", self._on_new_project)
         model.bind_event("do_cancel", self._on_cancel)
         model.bind_event("do_cancel_export", self._on_cancel_export)
@@ -512,16 +510,14 @@ class ExportPanel(Panel):
         if not fields:
             self._handle.dirty_all()
             return
-        if "can_export" in fields:
+        if ("can_export" in fields or "export_error_text" in fields) and "hide_export_error" not in fields:
             self._handle.dirty("hide_export_error")
         for field in fields:
             self._handle.dirty(field)
 
     def _get_export_label(self):
         tr = lf.ui.tr
-        if self._format == ExportFormat.COLMAP:
-            return tr("export_dialog.export_file")
-        if len(self._selected_nodes) > 1:
+        if self._format != ExportFormat.COLMAP and len(self._selected_nodes) > 1:
             return tr("export_dialog.export_merged")
         return tr("export_dialog.export_file")
 
@@ -568,10 +564,14 @@ class ExportPanel(Panel):
         return False
 
     def _get_export_error_text(self):
+        if self._can_export():
+            return ""
         tr = lf.ui.tr
         if self._format == ExportFormat.SSOG and not self._ssog_bundle and not self._valid_ssog_folder_name():
             return tr("export_dialog.invalid_folder_name")
         if self._format != ExportFormat.COLMAP:
+            if not self._has_models:
+                return ""
             return tr("export.select_at_least_one")
 
         try:
@@ -645,11 +645,11 @@ class ExportPanel(Panel):
             [
                 {
                     "index": str(int(fmt)),
-                    "label": tr(key),
-                    "description": tr(FORMAT_DESCRIPTION_KEYS[fmt]),
+                    "label": tr(label_key),
+                    "description": tr(desc_key),
                     "selected": fmt == self._format,
                 }
-                for fmt, key in FORMAT_INFO
+                for fmt, label_key, desc_key in FORMAT_INFO
             ],
         )
 
@@ -906,6 +906,14 @@ class ExportPanel(Panel):
         if self._can_export():
             self._do_export()
         ev.stop_propagation()
+
+    def _on_import_splat(self, _handle, _ev, _args):
+        if self._has_models:
+            return
+
+        from .file_menu import ImportPlyOperator
+
+        ImportPlyOperator().execute(None)
 
     def _on_new_project(self, _handle, _ev, _args):
         if not self._is_empty_scene(self._scene_nodes()):

@@ -855,3 +855,56 @@ def test_empty_scene_new_project_handoff(export_panel_module, monkeypatch, opene
     panel._on_new_project(None, None, None)
     assert calls == ["open"]
     assert state.set_panel_enabled_calls == ([("lfs.export", False)] if opened else [])
+
+
+def test_empty_scene_import_splat_invokes_operator_only_when_no_models(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    file_menu = ModuleType("lfs_plugins.file_menu")
+    calls = []
+
+    class _ImportPlyStub:
+        def execute(self, context):
+            calls.append(context)
+            return {"FINISHED"}
+
+    file_menu.ImportPlyOperator = _ImportPlyStub
+    monkeypatch.setitem(sys.modules, "lfs_plugins.file_menu", file_menu)
+
+    panel = module.ExportPanel()
+    panel._has_models = False
+    panel._on_import_splat(None, None, None)
+    assert calls == [None]
+    # Keep Export open so the imported splat appears immediately for export.
+    assert state.set_panel_enabled_calls == []
+
+    panel._has_models = True
+    panel._on_import_splat(None, None, None)
+    assert calls == [None]
+
+
+def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+
+    assert not missing_locale_keys([
+        "export_dialog.empty_hint",
+        "export_dialog.import_splat_action",
+        "export_dialog.new_project_action",
+    ])
+    assert not locale_key_exists("export_dialog.no_models")
+
+    # Empty scene with PLY hides the "select at least one" error.
+    panel.on_update(None)
+    assert getters["export_error_text"]() == ""
+    assert getters["hide_export_error"]()
+
+    # Once a splat exists, deselecting all models shows the error again.
+    state.nodes = [_make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)]
+    panel.on_update(None)
+    assert getters["export_error_text"]() == ""
+    assert getters["hide_export_error"]()
+
+    panel._on_select_none(None)
+    assert getters["export_error_text"]() == "export.select_at_least_one"
+    assert not getters["hide_export_error"]()

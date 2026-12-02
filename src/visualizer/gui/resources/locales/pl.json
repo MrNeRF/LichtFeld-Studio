@@ -1777,10 +1777,12 @@
     "format": "Format",
     "models": "Modele",
     "no_splat_models": "Brak modeli splatów do wyeksportowania",
-    "empty_hint": "Wczytaj lub wytrenuj model splatów, aby go wyeksportować.",
+    "empty_hint": "Zaimportuj lub wytrenuj splat albo upuść splat, zbiór danych COLMAP, wideo (.mp4, .insv, .osv) lub nagranie .mcap w oknie podglądu.",
+    "import_splat_action": "Importuj splat...",
+    "new_project_action": "Nowy projekt...",
     "format_description": {
       "ply": "Edycja i wymiana danych",
-      "sog": "Skompresowane splaty SuperSplat",
+      "sog": "Skompresowany format SuperSplat",
       "ssog": "Strumieniowane poziomy szczegółowości",
       "spz": "Kompaktowe splaty do przeglądarek",
       "glb": "Przenośna scena glTF",
@@ -1790,7 +1792,6 @@
       "html_viewer": "Samodzielna przeglądarka internetowa",
       "colmap": "Kamery i punkty, bez splatów"
     },
-    "no_models": "Brak modeli w scenie",
     "sh_degree": "Stopień SH",
     "include_provenance": "Metadane pochodzenia",
     "include_provenance_hint": "Wyłączenie usuwa pola identyfikujące, ale minimalna identyfikacja kompilacji (wersja aplikacji + commit) jest zawsze osadzana",

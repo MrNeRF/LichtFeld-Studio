@@ -1777,10 +1777,12 @@
     "format": "フォーマット",
     "models": "モデル",
     "no_splat_models": "エクスポート可能なスプラットモデルがありません",
-    "empty_hint": "エクスポートするには、スプラットモデルを読み込むか学習してください。",
+    "empty_hint": "スプラットをインポートまたは学習するか、スプラット、COLMAP データセット、動画 (.mp4, .insv, .osv)、または .mcap キャプチャをビューポートにドロップしてください。",
+    "import_splat_action": "スプラットをインポート...",
+    "new_project_action": "新規プロジェクト...",
     "format_description": {
       "ply": "編集とデータ交換",
-      "sog": "圧縮された SuperSplat スプラット",
+      "sog": "圧縮 SuperSplat 形式",
       "ssog": "詳細度レベルのストリーミング",
       "spz": "ビューアー向けのコンパクトなスプラット",
       "glb": "ポータブルな glTF シーン",
@@ -1790,7 +1792,6 @@
       "html_viewer": "単体で動作する Web ビューアー",
       "colmap": "カメラと点群（スプラットは含みません）"
     },
-    "no_models": "シーンにモデルがありません",
     "sh_degree": "SH次数",
     "include_provenance": "来歴メタデータ",
     "include_provenance_hint": "オフにすると識別フィールドは省かれますが、最小限のビルド識別（アプリバージョン + ビルドコミット）は常に埋め込まれます",

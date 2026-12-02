@@ -1777,10 +1777,12 @@
     "format": "Formaat",
     "models": "Modellen",
     "no_splat_models": "Geen exporteerbare splatmodellen",
-    "empty_hint": "Laad of train een splatmodel om het te exporteren.",
+    "empty_hint": "Importeer of train een splat, of sleep een splat, COLMAP-dataset, video (.mp4, .insv, .osv) of .mcap-opname naar de viewport.",
+    "import_splat_action": "Splat importeren...",
+    "new_project_action": "Nieuw project...",
     "format_description": {
       "ply": "Bewerken en uitwisselen",
-      "sog": "Gecomprimeerde SuperSplat-splats",
+      "sog": "Gecomprimeerd SuperSplat-formaat",
       "ssog": "Gestreamde detailniveaus",
       "spz": "Compacte splats voor viewers",
       "glb": "Overdraagbare glTF-scène",
@@ -1790,7 +1792,6 @@
       "html_viewer": "Zelfstandige webviewer",
       "colmap": "Camera’s en punten, geen splats"
     },
-    "no_models": "Geen modellen in scène",
     "sh_degree": "SH-graad",
     "include_provenance": "Herkomstmetadata",
     "include_provenance_hint": "Uitschakelen verwijdert identificerende velden, maar een minimale build-identificatie (app-versie + build-commit) wordt altijd ingesloten",

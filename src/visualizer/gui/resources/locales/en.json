@@ -1788,10 +1788,12 @@
     "format": "Format",
     "models": "Models",
     "no_splat_models": "No exportable splat models",
-    "empty_hint": "Load or train a splat to export it.",
+    "empty_hint": "Import or train a splat, or drop a splat, COLMAP dataset, video (.mp4, .insv, .osv), or .mcap capture onto the viewport.",
+    "import_splat_action": "Import splat...",
+    "new_project_action": "New project...",
     "format_description": {
       "ply": "Editing and interchange",
-      "sog": "Compressed SuperSplat splats",
+      "sog": "Compressed SuperSplat format",
       "ssog": "Streamed levels of detail",
       "spz": "Compact splats for viewers",
       "glb": "Portable glTF scene",
@@ -1801,7 +1803,6 @@
       "html_viewer": "Self-contained web viewer",
       "colmap": "Cameras and points, not splats"
     },
-    "no_models": "No models in scene",
     "sh_degree": "SH degree",
     "include_provenance": "Provenance metadata",
     "include_provenance_hint": "Opting out strips identifying fields, but a minimal build identification (app version + build commit) is always embedded",

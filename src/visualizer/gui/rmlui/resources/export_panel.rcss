@@ -14,12 +14,12 @@
 }
 
 .ep-format-column {
-    width: 262dp;
-    flex-shrink: 0;
+    flex: 1 1 262dp;
+    min-width: 0;
 }
 
 .ep-details-column {
-    flex: 1 1 280dp;
+    flex: 2 1 300dp;
     min-width: 0;
 }
 
@@ -96,6 +96,10 @@
     gap: 4dp;
 }
 
+.ep-toggle-row.hidden {
+    display: none;
+}
+
 .ep-small-btn {
     font-size: 12dp;
     padding: 1dp 8dp;
@@ -141,20 +145,26 @@
 }
 
 .ep-empty-state {
-    padding: 16dp 0 2dp;
+    padding: 14dp 2dp 4dp;
 }
 
 .ep-empty-title {
     display: block;
     font-size: 12dp;
     font-weight: 600;
-    margin-bottom: 8dp;
+    margin-bottom: 6dp;
 }
 
 .ep-empty-hint {
     display: block;
     font-size: 12dp;
-    margin-bottom: 8dp;
+    margin-bottom: 10dp;
+}
+
+.ep-empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6dp;
 }
 
 /* ── Action area ─────────────────────────────────────── */
@@ -215,4 +225,21 @@
     display: block;
     font-size: 12dp;
     margin-bottom: 6dp;
+}
+
+@media (max-width: 610dp) {
+    .ep-format-list {
+        max-height: 168dp;
+        overflow-y: auto;
+        border-width: 1dp;
+        padding: 2dp;
+    }
+
+    .ep-format-option {
+        min-height: 36dp;
+    }
+
+    .ep-model-list {
+        max-height: 150dp;
+    }
 }

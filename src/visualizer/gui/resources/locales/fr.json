@@ -1777,10 +1777,12 @@
     "format": "Format",
     "models": "Modèles",
     "no_splat_models": "Aucun modèle de splats exportable",
-    "empty_hint": "Chargez ou entraînez un modèle de splats pour l’exporter.",
+    "empty_hint": "Importez ou entraînez un splat, ou déposez un splat, un jeu de données COLMAP, une vidéo (.mp4, .insv, .osv) ou une capture .mcap dans la vue.",
+    "import_splat_action": "Importer un splat...",
+    "new_project_action": "Nouveau projet...",
     "format_description": {
       "ply": "Édition et échange",
-      "sog": "Splats SuperSplat compressés",
+      "sog": "Format SuperSplat compressé",
       "ssog": "Niveaux de détail en streaming",
       "spz": "Splats compacts pour les visionneuses",
       "glb": "Scène glTF portable",
@@ -1790,7 +1792,6 @@
       "html_viewer": "Visionneuse web autonome",
       "colmap": "Caméras et points, sans splats"
     },
-    "no_models": "Aucun modèle dans la scène",
     "sh_degree": "Degré SH",
     "include_provenance": "Métadonnées de provenance",
     "include_provenance_hint": "Désactiver retire les champs identifiants, mais une identification minimale du build (version de l'app + commit) est toujours intégrée",
