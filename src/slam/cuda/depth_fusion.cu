@@ -8,6 +8,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <core/memory_pressure.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <cstdint>
 #include <cstring>
@@ -50,6 +51,12 @@ namespace lfs::slam {
         using core::Device;
         using core::Tensor;
         constexpr unsigned initial_capacity = 1u << 18;
+        constexpr size_t kHashSlotBytes = sizeof(uint64_t) + 10 * sizeof(float);
+        constexpr size_t kMaxConsensusDisplacementSamples = 1u << 20;
+        constexpr size_t kMaxBatchViews = 8;
+        constexpr size_t kMaxBatchWorstCasePixels = 1'000'000;
+        constexpr size_t kResidentViewByteBudget = 256ull << 20;
+        constexpr int kMaxRebuildRetries = 6;
         constexpr unsigned long long empty_key = ~0ull;
         constexpr float kSingleSupportWeight = .5f;
         constexpr unsigned kDroppedSingleSupport = 4;
@@ -111,10 +118,25 @@ namespace lfs::slam {
             const auto* r = v.rotation;
             return make_float3(r[0] * p.x + r[1] * p.y + r[2] * p.z, r[3] * p.x + r[4] * p.y + r[5] * p.z, r[6] * p.x + r[7] * p.y + r[8] * p.z);
         }
+        __device__ void record_consensus_displacement(float* consensus_displacements,
+                                                      unsigned long long* displacement_count,
+                                                      size_t displacement_capacity,
+                                                      unsigned displacement_stride,
+                                                      float displacement) {
+            const auto index = atomicAdd(displacement_count, 1ull);
+            if (displacement_stride <= 1u) {
+                if (index < displacement_capacity)
+                    consensus_displacements[index] = displacement;
+            } else if ((index % displacement_stride) == 0) {
+                const auto slot = index / displacement_stride;
+                if (slot < displacement_capacity)
+                    consensus_displacements[slot] = displacement;
+            }
+        }
         __global__ void fuse_kernel(const View* views, int source_index, float inverse_voxel, unsigned capacity, unsigned long long* keys, float* values, int* counts,
                                     unsigned long long* supported_counts, unsigned long long* support_histogram,
                                     float* consensus_displacements, unsigned long long* displacement_count,
-                                    size_t displacement_capacity, FusionChecks checks,
+                                    size_t displacement_capacity, unsigned displacement_stride, FusionChecks checks,
                                     const Contribution* reuse, Contribution* capture) {
             const View v = views[0];
             const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2 + 2;
@@ -131,9 +153,8 @@ namespace lfs::slam {
                 if (saved.evaluated) {
                     atomicAdd(support_histogram + min(static_cast<unsigned>(saved.support_count), 2u), 1);
                     if (saved.valid) {
-                        const auto index = atomicAdd(displacement_count, 1ull);
-                        if (index < displacement_capacity)
-                            consensus_displacements[index] = saved.displacement;
+                        record_consensus_displacement(consensus_displacements, displacement_count,
+                                                      displacement_capacity, displacement_stride, saved.displacement);
                     }
                     if (has_surface_guards(checks.surface_policy)) {
                         if (saved.dropped_single_support)
@@ -339,9 +360,8 @@ namespace lfs::slam {
                     if (capture)
                         capture[row].anchor = 1;
                 }
-                const auto index = atomicAdd(displacement_count, 1ull);
-                if (index < displacement_capacity)
-                    consensus_displacements[index] = displacement;
+                record_consensus_displacement(consensus_displacements, displacement_count,
+                                              displacement_capacity, displacement_stride, displacement);
                 if (capture)
                     capture[row].displacement = displacement;
                 for (int channel = 0; channel < 3; ++channel)
@@ -573,6 +593,10 @@ namespace lfs::slam {
         static constexpr size_t maximum_entries = 256;
         std::map<uint32_t, std::shared_ptr<Entry>> entries;
         size_t bytes = 0;
+        void clear() {
+            entries.clear();
+            bytes = 0;
+        }
         static std::vector<Dependency> dependencies(std::span<const DepthFusionInput> views,
                                                     const std::vector<View>& host, size_t index, bool require_identity = true) {
             std::vector<Dependency> result;
@@ -2375,7 +2399,9 @@ namespace lfs::slam {
     DepthFusionAccumulator DepthFusionAccumulator::forkForUpdate() const {
         DepthFusionAccumulator result;
         result.voxel_size_ = voxel_size_;
+        result.scene_span_ = scene_span_;
         result.consistency_ = consistency_;
+        result.hash_memory_budget_bytes_ = hash_memory_budget_bytes_;
         if (contribution_cache_) {
             result.contribution_cache_ = std::make_shared<DepthFusionContributionCache>(*contribution_cache_);
             for (auto& [id, entry] : result.contribution_cache_->entries)
@@ -2388,13 +2414,23 @@ namespace lfs::slam {
     }
     DepthFusionAccumulator::DepthFusionAccumulator(const DepthFusionConsistency& consistency)
         : consistency_(consistency) {}
-    void DepthFusionAccumulator::clear() {
+    void DepthFusionAccumulator::releaseHashStorage() {
         keys_ = {};
         values_ = {};
         counts_ = {};
         view_cameras_ = {};
         n_view_cameras_ = 0;
         capacity_ = 0;
+        ready_ = false;
+        last_count_[0] = last_count_[1] = last_count_[2] = 0;
+        last_degenerate_normals_ = 0;
+    }
+    void DepthFusionAccumulator::clearContributionCache() {
+        if (contribution_cache_)
+            contribution_cache_->clear();
+    }
+    void DepthFusionAccumulator::clear() {
+        releaseHashStorage();
         contribution_cache_.reset();
         reused_source_views_ = 0;
         recomputed_source_views_ = 0;
@@ -2403,31 +2439,129 @@ namespace lfs::slam {
         voxel_size_ = 0;
         scene_span_ = 0;
         fused_views_ = 0;
-        ready_ = false;
         map_version = 0;
-        last_count_[0] = last_count_[1] = last_count_[2] = 0;
-        last_degenerate_normals_ = 0;
+        last_failure_ = FailureReason::None;
+        last_failed_capacity_ = 0;
         allocation_attempts_ = 0;
         beginStepDiagnostics();
     }
-    void DepthFusionAccumulator::reserve_voxels(size_t needed) {
-        if (capacity_ && needed <= capacity_ / 2)
-            return;
-        size_t next = capacity_ ? capacity_ : initial_capacity;
-        while (needed > next / 2) {
-            if (next > size_t(std::numeric_limits<int>::max()) / 2)
-                throw std::runtime_error("Depth hash exceeds addressable allocation size");
-            next *= 2;
+    DepthFusionAccumulator::ReserveOutcome DepthFusionAccumulator::reserve_voxels(
+        size_t needed, size_t occupied, bool allow_tight_fit, bool& reclaimed,
+        const std::function<void()>& reclaim_caches) {
+        if (capacity_ && needed <= capacity_ / 2) {
+            last_failure_ = FailureReason::None;
+            last_failed_capacity_ = 0;
+            return ReserveOutcome::Ready;
         }
         const auto stream = current_stream();
-        for (;;) {
+        // If the hash currently holds no entries (e.g., right after reset), drop
+        // the old buffers before allocating so peak VRAM does not hold both copies.
+        if (capacity_ && occupied == 0) {
+            check(cudaStreamSynchronize(stream));
+            keys_ = {};
+            values_ = {};
+            capacity_ = 0;
+        }
+        constexpr size_t kMaxAddressableCapacity = size_t{1} << 30;
+        size_t next = capacity_ ? capacity_ : initial_capacity;
+        bool hit_addressable_limit = false;
+        while (needed > next / 2) {
+            if (next >= kMaxAddressableCapacity) {
+                hit_addressable_limit = true;
+                break;
+            }
+            next *= 2;
+        }
+        if (hit_addressable_limit && capacity_ >= kMaxAddressableCapacity) {
+            if (allow_tight_fit && occupied <= (capacity_ / 8) * 5) {
+                last_failure_ = FailureReason::None;
+                last_failed_capacity_ = 0;
+                return ReserveOutcome::Ready;
+            }
+            last_failure_ = FailureReason::AddressableLimitExceeded;
+            last_failed_capacity_ = kMaxAddressableCapacity;
+            return ReserveOutcome::AddressableLimitExceeded;
+        }
+        const auto try_reclaim = [&]() {
+            if (reclaimed)
+                return;
+            reclaimed = true;
+            check(cudaStreamSynchronize(stream));
+            if (reclaim_caches)
+                reclaim_caches();
+            if (contribution_cache_)
+                contribution_cache_->clear();
+            core::Tensor::trim_memory_pool();
+        };
+        const auto fits_budget = [&](size_t target_capacity) -> bool {
+            if (target_capacity > std::numeric_limits<size_t>::max() / kHashSlotBytes)
+                return false;
+            const size_t new_bytes = target_capacity * kHashSlotBytes;
+            if (hash_memory_budget_bytes_ > 0) {
+                if (capacity_ > std::numeric_limits<size_t>::max() - target_capacity)
+                    return false;
+                const size_t peak_slots = capacity_ + target_capacity;
+                if (peak_slots > std::numeric_limits<size_t>::max() / kHashSlotBytes ||
+                    peak_slots * kHashSlotBytes > hash_memory_budget_bytes_)
+                    return false;
+            }
             size_t available = 0, total = 0;
             check(cudaMemGetInfo(&available, &total));
-            size_t bytes = next * (sizeof(uint64_t) + 10 * sizeof(float));
-            if (bytes > available - available / 10)
-                throw std::runtime_error("Insufficient GPU memory to grow the depth hash; previous surface retained");
-            auto new_keys = Tensor::empty({next}, Device::CUDA, DataType::Int64);
-            auto new_values = Tensor::empty({next, 10}, Device::CUDA);
+            return new_bytes <= available - available / 10;
+        };
+        const size_t min_grow_capacity = capacity_ ? capacity_ * 2 : initial_capacity;
+        const auto can_stay_in_current = [&](int attempt) -> bool {
+            return allow_tight_fit && attempt == 0 && capacity_ > 0 && occupied <= (capacity_ / 8) * 5;
+        };
+        for (int attempt = 0;; ++attempt) {
+            if (!fits_budget(next)) {
+                try_reclaim();
+                if (!fits_budget(next)) {
+                    if (allow_tight_fit && attempt == 0) {
+                        while (next > min_grow_capacity && !fits_budget(next))
+                            next /= 2;
+                    }
+                    if (!fits_budget(next)) {
+                        if (can_stay_in_current(attempt)) {
+                            last_failure_ = FailureReason::None;
+                            last_failed_capacity_ = 0;
+                            return ReserveOutcome::Ready;
+                        }
+                        last_failure_ = FailureReason::InsufficientMemory;
+                        last_failed_capacity_ = next;
+                        return ReserveOutcome::InsufficientMemory;
+                    }
+                }
+            }
+            Tensor new_keys, new_values;
+            bool allocated = false;
+            while (!allocated) {
+                try {
+                    new_keys = Tensor::empty({next}, Device::CUDA, DataType::Int64);
+                    new_values = Tensor::empty({next, 10}, Device::CUDA);
+                    allocated = true;
+                } catch (const core::MemoryAllocationError&) {
+                    new_keys = {};
+                    new_values = {};
+                    (void)cudaGetLastError();
+                    if (!reclaimed) {
+                        try_reclaim();
+                        continue;
+                    }
+                    if (allow_tight_fit && attempt == 0 && next > min_grow_capacity) {
+                        next /= 2;
+                        continue;
+                    }
+                    if (can_stay_in_current(attempt)) {
+                        last_failure_ = FailureReason::None;
+                        last_failed_capacity_ = 0;
+                        return ReserveOutcome::Ready;
+                    }
+                    last_failure_ = FailureReason::InsufficientMemory;
+                    last_failed_capacity_ = next;
+                    return ReserveOutcome::InsufficientMemory;
+                }
+            }
             home_cuda(new_keys, stream);
             home_cuda(new_values, stream);
             check(cudaMemsetAsync(new_keys.data_ptr(), 255, new_keys.bytes(), stream));
@@ -2449,10 +2583,15 @@ namespace lfs::slam {
                 keys_ = std::move(new_keys);
                 values_ = std::move(new_values);
                 capacity_ = next;
-                return;
+                last_failure_ = FailureReason::None;
+                last_failed_capacity_ = 0;
+                return ReserveOutcome::Ready;
             }
-            if (next > size_t(std::numeric_limits<int>::max()) / 2)
-                throw std::runtime_error("Depth hash growth exceeds addressable allocation size");
+            if (next >= kMaxAddressableCapacity) {
+                last_failure_ = FailureReason::AddressableLimitExceeded;
+                last_failed_capacity_ = next;
+                return ReserveOutcome::AddressableLimitExceeded;
+            }
             next *= 2;
         }
     }
@@ -2476,6 +2615,8 @@ namespace lfs::slam {
             return true;
         if (begin > views.size() || count > views.size() - begin)
             throw std::runtime_error("Depth fusion range exceeds view list");
+        last_failure_ = FailureReason::None;
+        last_failed_capacity_ = 0;
         std::vector<View> host;
         fill_host(host, views, scene_span_);
         const FusionChecks checks{consistency_.surface_policy};
@@ -2486,9 +2627,20 @@ namespace lfs::slam {
         home_cuda(supported, stream);
         auto support_histogram = Tensor::zeros({7}, Device::CUDA, DataType::Int64);
         home_cuda(support_histogram, stream);
-        size_t displacement_capacity = 0;
-        for (size_t i = 0; i < host.size(); ++i)
-            displacement_capacity += size_t(std::max(0, (views[i].width - 3) / 2)) * size_t(std::max(0, (views[i].height - 3) / 2));
+        size_t raw_displacement_capacity = 0;
+        for (size_t i = begin; i < begin + count; ++i)
+            raw_displacement_capacity += size_t(std::max(0, (views[i].width - 3) / 2)) *
+                                         size_t(std::max(0, (views[i].height - 3) / 2));
+        const unsigned displacement_stride =
+            raw_displacement_capacity > kMaxConsensusDisplacementSamples
+                ? static_cast<unsigned>((raw_displacement_capacity + kMaxConsensusDisplacementSamples - 1) /
+                                        kMaxConsensusDisplacementSamples)
+                : 1u;
+        const size_t displacement_capacity =
+            displacement_stride <= 1u
+                ? raw_displacement_capacity
+                : std::min<size_t>(kMaxConsensusDisplacementSamples,
+                                   (raw_displacement_capacity + displacement_stride - 1) / displacement_stride);
         auto consensus_displacements = Tensor::empty({std::max<size_t>(size_t{1}, displacement_capacity)}, Device::CUDA);
         auto displacement_count = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
         home_cuda(consensus_displacements, stream);
@@ -2527,20 +2679,51 @@ namespace lfs::slam {
         // their verification neighbors is resident during streaming fusion.
         struct Resident {
             Tensor depth, normal, rgb, confidence;
+            size_t bytes = 0;
             size_t used = 0;
         };
         std::map<size_t, Resident> resident;
+        size_t resident_bytes = 0;
         size_t clock = 0;
-        for (size_t batch = begin; batch < begin + count; batch += 8) {
+        const auto reclaim_caches = [&]() {
+            resident.clear();
+            resident_bytes = 0;
+        };
+        const auto view_sample_pixels = [&](size_t i) -> size_t {
+            return size_t(std::max(0, (views[i].width - 3) / 2)) *
+                   size_t(std::max(0, (views[i].height - 3) / 2));
+        };
+        for (size_t batch = begin; batch < begin + count;) {
             if (stop.stop_requested()) {
                 check(cudaStreamSynchronize(stream));
                 return false;
             }
-            const size_t end = std::min(batch + 8, begin + count);
+            size_t end = batch;
             size_t possible = 0;
-            for (size_t i = batch; i < end; ++i)
-                possible += size_t(std::max(0, (views[i].width - 3) / 2)) * size_t(std::max(0, (views[i].height - 3) / 2));
-            reserve_voxels(size_t(last_count_[2]) + possible);
+            while (end < begin + count && (end - batch) < kMaxBatchViews) {
+                const size_t view_pixels = view_sample_pixels(end);
+                if (end > batch && possible + view_pixels > kMaxBatchWorstCasePixels)
+                    break;
+                possible += view_pixels;
+                ++end;
+            }
+            const size_t occupied = size_t(std::max(0, last_count_[2]));
+            bool reclaimed_for_batch = false;
+            for (;;) {
+                const bool single_view = (end - batch) <= 1;
+                const auto outcome =
+                    reserve_voxels(occupied + possible, occupied, single_view, reclaimed_for_batch, reclaim_caches);
+                if (outcome == ReserveOutcome::Ready)
+                    break;
+                if (outcome == ReserveOutcome::InsufficientMemory && !single_view) {
+                    end = batch + (end - batch) / 2;
+                    possible = 0;
+                    for (size_t i = batch; i < end; ++i)
+                        possible += view_sample_pixels(i);
+                    continue;
+                }
+                return false;
+            }
             std::vector<std::pair<Tensor, Tensor>> transfers;
             std::vector<std::shared_ptr<DepthFusionContributionCache::Entry>> captured_entries;
             struct TransferCompletion {
@@ -2573,13 +2756,19 @@ namespace lfs::slam {
                     }
                     auto it = resident.find(i);
                     if (it == resident.end()) {
-                        if (resident.size() >= 32) {
+                        const size_t pixels = size_t(std::max(0, views[i].width)) * size_t(std::max(0, views[i].height));
+                        const size_t incoming_bytes =
+                            pixels * (sizeof(float) * 4 + 3 + (views[i].confidence.is_valid() ? sizeof(float) : 0));
+                        while (resident.size() >= 32 || resident_bytes + incoming_bytes > kResidentViewByteBudget) {
                             auto oldest = resident.end();
                             for (auto candidate = resident.begin(); candidate != resident.end(); ++candidate)
-                                if (!required.contains(candidate->first) && (oldest == resident.end() || candidate->second.used < oldest->second.used))
+                                if (!required.contains(candidate->first) &&
+                                    (oldest == resident.end() || candidate->second.used < oldest->second.used))
                                     oldest = candidate;
-                            if (oldest != resident.end())
-                                resident.erase(oldest);
+                            if (oldest == resident.end())
+                                break;
+                            resident_bytes -= oldest->second.bytes;
+                            resident.erase(oldest);
                         }
                         Resident r;
                         Tensor depth = views[i].depth, normal = views[i].normal;
@@ -2587,7 +2776,6 @@ namespace lfs::slam {
                             auto decoded = views[i].materialize_depth_normal();
                             depth = std::move(decoded.first);
                             normal = std::move(decoded.second);
-                            const size_t pixels = size_t(views[i].width) * views[i].height;
                             if (!depth.is_valid() || !normal.is_valid() || depth.device() != Device::CPU || normal.device() != Device::CPU ||
                                 depth.dtype() != DataType::Float32 || normal.dtype() != DataType::Float32 ||
                                 depth.numel() != pixels || normal.numel() != pixels * 3 || !depth.is_contiguous() || !normal.is_contiguous())
@@ -2613,6 +2801,9 @@ namespace lfs::slam {
                         home_cuda(r.normal, stream);
                         home_cuda(r.rgb, stream);
                         home_cuda(r.confidence, stream);
+                        r.bytes = r.depth.bytes() + r.normal.bytes() + r.rgb.bytes() +
+                                  (r.confidence.is_valid() ? r.confidence.bytes() : 0);
+                        resident_bytes += r.bytes;
                         it = resident.emplace(i, std::move(r)).first;
                     }
                     auto& r = it->second;
@@ -2651,7 +2842,7 @@ namespace lfs::slam {
                                                         reinterpret_cast<unsigned long long*>(keys_.ptr<int64_t>()), values_.ptr<float>(), counts_.ptr<int>(),
                                                         reinterpret_cast<unsigned long long*>(supported.ptr<int64_t>()),
                                                         reinterpret_cast<unsigned long long*>(support_histogram.ptr<int64_t>()), consensus_displacements.ptr<float>(),
-                                                        reinterpret_cast<unsigned long long*>(displacement_count.ptr<int64_t>()), displacement_capacity, checks, reusable, capture);
+                                                        reinterpret_cast<unsigned long long*>(displacement_count.ptr<int64_t>()), displacement_capacity, displacement_stride, checks, reusable, capture);
                 check(cudaGetLastError());
             }
             check(cudaMemcpyAsync(last_count_, counts_.data_ptr(), sizeof(last_count_), cudaMemcpyDeviceToHost, stream));
@@ -2659,8 +2850,11 @@ namespace lfs::slam {
             completion.pending = false;
             for (auto& entry : captured_entries)
                 entry->ready = true;
-            if (last_count_[1])
+            if (last_count_[1]) {
+                last_failure_ = FailureReason::HashOverflow;
                 return false;
+            }
+            batch = end;
             if (progress)
                 progress(end);
         }
@@ -2692,28 +2886,51 @@ namespace lfs::slam {
         last_pixels_dropped_three_percent_ += support_histogram_host[kDroppedThreePercent];
         last_anchor_deposits_ += support_histogram_host[kAnchorDeposit];
         if (displacement_count_host) {
-            auto host_displacements = consensus_displacements.to(Device::CPU).contiguous();
-            const auto size = std::min<size_t>(displacement_count_host, displacement_capacity);
-            step_consensus_displacements_.insert(step_consensus_displacements_.end(), host_displacements.ptr<float>(), host_displacements.ptr<float>() + size);
-            auto& values = step_consensus_displacements_;
-            const auto percentile = [&](double q) {
-                const size_t index = std::min(values.size() - 1, size_t(q * double(values.size() - 1)));
-                std::nth_element(values.begin(), values.begin() + index, values.end());
-                return double(values[index]);
-            };
-            last_consensus_displacement_median_ = percentile(.5);
-            last_consensus_displacement_p95_ = percentile(.95);
+            const size_t recorded =
+                displacement_stride <= 1u
+                    ? std::min<size_t>(displacement_count_host, displacement_capacity)
+                    : std::min<size_t>((displacement_count_host + displacement_stride - 1) / displacement_stride,
+                                       displacement_capacity);
+            if (recorded > 0) {
+                auto host_displacements = consensus_displacements.to(Device::CPU).contiguous();
+                auto& values = step_consensus_displacements_;
+                const float* src = host_displacements.ptr<float>();
+                if (values.size() < kMaxConsensusDisplacementSamples) {
+                    const size_t room = kMaxConsensusDisplacementSamples - values.size();
+                    if (recorded <= room) {
+                        values.insert(values.end(), src, src + recorded);
+                    } else {
+                        const size_t step = (recorded + room - 1) / room;
+                        for (size_t i = 0; i < recorded && values.size() < kMaxConsensusDisplacementSamples; i += step)
+                            values.push_back(src[i]);
+                    }
+                }
+                if (!values.empty()) {
+                    const auto percentile = [&](double q) {
+                        const size_t index = std::min(values.size() - 1, size_t(q * double(values.size() - 1)));
+                        std::nth_element(values.begin(), values.begin() + index, values.end());
+                        return double(values[index]);
+                    };
+                    last_consensus_displacement_median_ = percentile(.5);
+                    last_consensus_displacement_p95_ = percentile(.95);
+                }
+            }
         }
         return true;
     }
     DepthFusionResult DepthFusionAccumulator::rebuild(std::span<const DepthFusionInput> views, float scene_span,
                                                       std::stop_token stop, const std::function<void(size_t)>& progress) {
         const auto began = std::chrono::steady_clock::now();
-        if (views.size() < 2)
+        if (views.size() < 2 || !std::isfinite(scene_span) || scene_span <= 0)
             throw std::runtime_error("Invalid depth fusion views");
         DepthFusionAccumulator candidate;
-        candidate.voxel_size_ = voxel_size_;
+        const float base_voxel = scene_span / kInitialResolutionDiv;
+        if (!(voxel_size_ > 0) || (scene_span_ > 0 && scene_span < scene_span_ * 0.5f))
+            candidate.voxel_size_ = base_voxel;
+        else
+            candidate.voxel_size_ = std::max(voxel_size_, base_voxel);
         candidate.consistency_ = consistency_;
+        candidate.hash_memory_budget_bytes_ = hash_memory_budget_bytes_;
         candidate.map_version = map_version;
         if (!contribution_cache_ && std::any_of(views.begin(), views.end(),
                                                 [](const auto& view) { return bool(view.contribution_identity); }))
@@ -2733,7 +2950,17 @@ namespace lfs::slam {
             candidate.contribution_cache_->retain_current(views);
         candidate.prepare(scene_span);
         bool fused_ok = candidate.fuse_range(views, 0, views.size(), stop, progress, true);
-        for (int retry = 0; !fused_ok && retry < 2 && !stop.stop_requested(); ++retry) {
+        for (int retry = 0; !fused_ok && retry < kMaxRebuildRetries && !stop.stop_requested(); ++retry) {
+            const auto failure = candidate.last_failure_;
+            if (failure == FailureReason::InsufficientMemory &&
+                candidate.capacity_ == 0 &&
+                candidate.last_failed_capacity_ <= initial_capacity)
+                break;
+            candidate.releaseHashStorage();
+            if (failure == FailureReason::InsufficientMemory) {
+                candidate.clearContributionCache();
+                core::Tensor::trim_memory_pool();
+            }
             candidate.voxel_size_ = std::max(candidate.voxel_size_ * 1.5f, scene_span / 2500.0f);
             candidate.prepare(scene_span);
             fused_ok = candidate.fuse_range(views, 0, views.size(), stop, progress, true);
@@ -2741,6 +2968,10 @@ namespace lfs::slam {
         if (!fused_ok) {
             if (stop.stop_requested())
                 return {};
+            if (candidate.last_failure_ == FailureReason::InsufficientMemory)
+                throw std::runtime_error("Insufficient GPU memory to grow the depth hash; previous surface retained");
+            if (candidate.last_failure_ == FailureReason::AddressableLimitExceeded)
+                throw std::runtime_error("Depth hash exceeds addressable allocation size");
             throw std::runtime_error("Depth hash insertion failed; previous surface retained");
         }
         if (candidate.last_count_[0] == 0)
