@@ -34,7 +34,7 @@ namespace lfs::io::project {
     namespace {
         constexpr size_t timeline_header = 40, clip_bytes = 64, group_bytes = 16;
         constexpr size_t max_timeline_bytes = 64 * 1024 * 1024;
-    }
+    } // namespace
 
     lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
     decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range) {
@@ -105,7 +105,8 @@ namespace lfs::io::project {
         return TemporalSplatPayloadHeader{
             static_cast<size_t>(canonical_length),
             static_cast<size_t>(count),
-            {first, last}, tail};
+            {first, last},
+            tail};
     }
 
     lfs::Result<TemporalSplatPayloadView>
@@ -114,11 +115,12 @@ namespace lfs::io::project {
         if (!header)
             return std::move(header).error();
         TemporalSplatPayloadView view{bytes.subspan(header_bytes, header->canonical_bytes),
-                                        bytes.subspan(header_bytes + header->canonical_bytes, header->row_count * sizeof(TemporalSplatRow)),
-                                        header->time_range.first_seconds, header->time_range.last_seconds};
+                                      bytes.subspan(header_bytes + header->canonical_bytes, header->row_count * sizeof(TemporalSplatRow)),
+                                      header->time_range.first_seconds, header->time_range.last_seconds};
         if (header->timeline_bytes) {
             auto timeline = decode_playback_timeline(bytes.last(header->timeline_bytes), header->row_count, header->time_range);
-            if (!timeline) return std::move(timeline).error();
+            if (!timeline)
+                return std::move(timeline).error();
             view.timeline_ = std::move(*timeline);
         }
         return view;
@@ -183,13 +185,25 @@ namespace lfs::io::project {
         if (const auto& t = playback.timeline) {
             size_t offset = timeline_start;
             const auto put = [&](uint64_t v) { write_u64(bytes, offset, v); offset += 8; };
-            put(std::bit_cast<uint64_t>(t->fps)); put(t->frames); put(std::bit_cast<uint64_t>(t->opacity_cutoff));
-            put(t->clips.size()); put(t->groups.size());
+            put(std::bit_cast<uint64_t>(t->fps));
+            put(t->frames);
+            put(std::bit_cast<uint64_t>(t->opacity_cutoff));
+            put(t->clips.size());
+            put(t->groups.size());
             for (const auto& c : t->clips) {
-                put(c.active_start); put(c.active_end); put(c.core_start); put(c.core_end);
-                put(c.local_origin); put(c.fade_in); put(c.fade_out); put(c.smooth_fade);
+                put(c.active_start);
+                put(c.active_end);
+                put(c.core_start);
+                put(c.core_end);
+                put(c.local_origin);
+                put(c.fade_in);
+                put(c.fade_out);
+                put(c.smooth_fade);
             }
-            for (const auto& g : t->groups) { put(g.rows); put(static_cast<uint64_t>(g.clip)); }
+            for (const auto& g : t->groups) {
+                put(g.rows);
+                put(static_cast<uint64_t>(g.clip));
+            }
         }
         return bytes;
     }

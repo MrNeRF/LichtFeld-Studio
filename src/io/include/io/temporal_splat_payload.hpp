@@ -5,8 +5,8 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
-#include "core/temporal_splat_row.hpp"
 #include "core/temporal_playback.hpp"
+#include "core/temporal_splat_row.hpp"
 #include <memory>
 
 #include <array>

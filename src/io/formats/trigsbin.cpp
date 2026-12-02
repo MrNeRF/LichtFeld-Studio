@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trigsbin.hpp"
-#include "core/splat_data.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_data.hpp"
 #include "io/atomic_output.hpp"
 #include "io/exporter.hpp"
 
@@ -44,10 +44,13 @@ namespace lfs::io::trigsbin {
             if (curve != "linear" && curve != "smoothstep")
                 throw std::runtime_error("Unsupported TRiGS clip fade curve");
             core::TemporalPlaybackClip c{
-                .active_start = integer(g.at("activeFrameStart")), .active_end = integer(g.at("activeFrameEndExclusive")),
-                .core_start = integer(g.at("coreFrameStart")), .core_end = integer(g.at("coreFrameEndExclusive")),
+                .active_start = integer(g.at("activeFrameStart")),
+                .active_end = integer(g.at("activeFrameEndExclusive")),
+                .core_start = integer(g.at("coreFrameStart")),
+                .core_end = integer(g.at("coreFrameEndExclusive")),
                 .local_origin = integer(g.at("frameStart")) - integer(l.at("frameStart")),
-                .fade_in = integer(r.at("fadeInFrames")), .fade_out = integer(r.at("fadeOutFrames")),
+                .fade_in = integer(r.at("fadeInFrames")),
+                .fade_out = integer(r.at("fadeOutFrames")),
                 .smooth_fade = curve == "smoothstep"};
             if (!c.valid(frames))
                 throw std::runtime_error("Invalid TRiGS clip interval");
@@ -55,14 +58,17 @@ namespace lfs::io::trigsbin {
         }
 
         std::vector<size_t> shape(size_t rows, size_t rest, size_t field) {
-            if (field == 3 || field == 6 || field == 7) return {rows};
-            if (field == 4 || field == 5) return {rows, field == 4 ? size_t{1} : rest, 3};
+            if (field == 3 || field == 6 || field == 7)
+                return {rows};
+            if (field == 4 || field == 5)
+                return {rows, field == 4 ? size_t{1} : rest, 3};
             return {rows, field == 2 ? size_t{4} : size_t{3}};
         }
 
         int sh_degree(size_t rest) {
             for (int degree = 0; degree <= 3; ++degree)
-                if (rest == size_t((degree + 1) * (degree + 1) - 1)) return degree;
+                if (rest == size_t((degree + 1) * (degree + 1) - 1))
+                    return degree;
             throw std::runtime_error("Unsupported TRiGS spherical harmonic order");
         }
     } // namespace
@@ -94,13 +100,14 @@ namespace lfs::io::trigsbin {
             const auto n = integer(group.at("count"));
             if (n < 0 || static_cast<size_t>(n) > INT32_MAX - rows)
                 throw std::runtime_error("Invalid TRiGS model size");
-            if (!n) return;
-            Group value{.rows = static_cast<size_t>(n), .sh_rest = static_cast<size_t>(integer(group.at("shCoeffCount"))),
-                        .dynamic = dynamic, .clip = clip};
+            if (!n)
+                return;
+            Group value{.rows = static_cast<size_t>(n), .sh_rest = static_cast<size_t>(integer(group.at("shCoeffCount"))), .dynamic = dynamic, .clip = clip};
             sh_degree(value.sh_rest);
             const auto& tensors = group.at("tensors");
             for (size_t field = 0; field < (dynamic ? names.size() : 6); ++field) {
-                if (field == 5 && value.sh_rest == 0 && !tensors.contains(names[field])) continue;
+                if (field == 5 && value.sh_rest == 0 && !tensors.contains(names[field]))
+                    continue;
                 value.attributes[field] = attribute(file, tensors.at(names[field]), shape(value.rows, value.sh_rest, field));
                 if (value.attributes[field].width == 1)
                     throw std::runtime_error("TRiGS Gaussian attributes require floating point storage");
@@ -111,7 +118,8 @@ namespace lfs::io::trigsbin {
             groups.push_back(std::move(value));
         };
         const auto global = manifest.find("static");
-        if (global != manifest.end()) add_group(*global, false, -1);
+        if (global != manifest.end())
+            add_group(*global, false, -1);
         std::unordered_set<std::string> ids;
         for (const auto& clip : manifest.at("clips")) {
             throw_if_load_cancel_requested(options);
@@ -128,8 +136,10 @@ namespace lfs::io::trigsbin {
             }
             add_group(clip.at("dynamic"), true, index);
         }
-        if (!rows) throw std::runtime_error("TRiGS asset contains no Gaussians");
-        if (options.validate_only) return {};
+        if (!rows)
+            throw std::runtime_error("TRiGS asset contains no Gaussians");
+        if (options.validate_only)
+            return {};
 
         const auto cpu = core::Device::CPU;
         auto means = Tensor::empty({rows, 3}, cpu);
@@ -162,7 +172,8 @@ namespace lfs::io::trigsbin {
                 (*motion)[i][2] = g.dynamic ? 0.0 : 1.0;
             }
             if (g.sh_rest != 0) {
-                if (g.sh_rest == rest) copy(5, sh, rest * 3);
+                if (g.sh_rest == rest)
+                    copy(5, sh, rest * 3);
                 else {
                     read(5);
                     for (size_t i = 0; i < g.rows; ++i)
@@ -178,10 +189,12 @@ namespace lfs::io::trigsbin {
                         std::copy_n(scratch.data() + i * width, width, (*motion)[start + i].data() + col);
                 }
                 const double shift = timeline->clips[g.clip].local_origin / timeline->fps;
-                for (size_t i = 0; i < g.rows; ++i) (*motion)[start + i][0] += shift;
+                for (size_t i = 0; i < g.rows; ++i)
+                    (*motion)[start + i][0] += shift;
             }
             start += g.rows;
-            if (options.progress) options.progress(90.0f * static_cast<float>(start) / rows, "Reading animated splats");
+            if (options.progress)
+                options.progress(90.0f * static_cast<float>(start) / rows, "Reading animated splats");
         }
         auto model = std::make_shared<core::SplatData>(sh_degree(rest), means.cuda(), dc.cuda(), sh.cuda(),
                                                        scales.cuda(), rotations.cuda(), logits.cuda(), 1.0f);
@@ -194,7 +207,7 @@ namespace lfs::io::trigsbin {
 
 namespace lfs::io {
     Result<void> save_trigsbin(const core::SplatData& model, const std::filesystem::path& output,
-                              const std::optional<double> fps, const ExportProgressCallback& progress) {
+                               const std::optional<double> fps, const ExportProgressCallback& progress) {
         using namespace trigsbin;
         if (!model.has_temporal_motion() || !model.temporal_time_range || !model.temporal_time_range->valid())
             return make_error(ErrorCode::INVALID_DATASET, "TRiGS export requires an animated model with its motion rows", output);
@@ -230,7 +243,8 @@ namespace lfs::io {
                 if (count > model.size() - row || clip < -1 || clip >= static_cast<int>(clips.size()))
                     throw std::runtime_error("Invalid animated model row group");
                 for (const size_t end = row + count; row < end; ++row) {
-                    if (deleted.is_valid() && deleted.ptr<bool>()[row]) continue;
+                    if (deleted.is_valid() && deleted.ptr<bool>()[row])
+                        continue;
                     const auto& motion = (*model.temporal_rows)[row];
                     if (!core::valid_temporal_splat_row(motion) || (clip < 0 && motion[2] == 0))
                         throw std::runtime_error("Invalid TRiGS motion row");
@@ -239,22 +253,17 @@ namespace lfs::io {
                 }
             };
             if (stored) {
-                for (const auto& group : stored->groups) assign(group.rows, group.clip);
+                for (const auto& group : stored->groups)
+                    assign(group.rows, group.clip);
             } else {
                 assign(model.size(), 0);
             }
-            if (row != model.size()) throw std::runtime_error("Incomplete animated model row groups");
+            if (row != model.size())
+                throw std::runtime_error("Incomplete animated model row groups");
+            if (std::ranges::all_of(groups, [](const auto& group) { return group.rows.empty(); }))
+                return make_error(ErrorCode::INVALID_DATASET, "TRiGS export requires at least one visible Gaussian", output);
             const auto coefficients = static_cast<size_t>((model.get_max_sh_degree() + 1) * (model.get_max_sh_degree() + 1) - 1);
-            json manifest{{"format", "trigs.runtime"}, {"version", 1}, {"extension", ".trigsbin"},
-                          {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate},
-                                        {"timeUnit", "seconds"}, {"frameIndexing", "zero_based_end_exclusive"}}},
-                          {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"},
-                                         {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"},
-                                         {"dynamicTimesDomain", "clip-local"}, {"tensorByteOffsets", "relative_to_payload"},
-                                         {"temporalOpacityMode", "smooth_cull_renormalized"},
-                                         {"temporalCullThreshold", stored ? stored->opacity_cutoff : 0.0}}},
-                          {"clips", json::array()}, {"tensorIndex", json::array()},
-                          {"playback", {{"loop", false}, {"chunkSelection", "activeFrameRange"}, {"blendMode", "weighted_opacity"}}}};
+            json manifest{{"format", "trigs.runtime"}, {"version", 1}, {"extension", ".trigsbin"}, {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate}, {"timeUnit", "seconds"}, {"frameIndexing", "zero_based_end_exclusive"}}}, {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"}, {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"}, {"dynamicTimesDomain", "clip-local"}, {"tensorByteOffsets", "relative_to_payload"}, {"temporalOpacityMode", "smooth_cull_renormalized"}, {"temporalCullThreshold", stored ? stored->opacity_cutoff : 0.0}}}, {"clips", json::array()}, {"tensorIndex", json::array()}, {"playback", {{"loop", false}, {"chunkSelection", "activeFrameRange"}, {"blendMode", "weighted_opacity"}}}};
             struct Block {
                 size_t group, field;
                 uint64_t offset;
@@ -271,10 +280,8 @@ namespace lfs::io {
                     const auto size = std::accumulate(dims.begin(), dims.end(), uint64_t{4}, std::multiplies<>{});
                     const auto offset = aligned(payload_size);
                     const auto path = prefix + "/" + names[f] + ".f32";
-                    tensors[names[f]] = {{"path", path}, {"buffer", 0}, {"byteOffset", offset}, {"byteLength", size},
-                                         {"dtype", "float32"}, {"shape", dims}, {"layout", "C"}, {"storage", "raw"}, {"alignment", alignment}};
-                    manifest["tensorIndex"].push_back({{"path", path}, {"clipId", clip_id}, {"group", g.dynamic ? "dynamic" : "static"},
-                                                       {"name", names[f]}, {"byteOffset", offset}, {"byteLength", size}, {"dtype", "float32"}, {"shape", dims}});
+                    tensors[names[f]] = {{"path", path}, {"buffer", 0}, {"byteOffset", offset}, {"byteLength", size}, {"dtype", "float32"}, {"shape", dims}, {"layout", "C"}, {"storage", "raw"}, {"alignment", alignment}};
+                    manifest["tensorIndex"].push_back({{"path", path}, {"clipId", clip_id}, {"group", g.dynamic ? "dynamic" : "static"}, {"name", names[f]}, {"byteOffset", offset}, {"byteLength", size}, {"dtype", "float32"}, {"shape", dims}});
                     blocks.push_back({group_index, f, offset});
                     payload_size = offset + size;
                 }
@@ -289,42 +296,29 @@ namespace lfs::io {
                 const auto prefix = "clips/" + id;
                 json stat;
                 if (groups[1 + i * 2].rows.empty()) {
-                    stat = {{"storage", "global"}, {"sourceStaticId", "static_0000"}, {"count", groups[0].rows.size()},
-                            {"shCoeffCount", coefficients}, {"tensors", json::object()}};
+                    stat = {{"storage", "global"}, {"sourceStaticId", "static_0000"}, {"count", groups[0].rows.size()}, {"shCoeffCount", coefficients}, {"tensors", json::object()}};
                 } else {
                     stat = describe(1 + 2 * i, prefix + "/static", id);
                     stat["storage"] = "local";
                 }
                 const auto stamps = [&](int64_t origin) -> json {
-                    return {{"frameStart", c.active_start - origin}, {"frameEndExclusive", c.active_end - origin},
-                            {"activeFrameStart", c.active_start - origin}, {"activeFrameEndExclusive", c.active_end - origin},
-                            {"coreFrameStart", c.core_start - origin}, {"coreFrameEndExclusive", c.core_end - origin},
-                            {"activeTimeStart", (c.active_start - origin) / rate}, {"activeTimeEnd", (c.active_end - origin) / rate},
-                            {"coreTimeStart", (c.core_start - origin) / rate}, {"coreTimeEnd", (c.core_end - origin) / rate}};
+                    return {{"frameStart", c.active_start - origin}, {"frameEndExclusive", c.active_end - origin}, {"activeFrameStart", c.active_start - origin}, {"activeFrameEndExclusive", c.active_end - origin}, {"coreFrameStart", c.core_start - origin}, {"coreFrameEndExclusive", c.core_end - origin}, {"activeTimeStart", (c.active_start - origin) / rate}, {"activeTimeEnd", (c.active_end - origin) / rate}, {"coreTimeStart", (c.core_start - origin) / rate}, {"coreTimeEnd", (c.core_end - origin) / rate}};
                 };
                 const auto dynamic = groups[2 + 2 * i].rows.size();
-                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)},
-                                             {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", c.active_end - c.active_start}}},
-                                             {"render", {{"frameCount", c.active_end - c.active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out},
-                                                         {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"},
-                                                         {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}},
-                                             {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients},
-                                                        {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()},
-                                                        {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}},
-                                             {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
+                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)}, {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", c.active_end - c.active_start}}}, {"render", {{"frameCount", c.active_end - c.active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out}, {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"}, {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}}, {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients}, {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()}, {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}}, {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
             }
             animated::Header h{magic, 1, 64, 64, 0, 0, payload_size, alignment, 0};
             std::string text;
             for (unsigned i = 0; i < 16; ++i) {
-                manifest["container"] = {{"magic", "TRIGSBIN"}, {"formatVersion", 1}, {"headerBytes", 64}, {"byteOrder", "little"},
-                                         {"manifestEncoding", "utf-8-json"}, {"manifestOffset", 64}, {"manifestLength", h.manifest_bytes},
-                                         {"payloadOffset", h.payload_offset}, {"payloadLength", payload_size}, {"alignment", alignment}};
+                manifest["container"] = {{"magic", "TRIGSBIN"}, {"formatVersion", 1}, {"headerBytes", 64}, {"byteOrder", "little"}, {"manifestEncoding", "utf-8-json"}, {"manifestOffset", 64}, {"manifestLength", h.manifest_bytes}, {"payloadOffset", h.payload_offset}, {"payloadLength", payload_size}, {"alignment", alignment}};
                 manifest["buffers"] = json::array({{{"id", 0}, {"byteOffset", h.payload_offset}, {"byteLength", payload_size}}});
                 text = manifest.dump();
-                if (text.size() == h.manifest_bytes && aligned(64 + text.size()) == h.payload_offset) break;
+                if (text.size() == h.manifest_bytes && aligned(64 + text.size()) == h.payload_offset)
+                    break;
                 h.manifest_bytes = text.size();
                 h.payload_offset = aligned(64 + h.manifest_bytes);
-                if (i == 15) throw std::runtime_error("Cannot lay out TRiGS manifest");
+                if (i == 15)
+                    throw std::runtime_error("Cannot lay out TRiGS manifest");
             }
             const std::array host{model.means_raw().cpu().contiguous(), model.scaling_raw().cpu().contiguous(),
                                   model.rotation_raw().cpu().contiguous(), model.opacity_raw().cpu().contiguous(),
@@ -339,7 +333,8 @@ namespace lfs::io {
             std::array<float, 4096> buffer{};
             const auto pad = [&](uint64_t position) {
                 const uint64_t gap = position - static_cast<uint64_t>(out.tellp());
-                if (gap >= alignment) throw std::runtime_error("Invalid TRiGS output alignment");
+                if (gap >= alignment)
+                    throw std::runtime_error("Invalid TRiGS output alignment");
                 static constexpr std::array<char, alignment> zeros{};
                 out.write(zeros.data(), gap);
             };
@@ -353,11 +348,13 @@ namespace lfs::io {
                 for (const auto index : g.rows) {
                     for (size_t k = 0; k < width; ++k) {
                         const auto& motion = (*model.temporal_rows)[index];
-                        const double value = f < 6 ? host[f].ptr<float>()[index * width + (f == 2 ? (k + 1) % 4 : k)]
+                        const double value = f < 6    ? host[f].ptr<float>()[index * width + (f == 2 ? (k + 1) % 4 : k)]
                                              : f == 6 ? motion[0] - range.first_seconds - clips[g.clip].local_origin / rate
-                                             : f == 7 ? motion[1] : motion[3 + (f - 8) * 3 + k];
+                                             : f == 7 ? motion[1]
+                                                      : motion[3 + (f - 8) * 3 + k];
                         buffer[used] = static_cast<float>(value);
-                        if (!std::isfinite(buffer[used++])) throw std::runtime_error("Cannot encode non-finite TRiGS attribute");
+                        if (!std::isfinite(buffer[used++]))
+                            throw std::runtime_error("Cannot encode non-finite TRiGS attribute");
                         if (used == buffer.size()) {
                             out.write(reinterpret_cast<const char*>(buffer.data()), used * sizeof(float));
                             used = 0;

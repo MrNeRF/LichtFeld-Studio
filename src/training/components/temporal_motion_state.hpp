@@ -115,7 +115,8 @@ namespace lfs::training {
                    timeline->opacity_cutoff);
             count -= group.rows;
         }
-        if (count) throw std::invalid_argument("Playback groups do not cover the model");
+        if (count)
+            throw std::invalid_argument("Playback groups do not cover the model");
     }
 
     inline TemporalRasterTensors deform_temporal_tensors(

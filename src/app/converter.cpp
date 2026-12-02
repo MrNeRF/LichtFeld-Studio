@@ -554,7 +554,8 @@ namespace lfs::app {
                 make_convert_provenance(params.include_provenance, input), ssogOptions(params),
                 [&bar](const float progress, const std::string& stage) {
                     return bar.report(progress, stage);
-                }, params.output_fps);
+                },
+                params.output_fps);
 
             if (!result) {
                 bar.abort();

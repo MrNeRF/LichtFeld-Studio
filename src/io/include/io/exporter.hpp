@@ -61,7 +61,7 @@ namespace lfs::io {
      */
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options);
     [[nodiscard]] LFS_IO_API Result<void> save_trigsbin(const SplatData& splat_data, const std::filesystem::path& output,
-                                                       std::optional<double> fps = {}, const ExportProgressCallback& progress = {});
+                                                        std::optional<double> fps = {}, const ExportProgressCallback& progress = {});
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const PointCloud& point_cloud, const PlySaveOptions& options);
 
     LFS_IO_API std::vector<std::string> get_ply_attribute_names(const SplatData& splat_data);

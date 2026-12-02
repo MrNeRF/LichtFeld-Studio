@@ -2470,7 +2470,8 @@ namespace {
             return std::unexpected(log_level_error);
 
         const auto convert_format = [](const std::string& value) {
-            if (value == "trigsbin" || value == ".trigsbin") return std::optional{param::OutputFormat::TRIGSBIN};
+            if (value == "trigsbin" || value == ".trigsbin")
+                return std::optional{param::OutputFormat::TRIGSBIN};
             return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
         };
         param::ConvertParameters params;

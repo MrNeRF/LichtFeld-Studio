@@ -8,8 +8,8 @@
 #include "core/export.hpp"
 #include "core/mapped_file.hpp"
 #include "core/point_cloud.hpp"
-#include "core/temporal_splat_row.hpp"
 #include "core/temporal_playback.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 
 #include <atomic>

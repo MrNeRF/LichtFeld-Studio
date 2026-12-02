@@ -2,8 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "animated_splat_loader.hpp"
-#include "core/path_utils.hpp"
 #include "core/file_extensions.hpp"
+#include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "formats/trigsbin.hpp"
 #include <fstream>
