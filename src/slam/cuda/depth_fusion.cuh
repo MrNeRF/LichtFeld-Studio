@@ -146,6 +146,10 @@ namespace lfs::slam {
         // Share immutable source contributions while allocating a separate volume.
         DepthFusionAccumulator forkForUpdate() const;
         void clear();
+        void releaseHashStorage();
+        void clearContributionCache();
+        void setHashMemoryBudgetBytes(size_t bytes) { hash_memory_budget_bytes_ = bytes; }
+        size_t hashMemoryBudgetBytes() const { return hash_memory_budget_bytes_; }
         bool empty() const { return !ready_ || fused_views_ == 0; }
         float voxel_size() const { return voxel_size_; }
         float scene_span() const { return scene_span_; }
@@ -168,8 +172,20 @@ namespace lfs::slam {
         void beginStepDiagnostics();
 
     private:
+        enum class ReserveOutcome : uint8_t {
+            Ready,
+            InsufficientMemory,
+            AddressableLimitExceeded,
+        };
+        enum class FailureReason : uint8_t {
+            None,
+            HashOverflow,
+            InsufficientMemory,
+            AddressableLimitExceeded,
+        };
         bool prepare(float scene_span);
-        void reserve_voxels(size_t needed);
+        ReserveOutcome reserve_voxels(size_t needed, size_t occupied, bool allow_tight_fit, bool& reclaimed,
+                                      const std::function<void()>& reclaim_caches = {});
         bool fuse_range(std::span<const DepthFusionInput> views, size_t begin, size_t count,
                         std::stop_token stop, const std::function<void(size_t)>& progress, bool reset_hash);
         int last_count_[3]{}; // gathered points, failed insertions, occupied slots
@@ -187,6 +203,9 @@ namespace lfs::slam {
         float voxel_size_ = 0, scene_span_ = 0;
         size_t capacity_ = 0;
         size_t fused_views_ = 0;
+        size_t hash_memory_budget_bytes_ = 0;
+        FailureReason last_failure_ = FailureReason::None;
+        size_t last_failed_capacity_ = 0;
         int allocation_attempts_ = 0;
         bool ready_ = false;
         DepthFusionConsistency consistency_;

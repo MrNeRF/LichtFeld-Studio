@@ -5260,8 +5260,13 @@ namespace lfs::slam {
         const auto rebuild_age = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.last_full_rebuild).count();
         const bool rebuild_interval_ok = p.last_full_rebuild.time_since_epoch().count() == 0 ||
                                          rebuild_age >= kDepthFusionRebuildMinIntervalSeconds;
+        size_t new_unfused = 0;
+        for (const auto* v : unfused)
+            if (v->fused_map_version == 0)
+                ++new_unfused;
+        const bool need_volume_for_work = !p.have_surface || new_unfused > 0;
         const bool want_rebuild = !request.defer_fusion &&
-                                  (p.volume.empty() ||
+                                  ((need_volume_for_work && p.volume.empty()) ||
                                    (rebuild_inputs_changed && (finishing_drain || request.allow_full_refusion)) ||
                                    (dirty_refit && bounded_dirty_refit) ||
                                    (dirty_refit && !bounded_dirty_refit && rebuild_interval_ok));
@@ -5274,10 +5279,6 @@ namespace lfs::slam {
             diag.fusion_progress_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };
 
-        size_t new_unfused = 0;
-        for (const auto* v : unfused)
-            if (v->fused_map_version == 0)
-                ++new_unfused;
         diag.fusion_new_views = new_unfused;
         diag.fusion_dirty_refit = want_rebuild && dirty_refit && bounded_dirty_refit;
         diag.fusion_deferred = request.defer_fusion;
@@ -5321,6 +5322,15 @@ namespace lfs::slam {
                     diag.fusion_input_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fuse_began).count();
                     auto candidate_volume = p.volume.forkForUpdate();
                     candidate_volume.map_version = diag.map_version;
+                    const bool released_old_gpu =
+                        p.volume.hashCapacity() > 0 || (finishing_drain && p.model.has_value());
+                    if (finishing_drain && p.model)
+                        p.model.reset();
+                    p.volume.releaseHashStorage();
+                    if (finishing_drain)
+                        p.volume.clearContributionCache();
+                    if (released_old_gpu)
+                        core::Tensor::trim_memory_pool();
                     DepthFusionResult result;
                     {
                         NvtxRange rebuild_range("depth.fusion_rebuild");
@@ -5349,6 +5359,16 @@ namespace lfs::slam {
                 } else if (consolidate_existing_surface) {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
+                    if (finishing_drain) {
+                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                                                  p.volume.cachedContributionBytes() > 0;
+                        if (p.model)
+                            p.model.reset();
+                        p.volume.releaseHashStorage();
+                        p.volume.clearContributionCache();
+                        if (released_gpu)
+                            core::Tensor::trim_memory_pool();
+                    }
                     DepthFusionResult result;
                     result.points = p.surface_points;
                     result.colors = p.surface_colors;
@@ -5516,6 +5536,16 @@ namespace lfs::slam {
                 if (final_surface_consolidation && p.have_surface && !p.surface_consolidated && !stop.stop_requested()) {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
+                    if (finishing_drain) {
+                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                                                  p.volume.cachedContributionBytes() > 0;
+                        if (p.model)
+                            p.model.reset();
+                        p.volume.releaseHashStorage();
+                        p.volume.clearContributionCache();
+                        if (released_gpu)
+                            core::Tensor::trim_memory_pool();
+                    }
                     DepthFusionResult result;
                     result.points = p.surface_points;
                     result.colors = p.surface_colors;

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
+#include "cuda/depth_fusion.cuh"
 #include "engine/camera_model.hpp"
 #include "engine/geometry.hpp"
 #include "engine/imu.hpp"
@@ -1395,4 +1396,198 @@ TEST(NativeSlamRigSchedule, InvalidPoseNeverCapturesDisplayOrDepthExposure) {
     EXPECT_TRUE(valid_plan.update_display);
     EXPECT_TRUE(valid_plan.capture_depth_exposure);
     EXPECT_TRUE(valid_plan.display_interval_consumed);
+}
+
+namespace {
+    DepthFusionInput makeSyntheticPlaneFusionView(int width, int height, float focal,
+                                                  glm::vec3 center, float plane_z, uint32_t keyframe_id) {
+        const size_t pixels = size_t(width) * size_t(height);
+        DepthFusionInput view;
+        view.width = width;
+        view.height = height;
+        view.fx = focal;
+        view.fy = focal;
+        view.cx = 0.5f * float(width);
+        view.cy = 0.5f * float(height);
+        view.rotation = glm::mat3(1.0f);
+        view.center = center;
+        view.keyframe_id = keyframe_id;
+        view.timestamp = double(keyframe_id);
+
+        std::vector<float> depth(pixels, plane_z);
+        std::vector<float> normal(pixels * 3, 0.0f);
+        std::vector<uint8_t> rgb(pixels * 3, 0);
+        for (size_t i = 0; i < pixels; ++i) {
+            normal[3 * i + 2] = -1.0f;
+            rgb[3 * i + 0] = 120;
+            rgb[3 * i + 1] = 160;
+            rgb[3 * i + 2] = 200;
+        }
+        view.depth = lfs::core::Tensor::from_vector(depth, {size_t(height), size_t(width)}, lfs::core::Device::CPU);
+        view.normal = lfs::core::Tensor::from_vector(normal, {size_t(height), size_t(width), size_t(3)}, lfs::core::Device::CPU);
+        view.rgb = lfs::core::Tensor::empty({size_t(height), size_t(width), size_t(3)}, lfs::core::Device::CPU,
+                                            lfs::core::DataType::UInt8);
+        std::memcpy(view.rgb.ptr<uint8_t>(), rgb.data(), rgb.size());
+        return view;
+    }
+} // namespace
+
+TEST(NativeSlamDepthFusion, RebuildCoarsensVoxelSizeUnderTightGpuMemoryBudget) {
+    constexpr int kSize = 524;
+    constexpr float kFocal = 600.0f;
+    constexpr float kPlaneZ = 5.0f;
+    std::vector<DepthFusionInput> views;
+    views.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        views.push_back(makeSyntheticPlaneFusionView(
+            kSize, kSize, kFocal, glm::vec3(float(i) * 0.503f, 0.0f, 0.0f), kPlaneZ, uint32_t(i + 1)));
+    }
+    const float scene_span = 1.509f;
+    const float base_voxel = scene_span / 700.0f;
+
+    DepthFusionAccumulator accumulator;
+    // Allow initial_capacity (2^18 slots = 12 MiB) but forbid growing to 2^19 (24 MiB).
+    accumulator.setHashMemoryBudgetBytes(16ULL << 20);
+    std::stop_source stop;
+    const auto result = accumulator.rebuild(views, scene_span, stop.get_token(), {});
+
+    EXPECT_TRUE(result.rebuilt);
+    EXPECT_TRUE(result.points.is_valid());
+    EXPECT_GT(result.output_count, 5000);
+    EXPECT_GT(result.voxel_size, base_voxel * 1.1f);
+    EXPECT_LE(result.hash_capacity, size_t{1} << 18);
+
+    const auto pts = result.points.to(lfs::core::Device::CPU).contiguous();
+    const float* p = pts.ptr<float>();
+    const size_t n = pts.shape()[0];
+    ASSERT_GT(n, 0u);
+    double max_z_err = 0.0;
+    for (size_t i = 0; i < std::min<size_t>(n, 1000); ++i)
+        max_z_err = std::max(max_z_err, std::abs(double(p[3 * i + 2]) - double(kPlaneZ)));
+    EXPECT_LT(max_z_err, 0.05);
+}
+
+TEST(NativeSlamDepthFusion, RebuildRescalesStaleEarlyVoxelSizeWhenSceneSpanGrows) {
+    constexpr int kSize = 128;
+    constexpr float kFocal = 160.0f;
+    std::vector<DepthFusionInput> early_views;
+    early_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(0.0f, 0.0f, 0.0f), 4.0f, 1));
+    early_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(0.5f, 0.0f, 0.0f), 4.0f, 2));
+
+    DepthFusionAccumulator accumulator;
+    std::stop_source stop;
+    const auto early = accumulator.rebuild(early_views, 0.5f, stop.get_token(), {});
+    ASSERT_TRUE(early.points.is_valid());
+    EXPECT_NEAR(early.voxel_size, 0.5f / 700.0f, 1e-5f);
+
+    std::vector<DepthFusionInput> wide_views;
+    wide_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(0.0f, 0.0f, 0.0f), 20.0f, 10));
+    wide_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(2.5f, 0.0f, 0.0f), 20.0f, 11));
+    wide_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(25.0f, 0.0f, 0.0f), 20.0f, 12));
+    wide_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(27.5f, 0.0f, 0.0f), 20.0f, 13));
+
+    auto candidate = accumulator.forkForUpdate();
+    accumulator.releaseHashStorage();
+    EXPECT_EQ(accumulator.hashCapacity(), 0u);
+    EXPECT_TRUE(accumulator.empty());
+
+    const auto wide = candidate.rebuild(wide_views, 27.5f, stop.get_token(), {});
+    EXPECT_TRUE(wide.points.is_valid());
+    EXPECT_GT(wide.output_count, 500);
+    EXPECT_GE(wide.voxel_size, (27.5f / 700.0f) * 0.99f);
+}
+
+TEST(NativeSlamDepthFusion, IntegrateReturnsFalseCleanlyWhenHashMemoryBudgetExceeded) {
+    constexpr int kSize = 524;
+    constexpr float kFocal = 600.0f;
+    constexpr float kPlaneZ = 5.0f;
+    std::vector<DepthFusionInput> views;
+    views.reserve(5);
+    for (int i = 0; i < 5; ++i) {
+        views.push_back(makeSyntheticPlaneFusionView(
+            kSize, kSize, kFocal, glm::vec3(float(i) * 0.503f, 0.0f, 0.0f), kPlaneZ, uint32_t(i + 1)));
+    }
+    const float scene_span = 2.012f;
+
+    DepthFusionAccumulator accumulator;
+    accumulator.setHashMemoryBudgetBytes(16ULL << 20);
+    std::stop_source stop;
+
+    // Seed with first 2 views (fits inside 2^18 = 12 MiB).
+    const auto seeded = accumulator.rebuild(std::span<const DepthFusionInput>(views.data(), 2),
+                                            scene_span, stop.get_token(), {});
+    ASSERT_TRUE(seeded.points.is_valid());
+    ASSERT_EQ(accumulator.hashCapacity(), size_t{1} << 18);
+
+    // Incrementally adding the remaining views pushes occupied slots past 2^18
+    // without room to rehash to 2^19; integrate() must return false cleanly
+    // instead of throwing so the caller falls back to a coarsened rebuild.
+    bool integrated_all = true;
+    for (size_t i = 2; i < views.size(); ++i) {
+        if (!accumulator.integrate(views, i, 1, scene_span, stop.get_token(), {})) {
+            integrated_all = false;
+            break;
+        }
+    }
+    EXPECT_FALSE(integrated_all);
+    EXPECT_TRUE(accumulator.empty());
+
+    // Subsequent rebuild under the same 16 MiB budget succeeds via automatic coarsening.
+    const auto recovered = accumulator.rebuild(views, scene_span, stop.get_token(), {});
+    EXPECT_TRUE(recovered.points.is_valid());
+    EXPECT_GT(recovered.output_count, 5000);
+    EXPECT_LE(recovered.hash_capacity, size_t{1} << 18);
+}
+
+TEST(NativeSlamDepthFusion, RebuildRetainsPreviousStateWhenMinimumHashExceedsBudget) {
+    constexpr int kSize = 96;
+    constexpr float kFocal = 120.0f;
+    std::vector<DepthFusionInput> views;
+    views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(0.0f, 0.0f, 0.0f), 4.0f, 1));
+    views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(0.5f, 0.0f, 0.0f), 4.0f, 2));
+
+    DepthFusionAccumulator accumulator;
+    std::stop_source stop;
+    const auto initial = accumulator.rebuild(views, 0.5f, stop.get_token(), {});
+    ASSERT_TRUE(initial.points.is_valid());
+    const size_t prev_capacity = accumulator.hashCapacity();
+    const float prev_voxel = accumulator.voxel_size();
+    const size_t prev_views = accumulator.fused_views();
+
+    accumulator.setHashMemoryBudgetBytes(1024);
+    try {
+        (void)accumulator.rebuild(views, 0.5f, stop.get_token(), {});
+        FAIL() << "Expected rebuild to throw under 1 KiB hash memory budget";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("Insufficient GPU memory"), std::string::npos);
+    }
+    EXPECT_EQ(accumulator.hashCapacity(), prev_capacity);
+    EXPECT_FLOAT_EQ(accumulator.voxel_size(), prev_voxel);
+    EXPECT_EQ(accumulator.fused_views(), prev_views);
+}
+
+TEST(NativeSlamDepthFusion, RebuildStridesConsensusDisplacementsWhenPixelCountExceedsCap) {
+    // 10 views at 724x724 produce ~1.30M half-res samples (> 1M displacement cap),
+    // exercising the strided consensus-displacement reservoir path.
+    constexpr int kSize = 724;
+    constexpr float kFocal = 700.0f;
+    constexpr float kPlaneZ = 6.0f;
+    std::vector<DepthFusionInput> views;
+    views.reserve(10);
+    for (int i = 0; i < 10; ++i) {
+        views.push_back(makeSyntheticPlaneFusionView(
+            kSize, kSize, kFocal, glm::vec3(float(i) * 0.45f, 0.0f, 0.0f), kPlaneZ, uint32_t(i + 1)));
+    }
+    const float scene_span = 4.05f;
+
+    DepthFusionAccumulator accumulator;
+    std::stop_source stop;
+    const auto result = accumulator.rebuild(views, scene_span, stop.get_token(), {});
+    EXPECT_TRUE(result.rebuilt);
+    EXPECT_TRUE(result.points.is_valid());
+    EXPECT_GT(result.output_count, 5000);
+    EXPECT_TRUE(std::isfinite(result.consensus_displacement_median));
+    EXPECT_TRUE(std::isfinite(result.consensus_displacement_p95));
+    EXPECT_GE(result.consensus_displacement_median, 0.0);
+    EXPECT_LE(result.consensus_displacement_p95, 0.01);
 }
