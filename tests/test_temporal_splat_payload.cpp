@@ -50,7 +50,7 @@ namespace {
         const auto missing_audio_timeline = parse_temporal_splat_payload(future);
         ASSERT_FALSE(missing_audio_timeline);
         EXPECT_EQ(missing_audio_timeline.error().code(), lfs::ErrorCode::DataLoss);
-        future[6] = std::byte{5};
+        future[6] = std::byte{7};
         const auto unsupported = parse_temporal_splat_payload(future);
         ASSERT_FALSE(unsupported);
         EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::Unsupported);
@@ -73,5 +73,26 @@ namespace {
         playback.rows[0][2] = 0.0;
         playback.last_seconds = std::numeric_limits<double>::infinity();
         EXPECT_FALSE(encode_temporal_splat_payload(canonical, playback));
+    }
+
+    TEST(TemporalSplatPayload, PreservesSubframeBoundariesAndFade) {
+        TemporalSplatPlayback input{.first_seconds = 0, .last_seconds = 1, .rows = {TemporalSplatRow{}}};
+        auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->clips = {{0.25, 2.75, 1.25, 2.25, 0, 1, 0}};
+        timeline->groups = {{1, 0}};
+        input.timeline = timeline;
+        const auto encoded = encode_temporal_splat_payload(canonical, input);
+        ASSERT_TRUE(encoded);
+        EXPECT_EQ(encoded->at(6), std::byte{temporal_splat_subframe_version});
+        const auto decoded = parse_temporal_splat_payload(*encoded);
+        ASSERT_TRUE(decoded);
+        const auto output = decoded->playback().timeline;
+        ASSERT_TRUE(output);
+        EXPECT_DOUBLE_EQ(output->clips.front().active_start, 0.25);
+        EXPECT_DOUBLE_EQ(output->clips.front().active_end, 2.75);
+        EXPECT_DOUBLE_EQ(output->clips.front().opacity(0.75), 0.5);
+        EXPECT_DOUBLE_EQ(output->clips.front().opacity(2.75), 0);
     }
 } // namespace

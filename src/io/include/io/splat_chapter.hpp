@@ -66,6 +66,7 @@ namespace lfs::io::project {
         [[nodiscard]] bool has_playback_timeline() const noexcept;
         [[nodiscard]] bool has_axial_quartic_motion() const noexcept;
         [[nodiscard]] bool has_embedded_audio() const noexcept;
+        [[nodiscard]] bool has_fractional_boundaries() const noexcept;
         [[nodiscard]] lfs::Result<HydratedTemporalSplat>
         hydrate_temporal(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
 

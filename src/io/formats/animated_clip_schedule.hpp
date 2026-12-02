@@ -27,10 +27,10 @@ namespace lfs::io::animated {
         if (curve != "linear" && curve != "smoothstep")
             throw std::runtime_error("Unsupported animated splat clip fade curve");
         core::TemporalPlaybackClip c{
-            .active_start = integer(g.at("activeFrameStart")),
-            .active_end = integer(g.at("activeFrameEndExclusive")),
-            .core_start = integer(g.at("coreFrameStart")),
-            .core_end = integer(g.at("coreFrameEndExclusive")),
+            .active_start = static_cast<double>(integer(g.at("activeFrameStart"))),
+            .active_end = static_cast<double>(integer(g.at("activeFrameEndExclusive"))),
+            .core_start = static_cast<double>(integer(g.at("coreFrameStart"))),
+            .core_end = static_cast<double>(integer(g.at("coreFrameEndExclusive"))),
             .local_origin = integer(g.at("frameStart")) - integer(l.at("frameStart")),
             .fade_in = integer(r.at("fadeInFrames")),
             .fade_out = integer(r.at("fadeOutFrames")),

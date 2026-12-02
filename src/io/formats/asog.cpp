@@ -71,12 +71,22 @@ namespace lfs::io::asog {
             return static_cast<int64_t>(rounded);
         }
 
-        int64_t clip_boundary(const json& clip, const char* seconds, const char* frames, double fps) {
+        double subframe_at(double seconds, double fps) {
+            const auto frame = seconds * fps;
+            if (!std::isfinite(frame) || frame < 0 || frame > INT32_MAX)
+                throw std::runtime_error("Invalid ASOG clip time");
+            const auto integral = std::round(frame);
+            return std::abs(frame - integral) <= 4 * std::numeric_limits<double>::epsilon() * std::max(1.0, frame)
+                       ? integral
+                       : frame;
+        }
+
+        double clip_boundary(const json& clip, const char* seconds, const char* frames, double fps) {
             const auto time = clip.find(seconds);
             if (time == clip.end())
                 return animated::integer(clip.at(frames));
-            const auto index = frame_at(time->get<double>(), fps);
-            if (clip.contains(frames) && animated::integer(clip.at(frames)) != index)
+            const auto index = subframe_at(time->get<double>(), fps);
+            if (index == std::trunc(index) && clip.contains(frames) && animated::integer(clip.at(frames)) != index)
                 throw std::runtime_error(std::string("Conflicting ASOG clip boundary: ") + seconds);
             return index;
         }
@@ -114,7 +124,13 @@ namespace lfs::io::asog {
         auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
         const auto& clock = m.at("timeline");
         timeline->fps = clock.at("frameRate").get<double>();
-        timeline->frames = clip_boundary(clock, "durationSeconds", "totalFrames", timeline->fps);
+        if (const auto duration = clock.find("durationSeconds"); duration != clock.end()) {
+            timeline->frames = frame_at(duration->get<double>(), timeline->fps);
+            if (clock.contains("totalFrames") && animated::integer(clock.at("totalFrames")) != timeline->frames)
+                throw std::runtime_error("Conflicting ASOG timeline duration");
+        } else {
+            timeline->frames = animated::integer(clock.at("totalFrames"));
+        }
         timeline->opacity_cutoff = 0.05;
         if (!std::isfinite(timeline->fps) || timeline->fps <= 0 || timeline->frames < 2)
             throw std::runtime_error("Invalid ASOG playback clock");
@@ -201,7 +217,7 @@ namespace lfs::io::asog {
             const auto& block = blocks[block_index];
             const Fields fields(*block.descriptors);
             if (block.clips) {
-                int64_t first = timeline->frames, end = 0;
+                double first = timeline->frames, end = 0;
                 for (const auto& value : *block.clips) {
                     const auto clip = index(animated::integer(value), timeline->clips.size());
                     if (clip_owner[clip] != blocks.size())
@@ -212,8 +228,10 @@ namespace lfs::io::asog {
                     end = std::max(end, timeline->clips[clip].active_end);
                 }
                 const auto& segment = m.at("segments").at(block_index);
-                if (frame_at(segment.at("timeStart").get<double>(), timeline->fps) != first ||
-                    frame_at(segment.at("timeEnd").get<double>(), timeline->fps) != end)
+                const auto matches = [&](const char* key, double frame) {
+                    return std::abs(subframe_at(segment.at(key).get<double>(), timeline->fps) - frame) <= 1e-9;
+                };
+                if (!matches("timeStart", first) || !matches("timeEnd", end))
                     throw std::runtime_error("ASOG segment times do not match its clips");
                 std::ranges::sort(prepared[block_index].clips);
             } else {

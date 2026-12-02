@@ -4052,7 +4052,9 @@ namespace lfs::vis {
                 temporal |= node->model->has_temporal_motion();
                 if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && !node->model->playback_timeline)
                     return true;
-                if (format == core::ExportFormat::TRIGSBIN && node->model->playback_timeline->audio)
+                if (format == core::ExportFormat::TRIGSBIN &&
+                    (node->model->playback_timeline->audio ||
+                     node->model->playback_timeline->has_fractional_boundaries()))
                     return true;
             }
         }

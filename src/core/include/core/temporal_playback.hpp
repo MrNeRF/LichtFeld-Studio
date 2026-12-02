@@ -16,9 +16,14 @@ namespace lfs::core {
     // Clip intervals are in global frames, with exclusive end points. Motion
     // centers in the model are in seconds on the same global clock.
     struct TemporalPlaybackClip {
-        int64_t active_start{}, active_end{}, core_start{}, core_end{};
+        double active_start{}, active_end{}, core_start{}, core_end{};
         int64_t local_origin{}, fade_in{}, fade_out{};
         bool smooth_fade = true;
+
+        [[nodiscard]] bool has_fractional_boundaries() const noexcept {
+            return std::trunc(active_start) != active_start || std::trunc(active_end) != active_end ||
+                   std::trunc(core_start) != core_start || std::trunc(core_end) != core_end;
+        }
 
         [[nodiscard]] bool valid(int64_t frames) const noexcept {
             return active_start >= 0 && active_start < active_end && active_end <= frames &&
@@ -63,6 +68,10 @@ namespace lfs::core {
         std::vector<TemporalPlaybackClip> clips;
         std::vector<TemporalPlaybackGroup> groups;
         std::shared_ptr<const TemporalPlaybackAudio> audio;
+
+        [[nodiscard]] bool has_fractional_boundaries() const noexcept {
+            return std::ranges::any_of(clips, &TemporalPlaybackClip::has_fractional_boundaries);
+        }
 
         [[nodiscard]] bool requires_clip_playback() const noexcept {
             return audio || opacity_cutoff != 0 ||

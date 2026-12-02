@@ -64,8 +64,22 @@ namespace lfs::io {
         };
 
         json clip_json(const core::TemporalPlaybackClip& clip, double fps) {
-            return {{"global", {{"frameStart", clip.active_start}, {"activeFrameStart", clip.active_start}, {"activeFrameEndExclusive", clip.active_end}, {"coreFrameStart", clip.core_start}, {"coreFrameEndExclusive", clip.core_end}, {"frameEndExclusive", clip.active_end}, {"activeTimeStart", clip.active_start / fps}, {"activeTimeEnd", clip.active_end / fps}, {"coreTimeStart", clip.core_start / fps}, {"coreTimeEnd", clip.core_end / fps}}},
-                    {"local", {{"frameStart", clip.active_start - clip.local_origin}}},
+            constexpr int64_t origin_limit = static_cast<int64_t>(INT32_MAX) - INT32_MIN;
+            if (clip.local_origin < -origin_limit || clip.local_origin > origin_limit)
+                throw std::runtime_error("ASOG clip local origin exceeds the supported frame range");
+            const auto start = std::clamp(static_cast<int64_t>(clip.active_start),
+                                          std::max<int64_t>(INT32_MIN, clip.local_origin + INT32_MIN),
+                                          std::min<int64_t>(INT32_MAX, clip.local_origin + INT32_MAX));
+            json global{{"frameStart", start}, {"activeTimeStart", clip.active_start / fps}, {"activeTimeEnd", clip.active_end / fps}, {"coreTimeStart", clip.core_start / fps}, {"coreTimeEnd", clip.core_end / fps}};
+            if (!clip.has_fractional_boundaries()) {
+                global["activeFrameStart"] = static_cast<int64_t>(clip.active_start);
+                global["activeFrameEndExclusive"] = static_cast<int64_t>(clip.active_end);
+                global["coreFrameStart"] = static_cast<int64_t>(clip.core_start);
+                global["coreFrameEndExclusive"] = static_cast<int64_t>(clip.core_end);
+                global["frameEndExclusive"] = static_cast<int64_t>(clip.active_end);
+            }
+            return {{"global", std::move(global)},
+                    {"local", {{"frameStart", start - clip.local_origin}}},
                     {"render", {{"fadeInFrames", clip.fade_in}, {"fadeOutFrames", clip.fade_out}, {"fadeCurve", "smoothstep"}, {"blendMode", "weighted_opacity"}, {"transitionMode", clip.fade_in || clip.fade_out ? "opacity_fade" : "hard_cut"}}}};
         }
     } // namespace
@@ -83,7 +97,8 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "Animated SOG needs a frame rate that matches the capture endpoints", output);
         const auto frames = static_cast<int64_t>(std::llround(intervals)) + 1;
         try {
-            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, frames, 0, frames}};
+            const double last_frame = static_cast<double>(frames);
+            auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, last_frame, 0, last_frame}};
             if (timeline && !timeline->valid(model.size(), range.first_seconds, range.last_seconds))
                 throw std::runtime_error("Invalid source clip schedule");
             std::vector<size_t> rows;
@@ -100,7 +115,7 @@ namespace lfs::io {
                         throw std::runtime_error("Invalid source motion row");
                     if (clip < 0 && !backdrop) {
                         backdrop = clips.size();
-                        clips.push_back({0, frames, 0, frames});
+                        clips.push_back({0, last_frame, 0, last_frame});
                     }
                     rows.push_back(row);
                     flags.push_back(2 * static_cast<int64_t>(clip < 0 ? *backdrop : static_cast<size_t>(clip)) + (r[2] == 1));

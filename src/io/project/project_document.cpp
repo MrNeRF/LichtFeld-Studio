@@ -67,6 +67,10 @@ namespace lfs::io::project {
                         commit.extra_reader_capabilities.set(TEMPORAL_EMBEDDED_AUDIO_V1);
                         commit.extra_writer_capabilities.set(TEMPORAL_EMBEDDED_AUDIO_V1);
                     }
+                    if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_fractional_boundaries(); })) {
+                        commit.extra_reader_capabilities.set(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1);
+                        commit.extra_writer_capabilities.set(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1);
+                    }
                 }
             }
         }

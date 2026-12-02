@@ -230,6 +230,8 @@ namespace lfs::io {
         const auto stored = model.playback_timeline;
         if (stored && stored->audio)
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve the embedded soundtrack", output);
+        if (stored && stored->has_fractional_boundaries())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve sub-frame clip boundaries", output);
         if (!stored && !fps)
             return make_error(ErrorCode::INVALID_DATASET, "Specify --output-fps for a temporal model without a recorded frame rate", output);
         if (stored && fps && *fps != stored->fps)
@@ -240,7 +242,8 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "The selected frame rate must include both ends of the capture interval", output);
         const auto frames = static_cast<int64_t>(std::llround(last)) + 1;
         try {
-            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, frames, 0, frames}};
+            const double last_frame = static_cast<double>(frames);
+            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, last_frame, 0, last_frame}};
             if (clips.empty() || (stored && stored->frames != frames))
                 throw std::runtime_error("Invalid animated model clip schedule");
             struct OutputGroup {
@@ -318,11 +321,15 @@ namespace lfs::io {
                     stat = describe(1 + 2 * i, prefix + "/static", id);
                     stat["storage"] = "local";
                 }
+                const int64_t active_start = static_cast<int64_t>(c.active_start);
+                const int64_t active_end = static_cast<int64_t>(c.active_end);
+                const int64_t core_start = static_cast<int64_t>(c.core_start);
+                const int64_t core_end = static_cast<int64_t>(c.core_end);
                 const auto stamps = [&](int64_t origin) -> json {
-                    return {{"frameStart", c.active_start - origin}, {"frameEndExclusive", c.active_end - origin}, {"activeFrameStart", c.active_start - origin}, {"activeFrameEndExclusive", c.active_end - origin}, {"coreFrameStart", c.core_start - origin}, {"coreFrameEndExclusive", c.core_end - origin}, {"activeTimeStart", (c.active_start - origin) / rate}, {"activeTimeEnd", (c.active_end - origin) / rate}, {"coreTimeStart", (c.core_start - origin) / rate}, {"coreTimeEnd", (c.core_end - origin) / rate}};
+                    return {{"frameStart", active_start - origin}, {"frameEndExclusive", active_end - origin}, {"activeFrameStart", active_start - origin}, {"activeFrameEndExclusive", active_end - origin}, {"coreFrameStart", core_start - origin}, {"coreFrameEndExclusive", core_end - origin}, {"activeTimeStart", (active_start - origin) / rate}, {"activeTimeEnd", (active_end - origin) / rate}, {"coreTimeStart", (core_start - origin) / rate}, {"coreTimeEnd", (core_end - origin) / rate}};
                 };
                 const auto dynamic = groups[2 + 2 * i].rows.size();
-                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)}, {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", c.active_end - c.active_start}}}, {"render", {{"frameCount", c.active_end - c.active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out}, {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"}, {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}}, {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients}, {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()}, {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}}, {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
+                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)}, {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", active_end - active_start}}}, {"render", {{"frameCount", active_end - active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out}, {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"}, {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}}, {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients}, {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()}, {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}}, {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
             }
             animated::Header h{magic, 1, 64, 64, 0, 0, payload_size, alignment, 0};
             std::string text;

@@ -425,10 +425,14 @@ namespace lfs::io::project {
                     (!commit->required_reader_capabilities.contains(TEMPORAL_AXIAL_QUARTIC_V1) ||
                      !commit->required_writer_capabilities.contains(TEMPORAL_AXIAL_QUARTIC_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A quartic motion capability is missing.", "TEMPORAL_AXIAL_QUARTIC_V1");
-                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) == 4 &&
+                if (commit && bytes.size() >= 8 && temporal_splat_version_has_audio(get_u16(bytes, 6)) &&
                     (!commit->required_reader_capabilities.contains(TEMPORAL_EMBEDDED_AUDIO_V1) ||
                      !commit->required_writer_capabilities.contains(TEMPORAL_EMBEDDED_AUDIO_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "An embedded audio capability is missing.", "TEMPORAL_EMBEDDED_AUDIO_V1");
+                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) >= temporal_splat_subframe_version &&
+                    (!commit->required_reader_capabilities.contains(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1) ||
+                     !commit->required_writer_capabilities.contains(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1)))
+                    return splat_error(lfs::ErrorCode::DataLoss, "A sub-frame clip boundary capability is missing.", "TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1");
                 if (auto parsed = checked_temporal_payload(bytes); !parsed)
                     return std::move(parsed).error();
             } else if (bytes.size() < RAW_MAGIC.size() || !std::equal(RAW_MAGIC.begin(), RAW_MAGIC.end(), bytes.begin())) {
@@ -942,7 +946,11 @@ namespace lfs::io::project {
     }
 
     bool SplatChapterPayload::has_embedded_audio() const noexcept {
-        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) == 4;
+        return is_temporal() && bytes_.size() >= 8 && temporal_splat_version_has_audio(get_u16(bytes_, 6));
+    }
+
+    bool SplatChapterPayload::has_fractional_boundaries() const noexcept {
+        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) >= temporal_splat_subframe_version;
     }
 
     lfs::Result<SplatChapterPayload> SplatChapterPayload::capture_temporal(
@@ -1196,7 +1204,7 @@ namespace lfs::io::project {
                     if (auto read = read_exact_stream(stream, bytes, "temporal SPLT playback timeline"); !read)
                         return std::move(read).error();
                     auto timeline = decode_playback_timeline(bytes, rows->size(), temporal->time_range,
-                                                             temporal->embedded_audio);
+                                                             temporal->embedded_audio, temporal->fractional_boundaries);
                     if (!timeline)
                         return std::move(timeline).error();
                     (*splat)->playback_timeline = std::move(*timeline);

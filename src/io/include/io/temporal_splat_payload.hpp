@@ -18,6 +18,12 @@ namespace lfs::io::project {
     using lfs::core::TemporalSplatRow;
 
     inline constexpr size_t temporal_splat_header_bytes = 40;
+    inline constexpr uint16_t temporal_splat_subframe_version = 5;
+    inline constexpr uint16_t temporal_splat_subframe_audio_version = 6;
+
+    [[nodiscard]] inline constexpr bool temporal_splat_version_has_audio(uint16_t version) noexcept {
+        return version == 4 || version == temporal_splat_subframe_audio_version;
+    }
 
     struct TemporalSplatPayloadHeader {
         size_t canonical_bytes;
@@ -26,6 +32,7 @@ namespace lfs::io::project {
         size_t timeline_bytes{};
         bool axial_quartic{};
         bool embedded_audio{};
+        bool fractional_boundaries{};
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadHeader>
@@ -40,7 +47,7 @@ namespace lfs::io::project {
 
     [[nodiscard]] LFS_IO_API lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
     decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range,
-                             bool embedded_audio = false);
+                             bool embedded_audio, bool fractional_boundaries);
 
     class LFS_IO_API TemporalSplatPayloadView;
 
