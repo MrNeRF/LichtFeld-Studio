@@ -25,6 +25,13 @@ calibration and raw gyroscope fusion).
   fusion.
 - **Gravity leveling (`gravity.{hpp,cpp}`):** Optional IMU/accelerometer-assisted
   world-frame leveling so reconstructed maps and exported datasets stand upright.
+- **LiDAR-Inertial-Visual MCAP SLAM (`mcap_reader.{hpp,cpp}`, `tersus_mvp_s1.{hpp,cpp}`, `lidar/*`, `lidar_inertial_slam.{hpp,cpp}`):**
+  Direct ingestion of Tersus MVP-S1 capture directories and ROS 1 MCAP v0 files
+  (uncompressed and zstd chunks) with factory LiDAR-IMU-fisheye calibration,
+  synchronized IMU/LiDAR deskewing, 18-DOF IESKF point-to-plane surfel odometry,
+  revisiting submap ICP loop closure, 6-DOF pose graph optimization, camera-to-LiDAR
+  time-offset calibration, LiDAR-anchored `OPENCV_FISHEYE` visual BA, and metric
+  colorized LiDAR cloud + COLMAP dataset export.
 - **Live dense surface reconstruction (`depth.{hpp,cpp}`, `cuda/depth_fusion.cu`,
   `cuda/learned_depth_refine.cu`, `src/core/nn/models/moge.{hpp,cpp}`):**
   Native CUDA MoGe-3 depth and normal inference running asynchronously on a

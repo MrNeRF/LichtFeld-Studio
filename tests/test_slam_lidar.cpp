@@ -1,0 +1,888 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "lidar/colorized_cloud.hpp"
+#include "lidar/ieskf.hpp"
+#include "lidar/lio_types.hpp"
+#include "lidar/loop_closure.hpp"
+#include "lidar/visual_lidar_refinement.hpp"
+#include "lidar/voxel_surfel_map.hpp"
+#include "lidar_inertial_slam.hpp"
+#include "mcap_reader.hpp"
+#include "tersus_mvp_s1.hpp"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <zstd.h>
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <numbers>
+#include <random>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+namespace {
+    using namespace lfs::slam;
+    using namespace lfs::slam::lidar;
+
+    constexpr std::array<uint8_t, 8> kMagic = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+
+    template <typename T>
+    void appendLe(std::vector<uint8_t>& buf, const T val) {
+        const size_t off = buf.size();
+        buf.resize(off + sizeof(T));
+        std::memcpy(buf.data() + off, &val, sizeof(T));
+    }
+
+    void appendStr(std::vector<uint8_t>& buf, const std::string& s) {
+        appendLe<uint32_t>(buf, static_cast<uint32_t>(s.size()));
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+
+    void appendRecord(std::vector<uint8_t>& buf, const uint8_t op, const std::vector<uint8_t>& body) {
+        appendLe<uint8_t>(buf, op);
+        appendLe<uint64_t>(buf, static_cast<uint64_t>(body.size()));
+        buf.insert(buf.end(), body.begin(), body.end());
+    }
+
+    struct ScopedTempDir {
+        std::filesystem::path path;
+        explicit ScopedTempDir(const std::string& tag) {
+            std::random_device rd;
+            const uint64_t r = (uint64_t(rd()) << 32) | rd();
+            path = std::filesystem::temp_directory_path() / ("lfs_test_" + tag + "_" + std::to_string(r));
+            std::filesystem::create_directories(path);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    struct SyntheticMsg {
+        uint16_t channel_id = 0;
+        uint32_t sequence = 0;
+        uint64_t log_time_ns = 0;
+        uint64_t publish_time_ns = 0;
+        std::vector<uint8_t> data;
+    };
+
+    struct SyntheticChunkSpec {
+        std::vector<SyntheticMsg> messages;
+        std::string compression; // "" or "zstd" or "lz4"
+    };
+
+    struct SyntheticMcapBuilder {
+        std::vector<McapSchema> schemas;
+        std::vector<McapChannel> channels;
+        std::vector<SyntheticChunkSpec> chunks;
+        bool write_statistics = true;
+        bool write_summary = true;
+
+        std::vector<uint8_t> build() const {
+            std::vector<uint8_t> out;
+            out.insert(out.end(), kMagic.begin(), kMagic.end());
+
+            // Header record (op=0x01): profile(str) + library(str)
+            std::vector<uint8_t> hdr_body;
+            appendStr(hdr_body, "ros1");
+            appendStr(hdr_body, "lfs_test");
+            appendRecord(out, 0x01, hdr_body);
+
+            std::vector<McapChunkIndex> chunk_indices;
+            std::map<uint16_t, uint64_t> ch_counts;
+            uint64_t total_msgs = 0;
+            uint64_t min_t = std::numeric_limits<uint64_t>::max();
+            uint64_t max_t = 0;
+
+            for (const auto& cspec : chunks) {
+                std::vector<uint8_t> inner;
+                uint64_t c_start = std::numeric_limits<uint64_t>::max();
+                uint64_t c_end = 0;
+                for (const auto& m : cspec.messages) {
+                    std::vector<uint8_t> mbody;
+                    appendLe<uint16_t>(mbody, m.channel_id);
+                    appendLe<uint32_t>(mbody, m.sequence);
+                    appendLe<uint64_t>(mbody, m.log_time_ns);
+                    appendLe<uint64_t>(mbody, m.publish_time_ns);
+                    mbody.insert(mbody.end(), m.data.begin(), m.data.end());
+                    appendRecord(inner, 0x05, mbody);
+                    c_start = std::min(c_start, m.log_time_ns);
+                    c_end = std::max(c_end, m.log_time_ns);
+                    min_t = std::min(min_t, m.log_time_ns);
+                    max_t = std::max(max_t, m.log_time_ns);
+                    ++ch_counts[m.channel_id];
+                    ++total_msgs;
+                }
+                if (cspec.messages.empty()) {
+                    c_start = 0;
+                    c_end = 0;
+                }
+
+                std::vector<uint8_t> payload = inner;
+                if (cspec.compression == "zstd") {
+                    const size_t bound = ZSTD_compressBound(inner.size());
+                    payload.resize(bound);
+                    const size_t csz = ZSTD_compress(payload.data(), payload.size(), inner.data(), inner.size(), 1);
+                    if (ZSTD_isError(csz))
+                        throw std::runtime_error("ZSTD_compress failed in test builder");
+                    payload.resize(csz);
+                }
+
+                std::vector<uint8_t> cbody;
+                appendLe<uint64_t>(cbody, c_start);
+                appendLe<uint64_t>(cbody, c_end);
+                appendLe<uint64_t>(cbody, static_cast<uint64_t>(inner.size()));
+                appendLe<uint32_t>(cbody, 0u); // crc
+                appendStr(cbody, cspec.compression);
+                appendLe<uint64_t>(cbody, static_cast<uint64_t>(payload.size()));
+                cbody.insert(cbody.end(), payload.begin(), payload.end());
+
+                const uint64_t chunk_off = out.size();
+                appendRecord(out, 0x06, cbody);
+                const uint64_t chunk_len = out.size() - chunk_off;
+
+                McapChunkIndex ci;
+                ci.start_time_ns = c_start;
+                ci.end_time_ns = c_end;
+                ci.chunk_start_offset = chunk_off;
+                ci.chunk_length = chunk_len;
+                ci.compression = cspec.compression;
+                ci.compressed_size = payload.size();
+                ci.uncompressed_size = inner.size();
+                chunk_indices.push_back(std::move(ci));
+            }
+            if (total_msgs == 0)
+                min_t = 0;
+
+            // DataEnd (op=0x0F): crc(4)
+            std::vector<uint8_t> data_end;
+            appendLe<uint32_t>(data_end, 0u);
+            appendRecord(out, 0x0F, data_end);
+
+            const uint64_t summary_start = write_summary ? static_cast<uint64_t>(out.size()) : 0ULL;
+            if (write_summary) {
+                for (const auto& s : schemas) {
+                    std::vector<uint8_t> sb;
+                    appendLe<uint16_t>(sb, s.id);
+                    appendStr(sb, s.name);
+                    appendStr(sb, s.encoding);
+                    appendStr(sb, s.data);
+                    appendRecord(out, 0x03, sb);
+                }
+                for (const auto& ch : channels) {
+                    std::vector<uint8_t> cb;
+                    appendLe<uint16_t>(cb, ch.id);
+                    appendLe<uint16_t>(cb, ch.schema_id);
+                    appendStr(cb, ch.topic);
+                    appendStr(cb, ch.message_encoding);
+                    appendLe<uint32_t>(cb, 0u); // empty metadata map
+                    appendRecord(out, 0x04, cb);
+                }
+                if (write_statistics) {
+                    std::vector<uint8_t> st;
+                    appendLe<uint64_t>(st, total_msgs);
+                    appendLe<uint16_t>(st, static_cast<uint16_t>(schemas.size()));
+                    appendLe<uint32_t>(st, static_cast<uint32_t>(channels.size()));
+                    appendLe<uint32_t>(st, 0u);
+                    appendLe<uint32_t>(st, 0u);
+                    appendLe<uint32_t>(st, static_cast<uint32_t>(chunk_indices.size()));
+                    appendLe<uint64_t>(st, min_t);
+                    appendLe<uint64_t>(st, max_t);
+                    appendLe<uint32_t>(st, static_cast<uint32_t>(ch_counts.size() * 10));
+                    for (const auto& [cid, cnt] : ch_counts) {
+                        appendLe<uint16_t>(st, cid);
+                        appendLe<uint64_t>(st, cnt);
+                    }
+                    appendRecord(out, 0x0B, st);
+                }
+                for (const auto& ci : chunk_indices) {
+                    std::vector<uint8_t> cib;
+                    appendLe<uint64_t>(cib, ci.start_time_ns);
+                    appendLe<uint64_t>(cib, ci.end_time_ns);
+                    appendLe<uint64_t>(cib, ci.chunk_start_offset);
+                    appendLe<uint64_t>(cib, ci.chunk_length);
+                    appendLe<uint32_t>(cib, 0u); // empty message_index_offsets map
+                    appendLe<uint64_t>(cib, 0u); // message_index_length
+                    appendStr(cib, ci.compression);
+                    appendLe<uint64_t>(cib, ci.compressed_size);
+                    appendLe<uint64_t>(cib, ci.uncompressed_size);
+                    appendRecord(out, 0x08, cib);
+                }
+            }
+
+            std::vector<uint8_t> footer;
+            appendLe<uint64_t>(footer, summary_start);
+            appendLe<uint64_t>(footer, 0u); // summary_offset_start
+            appendLe<uint32_t>(footer, 0u); // summary_crc
+            appendRecord(out, 0x02, footer);
+            out.insert(out.end(), kMagic.begin(), kMagic.end());
+            return out;
+        }
+    };
+
+    void writeBytes(const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(static_cast<bool>(f));
+    }
+
+    std::vector<uint8_t> serializeRos1Imu(const uint64_t t_ns, const std::array<double, 3>& gyro,
+                                          const std::array<double, 3>& accel) {
+        std::vector<uint8_t> b;
+        appendLe<uint32_t>(b, 1u);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(t_ns / 1'000'000'000ULL));
+        appendLe<uint32_t>(b, static_cast<uint32_t>(t_ns % 1'000'000'000ULL));
+        appendStr(b, "imu");
+        for (int i = 0; i < 4 + 9; ++i)
+            appendLe<double>(b, 0.0);
+        for (int i = 0; i < 3; ++i)
+            appendLe<double>(b, gyro[i]);
+        for (int i = 0; i < 9; ++i)
+            appendLe<double>(b, 0.0);
+        for (int i = 0; i < 3; ++i)
+            appendLe<double>(b, accel[i]);
+        for (int i = 0; i < 9; ++i)
+            appendLe<double>(b, 0.0);
+        return b;
+    }
+
+    std::vector<uint8_t> serializeLivoxCustomMsg(const uint64_t header_ns, const uint64_t timebase_ns,
+                                                 const std::vector<LivoxPoint>& pts) {
+        std::vector<uint8_t> b;
+        appendLe<uint32_t>(b, 1u);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(header_ns / 1'000'000'000ULL));
+        appendLe<uint32_t>(b, static_cast<uint32_t>(header_ns % 1'000'000'000ULL));
+        appendStr(b, "livox");
+        appendLe<uint64_t>(b, timebase_ns);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(pts.size()));
+        appendLe<uint8_t>(b, 0u);
+        b.push_back(0u);
+        b.push_back(0u);
+        b.push_back(0u);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(pts.size()));
+        for (const auto& pt : pts) {
+            appendLe<uint32_t>(b, pt.offset_time_ns);
+            appendLe<float>(b, pt.x);
+            appendLe<float>(b, pt.y);
+            appendLe<float>(b, pt.z);
+            appendLe<uint8_t>(b, pt.reflectivity);
+            appendLe<uint8_t>(b, pt.tag);
+            appendLe<uint8_t>(b, pt.line);
+        }
+        return b;
+    }
+
+    std::vector<Eigen::Vector3d> makeSyntheticRoomCloud() {
+        std::vector<Eigen::Vector3d> pts;
+        pts.reserve(15000);
+        // Six walls of a 4m x 4m x 3m room with 0.08m spacing so 0.25m voxels hold >= 9 coplanar pts.
+        for (int u = -24; u <= 24; ++u) {
+            for (int v = -24; v <= 24; ++v) {
+                const double a = double(u) * 0.08;
+                const double b = double(v) * 0.08;
+                if (std::abs(b) <= 1.5) {
+                    pts.emplace_back(2.0, a, b);
+                    pts.emplace_back(-2.0, a, b);
+                    pts.emplace_back(a, 2.0, b);
+                    pts.emplace_back(a, -2.0, b);
+                }
+                pts.emplace_back(a, b, -1.5);
+                pts.emplace_back(a, b, 1.5);
+            }
+        }
+        return pts;
+    }
+
+    std::string makeCalibrationJson(const Eigen::Matrix3d& R_imu_lidar, const Eigen::Vector3d& t_imu_lidar,
+                                    const Eigen::Matrix3d& R_cl_0, const Eigen::Vector3d& t_cl_0,
+                                    const Eigen::Matrix3d& R_cl_1, const Eigen::Vector3d& t_cl_1) {
+        auto mat = [](const Eigen::Matrix3d& M) {
+            return nlohmann::json{
+                {M(0, 0), M(0, 1), M(0, 2)},
+                {M(1, 0), M(1, 1), M(1, 2)},
+                {M(2, 0), M(2, 1), M(2, 2)},
+            };
+        };
+        auto vec = [](const Eigen::Vector3d& v) { return nlohmann::json{v.x(), v.y(), v.z()}; };
+        nlohmann::json j = {
+            {"calibration_time", "2026-01-01"},
+            {"imu",
+             {{{"lidar_to_imu_transform", {{"rotation", mat(R_imu_lidar)}, {"position", vec(t_imu_lidar)}}}}}},
+            {"cameras",
+             {
+                 {{"name", "right"},
+                  {"width", 1000},
+                  {"height", 1000},
+                  {"intrinsic", {{"fl_x", 320.0}, {"fl_y", 320.0}, {"cx", 500.0}, {"cy", 500.0}}},
+                  {"distortion", {{"params", {{"k1", 0.05}, {"k2", -0.01}, {"k3", 0.0}, {"k4", 0.0}}}}},
+                  {"transform_from_lidar", {{"rotation", mat(R_cl_1)}, {"position", vec(t_cl_1)}}}},
+                 {{"name", "left"},
+                  {"width", 1000},
+                  {"height", 1000},
+                  {"intrinsic", {{"fl_x", 320.0}, {"fl_y", 320.0}, {"cx", 500.0}, {"cy", 500.0}}},
+                  {"distortion", {{"params", {{"k1", 0.05}, {"k2", -0.01}, {"k3", 0.0}, {"k4", 0.0}}}}},
+                  {"transform_from_lidar", {{"rotation", mat(R_cl_0)}, {"position", vec(t_cl_0)}}}},
+             }},
+        };
+        return j.dump(2);
+    }
+
+} // namespace
+
+TEST(McapReaderTest, ReadsSummaryChannelZeroZstdAndMergesOverlappingChunks) {
+    ScopedTempDir tmp("mcap_merge");
+    const auto mcap_path = tmp.path / "test.mcap";
+
+    SyntheticMcapBuilder b;
+    b.schemas = {{1, "sensor_msgs/Imu", "ros1msg", ""}, {2, "livox_msgs/CustomMsg", "ros1msg", ""}};
+    // Deliberately use channel ID 0 for IMU!
+    b.channels = {{0, 1, "/livox/imu", "ros1"}, {5, 2, "/livox/lidar", "ros1"}};
+    // Two overlapping chunks (one uncompressed, one zstd) with unsorted timestamps.
+    b.chunks = {
+        {.messages =
+             {
+                 {0, 2, 300, 300, serializeRos1Imu(300, {0, 0, 0}, {0, 0, 1})},
+                 {0, 0, 100, 100, serializeRos1Imu(100, {0, 0, 0}, {0, 0, 1})},
+             },
+         .compression = ""},
+        {.messages =
+             {
+                 {5, 1, 200, 200, {1, 2, 3}},
+                 {0, 3, 400, 400, serializeRos1Imu(400, {0, 0, 0}, {0, 0, 1})},
+             },
+         .compression = "zstd"},
+    };
+    writeBytes(mcap_path, b.build());
+
+    EXPECT_TRUE(isMcapFile(mcap_path));
+    const auto summary = readMcapSummary(mcap_path);
+    const auto ch_imu = summary.findChannelByTopic("/livox/imu");
+    ASSERT_TRUE(ch_imu.has_value());
+    EXPECT_EQ(*ch_imu, 0u);
+    EXPECT_EQ(summary.channelMessageCount(0), 3u);
+    EXPECT_EQ(summary.channelMessageCount(99), 0u);
+
+    std::vector<uint64_t> times;
+    streamMcapMessages(mcap_path, summary, {0, 5}, [&](const McapMessageView& mv) {
+        times.push_back(mv.log_time_ns);
+        return true;
+    });
+    ASSERT_EQ(times.size(), 4u);
+    EXPECT_EQ(times[0], 100u);
+    EXPECT_EQ(times[1], 200u);
+    EXPECT_EQ(times[2], 300u);
+    EXPECT_EQ(times[3], 400u);
+
+    // Early stop via callback returning false.
+    size_t seen = 0;
+    streamMcapMessages(mcap_path, summary, {0}, [&](const McapMessageView&) {
+        ++seen;
+        return seen < 2;
+    });
+    EXPECT_EQ(seen, 2u);
+
+    // Early stop via stop_token.
+    std::stop_source ss;
+    ss.request_stop();
+    seen = 0;
+    streamMcapMessages(
+        mcap_path, summary, {},
+        [&](const McapMessageView&) {
+            ++seen;
+            return true;
+        },
+        ss.get_token());
+    EXPECT_EQ(seen, 0u);
+}
+
+TEST(McapReaderTest, RejectsAdversarialWrappingLengthsZstdBombAndMissingSummary) {
+    ScopedTempDir tmp("mcap_adv");
+
+    // 1. Missing summary throws clear error.
+    {
+        SyntheticMcapBuilder b;
+        b.write_summary = false;
+        const auto p = tmp.path / "no_summary.mcap";
+        writeBytes(p, b.build());
+        EXPECT_THROW((void)readMcapSummary(p), std::runtime_error);
+    }
+
+    // 2. Unsupported compression (lz4) throws clear error.
+    {
+        SyntheticMcapBuilder b;
+        b.channels = {{1, 0, "/t", "ros1"}};
+        b.chunks = {{{{1, 0, 100, 100, {1, 2, 3}}}, "lz4"}};
+        const auto p = tmp.path / "lz4.mcap";
+        writeBytes(p, b.build());
+        const auto sum = readMcapSummary(p);
+        EXPECT_THROW(streamMcapMessages(p, sum, {}, [](const McapMessageView&) { return true; }), std::runtime_error);
+    }
+
+    // 3. Adversarial UINT64_MAX - 2 summary record length must throw (never wrap OOB).
+    {
+        SyntheticMcapBuilder b;
+        b.channels = {{1, 0, "/t", "ros1"}};
+        auto bytes = b.build();
+        // Locate channel record opcode (0x04) in summary and forge length to UINT64_MAX - 2.
+        const size_t footer_off = bytes.size() - 8 - 29;
+        uint64_t summary_start = 0;
+        std::memcpy(&summary_start, bytes.data() + footer_off + 9, 8);
+        const uint64_t poison_len = std::numeric_limits<uint64_t>::max() - 2ULL;
+        std::memcpy(bytes.data() + summary_start + 1, &poison_len, 8);
+        const auto p = tmp.path / "wrap_summary.mcap";
+        writeBytes(p, bytes);
+        EXPECT_THROW((void)readMcapSummary(p), std::runtime_error);
+    }
+
+    // 4. Zstd bomb (1 TiB declared uncompressed_size) must throw without huge allocation.
+    {
+        SyntheticMcapBuilder b;
+        b.channels = {{1, 0, "/t", "ros1"}};
+        b.chunks = {{{{1, 0, 100, 100, {1, 2, 3}}}, "zstd"}};
+        auto bytes = b.build();
+        const auto p_valid = tmp.path / "zstd_ok.mcap";
+        writeBytes(p_valid, bytes);
+        auto sum = readMcapSummary(p_valid);
+        ASSERT_EQ(sum.chunks.size(), 1u);
+        // Forge chunk header uncompressed_size (offset = chunk_start + 9 + 16) to 1 TiB.
+        const uint64_t bomb = 1ULL << 40;
+        std::memcpy(bytes.data() + sum.chunks[0].chunk_start_offset + 9 + 16, &bomb, 8);
+        sum.chunks[0].uncompressed_size = bomb;
+        const auto p_bomb = tmp.path / "zstd_bomb.mcap";
+        writeBytes(p_bomb, bytes);
+        EXPECT_THROW(streamMcapMessages(p_bomb, sum, {}, [](const McapMessageView&) { return true; }),
+                     std::runtime_error);
+    }
+
+    // 5. Truncated footer throws.
+    {
+        const auto p = tmp.path / "trunc.mcap";
+        writeBytes(p, {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n', 0, 1, 2});
+        EXPECT_THROW((void)readMcapSummary(p), std::runtime_error);
+    }
+}
+
+TEST(Ros1DecodersTest, DecodesValidAndRejectsMalformedPayloads) {
+    // IMU round-trip & truncation.
+    const auto imu_raw = serializeRos1Imu(123'456'789ULL, {0.1, -0.2, 0.3}, {0.0, 0.0, 9.81});
+    Ros1ImuSample imu{};
+    ASSERT_TRUE(decodeRos1Imu(imu_raw, imu));
+    EXPECT_EQ(imu.timestamp_ns, 123'456'789ULL);
+    EXPECT_NEAR(imu.gyro[2], 0.3, 1e-12);
+    EXPECT_NEAR(imu.accel[2], 9.81, 1e-12);
+    EXPECT_FALSE(decodeRos1Imu(std::span<const uint8_t>(imu_raw.data(), imu_raw.size() / 2), imu));
+
+    // Livox CustomMsg round-trip, clock skew fallback, and oversized arr_len rejection.
+    std::vector<LivoxPoint> pts = {
+        {1000, 1.0f, 2.0f, 3.0f, 128, 0, 1},
+        {2000, -1.5f, 0.5f, 4.0f, 200, 0, 2},
+    };
+    const auto liv_ok = serializeLivoxCustomMsg(1'000'000'000ULL, 1'000'005'000ULL, pts);
+    LivoxLidarScan scan;
+    ASSERT_TRUE(decodeRos1LivoxCustomMsg(liv_ok, scan));
+    EXPECT_EQ(scan.timebase_ns, 1'000'005'000ULL);
+    EXPECT_FALSE(scan.timebase_fell_back_to_header);
+    ASSERT_EQ(scan.points.size(), 2u);
+    EXPECT_FLOAT_EQ(scan.points[1].x, -1.5f);
+
+    // Clock skew > 50 ms falls back cleanly to header timestamp.
+    const auto liv_skew = serializeLivoxCustomMsg(5'000'000'000ULL, 1'000'000'000ULL, pts);
+    ASSERT_TRUE(decodeRos1LivoxCustomMsg(liv_skew, scan));
+    EXPECT_EQ(scan.timebase_ns, 5'000'000'000ULL);
+    EXPECT_TRUE(scan.timebase_fell_back_to_header);
+
+    // Oversized arr_len rejected without overflow.
+    auto liv_bad = liv_ok;
+    const uint32_t huge_arr = 0xFFFFFFFFu;
+    std::memcpy(liv_bad.data() + liv_bad.size() - 2 * 19 - 4, &huge_arr, 4);
+    EXPECT_FALSE(decodeRos1LivoxCustomMsg(liv_bad, scan));
+
+    // CompressedImage (foxglove & sensor_msgs).
+    std::vector<uint8_t> fg;
+    appendLe<uint32_t>(fg, 10u);
+    appendLe<uint32_t>(fg, 500u);
+    appendStr(fg, "cam0");
+    appendLe<uint32_t>(fg, 3u);
+    fg.insert(fg.end(), {0xFF, 0xD8, 0xFF});
+    appendStr(fg, "jpeg");
+    Ros1CompressedImage img;
+    ASSERT_TRUE(decodeRos1CompressedImage(fg, true, img));
+    EXPECT_EQ(img.timestamp_ns, 10'000'000'500ULL);
+    EXPECT_EQ(img.data.size(), 3u);
+
+    std::vector<uint8_t> sm;
+    appendLe<uint32_t>(sm, 1u);
+    appendLe<uint32_t>(sm, 11u);
+    appendLe<uint32_t>(sm, 250u);
+    appendStr(sm, "cam1");
+    appendStr(sm, "jpeg");
+    appendLe<uint32_t>(sm, 2u);
+    sm.insert(sm.end(), {0xAA, 0xBB});
+    ASSERT_TRUE(decodeRos1CompressedImage(sm, false, img));
+    EXPECT_EQ(img.timestamp_ns, 11'000'000'250ULL);
+    EXPECT_EQ(img.data.size(), 2u);
+}
+
+TEST(TersusCaptureTest, ResolvesLayoutsComposesExtrinsicsAndRejectsRos2) {
+    ScopedTempDir tmp("tersus_cap");
+    const auto cap_dir = tmp.path / "capture_a";
+    const auto mcap_path = cap_dir / "data" / "data_raw.mcap";
+    const auto cal_path = cap_dir / "info" / "calibration.json";
+
+    const Eigen::Matrix3d R_il = engine::expSO3(Eigen::Vector3d(0.05, -0.02, 0.1));
+    const Eigen::Vector3d t_il(0.01, 0.02, -0.04);
+    const Eigen::Matrix3d R_cl0 = engine::expSO3(Eigen::Vector3d(0.2, 0.4, -0.1));
+    const Eigen::Vector3d t_cl0(0.03, -0.07, -0.03);
+    const Eigen::Matrix3d R_cl1 = engine::expSO3(Eigen::Vector3d(-0.2, -0.5, 0.15));
+    const Eigen::Vector3d t_cl1(-0.03, -0.07, -0.04);
+
+    // Build MCAP WITHOUT Statistics record (must not throw std::out_of_range!).
+    SyntheticMcapBuilder b;
+    b.write_statistics = false;
+    b.schemas = {{1, "sensor_msgs/Imu", "ros1msg", ""}, {2, "livox_msgs/CustomMsg", "ros1msg", ""}};
+    b.channels = {{0, 1, "/livox/imu", "ros1"}, {1, 2, "/livox/lidar", "ros1"}};
+    b.chunks = {{{{0, 0, 1000, 1000, serializeRos1Imu(1000, {0, 0, 0}, {0, 0, 1})}}, ""}};
+    writeBytes(mcap_path, b.build());
+
+    const std::string cal_json = makeCalibrationJson(R_il, t_il, R_cl0, t_cl0, R_cl1, t_cl1);
+    writeBytes(cal_path, std::vector<uint8_t>(cal_json.begin(), cal_json.end()));
+
+    EXPECT_TRUE(isTersusMvpS1Capture(cap_dir));
+    EXPECT_TRUE(isTersusMvpS1Capture(mcap_path));
+
+    const auto cap = loadTersusMvpS1Capture(cap_dir);
+    ASSERT_EQ(cap.cameras.size(), 2u);
+    // Canonical [left, right] ordering even though JSON listed right first.
+    EXPECT_EQ(cap.cameras[0].name, "left");
+    EXPECT_EQ(cap.cameras[1].name, "right");
+
+    // Verify p_cam = R_cam_imu * (R_imu_lidar * p_lidar + t_imu_lidar) + t_cam_imu == R_cam_lidar * p_lidar + t_cam_lidar.
+    const Eigen::Vector3d p_lidar(1.2, -0.7, 2.3);
+    const Eigen::Vector3d p_imu = cap.R_imu_lidar * p_lidar + cap.t_imu_lidar;
+    const Eigen::Vector3d p_cam_direct = cap.cameras[0].R_cam_lidar * p_lidar + cap.cameras[0].t_cam_lidar;
+    const Eigen::Vector3d p_cam_via_imu = cap.cameras[0].R_cam_imu * p_imu + cap.cameras[0].t_cam_imu;
+    EXPECT_LT((p_cam_direct - p_cam_via_imu).norm(), 1e-12);
+
+    // Metadata succeeds even without Statistics record.
+    const auto meta = readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto);
+    EXPECT_EQ(meta.report.at("input_kind"), "lidar_rig_mcap");
+    EXPECT_TRUE(meta.report.at("has_imu").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_lidar").get<bool>());
+    EXPECT_FALSE(meta.report.at("video_tracks").at(0).at("has_masks").get<bool>());
+
+    // Non-ros1 (CDR) MCAP must be rejected cleanly.
+    b.channels[0].message_encoding = "cdr";
+    writeBytes(mcap_path, b.build());
+    EXPECT_THROW((void)readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto), std::runtime_error);
+}
+
+TEST(LidarGeometryTest, FisheyeRoundTripPast90DegAndAnalyticJacobianMatchesFiniteDiff) {
+    TersusCameraCalibration cam;
+    cam.width = 2000;
+    cam.height = 2000;
+    cam.fx = 550.0;
+    cam.fy = 552.0;
+    cam.cx = 1000.0;
+    cam.cy = 1000.0;
+    cam.k = {0.08, -0.009, -0.005, 0.0005};
+    cam.theta_max = computeFisheyeThetaMax(cam.k, cam.fx, cam.width);
+    EXPECT_GT(cam.theta_max, 1.6);
+
+    const auto rcal = cam.toRigLensCalibration();
+    // Test rays including past 90 deg (z < 0, theta ~ 1.62 rad).
+    const std::vector<Eigen::Vector3d> test_pts = {
+        {0.0, 0.0, 2.0},
+        {1.0, -0.5, 2.0},
+        {2.5, 1.2, 0.3},
+        {3.0, -0.4, -0.15}, // > 90 deg!
+    };
+    for (const auto& p : test_pts) {
+        double u = 0.0, v = 0.0;
+        Eigen::Matrix<double, 2, 3> J_ana;
+        ASSERT_TRUE(projectFisheyeWithJacobian(cam, p, u, v, &J_ana));
+
+        Eigen::Vector3d ray_unproj;
+        ASSERT_TRUE(unprojectFisheyeRay(rcal, u, v, ray_unproj));
+        EXPECT_LT((ray_unproj.normalized() - p.normalized()).norm(), 1e-6);
+
+        // Central finite difference Jacobian verification.
+        constexpr double eps = 1e-6;
+        Eigen::Matrix<double, 2, 3> J_num;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Vector3d pp = p, pm = p;
+            pp(axis) += eps;
+            pm(axis) -= eps;
+            double up = 0.0, vp = 0.0, um = 0.0, vm = 0.0;
+            ASSERT_TRUE(projectFisheyeWithJacobian(cam, pp, up, vp));
+            ASSERT_TRUE(projectFisheyeWithJacobian(cam, pm, um, vm));
+            J_num(0, axis) = (up - um) / (2.0 * eps);
+            J_num(1, axis) = (vp - vm) / (2.0 * eps);
+        }
+        EXPECT_LT((J_ana - J_num).norm(), 1e-4);
+    }
+}
+
+TEST(LidarGeometryTest, PoseTimelineRejectsOutOfRangeAndInterpolatesSlerpMidpoint) {
+    std::vector<TimedPose> timeline = {
+        {1'000'000'000ULL, Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, 0.0)},
+        {2'000'000'000ULL, engine::expSO3(Eigen::Vector3d(0.0, 0.0, 0.4)), Eigen::Vector3d(2.0, 0.0, 0.0)},
+    };
+    Eigen::Matrix3d R;
+    Eigen::Vector3d p;
+    ASSERT_TRUE(interpolatePose(timeline, 1'500'000'000ULL, R, p, 10'000'000ULL));
+    EXPECT_NEAR(p.x(), 1.0, 1e-9);
+    EXPECT_LT((engine::logSO3(R) - Eigen::Vector3d(0.0, 0.0, 0.2)).norm(), 1e-9);
+
+    // Strictly rejects queries beyond tolerance.
+    EXPECT_FALSE(interpolatePose(timeline, 500'000'000ULL, R, p, 10'000'000ULL));
+    EXPECT_FALSE(interpolatePose(timeline, 2'500'000'000ULL, R, p, 10'000'000ULL));
+}
+
+TEST(VoxelSurfelAndIcpTest, FitsPlaneRejectsNoiseEvictsAndRecoversRoomOffset) {
+    VoxelSurfelMap map(0.4, 20, 0.10, 500);
+    // Insert a plane at z = -1.5 in negative X/Y coordinates.
+    std::vector<Eigen::Vector3d> plane_pts;
+    for (int i = 0; i < 10; ++i)
+        for (int j = 0; j < 10; ++j)
+            plane_pts.emplace_back(-3.0 + 0.03 * i, -2.0 + 0.03 * j, -1.5);
+    map.insert(plane_pts);
+    map.finalizePlanes();
+
+    Eigen::Vector3d c, n;
+    ASSERT_TRUE(map.findNearestPlane(Eigen::Vector3d(-2.9, -1.9, -1.48), 0.5 * 0.5, c, n));
+    EXPECT_GT(std::abs(n.z()), 0.99);
+
+    // Synthetic 6-plane room ICP recovery.
+    const auto room = makeSyntheticRoomCloud();
+    VoxelSurfelMap room_map(0.25, 20, 0.08, 100'000);
+    room_map.insert(room);
+    room_map.finalizePlanes();
+
+    const Eigen::Matrix3d true_R = engine::expSO3(Eigen::Vector3d(0.02, -0.03, 0.08));
+    const Eigen::Vector3d true_t(0.25, -0.18, 0.12);
+    std::vector<Eigen::Vector3d> src;
+    src.reserve(room.size());
+    for (const auto& pw : room)
+        src.push_back(true_R.transpose() * (pw - true_t));
+
+    const auto icp = runPointToPlaneIcp(room_map, src, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    ASSERT_TRUE(icp.accepted);
+    EXPECT_LT((icp.t_target_from_src - true_t).norm(), 0.02);
+    EXPECT_LT(engine::logSO3(icp.R_target_from_src.transpose() * true_R).norm(), 0.01);
+
+    // Degenerate single-plane map must be rejected via translation eigenvalue gate.
+    const auto degen = runPointToPlaneIcp(map, plane_pts, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    EXPECT_FALSE(degen.accepted);
+}
+
+TEST(IeskfAndColorTest, StaticInitStillnessGateSyncBufferAndSafeMaskSampling) {
+    LioParams params;
+    // Tilted static IMU in g-units (pitch 10 deg).
+    const Eigen::Matrix3d R_true = engine::expSO3(Eigen::Vector3d(0.17, -0.08, 0.0));
+    const Eigen::Vector3d acc_body_g = R_true.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
+    std::vector<Ros1ImuSample> static_imus;
+    for (int i = 0; i < 100; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = uint64_t(i) * 5'000'000ULL;
+        s.gyro = {0.01, -0.02, 0.005};
+        s.accel = {acc_body_g.x(), acc_body_g.y(), acc_body_g.z()};
+        static_imus.push_back(s);
+    }
+    NavState nav;
+    const auto init = initImuFromStatic(static_imus, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    EXPECT_TRUE(init.static_verified);
+    EXPECT_NEAR(init.accel_scale, params.gravity_mag, 1e-6);
+    EXPECT_NEAR((nav.R * acc_body_g).z(), 1.0, 1e-5);
+    EXPECT_NEAR(nav.bg.x(), 0.01, 1e-6);
+
+    // High motion rejected when allow_moving_fallback=false.
+    auto moving_imus = static_imus;
+    for (size_t i = 0; i < moving_imus.size(); ++i)
+        moving_imus[i].gyro[2] = (i % 2 == 0) ? 1.0 : -1.0;
+    const auto moving_res = initImuFromStatic(moving_imus, params, nav, false);
+    EXPECT_FALSE(moving_res.initialized);
+    EXPECT_FALSE(moving_res.static_verified);
+
+    // Sample color with intentionally mismatched mask dimensions (must not read OOB).
+    PreviewImageBuffer img;
+    img.width = 64;
+    img.height = 64;
+    img.rgb.assign(64 * 64 * 3, 180);
+    TersusCameraCalibration cam;
+    cam.width = 1000;
+    cam.height = 1000;
+    cam.fx = 320.0;
+    cam.fy = 320.0;
+    cam.cx = 500.0;
+    cam.cy = 500.0;
+    cam.theta_max = 1.65;
+    std::vector<uint8_t> small_mask(16 * 16, 255);
+    Eigen::Vector3f rgb;
+    float w = 0.0f;
+    EXPECT_TRUE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 3.0), small_mask.data(), 16, 16, rgb, w));
+    EXPECT_NEAR(rgb.x(), 180.0f / 255.0f, 1e-3f);
+}
+
+TEST(LidarSessionEndToEndTest, CpuOnlyStationarySessionFinishesCleanlyAndNeverWritesIntoCaptureDir) {
+    ScopedTempDir tmp("e2e_cpu");
+    const auto cap_dir = tmp.path / "synth_capture";
+    const auto mcap_path = cap_dir / "data" / "data_raw.mcap";
+    const auto cal_path = cap_dir / "info" / "calibration.json";
+
+    const std::string cal_json = makeCalibrationJson(
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    writeBytes(cal_path, std::vector<uint8_t>(cal_json.begin(), cal_json.end()));
+
+    const auto room = makeSyntheticRoomCloud();
+    std::vector<LivoxPoint> room_livox;
+    room_livox.reserve(room.size());
+    for (size_t i = 0; i < room.size(); ++i) {
+        LivoxPoint lp;
+        lp.offset_time_ns = static_cast<uint32_t>((i * 90'000'000ULL) / room.size());
+        lp.x = static_cast<float>(room[i].x());
+        lp.y = static_cast<float>(room[i].y());
+        lp.z = static_cast<float>(room[i].z());
+        lp.reflectivity = 128;
+        lp.tag = 0;
+        lp.line = 0;
+        room_livox.push_back(lp);
+    }
+
+    // Generate 2.0 seconds of 200 Hz stationary IMU + 10 Hz LiDAR scans (no cameras -> pure CPU!).
+    SyntheticMcapBuilder b;
+    b.schemas = {{1, "sensor_msgs/Imu", "ros1msg", ""}, {2, "livox_msgs/CustomMsg", "ros1msg", ""}};
+    b.channels = {{2, 1, "/livox/imu", "ros1"}, {3, 2, "/livox/lidar", "ros1"}};
+    SyntheticChunkSpec chunk;
+    const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+    for (int i = 0; i < 400; ++i) {
+        const uint64_t ti = t0 + uint64_t(i) * 5'000'000ULL;
+        chunk.messages.push_back({2, uint32_t(i), ti, ti, serializeRos1Imu(ti, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0})});
+        if (i >= 100 && i % 20 == 0) {
+            chunk.messages.push_back({3, uint32_t(i / 20), ti, ti, serializeLivoxCustomMsg(ti, ti, room_livox)});
+        }
+    }
+    b.chunks = {std::move(chunk)};
+    writeBytes(mcap_path, b.build());
+
+    // Record initial directory entries under capture root.
+    size_t initial_entries = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(cap_dir)) {
+        (void)entry;
+        ++initial_entries;
+    }
+
+    Options opts;
+    opts.video = cap_dir;
+    const auto meta = readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto);
+    Snapshot state;
+    std::stop_source ss;
+    std::filesystem::path owned_temp;
+    runLidarInertialSession(
+        opts, meta, state, ss.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {}, &owned_temp);
+
+    EXPECT_EQ(state.state, "Finished");
+    EXPECT_TRUE(state.error.empty());
+    EXPECT_GE(state.tracked_frames, 10u);
+    EXPECT_GT(state.depth_point_count, 100u);
+    EXPECT_TRUE(owned_temp.empty());
+
+    // Assert zero files were written inside the capture directory.
+    size_t final_entries = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(cap_dir)) {
+        (void)entry;
+        ++final_entries;
+    }
+    EXPECT_EQ(final_entries, initial_entries);
+
+    // Mid-run cancellation must report Stopped (never Finished).
+    Snapshot cancel_state;
+    std::stop_source cancel_ss;
+    runLidarInertialSession(
+        opts, meta, cancel_state, cancel_ss.get_token(), std::chrono::steady_clock::now(),
+        [&](Snapshot& s) {
+            if (s.frames >= 3)
+                cancel_ss.request_stop();
+        },
+        [](std::stop_token) {});
+    EXPECT_EQ(cancel_state.state, "Stopped");
+}
+
+TEST(VisualLidarBaTest, RecoversExtrinsicPerturbationAndReducesReprojectionError) {
+    // Two fisheye cameras with known factory extrinsics; inject a small 3mm / 0.25deg perturbation
+    // into observations (representing true camera offset) and verify anchored BA recovers it.
+    std::vector<TersusCameraCalibration> cams(2);
+    for (size_t l = 0; l < 2; ++l) {
+        cams[l].name = l == 0 ? "left" : "right";
+        cams[l].width = 1600;
+        cams[l].height = 1600;
+        cams[l].fx = 480.0;
+        cams[l].fy = 480.0;
+        cams[l].cx = 800.0;
+        cams[l].cy = 800.0;
+        cams[l].k = {0.05, -0.01, 0.0, 0.0};
+        cams[l].theta_max = 1.65;
+        cams[l].R_cam_imu = engine::expSO3(Eigen::Vector3d(0.0, l == 0 ? -0.4 : 0.4, 0.0));
+        cams[l].t_cam_imu = Eigen::Vector3d(l == 0 ? -0.05 : 0.05, 0.0, 0.0);
+    }
+
+    auto true_cams = cams;
+    true_cams[0].R_cam_imu = engine::orthonormalizeSO3(engine::expSO3(Eigen::Vector3d(0.004, -0.003, 0.002)) * cams[0].R_cam_imu);
+    true_cams[0].t_cam_imu += Eigen::Vector3d(0.003, -0.002, 0.001);
+
+    std::vector<CapturedRigPair> pairs(8);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        pairs[k].pair_index = k;
+        pairs[k].R_WI_lidar = engine::expSO3(Eigen::Vector3d(0.0, 0.0, 0.03 * double(k)));
+        pairs[k].p_WI_lidar = Eigen::Vector3d(0.0, 0.0, 0.4 * double(k));
+        pairs[k].R_WI = pairs[k].R_WI_lidar;
+        pairs[k].p_WI = pairs[k].p_WI_lidar;
+    }
+
+    std::vector<VisualTrack> tracks;
+    for (int ix = -3; ix <= 3; ++ix) {
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int iz = 2; iz <= 6; ++iz) {
+                const Eigen::Vector3d X_true(double(ix) * 0.9, double(iy) * 0.8, double(iz) * 1.1);
+                VisualTrack tr;
+                tr.X = X_true + Eigen::Vector3d(0.02, -0.02, 0.02);
+                for (size_t k = 0; k < pairs.size(); ++k) {
+                    for (size_t l = 0; l < 2; ++l) {
+                        const Eigen::Vector3d p_C =
+                            true_cams[l].R_cam_imu * (pairs[k].R_WI.transpose() * (X_true - pairs[k].p_WI)) +
+                            true_cams[l].t_cam_imu;
+                        double u = 0.0, v = 0.0;
+                        if (projectFisheyeWithJacobian(true_cams[l], p_C, u, v, nullptr))
+                            tr.obs.push_back({k, l, Eigen::Vector2d(u, v)});
+                    }
+                }
+                if (tr.obs.size() >= 4)
+                    tracks.push_back(std::move(tr));
+            }
+        }
+    }
+    ASSERT_GT(tracks.size(), 40u);
+
+    const auto stats = optimizeVisualLidarBa(pairs, cams, tracks);
+    EXPECT_GT(stats.reproj_before_median_px, 0.5);
+    EXPECT_LT(stats.reproj_after_median_px, 0.15);
+    EXPECT_LT(stats.reproj_after_median_px, stats.reproj_before_median_px * 0.25);
+    const double rot_err_after =
+        engine::logSO3(stats.refined_R_cam_imu[0] * true_cams[0].R_cam_imu.transpose()).norm();
+    EXPECT_LT(rot_err_after, 0.0035);
+    const Eigen::Matrix3d R10_est = stats.refined_R_cam_imu[1] * stats.refined_R_cam_imu[0].transpose();
+    const Eigen::Matrix3d R10_true = true_cams[1].R_cam_imu * true_cams[0].R_cam_imu.transpose();
+    EXPECT_LT(engine::logSO3(R10_est * R10_true.transpose()).norm(), 0.0015);
+}

@@ -5,6 +5,7 @@
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth.hpp"
+#include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
@@ -192,10 +193,19 @@ namespace lfs::slam {
         uint64_t last_completed_depth_map_version = 0;
         uint64_t consumed_surface_revision = 0, consumed_surface_ns = 0;
         std::string depth_failure;
+        std::filesystem::path owned_temp_staging_dir;
         std::function<void()> on_update;
         Options last_options;
         Clock::time_point last_preview{};
         static constexpr double preview_publish_interval = 0.05;
+
+        void cleanupOwnedTempStagingDir() noexcept {
+            if (owned_temp_staging_dir.empty())
+                return;
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(owned_temp_staging_dir, ec);
+            owned_temp_staging_dir.clear();
+        }
 
         // Publish copies the snapshot under mutex. The decoder used to take
         // that same mutex on every pair just to observe paused=false. Seq_cst
@@ -1212,14 +1222,31 @@ namespace lfs::slam {
             state.state = "Opening";
             state.message = "Opening video and camera metadata";
             publish(state);
+            auto finish_run = [&]() {
+                releaseSiftMatcherGpuCache();
+                releaseLearnedDepthRefineGpuCache();
+                state.running = false;
+                {
+                    std::lock_guard lock(mutex);
+                    paused = false;
+                }
+                publish(state);
+            };
             try {
+                cleanupOwnedTempStagingDir();
                 const auto metadata = readRecordingMetadata(options.video, options.camera_vendor, stop);
+                if (metadata.report.value("input_kind", std::string{}) == "lidar_rig_mcap") {
+                    runLidarInertialSession(
+                        options, metadata, state, stop, started,
+                        [this](Snapshot& s) { publish(s); },
+                        [this](std::stop_token st) { waitWhilePaused(st); },
+                        &owned_temp_staging_dir);
+                    finish_run();
+                    return;
+                }
                 if (metadata.report.at("video_tracks").size() == 2) {
                     runRig(options, metadata, state, stop, started);
-                    releaseSiftMatcherGpuCache();
-                    releaseLearnedDepthRefineGpuCache();
-                    state.running = false;
-                    publish(state);
+                    finish_run();
                     return;
                 }
                 options.resolveDepthDefaults();
@@ -1495,14 +1522,7 @@ namespace lfs::slam {
                     state.message = "Tracking could not continue";
                 }
             }
-            releaseSiftMatcherGpuCache();
-            releaseLearnedDepthRefineGpuCache();
-            state.running = false;
-            {
-                std::lock_guard lock(mutex);
-                paused = false;
-            }
-            publish(state);
+            finish_run();
         }
     };
 
@@ -1538,7 +1558,11 @@ namespace lfs::slam {
         throw std::invalid_argument("Invalid surface consolidation mode");
     }
     Session::Session() : impl_(std::make_unique<Impl>()) {}
-    Session::~Session() { stop(); }
+    Session::~Session() {
+        stop();
+        if (impl_)
+            impl_->cleanupOwnedTempStagingDir();
+    }
     void Session::start(const Options& requested) {
         const bool explicit_learned = requested.depth_method == DepthMethod::Learned;
         Options options = requested;

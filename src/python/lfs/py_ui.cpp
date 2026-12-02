@@ -3771,6 +3771,14 @@ namespace lfs::python {
             "Open a file dialog to select a video file. Returns empty string if cancelled.");
 
         m.def(
+            "open_slam_capture_file_dialog",
+            []() -> std::string {
+                auto result = lfs::vis::gui::OpenSlamCaptureFileDialog();
+                return result.empty() ? "" : lfs::core::path_to_utf8(result);
+            },
+            "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
+
+        m.def(
             "open_url",
             [](const std::string& url) {
 #ifdef _WIN32

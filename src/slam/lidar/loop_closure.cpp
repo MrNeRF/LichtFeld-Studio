@@ -1,0 +1,327 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "lidar/loop_closure.hpp"
+
+#include <Eigen/Dense>
+#include <Eigen/Eigenvalues>
+#include <Eigen/Geometry>
+#include <Eigen/Sparse>
+#include <Eigen/SparseCholesky>
+
+#include <algorithm>
+#include <cmath>
+
+namespace lfs::slam::lidar {
+
+    IcpResult runPointToPlaneIcp(
+        const VoxelSurfelMap& target_map,
+        const std::vector<Eigen::Vector3d>& src_pts,
+        const Eigen::Matrix3d& init_R,
+        const Eigen::Vector3d& init_t) {
+        IcpResult out;
+        out.R_target_from_src = engine::orthonormalizeSO3(init_R);
+        out.t_target_from_src = init_t;
+        if (src_pts.size() < 200 || target_map.voxelCount() < 80)
+            return out;
+
+        constexpr std::array<double, 2> kStages = {1.20, 0.50};
+        Eigen::Matrix<double, 6, 6> last_H = Eigen::Matrix<double, 6, 6>::Zero();
+        std::vector<double> abs_res;
+        abs_res.reserve(src_pts.size());
+
+        for (const double max_dist : kStages) {
+            const double max_dist_sq = max_dist * max_dist;
+            const double huber = 0.25 * max_dist;
+            for (int iter = 0; iter < 10; ++iter) {
+                Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+                size_t cnt = 0;
+
+                for (const auto& pb : src_pts) {
+                    const Eigen::Vector3d pw = out.R_target_from_src * pb + out.t_target_from_src;
+                    Eigen::Vector3d c, n;
+                    if (!target_map.findNearestPlane(pw, max_dist_sq, c, n))
+                        continue;
+                    const double r = n.dot(pw - c);
+                    const double ar = std::abs(r);
+                    if (ar > max_dist)
+                        continue;
+                    const double w = ar <= huber ? 1.0 : (huber / ar);
+                    Eigen::Matrix<double, 1, 6> J;
+                    J.head<3>() = -n.transpose() * out.R_target_from_src * engine::skew(pb);
+                    J.tail<3>() = n.transpose();
+                    H.noalias() += w * (J.transpose() * J);
+                    g.noalias() += w * (J.transpose() * r);
+                    ++cnt;
+                }
+                if (cnt < 250)
+                    return out;
+                last_H = H;
+                H.diagonal().array() += 1e-3;
+                const Eigen::Matrix<double, 6, 1> dx = -H.ldlt().solve(g);
+                if (!dx.allFinite())
+                    return out;
+                out.R_target_from_src = engine::orthonormalizeSO3(out.R_target_from_src * engine::expSO3(dx.head<3>()));
+                out.t_target_from_src += dx.tail<3>();
+                if (dx.norm() < 1e-4)
+                    break;
+            }
+        }
+
+        // Strict verification pass (0.20 m tight plane residual).
+        abs_res.clear();
+        size_t tight_inliers = 0;
+        for (const auto& pb : src_pts) {
+            const Eigen::Vector3d pw = out.R_target_from_src * pb + out.t_target_from_src;
+            Eigen::Vector3d c, n;
+            if (!target_map.findNearestPlane(pw, 0.45 * 0.45, c, n))
+                continue;
+            const double ar = std::abs(n.dot(pw - c));
+            if (ar < 0.20) {
+                abs_res.push_back(ar);
+                ++tight_inliers;
+            }
+        }
+        if (abs_res.size() < 350)
+            return out;
+        std::nth_element(abs_res.begin(), abs_res.begin() + ptrdiff_t(abs_res.size() / 2), abs_res.end());
+        out.median_res = abs_res[abs_res.size() / 2];
+        out.inliers = tight_inliers;
+        out.inlier_ratio = double(tight_inliers) / double(src_pts.size());
+
+        const double rot_corr = engine::logSO3(init_R.transpose() * out.R_target_from_src).norm();
+        const double trans_corr = (out.t_target_from_src - init_t).norm();
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(last_H.bottomRightCorner<3, 3>());
+        const double min_t_eig = eig_t.info() == Eigen::Success ? eig_t.eigenvalues()(0) : 0.0;
+
+        out.accepted = (out.inliers >= 400 &&
+                        out.inlier_ratio >= 0.32 &&
+                        out.median_res <= 0.055 &&
+                        trans_corr < 3.5 &&
+                        rot_corr < 0.28 &&
+                        min_t_eig > 25.0);
+        return out;
+    }
+
+    std::optional<PoseGraphEdge> tryLoopClosure(
+        const std::vector<LidarKeyframe>& lidar_kfs,
+        const size_t cur_id,
+        const size_t min_kf_gap,
+        const double max_xy_radius_m,
+        IcpResult* icp_out,
+        bool* had_candidate_out) {
+        if (had_candidate_out)
+            *had_candidate_out = false;
+        if (cur_id < min_kf_gap || cur_id >= lidar_kfs.size())
+            return std::nullopt;
+
+        size_t best_j = SIZE_MAX;
+        double best_d2 = max_xy_radius_m * max_xy_radius_m;
+        for (size_t j = 0; j + min_kf_gap <= cur_id; ++j) {
+            const Eigen::Vector3d d = lidar_kfs[cur_id].p_WI - lidar_kfs[j].p_WI;
+            if (std::abs(d.z()) > 5.0)
+                continue;
+            const double d2 = d.x() * d.x() + d.y() * d.y();
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_j = j;
+            }
+        }
+        if (best_j == SIZE_MAX)
+            return std::nullopt;
+        if (had_candidate_out)
+            *had_candidate_out = true;
+
+        // Build local target submap in keyframe best_j's local IMU frame.
+        VoxelSurfelMap submap(0.25, 20, 0.08, 120'000);
+        const Eigen::Matrix3d Rj_T = lidar_kfs[best_j].R_WI.transpose();
+        const Eigen::Vector3d& pj = lidar_kfs[best_j].p_WI;
+        const size_t j0 = best_j > 5 ? best_j - 5 : 0;
+        const size_t j1 = std::min(lidar_kfs.size() - 1, best_j + 5);
+        for (size_t k = j0; k <= j1; ++k) {
+            const Eigen::Matrix3d R_jk = Rj_T * lidar_kfs[k].R_WI;
+            const Eigen::Vector3d t_jk = Rj_T * (lidar_kfs[k].p_WI - pj);
+            std::vector<Eigen::Vector3d> pts_j;
+            pts_j.reserve(lidar_kfs[k].scan_imu_icp.size());
+            for (const auto& pt : lidar_kfs[k].scan_imu_icp)
+                pts_j.push_back(R_jk * pt + t_jk);
+            submap.insert(pts_j);
+        }
+        submap.finalizePlanes();
+
+        const Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
+        const Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
+        const auto icp = runPointToPlaneIcp(submap, lidar_kfs[cur_id].scan_imu_icp, init_R, init_t);
+        if (icp_out)
+            *icp_out = icp;
+        if (!icp.accepted)
+            return std::nullopt;
+
+        PoseGraphEdge le;
+        le.from = best_j;
+        le.to = cur_id;
+        le.R_from_to = icp.R_target_from_src;
+        le.t_from_to = icp.t_target_from_src;
+        le.info_r = 1.0 / (0.006 * 0.006);
+        le.info_t = 1.0 / (0.020 * 0.020);
+        le.is_loop = true;
+        return le;
+    }
+
+    void optimizePoseGraph(
+        std::vector<Eigen::Matrix3d>& R_list,
+        std::vector<Eigen::Vector3d>& p_list,
+        const std::vector<PoseGraphEdge>& edges,
+        const std::vector<Eigen::Vector3d>& gravity_body_down) {
+        const size_t N = R_list.size();
+        if (N < 3 || edges.empty())
+            return;
+        const int dim = int(6 * N);
+
+        for (int iter = 0; iter < 15; ++iter) {
+            std::vector<Eigen::Triplet<double>> triplets;
+            triplets.reserve(edges.size() * 144 + N * 36);
+            Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
+
+            auto addBlock = [&](const int bi, const int bj, const Eigen::Matrix<double, 6, 6>& M) {
+                for (int r = 0; r < 6; ++r)
+                    for (int c = 0; c < 6; ++c)
+                        if (M(r, c) != 0.0)
+                            triplets.emplace_back(bi + r, bj + c, M(r, c));
+            };
+
+            // Anchor keyframe 0 tightly.
+            for (int k = 0; k < 6; ++k)
+                triplets.emplace_back(k, k, 1e9);
+
+            // Gravity tilt anchor preserving Z-up leveling across loops.
+            for (size_t i = 1; i < N; ++i) {
+                const Eigen::Vector3d z_w = R_list[i] * gravity_body_down[i];
+                const Eigen::Vector3d err = z_w - Eigen::Vector3d(0.0, 0.0, -1.0);
+                const Eigen::Matrix3d J_r = -R_list[i] * engine::skew(gravity_body_down[i]);
+                constexpr double kWGrav = 1.0 / (0.02 * 0.02);
+                const Eigen::Matrix3d H_rr = kWGrav * (J_r.transpose() * J_r);
+                const Eigen::Vector3d g_r = kWGrav * (J_r.transpose() * err);
+                const int bi = int(6 * i);
+                for (int r = 0; r < 3; ++r) {
+                    b(bi + r) += g_r(r);
+                    for (int c = 0; c < 3; ++c)
+                        if (H_rr(r, c) != 0.0)
+                            triplets.emplace_back(bi + r, bi + c, H_rr(r, c));
+                }
+            }
+
+            for (const auto& e : edges) {
+                const Eigen::Matrix3d& Ri = R_list[e.from];
+                const Eigen::Vector3d& pi = p_list[e.from];
+                const Eigen::Matrix3d& Rj = R_list[e.to];
+                const Eigen::Vector3d& pj = p_list[e.to];
+
+                const Eigen::Matrix3d RiT = Ri.transpose();
+                const Eigen::Matrix3d dR = e.R_from_to.transpose() * RiT * Rj;
+                const Eigen::Vector3d er = engine::logSO3(dR);
+                const Eigen::Vector3d dp_local = RiT * (pj - pi);
+                const Eigen::Vector3d et = dp_local - e.t_from_to;
+
+                Eigen::Matrix<double, 6, 1> err;
+                err.head<3>() = er;
+                err.tail<3>() = et;
+
+                double robust_w = 1.0;
+                if (e.is_loop) {
+                    const double n2 = e.info_r * er.squaredNorm() + e.info_t * et.squaredNorm();
+                    constexpr double kCauchy = 25.0;
+                    robust_w = kCauchy / (kCauchy + n2);
+                }
+
+                Eigen::Matrix<double, 6, 6> Ji = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 6> Jj = Eigen::Matrix<double, 6, 6>::Zero();
+                Ji.block<3, 3>(0, 0) = -Rj.transpose() * Ri;
+                Ji.block<3, 3>(3, 0) = engine::skew(dp_local);
+                Ji.block<3, 3>(3, 3) = -RiT;
+                Jj.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
+                Jj.block<3, 3>(3, 3) = RiT;
+
+                Eigen::Matrix<double, 6, 6> W = Eigen::Matrix<double, 6, 6>::Zero();
+                W.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * (e.info_r * robust_w);
+                W.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (e.info_t * robust_w);
+
+                const Eigen::Matrix<double, 6, 6> Hii = Ji.transpose() * W * Ji;
+                const Eigen::Matrix<double, 6, 6> Hij = Ji.transpose() * W * Jj;
+                const Eigen::Matrix<double, 6, 6> Hjj = Jj.transpose() * W * Jj;
+                const Eigen::Matrix<double, 6, 1> gi = Ji.transpose() * W * err;
+                const Eigen::Matrix<double, 6, 1> gj = Jj.transpose() * W * err;
+
+                const int bi = int(6 * e.from);
+                const int bj = int(6 * e.to);
+                addBlock(bi, bi, Hii);
+                addBlock(bi, bj, Hij);
+                addBlock(bj, bi, Hij.transpose());
+                addBlock(bj, bj, Hjj);
+                b.segment<6>(bi) += gi;
+                b.segment<6>(bj) += gj;
+            }
+
+            Eigen::SparseMatrix<double> H(dim, dim);
+            H.setFromTriplets(triplets.begin(), triplets.end());
+            for (int k = 0; k < dim; ++k)
+                H.coeffRef(k, k) += 1e-4;
+
+            Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+            solver.compute(H);
+            if (solver.info() != Eigen::Success)
+                break;
+            const Eigen::VectorXd dx = solver.solve(-b);
+            if (solver.info() != Eigen::Success || !dx.allFinite())
+                break;
+
+            double max_step = 0.0;
+            for (size_t i = 0; i < N; ++i) {
+                const Eigen::Vector3d dth = dx.segment<3>(int(6 * i));
+                const Eigen::Vector3d dp = dx.segment<3>(int(6 * i + 3));
+                R_list[i] = engine::orthonormalizeSO3(R_list[i] * engine::expSO3(dth));
+                p_list[i] += dp;
+                max_step = std::max(max_step, std::max(dth.norm(), dp.norm()));
+            }
+            if (max_step < 1e-5)
+                break;
+        }
+    }
+
+    void warpPoseWithKeyframeCorrections(
+        const std::vector<LidarKeyframe>& lidar_kfs,
+        const std::vector<Eigen::Matrix3d>& R_orig,
+        const std::vector<Eigen::Vector3d>& p_orig,
+        const std::vector<Eigen::Matrix3d>& R_opt,
+        const std::vector<Eigen::Vector3d>& p_opt,
+        const uint64_t t_ns,
+        Eigen::Matrix3d& R_io,
+        Eigen::Vector3d& p_io) {
+        if (lidar_kfs.empty())
+            return;
+        const auto it = std::lower_bound(lidar_kfs.begin(), lidar_kfs.end(), t_ns,
+                                         [](const LidarKeyframe& k, uint64_t t) { return k.t_ns < t; });
+        size_t i0 = 0, i1 = 0;
+        double alpha = 0.0;
+        if (it == lidar_kfs.begin()) {
+            i0 = i1 = 0;
+        } else if (it == lidar_kfs.end()) {
+            i0 = i1 = lidar_kfs.size() - 1;
+        } else {
+            i1 = size_t(it - lidar_kfs.begin());
+            i0 = i1 - 1;
+            const double den = double(lidar_kfs[i1].t_ns - lidar_kfs[i0].t_ns);
+            alpha = den > 0.0 ? std::clamp(double(t_ns - lidar_kfs[i0].t_ns) / den, 0.0, 1.0) : 0.0;
+        }
+        const Eigen::Matrix3d dR0 = R_opt[i0] * R_orig[i0].transpose();
+        const Eigen::Vector3d dt0 = p_opt[i0] - dR0 * p_orig[i0];
+        const Eigen::Matrix3d dR1 = R_opt[i1] * R_orig[i1].transpose();
+        const Eigen::Vector3d dt1 = p_opt[i1] - dR1 * p_orig[i1];
+
+        const Eigen::Matrix3d dR = Eigen::Quaterniond(dR0).slerp(alpha, Eigen::Quaterniond(dR1)).toRotationMatrix();
+        const Eigen::Vector3d dt = (1.0 - alpha) * dt0 + alpha * dt1;
+        R_io = engine::orthonormalizeSO3(dR * R_io);
+        p_io = dR * p_io + dt;
+    }
+
+} // namespace lfs::slam::lidar

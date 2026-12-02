@@ -1,0 +1,576 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "mcap_reader.hpp"
+
+#include <core/logger.hpp>
+#include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
+#include <zstd.h>
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+
+namespace lfs::slam {
+    namespace {
+        constexpr std::array<uint8_t, 8> kMcapMagic = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+        constexpr uint8_t kOpFooter = 0x02;
+        constexpr uint8_t kOpSchema = 0x03;
+        constexpr uint8_t kOpChannel = 0x04;
+        constexpr uint8_t kOpMessage = 0x05;
+        constexpr uint8_t kOpChunk = 0x06;
+        constexpr uint8_t kOpChunkIndex = 0x08;
+        constexpr uint8_t kOpStatistics = 0x0B;
+
+        constexpr uint64_t kMaxSummaryBytes = 256ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kMaxChunkBytes = 256ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kMaxOverlapBufferBytes = 512ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kMaxTimebaseClockSkewNs = 50'000'000ULL;
+
+        [[nodiscard]] bool hasBytes(const size_t size, const size_t offset, const uint64_t count) noexcept {
+            return offset <= size && count <= static_cast<uint64_t>(size - offset);
+        }
+
+        template <typename T>
+        bool readLe(const uint8_t* data, const size_t size, size_t& offset, T& out) noexcept {
+            if (!hasBytes(size, offset, sizeof(T)))
+                return false;
+            std::memcpy(&out, data + offset, sizeof(T));
+            offset += sizeof(T);
+            return true;
+        }
+
+        bool readString(const uint8_t* data, const size_t size, size_t& offset, std::string& out) {
+            uint32_t len = 0;
+            if (!readLe(data, size, offset, len) || !hasBytes(size, offset, len))
+                return false;
+            out.assign(reinterpret_cast<const char*>(data + offset), len);
+            offset += len;
+            return true;
+        }
+
+        bool skipString(const uint8_t* data, const size_t size, size_t& offset) noexcept {
+            uint32_t len = 0;
+            if (!readLe(data, size, offset, len) || !hasBytes(size, offset, len))
+                return false;
+            offset += len;
+            return true;
+        }
+
+        bool skipMap(const uint8_t* data, const size_t size, size_t& offset) noexcept {
+            uint32_t byte_len = 0;
+            if (!readLe(data, size, offset, byte_len) || !hasBytes(size, offset, byte_len))
+                return false;
+            offset += byte_len;
+            return true;
+        }
+
+        struct DecodedChunk {
+            std::vector<uint8_t> storage;
+            const uint8_t* records_ptr = nullptr;
+            size_t records_size = 0;
+        };
+
+        struct IndexedMessage {
+            size_t chunk_slot = 0;
+            size_t data_offset = 0;
+            size_t data_size = 0;
+            uint16_t channel_id = 0;
+            uint32_t sequence = 0;
+            uint64_t log_time_ns = 0;
+            uint64_t publish_time_ns = 0;
+        };
+
+        DecodedChunk readAndDecodeChunk(std::ifstream& input, const uint64_t file_size, const McapChunkIndex& ci) {
+            if (ci.chunk_length < 9 ||
+                ci.chunk_start_offset > file_size ||
+                ci.chunk_length > file_size - ci.chunk_start_offset) {
+                throw std::runtime_error("MCAP chunk index points outside file bounds");
+            }
+            const uint64_t expected_body_len = ci.chunk_length - 9;
+            if (expected_body_len > kMaxChunkBytes)
+                throw std::runtime_error("MCAP chunk exceeds maximum permitted size");
+
+            input.seekg(static_cast<std::streamoff>(ci.chunk_start_offset), std::ios::beg);
+            std::array<uint8_t, 9> hdr{};
+            input.read(reinterpret_cast<char*>(hdr.data()), 9);
+            if (!input || input.gcount() != 9)
+                throw std::runtime_error("Short read while reading MCAP chunk header");
+
+            size_t hoff = 0;
+            uint8_t op = 0;
+            uint64_t rlen = 0;
+            readLe(hdr.data(), hdr.size(), hoff, op);
+            readLe(hdr.data(), hdr.size(), hoff, rlen);
+            if (op != kOpChunk)
+                throw std::runtime_error("Expected MCAP chunk record opcode at indexed offset");
+            if (rlen != expected_body_len || rlen > kMaxChunkBytes)
+                throw std::runtime_error("MCAP chunk record length does not match chunk index");
+
+            std::vector<uint8_t> raw_chunk(static_cast<size_t>(rlen));
+            if (rlen > 0) {
+                input.read(reinterpret_cast<char*>(raw_chunk.data()), static_cast<std::streamsize>(rlen));
+                if (!input || static_cast<uint64_t>(input.gcount()) != rlen)
+                    throw std::runtime_error("Short read while reading MCAP chunk body");
+            }
+
+            // Chunk body: start_time(8) + end_time(8) + uncompressed_size(8) + uncompressed_crc(4)
+            //             + compression(str) + records_len(8) + records
+            size_t coff = 0;
+            uint64_t st = 0, et = 0, uncomp_size = 0, recs_len = 0;
+            uint32_t uncomp_crc = 0;
+            std::string compression;
+            if (!readLe(raw_chunk.data(), raw_chunk.size(), coff, st) ||
+                !readLe(raw_chunk.data(), raw_chunk.size(), coff, et) ||
+                !readLe(raw_chunk.data(), raw_chunk.size(), coff, uncomp_size) ||
+                !readLe(raw_chunk.data(), raw_chunk.size(), coff, uncomp_crc) ||
+                !readString(raw_chunk.data(), raw_chunk.size(), coff, compression) ||
+                !readLe(raw_chunk.data(), raw_chunk.size(), coff, recs_len) ||
+                !hasBytes(raw_chunk.size(), coff, recs_len)) {
+                throw std::runtime_error("Malformed MCAP chunk header fields");
+            }
+            (void)st;
+            (void)et;
+            (void)uncomp_crc;
+
+            DecodedChunk out;
+            if (compression == "zstd") {
+                if (uncomp_size > kMaxChunkBytes)
+                    throw std::runtime_error("MCAP zstd chunk uncompressed_size exceeds safety cap");
+                if (ci.uncompressed_size > 0 && uncomp_size != ci.uncompressed_size)
+                    throw std::runtime_error("MCAP zstd chunk uncompressed_size disagrees with chunk index");
+                out.storage.resize(static_cast<size_t>(uncomp_size));
+                const size_t res = ZSTD_decompress(
+                    out.storage.data(), out.storage.size(),
+                    raw_chunk.data() + coff, static_cast<size_t>(recs_len));
+                if (ZSTD_isError(res)) {
+                    throw std::runtime_error(std::string("ZSTD decompression failed in MCAP chunk: ") +
+                                             ZSTD_getErrorName(res));
+                }
+                if (res != uncomp_size)
+                    throw std::runtime_error("MCAP zstd decompressed size does not match declared uncompressed_size");
+                out.records_ptr = out.storage.data();
+                out.records_size = out.storage.size();
+            } else if (compression.empty()) {
+                out.storage = std::move(raw_chunk);
+                out.records_ptr = out.storage.data() + coff;
+                out.records_size = static_cast<size_t>(recs_len);
+            } else {
+                throw std::runtime_error("Unsupported MCAP chunk compression: " + compression);
+            }
+            return out;
+        }
+
+        void collectWantedMessages(
+            const DecodedChunk& chunk,
+            const size_t chunk_slot,
+            const std::function<bool(uint16_t)>& channel_wanted,
+            std::vector<IndexedMessage>& out) {
+            const uint8_t* ptr = chunk.records_ptr;
+            const size_t size = chunk.records_size;
+            size_t p = 0;
+            while (hasBytes(size, p, 9)) {
+                uint8_t rop = 0;
+                uint64_t rlen2 = 0;
+                readLe(ptr, size, p, rop);
+                readLe(ptr, size, p, rlen2);
+                if (!hasBytes(size, p, rlen2))
+                    throw std::runtime_error("Corrupt record length inside MCAP chunk");
+                if (rop == kOpMessage && rlen2 >= 22) {
+                    size_t moff = p;
+                    IndexedMessage im;
+                    im.chunk_slot = chunk_slot;
+                    readLe(ptr, size, moff, im.channel_id);
+                    readLe(ptr, size, moff, im.sequence);
+                    readLe(ptr, size, moff, im.log_time_ns);
+                    readLe(ptr, size, moff, im.publish_time_ns);
+                    if (channel_wanted(im.channel_id)) {
+                        im.data_offset = moff;
+                        im.data_size = static_cast<size_t>(rlen2 - 22);
+                        out.push_back(im);
+                    }
+                }
+                p += static_cast<size_t>(rlen2);
+            }
+        }
+    } // namespace
+
+    std::optional<uint16_t> McapSummary::findChannelByTopic(const std::string& topic) const noexcept {
+        for (const auto& [id, ch] : channels) {
+            if (ch.topic == topic)
+                return id;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<uint16_t> McapSummary::findChannelBySchemaSuffix(const std::string& schema_suffix) const noexcept {
+        for (const auto& [id, ch] : channels) {
+            const auto sit = schemas.find(ch.schema_id);
+            if (sit == schemas.end())
+                continue;
+            const auto& name = sit->second.name;
+            if (name.size() >= schema_suffix.size() &&
+                name.compare(name.size() - schema_suffix.size(), schema_suffix.size(), schema_suffix) == 0) {
+                return id;
+            }
+        }
+        return std::nullopt;
+    }
+
+    uint64_t McapSummary::channelMessageCount(const uint16_t channel_id) const noexcept {
+        const auto it = channel_message_counts.find(channel_id);
+        return it != channel_message_counts.end() ? it->second : 0;
+    }
+
+    std::string McapSummary::channelSchemaName(const uint16_t channel_id) const {
+        const auto cit = channels.find(channel_id);
+        if (cit == channels.end())
+            return {};
+        const auto sit = schemas.find(cit->second.schema_id);
+        return sit != schemas.end() ? sit->second.name : std::string{};
+    }
+
+    bool isMcapFile(const std::filesystem::path& path) noexcept {
+        std::error_code ec;
+        if (!lfs::core::native_fs::is_regular_file(path, ec))
+            return false;
+        std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary);
+        if (!input)
+            return false;
+        std::array<uint8_t, 8> hdr{};
+        input.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        return input.gcount() == 8 && hdr == kMcapMagic;
+    }
+
+    McapSummary readMcapSummary(const std::filesystem::path& path) {
+        std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
+        if (!input)
+            throw std::runtime_error("Cannot open MCAP file: " + core::path_to_utf8(path));
+        const auto tell_size = input.tellg();
+        if (tell_size < 0)
+            throw std::runtime_error("Cannot determine MCAP file size: " + core::path_to_utf8(path));
+        const auto file_size = static_cast<uint64_t>(tell_size);
+        if (file_size < 8 + 29 + 8)
+            throw std::runtime_error("MCAP file is truncated: " + core::path_to_utf8(path));
+
+        std::array<uint8_t, 8> magic{};
+        input.seekg(0, std::ios::beg);
+        input.read(reinterpret_cast<char*>(magic.data()), 8);
+        if (!input || input.gcount() != 8 || magic != kMcapMagic)
+            throw std::runtime_error("Invalid MCAP header magic: " + core::path_to_utf8(path));
+
+        input.seekg(static_cast<std::streamoff>(file_size - 8), std::ios::beg);
+        input.read(reinterpret_cast<char*>(magic.data()), 8);
+        if (!input || input.gcount() != 8 || magic != kMcapMagic)
+            throw std::runtime_error("Invalid MCAP footer magic: " + core::path_to_utf8(path));
+
+        // Footer record: op(1) + len(8) + summary_start(8) + summary_offset_start(8) + summary_crc(4)
+        std::array<uint8_t, 29> footer{};
+        input.seekg(static_cast<std::streamoff>(file_size - 8 - 29), std::ios::beg);
+        input.read(reinterpret_cast<char*>(footer.data()), 29);
+        if (!input || input.gcount() != 29)
+            throw std::runtime_error("Failed to read MCAP footer");
+
+        size_t foff = 0;
+        uint8_t fop = 0;
+        uint64_t flen = 0;
+        uint64_t summary_start = 0;
+        uint64_t summary_offset_start = 0;
+        uint32_t summary_crc = 0;
+        if (!readLe(footer.data(), footer.size(), foff, fop) ||
+            !readLe(footer.data(), footer.size(), foff, flen) ||
+            fop != kOpFooter || flen != 20 ||
+            !readLe(footer.data(), footer.size(), foff, summary_start) ||
+            !readLe(footer.data(), footer.size(), foff, summary_offset_start) ||
+            !readLe(footer.data(), footer.size(), foff, summary_crc)) {
+            throw std::runtime_error("Malformed MCAP footer record");
+        }
+        (void)summary_crc;
+
+        if (summary_start == 0 || summary_start >= file_size - 37)
+            throw std::runtime_error("MCAP file has no summary section; re-index or recover the recording");
+        const uint64_t summary_end =
+            (summary_offset_start > summary_start && summary_offset_start <= file_size - 37)
+                ? summary_offset_start
+                : (file_size - 37);
+        const uint64_t summary_span = summary_end - summary_start;
+        if (summary_span > kMaxSummaryBytes)
+            throw std::runtime_error("MCAP summary section exceeds maximum permitted size");
+
+        std::vector<uint8_t> buf(static_cast<size_t>(summary_span));
+        input.seekg(static_cast<std::streamoff>(summary_start), std::ios::beg);
+        input.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (!input || static_cast<size_t>(input.gcount()) != buf.size())
+            throw std::runtime_error("Failed to read MCAP summary section");
+
+        McapSummary summary;
+        size_t pos = 0;
+        while (hasBytes(buf.size(), pos, 9)) {
+            uint8_t op = 0;
+            uint64_t rlen = 0;
+            readLe(buf.data(), buf.size(), pos, op);
+            readLe(buf.data(), buf.size(), pos, rlen);
+            if (!hasBytes(buf.size(), pos, rlen))
+                throw std::runtime_error("Corrupt record length in MCAP summary section");
+            const uint8_t* rec = buf.data() + pos;
+            const size_t rec_len = static_cast<size_t>(rlen);
+            pos += rec_len;
+
+            size_t roff = 0;
+            if (op == kOpSchema) {
+                McapSchema s;
+                if (readLe(rec, rec_len, roff, s.id) &&
+                    readString(rec, rec_len, roff, s.name) &&
+                    readString(rec, rec_len, roff, s.encoding) &&
+                    readString(rec, rec_len, roff, s.data)) {
+                    summary.schemas[s.id] = std::move(s);
+                }
+            } else if (op == kOpChannel) {
+                McapChannel ch;
+                if (readLe(rec, rec_len, roff, ch.id) &&
+                    readLe(rec, rec_len, roff, ch.schema_id) &&
+                    readString(rec, rec_len, roff, ch.topic) &&
+                    readString(rec, rec_len, roff, ch.message_encoding)) {
+                    summary.channels[ch.id] = std::move(ch);
+                }
+            } else if (op == kOpStatistics) {
+                uint16_t schema_cnt = 0;
+                uint32_t ch_cnt = 0, att_cnt = 0, meta_cnt = 0;
+                if (readLe(rec, rec_len, roff, summary.message_count) &&
+                    readLe(rec, rec_len, roff, schema_cnt) &&
+                    readLe(rec, rec_len, roff, ch_cnt) &&
+                    readLe(rec, rec_len, roff, att_cnt) &&
+                    readLe(rec, rec_len, roff, meta_cnt) &&
+                    readLe(rec, rec_len, roff, summary.chunk_count) &&
+                    readLe(rec, rec_len, roff, summary.start_time_ns) &&
+                    readLe(rec, rec_len, roff, summary.end_time_ns)) {
+                    uint32_t map_bytes = 0;
+                    if (readLe(rec, rec_len, roff, map_bytes) && hasBytes(rec_len, roff, map_bytes)) {
+                        const size_t map_end = roff + map_bytes;
+                        while (hasBytes(map_end, roff, 10)) {
+                            uint16_t cid = 0;
+                            uint64_t cnt = 0;
+                            readLe(rec, rec_len, roff, cid);
+                            readLe(rec, rec_len, roff, cnt);
+                            summary.channel_message_counts[cid] = cnt;
+                        }
+                    }
+                }
+            } else if (op == kOpChunkIndex) {
+                McapChunkIndex ci;
+                uint64_t msg_idx_len = 0;
+                if (readLe(rec, rec_len, roff, ci.start_time_ns) &&
+                    readLe(rec, rec_len, roff, ci.end_time_ns) &&
+                    readLe(rec, rec_len, roff, ci.chunk_start_offset) &&
+                    readLe(rec, rec_len, roff, ci.chunk_length) &&
+                    skipMap(rec, rec_len, roff) &&
+                    readLe(rec, rec_len, roff, msg_idx_len) &&
+                    readString(rec, rec_len, roff, ci.compression) &&
+                    readLe(rec, rec_len, roff, ci.compressed_size) &&
+                    readLe(rec, rec_len, roff, ci.uncompressed_size)) {
+                    summary.chunks.push_back(std::move(ci));
+                }
+            }
+        }
+
+        std::sort(summary.chunks.begin(), summary.chunks.end(), [](const auto& a, const auto& b) {
+            return a.start_time_ns != b.start_time_ns ? a.start_time_ns < b.start_time_ns
+                                                      : a.chunk_start_offset < b.chunk_start_offset;
+        });
+        return summary;
+    }
+
+    void streamMcapMessages(
+        const std::filesystem::path& path,
+        const McapSummary& summary,
+        const std::vector<uint16_t>& wanted_channels,
+        const std::function<bool(const McapMessageView&)>& callback,
+        const std::stop_token stop) {
+        if (summary.chunks.empty())
+            throw std::runtime_error("MCAP file has no chunk index; recover or re-index the recording");
+
+        std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
+        if (!input)
+            throw std::runtime_error("Cannot open MCAP file for streaming: " + core::path_to_utf8(path));
+        const auto tell_size = input.tellg();
+        if (tell_size < 0)
+            throw std::runtime_error("Cannot determine MCAP file size for streaming: " + core::path_to_utf8(path));
+        const auto file_size = static_cast<uint64_t>(tell_size);
+
+        auto channel_wanted = [&](const uint16_t cid) {
+            if (wanted_channels.empty())
+                return true;
+            return std::find(wanted_channels.begin(), wanted_channels.end(), cid) != wanted_channels.end();
+        };
+
+        // Group chunks whose [start_time_ns, end_time_ns] intervals overlap so messages across
+        // overlapping chunks (and unsorted intra-chunk messages) are emitted in strict log_time order.
+        size_t idx = 0;
+        while (idx < summary.chunks.size() && !stop.stop_requested()) {
+            size_t group_end = idx + 1;
+            uint64_t max_end_ns = summary.chunks[idx].end_time_ns;
+            uint64_t est_bytes = std::max(summary.chunks[idx].uncompressed_size, summary.chunks[idx].chunk_length);
+            while (group_end < summary.chunks.size() &&
+                   summary.chunks[group_end].start_time_ns <= max_end_ns) {
+                const uint64_t next_bytes =
+                    std::max(summary.chunks[group_end].uncompressed_size, summary.chunks[group_end].chunk_length);
+                if (est_bytes + next_bytes > kMaxOverlapBufferBytes)
+                    break;
+                est_bytes += next_bytes;
+                max_end_ns = std::max(max_end_ns, summary.chunks[group_end].end_time_ns);
+                ++group_end;
+            }
+
+            std::vector<DecodedChunk> group_chunks;
+            group_chunks.reserve(group_end - idx);
+            std::vector<IndexedMessage> msgs;
+            for (size_t k = idx; k < group_end; ++k) {
+                if (stop.stop_requested())
+                    return;
+                auto decoded = readAndDecodeChunk(input, file_size, summary.chunks[k]);
+                const size_t slot = group_chunks.size();
+                group_chunks.push_back(std::move(decoded));
+                collectWantedMessages(group_chunks[slot], slot, channel_wanted, msgs);
+            }
+
+            std::stable_sort(msgs.begin(), msgs.end(), [](const IndexedMessage& a, const IndexedMessage& b) {
+                return a.log_time_ns < b.log_time_ns;
+            });
+
+            for (const auto& m : msgs) {
+                if (stop.stop_requested())
+                    return;
+                McapMessageView view;
+                view.channel_id = m.channel_id;
+                view.sequence = m.sequence;
+                view.log_time_ns = m.log_time_ns;
+                view.publish_time_ns = m.publish_time_ns;
+                view.data = std::span<const uint8_t>(group_chunks[m.chunk_slot].records_ptr + m.data_offset, m.data_size);
+                if (!callback(view))
+                    return;
+            }
+            idx = group_end;
+        }
+    }
+
+    bool decodeRos1Imu(const std::span<const uint8_t> payload, Ros1ImuSample& out) noexcept {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t seq = 0, sec = 0, nsec = 0;
+        if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec))
+            return false;
+        (void)seq;
+        if (!skipString(p, n, off))
+            return false;
+        // Skip orientation (4*double = 32) + orientation_covariance (9*double = 72)
+        constexpr size_t kImuBodyBytes = 32 + 72 + 24 + 72 + 24;
+        if (!hasBytes(n, off, kImuBodyBytes))
+            return false;
+        off += 32 + 72;
+        for (int i = 0; i < 3; ++i)
+            readLe(p, n, off, out.gyro[i]);
+        off += 72; // angular_velocity_covariance
+        for (int i = 0; i < 3; ++i)
+            readLe(p, n, off, out.accel[i]);
+        out.timestamp_ns = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
+        return true;
+    }
+
+    bool decodeRos1LivoxCustomMsg(const std::span<const uint8_t> payload, LivoxLidarScan& out) {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t seq = 0, sec = 0, nsec = 0;
+        if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec))
+            return false;
+        (void)seq;
+        if (!skipString(p, n, off))
+            return false;
+        uint64_t timebase = 0;
+        uint32_t point_num = 0;
+        uint8_t lidar_id = 0;
+        if (!readLe(p, n, off, timebase) || !readLe(p, n, off, point_num) || !readLe(p, n, off, lidar_id))
+            return false;
+        (void)point_num;
+        (void)lidar_id;
+        if (!hasBytes(n, off, 3 + 4))
+            return false;
+        off += 3; // uint8[3] rsvd
+        uint32_t arr_len = 0;
+        readLe(p, n, off, arr_len);
+        constexpr size_t kPointStride = 19;
+        if (static_cast<size_t>(arr_len) > (n - off) / kPointStride)
+            return false;
+
+        out.header_timestamp_ns = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
+        out.timebase_fell_back_to_header = false;
+        if (timebase == 0) {
+            out.timebase_ns = out.header_timestamp_ns;
+            out.timebase_fell_back_to_header = true;
+        } else if (out.header_timestamp_ns > 0) {
+            const uint64_t skew = timebase > out.header_timestamp_ns
+                                      ? (timebase - out.header_timestamp_ns)
+                                      : (out.header_timestamp_ns - timebase);
+            if (skew > kMaxTimebaseClockSkewNs) {
+                out.timebase_ns = out.header_timestamp_ns;
+                out.timebase_fell_back_to_header = true;
+            } else {
+                out.timebase_ns = timebase;
+            }
+        } else {
+            out.timebase_ns = timebase;
+        }
+
+        out.points.resize(arr_len);
+        for (uint32_t i = 0; i < arr_len; ++i) {
+            const uint8_t* q = p + off + size_t(i) * kPointStride;
+            LivoxPoint pt;
+            std::memcpy(&pt.offset_time_ns, q + 0, 4);
+            std::memcpy(&pt.x, q + 4, 4);
+            std::memcpy(&pt.y, q + 8, 4);
+            std::memcpy(&pt.z, q + 12, 4);
+            pt.reflectivity = q[16];
+            pt.tag = q[17];
+            pt.line = q[18];
+            out.points[i] = pt;
+        }
+        return true;
+    }
+
+    bool decodeRos1CompressedImage(const std::span<const uint8_t> payload, const bool is_foxglove_schema,
+                                   Ros1CompressedImage& out) {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t sec = 0, nsec = 0;
+        if (is_foxglove_schema) {
+            // foxglove_msgs/CompressedImage: time timestamp, string frame_id, uint8[] data, string format
+            if (!readLe(p, n, off, sec) || !readLe(p, n, off, nsec) || !skipString(p, n, off))
+                return false;
+            uint32_t data_len = 0;
+            if (!readLe(p, n, off, data_len) || !hasBytes(n, off, data_len))
+                return false;
+            out.data.assign(p + off, p + off + data_len);
+            off += data_len;
+            if (!readString(p, n, off, out.format))
+                out.format = "jpeg";
+        } else {
+            // sensor_msgs/CompressedImage: Header(seq, sec, nsec, frame_id), string format, uint8[] data
+            uint32_t seq = 0;
+            if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec) ||
+                !skipString(p, n, off) || !readString(p, n, off, out.format))
+                return false;
+            (void)seq;
+            uint32_t data_len = 0;
+            if (!readLe(p, n, off, data_len) || !hasBytes(n, off, data_len))
+                return false;
+            out.data.assign(p + off, p + off + data_len);
+        }
+        out.timestamp_ns = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
+        return !out.data.empty();
+    }
+
+} // namespace lfs::slam

@@ -304,7 +304,10 @@ class SlamPanel(Panel):
             "can_start",
             lambda: not self._state.get("running", False) and not self._tracking_unavailable_reason(),
         )
-        model.bind_func("can_preview", lambda: bool(self._video) and not self._state.get("running", False))
+        model.bind_func(
+            "can_preview",
+            lambda: bool(self._video) and not self._state.get("running", False) and not self._is_mcap_capture(),
+        )
         model.bind_func(
             "can_reconstruct",
             lambda: (
@@ -430,6 +433,7 @@ class SlamPanel(Panel):
         model.bind("depth_tokens", lambda: self._depth_tokens, lambda value: setattr(self, "_depth_tokens", int(value)))
         for name, callback in {
             "choose_video": self._choose_video,
+            "choose_folder": self._choose_folder,
             "choose_calibration": self._choose_calibration,
             "automatic_calibration": self._automatic_calibration,
             "read_metadata": self._request_metadata,
@@ -924,8 +928,15 @@ class SlamPanel(Panel):
         self._tracking_budget_expanded = not self._tracking_budget_expanded
         self._dirty()
 
+    def _is_mcap_capture(self):
+        return (self._metadata or {}).get("input_kind") == "lidar_rig_mcap"
+
     def _start_preview(self, autoplay=True):
-        if not self._video or self._state.get("running"):
+        if not self._video or self._state.get("running") or self._is_mcap_capture():
+            return
+        if Path(self._video).suffix.lower() == ".mcap" or (
+            self._metadata is None and Path(self._video).is_dir()
+        ):
             return
         try:
             self._playback.close()
@@ -951,6 +962,7 @@ class SlamPanel(Panel):
             if (
                 self._calibration
                 or self._metadata.get("rig_calibration_path")
+                or self._metadata.get("rig_extrinsics_validated", False)
                 or self._metadata.get("self_calibration_supported", False)
             ):
                 return ""
@@ -1093,8 +1105,20 @@ class SlamPanel(Panel):
             return
         self._error = ""
         video_path = Path(self._video)
-        parent = video_path.parent if os.access(video_path.parent, os.W_OK) else Path(tempfile.gettempdir())
-        dataset_dir = parent / f"{video_path.stem}_slam_dataset"
+        if video_path.suffix.lower() == ".mcap":
+            capture_root = video_path.parent.parent if video_path.parent.name == "data" else video_path.parent
+            target_parent = capture_root.parent
+            dataset_name = f"{capture_root.name}_slam_dataset"
+        else:
+            target_parent = video_path.parent
+            dataset_name = f"{video_path.stem}_slam_dataset"
+        candidate_dir = target_parent / dataset_name
+        try:
+            candidate_dir.mkdir(parents=True, exist_ok=True)
+            dataset_dir = candidate_dir
+        except OSError:
+            dataset_dir = Path(tempfile.gettempdir()) / dataset_name
+            dataset_dir.mkdir(parents=True, exist_ok=True)
         self._export_dataset_dir = dataset_dir
         if self._export_executor is None:
             self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-export")
@@ -1141,7 +1165,18 @@ class SlamPanel(Panel):
         self._dirty()
 
     def _choose_video(self):
-        path = lf.ui.open_video_file_dialog()
+        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
+        path = picker()
+        if path:
+            self._video = path
+            self._calibration = ""
+            self._error = ""
+            self._request_metadata()
+            self._start_preview(autoplay=False)
+            self._dirty()
+
+    def _choose_folder(self):
+        path = lf.ui.open_folder_dialog()
         if path:
             self._video = path
             self._calibration = ""

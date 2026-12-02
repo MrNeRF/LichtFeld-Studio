@@ -4,6 +4,7 @@
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
 #include "recording_calibration.hpp"
+#include "tersus_mvp_s1.hpp"
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -66,6 +67,8 @@ namespace lfs::slam {
                                             const CameraVendor vendor, const std::stop_token stop) {
         using nlohmann::json;
         cameraVendorName(vendor); // Validate before any media reads.
+        if (isTersusMvpS1Capture(video))
+            return readTersusMvpS1Metadata(video, vendor, stop);
         std::error_code dir_ec;
         if (lfs::core::native_fs::is_directory(video, dir_ec)) {
             if (stop.stop_requested())

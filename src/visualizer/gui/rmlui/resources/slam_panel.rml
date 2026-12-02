@@ -8,6 +8,7 @@
     <div class="slam-controls">
       <div class="slam-row">
         <button class="btn" data-event-click="choose_video" data-attrif-disabled="running">@tr:slam.choose_video</button>
+        <button class="btn" data-event-click="choose_folder" data-attrif-disabled="running">@tr:runtime.folder_label</button>
         <span class="slam-path text-default" data-attr-title="video_name">{{video_name}}</span>
         <span class="slam-spacer"></span>
         <button class="btn btn--secondary" data-event-click="toggle_visuals">{{visuals_toggle_label}}</button>
