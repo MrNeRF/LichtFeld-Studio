@@ -367,6 +367,19 @@ class NewProjectPanel(_ImportDialogPanel):
         suffix = Path(path).suffix.lower()
         return suffix in {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad"} or suffix.startswith(".usd")
 
+    @staticmethod
+    def _resolve_slam_capture_path(path: str) -> str:
+        slam = getattr(lf, "slam", None)
+        resolver = getattr(slam, "resolve_capture_path", None) if slam is not None else None
+        if callable(resolver):
+            return str(resolver(path) or "")
+        candidate = Path(path)
+        if candidate.is_file() and candidate.suffix.lower() in {
+            ".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv", ".mcap"
+        }:
+            return str(candidate)
+        return ""
+
     def _set_source_path(self, value, derive_name=False):
         previous = self._source_path
         self._apply_source_path(value)
@@ -439,6 +452,8 @@ class NewProjectPanel(_ImportDialogPanel):
                                   _directory_has_colmap_file(str(info.sparse_path)))
                 elif path and Path(path).is_file() and self._is_splat_path(path):
                     kind = "splat"
+                elif path and self._resolve_slam_capture_path(path):
+                    kind = "slam"
             except Exception:
                 kind = "invalid"
             base = name.strip() or "untitled"
@@ -582,7 +597,7 @@ class NewProjectPanel(_ImportDialogPanel):
     def _can_create(self) -> bool:
         return (
             self._name_is_valid()
-            and self._source_kind in {"blank", "dataset", "splat"}
+            and self._source_kind in {"blank", "dataset", "splat", "slam"}
             and not self._images_missing()
         )
 
@@ -788,7 +803,8 @@ class NewProjectPanel(_ImportDialogPanel):
             self._start_source_probe()
 
     def _on_browse_file(self, _handle=None, _ev=None, _args=None):
-        path = lf.ui.open_ply_file_dialog("")
+        picker = getattr(lf.ui, "open_new_project_file_dialog", lf.ui.open_ply_file_dialog)
+        path = picker("")
         if path:
             self._set_source_path(path)
             self._source_probe_due = 0.0
@@ -817,7 +833,7 @@ class NewProjectPanel(_ImportDialogPanel):
         def _commit(stop_training: bool, overwrite: bool) -> None:
             if (
                 not self._name_is_valid()
-                or self._source_kind not in {"blank", "dataset", "splat"}
+                or self._source_kind not in {"blank", "dataset", "splat", "slam"}
                 or self._target_path() != target
             ):
                 self._dirty_model()
@@ -877,6 +893,11 @@ class NewProjectPanel(_ImportDialogPanel):
                     lf.project_embed_dataset()
             elif source_kind == "splat":
                 lf.load_file(path=source_path, is_dataset=False, discard_changes=True)
+            elif source_kind == "slam":
+                from .slam_panel import open_video
+
+                resolved = self._resolve_slam_capture_path(source_path) or source_path
+                open_video(resolved)
 
         def _after_consent(overwrite: bool) -> None:
             confirm_discard_work_then(

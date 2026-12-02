@@ -7,6 +7,7 @@
 #include "python/python_runtime.hpp"
 #include <cmath>
 #include <core/path_utils.hpp>
+#include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
 #include <nanobind/stl/string.h>
@@ -83,6 +84,15 @@ namespace lfs::python {
             },
             nb::arg("video"), nb::arg("vendor") = "auto",
             "Read embedded vendor calibration and sensor metadata without decoding video.");
+
+        module.def(
+            "resolve_capture_path",
+            [](const std::string& path) -> std::string {
+                const auto resolved = core::resolve_slam_capture_path(core::utf8_to_path(path));
+                return resolved ? core::path_to_utf8(*resolved) : std::string{};
+            },
+            nb::arg("path"),
+            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, or image sequence) without matching training datasets.");
 
         nb::class_<slam::Session>(module, "Session")
             .def(nb::init<>())
