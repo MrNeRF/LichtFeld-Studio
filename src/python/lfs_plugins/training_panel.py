@@ -2020,6 +2020,11 @@ class TrainingPanel(Panel):
             return False
         if prop == "enable_eval" and val:
             self._add_save_steps_to_eval_steps(params)
+        if prop == "undistort" and RuntimeState.trainer_state.value == "ready" and RuntimeState.iteration.value == 0:
+            try:
+                self._try_auto_scale_steps(params)
+            except ValueError as error:
+                lf.ui.message_dialog(tr("status.error"), str(error), style="error")
         if prop in RENDER_SYNC:
             self._sync_render_setting(RENDER_SYNC[prop], val)
         if self._handle:
@@ -3130,14 +3135,33 @@ class TrainingPanel(Panel):
             return
         params.remove_eval_step(step)
 
+    def _auto_scale_camera_count(self, params):
+        get_scene = getattr(lf, "get_scene", None)
+        if not callable(get_scene):
+            return 0
+        try:
+            scene = get_scene()
+        except (AttributeError, RuntimeError, TypeError):
+            return 0
+        if scene is None:
+            return 0
+        undistort = bool(getattr(params, "undistort", False)) if params is not None else False
+        view_count_fn = getattr(scene, "active_training_view_count", None)
+        if callable(view_count_fn):
+            try:
+                return max(0, int(view_count_fn(undistort)))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+        try:
+            return max(0, int(getattr(scene, "active_camera_count", 0)))
+        except (AttributeError, TypeError, ValueError):
+            return 0
+
     def _try_auto_scale_steps(self, params):
         self._sync_auto_scale_markers()
         if not self._auto_scale_steps_locked or self._auto_scale_user_override:
             return False
-        scene = lf.get_scene()
-        if scene is None:
-            return False
-        camera_count = scene.active_camera_count
+        camera_count = self._auto_scale_camera_count(params)
         if camera_count == 0 or camera_count == self._auto_scaled_for_cameras:
             return False
         params.auto_scale_steps(camera_count)
@@ -3152,7 +3176,7 @@ class TrainingPanel(Panel):
         if locked:
             params = lf.optimization_params()
             if params and params.has_params():
-                camera_count = self._active_camera_count() or 0
+                camera_count = self._auto_scale_camera_count(params)
                 if camera_count:
                     try:
                         params.auto_scale_steps(camera_count)

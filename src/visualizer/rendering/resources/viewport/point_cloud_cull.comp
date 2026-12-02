@@ -92,7 +92,8 @@ void main() {
     }
 
     ChunkMeta chunk = chunks[chunk_idx];
-    if (chunk.count == 0u) {
+    uint safe_count = min(chunk.count, CHUNK_SIZE);
+    if (safe_count == 0u) {
         emitEmpty(chunk_idx);
         return;
     }
@@ -105,13 +106,15 @@ void main() {
     // Mixed-node boundary chunk (node_id < 0): skip single-transform culling, draw full chunk safely.
     if (chunk.node_id < 0) {
         DrawIndirectCommand cmd;
-        cmd.vertexCount = chunk.count;
+        cmd.vertexCount = safe_count;
         cmd.instanceCount = 1u;
         cmd.firstVertex = chunk_idx * CHUNK_SIZE;
         cmd.firstInstance = 0u;
         if (compact) {
             uint slot = atomicAdd(draw_counts[1], 1u);
-            disk_draws[slot] = cmd;
+            if (slot < chunk_count) {
+                disk_draws[slot] = cmd;
+            }
         } else {
             DrawIndirectCommand empty_cmd;
             empty_cmd.vertexCount = 0u;
@@ -235,8 +238,8 @@ void main() {
 
     // Continuous screen-space density LOD using bit-reversed intra-chunk progressive order.
     // Partial tail chunks (< CHUNK_SIZE) are not bit-reversed and always draw in full.
-    uint draw_count = chunk.count;
-    bool lod_allowed = (chunk.count == CHUNK_SIZE) &&
+    uint draw_count = safe_count;
+    bool lod_allowed = (safe_count == CHUNK_SIZE) &&
                        ((flags & (FLAG_DISABLE_LOD | FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) == 0);
     if (lod_allowed && R > 1e-6) {
         float vc_len = length(view_center);
@@ -252,8 +255,8 @@ void main() {
         float surface_px = max(proj_world_area * world_to_px * world_to_px, 2.0 * px_radius);
         float pt_cover = max(1.0, 0.35 * avg_diam_px * avg_diam_px);
         float desired = (surface_px * 3.0) / pt_cover;
-        uint min_pts = min(chunk.count, 32u);
-        draw_count = uint(clamp(ceil(desired), float(min_pts), float(chunk.count)));
+        uint min_pts = min(safe_count, 32u);
+        draw_count = uint(clamp(ceil(desired), float(min_pts), float(safe_count)));
     }
 
     bool use_fast = (max_diam_px <= 2.05) && ((flags & (FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) == 0);
@@ -267,10 +270,14 @@ void main() {
     if (compact) {
         if (use_fast) {
             uint slot = atomicAdd(draw_counts[0], 1u);
-            fast_draws[slot] = cmd;
+            if (slot < chunk_count) {
+                fast_draws[slot] = cmd;
+            }
         } else {
             uint slot = atomicAdd(draw_counts[1], 1u);
-            disk_draws[slot] = cmd;
+            if (slot < chunk_count) {
+                disk_draws[slot] = cmd;
+            }
         }
     } else {
         DrawIndirectCommand empty_cmd;

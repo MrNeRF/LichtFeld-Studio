@@ -9,6 +9,7 @@
 #include <array>
 #include <core/tensor.hpp>
 #include <filesystem>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <slam/session.hpp>
 #include <stop_token>
@@ -129,12 +130,22 @@ namespace lfs::slam {
         RigSelfCalibrationReport report;
     };
 
+    struct SelfCalibProgress {
+        std::string state;
+        std::string message;
+        double progress = 0.0;
+        core::Tensor preview_left;
+        core::Tensor preview_right;
+    };
+    using SelfCalibProgressCallback = std::function<void(const SelfCalibProgress&)>;
+
     // Clean-room self-calibration bootstrap for dual-fisheye image sequences without .rig.json
     // and dual-fisheye Osmo 360 captures without validated rig extrinsics.
     [[nodiscard]] RigSelfCalibrationResult selfCalibrateDualFisheyeRig(
         const Options& options,
         const RecordingMetadata& metadata,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const SelfCalibProgressCallback& progress_cb = {});
 
     // Write a reloadable .rig.json file (with inline lens_calibration blocks when needed).
     void writeSelfCalibratedRigJson(const std::filesystem::path& path,

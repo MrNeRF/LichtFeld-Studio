@@ -995,16 +995,36 @@ namespace lfs::slam {
                 applyTrackingBudget(options);
             }
             state.lens_count = 2;
+            state.startup_progress = 0.03;
             state.state = "Opening rig";
-            state.message = "Loading both lenses and the fixed rig calibration";
+            state.message = "Reading camera streams and calibration";
             publish(state);
-            RigTrackingPipeline pipeline(options, metadata, stop);
+            const auto on_startup_progress = [&](const SelfCalibProgress& update) {
+                if (!update.state.empty())
+                    state.state = update.state;
+                if (!update.message.empty())
+                    state.message = update.message;
+                state.startup_progress = std::clamp(update.progress, 0.0, 1.0);
+                if (update.preview_left.is_valid())
+                    state.preview = update.preview_left;
+                if (update.preview_right.is_valid())
+                    state.preview_right = update.preview_right;
+                publish(state);
+            };
+            RigTrackingPipeline pipeline(options, metadata, stop, on_startup_progress);
             std::unique_ptr<DepthWorker> depth;
             if (!options.no_dense && !options.depth_weights.empty() && options.progressive_depth) {
+                state.state = "Loading depth";
+                state.message = "Loading depth estimation model";
                 state.depth_message = "Loading MoGe-3 for calibrated rig views";
+                state.startup_progress = 0.96;
                 publish(state);
                 depth = std::make_unique<DepthWorker>(*this, options, stop);
             }
+            state.state = "Initializing";
+            state.message = "Tracking initial keyframes...";
+            state.startup_progress = 0.98;
+            publish(state);
             uint64_t submitted_bulk = UINT64_MAX;
             const auto epoch = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.start_timestamp));
             pipeline.setSourceEpoch(epoch);
@@ -1167,6 +1187,7 @@ namespace lfs::slam {
                     break;
                 FrameTiming timing;
                 const bool publish_snapshot = pipeline.process(std::move(prepared), state, timing);
+                state.startup_progress = 1.0;
                 timing.waiting_selected_frames = waiting;
                 state.source_available_ns = timing.source_available_ns;
                 if (publish_snapshot)
@@ -1270,15 +1291,24 @@ namespace lfs::slam {
                 state.source_image_width = video.sourceWidth();
                 state.source_image_height = video.sourceHeight();
                 state.duration = video.duration();
+                state.state = "Opening";
                 state.message = "Preparing GPU SIFT and place recognition";
+                state.startup_progress = 0.45;
                 publish(state);
                 Tracker tracker(calibration.scaled(video.width(), video.height()), options, stop);
                 std::unique_ptr<DepthWorker> depth;
                 if (!options.no_dense && !options.depth_weights.empty() && options.progressive_depth) {
+                    state.state = "Loading depth";
+                    state.message = "Loading depth estimation model";
                     state.depth_message = "Loading MoGe-3";
+                    state.startup_progress = 0.80;
                     publish(state);
                     depth = std::make_unique<DepthWorker>(*this, options, stop);
                 }
+                state.state = "Initializing";
+                state.message = "Tracking initial keyframes...";
+                state.startup_progress = 0.96;
+                publish(state);
                 const auto epoch = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.start_timestamp));
                 video.setSourceEpoch(epoch);
                 {
@@ -1397,6 +1427,7 @@ namespace lfs::slam {
                     queue_condition.notify_all();
                     auto& frame = queued.frame;
                     const auto began = Clock::now();
+                    state.startup_progress = 1.0;
                     state.timestamp = frame.timestamp;
                     state.inliers = 0;
                     state.rmse = 0;

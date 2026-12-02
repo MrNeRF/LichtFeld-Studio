@@ -253,7 +253,7 @@ namespace lfs::python {
                         nb::gil_scoped_release release;
                         session.exportColmap(path, max_points);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(250000), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {
@@ -282,6 +282,7 @@ namespace lfs::python {
                     result["lens_inliers"] = nb::make_tuple(s->lens_inliers[0], s->lens_inliers[1]);
                     result["running"] = s->running;
                     result["paused"] = s->paused;
+                    result["startup_progress"] = s->startup_progress;
                     result["state"] = s->state;
                     result["message"] = s->message;
                     result["error"] = s->error;

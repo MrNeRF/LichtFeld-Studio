@@ -64,9 +64,10 @@ def _viewport_bottom_inset(layout, base_inset):
     return bottom_inset
 
 
-def _empty_state_visible(import_visible):
+def _empty_state_visible(import_visible, slam_active=False):
     return (
         not import_visible
+        and not slam_active
         and lf.ui.is_scene_empty()
         and not lf.ui.is_drag_hovering()
         and not lf.ui.is_startup_visible()
@@ -99,6 +100,29 @@ def _get_video_state():
     return dict(lf.ui.get_video_export_state())
 
 
+def _get_slam_state():
+    try:
+        from .. import slam_panel
+        getter = getattr(slam_panel, "get_viewport_startup_state", None)
+        if callable(getter):
+            state = getter()
+            if isinstance(state, dict):
+                return state
+    except Exception:
+        pass
+    return {}
+
+
+def _cancel_slam_session():
+    try:
+        from .. import slam_panel
+        stopper = getattr(slam_panel, "stop_active_session", None)
+        if callable(stopper):
+            stopper()
+    except Exception:
+        pass
+
+
 class _OverlayDocumentController:
     def __init__(self):
         self.gallery_transfers = GalleryTransferOverlay()
@@ -108,8 +132,10 @@ class _OverlayDocumentController:
         self._handle = None
         self._import_state = {}
         self._video_state = {}
+        self._slam_state = {}
         self._last_import_signature = None
         self._last_video_signature = None
+        self._last_slam_signature = None
         self._empty_state_signature = None
         self.gallery_transfers.reset()
         viewport_toolbar.reset_overlay_state()
@@ -125,6 +151,7 @@ class _OverlayDocumentController:
 
         import_state = self._get_import_state()
         video_state = self._get_video_state()
+        slam_state = self._get_slam_state()
 
         import_active = import_state.get("active", False)
         import_completion = import_state.get("show_completion", False)
@@ -168,6 +195,20 @@ class _OverlayDocumentController:
         else:
             video_signature = (RuntimeState.language_generation.value, False)
 
+        slam_active = bool(slam_state.get("active", False)) and not import_visible and not video_active
+        slam_running = bool(slam_state.get("slam_running", False)) or slam_active
+        if slam_active:
+            slam_signature = (
+                RuntimeState.language_generation.value,
+                True,
+                slam_state.get("title", ""),
+                slam_state.get("stage", ""),
+                round(slam_state.get("progress", 0.0), 3),
+                int(slam_state.get("elapsed", 0.0)),
+            )
+        else:
+            slam_signature = (RuntimeState.language_generation.value, False)
+
         dirty_sources = []
         status_dirty = False
 
@@ -183,9 +224,15 @@ class _OverlayDocumentController:
             dirty_sources.append("video_status")
             status_dirty = True
 
+        if slam_signature != self._last_slam_signature:
+            self._slam_state = slam_state if slam_active else {}
+            self._last_slam_signature = slam_signature
+            dirty_sources.append("slam_status")
+            status_dirty = True
+
         empty_state_signature = (
             RuntimeState.language_generation.value,
-            _empty_state_visible(import_visible),
+            _empty_state_visible(import_visible, slam_running),
         )
         if empty_state_signature != self._empty_state_signature:
             self._empty_state_signature = empty_state_signature
@@ -251,6 +298,15 @@ class _OverlayDocumentController:
         model.bind_func("video_stage", lambda: self._video_state.get("stage", ""))
         model.bind_func("video_cancel_label", lambda: lf.ui.tr("common.cancel"))
 
+        model.bind_func("show_slam_overlay", lambda: bool(self._slam_state.get("active", False)))
+        model.bind_func("slam_title", lambda: self._slam_state.get("title", "") or "Starting Camera Tracking")
+        model.bind_func("slam_progress_value", self._slam_progress_value)
+        model.bind_func("slam_progress_pct", self._slam_progress_pct)
+        model.bind_func("show_slam_stage", lambda: bool(self._slam_state.get("stage", "")))
+        model.bind_func("slam_stage", lambda: self._slam_state.get("stage", ""))
+        model.bind_func("slam_elapsed_text", self._slam_elapsed_text)
+        model.bind_func("slam_cancel_label", lambda: lf.ui.tr("common.cancel"))
+
         model.bind_func("show_empty_state",
                         lambda: self._empty_state_signature is not None and self._empty_state_signature[1])
         model.bind_func("empty_state_title", lambda: lf.ui.tr("startup.drop_files_title"))
@@ -273,6 +329,9 @@ class _OverlayDocumentController:
 
     def _get_video_state(self):
         return _get_video_state()
+
+    def _get_slam_state(self):
+        return _get_slam_state()
 
     def _show_import_overlay(self):
         state = self._import_state
@@ -346,6 +405,16 @@ class _OverlayDocumentController:
     def _video_frame_text(self):
         return f"Frame {self._video_state.get('current_frame', 0):,} / {self._video_state.get('total_frames', 0):,}"
 
+    def _slam_progress_value(self):
+        return str(_clamp_progress(self._slam_state.get("progress", 0.0)))
+
+    def _slam_progress_pct(self):
+        return f"{_clamp_progress(self._slam_state.get('progress', 0.0)) * 100:.0f}%"
+
+    def _slam_elapsed_text(self):
+        elapsed = max(0.0, float(self._slam_state.get("elapsed", 0.0) or 0.0))
+        return f"{elapsed:.0f}s elapsed · Map and live cameras appear once ready"
+
     def _on_overlay_action(self, _handle, _ev, args):
         if not args:
             return
@@ -355,6 +424,8 @@ class _OverlayDocumentController:
             lf.ui.dismiss_import()
         elif action == "cancel_video_export":
             lf.ui.cancel_video_export()
+        elif action == "cancel_slam":
+            _cancel_slam_session()
 
 
 def _draw_drag_drop_overlay(layout):

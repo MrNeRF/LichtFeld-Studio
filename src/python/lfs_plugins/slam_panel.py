@@ -54,7 +54,8 @@ def open_video(path: str, auto_start: bool = False, output_path: str = ""):
         _instance._auto_start_pending = bool(auto_start)
         _instance._cli_output_path = out_dir
         _instance._request_metadata()
-        _instance._start_preview(autoplay=False)
+        if not auto_start:
+            _instance._start_preview(autoplay=False)
         _instance._dirty()
 
 
@@ -62,6 +63,39 @@ def start_tracking():
     if _instance is None:
         raise RuntimeError("Open the camera tracking panel first")
     _instance._start()
+
+
+def stop_active_session():
+    if _instance is not None:
+        _instance._stop()
+
+
+def _sync_viewport_overlay():
+    try:
+        from . import overlays
+        overlays.sync_document()
+    except Exception:
+        pass
+
+
+def get_viewport_startup_state():
+    if _instance is None:
+        return {}
+    state = _instance._state
+    running = bool(state.get("running", False))
+    stopping = _instance._stop_future is not None
+    has_map = bool(_instance._publisher.name)
+    frames = int(state.get("frames", 0) or 0)
+    active = running and not stopping and not has_map and frames == 0
+    elapsed = max(0.0, monotonic() - _instance._start_time) if _instance._start_time > 0.0 else 0.0
+    return {
+        "active": active,
+        "slam_running": running or stopping,
+        "title": _instance._state_label(),
+        "stage": str(state.get("message", "") or ""),
+        "progress": max(0.0, min(1.0, float(state.get("startup_progress", 0.0) or 0.0))),
+        "elapsed": elapsed,
+    }
 
 
 def get_tracking_state():
@@ -297,6 +331,9 @@ class SlamPanel(Panel):
         self._render_settings_mode = None
         self._error = ""
         self._source = ""
+        self._clear_preview_decorators = False
+        self._start_time = 0.0
+        self._viewport_overlay_flags = (False, False)
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model("slam")
@@ -346,6 +383,7 @@ class SlamPanel(Panel):
             lambda: "" if self._state.get("running", False) else self._tracking_unavailable_reason(),
         )
         model.bind_func("running", lambda: self._state.get("running", False))
+        model.bind_func("start_button_label", self._start_button_label)
         model.bind_func("pause_label", lambda: lf.ui.tr("slam.resume") if self._state.get("paused") else lf.ui.tr("slam.pause"))
         model.bind_func("state_label", self._state_label)
         model.bind_func(
@@ -366,7 +404,9 @@ class SlamPanel(Panel):
         model.bind_func("depth", self._depth_label)
         model.bind_func("error", lambda: self._error or self._state.get("error") or self._state.get("depth_error", ""))
         model.bind_func("has_error", lambda: bool(self._error or self._state.get("error") or self._state.get("depth_error")))
-        model.bind_func("has_preview", lambda: bool(self._source) or self._preview_mode)
+        model.bind_func("has_preview_left", lambda: bool(self._playback_sources[0]) if self._preview_mode else bool(self._source))
+        model.bind_func("has_preview_right", lambda: bool(self._playback_sources[1]))
+        model.bind_func("has_preview", lambda: bool(self._source) or any(self._playback_sources))
         model.bind_func("preview_mode", lambda: self._preview_mode)
         model.bind_func("preview_duration", lambda: str(max(0.001, self._playback.snapshot().duration)))
         model.bind_func(
@@ -472,7 +512,7 @@ class SlamPanel(Panel):
         super().on_mount(doc)
         self._revision = -1
         self._request_metadata()
-        if self._video:
+        if self._video and not self._auto_start_pending:
             self._start_preview(autoplay=False)
         self._dirty()
 
@@ -513,9 +553,18 @@ class SlamPanel(Panel):
             self._metadata_executor = None
         if _instance is self:
             _instance = None
+        if any(self._viewport_overlay_flags):
+            self._viewport_overlay_flags = (False, False)
+            _sync_viewport_overlay()
 
     def on_update(self, doc):
         self._poll_export_3dgs()
+        if self._clear_preview_decorators:
+            for name in ("slam-preview", "slam-preview-right"):
+                element = doc.get_element_by_id(name)
+                if element:
+                    element.remove_property("decorator")
+            self._clear_preview_decorators = False
         if self._stop_future is not None:
             if not self._stop_future.done():
                 self._state["running"] = True
@@ -604,7 +653,11 @@ class SlamPanel(Panel):
             self._error = str(error)
             self._request_session_stop()
         if state is None:
-            return self._update_viewport(published) or metadata_changed or visuals_active
+            startup_busy = self._state.get("running", False) and self._state.get("frames", 0) == 0
+            if startup_busy:
+                self._dirty()
+                lf.ui.request_redraw_after(0.25)
+            return self._update_viewport(published) or metadata_changed or visuals_active or startup_busy
         if image is not None:
             if self._texture is None:
                 self._texture = lf.ui.DynamicTexture()
@@ -842,6 +895,14 @@ class SlamPanel(Panel):
     def _dirty(self):
         if self._handle:
             self._handle.dirty_all()
+        overlay_state = get_viewport_startup_state()
+        flags = (
+            bool(overlay_state.get("active", False)),
+            bool(overlay_state.get("slam_running", False)),
+        )
+        if flags[0] or flags != self._viewport_overlay_flags:
+            self._viewport_overlay_flags = flags
+            _sync_viewport_overlay()
 
     def _start(self):
         if self._stop_future is not None or self._state.get("running"):
@@ -855,6 +916,9 @@ class SlamPanel(Panel):
         try:
             self._preview_mode = False
             self._source = ""
+            self._playback_sources = ["", ""]
+            self._clear_preview_decorators = True
+            self._start_time = monotonic()
             self._playback.close()
             self._publisher = lf.slam.ScenePublisher()
             self._apply_publisher_visual_state()
@@ -904,11 +968,46 @@ class SlamPanel(Panel):
                 rig_display_interval_s=float(self._live_dense_sample_interval),
             )
             self._settings_expanded = False
-            self._state = {"running": True, "state": "Opening"}
+            lens_count = len((self._metadata or {}).get("video_tracks", [])) or 1
+            will_self_cal = (
+                lens_count == 2
+                and not calibration
+                and bool((self._metadata or {}).get("self_calibration_supported", False))
+            )
+            self._state = {
+                "running": True,
+                "lens_count": lens_count,
+                "frames": 0,
+                "startup_progress": 0.02,
+                "state": "Calibrating rig" if will_self_cal else ("Opening rig" if lens_count == 2 else "Opening"),
+                "message": "Starting dual-fisheye self-calibration..." if will_self_cal else "Opening camera streams...",
+            }
             self._revision = -1
         except Exception as error:
             self._error = str(error)
         self._dirty()
+        lf.ui.request_redraw()
+
+    def _is_startup_phase(self):
+        return (
+            not self._preview_mode
+            and bool(self._state.get("running", False))
+            and int(self._state.get("frames", 0) or 0) == 0
+        )
+
+    def _start_button_label(self):
+        if self._stop_future is not None:
+            return "Stopping..."
+        if not self._state.get("running", False):
+            return lf.ui.tr("slam.start_tracking")
+        if self._is_startup_phase():
+            state = str(self._state.get("state", "")).lower()
+            if "calibrat" in state:
+                return "Calibrating..."
+            if "depth" in state:
+                return "Loading depth..."
+            return "Starting..."
+        return "Tracking..."
 
     def _set_no_dense(self, value):
         self._no_dense = bool(value)
@@ -917,6 +1016,8 @@ class SlamPanel(Panel):
         self._dirty()
 
     def _progress_value(self):
+        if self._is_startup_phase():
+            return str(max(0.02, min(1.0, float(self._state.get("startup_progress", 0.02) or 0.02))))
         return str(min(1, self._state.get("timestamp", 0) / max(0.001, self._state.get("duration", 0))))
 
     def _toggle_settings(self):
@@ -1008,6 +1109,10 @@ class SlamPanel(Panel):
 
     def _preview_lens_label(self, index):
         if not self._preview_mode and self._source:
+            if self._is_startup_phase():
+                if self._state.get("lens_count", 1) == 2:
+                    return f"Lens {index + 1} · Calibration Sampling"
+                return "Calibration Sampling"
             if self._state.get("lens_count", 1) == 2:
                 return f"Lens {index + 1} · Reference KF  |  Live Frame (Feature Matching)"
             return "Reference Keyframe  |  Live Frame · Feature Matching"
@@ -1300,6 +1405,11 @@ class SlamPanel(Panel):
             if s.lens_count == 2:
                 return f"Two lenses · Same source clock · Pair difference {s.pair_skew_ns / 1e6:.3f} ms"
             return "Single lens" if s.lens_count == 1 else "Opening camera images…"
+        if self._is_startup_phase():
+            state = str(self._state.get("state", ""))
+            if "calibrat" in state.lower():
+                return "Dual-fisheye self-calibration in progress"
+            return "Preparing camera streams and tracker"
         s = self._state
         if s.get("lens_count") == 2:
             inliers = s.get("lens_inliers", [0, 0])
@@ -1308,6 +1418,11 @@ class SlamPanel(Panel):
 
     def _depth_label(self):
         s = self._state
+        if self._is_startup_phase():
+            depth_msg = s.get("depth_message", "")
+            if depth_msg:
+                return depth_msg
+            return "3D map and live cameras appear in the viewport once tracking starts"
         if self._no_dense:
             return f"{s.get('tracked_frames', 0)} / {s.get('frames', 0)} frames tracked · {s.get('keyframes', 0)} keyframes · {s.get('map_points', 0):,} map points"
         published = self._published
@@ -1338,5 +1453,9 @@ class SlamPanel(Panel):
         if self._preview_mode:
             s = self._playback.snapshot()
             return f"{s.timestamp:.2f} / {s.duration:.2f} s · {s.lens_count} lens" + ("es" if s.lens_count != 1 else "")
+        if self._is_startup_phase():
+            pct = max(0.0, min(100.0, float(self._state.get("startup_progress", 0.0) or 0.0) * 100.0))
+            elapsed = max(0.0, monotonic() - self._start_time) if self._start_time > 0.0 else 0.0
+            return f"{pct:.0f}% · {elapsed:.1f} s elapsed"
         s = self._state
         return f"{s.get('timestamp', 0):.1f}/{s.get('duration', 0):.1f}s · {s.get('tracked_frames', 0)}/{s.get('frames', 0)} trk · map {self._published.get('displayed_map_version', 0)} · {s.get('processing_ms', 0):.0f} ms/f"

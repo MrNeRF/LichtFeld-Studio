@@ -62,25 +62,38 @@ body {
     display: none;
 }
 
+.empty-state-body {
+    display: block;
+    width: 100%;
+    max-width: 520dp;
+    text-align: center;
+}
+
 .empty-state-icon {
+    display: block;
     width: 48dp;
     height: 48dp;
-    margin-bottom: 16dp;
+    margin: 0 auto 16dp auto;
 }
 
 .empty-state-title {
+    display: block;
     font-size: 15dp;
+    line-height: 1.35;
 }
 
 .empty-state-subtitle {
-    max-width: 480dp;
+    display: block;
     margin-top: 10dp;
     font-size: 13dp;
+    line-height: 1.45;
 }
 
 .empty-state-import {
-    margin-top: 10dp;
+    display: block;
+    margin-top: 12dp;
     font-size: 12dp;
+    line-height: 1.35;
 }
 
 .project-drop-overlay {
@@ -1380,6 +1393,14 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
+}
+
+.viewport-status-overlay--passive {
+    pointer-events: none;
+}
+
+.viewport-status-overlay--passive .viewport-status-panel {
+    pointer-events: auto;
 }
 
 .viewport-metrics-overlay {

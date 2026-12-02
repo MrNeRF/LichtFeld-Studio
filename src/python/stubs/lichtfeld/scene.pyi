@@ -845,6 +845,11 @@ class Scene:
     def active_camera_count(self) -> int:
         """Number of cameras enabled for training"""
 
+    def active_training_view_count(self, undistort: bool = False) -> int:
+        """
+        Effective number of training views after optional undistort pinhole expansion
+        """
+
     def get_active_cameras(self) -> list[SceneNode]:
         """Get camera nodes enabled for training"""
 

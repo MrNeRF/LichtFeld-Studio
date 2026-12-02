@@ -226,6 +226,22 @@ namespace lfs::core {
         return result;
     }
 
+    size_t count_camera_views(const Camera& source) {
+        const auto model = source.camera_model_type();
+        if (model == CameraModelType::EQUIRECTANGULAR)
+            return static_cast<size_t>(kPanoramaViewCount);
+        if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE)
+            return 1;
+        std::array<float, 6> radial{};
+        if (const auto& r = source.radial_distortion(); r.is_valid() && r.numel() > 0) {
+            const auto host = r.cpu().contiguous();
+            std::copy_n(host.ptr<float>(), std::min(radial.size(), host.numel()), radial.data());
+        }
+        const float lens_limit = static_cast<float>(fisheye_radial_limit(radial.data()));
+        const auto plan = plan_camera_views(source, lens_limit);
+        return plan.empty() ? size_t{1} : plan.size();
+    }
+
     std::vector<std::shared_ptr<Camera>> make_camera_views(
         const Camera& source, std::span<const PinholeView> plan, int first_uid) {
         const auto name = utf8_to_path(source.image_name());

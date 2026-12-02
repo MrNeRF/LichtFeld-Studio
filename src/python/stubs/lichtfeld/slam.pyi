@@ -26,7 +26,7 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def export_colmap(self, output_dir: str, max_points: int = 250000) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000) -> str:
         """
         Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.
         """

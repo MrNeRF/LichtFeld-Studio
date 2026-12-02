@@ -269,8 +269,16 @@ namespace lfs::slam {
                                               const std::array<int, 2>& stream_indices,
                                               bool is_image_sequence,
                                               bool optimize_intrinsics,
-                                              std::stop_token stop) {
+                                              std::stop_token stop,
+                                              const SelfCalibProgressCallback& progress_cb = {}) {
             SampledWindow out;
+            if (progress_cb) {
+                progress_cb(SelfCalibProgress{
+                    .state = "Calibrating rig",
+                    .message = "Opening dual camera streams for calibration...",
+                    .progress = 0.06,
+                });
+            }
             RigVideoOptions reader;
             reader.processing_width_per_camera = options.processing_width;
             reader.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software
@@ -317,6 +325,7 @@ namespace lfs::slam {
             RigVideoFrame frame;
             SampledLensData prev_kept_cam0;
             bool has_prev_kept = false;
+            Clock::time_point last_progress_emit{};
 
             while (out.pairs.size() < target_active && out.total_decoded < max_decoded) {
                 if (stop.stop_requested())
@@ -333,6 +342,28 @@ namespace lfs::slam {
                         out.first_rgb[s] = frame.cameras[s].rgb.cpu().contiguous();
                         if (frame.cameras[s].mask.is_valid())
                             out.first_mask[s] = frame.cameras[s].mask;
+                    }
+                }
+
+                if (progress_cb) {
+                    const auto now = Clock::now();
+                    const bool first_emit = (last_progress_emit == Clock::time_point{});
+                    if (first_emit ||
+                        std::chrono::duration<double>(now - last_progress_emit).count() >= 0.16) {
+                        last_progress_emit = now;
+                        const double pair_frac = std::min(1.0, double(out.pairs.size()) / double(std::max<size_t>(1, target_active)));
+                        const double dec_frac = std::min(1.0, double(out.total_decoded) / double(std::max<size_t>(1, max_decoded)));
+                        const double frac = std::max(pair_frac, dec_frac * 0.85);
+                        SelfCalibProgress p{};
+                        p.state = "Calibrating rig";
+                        p.message = "Sampling calibration frames (" + std::to_string(out.pairs.size()) + "/" +
+                                    std::to_string(target_active) + " active pairs)";
+                        p.progress = 0.08 + 0.30 * frac;
+                        if (frame.cameras[0].preview_rgb.is_valid())
+                            p.preview_left = frame.cameras[0].preview_rgb;
+                        if (frame.cameras[1].preview_rgb.is_valid())
+                            p.preview_right = frame.cameras[1].preview_rgb;
+                        progress_cb(p);
                     }
                 }
 
@@ -790,12 +821,22 @@ namespace lfs::slam {
             bool optimize_intrinsics,
             const std::string& mode_name,
             int assignment_id,
-            std::stop_token stop) {
+            std::stop_token stop,
+            const SelfCalibProgressCallback& progress_cb = {}) {
             AssignmentEval eval;
             eval.report.mode = mode_name;
             eval.report.sampled_pairs = window.total_decoded;
             eval.report.active_pairs = window.pairs.size();
             eval.report.selected_stream_assignment = assignment_id;
+            const auto emit_stage = [&](const std::string& msg, double progress) {
+                if (progress_cb) {
+                    progress_cb(SelfCalibProgress{
+                        .state = "Calibrating rig",
+                        .message = msg,
+                        .progress = progress,
+                    });
+                }
+            };
 
             // Step 1: Monocular cam0 map (in Mode A, first run Stage 0.5 coarse (f, k1) 5-point search,
             // and allow an inner-78%-disk fallback if higher-order rim distortion blocks initial 2-view init).
@@ -810,7 +851,9 @@ namespace lfs::slam {
 
             std::string mono_diag;
             if (optimize_intrinsics) {
+                emit_stage("Estimating coarse fisheye lens prior", 0.44);
                 const auto coarse_priors = estimateCoarseFisheyePriors(window, init_cameras[0], disks[0]);
+                emit_stage("Building initial calibration map", 0.52);
                 const std::array<double, 2> radius_caps = {0.0, 0.78 * disk0_radius};
                 for (const double r_cap : radius_caps) {
                     for (const auto& [f_cand, k1_cand] : coarse_priors) {
@@ -893,6 +936,7 @@ namespace lfs::slam {
             problem.observations = mono.cam0_obs;
 
             if (optimize_intrinsics) {
+                emit_stage("Polishing primary lens intrinsics", 0.64);
                 // Keep k3=k4=0 and apply observation-scaled intrinsic regularization during monocular-only
                 // polish so single-camera forward motion cannot trade off focal length against distortion
                 // before cam1 locks the full 360-degree geometry.
@@ -1346,6 +1390,7 @@ namespace lfs::slam {
 
             // Step 4: Triangulate cam1-only tracks across consecutive/strided frames so cam1 intrinsics
             // and extrinsics are constrained uniformly across the entire cam1 image circle.
+            emit_stage("Matching cross-lens overlap & extrinsics", 0.76);
             if (n_poses >= 4) {
                 std::vector<DescriptorBatchItem> c1_items;
                 c1_items.reserve(n_poses);
@@ -1480,6 +1525,7 @@ namespace lfs::slam {
             }
 
             // Step 5: Two-stage Joint Schur-Complement LM BA with cross-lens re-expansion & outlier pruning!
+            emit_stage("Refining joint lens intrinsics & rig geometry", 0.86);
             // Always lock extrinsics concentrically (t_10 = 0) through Stages 5a-5c first so unconditioned
             // baseline cannot trade off against principal point or distortion; Step 6 then tests whether
             // a bounded non-zero baseline statistically improves reprojection error.
@@ -2498,7 +2544,8 @@ namespace lfs::slam {
 
     RigSelfCalibrationResult selfCalibrateDualFisheyeRig(const Options& options,
                                                          const RecordingMetadata& metadata,
-                                                         std::stop_token stop) {
+                                                         std::stop_token stop,
+                                                         const SelfCalibProgressCallback& progress_cb) {
         const auto t_start = Clock::now();
         const auto& tracks = metadata.report.at("video_tracks");
         if (tracks.size() != 2)
@@ -2536,10 +2583,17 @@ namespace lfs::slam {
         LOG_INFO("Running dual-fisheye self-calibration bootstrap ({})...", mode_name);
 
         const auto window =
-            sampleCalibrationWindow(options, metadata, stream_indices, is_dual_image_seq, optimize_intrinsics, stop);
+            sampleCalibrationWindow(options, metadata, stream_indices, is_dual_image_seq, optimize_intrinsics, stop, progress_cb);
         if (window.pairs.size() < 12)
             throw std::runtime_error("Dual-fisheye self-calibration needs at least 12 active image pairs");
 
+        if (progress_cb) {
+            progress_cb(SelfCalibProgress{
+                .state = "Calibrating rig",
+                .message = "Detecting circular fisheye lens disks",
+                .progress = 0.40,
+            });
+        }
         std::array<CircularDiskPrior, 2> disks;
         for (unsigned s = 0; s < 2; ++s)
             disks[s] = detectCircularFisheyeDisk(window.first_rgb[s], window.first_mask[s]);
@@ -2578,7 +2632,7 @@ namespace lfs::slam {
                 cam.provenance = cam.calibration.provenance;
             }
             winner = runCalibrationPipelineForAssignment(
-                window, init_cams, disks, {}, true, mode_name, 0, stop);
+                window, init_cams, disks, {}, true, mode_name, 0, stop, progress_cb);
         } else {
             // Mode B: Osmo 360 factory ThetaPolynomial5Tangential profiles.
             // Empirically verify BOTH stream assignments (stream0=master,stream1=slave vs swapped)
@@ -2633,7 +2687,7 @@ namespace lfs::slam {
                 const auto q1 = (a == 0) ? q_s : q_m;
                 const auto cands = make_factory_cands(q0, q1);
                 auto trial = runCalibrationPipelineForAssignment(
-                    window, init_cams, disks, cands, false, "osmo360_extrinsics_verify", a, stop);
+                    window, init_cams, disks, cands, false, "osmo360_extrinsics_verify", a, stop, progress_cb);
                 if (trial.success && (!winner.success || trial.score < winner.score)) {
                     winner = std::move(trial);
                 } else if (!trial.success) {
@@ -2670,6 +2724,13 @@ namespace lfs::slam {
                  winner.report.cross_lens_landmarks, winner.report.extrinsic_rotation_deg,
                  t1.x(), t1.y(), t1.z());
 
+        if (progress_cb) {
+            progress_cb(SelfCalibProgress{
+                .state = "Calibrating rig",
+                .message = "Calibration complete, starting tracker",
+                .progress = 0.92,
+            });
+        }
         return {std::move(winner.cameras), std::move(winner.report)};
     }
 

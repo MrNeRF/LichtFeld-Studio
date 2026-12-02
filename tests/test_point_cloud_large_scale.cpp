@@ -1104,3 +1104,137 @@ TEST(PointCloudLargeScale, VulkanSpatialChunksCorrectnessAndLodCoverage) {
     SDL_DestroyWindow(window);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
+
+TEST(PointCloudLargeScale, VulkanSpatialLinearTransitionsAndDescriptorReuse) {
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        GTEST_SKIP() << SDL_GetError();
+    }
+    SDL_Window* window = SDL_CreateWindow("PC descriptor ABA test", 512, 256, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+    if (!window) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        GTEST_SKIP() << SDL_GetError();
+    }
+    auto context = std::make_unique<lfs::vis::VulkanContext>();
+    if (!context->init(window, 512, 256)) {
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        GTEST_SKIP() << context->lastError();
+    }
+    lfs::rendering::setExpectedVulkanDeviceUuid(context->deviceUUID());
+
+    // Simulate live SLAM 2-node cloud (> kPointCloudChunkThreshold) alternating between
+    // full rebuilds, partial-dirty linear updates, transform/visibility updates, and async
+    // depth sampling while orbiting.
+    constexpr size_t kHalf = 80'000;
+    constexpr size_t kN = kHalf * 2;
+    Tensor pos = Tensor::empty({kN, 3}, Device::CPU, DataType::Float32);
+    Tensor col = Tensor::empty({kN, 3}, Device::CPU, DataType::UInt8);
+    Tensor idx = Tensor::empty({kN}, Device::CPU, DataType::Int32);
+    float* pp = pos.ptr<float>();
+    uint8_t* cu = col.ptr<uint8_t>();
+    int32_t* ti = idx.ptr<int32_t>();
+
+    constexpr int kGridX = 400;
+    constexpr int kGridY = 200;
+    for (size_t i = 0; i < kHalf; ++i) {
+        const float u = static_cast<float>(i % kGridX) / static_cast<float>(kGridX - 1);
+        const float v = static_cast<float>(i / kGridX) / static_cast<float>(kGridY - 1);
+        pp[i * 3 + 0] = -3.5f + u * 3.0f;
+        pp[i * 3 + 1] = -1.8f + v * 3.6f;
+        pp[i * 3 + 2] = -7.0f;
+        cu[i * 3 + 0] = 225;
+        cu[i * 3 + 1] = 35;
+        cu[i * 3 + 2] = 25;
+        ti[i] = 0;
+
+        const size_t j = kHalf + i;
+        pp[j * 3 + 0] = 0.5f + u * 3.0f;
+        pp[j * 3 + 1] = -1.8f + v * 3.6f;
+        pp[j * 3 + 2] = -7.0f;
+        cu[j * 3 + 0] = 25;
+        cu[j * 3 + 1] = 45;
+        cu[j * 3 + 2] = 230;
+        ti[j] = 1;
+    }
+
+    constexpr int kW = 512;
+    constexpr int kH = 256;
+    glm::mat4 proj = glm::perspective(glm::radians(60.0f), float(kW) / float(kH), 0.1f, 100.0f);
+    proj[1][1] *= -1.0f;
+
+    std::vector<glm::mat4> transforms = {glm::mat4(1.0f), glm::mat4(1.0f)};
+    std::vector<bool> vis = {true, true};
+    std::vector<std::pair<size_t, size_t>> dirty_ranges;
+
+    auto renderer = std::make_unique<lfs::vis::PointCloudVulkanRenderer>();
+    lfs::vis::PointCloudVulkanRenderer::RenderRequest req{};
+    req.positions = &pos;
+    req.colors = &col;
+    req.positions_revision = 1;
+    req.colors_revision = 1;
+    req.model_transforms = &transforms;
+    req.transform_indices = &idx;
+    req.node_visibility_mask = &vis;
+    req.size = {kW, kH};
+    req.focal_y = 0.5f * kH / std::tan(glm::radians(30.0f));
+    req.voxel_size = 0.045f;
+    req.view = glm::mat4(1.0f);
+    req.view_projection = proj * req.view;
+
+    // 1) Initial spatial-chunked build
+    ASSERT_TRUE(renderer->render(*context, req).has_value());
+
+    // 2) Rapid partial-dirty updates + transform tweaks + orbit frames + async depth sampling
+    for (int step = 0; step < 12; ++step) {
+        const float yaw = 0.04f * static_cast<float>(step - 6);
+        req.view = glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+        req.view_projection = proj * req.view;
+        transforms[1] = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.01f * step, 0.0f));
+        if ((step % 2) == 0) {
+            dirty_ranges = {{0, 1024}};
+            req.dirty_ranges = &dirty_ranges;
+            req.force_full_upload = false;
+            req.positions_revision = static_cast<uint64_t>(step + 2);
+            req.colors_revision = static_cast<uint64_t>(step + 2);
+        } else {
+            dirty_ranges.clear();
+            req.dirty_ranges = &dirty_ranges;
+        }
+        ASSERT_TRUE(renderer->render(*context, req).has_value());
+
+        // Exercise async depth snapshot interleaved with continuous rendering.
+        lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest dreq{};
+        dreq.pixel = {kW / 4, kH / 2};
+        dreq.source_size = {kW, kH};
+        dreq.nonblocking = true;
+        auto sample = renderer->sampleDepthAtPixel(*context, dreq);
+        ASSERT_TRUE(sample.has_value()) << sample.error().detail();
+    }
+
+    // 3) Return to static spatial chunking (dirty_ranges = nullptr) and verify pixels cleanly.
+    req.dirty_ranges = nullptr;
+    req.view = glm::mat4(1.0f);
+    req.view_projection = proj * req.view;
+    transforms[1] = glm::mat4(1.0f);
+    req.positions_revision = 99;
+    req.colors_revision = 99;
+    ASSERT_TRUE(renderer->render(*context, req).has_value());
+    auto img = renderer->readOutputImage(*context);
+    ASSERT_TRUE(img.has_value()) << img.error();
+    const float* p = (*img)->ptr<float>();
+    int red_px = 0, blue_px = 0;
+    for (int i = 0; i < kW * kH; ++i) {
+        if (p[3 * i + 0] > 0.7f && p[3 * i + 2] < 0.25f)
+            ++red_px;
+        if (p[3 * i + 2] > 0.7f && p[3 * i + 0] < 0.25f)
+            ++blue_px;
+    }
+    EXPECT_GT(red_px, 4000);
+    EXPECT_GT(blue_px, 4000);
+
+    renderer.reset();
+    ASSERT_TRUE(context->deviceWaitIdle());
+    context.reset();
+    SDL_DestroyWindow(window);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}

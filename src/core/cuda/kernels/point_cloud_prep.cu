@@ -502,6 +502,8 @@ namespace lfs::core::cuda {
         gather_colors_rgba8_kernel<<<blocks_for(n_points), kThreads, 0, stream>>>(
             col_src_ptr, order_ptr, dst_colors_rgba8, n32);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "gather_colors_rgba8_kernel");
+        // Keep temporary CUDA pool tensors alive until the gather completes on `stream`.
+        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream), "build_spatial_point_chunks sync");
 
         return true;
     }
