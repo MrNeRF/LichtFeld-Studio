@@ -1944,8 +1944,8 @@ namespace lfs::app {
                                                                                   const std::optional<int> sh_degree,
                                                                                   const bool include_provenance = true,
                                                                                   io::SsogSaveOptions ssog_options = {}) {
-            if (scene_manager.isTemporalSplatExportBlocked(format, node_names))
-                return std::unexpected(std::string(LOC("scene.temporal_operation_unavailable")));
+            if (auto reason = scene_manager.temporalSplatExportError(format, node_names); !reason.empty())
+                return std::unexpected(std::move(reason));
             if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Conflict)
                 return std::unexpected(LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_REQUIRED,
                                             core::required_scene_export_extension(format)));

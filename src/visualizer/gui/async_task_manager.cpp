@@ -2350,8 +2350,8 @@ namespace lfs::vis::gui {
         }
 
         const auto& scene = scene_manager->getScene();
-        if (scene_manager->isTemporalSplatExportBlocked(format, node_names, temporal)) {
-            publishExportFailureState(format, path, LOC("scene.temporal_operation_unavailable"));
+        if (const auto reason = scene_manager->temporalSplatExportError(format, node_names, temporal); !reason.empty()) {
+            publishExportFailureState(format, path, reason);
             return;
         }
         const auto* const trainer_manager = scene_manager->getTrainerManager();

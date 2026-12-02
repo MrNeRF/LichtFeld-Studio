@@ -3212,6 +3212,11 @@ def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_
 def is_temporal_splat_export_blocked(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> bool:
     """Check the native export policy for the selected splat nodes"""
 
+def temporal_splat_export_error(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> str:
+    """
+    Return the native export rejection reason, or an empty string when allowed.
+    """
+
 def get_vr_state() -> dict:
     """
     Get whether VR can be entered, whether it is active, and the runtime status

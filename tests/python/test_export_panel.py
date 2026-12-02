@@ -62,7 +62,7 @@ def _install_lf_stub(monkeypatch):
         get_current_language=lambda: state.language[0],
         take_splat_export_request=lambda: state.splat_export_requests.pop(0) if state.splat_export_requests else [],
         get_export_state=lambda: dict(state.export_state),
-        is_temporal_splat_export_blocked=lambda _format, _names, *_options: False,
+        temporal_splat_export_error=lambda _format, _names, *_options: "",
         set_panel_enabled=lambda panel_id, enabled: state.set_panel_enabled_calls.append((panel_id, enabled)),
         cancel_export=lambda: setattr(state, "cancel_calls", state.cancel_calls + 1),
         save_ply_file_dialog=lambda default_name: f"/tmp/{default_name}.ply",
@@ -897,8 +897,9 @@ def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
     ])
     assert not locale_key_exists("export_dialog.no_models")
 
-    # Empty scene with PLY hides the "select at least one" error.
+    # An empty PLY scene hides the error but cannot export.
     panel.on_update(None)
+    assert not getters["can_export"]()
     assert getters["export_error_text"]() == ""
     assert getters["hide_export_error"]()
 
@@ -913,9 +914,11 @@ def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
     assert not getters["hide_export_error"]()
 
 
-def test_temporal_ply_export_requires_valid_explicit_precision_settings(export_panel_module):
+@pytest.mark.parametrize("target", ("PLY", "ASOG"))
+def test_temporal_export_requires_valid_explicit_precision_settings(export_panel_module, target):
     module, state = export_panel_module
     panel = module.ExportPanel()
+    panel._format = module.ExportFormat[target]
     node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
     node.splat_data = lambda: SimpleNamespace(is_temporal=True, has_temporal_frame_rate=True, visible_count=lambda: 1)
     state.nodes = [node]
@@ -923,15 +926,26 @@ def test_temporal_ply_export_requires_valid_explicit_precision_settings(export_p
     panel._rebuild_model_records(state.nodes)
     calls = []
     module.lf.export_scene = lambda *args, **kwargs: calls.append(kwargs)
-    module.lf.ui.is_temporal_splat_export_blocked = lambda _f, _n, _fps, opacity: opacity is None
+    checks = []
 
+    def export_error(_format, _names, _fps, opacity):
+        checks.append(opacity)
+        return "Minimum alpha tolerance: 0.05" if opacity is None else ""
+
+    module.lf.ui.temporal_splat_export_error = export_error
+    panel._handle = _HandleStub()
+    panel._dirty_model("can_export", "export_error_text")
+    panel._dirty_model("can_export", "export_error_text")
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert checks == [None]
     assert not panel._can_export()
     panel._set_temporal_setting("opacity_tolerance", "0.05")
     panel._set_temporal_setting("motion_tolerance", "nan")
     assert not panel._can_export()
     panel._set_temporal_setting("motion_tolerance", "0.06")
     assert panel._can_export()
-    panel._start_export("animated.ply", ["animated"])
+    panel._start_export(f"animated.{target.lower()}", ["animated"])
     assert calls[0]["motion_tolerance"] == 0.06
     assert calls[0]["opacity_tolerance"] == 0.05
     assert "output_fps" not in calls[0]

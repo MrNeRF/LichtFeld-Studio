@@ -9,28 +9,57 @@
 #include "core/splat_data.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include <atomic>
+#include <format>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_reduce.h>
+#include <utility>
 
 namespace lfs::io {
     using namespace core;
 
-    double asog_opacity_error(const SplatData& model) {
-        const double cutoff = model.playback_timeline ? model.playback_timeline->opacity_cutoff : 0;
-        if (cutoff == asog::opacity_cutoff || !model.has_temporal_motion())
-            return 0;
-        const auto& rows = *model.temporal_rows;
-        const auto it = std::ranges::find_if(rows, [](const auto& row) { return row[2] != 1; });
-        if (it == rows.end())
-            return 0;
-        if (model.has_deleted_mask()) {
-            const auto deleted = model.deleted().cpu().contiguous();
-            const auto* mask = deleted.ptr<bool>();
-            if (std::none_of(it, rows.end(), [&](const auto& row) { return row[2] != 1 && !mask[&row - rows.data()]; }))
-                return 0;
+    namespace {
+        template <typename... Args>
+        std::string export_message(const char* key, std::format_string<Args...> fallback, Args&&... args) {
+            if (lfs::event::LocalizationManager::getInstance().hasKey(key))
+                return LOCF(key, args...);
+            return std::format(fallback, std::forward<Args>(args)...);
         }
-        return std::abs(cutoff - asog::opacity_cutoff) /
-               (1.0 - std::min(cutoff, asog::opacity_cutoff));
+
+        double cutoff_error(double cutoff) {
+            return std::abs(cutoff - asog::opacity_cutoff) /
+                   (1.0 - std::min(cutoff, asog::opacity_cutoff));
+        }
+
+        double asog_opacity_error(const SplatData& model, const bool* mask) {
+            const double cutoff = model.playback_timeline ? model.playback_timeline->opacity_cutoff : 0;
+            if (cutoff == asog::opacity_cutoff || !model.has_temporal_motion())
+                return 0;
+            const auto& rows = *model.temporal_rows;
+            const auto it = std::ranges::find_if(rows, [](const auto& row) { return row[2] != 1; });
+            if (it == rows.end())
+                return 0;
+            if (mask && std::none_of(it, rows.end(), [&](const auto& row) { return row[2] != 1 && !mask[&row - rows.data()]; }))
+                return 0;
+            return cutoff_error(cutoff);
+        }
+
+        std::string asog_opacity_message(const SplatData& model, double alpha_error) {
+            const double cutoff = model.playback_timeline ? model.playback_timeline->opacity_cutoff : 0;
+            return export_message("io.asog_opacity_tolerance",
+                                  "ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {}",
+                                  cutoff, asog::opacity_cutoff, alpha_error);
+        }
+    } // namespace
+
+    std::string asog_opacity_rejection(const SplatData& model, double tolerance) {
+        if (!model.has_temporal_motion())
+            return {};
+        const double cutoff = model.playback_timeline ? model.playback_timeline->opacity_cutoff : 0;
+        if (cutoff_error(cutoff) <= tolerance)
+            return {};
+        const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
+        const double error = asog_opacity_error(model, deleted.is_valid() ? deleted.ptr<bool>() : nullptr);
+        return error > tolerance ? asog_opacity_message(model, error) : std::string{};
     }
 
     bool temporal_ply_can_omit_cutoff(const TemporalPlaybackTimeline& timeline, double tolerance) {
@@ -48,12 +77,12 @@ namespace lfs::io {
         const std::function<bool()>& cancelled) {
         TemporalExportPrecision precision;
         if (params.motion_tolerance && (!std::isfinite(*params.motion_tolerance) || *params.motion_tolerance <= 0))
-            return make_error(ErrorCode::INVALID_DATASET, "Motion tolerance must be positive and finite");
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.motion_tolerance_invalid", "Motion tolerance must be positive and finite"));
         if (params.opacity_tolerance && ((format != core::ExportFormat::PLY && format != core::ExportFormat::ASOG) ||
                                          !std::isfinite(*params.opacity_tolerance) || *params.opacity_tolerance < 0 || *params.opacity_tolerance > 1))
-            return make_error(ErrorCode::INVALID_DATASET, "Opacity tolerance requires PLY or ASOG output and a value between zero and one");
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.opacity_tolerance_invalid", "Opacity tolerance requires PLY or ASOG output and a value between zero and one"));
         if (params.fps && (!std::isfinite(*params.fps) || *params.fps <= 0))
-            return make_error(ErrorCode::INVALID_DATASET, "Output FPS must be positive and finite");
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_invalid", "Output FPS must be positive and finite"));
         const bool to_asog = format == core::ExportFormat::ASOG;
         if (!model.has_temporal_motion() ||
             (!to_asog && format != core::ExportFormat::TRIGSBIN && format != core::ExportFormat::PLY))
@@ -67,20 +96,13 @@ namespace lfs::io {
                                     params.opacity_tolerance && temporal_ply_can_omit_cutoff(*timeline, *params.opacity_tolerance);
         const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
         const auto* mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
-        const double original_cutoff = timeline ? timeline->opacity_cutoff : 0;
-        const double alpha_error = to_asog ? asog_opacity_error(model) : 0;
+        const double alpha_error = to_asog ? asog_opacity_error(model, mask) : 0;
         const auto visible = [&](const auto& row) {
             return !mask || !mask[&row - original.data()];
         };
         if (alpha_error > 0) {
-            if (alpha_error > params.opacity_tolerance.value_or(0.0)) {
-                constexpr auto key = "io.asog_opacity_tolerance";
-                const auto message = lfs::event::LocalizationManager::getInstance().hasKey(key)
-                                         ? LOCF(key, original_cutoff, asog::opacity_cutoff, alpha_error)
-                                         : std::format("ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {}",
-                                                       original_cutoff, asog::opacity_cutoff, alpha_error);
-                return make_error(ErrorCode::UNSUPPORTED_FORMAT, message);
-            }
+            if (alpha_error > params.opacity_tolerance.value_or(0.0))
+                return make_error(ErrorCode::UNSUPPORTED_FORMAT, asog_opacity_message(model, alpha_error));
             precision.opacity_error = alpha_error;
         }
         // These are wire-format constraints. The normal writers own the
@@ -207,8 +229,9 @@ namespace lfs::io {
         }
         if (maximum.error > budget)
             return make_error(ErrorCode::UNSUPPORTED_FORMAT,
-                              std::format("Gaussian {} has the maximum sampled position error {}, above the {} scene-unit limit",
-                                          maximum.row, maximum.error, budget));
+                              export_message("io.temporal_motion_error",
+                                             "Gaussian {} has the maximum sampled position error {}, above the {} scene-unit limit",
+                                             maximum.row, maximum.error, budget));
         precision.motion_rows = std::move(converted);
         omit_cutoff();
         precision.motion_error = maximum.error;

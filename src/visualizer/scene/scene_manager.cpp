@@ -4029,15 +4029,16 @@ namespace lfs::vis {
         return scene_.getNode(scene_.getTrainingModelNodeName());
     }
 
-    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+    std::string SceneManager::temporalSplatExportError(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        const auto unavailable = [] { return std::string(LOC("scene.temporal_operation_unavailable")); };
         const bool is_gallery_format = format == core::ExportFormat::GALLERY_SCENE ||
                                        format == core::ExportFormat::GALLERY_SOG ||
                                        format == core::ExportFormat::GALLERY_SSOG ||
                                        format == core::ExportFormat::GALLERY_SPZ;
         if (is_gallery_format)
-            return hasVisibleTemporalSplats();
+            return hasVisibleTemporalSplats() ? unavailable() : std::string{};
         if (format == core::ExportFormat::COLMAP)
-            return false;
+            return {};
         const auto* live = temporalTrainingModelNode();
         size_t count = 0;
         bool temporal = false;
@@ -4045,27 +4046,33 @@ namespace lfs::vis {
             const auto* node = scene_.getNode(name);
             if (node && node->type == core::NodeType::SPLAT && node->model) {
                 if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
-                    return true;
+                    return unavailable();
                 const auto& timeline = node->model->playback_timeline;
-                if (format == core::ExportFormat::ASOG && io::asog_opacity_error(*node->model) > options.opacity_tolerance.value_or(0.0))
-                    return true;
+                if (format == core::ExportFormat::ASOG) {
+                    if (auto reason = io::asog_opacity_rejection(*node->model, options.opacity_tolerance.value_or(0.0)); !reason.empty())
+                        return reason;
+                }
                 if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
                     (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
-                    return true;
+                    return unavailable();
                 ++count;
                 temporal |= node->model->has_temporal_motion();
                 if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) {
                     if ((!timeline && !options.fps) || (timeline && options.fps && *options.fps != timeline->fps))
-                        return true;
+                        return unavailable();
                     if (format == core::ExportFormat::TRIGSBIN && timeline &&
                         (timeline->audio || timeline->requires_extended_clip_boundaries()))
-                        return true;
+                        return unavailable();
                 }
             }
         }
         if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)
-            return !temporal || count != 1;
-        return temporal && (format != core::ExportFormat::PLY || count != 1);
+            return !temporal || count != 1 ? unavailable() : std::string{};
+        return temporal && (format != core::ExportFormat::PLY || count != 1) ? unavailable() : std::string{};
+    }
+
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        return !temporalSplatExportError(format, node_names, options).empty();
     }
 
     bool SceneManager::hasVisibleTemporalSplats() const {

@@ -6427,6 +6427,18 @@ namespace lfs::python {
             "Check the native export policy for the selected splat nodes");
 
         m.def(
+            "temporal_splat_export_error",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string{};
+                },
+                                        std::string{});
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Return the native export rejection reason, or an empty string when allowed.");
+
+        m.def(
             "get_vr_state",
             [] {
                 const auto state = vis::app_store().vr_state.get();

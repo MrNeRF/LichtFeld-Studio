@@ -26,7 +26,7 @@ namespace lfs::io {
         const core::SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& options,
         const std::function<bool()>& cancelled = {});
 
-    [[nodiscard]] LFS_IO_API double asog_opacity_error(const core::SplatData& model);
+    [[nodiscard]] LFS_IO_API std::string asog_opacity_rejection(const core::SplatData& model, double tolerance);
 
     [[nodiscard]] LFS_IO_API bool temporal_ply_can_omit_cutoff(
         const core::TemporalPlaybackTimeline& timeline, double tolerance);
