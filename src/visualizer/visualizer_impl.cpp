@@ -1091,7 +1091,7 @@ namespace lfs::vis {
             }
 
             viewport_.setViewMatrix(*rotation, eye);
-            viewport_.camera.setPivot(target);
+            viewport_.camera.setPivot(target, /*show_indicator=*/false);
 
             if (rendering_manager_) {
                 if (isOnViewerThread())
@@ -1119,7 +1119,7 @@ namespace lfs::vis {
 
             Viewport& vp = rendering_manager_->resolvePanelViewport(viewport_, panel);
             vp.setViewMatrix(*rotation, eye);
-            vp.camera.setPivot(target);
+            vp.camera.setPivot(target, /*show_indicator=*/false);
 
             if (isOnViewerThread())
                 if (auto* alignment = op::ModelAlignmentOperator::active())
@@ -3206,6 +3206,7 @@ namespace lfs::vis {
         std::optional<std::chrono::steady_clock::time_point>
             project_frame_started;
         bool capture_view_rendered = false;
+        std::vector<std::shared_ptr<python::ViewportPresentationReceipt>> viewport_presentations;
         if (ledger_plan.render_views != 0 && !viewport_export_locked && !interactive_transition_settling &&
             !frame_state_.scene_render_suspended()) {
             if (!python::is_plugin_preload_running() && frame_demand.python_redraw && gui_manager_)
@@ -3216,8 +3217,11 @@ namespace lfs::vis {
             const bool preview_refresh_only =
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
+            viewport_presentations = python::capture_viewport_presentations();
             const auto vulkan_frame = vr_active_ ? vr_->mirror() : rendering_manager_->renderVulkanFrame(context);
             capture_view_rendered = vulkan_frame.rendered;
+            if (!vulkan_frame.rendered)
+                viewport_presentations.clear();
             rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
@@ -3305,6 +3309,7 @@ namespace lfs::vis {
             // Count only successful presents, including GUI-only frames.
             if (presented_gui_frame && rendering_manager_) {
                 rendering_manager_->countPresentedFrame(ledger_plan);
+                python::complete_viewport_presentations(viewport_presentations);
                 std::string reasons;
                 std::string details;
                 DirtyMask flags = 0;

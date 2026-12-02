@@ -33,6 +33,7 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/vulkan_external_tensor.hpp"
+#include "scene/point_cloud_merge.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "tools/unified_tool_registry.hpp"
 #include "training/checkpoint.hpp"
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cuda_runtime.h>
 #include <format>
 #include <glm/gtc/quaternion.hpp>
@@ -545,6 +547,16 @@ namespace lfs::vis {
             return visible_nodes;
         }
 
+        [[nodiscard]] std::vector<const core::SceneNode*> collectPointCloudNodes(const core::Scene& scene) {
+            std::vector<const core::SceneNode*> nodes;
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::POINTCLOUD && node->point_cloud) {
+                    nodes.push_back(node);
+                }
+            }
+            return nodes;
+        }
+
         [[nodiscard]] size_t visiblePointCloudPointCount(const core::Scene& scene) {
             size_t point_count = 0;
             for (const auto* node : collectVisiblePointCloudNodes(scene)) {
@@ -569,38 +581,10 @@ namespace lfs::vis {
             for (const auto* node : visible_nodes) {
                 const auto& point_cloud = *node->point_cloud;
                 const glm::mat4 world_transform = scene.getWorldTransform(node->id);
-                auto means_cpu = point_cloud.means.to(core::DataType::Float32).cpu();
-                auto means_acc = means_cpu.accessor<float, 2>();
-                const size_t point_count = static_cast<size_t>(point_cloud.size());
-
-                for (size_t i = 0; i < point_count; ++i) {
-                    const glm::vec4 world_pos = world_transform * glm::vec4(
-                                                                      means_acc(i, 0),
-                                                                      means_acc(i, 1),
-                                                                      means_acc(i, 2),
-                                                                      1.0f);
-                    merged_means.push_back(world_pos.x);
-                    merged_means.push_back(world_pos.y);
-                    merged_means.push_back(world_pos.z);
-                }
-
-                if (point_cloud.colors.dtype() == core::DataType::UInt8) {
-                    auto colors_cpu = point_cloud.colors.cpu();
-                    auto colors_acc = colors_cpu.accessor<uint8_t, 2>();
-                    for (size_t i = 0; i < point_count; ++i) {
-                        merged_colors.push_back(static_cast<float>(colors_acc(i, 0)) / 255.0f);
-                        merged_colors.push_back(static_cast<float>(colors_acc(i, 1)) / 255.0f);
-                        merged_colors.push_back(static_cast<float>(colors_acc(i, 2)) / 255.0f);
-                    }
-                } else {
-                    auto colors_cpu = point_cloud.colors.to(core::DataType::Float32).cpu();
-                    auto colors_acc = colors_cpu.accessor<float, 2>();
-                    for (size_t i = 0; i < point_count; ++i) {
-                        merged_colors.push_back(colors_acc(i, 0));
-                        merged_colors.push_back(colors_acc(i, 1));
-                        merged_colors.push_back(colors_acc(i, 2));
-                    }
-                }
+                const auto means = transformPointsToWorld(point_cloud.means, world_transform).to_vector();
+                const auto colors = pointColorsAsFloat(point_cloud.colors).to_vector();
+                merged_means.insert(merged_means.end(), means.begin(), means.end());
+                merged_colors.insert(merged_colors.end(), colors.begin(), colors.end());
             }
 
             auto merged = std::make_shared<core::PointCloud>();
@@ -623,7 +607,8 @@ namespace lfs::vis {
                     {total_points, size_t{3}},
                     core::Device::CPU);
             }
-            merged->attribute_names = visible_nodes.front()->point_cloud->attribute_names;
+            if (!visible_nodes.empty())
+                merged->attribute_names = visible_nodes.front()->point_cloud->attribute_names;
             return merged;
         }
 
@@ -1653,6 +1638,7 @@ namespace lfs::vis {
             colmap_sparse_path_.clear();
             ppisp_path_.clear();
             cached_params_.reset();
+            merged_point_cloud_cache_.reset();
         }
         mask_discovery_cache_.clear();
 
@@ -4022,18 +4008,336 @@ namespace lfs::vis {
                                                                                         : nullptr)
                                                : (options.current_geometry ? scene_.getCurrentCombinedModel()
                                                                            : scene_.getCombinedModel()));
-        // PointCloud tensors are public and can be edited in place without a Scene mutation
-        // notification. Keep the small node scan, but do not reuse a state that owns a merged
-        // point cloud unless those tensors acquire an explicit generation in the future.
+        // Public PointCloud tensors can change without a Scene mutation. Keep
+        // scanning nodes and refresh mutable ranges on every frame, while
+        // immutable publisher ranges follow their generations. A mutable sparse
+        // cloud must not force a CPU merge of an entire live dense reconstruction.
+        // Camera and selection state stays fresh.
         const auto visible_point_cloud_nodes = collectVisiblePointCloudNodes(scene_);
+        const auto point_cloud_nodes = collectPointCloudNodes(scene_);
         const auto node_active_sh_degrees = use_combined_model
                                                 ? scene_.getVisibleNodeActiveShDegrees()
                                                 : std::vector<int>{};
         const bool point_cloud_fallback = !options.metadata_only &&
                                           !hasRenderableGaussians(current_model) &&
                                           !visible_point_cloud_nodes.empty();
-        // A single visible point cloud is referenced, not copied, so its state stays valid; only a merge owns a copy.
-        const bool point_cloud_shared = point_cloud_fallback && visible_point_cloud_nodes.size() == 1;
+        std::shared_ptr<core::PointCloud> merged_point_cloud;
+        if (point_cloud_fallback && point_cloud_nodes.size() > 1) {
+            std::vector<MergedPointCloudCachePart> parts;
+            parts.reserve(point_cloud_nodes.size());
+            bool cacheable = true;
+            size_t offset = 0;
+            for (const auto* node : point_cloud_nodes) {
+                const auto& point_cloud = *node->point_cloud;
+                const size_t point_count = static_cast<size_t>(point_cloud.size());
+                if (!point_cloud.means.is_valid() || !point_cloud.colors.is_valid() ||
+                    point_cloud.colors.shape().rank() == 0 ||
+                    point_cloud.colors.shape()[0] < point_count) {
+                    cacheable = false;
+                    break;
+                }
+                MergedPointCloudCachePart part;
+                part.node_uuid = node->uuid;
+                part.source = node->point_cloud;
+                part.means = point_cloud.means;
+                part.colors = point_cloud.colors;
+                part.revision = point_cloud.render_cache_revision;
+                part.means_ptr = point_cloud.means.data_ptr();
+                part.colors_ptr = point_cloud.colors.data_ptr();
+                part.means_shape = point_cloud.means.shape();
+                part.colors_shape = point_cloud.colors.shape();
+                part.means_dtype = point_cloud.means.dtype();
+                part.colors_dtype = point_cloud.colors.dtype();
+                part.world_transform = scene_.getWorldTransform(node->id);
+                part.offset = offset;
+                part.count = static_cast<size_t>(point_cloud.size());
+                part.visible = scene_.isNodeEffectivelyVisible(node->id);
+                offset += part.count;
+                parts.push_back(std::move(part));
+            }
+            if (cacheable) {
+                const auto same_matrix = [](const glm::mat4& a, const glm::mat4& b) {
+                    for (int column = 0; column < 4; ++column)
+                        for (int row = 0; row < 4; ++row)
+                            if (a[column][row] != b[column][row])
+                                return false;
+                    return true;
+                };
+                auto& cache = merged_point_cloud_cache_;
+                const auto as_cuda_float = [](const core::Tensor& source) {
+                    core::Tensor result = source.device() == core::Device::CUDA ? source : source.cuda();
+                    if (result.dtype() != core::DataType::Float32) {
+                        result = result.to(core::DataType::Float32);
+                    }
+                    return result.contiguous();
+                };
+                const auto source_identity_matches = [](const MergedPointCloudCachePart& old,
+                                                        const MergedPointCloudCachePart& current) {
+                    return old.node_uuid == current.node_uuid &&
+                           old.means_dtype == current.means_dtype &&
+                           old.colors_dtype == current.colors_dtype;
+                };
+                const auto copy_node = [&](core::Tensor& means_destination,
+                                           core::Tensor& colors_destination,
+                                           const MergedPointCloudCachePart& part,
+                                           size_t source_begin,
+                                           size_t destination_begin,
+                                           size_t count) {
+                    if (count == 0)
+                        return;
+                    const auto means = as_cuda_float(part.source->means)
+                                           .slice(0, source_begin, source_begin + count);
+                    auto colors = as_cuda_float(part.source->colors)
+                                      .slice(0, source_begin, source_begin + count);
+                    if (part.source->colors.dtype() == core::DataType::UInt8) {
+                        colors = colors.mul(1.0f / 255.0f);
+                    }
+                    means_destination.slice(0, destination_begin, destination_begin + count)
+                        .copy_from(means);
+                    colors_destination.slice(0, destination_begin, destination_begin + count)
+                        .copy_from(colors);
+                };
+                const auto make_indices = [&](const std::vector<MergedPointCloudCachePart>& layout) {
+                    std::vector<int> indices;
+                    indices.reserve(offset);
+                    for (size_t slot = 0; slot < layout.size(); ++slot) {
+                        indices.insert(indices.end(), layout[slot].count, static_cast<int>(slot));
+                    }
+                    return std::make_shared<core::Tensor>(
+                        core::Tensor::from_vector(indices, {indices.size()}, core::Device::CPU).cuda());
+                };
+                const auto ensure_merged_view = [&] {
+                    if (!cache.merged) {
+                        cache.merged = std::make_shared<core::PointCloud>();
+                    }
+                    if (cache.logical_points == 0) {
+                        cache.merged->means = core::Tensor::zeros(
+                            {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+                        cache.merged->colors = core::Tensor::zeros(
+                            {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+                    } else {
+                        cache.merged->means = cache.means_storage.slice(0, 0, cache.logical_points);
+                        cache.merged->colors = cache.colors_storage.slice(0, 0, cache.logical_points);
+                    }
+                    cache.merged->render_cache_revision = cache.revision;
+                    cache.merged->attribute_names = point_cloud_nodes.front()->point_cloud->attribute_names;
+                };
+                const auto full_rebuild = [&](const bool deletion_rebuild) {
+                    const auto merge_begin = std::chrono::steady_clock::now();
+                    const size_t total = offset;
+                    const size_t capacity = std::max<size_t>(total, 1);
+                    cache.means_storage = core::Tensor::zeros_direct(
+                        {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                    cache.colors_storage = core::Tensor::zeros_direct(
+                        {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                    for (const auto& part : parts) {
+                        copy_node(cache.means_storage, cache.colors_storage, part, 0, part.offset, part.count);
+                    }
+                    cache.logical_points = total;
+                    cache.data_capacity = capacity;
+                    cache.parts = parts;
+                    cache.transforms.clear();
+                    cache.visibility.clear();
+                    for (const auto& part : cache.parts) {
+                        cache.transforms.push_back(part.world_transform);
+                        cache.visibility.push_back(part.visible);
+                    }
+                    cache.transform_indices = make_indices(cache.parts);
+                    ++cache.revision;
+                    cache.force_full_upload = true;
+                    cache.dirty_ranges = total == 0
+                                             ? std::vector<std::pair<size_t, size_t>>{}
+                                             : std::vector<std::pair<size_t, size_t>>{{0, total}};
+                    ensure_merged_view();
+                    ++point_cloud_render_cache_stats_.merge_builds;
+                    point_cloud_render_cache_stats_.merge_build_seconds +=
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - merge_begin).count();
+                    const size_t bytes = total * sizeof(float) * 6;
+                    point_cloud_render_cache_stats_.device_bytes_moved += bytes;
+                    if (deletion_rebuild) {
+                        point_cloud_render_cache_stats_.deletion_rebuild_bytes += bytes;
+                    }
+                };
+
+                bool rebuild = !cache.merged || cache.parts.size() != parts.size();
+                if (!rebuild) {
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        if (!source_identity_matches(cache.parts[i], parts[i])) {
+                            rebuild = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (rebuild) {
+                    const bool deletion_rebuild = cache.merged && cache.parts.size() != parts.size();
+                    full_rebuild(deletion_rebuild);
+                } else {
+                    cache.dirty_ranges.clear();
+                    cache.force_full_upload = false;
+                    bool data_changed = false;
+                    bool layout_changed = false;
+                    size_t operation_bytes = 0;
+                    size_t layout_dirty_begin = cache.logical_points;
+                    std::vector<bool> count_changed(parts.size(), false);
+                    for (size_t i = 0; i < parts.size(); ++i)
+                        parts[i].offset = cache.parts[i].offset;
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        auto& old = cache.parts[i];
+                        auto& current = parts[i];
+                        if (current.count == old.count)
+                            continue;
+                        count_changed[i] = true;
+                        const auto old_count = old.count;
+                        const auto old_logical_points = cache.logical_points;
+                        const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(current.count) -
+                                                     static_cast<std::ptrdiff_t>(old_count);
+                        const size_t suffix_begin = old.offset + old_count;
+                        const size_t suffix_count = old_logical_points - suffix_begin;
+                        if (delta > 0 && old_logical_points + static_cast<size_t>(delta) > cache.data_capacity) {
+                            const size_t new_logical_points = old_logical_points + static_cast<size_t>(delta);
+                            const size_t capacity = std::max(new_logical_points,
+                                                             std::max<size_t>(cache.data_capacity * 2, 1));
+                            core::Tensor new_means = core::Tensor::zeros_direct(
+                                {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                            core::Tensor new_colors = core::Tensor::zeros_direct(
+                                {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                            for (const auto& old_part : cache.parts) {
+                                if (old_part.count == 0)
+                                    continue;
+                                const size_t destination = old_part.offset >= suffix_begin
+                                                               ? old_part.offset + static_cast<size_t>(delta)
+                                                               : old_part.offset;
+                                new_means.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.means_storage.slice(0, old_part.offset,
+                                                                         old_part.offset + old_part.count));
+                                new_colors.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.colors_storage.slice(0, old_part.offset,
+                                                                          old_part.offset + old_part.count));
+                            }
+                            cache.means_storage = std::move(new_means);
+                            cache.colors_storage = std::move(new_colors);
+                            cache.data_capacity = capacity;
+                            cache.force_full_upload = true;
+                            operation_bytes += old_logical_points * sizeof(float) * 6;
+                        } else if (suffix_count > 0) {
+                            const size_t destination = static_cast<size_t>(
+                                static_cast<std::ptrdiff_t>(suffix_begin) + delta);
+                            const auto means_suffix = cache.means_storage
+                                                          .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                          .clone();
+                            const auto colors_suffix = cache.colors_storage
+                                                           .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                           .clone();
+                            cache.means_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(means_suffix);
+                            cache.colors_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(colors_suffix);
+                            operation_bytes += suffix_count * sizeof(float) * 6;
+                        }
+                        copy_node(cache.means_storage, cache.colors_storage, current,
+                                  0, old.offset, current.count);
+                        operation_bytes += current.count * sizeof(float) * 6;
+                        cache.logical_points = static_cast<size_t>(
+                            static_cast<std::ptrdiff_t>(old_logical_points) + delta);
+                        old.count = current.count;
+                        for (size_t j = i + 1; j < parts.size(); ++j) {
+                            parts[j].offset = static_cast<size_t>(
+                                static_cast<std::ptrdiff_t>(parts[j].offset) + delta);
+                            cache.parts[j].offset = parts[j].offset;
+                        }
+                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset);
+                        data_changed = true;
+                        layout_changed = true;
+                    }
+
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        const auto& old = cache.parts[i];
+                        const auto& current = parts[i];
+                        const bool content_changed = current.revision == 0 ||
+                                                     old.revision != current.revision ||
+                                                     old.means_ptr != current.means_ptr ||
+                                                     old.colors_ptr != current.colors_ptr ||
+                                                     old.means_shape != current.means_shape ||
+                                                     old.colors_shape != current.colors_shape ||
+                                                     old.means_dtype != current.means_dtype ||
+                                                     old.colors_dtype != current.colors_dtype;
+                        if (content_changed && current.count > 0 && !count_changed[i]) {
+                            copy_node(cache.means_storage, cache.colors_storage, current,
+                                      0, current.offset, current.count);
+                            cache.dirty_ranges.emplace_back(current.offset, current.count);
+                            operation_bytes += current.count * sizeof(float) * 6;
+                            data_changed = true;
+                        }
+                    }
+
+                    if (layout_changed && layout_dirty_begin < cache.logical_points) {
+                        cache.dirty_ranges.emplace_back(layout_dirty_begin,
+                                                        cache.logical_points - layout_dirty_begin);
+                    }
+                    std::sort(cache.dirty_ranges.begin(), cache.dirty_ranges.end());
+                    size_t range_count = 0;
+                    for (size_t i = 0; i < cache.dirty_ranges.size(); ++i) {
+                        const auto range = cache.dirty_ranges[i];
+                        if (range_count && range.first <= cache.dirty_ranges[range_count - 1].first +
+                                                              cache.dirty_ranges[range_count - 1].second) {
+                            auto& previous = cache.dirty_ranges[range_count - 1];
+                            previous.second = std::max(previous.first + previous.second,
+                                                       range.first + range.second) -
+                                              previous.first;
+                        } else {
+                            cache.dirty_ranges[range_count++] = range;
+                        }
+                    }
+                    cache.dirty_ranges.resize(range_count);
+
+                    size_t pose_changes = 0;
+                    size_t visibility_changes = 0;
+                    cache.transforms.resize(parts.size());
+                    cache.visibility.resize(parts.size());
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        if (!same_matrix(cache.parts[i].world_transform, parts[i].world_transform)) {
+                            ++pose_changes;
+                        }
+                        if (cache.parts[i].visible != parts[i].visible) {
+                            ++visibility_changes;
+                        }
+                        cache.transforms[i] = parts[i].world_transform;
+                        cache.visibility[i] = parts[i].visible;
+                    }
+                    if (layout_changed) {
+                        cache.transform_indices = make_indices(parts);
+                        operation_bytes += offset * sizeof(std::int32_t);
+                    }
+                    if (data_changed) {
+                        ++cache.revision;
+                        point_cloud_render_cache_stats_.append_device_bytes += operation_bytes;
+                        point_cloud_render_cache_stats_.device_bytes_moved += operation_bytes;
+                    }
+                    if (pose_changes) {
+                        point_cloud_render_cache_stats_.pose_device_bytes += pose_changes * sizeof(glm::mat4);
+                        point_cloud_render_cache_stats_.device_bytes_moved += pose_changes * sizeof(glm::mat4);
+                    }
+                    if (visibility_changes) {
+                        point_cloud_render_cache_stats_.visibility_device_bytes += visibility_changes * sizeof(std::uint32_t);
+                        point_cloud_render_cache_stats_.device_bytes_moved += visibility_changes * sizeof(std::uint32_t);
+                    }
+                    cache.logical_points = offset;
+                    cache.parts = parts;
+                    ensure_merged_view();
+                    if (!data_changed && !pose_changes && !visibility_changes) {
+                        ++point_cloud_render_cache_stats_.cache_hits;
+                    }
+                }
+                merged_point_cloud = merged_point_cloud_cache_.merged;
+            } else {
+                merged_point_cloud_cache_.reset();
+            }
+        } else {
+            merged_point_cloud_cache_.reset();
+        }
+        // A single point cloud is referenced, not copied, so its state stays valid; only a merge owns a copy.
+        const bool point_cloud_shared = point_cloud_fallback && point_cloud_nodes.size() == 1;
         if ((!point_cloud_fallback ||
              (point_cloud_shared && cached_render_state_ &&
               cached_render_state_->point_cloud == visible_point_cloud_nodes.front()->point_cloud.get())) &&
@@ -4079,13 +4383,26 @@ namespace lfs::vis {
         // Fall back to the visible point cloud whenever the active splat model is absent or empty.
         // This keeps dataset "ready" scenes renderable before training has produced gaussians.
         if (!options.metadata_only && !hasRenderableGaussians(state.combined_model)) {
-            if (visible_point_cloud_nodes.size() > 1) {
-                state.owned_point_cloud = buildMergedVisiblePointCloud(scene_, visible_point_cloud_nodes);
+            if (point_cloud_nodes.size() > 1) {
+                state.owned_point_cloud = merged_point_cloud
+                                              ? std::move(merged_point_cloud)
+                                              : buildMergedVisiblePointCloud(scene_, visible_point_cloud_nodes);
                 state.point_cloud = state.owned_point_cloud.get();
                 state.point_cloud_transform =
                     rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f));
-            }
-            if (visible_point_cloud_nodes.size() == 1) {
+                if (!merged_point_cloud_cache_.transforms.empty() && state.owned_point_cloud == merged_point_cloud_cache_.merged) {
+                    state.point_cloud_model_transforms.reserve(merged_point_cloud_cache_.transforms.size());
+                    for (const auto& transform : merged_point_cloud_cache_.transforms) {
+                        state.point_cloud_model_transforms.push_back(
+                            rendering::dataWorldTransformToVisualizerWorld(transform));
+                    }
+                    state.point_cloud_transform_indices = merged_point_cloud_cache_.transform_indices;
+                    state.point_cloud_visibility_mask = merged_point_cloud_cache_.visibility;
+                    state.point_cloud_dirty_ranges = merged_point_cloud_cache_.dirty_ranges;
+                    state.point_cloud_revision = merged_point_cloud_cache_.revision;
+                    state.point_cloud_force_full_upload = merged_point_cloud_cache_.force_full_upload;
+                }
+            } else if (visible_point_cloud_nodes.size() == 1) {
                 state.point_cloud = visible_point_cloud_nodes.front()->point_cloud.get();
                 state.point_cloud_transform = rendering::dataWorldTransformToVisualizerWorld(
                     scene_.getWorldTransform(visible_point_cloud_nodes.front()->id));
@@ -4230,6 +4547,11 @@ namespace lfs::vis {
         SceneRenderState result = *cached_render_state_;
         result.owned_combined_model = std::move(owned_combined_model);
         return result;
+    }
+
+    SceneManager::PointCloudRenderCacheStats SceneManager::pointCloudRenderCacheStats() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return point_cloud_render_cache_stats_;
     }
 
     void SceneManager::completePendingSelectionCounts() const {

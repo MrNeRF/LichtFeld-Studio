@@ -100,6 +100,11 @@ float calcDepth(vec3 p) {
 void main() {
     GridUniform u = grid_buffer.grids[push.grid_index];
     int plane = clamp(int(u.view_position_plane.w), 0, 2);
+    // A camera on the grid plane projects the same axis over the whole image.
+    // Camera navigation often reaches this exact pose (the first SLAM frame).
+    if (abs(dot(u.view_position_plane.xyz, planes[plane].xyz)) < 1e-5) {
+        discard;
+    }
     vec3 p = rayOrigin;
     vec3 v = normalize(rayDir);
 

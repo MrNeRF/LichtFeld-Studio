@@ -1522,13 +1522,19 @@ namespace lfs::vis {
 
         // Uploads `src` as `dtype`: a device copy into `dst.shared` when possible, else
         // host staging into `dst.staged`. No copy is in flight when this returns, and a
-        // failed synchronise fails the frame.
-        [[nodiscard]] lfs::Result<void> uploadPoints(VkCommandBuffer cb,
-                                                     const lfs::core::Tensor& src,
-                                                     const lfs::core::DataType dtype,
-                                                     const VkBufferUsageFlags usage,
-                                                     PointBuffer& dst,
-                                                     const char* const what) {
+        // failed synchronise fails the frame. When `incremental` is true and `dirty_ranges`
+        // is non-empty, only the dirty row slices are copied into `dst.shared` if it already
+        // has enough capacity.
+        [[nodiscard]] lfs::Result<void> uploadPoints(
+            VkCommandBuffer cb,
+            const lfs::core::Tensor& src,
+            const lfs::core::DataType dtype,
+            const VkBufferUsageFlags usage,
+            PointBuffer& dst,
+            const char* const what,
+            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges = nullptr,
+            const bool incremental = false,
+            const bool scale_u8_colors = false) {
             const auto failure = [what](std::string detail) {
                 return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
@@ -1538,27 +1544,79 @@ namespace lfs::vis {
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 }));
             };
+            const auto convert_slice = [dtype, scale_u8_colors](const lfs::core::Tensor& t) {
+                if (t.dtype() == dtype) {
+                    return t;
+                }
+                if (scale_u8_colors && t.dtype() == lfs::core::DataType::UInt8 &&
+                    dtype == lfs::core::DataType::Float32) {
+                    return t.to(lfs::core::DataType::Float32) / 255.0f;
+                }
+                return t.to(dtype);
+            };
+            const std::size_t n_rows = src.size(0);
+            const bool use_dirty = incremental && dirty_ranges && !dirty_ranges->empty();
+            if (use_dirty) {
+                for (const auto& [begin, count] : *dirty_ranges) {
+                    if (count == 0 || begin > n_rows || count > n_rows - begin) {
+                        return failure("Invalid point-cloud dirty range");
+                    }
+                }
+            }
             bool copied = false;
             if (!device_copy_failed && context->externalMemoryInteropEnabled()) {
                 try {
                     if (!upload_stream.valid() && !upload_stream.init()) {
                         throw std::runtime_error(upload_stream.lastError());
                     }
-                    if (!dst.shared.is_valid() || !(dst.shared.shape() == src.shape()) ||
-                        dst.shared.dtype() != dtype) {
-                        dst.shared = {};
-                        auto tensor = makeVulkanExternalTensor(*context, src.shape(), dtype, src.size(0),
-                                                               std::format("point_cloud.{}", what).c_str(), usage);
-                        if (!tensor) {
-                            throw std::runtime_error(tensor.error());
+                    const bool shape_compatible =
+                        dst.shared.is_valid() &&
+                        dst.shared.dtype() == dtype &&
+                        dst.shared.ndim() == src.ndim() &&
+                        (src.ndim() < 2 || dst.shared.size(1) == src.size(1));
+                    const bool can_patch_in_place =
+                        use_dirty && shape_compatible && dst.shared.size(0) >= n_rows;
+                    if (can_patch_in_place) {
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        for (const auto& [begin, count] : *dirty_ranges) {
+                            const auto src_slice = convert_slice(src.slice(0, begin, begin + count));
+                            dst.shared.slice(0, begin, begin + count).copy_from(src_slice);
                         }
-                        tensor->set_stream(upload_stream.stream());
-                        dst.shared = std::move(*tensor);
+                        copied = true;
+                    } else {
+                        const bool growable = dirty_ranges != nullptr;
+                        const bool exact_fit = shape_compatible && dst.shared.size(0) == n_rows;
+                        const bool capacity_fit = growable && shape_compatible && dst.shared.size(0) >= n_rows;
+                        if (!exact_fit && !capacity_fit) {
+                            const std::size_t alloc_rows =
+                                growable
+                                    ? std::max<std::size_t>(
+                                          n_rows,
+                                          dst.shared.is_valid() ? dst.shared.size(0) * 2 : n_rows)
+                                    : n_rows;
+                            const lfs::core::TensorShape alloc_shape =
+                                src.ndim() == 2
+                                    ? lfs::core::TensorShape{alloc_rows, src.size(1)}
+                                    : lfs::core::TensorShape{alloc_rows};
+                            dst.shared = {};
+                            auto tensor = makeVulkanExternalTensor(*context, alloc_shape, dtype, alloc_rows,
+                                                                   std::format("point_cloud.{}", what).c_str(), usage);
+                            if (!tensor) {
+                                throw std::runtime_error(tensor.error());
+                            }
+                            tensor->set_stream(upload_stream.stream());
+                            dst.shared = std::move(*tensor);
+                        }
+                        // The trainer read epoch is installed on the current (render) stream.
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        const auto full_src = convert_slice(src);
+                        if (dst.shared.size(0) == n_rows) {
+                            dst.shared.copy_from(full_src);
+                        } else if (n_rows > 0) {
+                            dst.shared.slice(0, 0, n_rows).copy_from(full_src);
+                        }
+                        copied = true;
                     }
-                    // The trainer read epoch is installed on the current (render) stream.
-                    lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
-                    dst.shared.copy_from(src);
-                    copied = true;
                 } catch (const std::exception& e) {
                     LOG_WARN("Point-cloud {} device copy failed, using host staging: {}", what, e.what());
                     device_copy_failed = true;
@@ -1572,7 +1630,7 @@ namespace lfs::vis {
                 return {};
             }
             dst.shared = {};
-            const auto host = (src.dtype() == dtype ? src : src.to(dtype)).to(lfs::core::Device::CPU).contiguous();
+            const auto host = convert_slice(src).to(lfs::core::Device::CPU).contiguous();
             if (auto r = uploadInto(cb, usage, host.data_ptr(), host.bytes(), dst.staged, what); !r) {
                 return failure(std::move(r.error()));
             }
@@ -1600,13 +1658,32 @@ namespace lfs::vis {
                 return std::unexpected<std::string>("deleted mask must match positions");
             }
 
-            // positions
             const void* pos_key = req.positions->ptr<float>();
-            if (pos_key != cache.cached_positions_ptr || cache.cached_positions_count != n_points ||
-                cache.cached_positions_revision != req.positions_revision ||
-                binding(cache.positions).buffer == VK_NULL_HANDLE) {
+            const void* col_key = req.colors->data_ptr();
+            const lfs::core::DataType col_dtype = req.colors->dtype();
+            const bool pos_same_identity =
+                pos_key == cache.cached_positions_ptr && binding(cache.positions).buffer != VK_NULL_HANDLE;
+            const bool col_same_identity =
+                col_key == cache.cached_colors_ptr &&
+                cache.cached_colors_dtype == col_dtype &&
+                binding(cache.colors).buffer != VK_NULL_HANDLE;
+            const bool pos_changed =
+                !pos_same_identity || cache.cached_positions_count != n_points ||
+                cache.cached_positions_revision != req.positions_revision;
+            const bool col_changed =
+                !col_same_identity || cache.cached_colors_count != n_points ||
+                cache.cached_colors_revision != req.colors_revision;
+            const bool incremental =
+                pos_same_identity && col_same_identity &&
+                cache.cached_positions_count == cache.cached_colors_count &&
+                cache.cached_positions_count <= n_points &&
+                !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
+
+            // positions
+            if (pos_changed) {
                 if (auto r = uploadPoints(cb, *req.positions, lfs::core::DataType::Float32,
-                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.positions, "positions");
+                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.positions, "positions",
+                                          req.dirty_ranges, incremental);
                     !r) {
                     return std::unexpected(std::string(r.error().detail()));
                 }
@@ -1615,24 +1692,14 @@ namespace lfs::vis {
                 cache.cached_positions_revision = req.positions_revision;
             }
 
-            // colors (handle uint8 / float alike via Tensor::to). Key on the *source*
+            // colors (handle uint8 / float alike via convert_slice). Key on the *source*
             // tensor like positions above — keying on the converted temporary's pointer
             // compares a fresh per-frame allocation each time, which both dangles and
             // defeats the cache (forcing a full re-upload every frame for uint8 colors).
-            const void* col_key = req.colors->data_ptr();
-            const lfs::core::DataType col_dtype = req.colors->dtype();
-            if (col_key != cache.cached_colors_ptr || cache.cached_colors_count != n_points ||
-                cache.cached_colors_revision != req.colors_revision ||
-                cache.cached_colors_dtype != col_dtype ||
-                binding(cache.colors).buffer == VK_NULL_HANDLE) {
-                const lfs::core::Tensor colors_f32 =
-                    col_dtype == lfs::core::DataType::Float32
-                        ? *req.colors
-                        : (col_dtype == lfs::core::DataType::UInt8
-                               ? req.colors->to(lfs::core::DataType::Float32) / 255.0f
-                               : req.colors->to(lfs::core::DataType::Float32));
-                if (auto r = uploadPoints(cb, colors_f32, lfs::core::DataType::Float32,
-                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.colors, "colors");
+            if (col_changed) {
+                if (auto r = uploadPoints(cb, *req.colors, lfs::core::DataType::Float32,
+                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.colors, "colors",
+                                          req.dirty_ranges, incremental, /*scale_u8_colors=*/true);
                     !r) {
                     return std::unexpected(std::string(r.error().detail()));
                 }

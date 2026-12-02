@@ -91,6 +91,11 @@ void reject() {
 }
 
 void main() {
+    if (any(isnan(in_position))) {
+        reject();
+        return;
+    }
+
     if ((PC_FLAGS & FLAG_HAS_DELETED) != 0 &&
         deleted_mask[gl_VertexIndex] != 0u) {
         reject();
@@ -196,10 +201,10 @@ void main() {
     float radius_px;
     if (orthographic && !equirectangular) {
         float pixels_per_world = max(pc.voxel_focal_ortho.z, 1e-5);
-        radius_px = max(1.0, ceil(voxel * pixels_per_world * 0.5));
+        radius_px = max(1.0, voxel * pixels_per_world * 0.5);
     } else {
         float focal_y = max(pc.voxel_focal_ortho.y, 1.0);
-        radius_px = max(1.0, ceil(voxel * focal_y / max(view_z_positive, 1e-4)));
+        radius_px = max(1.0, voxel * focal_y / max(view_z_positive, 1e-4));
     }
 
     float max_size = float(PC_MAX_POINT_SIZE > 0 ? PC_MAX_POINT_SIZE : 64);

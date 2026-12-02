@@ -985,6 +985,7 @@ set(TEST_FILES
     test_point_cloud_raster_orientation.cpp
     test_point_cloud_vulkan_projection.cpp
     test_point_cloud_selection_overlay.cpp
+    test_point_cloud_render_cache_oracle.cpp
     test_viewport_grid.cpp
     test_theme_registry.cpp
     test_viewport.cpp
@@ -1054,6 +1055,7 @@ set(TEST_FILES
     test_llmdet_backbones.cpp
     test_weight_file_paths.cpp
     test_model_cache.cpp
+    test_moge.cpp
     test_moge2.cpp
     test_lpips.cpp
     test_sam2.cpp
@@ -2425,4 +2427,61 @@ set_tests_properties(OpacityGradients PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 if(WIN32)
     set_tests_properties(OpacityGradients PROPERTIES ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+endif()
+
+# Native SLAM and PopSift unit tests.
+if(TARGET lfs::popsift)
+    add_executable(popsift_input_size_tests test_popsift_input_size.cpp)
+    target_link_libraries(popsift_input_size_tests PRIVATE lfs::popsift GTest::gtest_main CUDA::cudart)
+    target_compile_features(popsift_input_size_tests PRIVATE cxx_std_23)
+    target_include_directories(popsift_input_size_tests PRIVATE ${CMAKE_SOURCE_DIR}/external)
+    target_compile_definitions(popsift_input_size_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+    add_test(NAME popsift_input_size_tests COMMAND $<TARGET_FILE:popsift_input_size_tests> --gtest_color=no)
+    set_tests_properties(popsift_input_size_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR} LABELS "cuda" TIMEOUT 300)
+endif()
+
+if(TARGET lfs_slam)
+    add_executable(slam_gravity_tests test_slam_gravity.cpp)
+    target_include_directories(slam_gravity_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/slam/include ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_gravity_tests PRIVATE glm::glm GTest::gtest_main)
+    target_compile_features(slam_gravity_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)
+    set_tests_properties(slam_gravity_tests PROPERTIES LABELS "slam;fast;cpu" TIMEOUT 60)
+
+    add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
+    target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam GTest::gtest_main CUDA::cudart)
+    target_compile_features(slam_native_engine_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_native_engine_tests COMMAND $<TARGET_FILE:slam_native_engine_tests> --gtest_color=no)
+    set_tests_properties(slam_native_engine_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cuda" TIMEOUT 120)
+
+    add_executable(slam_triangulation_matching_tests test_slam_triangulation_matching.cpp)
+    target_include_directories(slam_triangulation_matching_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_triangulation_matching_tests PRIVATE lfs_slam GTest::gtest_main CUDA::cudart)
+    target_compile_features(slam_triangulation_matching_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_triangulation_matching_tests COMMAND $<TARGET_FILE:slam_triangulation_matching_tests> --gtest_color=no)
+    set_tests_properties(slam_triangulation_matching_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;cuda" TIMEOUT 300)
+
+    add_executable(slam_rig_rectify_tests test_slam_rig_rectify.cpp)
+    target_include_directories(slam_rig_rectify_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_rig_rectify_tests PRIVATE lfs_slam GTest::gtest_main nlohmann_json::nlohmann_json)
+    target_compile_features(slam_rig_rectify_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_rig_rectify_tests COMMAND $<TARGET_FILE:slam_rig_rectify_tests> --gtest_color=no)
+    set_tests_properties(slam_rig_rectify_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;rig" TIMEOUT 300)
+
+    add_executable(slam_live_export_tests test_slam_live_export.cpp test_main.cpp)
+    target_include_directories(slam_live_export_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
+    target_compile_features(slam_live_export_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_live_export_tests COMMAND $<TARGET_FILE:slam_live_export_tests> --gtest_color=no)
+    set_tests_properties(slam_live_export_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;live" TIMEOUT 300)
+
+    if(TARGET lfs_visualizer)
+        add_executable(slam_scene_publisher_tests test_slam_scene_publisher.cpp)
+        target_include_directories(slam_scene_publisher_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+        target_link_libraries(slam_scene_publisher_tests PRIVATE lfs_visualizer lfs_slam lfs_core GTest::gtest_main CUDA::cudart)
+        target_compile_features(slam_scene_publisher_tests PRIVATE cxx_std_23)
+        add_test(NAME slam_scene_publisher_tests COMMAND $<TARGET_FILE:slam_scene_publisher_tests> --gtest_color=no)
+        set_tests_properties(slam_scene_publisher_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;visualizer" TIMEOUT 120)
+    endif()
 endif()

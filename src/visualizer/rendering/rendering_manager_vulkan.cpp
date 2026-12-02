@@ -3123,15 +3123,20 @@ namespace lfs::vis {
             }
 
             if ((frame_settings.point_cloud_mode || !panel_has_visible_gaussian_model) && has_point_cloud && !panel_model) {
-                const std::vector<glm::mat4> point_cloud_transforms = {frame_ctx.scene_state.point_cloud_transform};
+                const bool use_multi_pc = frame_ctx.scene_state.point_cloud_model_transforms.size() > 1;
+                const std::vector<glm::mat4> single_pc_transforms = {frame_ctx.scene_state.point_cloud_transform};
+                const auto& point_cloud_transforms = use_multi_pc
+                                                         ? frame_ctx.scene_state.point_cloud_model_transforms
+                                                         : single_pc_transforms;
                 const auto state = buildSplitViewPointCloudPanelRenderState(frame_ctx, panel_size, &source_viewport);
                 lfs::rendering::PointCloudRenderRequest request{
                     .frame_view = state.frame_view,
                     .render = state.render,
                     .scene =
                         {.model_transforms = &point_cloud_transforms,
-                         .transform_indices = nullptr,
-                         .node_visibility_mask = {}},
+                         .transform_indices = use_multi_pc ? frame_ctx.scene_state.point_cloud_transform_indices : nullptr,
+                         .node_visibility_mask = use_multi_pc ? frame_ctx.scene_state.point_cloud_visibility_mask
+                                                              : std::vector<bool>{}},
                     .filters = state.filters,
                     .overlay = state.overlay,
                     .transparent_background =
@@ -3910,10 +3915,18 @@ namespace lfs::vis {
                                         compare_error = auxiliary_engine.error();
                                     }
                                 } else if (use_point_cloud_compare && has_point_cloud) {
-                                    const std::vector<glm::mat4> point_cloud_transforms = {
+                                    const bool use_multi_pc = frame_ctx.scene_state.point_cloud_model_transforms.size() > 1;
+                                    const std::vector<glm::mat4> single_pc_transforms = {
                                         frame_ctx.scene_state.point_cloud_transform};
+                                    const auto& point_cloud_transforms = use_multi_pc
+                                                                             ? frame_ctx.scene_state.point_cloud_model_transforms
+                                                                             : single_pc_transforms;
                                     auto point_request = buildPointCloudRenderRequest(
                                         frame_ctx, render_gt_size, point_cloud_transforms);
+                                    if (use_multi_pc) {
+                                        point_request.scene.transform_indices = frame_ctx.scene_state.point_cloud_transform_indices;
+                                        point_request.scene.node_visibility_mask = frame_ctx.scene_state.point_cloud_visibility_mask;
+                                    }
                                     point_request.frame_view = request.frame_view;
                                     if (auto auxiliary_engine = ensure_auxiliary_rendering_engine(); auxiliary_engine) {
                                         auto rendered = (*auxiliary_engine)->renderPointCloudImage(*frame_ctx.scene_state.point_cloud, point_request);
@@ -4367,12 +4380,22 @@ namespace lfs::vis {
             const std::vector<glm::mat4>* transforms_for_request = nullptr;
             if (frame_settings.point_cloud_mode && has_visible_gaussian_model) {
                 transforms_for_request = &frame_ctx.scene_state.model_transforms;
+            } else if (frame_ctx.scene_state.point_cloud_model_transforms.size() > 1) {
+                transforms_for_request = &frame_ctx.scene_state.point_cloud_model_transforms;
             } else {
                 point_cloud_transforms_storage = {frame_ctx.scene_state.point_cloud_transform};
                 transforms_for_request = &point_cloud_transforms_storage;
             }
             auto pc_request = buildPointCloudRenderRequest(
                 frame_ctx, render_size, *transforms_for_request);
+            if (!(frame_settings.point_cloud_mode && has_visible_gaussian_model) &&
+                frame_ctx.scene_state.point_cloud_model_transforms.size() > 1) {
+                pc_request.scene.transform_indices = frame_ctx.scene_state.point_cloud_transform_indices;
+                pc_request.scene.node_visibility_mask = frame_ctx.scene_state.point_cloud_visibility_mask;
+                pc_request.scene.dirty_ranges = &frame_ctx.scene_state.point_cloud_dirty_ranges;
+                pc_request.scene.data_revision = frame_ctx.scene_state.point_cloud_revision;
+                pc_request.scene.force_full_upload = frame_ctx.scene_state.point_cloud_force_full_upload;
+            }
 
             // Vulkan-native path: skip CUDA staging, drive an external VkImage
             // straight through the same plumbing the VkSplat backend uses.
@@ -4422,8 +4445,14 @@ namespace lfs::vis {
                     fillPointCloudVulkanRequest(vk_req, pc_request, frame_settings);
                 vk_req.positions = positions_ptr;
                 vk_req.colors = colors_ptr;
-                vk_req.positions_revision = data_revision;
-                vk_req.colors_revision = data_revision;
+                vk_req.positions_revision = pc_request.scene.data_revision != 0
+                                                ? pc_request.scene.data_revision
+                                                : data_revision;
+                vk_req.colors_revision = pc_request.scene.data_revision != 0
+                                             ? pc_request.scene.data_revision
+                                             : data_revision;
+                vk_req.dirty_ranges = pc_request.scene.dirty_ranges;
+                vk_req.force_full_upload = pc_request.scene.force_full_upload;
                 if (frame_settings.point_cloud_mode && has_visible_gaussian_model &&
                     model->has_deleted_mask() && model->deleted_mask_matches_size()) {
                     vk_req.deleted_mask = &model->deleted();

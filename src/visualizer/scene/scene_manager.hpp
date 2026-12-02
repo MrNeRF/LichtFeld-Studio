@@ -253,6 +253,18 @@ namespace lfs::vis {
         // transform/selection aggregates; the two caches are distinct.
         SceneRenderState buildRenderState(SceneRenderStateOptions options = {}) const;
 
+        struct PointCloudRenderCacheStats {
+            size_t merge_builds = 0;
+            size_t cache_hits = 0;
+            double merge_build_seconds = 0;
+            size_t device_bytes_moved = 0;
+            size_t append_device_bytes = 0;
+            size_t pose_device_bytes = 0;
+            size_t visibility_device_bytes = 0;
+            size_t deletion_rebuild_bytes = 0;
+        };
+        [[nodiscard]] PointCloudRenderCacheStats pointCloudRenderCacheStats() const;
+
         // Direct info queries
         struct SceneInfo {
             bool has_model = false;
@@ -486,6 +498,54 @@ namespace lfs::vis {
         bool consolidated_compaction_pending_ = false;
 
         [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+
+        struct MergedPointCloudCachePart {
+            core::Uuid node_uuid;
+            std::shared_ptr<const core::PointCloud> source;
+            core::Tensor means;
+            core::Tensor colors;
+            uint64_t revision = 0;
+            const void* means_ptr = nullptr;
+            const void* colors_ptr = nullptr;
+            core::TensorShape means_shape;
+            core::TensorShape colors_shape;
+            core::DataType means_dtype = core::DataType::Float32;
+            core::DataType colors_dtype = core::DataType::Float32;
+            glm::mat4 world_transform{1.0f};
+            size_t offset = 0;
+            size_t count = 0;
+            bool visible = false;
+        };
+        struct MergedPointCloudCache {
+            std::vector<MergedPointCloudCachePart> parts;
+            std::shared_ptr<core::PointCloud> merged;
+            core::Tensor means_storage;
+            core::Tensor colors_storage;
+            std::shared_ptr<core::Tensor> transform_indices;
+            std::vector<glm::mat4> transforms;
+            std::vector<bool> visibility;
+            std::vector<std::pair<size_t, size_t>> dirty_ranges;
+            uint64_t revision = 0;
+            bool force_full_upload = false;
+            size_t logical_points = 0;
+            size_t data_capacity = 0;
+            void reset() {
+                parts.clear();
+                merged.reset();
+                means_storage = {};
+                colors_storage = {};
+                transform_indices.reset();
+                transforms.clear();
+                visibility.clear();
+                dirty_ranges.clear();
+                revision = 0;
+                force_full_upload = false;
+                logical_points = 0;
+                data_capacity = 0;
+            }
+        };
+        mutable MergedPointCloudCache merged_point_cloud_cache_;
+        mutable PointCloudRenderCacheStats point_cloud_render_cache_stats_;
 
         mutable std::shared_ptr<const SceneRenderState> cached_render_state_;
         mutable std::uint64_t cached_render_scene_generation_ = 0;

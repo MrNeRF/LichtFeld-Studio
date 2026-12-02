@@ -44,6 +44,7 @@
 #include "py_selection.hpp"
 #include "py_shaders.hpp"
 #include "py_signals.hpp"
+#include "py_slam.hpp"
 #include "py_splat_data.hpp"
 #include "py_splat_simplify.hpp"
 #include "py_store.hpp"
@@ -3704,6 +3705,9 @@ NB_MODULE(lichtfeld, m) {
 
     // Register Tensor class
     lfs::python::register_tensor(m);
+
+    auto slam_module = m.def_submodule("slam", "Native calibrated camera tracking");
+    lfs::python::register_slam(slam_module);
 
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");

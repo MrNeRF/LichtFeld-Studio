@@ -27,6 +27,8 @@
 #include "gui/vram_hud_sample_policy.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
+#include "rendering/camera_frustum_style.hpp"
+#include "scene/slam_viewport_overlay.hpp"
 #include "window/vulkan_result.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -1553,6 +1555,252 @@ namespace lfs::vis::gui {
             }
         }
 
+        struct ProjectedWorldPoint {
+            glm::vec2 screen{0.0f};
+            float depth = 0.0f;
+        };
+
+        [[nodiscard]] std::optional<ProjectedWorldPoint> projectWorldPointToPanel(
+            const VulkanGuidePanelTarget& panel,
+            const RenderSettings& settings,
+            const glm::vec3& world) {
+            const auto& camera = panel.camera_override;
+            const bool orthographic = !camera && settings.orthographic;
+            const glm::mat3 rotation = camera ? camera->rotation : panel.viewport->getRotationMatrix();
+            const glm::vec3 translation = camera ? camera->translation : panel.viewport->getTranslation();
+            const glm::vec3 view = glm::transpose(rotation) * (world - translation);
+            if (camera ? camera->equirectangular : settings.equirectangular) {
+                const float len = glm::length(view);
+                if (!std::isfinite(len) || len <= 1e-6f)
+                    return std::nullopt;
+                const glm::vec3 dir = view / len;
+                const auto uv = lfs::rendering::envmath::equirectUvForDirection({dir.x, dir.y, dir.z});
+                const glm::vec2 screen = panel.pos + glm::vec2(uv.u * panel.size.x, uv.v * panel.size.y);
+                return ProjectedWorldPoint{.screen = screen, .depth = len};
+            }
+            const float depth = -view.z;
+            if (!orthographic && depth <= 1e-3f)
+                return std::nullopt;
+            const auto [focal_x, focal_y] = lfs::rendering::computePixelFocalLengths(
+                panel.render_size, settings.focal_length_mm);
+            const auto [fx, fy, cx, cy] = camera && camera->intrinsics
+                                              ? *camera->intrinsics
+                                              : lfs::rendering::CameraIntrinsics{focal_x, focal_y,
+                                                                                 panel.render_size.x * 0.5f,
+                                                                                 panel.render_size.y * 0.5f};
+            glm::vec2 proj;
+            if (orthographic) {
+                const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+                if (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f)
+                    return std::nullopt;
+                proj = glm::vec2(cx + view.x * ortho_scale, cy - view.y * ortho_scale);
+            } else {
+                proj = glm::vec2(cx + view.x * fx / depth, cy - view.y * fy / depth);
+            }
+            const glm::vec2 screen = renderToPanelScreen(panel, proj);
+            if (!std::isfinite(screen.x) || !std::isfinite(screen.y))
+                return std::nullopt;
+            const glm::vec2 pmin = panel.pos - glm::vec2(32.0f);
+            const glm::vec2 pmax = panel.pos + panel.size + glm::vec2(32.0f);
+            if (screen.x < pmin.x || screen.y < pmin.y || screen.x > pmax.x || screen.y > pmax.y)
+                return std::nullopt;
+            return ProjectedWorldPoint{.screen = screen, .depth = std::max(depth, 1e-3f)};
+        }
+
+        void appendProjectedCircle(VulkanViewportPassParams& params,
+                                   const VulkanGuidePanelTarget& panel,
+                                   const RenderSettings& settings,
+                                   const glm::vec3& world,
+                                   const float radius,
+                                   const glm::vec4& color,
+                                   const bool depth_aware = true) {
+            const auto p = projectWorldPointToPanel(panel, settings, world);
+            if (!p || radius <= 0.0f || color.a <= 0.0f)
+                return;
+            if (p->screen.x < panel.pos.x || p->screen.y < panel.pos.y ||
+                p->screen.x > panel.pos.x + panel.size.x || p->screen.y > panel.pos.y + panel.size.y) {
+                return;
+            }
+            const float extent = radius + 2.0f;
+            const float d = depth_aware ? p->depth : 0.0f;
+            appendShapeOverlayQuad(params.shape_overlay_triangles,
+                                   params.viewport_pos,
+                                   params.viewport_size,
+                                   p->screen + glm::vec2(-extent, -extent),
+                                   p->screen + glm::vec2(extent, -extent),
+                                   p->screen + glm::vec2(extent, extent),
+                                   p->screen + glm::vec2(-extent, extent),
+                                   p->screen,
+                                   p->screen,
+                                   color,
+                                   {1.0f, 0.0f, radius, 1.0f},
+                                   d, d, d, d);
+        }
+
+        void appendProjectedFilledTriangle(VulkanViewportPassParams& params,
+                                           const VulkanGuidePanelTarget& panel,
+                                           const RenderSettings& settings,
+                                           const glm::vec3& wa,
+                                           const glm::vec3& wb,
+                                           const glm::vec3& wc,
+                                           const glm::vec4& color_a,
+                                           const glm::vec4& color_b,
+                                           const glm::vec4& color_c,
+                                           const bool depth_aware = true) {
+            const auto pa = projectWorldPointToPanel(panel, settings, wa);
+            const auto pb = projectWorldPointToPanel(panel, settings, wb);
+            const auto pc = projectWorldPointToPanel(panel, settings, wc);
+            if (!pa || !pb || !pc)
+                return;
+            const glm::vec4 sp{3.0f, 1.0f, 0.0f, 1.0f};
+            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                       pa->screen, {}, {}, color_a, sp, depth_aware ? pa->depth : 0.0f);
+            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                       pb->screen, {}, {}, color_b, sp, depth_aware ? pb->depth : 0.0f);
+            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                       pc->screen, {}, {}, color_c, sp, depth_aware ? pc->depth : 0.0f);
+        }
+
+        void appendSlamLiveOverlays(VulkanViewportPassParams& params,
+                                    const VulkanGuidePanelTarget& panel,
+                                    const RenderSettings& settings,
+                                    const SceneManager& scene_manager) {
+            const auto overlay = getSlamLiveOverlayData();
+            if (!overlay.active || !overlay.options.show_overlays)
+                return;
+            const auto& scene = scene_manager.getScene();
+            const auto root_uuid = core::Uuid::from_string(overlay.root_uuid);
+            const auto* root_node = root_uuid ? scene.getNodeByUuid(*root_uuid) : nullptr;
+            if (!root_node || !scene.isNodeEffectivelyVisible(root_node->id))
+                return;
+
+            const float unit = std::max(0.15f, overlay.scale_unit);
+
+            // 1. Glowing cyan-to-amber continuous trajectory ribbon.
+            size_t total_segs = 0;
+            if (overlay.options.show_trajectory_ribbon) {
+                for (const auto& seg : overlay.trajectory_segments) {
+                    if (seg.size() >= 2)
+                        total_segs += seg.size() - 1;
+                }
+            }
+            if (total_segs > 0) {
+                size_t seg_idx = 0;
+                const float inv_total = 1.0f / static_cast<float>(std::max<size_t>(1, total_segs));
+                for (const auto& poly : overlay.trajectory_segments) {
+                    for (size_t i = 1; i < poly.size(); ++i, ++seg_idx) {
+                        const float s = static_cast<float>(seg_idx + 1) * inv_total;
+                        const float tail = std::clamp((s - 0.85f) / 0.15f, 0.0f, 1.0f);
+                        const glm::vec3 rgb(
+                            std::clamp(0.05f + 0.15f * s + 0.80f * tail, 0.0f, 1.0f),
+                            std::clamp(0.68f + 0.28f * s - 0.18f * tail, 0.0f, 1.0f),
+                            std::clamp(0.95f + 0.05f * s - 0.72f * tail, 0.0f, 1.0f));
+                        addProjectedOverlayLine(params, panel, settings, poly[i - 1], poly[i],
+                                                glm::vec4(rgb, 0.22f), 5.6f, true);
+                        addProjectedOverlayLine(params, panel, settings, poly[i - 1], poly[i],
+                                                glm::vec4(rgb, 0.96f), 2.5f, true);
+                    }
+                }
+            }
+
+            // 2. Active tracked 3D sparse SLAM sighting rays + delicate glowing emerald landmark sparks.
+            if (overlay.options.show_sighting_rays && overlay.has_sighting_origin) {
+                const glm::vec4 ray_col(0.16f, 0.96f, 0.62f, 0.24f);
+                for (const auto& target : overlay.sighting_ray_targets) {
+                    addProjectedOverlayLine(params, panel, settings, overlay.sighting_origin, target,
+                                            ray_col, 1.05f, true);
+                }
+            }
+            if (overlay.options.show_active_landmarks) {
+                for (const auto& lm : overlay.active_landmarks) {
+                    appendProjectedCircle(params, panel, settings, lm, 3.8f, glm::vec4(0.14f, 0.96f, 0.60f, 0.18f), true);
+                    appendProjectedCircle(params, panel, settings, lm, 1.9f, glm::vec4(0.24f, 1.00f, 0.68f, 0.92f), true);
+                }
+            }
+
+            // 3. Live 3D camera frustum + translucent electric-cyan forward scanning beam cone.
+            if (overlay.options.show_scan_beam || overlay.options.show_camera_frustum) {
+                for (const auto& fr : overlay.live_frustums) {
+                    if (overlay.options.show_scan_beam) {
+                        const float beam_d = unit * 1.85f;
+                        const float bw = beam_d * fr.half_w_ratio;
+                        const float bh = beam_d * fr.half_h_ratio;
+                        const glm::vec3 b_tl = fr.center + fr.forward * beam_d - fr.right * bw - fr.down * bh;
+                        const glm::vec3 b_tr = fr.center + fr.forward * beam_d + fr.right * bw - fr.down * bh;
+                        const glm::vec3 b_br = fr.center + fr.forward * beam_d + fr.right * bw + fr.down * bh;
+                        const glm::vec3 b_bl = fr.center + fr.forward * beam_d - fr.right * bw + fr.down * bh;
+
+                        const glm::vec4 c_near = fr.lens_index == 0
+                                                     ? glm::vec4(0.14f, 0.92f, 1.00f, 0.21f)
+                                                     : glm::vec4(0.32f, 0.85f, 1.00f, 0.15f);
+                        const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
+                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tl, b_tr, c_near, c_far, c_far, true);
+                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tr, b_br, c_near, c_far, c_far, true);
+                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_br, b_bl, c_near, c_far, c_far, true);
+                        appendProjectedFilledTriangle(params, panel, settings, fr.center, b_bl, b_tl, c_near, c_far, c_far, true);
+                    }
+
+                    if (overlay.options.show_camera_frustum) {
+                        // Crisp amber-gold frustum pyramid with bright cream-gold front aperture.
+                        const float fr_sz = unit * 0.34f;
+                        const float fw = fr_sz * fr.half_w_ratio;
+                        const float fh = fr_sz * fr.half_h_ratio;
+                        const glm::vec3 p_tl = fr.center + fr.forward * fr_sz - fr.right * fw - fr.down * fh;
+                        const glm::vec3 p_tr = fr.center + fr.forward * fr_sz + fr.right * fw - fr.down * fh;
+                        const glm::vec3 p_br = fr.center + fr.forward * fr_sz + fr.right * fw + fr.down * fh;
+                        const glm::vec3 p_bl = fr.center + fr.forward * fr_sz - fr.right * fw + fr.down * fh;
+                        const glm::vec4 fc = fr.lens_index == 0 ? glm::vec4(1.00f, 0.78f, 0.22f, 1.00f)
+                                                                : glm::vec4(0.14f, 0.90f, 1.00f, 1.00f);
+                        const glm::vec4 fc2 = fr.lens_index == 0 ? glm::vec4(1.00f, 0.95f, 0.76f, 1.00f)
+                                                                 : glm::vec4(0.75f, 0.98f, 1.00f, 1.00f);
+                        addProjectedOverlayLine(params, panel, settings, fr.center, p_tl, fc, 2.6f, false);
+                        addProjectedOverlayLine(params, panel, settings, fr.center, p_tr, fc, 2.6f, false);
+                        addProjectedOverlayLine(params, panel, settings, fr.center, p_br, fc, 2.6f, false);
+                        addProjectedOverlayLine(params, panel, settings, fr.center, p_bl, fc, 2.6f, false);
+                        addProjectedOverlayLine(params, panel, settings, p_tl, p_tr, fc2, 2.8f, false);
+                        addProjectedOverlayLine(params, panel, settings, p_tr, p_br, fc2, 2.8f, false);
+                        addProjectedOverlayLine(params, panel, settings, p_br, p_bl, fc2, 2.8f, false);
+                        addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, fc2, 2.8f, false);
+
+                        // Glowing camera origin core dot.
+                        appendProjectedCircle(params, panel, settings, fr.center, 8.5f,
+                                              glm::vec4(fc.r, fc.g, fc.b, 0.28f), false);
+                        appendProjectedCircle(params, panel, settings, fr.center, 4.4f,
+                                              glm::vec4(1.00f, 0.92f, 0.52f, 1.00f), false);
+                    }
+                }
+            }
+
+            // 4. Expanding emerald loop-closure pulse rings on the floor plane.
+            if (overlay.options.show_loop_rings && !overlay.loop_rings.empty()) {
+                const double now_s = std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count();
+                for (const auto& ring : overlay.loop_rings) {
+                    const double dt = now_s - ring.start_sec;
+                    if (dt < 0.0 || dt > 5.0)
+                        continue;
+                    const float p = static_cast<float>(dt / 5.0);
+                    const float radius = unit * 0.25f + ring.max_radius * p;
+                    const float alpha = std::pow(1.0f - p, 1.3f) * 0.95f;
+                    const glm::vec4 rcol(0.18f, 0.98f, 0.62f, alpha);
+                    const glm::vec3 up = glm::normalize(ring.up);
+                    const glm::vec3 ref = std::abs(up.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f)
+                                                                : glm::vec3(1.0f, 0.0f, 0.0f);
+                    const glm::vec3 u = glm::normalize(glm::cross(up, ref));
+                    const glm::vec3 v = glm::normalize(glm::cross(up, u));
+                    constexpr int kSegs = 48;
+                    glm::vec3 prev = ring.center + u * radius;
+                    for (int s = 1; s <= kSegs; ++s) {
+                        const float ang = static_cast<float>(s) * (6.2831853f / kSegs);
+                        const glm::vec3 cur = ring.center + (u * std::cos(ang) + v * std::sin(ang)) * radius;
+                        addProjectedOverlayLine(params, panel, settings, prev, cur, rcol, 3.0f, true);
+                        prev = cur;
+                    }
+                }
+            }
+        }
+
         [[nodiscard]] std::array<glm::vec3, 8> boxCorners(const glm::vec3& min,
                                                           const glm::vec3& max,
                                                           const glm::mat4& box_to_world) {
@@ -2415,6 +2663,12 @@ namespace lfs::vis::gui {
             return alpha;
         }
 
+        [[nodiscard]] float cameraThumbnailOpacity(const glm::vec4& wire_color, const bool disabled) {
+            // Training-disabled wires are faded twice (0.4 * 0.5). Keep the
+            // photograph readable; training state is still shown by the outline.
+            return std::clamp(wire_color.a * (disabled ? 5.0f : 1.0f) * 0.8f, 0.0f, 0.8f);
+        }
+
         [[nodiscard]] std::optional<glm::mat4> cameraFrustumModelMatrix(
             const lfs::core::Camera& camera,
             const glm::mat4& visualizer_camera_to_world,
@@ -2482,7 +2736,8 @@ namespace lfs::vis::gui {
                         cameraVisualizerTransform(camera, scene_transform);
                     if (it->second.visualizer_camera_to_world) {
                         it->second.model = cameraFrustumModelMatrix(
-                            camera, *it->second.visualizer_camera_to_world, scale_);
+                            camera, *it->second.visualizer_camera_to_world,
+                            cameraFrustumStyle(camera).displayScale(scale_));
                     }
                 }
                 return it->second;
@@ -2526,6 +2781,7 @@ namespace lfs::vis::gui {
             std::vector<int> all_uid_list;
             std::vector<glm::mat4> models;
             std::vector<glm::vec3> positions;
+            std::vector<CameraFrustumStyle> styles;
             std::vector<std::uint8_t> valid_cameras;
             std::vector<std::uint8_t> equirectangular_cameras;
             std::vector<std::uint8_t> validation_cameras;
@@ -2694,11 +2950,14 @@ namespace lfs::vis::gui {
                                          RenderingManager& rendering_manager,
                                          const SceneManager& scene_manager,
                                          const SceneRenderState* scene_state) {
-            if (!settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f) {
+            const auto& scene = scene_manager.getScene();
+            if ((!settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f) &&
+                (!scene.getVisibleCamerasCached() ||
+                 std::ranges::none_of(*scene.getVisibleCamerasCached(), [](const auto& camera) {
+                     return camera && cameraFrustumStyle(*camera).always_visible;
+                 }))) {
                 return;
             }
-
-            const auto& scene = scene_manager.getScene();
             auto& cache = cachedFrustumOverlay();
             auto& thumbnail_cache = cameraThumbnailCache();
             thumbnail_cache.beginFrame();
@@ -2738,6 +2997,7 @@ namespace lfs::vis::gui {
                 cache.all_uid_list.reserve(cameras.size());
                 cache.models.resize(cameras.size(), glm::mat4(1.0f));
                 cache.positions.resize(cameras.size(), glm::vec3(0.0f));
+                cache.styles.resize(cameras.size());
                 cache.valid_cameras.assign(cameras.size(), 0);
                 cache.equirectangular_cameras.assign(cameras.size(), 0);
                 cache.validation_cameras.assign(cameras.size(), 0);
@@ -2747,6 +3007,7 @@ namespace lfs::vis::gui {
                     const auto& camera = cameras[i];
                     if (!camera || camera->uid() < 0)
                         continue;
+                    cache.styles[i] = cameraFrustumStyle(*camera);
                     cache.uids[i] = camera->uid();
                     cache.all_uid_list.push_back(cache.uids[i]);
                     cache.equirectangular_cameras[i] =
@@ -2921,17 +3182,24 @@ namespace lfs::vis::gui {
                     const auto project_camera = [&](const size_t camera_index) {
                         if (!cache.valid_cameras[camera_index])
                             return FrustumEmit::None;
-                        const bool disabled = cache.disabled_cameras[camera_index] != 0;
-                        if (settings.hide_disabled_camera_frustums && disabled)
+                        const auto& style = cache.styles[camera_index];
+                        if (!style.visible(settings.show_camera_frustums) ||
+                            style.displayScale(settings.camera_frustum_scale) <= 0.0f) {
                             return FrustumEmit::None;
-                        const float alpha = cameraFrustumVisibilityAlpha(
-                            cache.positions[camera_index], translation,
-                            settings.camera_frustum_scale, disabled);
+                        }
+                        const bool disabled = cache.disabled_cameras[camera_index] != 0 && !style.color;
+                        if (settings.hide_disabled_camera_frustums && !style.always_visible && disabled)
+                            return FrustumEmit::None;
+                        const float alpha = style.always_visible
+                                                ? 1.0f
+                                                : cameraFrustumVisibilityAlpha(
+                                                      cache.positions[camera_index], translation,
+                                                      style.displayScale(settings.camera_frustum_scale), disabled);
                         if (alpha <= 0.01f)
                             return FrustumEmit::None;
                         const bool emphasized = cache.emphasized_cameras[camera_index] != 0;
                         const bool focused = cache.uids[camera_index] == hovered_camera_id;
-                        const glm::vec4 color = cachedCameraFrustumColor(
+                        glm::vec4 color = cachedCameraFrustumColor(
                             cache.validation_cameras[camera_index] != 0,
                             cache.loss_colors,
                             camera_index,
@@ -2940,6 +3208,10 @@ namespace lfs::vis::gui {
                             focused,
                             disabled,
                             emphasized);
+                        if (style.color) {
+                            color = glm::vec4(glm::vec3(*style.color),
+                                              style.color->a * (style.always_visible ? 1.0f : alpha));
+                        }
                         if (color.a <= 0.01f)
                             return FrustumEmit::None;
                         const size_t projected_index = panel_index * camera_count + camera_index;
@@ -3058,9 +3330,10 @@ namespace lfs::vis::gui {
                                 cache.projected_points[projected_index],
                                 placement.uv_min,
                                 placement.uv_max,
-                                {color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)},
+                                {color.r, color.g, color.b,
+                                 cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
                                 {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                                 cache.disabled_cameras[camera_index] != 0 ? 0.5f : 0.0f,
+                                 0.0f,
                                  0.0f,
                                  0.0f},
                                 cache.projected_depths[projected_index]);
@@ -3102,14 +3375,21 @@ namespace lfs::vis::gui {
                     for (size_t camera_index = 0; camera_index < camera_count; ++camera_index) {
                         if (!cache.valid_cameras[camera_index])
                             continue;
-                        const bool disabled = cache.disabled_cameras[camera_index] != 0;
-                        if (settings.hide_disabled_camera_frustums && disabled) {
+                        const auto& style = cache.styles[camera_index];
+                        if (!style.visible(settings.show_camera_frustums) ||
+                            style.displayScale(settings.camera_frustum_scale) <= 0.0f) {
+                            continue;
+                        }
+                        const bool disabled = cache.disabled_cameras[camera_index] != 0 && !style.color;
+                        if (settings.hide_disabled_camera_frustums && !style.always_visible && disabled) {
                             cache.camera_colors[panel_index * camera_count + camera_index] = glm::vec4(0.0f);
                             continue;
                         }
-                        const float alpha = cameraFrustumVisibilityAlpha(
-                            cache.positions[camera_index], view_position,
-                            settings.camera_frustum_scale, disabled);
+                        const float alpha = style.always_visible
+                                                ? 1.0f
+                                                : cameraFrustumVisibilityAlpha(
+                                                      cache.positions[camera_index], view_position,
+                                                      style.displayScale(settings.camera_frustum_scale), disabled);
                         cache.camera_colors[panel_index * camera_count + camera_index] =
                             cachedCameraFrustumColor(
                                 cache.validation_cameras[camera_index] != 0,
@@ -3120,6 +3400,11 @@ namespace lfs::vis::gui {
                                 cache.uids[camera_index] == hovered_camera_id,
                                 disabled,
                                 cache.emphasized_cameras[camera_index] != 0);
+                        if (style.color) {
+                            cache.camera_colors[panel_index * camera_count + camera_index] =
+                                glm::vec4(glm::vec3(*style.color),
+                                          style.color->a * (style.always_visible ? 1.0f : alpha));
+                        }
                     }
                 }
                 for (size_t i = 0; i < cache.data->frustum_instances.size(); ++i)
@@ -3127,7 +3412,9 @@ namespace lfs::vis::gui {
                 for (size_t i = 0; i < cache.data->textured_overlays.size(); ++i) {
                     const glm::vec4 color = cache.camera_colors[cache.textured_camera_indices[i]];
                     cache.data->textured_overlays[i].tint_opacity = {
-                        color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)};
+                        color.r, color.g, color.b,
+                        cameraThumbnailOpacity(
+                            color, cache.disabled_cameras[cache.textured_camera_indices[i] % camera_count] != 0)};
                 }
             }
             if (!geometry_changed && atlas_changed) {
@@ -3149,9 +3436,10 @@ namespace lfs::vis::gui {
                         cache.projected_points[projected_index],
                         placement.uv_min,
                         placement.uv_max,
-                        {color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)},
+                        {color.r, color.g, color.b,
+                         cameraThumbnailOpacity(color, cache.disabled_cameras[camera_index] != 0)},
                         {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
-                         cache.disabled_cameras[camera_index] != 0 ? 0.5f : 0.0f,
+                         0.0f,
                          0.0f,
                          0.0f},
                         cache.projected_depths[projected_index]);
@@ -3528,6 +3816,10 @@ namespace lfs::vis::gui {
 
                 if (gt_compare) {
                     continue;
+                }
+
+                if (scene_manager) {
+                    appendSlamLiveOverlays(params, panel, settings, *scene_manager);
                 }
 
                 constexpr float kPivotDurationSec = 0.5f;

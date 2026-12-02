@@ -100,6 +100,16 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API uint64_t redraw_request_generation();
     LFS_PYTHON_RUNTIME_API void request_pre_scene_panel_sync();
     LFS_PYTHON_RUNTIME_API uint64_t pre_scene_panel_sync_generation();
+    // GUI-thread publication receipts. Capture before rendering and complete
+    // only after a fresh scene image reaches a successful swapchain present.
+    struct ViewportPresentationReceipt {
+        bool pending = true; // GUI thread only
+        std::atomic<uint64_t> presented_ns{0};
+    };
+    LFS_PYTHON_RUNTIME_API std::shared_ptr<ViewportPresentationReceipt> request_viewport_presentation();
+    LFS_PYTHON_RUNTIME_API std::vector<std::shared_ptr<ViewportPresentationReceipt>> capture_viewport_presentations();
+    LFS_PYTHON_RUNTIME_API void complete_viewport_presentations(
+        const std::vector<std::shared_ptr<ViewportPresentationReceipt>>& receipts);
     using MainLoopWakeCallback = void (*)();
     LFS_PYTHON_RUNTIME_API void set_main_loop_wake_callback(MainLoopWakeCallback cb);
 

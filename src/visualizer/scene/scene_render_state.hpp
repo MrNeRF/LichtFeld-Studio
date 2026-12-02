@@ -9,9 +9,11 @@
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
 #include "rendering/rendering.hpp"
+#include <cstdint>
 #include <glm/glm.hpp>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lfs::vis {
@@ -34,6 +36,16 @@ namespace lfs::vis {
         const lfs::core::PointCloud* point_cloud = nullptr;             // For pre-training point cloud rendering
         std::shared_ptr<const lfs::core::PointCloud> owned_point_cloud; // Keeps merged point clouds alive
         glm::mat4 point_cloud_transform{1.0f};
+        // Multi-node point-cloud fallback data is kept in node-local coordinates
+        // and rendered with the same transform/visibility bindings as the
+        // consolidated Gaussian path. This lets pose and visibility changes
+        // avoid rewriting the combined point buffers.
+        std::vector<glm::mat4> point_cloud_model_transforms;
+        std::shared_ptr<lfs::core::Tensor> point_cloud_transform_indices;
+        std::vector<bool> point_cloud_visibility_mask;
+        std::vector<std::pair<size_t, size_t>> point_cloud_dirty_ranges;
+        std::uint64_t point_cloud_revision = 0;
+        bool point_cloud_force_full_upload = false;
         std::vector<core::Scene::VisibleMesh> meshes; // Visible mesh nodes with transforms
         std::vector<glm::mat4> model_transforms;
         // Maps visualizer world ray directions into the learned skybox's training data space.

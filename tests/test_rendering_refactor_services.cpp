@@ -1733,18 +1733,31 @@ namespace lfs::vis {
         EXPECT_TRUE(state.model_transforms.empty());
         EXPECT_EQ(state.point_cloud_transform,
                   lfs::rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f)));
+        ASSERT_EQ(state.point_cloud_model_transforms.size(), 2u);
+        ASSERT_NE(state.point_cloud_transform_indices, nullptr);
 
         auto means_cpu = state.point_cloud->means.cpu();
         auto acc = means_cpu.accessor<float, 2>();
-        EXPECT_FLOAT_EQ(acc(0, 0), 1.0f);
-        EXPECT_FLOAT_EQ(acc(0, 1), 2.0f);
-        EXPECT_FLOAT_EQ(acc(0, 2), 3.0f);
-        EXPECT_FLOAT_EQ(acc(1, 0), 2.0f);
-        EXPECT_FLOAT_EQ(acc(1, 1), 2.0f);
-        EXPECT_FLOAT_EQ(acc(1, 2), 3.0f);
-        EXPECT_FLOAT_EQ(acc(2, 0), -4.0f);
-        EXPECT_FLOAT_EQ(acc(2, 1), 6.0f);
-        EXPECT_FLOAT_EQ(acc(2, 2), 6.0f);
+        auto indices_cpu = state.point_cloud_transform_indices->cpu().contiguous();
+        const int* idx_ptr = indices_cpu.ptr<int>();
+        auto world_point = [&](size_t row) {
+            const glm::mat4& xform = state.point_cloud_model_transforms.at(static_cast<size_t>(idx_ptr[row]));
+            const glm::vec4 vis_p = xform * glm::vec4(acc(row, 0), acc(row, 1), acc(row, 2), 1.0f);
+            // Convert visualizer world back to data world (dataWorldTransformToVisualizerWorld is self-inverse).
+            return glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f)) * vis_p);
+        };
+        const glm::vec3 p0 = world_point(0);
+        const glm::vec3 p1 = world_point(1);
+        const glm::vec3 p2 = world_point(2);
+        EXPECT_FLOAT_EQ(p0.x, 1.0f);
+        EXPECT_FLOAT_EQ(p0.y, 2.0f);
+        EXPECT_FLOAT_EQ(p0.z, 3.0f);
+        EXPECT_FLOAT_EQ(p1.x, 2.0f);
+        EXPECT_FLOAT_EQ(p1.y, 2.0f);
+        EXPECT_FLOAT_EQ(p1.z, 3.0f);
+        EXPECT_FLOAT_EQ(p2.x, -4.0f);
+        EXPECT_FLOAT_EQ(p2.y, 6.0f);
+        EXPECT_FLOAT_EQ(p2.z, 6.0f);
     }
 
     TEST_F(SceneManagerRenderStateTest, MultipleVisiblePointCloudMergeRefreshesWhenSourceDataChanges) {

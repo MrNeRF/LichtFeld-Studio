@@ -568,9 +568,10 @@ class Viewport {
             orbit_last_time = time;
         }
 
-        void setPivot(const glm::vec3& new_pivot) {
+        void setPivot(const glm::vec3& new_pivot, const bool show_indicator = true) {
             pivot = new_pivot;
-            pivot_set_time = std::chrono::steady_clock::now();
+            if (show_indicator)
+                pivot_set_time = std::chrono::steady_clock::now();
         }
 
         glm::vec3 getPivot() const { return pivot; }

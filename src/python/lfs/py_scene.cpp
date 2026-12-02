@@ -278,6 +278,7 @@ namespace lfs::python {
             auto& live = node();
             if (live.type != core::NodeType::POINTCLOUD || !live.point_cloud)
                 return std::nullopt;
+            live.point_cloud->render_cache_revision = 0;
             return PyPointCloud(&live, scene_);
         });
     }
@@ -406,6 +407,7 @@ namespace lfs::python {
     int64_t PyPointCloud::filter(const PyTensor& keep_mask) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             const auto& mask = keep_mask.tensor();
             assert(mask.dtype() == core::DataType::Bool && "Mask must be boolean");
             assert(mask.shape().rank() == 1 && "Mask must be 1D");
@@ -436,6 +438,7 @@ namespace lfs::python {
     int64_t PyPointCloud::filter_indices(const PyTensor& indices) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             const auto& idx = indices.tensor();
             assert(idx.shape().rank() == 1 && "Indices must be 1D");
 
@@ -463,6 +466,7 @@ namespace lfs::python {
     void PyPointCloud::set_data(const PyTensor& points, const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             const auto& cols = colors.tensor();
@@ -492,6 +496,7 @@ namespace lfs::python {
     void PyPointCloud::set_colors(const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             const auto& cols = colors.tensor();
             assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
             assert(cols.shape()[0] == pc->size());
@@ -506,6 +511,7 @@ namespace lfs::python {
     void PyPointCloud::set_means(const PyTensor& points) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
