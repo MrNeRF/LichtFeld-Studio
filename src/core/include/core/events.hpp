@@ -78,6 +78,7 @@ namespace lfs::core {
             EVENT(LoadConfigFile, std::filesystem::path path;);
             EVENT(ShowNewProjectDialog, std::filesystem::path source_path;);
             EVENT(ShowVideoExtractor, std::filesystem::path video_path;);
+            EVENT(OpenSlamCapture, std::filesystem::path path; bool auto_start = false;);
             EVENT(ShowResumeCheckpointPopup, std::filesystem::path checkpoint_path;);
             EVENT(NewProject, bool discard_changes = false; bool stop_training = false;);
             EVENT(ProjectSave, bool regenerate_preview = true;);

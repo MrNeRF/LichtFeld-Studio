@@ -3545,3 +3545,88 @@ TEST(ArgumentParserTest, SessionColorsIsOffByDefaultAndTurnsOn) {
     EXPECT_TRUE((*parsed)->optimization.session_colors);
     EXPECT_TRUE((*parsed)->overrides.has_optimization_key("session_colors"));
 }
+
+TEST(ArgumentParserTest, SlamCapturesUseDataPathAndStartFlagWithoutStealingDatasets) {
+    // 1. Direct capture files (.insv, .osv, .mp4, .mcap) work with -d alone and honor --start.
+    for (const char* name : {"clip.insv", "clip.osv", "clip.mp4", "scan.mcap"}) {
+        const auto file = (std::filesystem::path(make_test_path("slam_file_case")) / name).string();
+        const char* argv_load[]{"LichtFeld-Studio", "-d", file.c_str()};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv_load)), argv_load);
+        ASSERT_TRUE(parsed) << name << ": " << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value()) << name;
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty()) << name;
+        EXPECT_FALSE((*parsed)->optimization.auto_train) << name;
+
+        const char* argv_start[]{"LichtFeld-Studio", "-d", file.c_str(), "--start"};
+        auto started = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv_start)), argv_start);
+        ASSERT_TRUE(started) << name << ": " << started.error();
+        ASSERT_TRUE((*started)->slam_capture_path.has_value()) << name;
+        EXPECT_TRUE((*started)->optimization.auto_train) << name;
+    }
+
+    // 2. Tersus MCAP folder with optional -o and --headless.
+    const auto tersus_dir = std::filesystem::path(make_test_path("slam_tersus_dir"));
+    std::filesystem::create_directories(tersus_dir / "data");
+    std::ofstream(tersus_dir / "data" / "capture.mcap").put('\0');
+    const auto tersus_out = std::filesystem::path(make_test_path("slam_tersus_out"));
+    const auto tersus_str = tersus_dir.string();
+    const auto tersus_out_str = tersus_out.string();
+    const char* tersus_argv[]{"LichtFeld-Studio", "--headless", "-d", tersus_str.c_str(), "-o", tersus_out_str.c_str()};
+    auto tersus_parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(tersus_argv)), tersus_argv);
+    ASSERT_TRUE(tersus_parsed) << tersus_parsed.error();
+    ASSERT_TRUE((*tersus_parsed)->slam_capture_path.has_value());
+    EXPECT_EQ(*(*tersus_parsed)->slam_capture_path, std::filesystem::absolute(tersus_dir));
+    EXPECT_EQ((*tersus_parsed)->dataset.output_path, tersus_out);
+
+    // 3. Video folder resolves to the primary .insv/.osv/.mp4 file.
+    const auto video_dir = std::filesystem::path(make_test_path("slam_video_dir"));
+    std::filesystem::create_directories(video_dir);
+    std::ofstream(video_dir / "VID_001.insv").put('\0');
+    const auto video_dir_str = video_dir.string();
+    const char* vdir_argv[]{"LichtFeld-Studio", "-d", video_dir_str.c_str()};
+    auto vdir_parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(vdir_argv)), vdir_argv);
+    ASSERT_TRUE(vdir_parsed) << vdir_parsed.error();
+    ASSERT_TRUE((*vdir_parsed)->slam_capture_path.has_value());
+    EXPECT_EQ((*vdir_parsed)->slam_capture_path->filename(), "VID_001.insv");
+
+    // 4. Raw image sequence folder (no COLMAP/transforms) resolves as SLAM capture.
+    const auto seq_dir = std::filesystem::path(make_test_path("slam_seq_dir"));
+    std::filesystem::create_directories(seq_dir);
+    std::ofstream(seq_dir / "0001.jpg").put('\0');
+    std::ofstream(seq_dir / "0002.jpg").put('\0');
+    const auto seq_str = seq_dir.string();
+    const char* seq_argv[]{"LichtFeld-Studio", "-d", seq_str.c_str()};
+    auto seq_parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(seq_argv)), seq_argv);
+    ASSERT_TRUE(seq_parsed) << seq_parsed.error();
+    ASSERT_TRUE((*seq_parsed)->slam_capture_path.has_value());
+    EXPECT_EQ(*(*seq_parsed)->slam_capture_path, std::filesystem::absolute(seq_dir));
+
+    // 5. COLMAP and Blender training datasets are NEVER hijacked as SLAM captures, and --start maps to auto_train.
+    const auto colmap_dir = std::filesystem::path(make_test_path("slam_not_colmap"));
+    std::filesystem::create_directories(colmap_dir / "sparse" / "0");
+    std::filesystem::create_directories(colmap_dir / "images");
+    std::ofstream(colmap_dir / "sparse" / "0" / "cameras.bin").put('\0');
+    std::ofstream(colmap_dir / "images" / "0001.jpg").put('\0');
+    std::ofstream(colmap_dir / "images" / "0002.jpg").put('\0');
+    const auto colmap_str = colmap_dir.string();
+    const auto colmap_out_str = make_test_path("slam_not_colmap_out");
+    const char* colmap_argv[]{"LichtFeld-Studio", "-d", colmap_str.c_str(), "-o", colmap_out_str.c_str(), "--start"};
+    auto colmap_parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(colmap_argv)), colmap_argv);
+    ASSERT_TRUE(colmap_parsed) << colmap_parsed.error();
+    EXPECT_FALSE((*colmap_parsed)->slam_capture_path.has_value());
+    EXPECT_EQ((*colmap_parsed)->dataset.data_path, std::filesystem::absolute(colmap_dir));
+    EXPECT_TRUE((*colmap_parsed)->optimization.auto_train);
+
+    const auto blender_dir = std::filesystem::path(make_test_path("slam_not_blender"));
+    std::filesystem::create_directories(blender_dir);
+    std::ofstream(blender_dir / "transforms.json").put('{');
+    std::ofstream(blender_dir / "0001.png").put('\0');
+    std::ofstream(blender_dir / "0002.png").put('\0');
+    const auto blender_str = blender_dir.string();
+    const auto blender_out_str = make_test_path("slam_not_blender_out");
+    const char* blender_argv[]{"LichtFeld-Studio", "-d", blender_str.c_str(), "-o", blender_out_str.c_str()};
+    auto blender_parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(blender_argv)), blender_argv);
+    ASSERT_TRUE(blender_parsed) << blender_parsed.error();
+    EXPECT_FALSE((*blender_parsed)->slam_capture_path.has_value());
+    EXPECT_EQ((*blender_parsed)->dataset.data_path, std::filesystem::absolute(blender_dir));
+}

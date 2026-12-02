@@ -848,6 +848,9 @@ namespace lfs::vis {
         std::unique_ptr<python::SequencerUIStateData> sequencer_ui_last_handed_out_;
         std::vector<std::filesystem::path> pending_view_paths_;
         std::filesystem::path pending_dataset_path_;
+        std::filesystem::path pending_slam_capture_path_;
+        std::filesystem::path pending_slam_output_path_;
+        bool pending_slam_auto_start_ = false;
         project::GuiSessionRestoreCoordinator
             gui_session_restore_;
         std::optional<project::PreparedGuiSessionRestore>
