@@ -343,18 +343,21 @@ namespace {
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {
         const auto& dir = temp_dir;
-        auto model = make_shaped_splat(3, 1);
-        auto motion = std::make_shared<std::vector<TemporalSplatRow>>(3);
-        (*motion)[0][2] = 1;
+        auto model = make_shaped_splat(4, 1);
+        auto motion = std::make_shared<std::vector<TemporalSplatRow>>(4);
+        (*motion)[0][0] = 1.25;
+        (*motion)[0][9] = 0.125;
         (*motion)[1][0] = 0.5;
-        (*motion)[2][0] = 1.25;
-        (*motion)[2][9] = 0.125;
+        (*motion)[2][2] = 1;
+        model->deleted() = Tensor::zeros({std::size_t{4}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[3] = true;
+        model->refresh_deleted_count();
         auto timeline = std::make_shared<TemporalPlaybackTimeline>();
         timeline->fps = 4;
         timeline->frames = 8;
         timeline->opacity_cutoff = 0.05;
         timeline->clips = {{0, 6, 0, 4, 0, 0, 2}, {2, 8, 4, 8, 2, 2, 0}};
-        timeline->groups = {{1, -1}, {1, 0}, {1, 1}};
+        timeline->groups = {{1, 1}, {1, 0}, {1, -1}, {1, 0}};
         model->temporal_rows = motion;
         model->temporal_time_range = TemporalSplatTimeRange{0, 1.75};
         model->playback_timeline = timeline;
@@ -369,16 +372,45 @@ namespace {
         const auto path = dir / "clip.trigsbin";
         const auto saved = save_trigsbin(*model, path, {});
         ASSERT_TRUE(saved) << saved.error().format();
+        std::ifstream wire;
+        ASSERT_TRUE(open_file_for_read(path, std::ios::binary, wire));
+        std::array<std::uint64_t, 4> extents{};
+        wire.seekg(16);
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(extents.data()), sizeof(extents)));
+        wire.seekg(extents[0]);
+        std::string manifest_bytes(extents[1], '\0');
+        ASSERT_TRUE(wire.read(manifest_bytes.data(), manifest_bytes.size()));
+        const auto manifest = nlohmann::json::parse(manifest_bytes);
+        const auto& tensors = manifest.at("clips").at(1).at("dynamic").at("tensors");
+        wire.seekg(extents[2] + tensors.at("times").at("byteOffset").get<std::uint64_t>());
+        float local_time{};
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(&local_time), sizeof(local_time)));
+        EXPECT_FLOAT_EQ(local_time, 0.75f);
+        wire.seekg(extents[2] + tensors.at("quats").at("byteOffset").get<std::uint64_t>());
+        std::array<float, 4> xyzw{};
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(xyzw.data()), sizeof(xyzw)));
+        EXPECT_EQ(xyzw, (std::array{0.0f, 0.0f, 0.0f, 1.0f}));
+        wire.close();
         const auto loaded = Loader::create()->load(path, {.full_detail = true});
         ASSERT_TRUE(loaded) << loaded.error().format();
         const auto& restored = *std::get<std::shared_ptr<SplatData>>(loaded->data);
         ASSERT_TRUE(restored.has_temporal_motion());
         ASSERT_TRUE(restored.playback_timeline);
-        EXPECT_EQ(*restored.temporal_rows, *motion);
+        EXPECT_EQ(*restored.temporal_rows, (std::vector{(*motion)[2], (*motion)[1], (*motion)[0]}));
+        EXPECT_EQ(restored.means_raw().cpu().to_vector(), (std::vector<float>{2, 0, 0, 1, 0, 0, 0, 0, 0}));
+        EXPECT_EQ(restored.shN_canonical_cpu().to_vector(), std::vector<float>(27, 1.0f));
         EXPECT_EQ(restored.playback_timeline->groups.size(), 3u);
         EXPECT_EQ(restored.playback_timeline->clips.at(1).local_origin, 2);
         EXPECT_DOUBLE_EQ(restored.playback_timeline->clips.at(1).opacity(2.5), 0.15625);
         EXPECT_DOUBLE_EQ(restored.playback_timeline->opacity_cutoff, 0.05);
+
+        fs::resize_file(path, fs::file_size(path) - 1);
+        EXPECT_FALSE(Loader::create()->load(path, {.full_detail = true}));
+        model->deleted() = Tensor::ones({std::size_t{4}}, Device::CPU, DataType::Bool);
+        model->refresh_deleted_count();
+        const auto empty_path = dir / "empty.trigsbin";
+        EXPECT_FALSE(save_trigsbin(*model, empty_path));
+        EXPECT_FALSE(fs::exists(empty_path));
     }
 
     TEST_F(ConverterLichtTest, ConvertsSingleSpltProjectToPly) {
