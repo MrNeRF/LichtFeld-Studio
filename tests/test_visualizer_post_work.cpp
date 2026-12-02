@@ -8637,6 +8637,9 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
     }
 
     TEST(TemporalAutoScheduleTest, CountsDistinctEnabledTimesAndRestoresStaticScaling) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         core::Scene scene;
         ParameterManager parameters;
         ASSERT_TRUE(parameters.ensureLoaded());
