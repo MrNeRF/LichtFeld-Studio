@@ -587,10 +587,11 @@ namespace lfs::training::kernels {
         [[nodiscard]] RobustFit ransac_affine_fit(
             const std::vector<float>& ts,
             const std::vector<float>& ys,
-            const uint32_t seed) {
+            const uint32_t seed,
+            const size_t min_samples) {
             RobustFit out;
             const size_t n = ts.size();
-            if (n < static_cast<size_t>(kMinAnchorSamples)) {
+            if (n < min_samples) {
                 return out;
             }
 
@@ -611,7 +612,7 @@ namespace lfs::training::kernels {
                     ++m;
                 }
                 RobustFit fit;
-                if (m < static_cast<size_t>(kMinAnchorSamples)) {
+                if (m < min_samples) {
                     return fit;
                 }
                 const double inv_m = 1.0 / static_cast<double>(m);
@@ -814,10 +815,11 @@ namespace lfs::training::kernels {
         return pairs;
     }
 
-    DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs) {
+    DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs, size_t min_samples) {
         DepthAnchor anchor;
+        min_samples = std::max<size_t>(3, min_samples);
         const size_t n = pairs.size();
-        if (n < static_cast<size_t>(kMinAnchorSamples)) {
+        if (n < min_samples) {
             return anchor;
         }
         std::vector<float> ts(n);
@@ -855,8 +857,8 @@ namespace lfs::training::kernels {
         }
 
         const uint32_t seed = 0x9e3779b9u ^ static_cast<uint32_t>(n);
-        const RobustFit fit_q = ransac_affine_fit(ts, qs, seed);
-        const RobustFit fit_z = ransac_affine_fit(ts, zs, seed * 2654435761u);
+        const RobustFit fit_q = ransac_affine_fit(ts, qs, seed, min_samples);
+        const RobustFit fit_z = ransac_affine_fit(ts, zs, seed * 2654435761u, min_samples);
 
         const auto resolvable = [&](const RobustFit& fit) {
             return fit.usable &&

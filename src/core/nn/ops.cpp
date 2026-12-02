@@ -383,7 +383,7 @@ namespace lfs::core::nn {
     }
 
     Tensor attention(const Tensor& query, const Tensor& key, const Tensor& value,
-                     const Tensor* mask, float scale) {
+                     const Tensor* mask, float scale, bool autocast_schedule) {
         require_nn_tensor(query, "attention", "query");
         require_nn_tensor(key, "attention", "key");
         require_nn_tensor(value, "attention", "value");
@@ -486,7 +486,7 @@ namespace lfs::core::nn {
         out.set_stream(stream);
         kernels::attention(raw(q_c), raw(k_c), raw(v_c), m_c ? raw(*m_c) : nullptr, raw_mut(out), b,
                            h, n_q, n_k, d, used_scale, sb, sh, sq, sk, m_c != nullptr, q_c.dtype(),
-                           stream);
+                           stream, autocast_schedule);
         return out;
     }
 

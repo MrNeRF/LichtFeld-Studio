@@ -343,7 +343,7 @@ namespace {
             throw std::runtime_error("save_image: channels must be in [1..4]");
 
         const std::string path_utf8 = lfs::core::path_to_utf8(path);
-        LOG_INFO("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
+        LOG_DEBUG("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
         auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
         std::string error;
@@ -704,6 +704,50 @@ namespace lfs::core {
                                 decoded.channels > 2 ? sample_to_u8(src + 2) : first);
         }
         return {out, decoded.width, decoded.height, 3};
+    }
+
+    std::tuple<unsigned char*, int, int>
+    load_image_grayscale_from_memory(const uint8_t* const data, const size_t size) {
+        image_codecs::DecodeTarget target{1, image_codecs::SampleType::UInt8, nullptr, allocate_image_buffer, nullptr};
+        image_codecs::Probe direct_info;
+        std::string direct_error;
+        if (image_codecs::decode_memory_to_buffer(data, size, target, direct_info, direct_error) &&
+            target.data && direct_info.width > 0 && direct_info.height > 0 && direct_info.channels == 1) {
+            return {static_cast<unsigned char*>(target.data), direct_info.width, direct_info.height};
+        }
+        if (target.data)
+            std::free(target.data);
+        image_codecs::Image decoded;
+        std::string error;
+        if (!image_codecs::decode_memory(data, size, decoded, error))
+            throw std::runtime_error("Load grayscale from memory failed: " + error);
+        if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels <= 0)
+            throw std::runtime_error("Invalid grayscale image dimensions");
+        const size_t pixel_count = static_cast<size_t>(decoded.width) * decoded.height;
+        auto* out = static_cast<unsigned char*>(std::malloc(pixel_count));
+        if (!out)
+            throw std::bad_alloc();
+        if (decoded.sample_type == image_codecs::SampleType::UInt8) {
+            if (decoded.channels == 1) {
+                std::memcpy(out, decoded.data.data(), pixel_count);
+            } else {
+                const auto* src = decoded.data.data();
+                const size_t stride = static_cast<size_t>(decoded.channels);
+                for (size_t i = 0; i < pixel_count; ++i)
+                    out[i] = src[i * stride];
+            }
+        } else if (decoded.sample_type == image_codecs::SampleType::UInt16) {
+            const auto* src = reinterpret_cast<const uint16_t*>(decoded.data.data());
+            const size_t stride = static_cast<size_t>(decoded.channels);
+            for (size_t i = 0; i < pixel_count; ++i)
+                out[i] = static_cast<unsigned char>(std::lround(src[i * stride] / 257.0));
+        } else {
+            const auto* src = reinterpret_cast<const float*>(decoded.data.data());
+            const size_t stride = static_cast<size_t>(decoded.channels);
+            for (size_t i = 0; i < pixel_count; ++i)
+                out[i] = static_cast<unsigned char>(std::lround(std::clamp(src[i * stride], 0.0f, 1.0f) * 255.0f));
+        }
+        return {out, decoded.width, decoded.height};
     }
 
     std::tuple<unsigned char*, int, int, int>

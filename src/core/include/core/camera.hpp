@@ -180,6 +180,8 @@ namespace lfs::core {
         CameraModelType camera_model_type() const noexcept { return _camera_model_type; }
         const std::string& image_name() const noexcept { return _image_name; }
         const std::filesystem::path& image_path() const noexcept { return _image_path; }
+        // Replace a preview source at the same resolution without changing calibration.
+        void set_image_path(std::filesystem::path path) { _image_path = std::move(path); }
         std::filesystem::path mask_path() const;
         const std::filesystem::path& depth_path() const noexcept { return _depth_path; }
         const std::filesystem::path& normal_path() const noexcept { return _normal_path; }

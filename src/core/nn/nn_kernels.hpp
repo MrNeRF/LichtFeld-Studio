@@ -8,6 +8,14 @@
 #include <cuda_runtime.h>
 
 namespace lfs::core::nn::kernels {
+    void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
+                                 float* y, int rows, int cols, float eps, cudaStream_t stream);
+    void gemm_fp16_splitk2(const void* x, const void* weight, const void* bias, void* y,
+                           int rows, int cols, int inner, cudaStream_t stream);
+    void add_channel_bias_half(void* values, const void* bias, int channels, int pixels,
+                               cudaStream_t stream);
+    void normalize_rgb(const float* input, const float* mean, const float* stddev,
+                       void* output, int pixels, DataType dtype, cudaStream_t stream);
     struct DeformableLevels {
         int height[4]{};
         int width[4]{};
@@ -100,7 +108,8 @@ namespace lfs::core::nn::kernels {
     void attention(const void* q, const void* k, const void* v, const void* mask, void* o,
                    int batch, int heads, int n_q, int n_k, int d, float scale,
                    long long mask_sb, long long mask_sh, long long mask_sq, long long mask_sk,
-                   bool has_mask, DataType dtype, cudaStream_t stream);
+                   bool has_mask, DataType dtype, cudaStream_t stream,
+                   bool autocast_schedule = false);
 
     void im2col(const void* input, void* col, int n, int c, int h, int w, int k_h, int k_w,
                 int out_h, int out_w, int stride_h, int stride_w, int pad_h, int pad_w,
@@ -124,6 +133,11 @@ namespace lfs::core::nn::kernels {
     void resize2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                   int out_h, int out_w, int mode, int coord, DataType dtype,
                   cudaStream_t stream);
+    void resize2d_scaled(const void* input, void* output, int n, int c, int in_h, int in_w,
+                         int out_h, int out_w, int mode, float inverse_scale_h,
+                         float inverse_scale_w, DataType dtype, cudaStream_t stream);
+    void resize_bilinear_aa(const float* input, float* output, float* workspace, int n, int c,
+                            int in_h, int in_w, int out_h, int out_w, cudaStream_t stream);
 
     void max_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                     int out_h, int out_w, int k_h, int k_w, int stride_h, int stride_w,

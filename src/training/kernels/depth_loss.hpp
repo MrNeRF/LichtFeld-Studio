@@ -118,7 +118,8 @@ namespace lfs::training::kernels {
 
     // CPU half of fit_depth_anchor: robust affine fits over collected samples.
     // Pure host work — safe to run across a worker thread pool.
-    [[nodiscard]] DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs);
+    [[nodiscard]] DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs,
+                                                            std::size_t min_samples = 256);
 
     [[nodiscard]] size_t depth_loss_partial_count(size_t num_pixels);
 

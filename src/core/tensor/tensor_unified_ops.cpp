@@ -531,6 +531,18 @@ namespace lfs::core {
                                        cudaMemcpyHostToDevice),
                             "constant Int32 CUDA copy");
                     }
+                } else if (result.dtype_ == DataType::UInt32) {
+                    if (value == 0.0f) {
+                        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(result.data_, 0, result.bytes(),
+                                                           result.stream()),
+                                           "constant UInt32 CUDA memset");
+                    } else {
+                        std::vector<uint32_t> temp(result.numel(), static_cast<uint32_t>(std::max(value, 0.0f)));
+                        LFS_CUDA_CHECK_MSG(
+                            cudaMemcpy(result.data_, temp.data(), result.bytes(),
+                                       cudaMemcpyHostToDevice),
+                            "constant UInt32 CUDA copy");
+                    }
                 } else if (result.dtype_ == DataType::Int64) {
                     if (value == 0.0f) {
                         LFS_CUDA_CHECK_MSG(cudaMemsetAsync(result.data_, 0, result.bytes(),
@@ -562,6 +574,9 @@ namespace lfs::core {
                 } else if (result.dtype_ == DataType::Int32) {
                     int* ptr = static_cast<int*>(result.data_);
                     std::fill_n(ptr, result.numel(), static_cast<int>(value));
+                } else if (result.dtype_ == DataType::UInt32) {
+                    uint32_t* ptr = static_cast<uint32_t*>(result.data_);
+                    std::fill_n(ptr, result.numel(), static_cast<uint32_t>(std::max(value, 0.0f)));
                 } else if (result.dtype_ == DataType::Int64) {
                     int64_t* ptr = static_cast<int64_t*>(result.data_);
                     std::fill_n(ptr, result.numel(), static_cast<int64_t>(value));
