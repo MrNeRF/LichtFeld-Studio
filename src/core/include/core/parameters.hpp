@@ -778,6 +778,8 @@ namespace lfs::core {
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;
             std::optional<double> output_fps;
+            std::optional<double> motion_tolerance;
+            std::optional<double> opacity_tolerance;
             int sh_degree = 3; // 0-3, -1 = keep original
             int sog_iterations = 10;
             int lod_levels = 4;

@@ -110,6 +110,39 @@ linear motion around a zero rotation axis. Large SH palettes use the SOG
 clustering pipeline. Use a frame rate that includes both capture
 endpoints when supplying `--output-fps`.
 
+For TRiGS input with motion near a zero rotation axis, an explicit
+`--motion-tolerance` allows projection onto the ASOG motion model. The
+reported bound measures that projection before ASOG compression. The stock
+ASOG quantization introduces its usual additional loss.
+
+To convert a compatible Animated SOG clip to TRiGS, use
+`LichtFeld-Studio convert animation.asog -o animation.trigsbin`.
+The converter fits a quadratic translation curve while retaining the source
+rotation. It checks the destination float32 motion at 129 evenly spaced times
+per Gaussian over its visible capture interval. The default sampled position
+limit is 0.000001 scene units. To permit a larger approximation, pass a limit
+such as `--motion-tolerance 0.01`. With an explicit tolerance, the converter
+also tries a displacement fit for rows where the coefficient fit exceeds the
+default limit. It keeps the fit with the smaller sampled position error and reports the measured
+maximum and rejects an over-budget file before writing. The limit covers
+sampled positions and does not guarantee a continuous-time or rendered-image
+error bound.
+
+The resulting file uses the standard TRiGS layout. Audio and unsupported clip
+boundaries still prevent that export. A single temporal PLY requires a
+schedule that its format can represent. For a full-span clip without fades
+or audio, `--opacity-tolerance 0.05` allows a single temporal PLY to omit
+the ASOG opacity cutoff:
+
+```sh
+LichtFeld-Studio convert animation.asog -o animation.ply --motion-tolerance 0.01 --opacity-tolerance 0.05
+```
+
+The reported bound covers absolute per-Gaussian
+alpha error, not the composited image. Motion is checked over the entire
+capture when omitting the cutoff. For incompatible schedules, use a sampled
+PLY sequence or preserve the source in a `.licht` project.
+
 ### Sample a temporal model as numbered PLY files
 
 `LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.

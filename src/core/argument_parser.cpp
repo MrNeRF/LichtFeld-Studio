@@ -2428,6 +2428,8 @@ namespace {
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
         ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
         ::args::ValueFlag<double> output_fps(parser, "fps", "Frame rate of an animated delivery file", {"output-fps"});
+        ::args::ValueFlag<double> motion_tolerance(parser, "units", "Maximum sampled position error for temporal motion conversion", {"motion-tolerance"});
+        ::args::ValueFlag<double> opacity_tolerance(parser, "alpha", "Maximum alpha error from omitting a temporal opacity cutoff in PLY", {"opacity-tolerance"});
         ::args::HelpFlag help(parser, "help", "Display help menu", {'h', "help"});
         ::args::Positional<std::string> input(parser, "input", "Input file or directory");
         ::args::Positional<std::string> output(parser, "output", "Output file (optional)");
@@ -2526,6 +2528,10 @@ namespace {
                 sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
                 return std::unexpected("--output-fps requires animated output and a positive finite frame rate");
         }
+        if (motion_tolerance)
+            params.motion_tolerance = ::args::get(motion_tolerance);
+        if (opacity_tolerance)
+            params.opacity_tolerance = ::args::get(opacity_tolerance);
         if (sequence_fps) {
             params.sequence_fps = ::args::get(sequence_fps);
             if (!params.valid_sequence_output())

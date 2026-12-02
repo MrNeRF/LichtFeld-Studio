@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "asog_motion.hpp"
 #include "asog_stream.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/path_utils.hpp"
@@ -353,12 +354,13 @@ namespace lfs::io {
                     }
                 }
                 const auto qstep = std::max(reference, 1e-9) * position_step / life / life;
-                std::array g{dot(angular[0], linear[0]), (dot(angular[0], linear[1]) + dot(angular[1], linear[0])) / 2,
-                             (dot(angular[0], linear[2]) + dot(angular[2], linear[0]) + 4 * dot(angular[1], linear[1])) / 6,
-                             (dot(angular[1], linear[2]) + dot(angular[2], linear[1])) / 2, dot(angular[2], linear[2])};
-                if (r[2] == core::axial_quartic_motion_tag)
+                std::array<double, 5> g{};
+                if (r[2] == core::axial_quartic_motion_tag) {
                     for (size_t k = 0; k < g.size(); ++k)
                         g[k] = r[core::axial_quartic_slots[k]];
+                } else {
+                    g = asog::axial_coefficients(angular, linear);
+                }
                 for (size_t k = 0; k < g.size(); ++k)
                     translation[i * 5 + k] = quantize(g[k] / qstep);
             });

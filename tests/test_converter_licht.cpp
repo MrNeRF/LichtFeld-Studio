@@ -8,6 +8,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <streambuf>
@@ -562,6 +563,46 @@ namespace {
         EXPECT_EQ(quartic_export.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
         EXPECT_NE(quartic_export.error().message.find("axial quartic motion"), std::string::npos);
         EXPECT_FALSE(fs::exists(quartic_target));
+
+        timeline->clips[1] = {0, 3, 0, 3};
+        const auto compatible_asog = temp_dir / "compatible.asog";
+        ASSERT_TRUE(save_asog(*model, compatible_asog));
+        auto params = make_convert_params(compatible_asog, temp_dir / "converted.trigsbin");
+        params.format = OutputFormat::TRIGSBIN;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        dynamic[axial_quartic_slots.front()] += 0.1;
+        const auto approximate_asog = temp_dir / "approximate.asog";
+        ASSERT_TRUE(save_asog(*model, approximate_asog));
+        params.input_path = approximate_asog;
+        params.output_path = temp_dir / "approximate.trigsbin";
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.motion_tolerance = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.motion_tolerance = 1.0;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        params.input_path = params.output_path;
+        params.output_path = temp_dir / "reencoded.asog";
+        params.format = OutputFormat::ASOG;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        params.input_path = compatible_asog;
+        params.output_path = temp_dir / "converted.ply";
+        params.format = OutputFormat::PLY;
+        params.motion_tolerance.reset();
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.opacity_tolerance = 0.05;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        const auto portable_ply = Loader::create()->load(params.output_path);
+        ASSERT_TRUE(portable_ply);
+        EXPECT_TRUE(std::get<std::shared_ptr<SplatData>>(portable_ply->data)->has_temporal_motion());
     }
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {
