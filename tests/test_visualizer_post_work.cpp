@@ -8761,6 +8761,60 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_EQ(reopened.getActiveParams().to_json(), direct_static.getActiveParams().to_json());
     }
 
+    TEST_F(VisualizerImplResetTest, SynchronizedColmapExpandsFixedPosesAndHonorsActiveObservations) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        const auto root = temporary_.path / "colmap-capture";
+        const auto sparse = root / "sparse" / "0";
+        ASSERT_TRUE(std::filesystem::create_directories(sparse));
+        std::ofstream(sparse / "cameras.txt") << "7 PINHOLE 1 1 1 1 0.5 0.5\n";
+        // Both views share intrinsics. The image IDs identify distinct physical cameras.
+        std::ofstream(sparse / "images.txt")
+            << "11 1 0 0 0 0 0 0 7 cam0.jpg\n\n"
+               "23 1 0 0 0 -1 0 0 7 cam1.jpg\n\n";
+        for (const auto* camera : {"cam0", "cam1"}) {
+            const auto directory = root / "images" / camera;
+            ASSERT_TRUE(std::filesystem::create_directories(directory));
+            for (const auto* frame : {"000010.png", "000011.png", "000012.png"})
+                lfs::test::licht::write_file_bytes(directory / frame, lfs::test::licht::one_pixel_png());
+        }
+        const auto timing = root / "frame_timestamps.json";
+        std::ofstream(timing)
+            << R"({"logical_origin_timestamp_ns":100,"cameras":{"cam0":{"timestamp_ns":[100,50000100,150000100]},"cam1":{"timestamp_ns":[100,50000100,150000100]}}})";
+        core::param::TrainingParameters params;
+        params.dataset.data_path = timing;
+        params.temporal_training = true;
+
+        auto preview = lfs::training::loadTemporalDatasetPreview(params);
+        ASSERT_TRUE(preview) << preview.error().format();
+        const auto& cameras = std::get<lfs::io::LoadedScene>(preview->data).cameras;
+        ASSERT_EQ(cameras.size(), 6u);
+        std::vector<std::shared_ptr<core::Camera>> selected;
+        for (const auto& camera : cameras) {
+            const bool first = camera->image_name() == "cam0";
+            EXPECT_EQ(camera->camera_id(), first ? 11 : 23);
+            EXPECT_EQ(camera->image_path().parent_path().filename(), camera->image_name());
+            ASSERT_TRUE(camera->capture_seconds());
+            const auto stem = camera->image_path().stem();
+            const auto expected = stem == "000010" ? 0.0 : (stem == "000011" ? 0.05 : 0.15);
+            EXPECT_DOUBLE_EQ(*camera->capture_seconds(), expected);
+            if (first && expected != 0.05)
+                selected.push_back(camera);
+        }
+        auto active_capture = lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false, {});
+        ASSERT_TRUE(active_capture);
+        ASSERT_EQ(active_capture->size(), 2u);
+        for (const auto& frame : *active_capture) {
+            ASSERT_EQ(frame.capture.cameras.size(), 1u);
+            EXPECT_EQ(frame.capture.cameras.front()->camera_id(), 11);
+        }
+
+        const auto second_camera = root / "images" / "cam1";
+        std::filesystem::rename(second_camera / "000011.png", second_camera / "000013.png");
+        EXPECT_FALSE(lfs::training::loadTemporalDatasetPreview(params));
+    }
+
     TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {
         VisualizerImpl viewer(projectOptions());
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
