@@ -1471,7 +1471,7 @@ namespace lfs::python {
                 "depth_auto_generate",
                 [](PyOptimizationParams& self) { return self.params().depth_auto_generate; },
                 [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.depth_auto_generate = v; }); },
-                "Generate missing or size-mismatched depth maps with MoGe-2 from the full-resolution images/ folder")
+                "Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder")
             .def_prop_rw(
                 "use_normal_loss",
                 [](PyOptimizationParams& self) { return self.params().use_normal_loss; },
@@ -1481,7 +1481,7 @@ namespace lfs::python {
                 "normal_auto_generate",
                 [](PyOptimizationParams& self) { return self.params().normal_auto_generate; },
                 [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.normal_auto_generate = v; }); },
-                "Generate missing or size-mismatched maps with MoGe-2 from the full-resolution images/ folder so they work at every training resolution")
+                "Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution")
             .def_prop_rw(
                 "normal_loss_weight",
                 [](PyOptimizationParams& self) { return self.params().normal_loss_weight; },

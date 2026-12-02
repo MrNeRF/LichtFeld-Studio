@@ -417,7 +417,7 @@ namespace lfs::core::param {
             .all_strategies()
             .bool_prop(&OptimizationParameters::depth_auto_generate,
                        "depth_auto_generate", "Auto-generate Depth", d.depth_auto_generate,
-                       "Generate missing or size-mismatched depth maps with MoGe-2 from the full-resolution images/ folder")
+                       "Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder")
             .locale("training_params.depth_auto_generate")
             .tooltip("training.tooltip.depth_auto_generate")
             .all_strategies()
@@ -429,7 +429,7 @@ namespace lfs::core::param {
             .all_strategies()
             .bool_prop(&OptimizationParameters::normal_auto_generate,
                        "normal_auto_generate", "Auto-generate Normals", d.normal_auto_generate,
-                       "Generate missing or size-mismatched maps with MoGe-2 from the full-resolution images/ folder so they work at every training resolution")
+                       "Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution")
             .locale("training_params.normal_auto_generate")
             .tooltip("training.tooltip.normal_auto_generate")
             .all_strategies()

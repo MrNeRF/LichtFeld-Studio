@@ -254,7 +254,7 @@ namespace lfs::core::nn {
     // Max-pool 2x2 stride-2 on BHWC [B, H, W, C] -> [B, H/2, W/2, C].
     [[nodiscard]] LFS_CORE_API Tensor max_pool2d_bhwc(const Tensor& input);
 
-    // MoGe-2 unit-circle UV encoding as NCHW [1, 2, H, W].
+    // MoGe unit-circle UV encoding as NCHW [1, 2, H, W].
     [[nodiscard]] LFS_CORE_API Tensor uv_grid(int height, int width, float aspect, DataType dtype,
                                               Device device, cudaStream_t stream);
 

@@ -243,12 +243,11 @@ manifest before distribution signing.
 
 ## Preprocess Model Downloads
 
-The `preprocess` subcommand downloads the default MoGe-2 ONNX model on first
-use when `--model` is not provided, then converts it once to a sibling `.lfw`
-weight file for the in-tree native runtime. The cached model and every
-downloaded temporary file are SHA-256 verified on Windows and Linux before
-use. A hash mismatch deletes the untrusted temporary file, rejects the
-cached model, and exits with an error. Use `preprocess --download-only` to
+The `preprocess` subcommand and camera tracking download the default MoGe-3
+native `.lfw` weights on first use when `--model` is not provided. The cached
+model and every downloaded temporary file are SHA-256 verified on Windows and
+Linux before use. A hash mismatch deletes the untrusted temporary file, rejects
+the cached model, and exits with an error. Use `preprocess --download-only` to
 preload and verify the cache, or `--no-download` to require an already verified
 cache entry.
 

@@ -87,6 +87,7 @@ endif()
 target_link_libraries(lfs_slam
     PUBLIC lfs_core glm::glm Eigen3::Eigen
     PRIVATE
+        lfs_preprocessing
         lfs_training_kernels
         lfs_slam_depth_kernels
         lfs_slam_sift_kernels

@@ -183,6 +183,9 @@ TEST(MogeTest, BaseArchiveOmitsSparseRefiner) {
     EXPECT_FALSE(file->meta().at("refiner").at("enabled").get<bool>());
     for (const auto& name : file->names())
         EXPECT_NE(name.rfind("refiner.", 0), 0u);
+    auto loaded = Moge::load(*file, Device::CUDA, DataType::Float16);
+    ASSERT_TRUE(loaded.has_value()) << std::string(loaded.error().detail());
+    EXPECT_GT(loaded->weights_bytes(), 0u);
 }
 
 TEST(MogeTest, DeviceFootprintStaysUnderBudget) {

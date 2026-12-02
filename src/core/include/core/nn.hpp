@@ -4,6 +4,5 @@
 
 #include "core/nn/models/lpips.hpp"
 #include "core/nn/models/moge.hpp"
-#include "core/nn/models/moge2.hpp"
 #include "core/nn/ops.hpp"
 #include "core/nn/weight_file.hpp"

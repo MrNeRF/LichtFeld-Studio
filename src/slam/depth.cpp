@@ -16,12 +16,14 @@
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/nn/models/moge.hpp>
+#include <core/path_utils.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <preprocessing/preprocess.hpp>
 #include <zstd.h>
 #if __has_include(<nvtx3/nvToolsExt.h>)
 #include <nvtx3/nvToolsExt.h>
@@ -2617,15 +2619,63 @@ namespace lfs::slam {
             return out;
         }
 
-        void ensure_model() {
+        bool ensure_model(const std::stop_token stop,
+                          const std::function<void(std::string)>& report_status) {
             if (model)
-                return;
+                return true;
+            const auto default_weights = core::nn::models::defaultMogeWeightsPath();
+            const bool uses_default_cache =
+                weights.empty() ||
+                (!default_weights.empty() &&
+                 weights.lexically_normal() == default_weights.lexically_normal());
+            if (uses_default_cache) {
+                auto prepared = preprocessing::ensure_moge_weights(
+                    true,
+                    [stop] { return stop.stop_requested(); },
+                    [&](const preprocessing::ModelPreparationPhase phase,
+                        const std::uintmax_t done, const std::uintmax_t total) {
+                        if (!report_status)
+                            return;
+                        switch (phase) {
+                        case preprocessing::ModelPreparationPhase::Waiting:
+                            report_status("Waiting for MoGe-3 weights");
+                            break;
+                        case preprocessing::ModelPreparationPhase::Downloading:
+                            if (total > 0) {
+                                const auto pct = static_cast<unsigned>(
+                                    std::min<std::uintmax_t>(100, (done * 100) / total));
+                                report_status(std::format("Downloading MoGe-3 ({}%)", pct));
+                            } else {
+                                report_status("Downloading MoGe-3");
+                            }
+                            break;
+                        case preprocessing::ModelPreparationPhase::Verifying:
+                            report_status("Verifying MoGe-3 weights");
+                            break;
+                        }
+                    });
+                if (!prepared) {
+                    if (stop.stop_requested() || prepared.error().code() == lfs::ErrorCode::Cancelled)
+                        return false;
+                    throw std::runtime_error(std::string(prepared.error().detail()));
+                }
+                if (report_status)
+                    report_status("Loading MoGe-3");
+                auto loaded = core::nn::models::Moge::load(*prepared, Device::CUDA);
+                if (!loaded)
+                    throw std::runtime_error(std::string(loaded.error().detail()));
+                model = std::move(*loaded);
+                return true;
+            }
             if (!lfs::core::native_fs::is_regular_file(weights))
-                throw std::runtime_error("MoGe-3 native weights are missing: " + weights.string());
+                throw std::runtime_error("MoGe-3 native weights are missing: " + core::path_to_utf8(weights));
+            if (report_status)
+                report_status("Loading MoGe-3");
             auto loaded = core::nn::models::Moge::load(weights, Device::CUDA);
             if (!loaded)
                 throw std::runtime_error(std::string(loaded.error().detail()));
             model = std::move(*loaded);
+            return true;
         }
         void retain_surface(Snapshot& state, DepthStepDiagnostics& diag, bool stale, const std::function<void()>& publish, std::string message) {
             diag.previous_surface_retained = have_surface;
@@ -4645,12 +4695,19 @@ namespace lfs::slam {
             ping_pending = false;
         };
         state.depth_error.clear();
-        if (!p.model && request.max_new_inferences > 0) {
-            state.depth_message = "Loading MoGe-3";
-            ping();
+        if (request.max_new_inferences > 0) {
+            const auto report_model_status = [&](std::string message) {
+                state.depth_message = std::move(message);
+                ping();
+            };
+            if (!p.model)
+                report_model_status("Loading MoGe-3");
+            if (!p.ensure_model(stop, report_model_status)) {
+                state.depth_message = "Depth stopped";
+                flush_ping();
+                return diag;
+            }
         }
-        if (request.max_new_inferences > 0)
-            p.ensure_model();
 
         std::unordered_set<uint32_t> present;
         for (const auto& c : depthCameraSamples(state))

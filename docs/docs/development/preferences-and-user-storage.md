@@ -14,7 +14,7 @@ the user's application preferences or desktop window placement.
 The Preferences panel currently exposes:
 
 - language;
-- downloaded models for masking (SAM 2.1), depth (MoGe-2), and quality evaluation (LPIPS);
+- downloaded models for masking (SAM 2.1), depth and normals (MoGe-3), quality evaluation (LPIPS), and semantic detection (LLMDet Tiny);
 - project location for new projects and the Asset Manager Default folder;
 - application theme and UI scale;
 - status bar progress bar style (`status_bar_progress_style`: `classic`, `miner`, or `tessle`);
@@ -201,7 +201,7 @@ backend, preset, lazy-loading, and fallback contracts.
 
 ## Downloaded models
 
-Preferences > Models shows the managed SAM 2.1, MoGe-2, LPIPS and LLMDet Tiny weight files.
+Preferences > Models shows the managed SAM 2.1, MoGe-3 ViT-L, LPIPS and LLMDet Tiny weight files.
 Download / repair prepares a missing model or verifies an existing file
 and downloads a replacement if its pinned SHA-256 does not match. Verify integrity
 checks the local file without downloading, migration or replacement. Downloaded
