@@ -151,6 +151,7 @@ namespace lfs::vis::gui {
         case ExportFormat::SSOG: return "SSOG";
         case ExportFormat::SPZ: return "SPZ";
         case ExportFormat::TRIGSBIN: return "TRiGS";
+        case ExportFormat::ASOG: return "ASOG";
         case ExportFormat::GLB: return "GLB";
         case ExportFormat::HTML_VIEWER: return "HTML";
         case ExportFormat::USD: return "USD";
@@ -2832,8 +2833,10 @@ namespace lfs::vis::gui {
 
                     if (!cancelled && splat_data) {
                         switch (format) {
+                        case ExportFormat::ASOG:
                         case ExportFormat::TRIGSBIN: {
-                            auto result = lfs::io::save_trigsbin(*splat_data, path, std::nullopt, update_progress);
+                            const auto save = format == ExportFormat::ASOG ? lfs::io::save_asog : lfs::io::save_trigsbin;
+                            auto result = save(*splat_data, path, std::nullopt, update_progress);
                             success = result.has_value();
                             if (!result) {
                                 error_msg = result.error().message;

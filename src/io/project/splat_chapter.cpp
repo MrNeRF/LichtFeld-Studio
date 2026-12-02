@@ -417,10 +417,14 @@ namespace lfs::io::project {
                 if (commit && (!commit->required_reader_capabilities.contains(TEMPORAL_SPLATS_V1) ||
                                !commit->required_writer_capabilities.contains(TEMPORAL_SPLATS_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A temporal splat capability is missing.", "TEMPORAL_SPLATS_V1");
-                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) == 2 &&
+                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) >= 2 &&
                     (!commit->required_reader_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1) ||
                      !commit->required_writer_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A playback timeline capability is missing.", "TEMPORAL_PLAYBACK_TIMELINE_V1");
+                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) == 3 &&
+                    (!commit->required_reader_capabilities.contains(TEMPORAL_AXIAL_QUARTIC_V1) ||
+                     !commit->required_writer_capabilities.contains(TEMPORAL_AXIAL_QUARTIC_V1)))
+                    return splat_error(lfs::ErrorCode::DataLoss, "A quartic motion capability is missing.", "TEMPORAL_AXIAL_QUARTIC_V1");
                 if (auto parsed = checked_temporal_payload(bytes); !parsed)
                     return std::move(parsed).error();
             } else if (bytes.size() < RAW_MAGIC.size() || !std::equal(RAW_MAGIC.begin(), RAW_MAGIC.end(), bytes.begin())) {
@@ -926,7 +930,11 @@ namespace lfs::io::project {
     }
 
     bool SplatChapterPayload::has_playback_timeline() const noexcept {
-        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) == 2;
+        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) >= 2;
+    }
+
+    bool SplatChapterPayload::has_axial_quartic_motion() const noexcept {
+        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) == 3;
     }
 
     lfs::Result<SplatChapterPayload> SplatChapterPayload::capture_temporal(
@@ -1161,7 +1169,9 @@ namespace lfs::io::project {
                     const auto bytes = std::as_writable_bytes(batch);
                     if (auto read = read_exact_stream(stream, bytes, "temporal SPLT motion rows"); !read)
                         return std::move(read).error();
-                    if (!std::ranges::all_of(batch, core::valid_temporal_splat_row<double>))
+                    if (!std::ranges::all_of(batch, [&](const auto& row) {
+                            return core::valid_playback_motion_row(row, temporal->axial_quartic);
+                        }))
                         return splat_error(lfs::ErrorCode::DataLoss,
                                            "Invalid temporal splat motion coefficient.",
                                            "SPLT motion rows must contain finite values and a binary static flag");

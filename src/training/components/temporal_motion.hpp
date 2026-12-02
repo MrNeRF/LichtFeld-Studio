@@ -28,6 +28,7 @@ namespace lfs::training {
         double center_seconds = 0.0;
         double log_duration = 0.0;
         bool is_static = false;
+        bool axial_quartic = false;
     };
 
     struct TemporalSplatPose {
@@ -98,6 +99,15 @@ namespace lfs::training {
         if (angular_squared >= 1e-8) {
             anchor -= (glm::dot(anchor, angular) / angular_squared) * angular;
             axial_linear = (glm::dot(linear, angular) / angular_squared) * angular;
+        }
+        if (motion.axial_quartic) {
+            const auto& g = motion.base.linear;
+            const auto& tail = motion.residuals[0].linear;
+            const double b0 = weights[0], b1 = weights[1], b2 = weights[2];
+            const double dot = b0 * b0 * g.x + 2.0 * b0 * b1 * g.y +
+                               (b1 * b1 + 2.0 * b0 * b2) * g.z +
+                               2.0 * b1 * b2 * tail.x + b2 * b2 * tail.y;
+            axial_linear = (dot / std::max(angular_squared, 1e-24)) * angular;
         }
 
         // Evaluate the rigid transform about the local anchor using the SE(3) exponential.

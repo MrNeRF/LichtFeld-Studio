@@ -734,7 +734,8 @@ namespace lfs::core {
                                   SSOG,
                                   GLB,
                                   LICHT,
-                                  TRIGSBIN };
+                                  TRIGSBIN,
+                                  ASOG };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -747,6 +748,7 @@ namespace lfs::core {
             case OutputFormat::GLB: return ".glb";
             case OutputFormat::LICHT: return ".licht";
             case OutputFormat::TRIGSBIN: return ".trigsbin";
+            case OutputFormat::ASOG: return ".asog";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";

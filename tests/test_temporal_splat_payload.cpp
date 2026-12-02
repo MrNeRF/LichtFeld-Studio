@@ -46,7 +46,7 @@ namespace {
         const auto missing_timeline = parse_temporal_splat_payload(future);
         ASSERT_FALSE(missing_timeline);
         EXPECT_EQ(missing_timeline.error().code(), lfs::ErrorCode::DataLoss);
-        future[6] = std::byte{3};
+        future[6] = std::byte{4};
         const auto unsupported = parse_temporal_splat_payload(future);
         ASSERT_FALSE(unsupported);
         EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::Unsupported);

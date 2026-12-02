@@ -24,6 +24,7 @@ namespace lfs::io::project {
         size_t row_count;
         core::TemporalSplatTimeRange time_range;
         size_t timeline_bytes{};
+        bool axial_quartic{};
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadHeader>
@@ -66,6 +67,7 @@ namespace lfs::io::project {
         double first_seconds_;
         double last_seconds_;
         std::shared_ptr<const core::TemporalPlaybackTimeline> timeline_;
+        bool axial_quartic_{};
     };
 
     [[nodiscard]] LFS_IO_API bool has_temporal_splat_prefix(std::span<const std::byte> bytes) noexcept;

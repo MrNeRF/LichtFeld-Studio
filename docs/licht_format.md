@@ -86,6 +86,12 @@ core start and exclusive end, local frame origin, fade-in and fade-out lengths,
 and smoothstep flag. Each consecutive row group stores its row count and signed
 clip index. Index −1 identifies the global static background. The groups cover
 the canonical rows exactly once. Models without a clip schedule use version 1.
+Envelope version 3 also requires `TEMPORAL_AXIAL_QUARTIC_V1` (bit 17). It
+retains the version 2 envelope layout and permits motion-row tag 2. For those
+rows, the angular residual slots store the three angular control points and
+the five scalar axial coefficients occupy row offsets 9, 10, 11, 15 and 16.
+This keeps independently quantized Animated SOG motion playable without
+reconstructing a quadratic linear velocity curve.
 The project loader hydrates the canonical model and motion together for playback.
 Readers that only accept static splats reject this payload.
 The project contains the model for playback and has no resumable checkpoint.

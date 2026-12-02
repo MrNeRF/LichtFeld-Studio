@@ -59,6 +59,10 @@ namespace lfs::io::project {
                 if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_playback_timeline(); })) {
                     commit.extra_reader_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
                     commit.extra_writer_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
+                    if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_axial_quartic_motion(); })) {
+                        commit.extra_reader_capabilities.set(TEMPORAL_AXIAL_QUARTIC_V1);
+                        commit.extra_writer_capabilities.set(TEMPORAL_AXIAL_QUARTIC_V1);
+                    }
                 }
             }
         }

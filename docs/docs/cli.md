@@ -85,6 +85,23 @@ LichtFeld-Studio convert motion.ply animation.trigsbin --output-fps 12
 
 For temporal PLY input, choose a frame rate that places both endpoints of the capture interval on the output cadence. To turn a clip schedule with fades or opacity remapping into PLY files, use `--sequence-fps`.
 
+### Convert Animated SOG assets
+
+```sh
+LichtFeld-Studio -v animation.asog
+LichtFeld-Studio convert animation.asog playback.licht
+LichtFeld-Studio convert playback.licht delivery.asog --sh-degree -1
+LichtFeld-Studio convert animation.asog frames --sequence-fps 12
+```
+
+Animated SOG quantizes appearance and motion. LichtFeld writes a single clip as
+version 1 and multiple clips as version 2. File imports read the segments into
+one playback model. Assets with embedded audio are rejected. The export accepts
+smoothstep fades and uses the Animated SOG opacity cutoff. It rejects independent
+linear motion around a zero rotation axis. Large SH palettes use the SOG
+clustering pipeline. Use a frame rate that includes both capture
+endpoints when supplying `--output-fps`.
+
 ### Sample a temporal model as numbered PLY files
 
 `LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.

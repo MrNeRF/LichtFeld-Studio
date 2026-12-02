@@ -8,6 +8,42 @@
 #include <zlib.h>
 
 namespace lfs::io::asog {
+    EncodedStream encode_stream(std::string name, size_t rows, size_t channels,
+                                std::span<const int64_t> row_major) {
+        if (!rows || !channels || rows > row_major.size() / channels || rows * channels != row_major.size())
+            throw std::runtime_error("Invalid ASOG stream dimensions for encoding");
+        const bool signed_values = std::ranges::any_of(row_major, [](int64_t value) { return value < 0; });
+        const auto encode = [&](int64_t value) {
+            const auto bits = static_cast<uint64_t>(value);
+            return signed_values ? (bits << 1) ^ (value < 0 ? UINT64_MAX : UINT64_C(0)) : bits;
+        };
+        uint64_t max_encoded = 0;
+        for (const auto value : row_major)
+            max_encoded = std::max(max_encoded, encode(value));
+        const size_t planes = std::max<size_t>(1, (std::bit_width(max_encoded) + 7) / 8);
+        if (row_major.size() > std::numeric_limits<uLong>::max() / planes)
+            throw std::runtime_error("ASOG stream is too large to encode");
+        std::vector<std::byte> raw(row_major.size() * planes);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t channel = 0; channel < channels; ++channel) {
+                const auto value = encode(row_major[row * channels + channel]);
+                for (size_t plane = 0; plane < planes; ++plane)
+                    raw[(plane * channels + channel) * rows + row] = static_cast<std::byte>((value >> (8 * plane)) & 0xff);
+            }
+        }
+        auto bound = compressBound(static_cast<uLong>(raw.size()));
+        if (bound < raw.size())
+            throw std::runtime_error("ASOG compressed stream size overflows");
+        EncodedStream result;
+        result.bytes.resize(bound);
+        if (compress2(reinterpret_cast<Bytef*>(result.bytes.data()), &bound,
+                      reinterpret_cast<const Bytef*>(raw.data()), static_cast<uLong>(raw.size()), Z_DEFAULT_COMPRESSION) != Z_OK)
+            throw std::runtime_error("Cannot compress ASOG stream");
+        result.bytes.resize(bound);
+        result.descriptor = {{"name", std::move(name)}, {"count", rows}, {"channels", channels}, {"planes", planes}, {"delta", false}, {"zigzag", signed_values}, {"byteLength", result.bytes.size()}};
+        return result;
+    }
+
     MotionQuantization MotionQuantization::parse(const nlohmann::json& manifest) {
         const auto& duration = manifest.at("logsigma");
         const auto& motion = manifest.at("motion");
@@ -117,7 +153,10 @@ namespace lfs::io::asog {
                 rows > remaining || offset.get<uint64_t>() < previous_end || length == 0 ||
                 !animated::fits(offset.get<uint64_t>(), length.get<uint64_t>(), payload_size))
                 throw std::runtime_error("Invalid ASOG segment extent or row count");
-            blocks.push_back({rows, offset.get<uint64_t>(), length.get<uint64_t>(), &streams});
+            const auto& clips = segment.at("clips");
+            if (!clips.is_array() || clips.empty())
+                throw std::runtime_error("ASOG segment has no clip assignments");
+            blocks.push_back({rows, offset.get<uint64_t>(), length.get<uint64_t>(), &streams, &clips});
             previous_end = blocks.back().offset + blocks.back().length;
             remaining -= rows;
         }
@@ -154,7 +193,7 @@ namespace lfs::io::asog {
         auto source_size = static_cast<uLong>(compressed.size());
         auto decoded_size = static_cast<uLongf>(decoded.size());
         const auto status = uncompress2(reinterpret_cast<Bytef*>(decoded.data()), &decoded_size,
-                                         reinterpret_cast<const Bytef*>(compressed.data()), &source_size);
+                                        reinterpret_cast<const Bytef*>(compressed.data()), &source_size);
         if (status != Z_OK || decoded_size != decoded.size() || source_size != compressed.size())
             throw std::runtime_error("ASOG zlib stream does not match the declared input and output lengths");
         return decoded;

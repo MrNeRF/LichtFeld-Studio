@@ -2862,7 +2862,8 @@ namespace lfs::io::project {
         auto fingerprint = fingerprint_path(absolute);
         if (!fingerprint)
             return lfs::Status::failure(std::move(fingerprint).error());
-        const bool interchange = core::has_extension(source, ".trigsbin");
+        const bool asog = core::has_extension(source, ".asog");
+        const bool interchange = asog || core::has_extension(source, ".trigsbin");
         auto payload = [&]() -> lfs::Result<SplatChapterPayload> {
             if (interchange) {
                 auto loaded = Loader::create()->load(absolute, {.full_detail = true});
@@ -2889,7 +2890,9 @@ namespace lfs::io::project {
         const auto id = core::generate_uuid_v4();
         if (auto added = document->edit_scene_graph().upsert_node({.uuid = id, .type = "splat", .name = core::path_to_utf8(source.stem()), .training_enabled = false, .payload = PayloadBinding{"SPLT", id, std::nullopt, "generated"}}); !added)
             return lfs::Status::failure(std::move(added).error());
-        if (auto embedded = document->edit_project().upsert_embed_decision({.uuid = core::generate_uuid_v4(), .node_uuid = id, .payload_fourcc = "SPLT", .decision = "embedded", .reason = interchange ? "Imported TRiGS" : "Imported PLY"}); !embedded)
+        if (auto embedded = document->edit_project().upsert_embed_decision({.uuid = core::generate_uuid_v4(), .node_uuid = id, .payload_fourcc = "SPLT", .decision = "embedded", .reason = asog ? "Imported Animated SOG" : interchange ? "Imported TRiGS"
+                                                                                                                                                                                                                                        : "Imported PLY"});
+            !embedded)
             return lfs::Status::failure(std::move(embedded).error());
         if (auto provenance = document->edit_project().upsert_embedded_payload_provenance({.uuid = core::generate_uuid_v4(), .node_uuid = id, .fourcc = "SPLT", .import_locator = {.preferred = core::path_to_utf8(absolute), .base = LocatorBase::Absolute}, .import_fingerprint = *fingerprint, .content_xxh3_128 = xxh3_128(payload->bytes())}); !provenance)
             return lfs::Status::failure(std::move(provenance).error());

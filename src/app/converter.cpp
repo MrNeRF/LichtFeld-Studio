@@ -46,7 +46,7 @@ namespace lfs::app {
 
     namespace {
 
-        constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
+        constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".asog", ".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
         constexpr const char* MESH_EXTENSIONS[] = {".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".mesh", ".ply"};
 
         struct OutputTarget {
@@ -137,6 +137,8 @@ namespace lfs::app {
             switch (format) {
             case param::OutputFormat::TRIGSBIN:
                 return lfs::io::save_trigsbin(splat, output, output_fps, progress);
+            case param::OutputFormat::ASOG:
+                return lfs::io::save_asog(splat, output, output_fps, progress);
             case param::OutputFormat::PLY:
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::SSOG:
@@ -278,7 +280,9 @@ namespace lfs::app {
             std::shared_ptr<SplatData>& splat) {
             auto scene = lfs::io::project::load_project_splats(
                 input, format == param::OutputFormat::RAD, {},
-                (format == param::OutputFormat::PLY || format == param::OutputFormat::TRIGSBIN) ? io::project::ProjectSplatMotion::Preserve : io::project::ProjectSplatMotion::Reject);
+                (format == param::OutputFormat::PLY || format == param::OutputFormat::TRIGSBIN || format == param::OutputFormat::ASOG)
+                    ? io::project::ProjectSplatMotion::Preserve
+                    : io::project::ProjectSplatMotion::Reject);
             if (!scene) {
                 LOG_ERROR("Failed to load project splats: {}",
                           lfs::format_for_developer(scene.error()));
@@ -465,8 +469,8 @@ namespace lfs::app {
             const param::ConvertParameters& params, bool replace_existing) {
 
             if (params.format == param::OutputFormat::LICHT) {
-                if ((!isPlyExtension(input) && !core::has_extension(input, ".trigsbin")) || params.sh_degree >= 0) {
-                    std::println(stderr, "  Error: project creation requires PLY or TRiGS input with its original SH degree");
+                if ((!isPlyExtension(input) && !core::has_extension(input, ".trigsbin") && !core::has_extension(input, ".asog")) || params.sh_degree >= 0) {
+                    std::println(stderr, "  Error: project creation requires PLY, TRiGS or Animated SOG input with its original SH degree");
                     return false;
                 }
                 auto result = io::project::create_splat_project(input, output, replace_existing, params.include_provenance);
@@ -633,9 +637,9 @@ namespace lfs::app {
         if (params.sequence_fps) {
             if (!params.valid_sequence_output() ||
                 (!isPlyExtension(params.input_path) && !isLichtExtension(params.input_path) &&
-                 !core::has_extension(params.input_path, ".trigsbin")) ||
+                 !core::has_extension(params.input_path, ".trigsbin") && !core::has_extension(params.input_path, ".asog")) ||
                 !core::native_fs::is_regular_file(params.input_path) || core::native_fs::exists(params.output_path)) {
-                std::println(stderr, "Error: sampling requires a temporal PLY, .licht or .trigsbin file, 1-240 FPS and a new output directory");
+                std::println(stderr, "Error: sampling requires a temporal PLY, .licht, .trigsbin or .asog file, 1-240 FPS and a new output directory");
                 return 1;
             }
             try {

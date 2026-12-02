@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trigsbin.hpp"
+#include "animated_clip_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "io/atomic_output.hpp"
@@ -29,40 +30,8 @@ namespace lfs::io::trigsbin {
             int clip{};
         };
 
-        int64_t integer(const json& value) {
-            if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX))
-                throw std::runtime_error("Invalid TRiGS timeline or row count");
-            const auto v = value.get<int64_t>();
-            if (v < INT32_MIN)
-                throw std::runtime_error("Invalid TRiGS timeline index");
-            return v;
-        }
-
-        core::TemporalPlaybackClip clip_schedule(const json& clip, int64_t frames) {
-            const auto& g = clip.at("global");
-            const auto& l = clip.at("local");
-            const auto& r = clip.at("render");
-            const auto curve = r.value("fadeCurve", std::string("smoothstep"));
-            if (curve != "linear" && curve != "smoothstep")
-                throw std::runtime_error("Unsupported TRiGS clip fade curve");
-            core::TemporalPlaybackClip c{
-                .active_start = integer(g.at("activeFrameStart")),
-                .active_end = integer(g.at("activeFrameEndExclusive")),
-                .core_start = integer(g.at("coreFrameStart")),
-                .core_end = integer(g.at("coreFrameEndExclusive")),
-                .local_origin = integer(g.at("frameStart")) - integer(l.at("frameStart")),
-                .fade_in = integer(r.at("fadeInFrames")),
-                .fade_out = integer(r.at("fadeOutFrames")),
-                .smooth_fade = curve == "smoothstep"};
-            if (!c.valid(frames))
-                throw std::runtime_error("Invalid TRiGS clip interval");
-            const auto transition = r.value("transitionMode", c.fade_in || c.fade_out ? std::string("opacity_fade") : std::string("hard_cut"));
-            if (r.value("blendMode", std::string("weighted_opacity")) != "weighted_opacity" ||
-                (transition != "opacity_fade" && transition != "hard_cut") ||
-                (transition == "hard_cut" && (c.fade_in || c.fade_out)))
-                throw std::runtime_error("Unsupported TRiGS clip compositing or transition");
-            return c;
-        }
+        using animated::clip_schedule;
+        using animated::integer;
 
         std::vector<size_t> shape(size_t rows, size_t rest, size_t field) {
             if (field == 3 || field == 6 || field == 7)

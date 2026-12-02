@@ -312,6 +312,8 @@ add_library(lfs_io STATIC
         loaders/animated_splat_loader.cpp
         formats/trigsbin.cpp
         formats/asog_stream.cpp
+        formats/asog.cpp
+        formats/asog_export.cpp
         loaders/colmap_loader.hpp
         loaders/colmap_loader.cpp
         loaders/blender_loader.hpp

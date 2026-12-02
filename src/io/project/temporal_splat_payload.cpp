@@ -85,7 +85,7 @@ namespace lfs::io::project {
         if (bytes.size() < header_bytes || payload_bytes < header_bytes || !has_temporal_splat_prefix(bytes))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat header");
         const auto version = read_u16(bytes, 6);
-        if (version != 1 && version != 2)
+        if (version < 1 || version > 3)
             return temporal_error(lfs::ErrorCode::Unsupported, "Unsupported temporal splat version");
 
         const auto canonical_length = read_u64(bytes, 8);
@@ -100,13 +100,14 @@ namespace lfs::io::project {
         if (count > motion_bytes / sizeof(TemporalSplatRow))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat motion length");
         const auto tail = static_cast<size_t>(motion_bytes - count * sizeof(TemporalSplatRow));
-        if ((version == 1 && tail != 0) || (version == 2 && (tail < timeline_header || tail > max_timeline_bytes)))
+        if ((version == 1 && tail != 0) || (version >= 2 && (tail < timeline_header || tail > max_timeline_bytes)))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat timeline length");
         return TemporalSplatPayloadHeader{
             static_cast<size_t>(canonical_length),
             static_cast<size_t>(count),
             {first, last},
-            tail};
+            tail,
+            version == 3};
     }
 
     lfs::Result<TemporalSplatPayloadView>
@@ -117,6 +118,7 @@ namespace lfs::io::project {
         TemporalSplatPayloadView view{bytes.subspan(header_bytes, header->canonical_bytes),
                                       bytes.subspan(header_bytes + header->canonical_bytes, header->row_count * sizeof(TemporalSplatRow)),
                                       header->time_range.first_seconds, header->time_range.last_seconds};
+        view.axial_quartic_ = header->axial_quartic;
         if (header->timeline_bytes) {
             auto timeline = decode_playback_timeline(bytes.last(header->timeline_bytes), header->row_count, header->time_range);
             if (!timeline)
@@ -134,7 +136,7 @@ namespace lfs::io::project {
         for (size_t offset = 0; offset < motion.size(); offset += sizeof(TemporalSplatRow)) {
             TemporalSplatRow row;
             std::memcpy(row.data(), motion.data() + offset, sizeof(row));
-            if (!core::valid_temporal_splat_row(row))
+            if (!core::valid_playback_motion_row(row, view->axial_quartic_))
                 return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat motion coefficient");
         }
         return view;
@@ -154,12 +156,16 @@ namespace lfs::io::project {
     encode_temporal_splat_payload(const std::span<const std::byte> canonical_splat,
                                   const TemporalSplatPlayback& playback) {
         using namespace chapter_binary;
+        const bool quartic = std::ranges::any_of(playback.rows, [](const auto& row) {
+            return row[2] == core::axial_quartic_motion_tag;
+        });
         size_t payload_bytes = 0;
         size_t total_bytes = 0;
         if (canonical_splat.empty() || playback.rows.empty() ||
             (playback.timeline && !playback.timeline->valid(playback.rows.size(), playback.first_seconds, playback.last_seconds)) ||
             !core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds}.valid() ||
-            !std::ranges::all_of(playback.rows, core::valid_temporal_splat_row<double>) ||
+            (quartic && !playback.timeline) ||
+            !std::ranges::all_of(playback.rows, [&](const auto& row) { return core::valid_playback_motion_row(row, quartic); }) ||
             !checked_mul(playback.rows.size(), sizeof(TemporalSplatRow), payload_bytes) ||
             !checked_add(payload_bytes, canonical_splat.size(), total_bytes) ||
             !checked_add(total_bytes, header_bytes, total_bytes))
@@ -175,7 +181,8 @@ namespace lfs::io::project {
         }
         std::vector<std::byte> bytes(total_bytes);
         std::ranges::copy(magic, bytes.begin());
-        write_u16(bytes, 6, playback.timeline ? 2 : 1);
+        write_u16(bytes, 6, quartic ? 3 : playback.timeline ? 2
+                                                            : 1);
         write_u64(bytes, 8, canonical_splat.size());
         write_u64(bytes, 16, playback.rows.size());
         write_u64(bytes, 24, std::bit_cast<std::uint64_t>(playback.first_seconds));

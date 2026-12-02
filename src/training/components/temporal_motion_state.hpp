@@ -31,6 +31,7 @@ namespace lfs::training {
         motion.center_seconds = values[0];
         motion.log_duration = values[1];
         motion.is_static = values[2] == 1;
+        motion.axial_quartic = values[2] == core::axial_quartic_motion_tag;
         motion.anchor = vector(3);
         motion.base = {vector(6), vector(9)};
         for (size_t i = 0; i < motion.residuals.size(); ++i)
@@ -45,7 +46,7 @@ namespace lfs::training {
         auto out = values.begin();
         *out++ = row.center_seconds;
         *out++ = row.log_duration;
-        *out++ = row.is_static ? 1.0 : 0.0;
+        *out++ = row.axial_quartic ? core::axial_quartic_motion_tag : (row.is_static ? 1.0 : 0.0);
         const auto write_vector = [&out](const glm::dvec3& v) {
             *out++ = v.x;
             *out++ = v.y;

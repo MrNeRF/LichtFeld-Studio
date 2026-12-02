@@ -31,11 +31,20 @@ namespace lfs::io::asog {
         uint64_t offset{};
         uint64_t length{};
         const nlohmann::json* descriptors{};
+        const nlohmann::json* clips{};
     };
 
     [[nodiscard]] animated::Container open(std::istream& input);
     // The returned blocks borrow the manifest stored by the container.
     [[nodiscard]] std::vector<StreamBlock> stream_blocks(const animated::Container& file);
+
+    struct EncodedStream {
+        nlohmann::json descriptor;
+        std::vector<std::byte> bytes;
+    };
+
+    [[nodiscard]] EncodedStream encode_stream(std::string name, size_t rows, size_t channels,
+                                              std::span<const int64_t> row_major);
 
     struct MotionQuantization {
         double center_scale{}, duration_min{}, duration_max{};

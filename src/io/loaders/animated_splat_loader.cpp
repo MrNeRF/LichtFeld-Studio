@@ -5,12 +5,13 @@
 #include "core/file_extensions.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
+#include "formats/asog.hpp"
 #include "formats/trigsbin.hpp"
 #include <fstream>
 
 namespace lfs::io {
     bool AnimatedSplatLoader::canLoad(const std::filesystem::path& path) const {
-        return core::has_extension(path, ".trigsbin");
+        return core::has_extension(path, ".trigsbin") || core::has_extension(path, ".asog");
     }
 
     Result<LoadResult> AnimatedSplatLoader::load(const std::filesystem::path& path, const LoadOptions& options) {
@@ -19,7 +20,7 @@ namespace lfs::io {
         if (!core::open_file_for_read(path, std::ios::binary, input))
             return make_error(ErrorCode::PERMISSION_DENIED, "Cannot open animated splat", path);
         try {
-            std::shared_ptr<core::SplatData> model = trigsbin::load(input, options);
+            auto model = core::has_extension(path, ".asog") ? asog::load(input, options) : trigsbin::load(input, options);
             return LoadResult{.data = std::move(model),
                               .scene_center = core::Tensor::zeros({3}, core::Device::CPU),
                               .loader_used = name(),

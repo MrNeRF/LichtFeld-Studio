@@ -42,7 +42,8 @@ namespace lfs::core {
                               GALLERY_SPZ = 12, // Internal local-node staging for gallery bundles.
                               GLB = 13,
                               TRIGSBIN = 14,
-                              COUNT = 15 }; // Keep last; the scene exporter registry must cover every format.
+                              ASOG = 15,
+                              COUNT = 16 }; // Keep last; the scene exporter registry must cover every format.
 
 // Event macro using shared event bridge (solves singleton duplication between exe and Python module)
 #define EVENT(Name, ...)                                   \

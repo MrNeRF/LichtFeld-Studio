@@ -64,6 +64,7 @@ namespace lfs::io::project {
 
         [[nodiscard]] bool is_temporal() const noexcept;
         [[nodiscard]] bool has_playback_timeline() const noexcept;
+        [[nodiscard]] bool has_axial_quartic_motion() const noexcept;
         [[nodiscard]] lfs::Result<HydratedTemporalSplat>
         hydrate_temporal(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
 

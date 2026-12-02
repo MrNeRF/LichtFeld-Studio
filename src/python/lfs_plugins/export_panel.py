@@ -31,6 +31,7 @@ class ExportFormat(IntEnum):
     SSOG = 8
     GLB = 13
     TRIGSBIN = 14
+    ASOG = 15
 
 
 FORMAT_INFO = (
@@ -40,6 +41,7 @@ FORMAT_INFO = (
     (ExportFormat.SPZ, "export.format.spz_niantic", "export_dialog.format_description.spz"),
     (ExportFormat.GLB, "export.format.glb_gltf", "export_dialog.format_description.glb"),
     (ExportFormat.TRIGSBIN, "export.format.trigsbin", "export_dialog.format_description.trigsbin"),
+    (ExportFormat.ASOG, "export.format.asog", "export_dialog.format_description.asog"),
     (ExportFormat.RAD, "export.format.rad_random_access", "export_dialog.format_description.rad"),
     (ExportFormat.USD, "export.format.usd_openusd", "export_dialog.format_description.usd"),
     (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec", "export_dialog.format_description.nurec_usdz"),
@@ -57,6 +59,7 @@ EXPORT_PROGRESS_FORMAT_NAMES = {
     ExportFormat.SPZ: "SPZ",
     ExportFormat.GLB: "GLB",
     ExportFormat.TRIGSBIN: "TRiGS",
+    ExportFormat.ASOG: "ASOG",
     ExportFormat.HTML_VIEWER: "HTML",
     ExportFormat.USD: "USD",
     ExportFormat.NUREC_USDZ: "USDZ",
@@ -990,6 +993,8 @@ class ExportPanel(Panel):
             return lf.ui.save_sog_file_dialog(default_name)
         if self._format == ExportFormat.SPZ:
             return lf.ui.save_spz_file_dialog(default_name)
+        if self._format == ExportFormat.ASOG:
+            return lf.ui.save_asog_file_dialog(default_name)
         if self._format == ExportFormat.TRIGSBIN:
             return lf.ui.save_trigsbin_file_dialog(default_name)
         if self._format == ExportFormat.GLB:

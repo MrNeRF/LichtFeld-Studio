@@ -568,8 +568,8 @@ namespace {
             return {};
         }
 
-        constexpr std::array<std::string_view, 19> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume", ".trigsbin",
+        constexpr std::array<std::string_view, 20> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume", ".trigsbin", ".asog",
             ".usd", ".usda", ".usdc", ".usdz",
             ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
         const auto is_supported = [&](const std::filesystem::path& p) {
@@ -2370,14 +2370,14 @@ namespace {
         "\n"
         "SUPPORTED FORMATS:\n"
         "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .rad, .resume (checkpoint),\n"
-        "          .licht (visible splat nodes of a project with their transforms and enabled crops), .trigsbin\n"
-        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht, .trigsbin\n"
+        "          .licht (visible splat nodes of a project with their transforms and enabled crops), .trigsbin, .asog\n"
+        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht, .trigsbin, .asog\n"
         "  SPZ:    --spz-version 4 (default, zstd) or 3 (legacy gzip)\n"
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "  Scripts:  --capabilities prints stable feature identifiers, one per line\n"
         "\n";
 
-    constexpr std::string_view CONVERT_OUTPUT_FORMATS = "ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht, trigsbin";
+    constexpr std::string_view CONVERT_OUTPUT_FORMATS = "ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht, trigsbin, asog";
 
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
@@ -2474,6 +2474,8 @@ namespace {
         const auto convert_format = [](const std::string& value) {
             if (value == "trigsbin" || value == ".trigsbin")
                 return std::optional{param::OutputFormat::TRIGSBIN};
+            if (value == "asog" || value == ".asog")
+                return std::optional{param::OutputFormat::ASOG};
             return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
         };
         param::ConvertParameters params;
@@ -2520,7 +2522,8 @@ namespace {
 
         if (output_fps) {
             params.output_fps = ::args::get(output_fps);
-            if (params.format != param::OutputFormat::TRIGSBIN || sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
+            if ((params.format != param::OutputFormat::TRIGSBIN && params.format != param::OutputFormat::ASOG) ||
+                sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
                 return std::unexpected("--output-fps requires animated output and a positive finite frame rate");
         }
         if (sequence_fps) {

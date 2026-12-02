@@ -29,8 +29,8 @@
 #include "io/project_operations.hpp"
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
-#include "training/training_setup.hpp"
 #include "training/strategies/mcmc.hpp"
+#include "training/training_setup.hpp"
 
 namespace fs = std::filesystem;
 using namespace lfs::core;
@@ -347,13 +347,17 @@ namespace {
     TEST_F(ConverterLichtTest, AsogReadsSegmentBoundsAndFivePlaneSignedValues) {
         constexpr unsigned char compressed[]{120, 156, 99, 248, 207, 200, 248, 159, 129,
                                              17, 8, 1, 15, 16, 2, 3};
-        const nlohmann::json descriptor{{"count", 2u}, {"channels", 1u}, {"planes", 5u},
-                                        {"byteOffset", 0u}, {"byteLength", sizeof(compressed)},
-                                        {"delta", true}, {"zigzag", true}};
+        const nlohmann::json descriptor{{"count", 2u}, {"channels", 1u}, {"planes", 5u}, {"byteOffset", 0u}, {"byteLength", sizeof(compressed)}, {"delta", true}, {"zigzag", true}};
         const nlohmann::json manifest{
-            {"format", "asog"}, {"version", 2}, {"count", 2u}, {"streams", nlohmann::json::array()},
-            {"segments", nlohmann::json::array({{{"count", 2u}, {"byteOffset", 0u}, {"byteLength", sizeof(compressed)},
-                                                {"streams", nlohmann::json::array({descriptor})}}})}};
+            {"format", "asog"},
+            {"version", 2},
+            {"count", 2u},
+            {"streams", nlohmann::json::array()},
+            {"segments", nlohmann::json::array({{{"clips", nlohmann::json::array({0})},
+                                                 {"count", 2u},
+                                                 {"byteOffset", 0u},
+                                                 {"byteLength", sizeof(compressed)},
+                                                 {"streams", nlohmann::json::array({descriptor})}}})}};
         const auto metadata = manifest.dump();
         const uint64_t payload_offset = (64 + metadata.size() + 63) & ~uint64_t{63};
         const animated::Header header{{'A', 'S', 'O', 'G'}, 0, 0, 64, metadata.size(), payload_offset, sizeof(compressed), 0, 0};
@@ -383,9 +387,7 @@ namespace {
             "motion":{"qp":2,"qa":8,"sm":2,"midO":3,"midG":2,"r_min":0.02,"mref_samples":9}
         })");
         const auto q = asog::MotionQuantization::parse(manifest);
-        asog::QuantizedMotion encoded{.center = 512, .duration = 255,
-                                      .rotation = {3, 0, 0, 1, 0, 0, 3, 0, 0},
-                                      .translation = {1, 1, 1, 1, 1}};
+        asog::QuantizedMotion encoded{.center = 512, .duration = 255, .rotation = {3, 0, 0, 1, 0, 0, 3, 0, 0}, .translation = {1, 1, 1, 1, 1}};
         const auto decoded = asog::decode_motion(q, encoded, {1, 0, 0});
         EXPECT_DOUBLE_EQ(decoded.center, 0.25);
         EXPECT_DOUBLE_EQ(decoded.rotation[0], 0.003);
@@ -394,6 +396,64 @@ namespace {
         EXPECT_NEAR(decoded.axial_dot[2], 0.000006, 1e-14);
         encoded.duration = 256;
         EXPECT_THROW((void)asog::decode_motion(q, encoded, {1, 0, 0}), std::runtime_error);
+    }
+
+    TEST_F(ConverterLichtTest, AsogRoundTripRetainsQuarticMotionInProject) {
+        auto model = make_shaped_splat(2, 1);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        (*rows)[0][2] = 1;
+        auto& dynamic = (*rows)[1];
+        dynamic[0] = 0.5;
+        dynamic[2] = axial_quartic_motion_tag;
+        dynamic[12] = dynamic[18] = dynamic[24] = 1.0;
+        for (const auto slot : axial_quartic_slots)
+            dynamic[slot] = 0.3;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 3, 0, 3}, {1, 3, 2, 3, 1, 1, 0}};
+        timeline->groups = {{1, 0}, {1, 1}};
+        model->playback_timeline = timeline;
+        const auto asset = temp_dir / "motion.asog";
+        const auto encoded = save_asog(*model, asset, 2.0);
+        ASSERT_TRUE(encoded) << encoded.error().format();
+        std::ifstream input;
+        ASSERT_TRUE(open_file_for_read(asset, std::ios::binary, input));
+        const auto container = asog::open(input);
+        EXPECT_EQ(container.manifest.at("version"), 2);
+        ASSERT_EQ(asog::stream_blocks(container).size(), 2u);
+        const auto project = temp_dir / "motion.licht";
+        ASSERT_TRUE(create_splat_project(asset, project, false, true));
+        const auto reopened = load_project_splats(project, false, {}, ProjectSplatMotion::Preserve);
+        ASSERT_TRUE(reopened);
+        const auto& splat = *reopened->splats;
+        ASSERT_TRUE(splat.has_temporal_motion());
+        ASSERT_EQ(splat.size(), 2u);
+        EXPECT_DOUBLE_EQ(splat.temporal_rows->at(0)[2], 1);
+        const auto& decoded = splat.temporal_rows->at(1);
+        EXPECT_DOUBLE_EQ(decoded[2], axial_quartic_motion_tag);
+        EXPECT_NEAR(decoded[12], 1.0, 0.01);
+        EXPECT_NEAR(decoded[9], 0.3, 0.01);
+        EXPECT_FALSE(save_trigsbin(splat, temp_dir / "unsupported.trigsbin"));
+        EXPECT_FALSE(fs::exists(temp_dir / "unsupported.trigsbin"));
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        const auto trimmed = temp_dir / "trimmed.asog";
+        ASSERT_TRUE(save_asog(*model, trimmed));
+        const auto loaded = Loader::create()->load(trimmed);
+        ASSERT_TRUE(loaded);
+        const auto& trimmed_timeline = std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline;
+        ASSERT_TRUE(trimmed_timeline);
+        ASSERT_EQ(trimmed_timeline->clips.size(), 1u);
+        EXPECT_EQ(trimmed_timeline->frames, 3);
+        EXPECT_EQ(trimmed_timeline->clips.front().active_start, 1);
+        ASSERT_EQ(trimmed_timeline->groups.size(), 1u);
+        EXPECT_EQ(trimmed_timeline->groups.front().clip, 0);
     }
 
     TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {

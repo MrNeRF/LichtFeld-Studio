@@ -4050,11 +4050,11 @@ namespace lfs::vis {
                     return true;
                 ++count;
                 temporal |= node->model->has_temporal_motion();
-                if (format == core::ExportFormat::TRIGSBIN && !node->model->playback_timeline)
+                if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && !node->model->playback_timeline)
                     return true;
             }
         }
-        if (format == core::ExportFormat::TRIGSBIN)
+        if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)
             return !temporal || count != 1;
         return temporal && (format != core::ExportFormat::PLY || count != 1);
     }

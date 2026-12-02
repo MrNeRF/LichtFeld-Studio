@@ -1084,6 +1084,7 @@
     "format.ssog": "SSOG (PlayCanvas-streaming)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.asog": "ASOG (.asog)",
     "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
@@ -1850,6 +1851,7 @@
     "new_project_action": "Nieuw project...",
     "format_description": {
       "trigsbin": "Geanimeerde splats in continue tijd",
+      "asog": "Geanimeerde splats met gekwantiseerde beweging",
       "ply": "Bewerken en uitwisselen",
       "sog": "Gecomprimeerd SuperSplat-formaat",
       "ssog": "Gestreamde detailniveaus",

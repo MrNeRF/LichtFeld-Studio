@@ -177,6 +177,7 @@ def test_export_panel_builds_format_and_model_records(export_panel_module):
         {"index": "2", "label": "export.format.spz_niantic", "description": "export_dialog.format_description.spz", "selected": True},
         {"index": "13", "label": "export.format.glb_gltf", "description": "export_dialog.format_description.glb", "selected": False},
         {"index": "14", "label": "export.format.trigsbin", "description": "export_dialog.format_description.trigsbin", "selected": False},
+        {"index": "15", "label": "export.format.asog", "description": "export_dialog.format_description.asog", "selected": False},
         {"index": "6", "label": "export.format.rad_random_access", "description": "export_dialog.format_description.rad", "selected": False},
         {"index": "4", "label": "export.format.usd_openusd", "description": "export_dialog.format_description.usd", "selected": False},
         {"index": "5", "label": "export.format.usdz_nurec", "description": "export_dialog.format_description.nurec_usdz", "selected": False},
