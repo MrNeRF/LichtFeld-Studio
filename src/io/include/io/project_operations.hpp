@@ -140,10 +140,6 @@ namespace lfs::io::project {
     create_splat_project(const std::filesystem::path& source, const std::filesystem::path& destination,
                          bool replace_existing, bool include_provenance);
 
-    [[nodiscard]] LFS_IO_API lfs::Result<void>
-    create_splat_project_from_ply(const std::filesystem::path& source, const std::filesystem::path& destination,
-                                  bool replace_existing, bool include_provenance);
-
     struct TemporalSplatPlayback;
 
     struct LFS_IO_API ProjectSplatScene {

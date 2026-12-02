@@ -2849,11 +2849,6 @@ namespace lfs::io::project {
             "export.composition");
     }
 #else
-    lfs::Result<void> create_splat_project_from_ply(const std::filesystem::path& source,
-                                                    const std::filesystem::path& destination, bool replace_existing, bool include_provenance) {
-        return create_splat_project(source, destination, replace_existing, include_provenance);
-    }
-
     lfs::Result<void> create_splat_project(const std::filesystem::path& source,
                                            const std::filesystem::path& destination, bool replace_existing, bool include_provenance) {
         if (!include_provenance)

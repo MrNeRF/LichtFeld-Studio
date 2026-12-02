@@ -1030,7 +1030,7 @@ namespace {
             playback.rows[i][10] = .25 + i;
         write_one_splat_document(source, *model, fixed_uuid(12970), fixed_uuid(12971), 12972, &playback);
         (void)require_result(export_project_as(source, ProjectExportFormat::Ply, ply));
-        require_status(create_splat_project_from_ply(ply, dest, false, true));
+        require_status(create_splat_project(ply, dest, false, true));
         auto scene = require_result(load_project_splats(dest, false, {}, ProjectSplatMotion::Preserve));
         ASSERT_TRUE(scene.splats->has_temporal_motion());
         EXPECT_EQ(scene.splats->size(), model->size());
@@ -1045,7 +1045,7 @@ namespace {
         const auto output = temp.path / "export.ply";
         const auto protected_file = temp.path / "existing.licht";
         write_file_bytes(protected_file, lfs::test::licht::byte_vector("keep"));
-        const auto no_provenance = create_splat_project_from_ply(temp.path / "private.ply", protected_file, true, false);
+        const auto no_provenance = create_splat_project(temp.path / "private.ply", protected_file, true, false);
         ASSERT_FALSE(no_provenance);
         EXPECT_NE(no_provenance.error().user_message().find("--no-provenance"), std::string::npos);
         EXPECT_EQ(read_file_bytes(protected_file), lfs::test::licht::byte_vector("keep"));
@@ -1075,7 +1075,7 @@ namespace {
             const auto ply = temp.path / "translated.ply";
             (void)require_result(export_project_as(translated, ProjectExportFormat::Ply, ply));
             const auto roundtrip = temp.path / "roundtrip.licht";
-            require_status(create_splat_project_from_ply(ply, roundtrip, false, true));
+            require_status(create_splat_project(ply, roundtrip, false, true));
             auto loaded = require_result(load_project_splats(roundtrip, false, {}, ProjectSplatMotion::Preserve));
             ASSERT_TRUE(loaded.splats->has_temporal_motion());
             ASSERT_EQ(loaded.splats->temporal_rows->size(), motion.rows.size());

@@ -41,9 +41,7 @@ namespace lfs::io::trigsbin {
         if (!shape.is_array() || shape.size() != expected_shape.size())
             throw std::runtime_error("Invalid TRiGS tensor rank");
         const auto& dtype = descriptor.at("dtype");
-        const size_t width = dtype == "float32" ? 4 : dtype == "float16" ? 2
-                                                  : dtype == "uint8"     ? 1
-                                                                         : 0;
+        const size_t width = dtype == "float32" ? 4 : dtype == "float16" ? 2 : 0;
         if (!width || descriptor.value("layout", std::string("C")) != "C" ||
             descriptor.value("storage", std::string("raw")) != "raw" || descriptor.value("buffer", 0) != 0)
             throw std::runtime_error("Unsupported TRiGS tensor encoding");
@@ -76,8 +74,7 @@ namespace lfs::io::trigsbin {
                 file.read(stream, offset + i * width,
                           std::as_writable_bytes(std::span(packed)).first(n * width));
                 for (size_t j = 0; j < n; ++j)
-                    values[i + j] = width == 2 ? glm::unpackHalf1x16(packed[j])
-                                               : reinterpret_cast<const unsigned char*>(packed.data())[j];
+                    values[i + j] = glm::unpackHalf1x16(packed[j]);
                 i += n;
             }
         }

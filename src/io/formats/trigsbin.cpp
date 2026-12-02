@@ -77,6 +77,13 @@ namespace lfs::io::trigsbin {
         const auto file = open(input);
         const auto& manifest = file.manifest;
         const auto& semantics = manifest.at("semantics");
+        const auto& clock = manifest.at("timeline");
+        const auto times_domain = semantics.value("dynamicTimesDomain", std::string("clip-local"));
+        if ((times_domain != "clip-local" && times_domain != "global") ||
+            semantics.value("tensorByteOffsets", std::string("relative_to_payload")) != "relative_to_payload" ||
+            clock.value("timeUnit", std::string("seconds")) != "seconds" ||
+            clock.value("frameIndexing", std::string("zero_based_end_exclusive")) != "zero_based_end_exclusive")
+            throw std::runtime_error("Unsupported TRiGS timeline or tensor offset conventions");
         if (semantics.at("quaternionOrder") != "xyzw" || semantics.at("shChannelOrder") != "rgb" ||
             semantics.at("scaleValueDomain") != "log" || semantics.at("opacityValueDomain") != "logit" ||
             semantics.at("dynamicMotionModel") != "trigs.se3_bezier_v1")
@@ -109,8 +116,6 @@ namespace lfs::io::trigsbin {
                 if (field == 5 && value.sh_rest == 0 && !tensors.contains(names[field]))
                     continue;
                 value.attributes[field] = attribute(file, tensors.at(names[field]), shape(value.rows, value.sh_rest, field));
-                if (value.attributes[field].width == 1)
-                    throw std::runtime_error("TRiGS Gaussian attributes require floating point storage");
             }
             rows += value.rows;
             rest = std::max(rest, value.sh_rest);
@@ -188,7 +193,7 @@ namespace lfs::io::trigsbin {
                     for (size_t i = 0; i < g.rows; ++i)
                         std::copy_n(scratch.data() + i * width, width, (*motion)[start + i].data() + col);
                 }
-                const double shift = timeline->clips[g.clip].local_origin / timeline->fps;
+                const double shift = times_domain == "global" ? 0.0 : timeline->clips[g.clip].local_origin / timeline->fps;
                 for (size_t i = 0; i < g.rows; ++i)
                     (*motion)[start + i][0] += shift;
             }
@@ -196,10 +201,14 @@ namespace lfs::io::trigsbin {
             if (options.progress)
                 options.progress(90.0f * static_cast<float>(start) / rows, "Reading animated splats");
         }
+        const double last = (timeline->frames - 1) / timeline->fps;
+        if (!timeline->valid(rows, 0.0, last) ||
+            !std::ranges::all_of(*motion, core::valid_temporal_splat_row<double>))
+            throw std::runtime_error("Invalid TRiGS playback schedule or motion coefficients");
         auto model = std::make_shared<core::SplatData>(sh_degree(rest), means.cuda(), dc.cuda(), sh.cuda(),
                                                        scales.cuda(), rotations.cuda(), logits.cuda(), 1.0f);
         model->temporal_rows = std::move(motion);
-        model->temporal_time_range = core::TemporalSplatTimeRange{0.0, (timeline->frames - 1) / timeline->fps};
+        model->temporal_time_range = core::TemporalSplatTimeRange{0.0, last};
         model->playback_timeline = std::move(timeline);
         return model;
     }

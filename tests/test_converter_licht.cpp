@@ -341,6 +341,46 @@ namespace {
         EXPECT_FALSE(fs::exists(params.output_path));
     }
 
+    TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {
+        const auto& dir = temp_dir;
+        auto model = make_shaped_splat(3, 1);
+        auto motion = std::make_shared<std::vector<TemporalSplatRow>>(3);
+        (*motion)[0][2] = 1;
+        (*motion)[1][0] = 0.5;
+        (*motion)[2][0] = 1.25;
+        (*motion)[2][9] = 0.125;
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 4;
+        timeline->frames = 8;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 6, 0, 4, 0, 0, 2}, {2, 8, 4, 8, 2, 2, 0}};
+        timeline->groups = {{1, -1}, {1, 0}, {1, 1}};
+        model->temporal_rows = motion;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1.75};
+        model->playback_timeline = timeline;
+
+        const auto cancelled = save_trigsbin(*model, dir / "cancelled.trigsbin", {}, [](float, const auto&) { return false; });
+        ASSERT_FALSE(cancelled);
+        EXPECT_EQ(cancelled.error().code, lfs::io::ErrorCode::CANCELLED);
+        EXPECT_TRUE(fs::is_empty(dir));
+        EXPECT_FALSE(save_trigsbin(*model, dir / "wrong-fps.trigsbin", 8));
+        EXPECT_TRUE(fs::is_empty(dir));
+
+        const auto path = dir / "clip.trigsbin";
+        const auto saved = save_trigsbin(*model, path, {});
+        ASSERT_TRUE(saved) << saved.error().format();
+        const auto loaded = Loader::create()->load(path, {.full_detail = true});
+        ASSERT_TRUE(loaded) << loaded.error().format();
+        const auto& restored = *std::get<std::shared_ptr<SplatData>>(loaded->data);
+        ASSERT_TRUE(restored.has_temporal_motion());
+        ASSERT_TRUE(restored.playback_timeline);
+        EXPECT_EQ(*restored.temporal_rows, *motion);
+        EXPECT_EQ(restored.playback_timeline->groups.size(), 3u);
+        EXPECT_EQ(restored.playback_timeline->clips.at(1).local_origin, 2);
+        EXPECT_DOUBLE_EQ(restored.playback_timeline->clips.at(1).opacity(2.5), 0.15625);
+        EXPECT_DOUBLE_EQ(restored.playback_timeline->opacity_cutoff, 0.05);
+    }
+
     TEST_F(ConverterLichtTest, ConvertsSingleSpltProjectToPly) {
         const auto project = temp_dir / "single-splt.licht";
         const auto output = temp_dir / "single-splt.ply";
