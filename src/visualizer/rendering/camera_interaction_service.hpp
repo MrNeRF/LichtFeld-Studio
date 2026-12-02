@@ -24,7 +24,7 @@ namespace lfs::vis {
 
     class CameraInteractionService {
     public:
-        static constexpr auto PICK_THROTTLE_INTERVAL = std::chrono::milliseconds(50);
+        static constexpr auto PICK_THROTTLE_INTERVAL = std::chrono::milliseconds(8);
 
         void setCurrentCameraId(int cam_id) { current_camera_id_ = cam_id; }
         [[nodiscard]] int currentCameraId() const { return current_camera_id_; }

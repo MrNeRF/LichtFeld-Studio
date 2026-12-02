@@ -1624,6 +1624,7 @@ namespace lfs::vis {
         drainGpuForTensorRelease();
         clearMeshCpuCache();
         scene_.clear(true);
+        lfs::core::Tensor::trim_memory_pool();
         python::set_application_scene(&scene_);
 
         if (lfs::io::CacheLoader::hasInstance()) {

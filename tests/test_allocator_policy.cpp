@@ -41,11 +41,11 @@ TEST(AllocatorPolicyTest, BucketCacheBudgetStaysBoundedOnLargeGpus) {
     constexpr size_t MiB = 1024 * 1024;
     constexpr size_t GiB = 1024 * MiB;
 
-    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(2 * GiB), 64 * MiB);
-    EXPECT_GT(SizeBucketedPool::cache_budget_for_total_memory(8 * GiB), 64 * MiB);
-    EXPECT_LT(SizeBucketedPool::cache_budget_for_total_memory(8 * GiB), 128 * MiB);
-    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(24 * GiB), 256 * MiB);
-    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(48 * GiB), 256 * MiB);
+    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(2 * GiB), 16 * MiB);
+    EXPECT_GT(SizeBucketedPool::cache_budget_for_total_memory(8 * GiB), 16 * MiB);
+    EXPECT_LT(SizeBucketedPool::cache_budget_for_total_memory(8 * GiB), 32 * MiB);
+    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(24 * GiB), 32 * MiB);
+    EXPECT_EQ(SizeBucketedPool::cache_budget_for_total_memory(48 * GiB), 32 * MiB);
 }
 
 // get_bucket_size remains correct (bucket_size(x) >= x). get_bucket_index must
@@ -195,8 +195,9 @@ TEST(AllocatorPolicyTest, EmptyExactTensorSkipsBucketRounding) {
     ASSERT_GT(SizeBucketedPool::get_bucket_size(bytes), bytes + MiB);
 
     auto& bucket_pool = SizeBucketedPool::instance();
-    const auto cached_before = bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed);
     const auto waste_before = bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed);
+    size_t cached_before_free = 0;
+    float mean_value = 0.0f;
     {
         auto exact = Tensor::empty_exact(shape, DataType::Float32);
         ASSERT_TRUE(exact.is_valid());
@@ -208,10 +209,15 @@ TEST(AllocatorPolicyTest, EmptyExactTensorSkipsBucketRounding) {
         EXPECT_EQ(bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed), waste_before);
 
         exact.fill_(2.5f);
-        EXPECT_NEAR(exact.mean().item<float>(), 2.5f, 1e-4f);
+        mean_value = exact.mean().item<float>();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // Snapshot after reduction scratch settles so the check isolates whether
+        // freeing the exact tensor itself enters the bucket cache.
+        cached_before_free = bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed);
     }
+    EXPECT_NEAR(mean_value, 2.5f, 1e-4f);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    EXPECT_EQ(bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed), cached_before);
+    EXPECT_EQ(bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed), cached_before_free);
     EXPECT_EQ(bucket_pool.stats().live_rounding_waste.load(std::memory_order_relaxed), waste_before);
 }
 
@@ -301,5 +307,32 @@ TEST(AllocatorPolicyTest, TrainingExactCacheReusesWithoutRoundingWaste) {
     bucket_pool.trim_exact_cache();
     EXPECT_EQ(bucket_pool.stats().bytes_cached.load(std::memory_order_relaxed), 0u);
     bucket_pool.set_training_active(false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+TEST(AllocatorPolicyTest, SlabThresholdStaysCappedOutsideTraining) {
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count == 0) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    auto& pool = CudaMemoryPool::instance();
+    auto& bucket_pool = SizeBucketedPool::instance();
+    auto& slabs = GPUSlabAllocator::instance();
+    bucket_pool.set_training_active(false);
+    bucket_pool.trim_cache();
+
+    void* medium = pool.allocate(16 * 1024, nullptr);
+    ASSERT_NE(medium, nullptr);
+    EXPECT_FALSE(slabs.owns_pointer(medium));
+    pool.deallocate(medium, nullptr);
+
+    void* tiny = pool.allocate(1024, nullptr);
+    ASSERT_NE(tiny, nullptr);
+    EXPECT_TRUE(slabs.owns_pointer(tiny));
+    pool.deallocate(tiny, nullptr);
+
+    bucket_pool.trim_cache();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

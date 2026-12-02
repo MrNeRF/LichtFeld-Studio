@@ -199,6 +199,8 @@ namespace lfs::vis {
         // platform user-config directory.
         std::optional<std::filesystem::path>
             project_lifecycle_settings_path;
+        // Invoked once on the main thread right after the window becomes visible.
+        std::function<void()> on_window_shown;
     };
 
     class LFS_VIS_API Visualizer {

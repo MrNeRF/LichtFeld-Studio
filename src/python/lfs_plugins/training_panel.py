@@ -1701,7 +1701,7 @@ class TrainingPanel(Panel):
         session = _training_session_state()
         session_key = (
             bool(session.get("available")),
-            int(session.get("iteration") or 0),
+            bool(int(session.get("iteration") or 0) > 0),
             int(session.get("max_iterations") or 0),
             str(session.get("strategy") or ""),
             bool(session.get("completed")),

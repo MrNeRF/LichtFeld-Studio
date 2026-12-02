@@ -2911,9 +2911,10 @@ namespace lfs::vis {
         host_image_copy_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT;
         bool enable_host_image_copy_feature =
             enable_host_image_copy && supported_host_image_copy.hostImageCopy == VK_TRUE;
+        const bool is_pre_volta = isPreVoltaCudaDevice(device_uuid_);
         // Pascal drivers advertise hostImageCopy but crash inside
         // vkTransitionImageLayoutEXT (#1298).
-        if (enable_host_image_copy_feature && isPreVoltaCudaDevice(device_uuid_)) {
+        if (enable_host_image_copy_feature && is_pre_volta) {
             LOG_INFO("Vulkan: disabling VK_EXT_host_image_copy on pre-Volta GPU (driver bug)");
             enable_host_image_copy_feature = false;
         }
@@ -2939,7 +2940,7 @@ namespace lfs::vis {
         const bool conditional_rendering_explicit =
             lfs::core::environment::value("LFS_VK_DISABLE_CONDITIONAL_RENDERING").has_value();
         const bool disable_conditional_rendering = lfs::core::environment::flag(
-            "LFS_VK_DISABLE_CONDITIONAL_RENDERING", isPreVoltaCudaDevice(device_uuid_));
+            "LFS_VK_DISABLE_CONDITIONAL_RENDERING", is_pre_volta);
         if (disable_conditional_rendering) {
             LOG_INFO("Vulkan: disabling VK_EXT_conditional_rendering ({})",
                      conditional_rendering_explicit
@@ -3287,8 +3288,8 @@ namespace lfs::vis {
 
     VkFormat VulkanContext::chooseDepthStencilFormat() const {
         constexpr std::array<VkFormat, 3> formats{
-            VK_FORMAT_D32_SFLOAT_S8_UINT,
             VK_FORMAT_D24_UNORM_S8_UINT,
+            VK_FORMAT_D32_SFLOAT_S8_UINT,
             VK_FORMAT_D16_UNORM_S8_UINT,
         };
 
@@ -5223,67 +5224,97 @@ namespace lfs::vis {
         return true;
     }
 
-    void VulkanContext::savePipelineCacheLocked() {
+    namespace {
+
+        bool writePipelineCacheBytesToDisk(const std::filesystem::path& path,
+                                           const std::vector<char>& cache_data) {
+            std::error_code ec;
+            lfs::core::native_fs::create_directories(path.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+            const auto temporary_string = lfs::core::path_to_utf8(path) + ".tmp";
+            const auto temporary_path = lfs::core::utf8_to_path(temporary_string);
+            std::ofstream file;
+            if (!lfs::core::open_file_for_write(temporary_path,
+                                                std::ios::binary | std::ios::trunc,
+                                                file)) {
+                return false;
+            }
+            file.write(cache_data.data(), static_cast<std::streamsize>(cache_data.size()));
+            file.close();
+            if (!file) {
+                return false;
+            }
+            std::error_code rename_ec;
+            lfs::core::native_fs::rename(temporary_path, path, rename_ec);
+            if (rename_ec) {
+                // Windows does not replace an existing file with rename(). The fallback
+                // still ensures readers never see a partially written cache.
+                lfs::core::native_fs::remove(path, rename_ec);
+                rename_ec.clear();
+                lfs::core::native_fs::rename(temporary_path, path, rename_ec);
+            }
+            return !rename_ec;
+        }
+
+    } // namespace
+
+    void VulkanContext::savePipelineCacheLocked(const bool async) {
+        if (pipeline_cache_save_future_.valid()) {
+            pipeline_cache_save_future_.wait();
+        }
         if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE) {
             return;
         }
 
         const auto path = defaultPipelineCachePath();
+        if (!path) {
+            return;
+        }
+
         std::size_t cache_size = 0;
         VkResult result = vkGetPipelineCacheData(device_, pipeline_cache_, &cache_size, nullptr);
-        if (result == VK_SUCCESS && cache_size > 0) {
-            std::vector<char> cache_data(cache_size);
-            result = vkGetPipelineCacheData(device_, pipeline_cache_, &cache_size, cache_data.data());
-            if (result == VK_SUCCESS && cache_size > 0) {
-                cache_data.resize(cache_size);
-                const std::size_t cache_hash =
-                    std::hash<std::string_view>{}(std::string_view(cache_data.data(), cache_data.size()));
-                if (cache_hash == saved_pipeline_cache_hash_) {
-                    return;
-                }
-                std::error_code ec;
-                if (path) {
-                    lfs::core::native_fs::create_directories(path->parent_path(), ec);
-                }
-                if (path && !ec) {
-                    const auto temporary = *path;
-                    const auto temporary_string = lfs::core::path_to_utf8(temporary) + ".tmp";
-                    const auto temporary_path = lfs::core::utf8_to_path(temporary_string);
-                    std::ofstream file;
-                    if (lfs::core::open_file_for_write(temporary_path,
-                                                       std::ios::binary | std::ios::trunc,
-                                                       file)) {
-                        file.write(cache_data.data(), static_cast<std::streamsize>(cache_data.size()));
-                        file.close();
-                        if (file) {
-                            std::error_code rename_ec;
-                            lfs::core::native_fs::rename(temporary_path, *path, rename_ec);
-                            if (rename_ec) {
-                                // Windows does not replace an existing file
-                                // with rename(). The fallback still ensures
-                                // readers never see a partially written cache.
-                                lfs::core::native_fs::remove(*path, rename_ec);
-                                rename_ec.clear();
-                                lfs::core::native_fs::rename(temporary_path, *path, rename_ec);
-                            }
-                            if (!rename_ec) {
-                                saved_pipeline_cache_hash_ = cache_hash;
-                            }
-                        }
-                    }
-                }
-            }
+        if (result != VK_SUCCESS || cache_size == 0) {
+            return;
+        }
+
+        std::vector<char> cache_data(cache_size);
+        result = vkGetPipelineCacheData(device_, pipeline_cache_, &cache_size, cache_data.data());
+        if (result != VK_SUCCESS || cache_size == 0) {
+            return;
+        }
+
+        cache_data.resize(cache_size);
+        const std::size_t cache_hash =
+            std::hash<std::string_view>{}(std::string_view(cache_data.data(), cache_data.size()));
+        if (cache_hash == saved_pipeline_cache_hash_) {
+            return;
+        }
+
+        if (async) {
+            saved_pipeline_cache_hash_ = cache_hash;
+            pipeline_cache_save_future_ = std::async(
+                std::launch::async,
+                [target_path = *path, bytes = std::move(cache_data)]() mutable {
+                    (void)writePipelineCacheBytesToDisk(target_path, bytes);
+                });
+            return;
+        }
+
+        if (writePipelineCacheBytesToDisk(*path, cache_data)) {
+            saved_pipeline_cache_hash_ = cache_hash;
         }
     }
 
     void VulkanContext::flushPipelineCache() {
         const std::lock_guard lock(pipeline_cache_mutex_);
-        savePipelineCacheLocked();
+        savePipelineCacheLocked(true);
     }
 
     void VulkanContext::saveAndDestroyPipelineCache() {
         const std::lock_guard lock(pipeline_cache_mutex_);
-        savePipelineCacheLocked();
+        savePipelineCacheLocked(false);
 
         if (device_ != VK_NULL_HANDLE && pipeline_cache_ != VK_NULL_HANDLE) {
             vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);

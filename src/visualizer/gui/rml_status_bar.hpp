@@ -299,6 +299,8 @@ namespace lfs::vis::gui {
         float last_dp_ratio_ = 0.0f;
         uint32_t section_signature_ = 0;
         uint32_t last_section_signature_ = 0;
+        std::string last_lfs_mem_title_;
+        std::string last_gpu_mem_title_;
         int last_render_w_ = 0;
         int last_render_h_ = 0;
         int last_document_h_ = 0;

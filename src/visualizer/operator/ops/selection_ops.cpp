@@ -116,10 +116,6 @@ namespace lfs::vis::op {
             }
 
             service->updateInteractiveSelection(glm::vec2(move->position));
-            if (shape_ == lfs::vis::SelectionShape::Box ||
-                shape_ == lfs::vis::SelectionShape::Sphere) {
-                service->refreshInteractivePreview();
-            }
             if (shape_ == lfs::vis::SelectionShape::Polygon) {
                 return service->isInteractivePolygonVertexDragActive()
                            ? OperatorResult::RUNNING_MODAL

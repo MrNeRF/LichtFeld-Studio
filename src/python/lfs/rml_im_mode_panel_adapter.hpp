@@ -62,6 +62,8 @@ namespace lfs::vis::gui {
         bool floating_ = false;
         lfs::python::RmlImModeLayout layout_;
         uint64_t last_layout_frame_ = 0;
+        uint64_t last_scene_gen_ = 0;
+        uint64_t last_selection_gen_ = 0;
         std::optional<PanelInputState> current_input_;
         float prev_mouse_x_ = 0.0f;
         float prev_mouse_y_ = 0.0f;

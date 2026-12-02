@@ -16,9 +16,12 @@ namespace lfs::core::param {
 namespace lfs::app {
 
     // Refuses drivers and GPUs this build cannot run on. Returns false after reporting the
-    // reason; callers must not continue. show_dialog is for the interactive GUI path only —
-    // a modal in a CLI or CI run blocks the process forever.
+    // reason; callers must not continue. show_dialog is for the interactive GUI path only.
     bool preflightGpu(bool show_dialog);
+
+    // Initializes the primary CUDA context, lowers the per-thread stack limit, and records
+    // baseline driver reservations in VramProfiler.
+    void analyzeCudaContextDistribution();
 
     // Routes core image loads (masks, depth and normal sidecars) through the cache loader.
     void install_image_loader(bool use_cpu_memory);

@@ -60,7 +60,7 @@ namespace lfs::vis {
     namespace {
         constexpr double kGpuLodRenderCapacityOverhead = 1.20;
         constexpr float kInteractiveResizeRenderScale = 0.33f;
-        constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(500);
+        constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
 
         struct LodObjectFrame {
             glm::mat4 object_to_view{1.0f};
@@ -2631,14 +2631,19 @@ namespace lfs::vis {
             return cached_frame_result();
         }
 
+        constexpr DirtyMask kResizeDeferBlockedDirty =
+            DirtyFlag::CAMERA | DirtyFlag::SELECTION | DirtyFlag::SPLATS |
+            DirtyFlag::MESH | DirtyFlag::PPISP | DirtyFlag::BACKGROUND |
+            DirtyFlag::SPLIT_VIEW;
         if (resize_deferring &&
             has_cached_viewport_output &&
-            !resize_result.render_resized_frame) {
+            !resize_result.render_resized_frame &&
+            (frame_dirty & kResizeDeferBlockedDirty) == 0) {
             if (!splitViewUsesIndependentPanels(frame_settings.split_view_mode)) {
                 update_cached_split_position(false);
             }
             constexpr DirtyMask resize_defer_consumed_dirty =
-                DirtyFlag::CAMERA | DirtyFlag::VIEWPORT | DirtyFlag::OVERLAY;
+                DirtyFlag::VIEWPORT | DirtyFlag::OVERLAY;
             const DirtyMask deferred_dirty = frame_dirty & ~resize_defer_consumed_dirty;
             if (deferred_dirty != 0) {
                 dirty_mask_.fetch_or(deferred_dirty, std::memory_order_relaxed);

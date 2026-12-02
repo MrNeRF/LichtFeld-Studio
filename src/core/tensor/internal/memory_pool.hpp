@@ -167,12 +167,11 @@ namespace lfs::core {
 
             void* ptr = nullptr;
 
-            // During training, route allocations >2 KiB past the slab allocator so
-            // infrequent 8-256 KiB buffers (e.g. appearance grids, small aux arrays)
-            // don't pin up to six 8 MiB slabs (~48 MiB) in VRAM.
-            const size_t slab_threshold = SizeBucketedPool::instance().is_training_active()
-                                              ? size_t{2048}
-                                              : SLAB_ALLOC_THRESHOLD;
+            // Route allocations >2 KiB past the slab allocator so infrequent
+            // 8-256 KiB buffers (e.g. appearance grids, small aux arrays) do
+            // not pin up to six 8 MiB slabs (~48 MiB) in VRAM during viewing
+            // or training.
+            constexpr size_t slab_threshold = 2048;
             if (bytes <= slab_threshold && slab_enabled_) {
                 ptr = GPUSlabAllocator::instance().allocate(bytes, stream);
                 if (ptr) {

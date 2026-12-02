@@ -1284,6 +1284,7 @@ namespace lfs::vis::gui {
             return 0;
         }
         impl_->tryReleasePendingUpload();
+        impl_->releaseRetiredImages(false);
         return reinterpret_cast<std::uintptr_t>(impl_->descriptor_set);
     }
 
@@ -1293,6 +1294,7 @@ namespace lfs::vis::gui {
             return empty;
         }
         impl_->tryReleasePendingUpload();
+        impl_->releaseRetiredImages(false);
         if (impl_->image_view == VK_NULL_HANDLE || impl_->sampler == VK_NULL_HANDLE || width <= 0 || height <= 0) {
             return empty;
         }
@@ -1310,6 +1312,7 @@ namespace lfs::vis::gui {
             return false;
         }
         impl_->tryReleasePendingUpload();
+        impl_->releaseRetiredImages(false);
         if (impl_->image_view == VK_NULL_HANDLE) {
             return false;
         }

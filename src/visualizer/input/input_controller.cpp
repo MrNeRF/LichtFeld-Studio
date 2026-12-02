@@ -1869,8 +1869,10 @@ namespace lfs::vis {
         }
 
         if (over_splitter) {
-            SDL_SetCursor(resize_cursor_);
-            current_cursor_ = CursorType::Resize;
+            if (current_cursor_ != CursorType::Resize) {
+                SDL_SetCursor(resize_cursor_);
+                current_cursor_ = CursorType::Resize;
+            }
         } else if (current_cursor_ == CursorType::Resize) {
             SDL_SetCursor(SDL_GetDefaultCursor());
             current_cursor_ = CursorType::Default;

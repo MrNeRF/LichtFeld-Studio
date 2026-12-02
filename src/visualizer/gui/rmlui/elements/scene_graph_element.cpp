@@ -1099,6 +1099,10 @@ namespace lfs::vis::gui {
         model_count_ = 0;
         last_training_model_node_name_.clear();
         last_training_model_gaussian_count_ = std::numeric_limits<size_t>::max();
+        last_loss_color_trainer_ = nullptr;
+        last_loss_color_generation_ = std::numeric_limits<uint64_t>::max();
+        last_loss_color_scene_gen_ = std::numeric_limits<uint64_t>::max();
+        last_camera_frustum_visible_.reset();
         row_top_dp_cache_.clear();
         last_selection_generation_ = std::numeric_limits<uint32_t>::max();
         last_visible_start_ = kUnsetVisibleRange;
@@ -1479,10 +1483,19 @@ namespace lfs::vis::gui {
 
     bool SceneGraphElement::syncCameraLossIconColors(const core::Scene& scene,
                                                      const bool update_cached_rows) {
-        std::unordered_map<core::NodeId, std::string> camera_icon_colors;
-
         const auto* trainer_manager = services().trainerOrNull();
         const auto* trainer = trainer_manager ? trainer_manager->getTrainer() : nullptr;
+        const uint64_t loss_gen = trainer ? trainer->cameraLossColorGeneration() : 0;
+        if (trainer == last_loss_color_trainer_ &&
+            loss_gen == last_loss_color_generation_ &&
+            last_scene_generation_ == last_loss_color_scene_gen_) {
+            return false;
+        }
+        last_loss_color_trainer_ = trainer;
+        last_loss_color_generation_ = loss_gen;
+        last_loss_color_scene_gen_ = last_scene_generation_;
+
+        std::unordered_map<core::NodeId, std::string> camera_icon_colors;
         if (trainer) {
             std::vector<std::shared_ptr<const core::Camera>> cameras;
             std::vector<core::NodeId> camera_node_ids;
@@ -1549,6 +1562,10 @@ namespace lfs::vis::gui {
             return false;
 
         const bool visible = rendering->getSettings().show_camera_frustums;
+        if (last_camera_frustum_visible_.has_value() && *last_camera_frustum_visible_ == visible)
+            return false;
+        last_camera_frustum_visible_ = visible;
+
         bool changed = false;
         for (auto& [id, snapshot] : node_snapshots_) {
             if (!snapshot.camera_frustum_container || snapshot.visible == visible)
@@ -1606,6 +1623,8 @@ namespace lfs::vis::gui {
             captureRenameBuffer();
             rebuildFlatRows(*scene);
             last_scene_generation_ = ctx.scene_generation;
+            last_camera_frustum_visible_.reset();
+            last_loss_color_scene_gen_ = std::numeric_limits<uint64_t>::max();
             syncTrainingTopologyLabel(*scene, false);
             syncCameraLossIconColors(*scene, true);
             markStateDirty();

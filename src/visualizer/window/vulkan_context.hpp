@@ -22,6 +22,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -487,7 +488,7 @@ namespace lfs::vis {
         void destroyDebugMessenger();
         void destroyAllocator();
         void saveAndDestroyPipelineCache();
-        void savePipelineCacheLocked();
+        void savePipelineCacheLocked(bool async);
         void destroySwapchain();
         [[nodiscard]] bool waitForFrameFences();
 
@@ -527,6 +528,7 @@ namespace lfs::vis {
         VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
         std::mutex pipeline_cache_mutex_;
         std::size_t saved_pipeline_cache_hash_ = 0;
+        std::future<void> pipeline_cache_save_future_;
         VkQueue graphics_queue_ = VK_NULL_HANDLE;
         VkQueue present_queue_ = VK_NULL_HANDLE;
         uint32_t graphics_queue_family_ = 0;

@@ -259,6 +259,7 @@ namespace lfs::vis::gui {
         bool animation_active_ = false;
         double next_update_delay_ = std::numeric_limits<double>::infinity();
         bool hovered_interactive_ = false;
+        bool overlay_owns_pointer_drag_ = false;
         RmlCursorRequest cursor_request_{};
         Rml::Element* last_hover_element_ = nullptr;
         bool mouse_pos_valid_ = false;

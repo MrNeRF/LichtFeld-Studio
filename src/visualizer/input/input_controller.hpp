@@ -441,7 +441,7 @@ namespace lfs::vis {
 
         // Throttling for camera events
         std::chrono::steady_clock::time_point last_camera_publish_;
-        static constexpr auto camera_publish_interval_ = std::chrono::milliseconds(100);
+        static constexpr auto camera_publish_interval_ = std::chrono::milliseconds(16);
 
         // Camera movement tracking (motion flag + idle timeout; does not pause training)
         bool camera_is_moving_ = false;

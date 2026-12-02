@@ -348,7 +348,20 @@ namespace lfs::vis {
 
             color_format_cached = color_format;
             depth_format_cached = depth_format;
-            shadow_format = depth_format; // re-use the swapchain's depth format
+            // Shadow maps only sample depth; prefer depth-only D32_SFLOAT (4 B/px,
+            // no unused stencil plane) when supported by the device.
+            shadow_format = depth_format;
+            if (context->physicalDevice() != VK_NULL_HANDLE) {
+                VkFormatProperties props{};
+                vkGetPhysicalDeviceFormatProperties(
+                    context->physicalDevice(), VK_FORMAT_D32_SFLOAT, &props);
+                constexpr VkFormatFeatureFlags kShadowFeatures =
+                    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                if ((props.optimalTilingFeatures & kShadowFeatures) == kShadowFeatures) {
+                    shadow_format = VK_FORMAT_D32_SFLOAT;
+                }
+            }
 
             return createSamplers() &&
                    createDescriptorLayouts() &&
@@ -357,7 +370,7 @@ namespace lfs::vis {
                    createWhitePixel() &&
                    createDummyShadow() &&
                    createMainPipelines(color_format, depth_format) &&
-                   createShadowPipeline(depth_format) &&
+                   createShadowPipeline(shadow_format) &&
                    createOverlayPipeline(color_format, depth_format);
         }
 
@@ -2904,8 +2917,17 @@ namespace lfs::vis {
             }
 
             VkCommandBuffer shadow_cb = VK_NULL_HANDLE;
+            bool drained_for_shadow_release = false;
+            const auto drain_for_shadow_release = [&]() {
+                if (!drained_for_shadow_release) {
+                    drained_for_shadow_release = true;
+                    if (context) {
+                        (void)context->waitForSubmittedFrames();
+                    }
+                }
+            };
             for (const auto& item : params.items) {
-                if (!item.mesh || !item.shadow_enabled || item.shadow_map_resolution <= 0) {
+                if (!item.mesh) {
                     continue;
                 }
                 auto it = mesh_cache.find(item.mesh->id());
@@ -2913,8 +2935,25 @@ namespace lfs::vis {
                     continue;
                 }
                 auto& gpu = it->second;
-                if (gpu.shadows.size() < params.draw_group_count)
+                if (!item.shadow_enabled || item.shadow_map_resolution <= 0) {
+                    if (!gpu.shadows.empty()) {
+                        drain_for_shadow_release();
+                        for (auto& shadow : gpu.shadows) {
+                            destroyShadow(shadow.target);
+                        }
+                        gpu.shadows.clear();
+                    }
+                    continue;
+                }
+                if (gpu.shadows.size() > params.draw_group_count) {
+                    drain_for_shadow_release();
+                    for (std::size_t i = params.draw_group_count; i < gpu.shadows.size(); ++i) {
+                        destroyShadow(gpu.shadows[i].target);
+                    }
                     gpu.shadows.resize(params.draw_group_count);
+                } else if (gpu.shadows.size() < params.draw_group_count) {
+                    gpu.shadows.resize(params.draw_group_count);
+                }
                 for (std::size_t group = 0; group < params.draw_group_count; ++group) {
                     auto& shadow = gpu.shadows[group];
                     if (!ensureShadowTarget(shadow, item.shadow_map_resolution,

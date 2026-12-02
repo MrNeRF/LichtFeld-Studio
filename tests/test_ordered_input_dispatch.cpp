@@ -4365,6 +4365,59 @@ namespace lfs::vis {
     TEST_F(ScenePanelRefreshTest, DuplicateRefreshesCachedTreeWithCapturedFrameContext) {
         checkMutation(true, false);
     }
+    TEST_F(WindowInputDispatchTest, MouseMotionBurstCoalescesAndPreservesClickOrder) {
+        const SDL_WindowID window_id = SDL_GetWindowID(window_->getWindow());
+        ASSERT_NE(window_id, 0u);
+
+        auto push_motion = [window_id](const float x, const float y,
+                                       const float dx, const float dy,
+                                       const Uint64 ts) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_MOUSE_MOTION;
+            ev.common.timestamp = ts;
+            ev.motion.windowID = window_id;
+            ev.motion.which = 1;
+            ev.motion.state = 0;
+            ev.motion.x = x;
+            ev.motion.y = y;
+            ev.motion.xrel = dx;
+            ev.motion.yrel = dy;
+            SDL_PeepEvents(&ev, 1, SDL_ADDEVENT, 0, 0);
+        };
+
+        for (int i = 1; i <= 5; ++i) {
+            push_motion(10.0f + static_cast<float>(i) * 4.0f,
+                        20.0f + static_cast<float>(i) * 2.0f,
+                        4.0f, 2.0f, static_cast<Uint64>(100 + i));
+        }
+
+        SDL_Event click{};
+        click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        click.common.timestamp = 200;
+        click.button.windowID = window_id;
+        click.button.button = SDL_BUTTON_LEFT;
+        click.button.x = 30.0f;
+        click.button.y = 30.0f;
+        click.button.clicks = 1;
+        SDL_PeepEvents(&click, 1, SDL_ADDEVENT, 0, 0);
+
+        for (int i = 1; i <= 3; ++i) {
+            push_motion(30.0f + static_cast<float>(i) * 3.0f,
+                        30.0f + static_cast<float>(i) * 1.0f,
+                        3.0f, 1.0f, static_cast<Uint64>(300 + i));
+        }
+
+        window_->pollEvents();
+        const auto& input = window_->frameInput();
+        EXPECT_TRUE(input.mouse_moved);
+        EXPECT_FLOAT_EQ(input.mouse_dx, 29.0f);
+        EXPECT_FLOAT_EQ(input.mouse_dy, 13.0f);
+        ASSERT_EQ(input.mouse_button_events.size(), 1u);
+        EXPECT_TRUE(input.mouse_button_events[0].down);
+        EXPECT_FLOAT_EQ(input.mouse_button_events[0].x, 30.0f);
+        EXPECT_FLOAT_EQ(input.mouse_button_events[0].y, 30.0f);
+    }
+
     TEST_F(ScenePanelRefreshTest, AddGroupRefreshesCachedTreeWithCapturedFrameContext) {
         checkMutation(true, true);
     }

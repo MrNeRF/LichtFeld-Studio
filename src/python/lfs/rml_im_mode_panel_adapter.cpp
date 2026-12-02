@@ -4,6 +4,7 @@
 
 #include "rml_im_mode_panel_adapter.hpp"
 #include "core/logger.hpp"
+#include "core/scene.hpp"
 #include "py_ui.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
@@ -137,6 +138,10 @@ namespace lfs::vis::gui {
             ops.mark_content_dirty(host_);
         if (frame_serial != 0)
             last_layout_frame_ = frame_serial;
+        if (ctx && ctx->scene) {
+            last_scene_gen_ = ctx->scene_generation;
+            last_selection_gen_ = ctx->scene->selectionGeneration();
+        }
     }
 
     void RmlImModePanelAdapter::draw(const PanelDrawContext& ctx) {
@@ -236,8 +241,11 @@ namespace lfs::vis::gui {
 
     bool RmlImModePanelAdapter::drawDirectCached(float x, float y, float w, float h,
                                                  const PanelDrawContext& ctx) {
-        (void)ctx;
         if (!host_)
+            return false;
+        if (ctx.scene &&
+            (ctx.scene_generation != last_scene_gen_ ||
+             ctx.scene->selectionGeneration() != last_selection_gen_))
             return false;
         if (needsAnimationFrame())
             return false;

@@ -1517,14 +1517,22 @@ namespace lfs::vis::gui {
                                    formatGpuGiB(mem.total_used), formatGpuGiB(mem.total)));
         setModelString("gpu_mem_color", model_.gpu_mem_color, colorToRml(mem_color));
         if (document_) {
-            if (auto* element = document_->GetElementById("lfs-mem"))
-                element->SetAttribute("title", LOC(mem.process_valid
-                                                       ? "ui.vram_process_nvml_tooltip"
-                                                       : "ui.vram_process_unavailable_tooltip"));
-            if (auto* element = document_->GetElementById("gpu-mem"))
-                element->SetAttribute("title", LOC(mem.device_estimated
-                                                       ? "ui.vram_device_cuda_tooltip"
-                                                       : "ui.vram_device_nvml_tooltip"));
+            const std::string lfs_title(LOC(mem.process_valid
+                                                ? "ui.vram_process_nvml_tooltip"
+                                                : "ui.vram_process_unavailable_tooltip"));
+            if (lfs_title != last_lfs_mem_title_) {
+                last_lfs_mem_title_ = lfs_title;
+                if (auto* element = document_->GetElementById("lfs-mem"))
+                    element->SetAttribute("title", last_lfs_mem_title_);
+            }
+            const std::string gpu_title(LOC(mem.device_estimated
+                                                ? "ui.vram_device_cuda_tooltip"
+                                                : "ui.vram_device_nvml_tooltip"));
+            if (gpu_title != last_gpu_mem_title_) {
+                last_gpu_mem_title_ = gpu_title;
+                if (auto* element = document_->GetElementById("gpu-mem"))
+                    element->SetAttribute("title", last_gpu_mem_title_);
+            }
         }
 
         const auto rates = rm ? rm->guiFrameRates() : FrameRates{};

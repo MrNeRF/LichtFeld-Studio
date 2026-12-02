@@ -2161,6 +2161,33 @@ namespace lfs::vis {
                 output_pool_.release(slot.depth_pool_serial, producer, consumer, evict);
             }
         });
+        releaseUnusedStochasticBuffers(output_slot, 0u);
+    }
+
+    void VksplatViewportRenderer::releaseIdleReadbackStagingBuffersLocked() {
+        if (!context_ || context_->allocator() == VK_NULL_HANDLE) {
+            return;
+        }
+        std::size_t remaining_bytes = 0;
+        for (std::size_t i = 0; i < readback_slots_.size(); ++i) {
+            auto& slot = readback_slots_[i];
+            if (slot.staging_buffer == VK_NULL_HANDLE) {
+                continue;
+            }
+            if (readback_ring_.cell(i).state == ReadbackTicketRing::State::Free) {
+                vmaDestroyBuffer(context_->allocator(),
+                                 slot.staging_buffer,
+                                 slot.staging_allocation);
+                slot.staging_buffer = VK_NULL_HANDLE;
+                slot.staging_allocation = VK_NULL_HANDLE;
+                slot.staging_info = {};
+                slot.staging_capacity = 0;
+            } else {
+                remaining_bytes += static_cast<std::size_t>(slot.staging_capacity);
+            }
+        }
+        lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
+            "vulkan.vksplat.readback_buffer", "shared", remaining_bytes);
     }
 
     void VksplatViewportRenderer::releasePreviewResources() {
@@ -2174,6 +2201,7 @@ namespace lfs::vis {
         releaseSharedScratchArena();
         drainRetiredScratchBuffers(false);
         reclaimCompletedFailedReadbackCells();
+        releaseIdleReadbackStagingBuffersLocked();
         drainOutputImagePool(false, /*readback_mutex_held=*/true);
         trimOutputImagePoolAged();
         logVramBreakdownIfChanged("preview_release");
@@ -2308,10 +2336,41 @@ namespace lfs::vis {
         releaseGpuLodTreeStorage();
         current_input_sh_degree_ = -1;
 
+        const auto release_scene_lod_buffer = [&](auto& typed_buffer) {
+            auto& dev = typed_buffer.deviceBuffer;
+            if (dev.buffer == VK_NULL_HANDLE) {
+                return;
+            }
+            const char* const label = dev.label;
+            const auto extra_usage = dev.extra_usage;
+            _VulkanBuffer owned = dev;
+            dev = {};
+            dev.label = label;
+            dev.extra_usage = extra_usage;
+            typed_buffer.clear();
+            typed_buffer.shrink_to_fit();
+            if (owned.allocation != VK_NULL_HANDLE) {
+                renderer_.destroyBuffer(owned);
+            }
+        };
+        release_scene_lod_buffer(buffers_.lod_indices);
+        release_scene_lod_buffer(buffers_.lod_logical_indices);
+        release_scene_lod_buffer(buffers_.lod_levels);
+        release_scene_lod_buffer(buffers_.lod_weights);
+        buffers_.has_lod_indices = false;
+        buffers_.has_lod_logical_indices = false;
+        buffers_.has_lod_levels = false;
+        buffers_.has_lod_weights = false;
+
+        releaseOutputSlot(OutputSlot::Preview, /*evict=*/true);
+        releaseOutputSlot(OutputSlot::VrLeft, /*evict=*/true);
+        releaseOutputSlot(OutputSlot::VrRight, /*evict=*/true);
+
         releasePrivateScratchBuffers();
         releaseSharedScratchArena();
         drainRetiredScratchBuffers(false);
         reclaimCompletedFailedReadbackCells();
+        releaseIdleReadbackStagingBuffersLocked();
         drainOutputImagePool(false, /*readback_mutex_held=*/true);
         trimOutputImagePoolIdle();
         logVramBreakdownIfChanged("scene_release");
@@ -4250,6 +4309,12 @@ namespace lfs::vis {
         RELEASE_PRIVATE_SCRATCH(tile_batch_n_contributors);
         RELEASE_PRIVATE_SCRATCH(pixel_state);
         RELEASE_PRIVATE_SCRATCH(pixel_depth);
+        RELEASE_PRIVATE_SCRATCH(outline_tiles);
+        RELEASE_PRIVATE_SCRATCH(outline_seeds);
+        RELEASE_PRIVATE_SCRATCH(outline_nearest);
+        RELEASE_PRIVATE_SCRATCH(outline_background);
+        RELEASE_PRIVATE_SCRATCH(pixel_outline_ids);
+        RELEASE_PRIVATE_SCRATCH(pixel_outline_scene_depth);
         RELEASE_PRIVATE_SCRATCH(pixel_depth_weight);
         RELEASE_PRIVATE_SCRATCH(n_contributors);
         RELEASE_PRIVATE_SCRATCH(_cumsum_blockSums);
@@ -4268,14 +4333,58 @@ namespace lfs::vis {
         RELEASE_PRIVATE_SCRATCH(macro_wave_args);
         RELEASE_PRIVATE_SCRATCH(depth_wave_dispatch);
         RELEASE_PRIVATE_SCRATCH(wave_predicates);
+        RELEASE_PRIVATE_SCRATCH(lod_gpu_indices);
+        RELEASE_PRIVATE_SCRATCH(lod_gpu_logical_indices);
+        RELEASE_PRIVATE_SCRATCH(lod_gpu_weights);
+        RELEASE_PRIVATE_SCRATCH(lod_gpu_counts);
+        RELEASE_PRIVATE_SCRATCH(lod_chunk_touch);
+        RELEASE_PRIVATE_SCRATCH(lod_compact_counts);
+        RELEASE_PRIVATE_SCRATCH(lod_compact_protected);
+        RELEASE_PRIVATE_SCRATCH(lod_compact_misses);
+        RELEASE_PRIVATE_SCRATCH(lod_gpu_levels);
 #undef RELEASE_PRIVATE_SCRATCH
 
         if (released_bytes != 0) {
             buffers_.num_indices = 0;
             buffers_.is_unsorted_1 = true;
-            LOG_PERF("vksplat.memory.release_private_scratch bytes={}MiB reason=live_training_shared_scratch",
+            LOG_PERF("vksplat.memory.release_private_scratch bytes={}MiB",
                      released_bytes >> 20);
         }
+    }
+
+    void VksplatViewportRenderer::releaseLegacyWarmupBuffers(const std::uint64_t retire_value) {
+        const auto retire = [&](auto& typed_buffer) {
+            auto& dev = typed_buffer.deviceBuffer;
+            if (dev.buffer == VK_NULL_HANDLE) {
+                return;
+            }
+            const char* const label = dev.label;
+            const auto extra_usage = dev.extra_usage;
+            _VulkanBuffer owned = dev;
+            dev = {};
+            dev.label = label;
+            dev.extra_usage = extra_usage;
+            typed_buffer.clear();
+            typed_buffer.shrink_to_fit();
+            if (owned.allocation == VK_NULL_HANDLE) {
+                return;
+            }
+            if (render_complete_timeline_ == VK_NULL_HANDLE || retire_value == 0) {
+                renderer_.destroyBuffer(owned);
+            } else {
+                retired_private_scratch_buffers_.emplace_back(retire_value, owned);
+            }
+        };
+
+        // Frame 1 legacy warmup allocates full-N and tile-batch scratch buffers that
+        // the steady-state HiGS macro chain no longer uses. Retire them as soon as
+        // the warmup frame completes so they do not stay resident indefinitely.
+        retire(buffers_.tile_batch_pixel_state);
+        retire(buffers_.tile_batch_n_contributors);
+        retire(buffers_.pixel_depth_weight);
+        retire(buffers_.visible_flags);
+        retire(buffers_.tiles_touched);
+        retire(buffers_.index_buffer_offset);
     }
 
     void VksplatViewportRenderer::releaseGpuLodTreeStorage() {
@@ -4388,6 +4497,10 @@ namespace lfs::vis {
             shared_scratch_.viewer_idle_reclaim_eligible.store(true, std::memory_order_release);
         }
         drainRetiredScratchBuffers(false);
+        reclaimCompletedFailedReadbackCells();
+        releaseIdleReadbackStagingBuffersLocked();
+        drainOutputImagePool(false, /*readback_mutex_held=*/true);
+        trimOutputImagePoolIdle();
     }
 
     bool VksplatViewportRenderer::prepareSharedScratchForArenaShrink(
@@ -5931,8 +6044,11 @@ namespace lfs::vis {
     }
 
     void VksplatViewportRenderer::releaseVrResources() {
+        std::lock_guard<std::mutex> readback_lock(readback_mutex_);
         releaseOutputSlot(OutputSlot::VrLeft, true);
         releaseOutputSlot(OutputSlot::VrRight, true);
+        drainOutputImagePool(false, /*readback_mutex_held=*/true);
+        trimOutputImagePoolIdle();
     }
 
     lfs::Status VksplatViewportRenderer::ensureOutputImages(
@@ -8428,15 +8544,6 @@ namespace lfs::vis {
                                                    selection_query_timeline_.cuda_semaphore.lastError()));
             }
         }
-        if (ring_mode) {
-            LOG_TIMER_THRESHOLD("VksplatViewportRenderer::buildSelectionMask.dispatch.cuda_sync", 1.0);
-            if (const cudaError_t status = cudaStreamSynchronize(selection_query_stream);
-                status != cudaSuccess) {
-                return std::unexpected(std::format("VkSplat selection query sync failed: {} ({})",
-                                                   cudaGetErrorName(status),
-                                                   cudaGetErrorString(status)));
-            }
-        }
 
         if (ring_mode) {
             LOG_TIMER_THRESHOLD("VksplatViewportRenderer::buildSelectionMask.ring_pick", 1.0);
@@ -9981,6 +10088,7 @@ namespace lfs::vis {
         }
         if (higs_warmup_frame) {
             macro_chain_warmup_pending_ = false;
+            releaseLegacyWarmupBuffers(completion_value);
         }
         ring_.publishCompletion(ring_slot, completion_value);
         auto& output = ring_.slotAt(outputSlotIndex(output_slot), ring_slot);

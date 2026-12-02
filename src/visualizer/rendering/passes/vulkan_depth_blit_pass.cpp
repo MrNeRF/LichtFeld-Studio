@@ -932,6 +932,11 @@ namespace lfs::vis {
             // an external Vulkan image and transitioned it to SHADER_READ_ONLY. Just
             // bind that view directly.
             if (params.external_image_view != VK_NULL_HANDLE) {
+                if (image != VK_NULL_HANDLE || staging_buffer != VK_NULL_HANDLE) {
+                    if (retireAndDestroyImage("depth external view")) {
+                        destroyStaging();
+                    }
+                }
                 rebindDescriptor(descriptor,
                                  params.external_image_view,
                                  params.external_image_generation);
@@ -940,7 +945,9 @@ namespace lfs::vis {
             if (!params.depth || !params.depth->is_valid()) {
                 descriptor.bound_view = VK_NULL_HANDLE;
                 descriptor.bound_generation = 0;
-                retireAndDestroyImage("depth image release");
+                if (retireAndDestroyImage("depth image release")) {
+                    destroyStaging();
+                }
                 return;
             }
             if (params.depth.get() == uploaded_tensor && image != VK_NULL_HANDLE) {

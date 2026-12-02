@@ -967,15 +967,38 @@ namespace lfs::vis {
         return std::chrono::steady_clock::now() - last_window_size_change_time_ <= max_age;
     }
 
+    namespace {
+
+        [[nodiscard]] bool canCoalesceMouseMotion(const SDL_Event& prev, const SDL_Event& next) {
+            return prev.type == SDL_EVENT_MOUSE_MOTION &&
+                   next.type == SDL_EVENT_MOUSE_MOTION &&
+                   prev.motion.windowID == next.motion.windowID &&
+                   prev.motion.which == next.motion.which &&
+                   prev.motion.state == next.motion.state;
+        }
+
+        void mergeMouseMotion(SDL_Event& pending, const SDL_Event& next) {
+            pending.common.timestamp = next.common.timestamp;
+            pending.motion.x = next.motion.x;
+            pending.motion.y = next.motion.y;
+            pending.motion.xrel += next.motion.xrel;
+            pending.motion.yrel += next.motion.yrel;
+        }
+
+    } // namespace
+
     bool WindowManager::watchEvent(void* userdata, SDL_Event* event) {
         // Native events are translated on the SDL thread. Focus must be applied
         // before SDL translates the next key into text; worker events stay queued.
+        // Skip mouse motion here so bursts coalesce in the main event pump without
+        // invoking full UI hit-testing on every raw high-polling-rate sample.
         if (!SDL_IsMainThread())
             return true;
         auto& self = *static_cast<WindowManager*>(userdata);
-        if (!self.pumping_events_ || self.watching_event_)
+        if (!self.pumping_events_ || self.watching_event_ || event->type == SDL_EVENT_MOUSE_MOTION)
             return true;
         self.watching_event_ = true;
+        self.flushPendingMouseMotion();
         self.drainQueuedEvents();
         self.dispatched_events_.emplace_back(event->type, event->common.timestamp);
         self.dispatchQueuedEvent(*event);
@@ -1018,6 +1041,28 @@ namespace lfs::vis {
             dispatchQueuedEvent(event);
     }
 
+    void WindowManager::flushPendingMouseMotion() {
+        if (!pending_mouse_motion_)
+            return;
+        const SDL_Event motion = *pending_mouse_motion_;
+        pending_mouse_motion_.reset();
+        dispatchPolledEvent(motion);
+    }
+
+    void WindowManager::queueOrDispatchPolledEvent(const SDL_Event& event) {
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            if (pending_mouse_motion_ && canCoalesceMouseMotion(*pending_mouse_motion_, event)) {
+                mergeMouseMotion(*pending_mouse_motion_, event);
+            } else {
+                flushPendingMouseMotion();
+                pending_mouse_motion_ = event;
+            }
+            return;
+        }
+        flushPendingMouseMotion();
+        dispatchPolledEvent(event);
+    }
+
     void WindowManager::flushGamepadEvents() {
         const bool navigation_enabled = input_controller_ && input_controller_->gamepadNavigationSettings().enabled;
         updateGamepadService(navigation_enabled);
@@ -1048,8 +1093,9 @@ namespace lfs::vis {
         SDL_Event event;
         while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0) {
             drained = true;
-            dispatchPolledEvent(event);
+            queueOrDispatchPolledEvent(event);
         }
+        flushPendingMouseMotion();
         return drained;
     }
 
@@ -1061,7 +1107,8 @@ namespace lfs::vis {
         drainQueuedEvents();
         pumping_events_ = true;
         while (!gui::preserveNativeDragInput() && SDL_PollEvent(&event))
-            dispatchPolledEvent(event);
+            queueOrDispatchPolledEvent(event);
+        flushPendingMouseMotion();
         pumping_events_ = false;
         dispatched_events_.clear();
         if (isManualResizeActive())
@@ -1100,17 +1147,18 @@ namespace lfs::vis {
                                               : std::optional<double>{resize_deadline};
         }
         if (isManualResizeActive())
-            timeout_seconds = timeout_seconds ? std::min(*timeout_seconds, 1.0 / 60.0)
-                                              : std::optional<double>{1.0 / 60.0};
+            timeout_seconds = timeout_seconds ? std::min(*timeout_seconds, 1.0 / 120.0)
+                                              : std::optional<double>{1.0 / 120.0};
         const int timeout_ms = drainQueuedEvents() ? 0
-                               : timeout_seconds   ? static_cast<int>(std::ceil(*timeout_seconds * 1000.0))
+                               : timeout_seconds   ? static_cast<int>(std::max<long>(0, std::lround(*timeout_seconds * 1000.0)))
                                                    : -1;
         pumping_events_ = true;
         if (SDL_WaitEventTimeout(&event, timeout_ms)) {
             do {
-                dispatchPolledEvent(event);
+                queueOrDispatchPolledEvent(event);
             } while (SDL_PollEvent(&event));
         }
+        flushPendingMouseMotion();
         pumping_events_ = false;
         dispatched_events_.clear();
         if (isManualResizeActive())
