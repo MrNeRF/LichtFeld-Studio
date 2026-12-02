@@ -1,0 +1,302 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "engine/camera_model.hpp"
+#include "engine/geometry.hpp"
+#include "engine/imu.hpp"
+#include "engine/initializer.hpp"
+#include "engine/map.hpp"
+#include "engine/optimizer.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <thread>
+#include <vector>
+
+namespace lfs::slam::engine {
+
+    enum class TrackingStatus : uint8_t {
+        Initializing,
+        Tracking,
+        Lost,
+    };
+
+    struct EngineConfig {
+        bool enable_loop_closure = true;
+        bool deterministic_ordered_mapping = false;
+        double final_global_ba_budget_seconds = 10.0;
+        bool enable_inertial_recovery = false;
+        size_t max_local_ba_keyframes = 14;
+    };
+
+    struct LoopReceipt {
+        uint64_t closure_serial = 0;
+        bool applied = false;
+        uint32_t current_keyframe_id = 0;
+        uint32_t candidate_keyframe_id = 0;
+        double current_timestamp = 0.0;
+        double candidate_timestamp = 0.0;
+        uint32_t raw_matches = 0;
+        uint32_t optimized_inliers = 0;
+        uint32_t final_projection_matches = 0;
+        double candidate_to_current_scale = 1.0;
+        std::array<double, 9> candidate_to_current_rotation{};
+        std::array<double, 3> candidate_to_current_translation{};
+    };
+
+    struct LiveMatchPair {
+        float ref_x = 0.0f;
+        float ref_y = 0.0f;
+        float curr_x = 0.0f;
+        float curr_y = 0.0f;
+        uint8_t sensor = 0;
+        bool inlier = true;
+        float depth = 0.0f;
+    };
+
+    struct LiveMatchSnapshot {
+        uint32_t ref_keyframe_id = 0;
+        double ref_timestamp = 0.0;
+        double curr_timestamp = 0.0;
+        size_t total_matches = 0;
+        size_t inlier_matches = 0;
+        std::vector<LiveMatchPair> pairs;
+    };
+
+    struct TrackingMetrics {
+        TrackingStatus status = TrackingStatus::Initializing;
+        bool pose_valid = false;
+        bool inserted_keyframe = false;
+        bool relocalized = false;
+        bool imu_prior_used = false;
+        uint32_t ref_keyframe_id = 0;
+        SE3 pose_cw;
+        size_t features = 0;
+        size_t inliers = 0;
+        std::array<size_t, 2> sensor_inliers{0, 0};
+        double rmse_px = 0.0;
+        double motion_track_ms = 0.0;
+        double local_map_search_ms = 0.0;
+        double pose_optimize_ms = 0.0;
+        double relocalization_ms = 0.0;
+        size_t relocalization_candidates = 0;
+        size_t local_landmarks_considered = 0;
+        double map_lock_wait_ms = 0.0;
+    };
+
+    class SlamEngine {
+    public:
+        SlamEngine(const CameraModel& camera, EngineConfig config, std::stop_token stop);
+        ~SlamEngine();
+
+        SlamEngine(const SlamEngine&) = delete;
+        SlamEngine& operator=(const SlamEngine&) = delete;
+
+        // Track a prepared frame (with observations + quantized RootSIFT + spatial grids).
+        TrackingMetrics processFrame(FrameData& frame);
+
+        // Drain async local mapping & loop closing threads, enrich spatial covisibility,
+        // optionally refine rig calibration on the full map, and run bounded Global BA.
+        BaStats finish(const std::function<void()>& on_progress = {},
+                       const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera = {});
+
+        // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
+        void updateCameraModel(const CameraModel& camera);
+
+        // Stop background threads immediately.
+        void stopWorkers();
+
+        [[nodiscard]] const CameraModel& camera() const { return camera_; }
+        [[nodiscard]] SlamMap& map() { return map_; }
+        [[nodiscard]] const SlamMap& map() const { return map_; }
+        [[nodiscard]] const FrameData& currentFrame() const { return curr_frame_; }
+        [[nodiscard]] LiveMatchSnapshot liveMatches() const;
+        [[nodiscard]] std::vector<LoopReceipt> loopReceipts() const;
+
+        [[nodiscard]] size_t localBaRuns() const { return local_ba_runs_.load(std::memory_order_relaxed); }
+        [[nodiscard]] size_t loopChecks() const { return loop_checks_.load(std::memory_order_relaxed); }
+        [[nodiscard]] size_t loopCandidates() const { return loop_candidates_.load(std::memory_order_relaxed); }
+        [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
+
+    private:
+        struct LocalMapCandidate {
+            uint32_t id = 0;
+            Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+            Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
+            QuantizedDesc desc{};
+            double min_dist = 0.0;
+            double max_dist = 1e6;
+        };
+
+        bool trackFromPrevious(FrameData& frame, const SE3& predicted_pose,
+                               const std::optional<RotationPrior>& rot_prior,
+                               TrackingMetrics& metrics,
+                               const std::optional<PositionPrior>& pos_prior = std::nullopt);
+        bool trackFromPreviousGpu(FrameData& frame, const std::optional<RotationPrior>& rot_prior,
+                                  TrackingMetrics& metrics,
+                                  const std::optional<PositionPrior>& pos_prior = std::nullopt);
+        bool trackFromReferenceGpu(FrameData& frame, const std::optional<RotationPrior>& rot_prior,
+                                   TrackingMetrics& metrics,
+                                   const std::optional<PositionPrior>& pos_prior = std::nullopt);
+        bool trackLocalMap(FrameData& frame, const std::optional<RotationPrior>& rot_prior,
+                           TrackingMetrics& metrics,
+                           const std::optional<PositionPrior>& pos_prior = std::nullopt,
+                           bool wide_gps_search = false);
+        bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr);
+        bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
+        void runEarlyMonoIntrinsicsCalibration();
+        bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
+        void insertKeyframe(FrameData& frame);
+        void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
+                              const std::vector<std::pair<int, int>>* init_matches = nullptr);
+
+        // Background workers
+        void mappingLoop();
+        void processKeyframeMapping(uint32_t kf_id);
+        void triangulateWithNeighbors(uint32_t kf_id);
+        void fuseWithNeighbors(uint32_t kf_id);
+        void runLocalBA(uint32_t kf_id);
+        void runLiveGpsGlobalBA();
+        void cullLandmarksAndKeyframes(uint32_t kf_id);
+
+        struct RelocBridgeJob {
+            uint32_t post_kf_id = 0;
+            uint32_t pre_kf_id = 0;
+            uint32_t anchor_kf_id = 0;
+        };
+
+        struct DeferredLoopSeed {
+            uint32_t curr_kf_id = 0;
+            uint32_t cand_kf_id = 0;
+            Sim3 S_curr_from_cand;
+            uint32_t raw_matches = 0;
+            uint32_t opt_inliers = 0;
+        };
+
+        void loopLoop();
+        void checkLoopClosure(uint32_t kf_id);
+        void checkRelocBridge(const RelocBridgeJob& job);
+        void applyLoopClosure(uint32_t curr_kf_id, uint32_t cand_kf_id, const Sim3& S_curr_from_cand,
+                              uint32_t raw_matches, uint32_t opt_inliers, uint32_t proj_matches,
+                              bool correct_poses = true, uint32_t anchor_kf_id = 0);
+        size_t applyDeferredLoopSeeds(const std::vector<DeferredLoopSeed>& seeds);
+
+        void pauseMapper();
+        void resumeMapper();
+        void drainOrdered();
+        size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
+                                         std::vector<DeferredLoopSeed>* loop_seeds = nullptr);
+        size_t repairOutlierKeyframes();
+
+        CameraModel camera_;
+        EngineConfig config_;
+        std::stop_token stop_;
+
+        SlamMap map_;
+        Initializer initializer_;
+
+        TrackingStatus status_ = TrackingStatus::Initializing;
+        FrameData curr_frame_;
+        FrameData prev_frame_;
+        bool has_prev_frame_ = false;
+        SE3 velocity_; // T_curr_from_prev
+        bool has_velocity_ = false;
+        uint64_t velocity_epoch_ = 0;
+        uint32_t last_kf_id_ = 0;
+        double last_kf_time_ = -1.0;
+        size_t frames_since_kf_ = 0;
+        uint32_t last_tracked_ref_kf_ = 0;
+        size_t consecutive_lost_frames_ = 0;
+        std::deque<double> recent_steps_;
+        double prev_median_depth_ = 0.0;
+        uint32_t reloc_probation_ = 0;
+        size_t probation_traj_begin_ = 0;
+        uint32_t coasted_frames_ = 0;
+        uint32_t last_kf_before_loss_ = 0;
+        RelocBridgeJob pending_reloc_bridge_;
+
+        // Live feature matching snapshot (for side-by-side viewer preview).
+        mutable std::mutex match_mutex_;
+        LiveMatchSnapshot live_matches_;
+
+        // Loop closure receipts & temporal covisibility consistency state.
+        struct LoopConsistencyEntry {
+            uint32_t query_kf_id = 0;
+            uint32_t cand_kf_id = 0;
+            std::vector<uint32_t> cand_group;
+            int streak = 1;
+            double log_scale = 0.0;
+        };
+        mutable std::mutex receipt_mutex_;
+        std::vector<LoopReceipt> loop_receipts_;
+        std::vector<LoopConsistencyEntry> loop_consistency_;
+        uint64_t next_loop_serial_ = 1;
+        uint32_t last_loop_kf_id_ = 0;
+
+        // Async mapping queue.
+        std::mutex map_queue_mutex_;
+        std::condition_variable map_queue_cv_;
+        std::deque<uint32_t> map_queue_;
+        bool mapper_stop_ = false;
+        bool mapper_pause_req_ = false;
+        bool mapper_paused_ = false;
+        bool mapper_busy_ = false;
+        std::jthread mapper_thread_;
+
+        // Async loop closing queue.
+        std::mutex loop_queue_mutex_;
+        std::condition_variable loop_queue_cv_;
+        std::deque<uint32_t> loop_queue_;
+        std::deque<RelocBridgeJob> reloc_bridge_queue_;
+        std::unordered_map<uint32_t, RelocBridgeJob> pending_mapped_bridges_;
+        struct ConfirmedPose {
+            SE3 pose_cw;
+            FrameMotion motion;
+            double timestamp = 0.0;
+            uint64_t frame_id = 0;
+        };
+        std::optional<ConfirmedPose> last_confirmed_;
+        bool loop_stop_ = false;
+        bool loop_busy_ = false;
+        std::jthread loop_thread_;
+
+        std::atomic<size_t> local_ba_runs_{0};
+        std::atomic<size_t> loop_checks_{0};
+        std::atomic<size_t> loop_candidates_{0};
+        std::atomic<size_t> loop_closures_{0};
+        size_t last_live_gps_ba_kfs_ = 0;
+
+        // Cached GPS/gimbal alignment anchors (guarded by map_.mutex) for live tracking & recovery.
+        struct CachedGpsAnchor {
+            bool valid = false;
+            double scale = 1.0;
+            Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
+            double median_err_m = 0.0;
+            double span_m = 0.0;
+            [[nodiscard]] Eigen::Vector3d mapCenter(const Eigen::Vector3d& p_enu) const {
+                return scale * (R_map_from_enu * p_enu) + t_map;
+            }
+        };
+        struct CachedGimbalAnchor {
+            bool valid = false;
+            Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
+            double median_err_deg = 0.0;
+            [[nodiscard]] Eigen::Matrix3d priorRcw(const Eigen::Matrix3d& R_enu_cam) const {
+                return (R_map_from_enu * R_enu_cam).transpose();
+            }
+        };
+        CachedGpsAnchor live_gps_anchor_;
+        CachedGimbalAnchor live_gimbal_anchor_;
+        bool early_mono_calibrated_ = false;
+    };
+
+} // namespace lfs::slam::engine

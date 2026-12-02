@@ -1,0 +1,333 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "recording_metadata.hpp"
+#include "dji_wire.hpp"
+#include "image_sequence.hpp"
+#include "recording_calibration.hpp"
+#include <core/logger.hpp>
+#include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
+
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavutil/spherical.h>
+}
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+
+namespace lfs::slam {
+    CameraVendor cameraVendorFromString(const std::string_view value) {
+        if (value == "auto")
+            return CameraVendor::Auto;
+        if (value == "dji")
+            return CameraVendor::DJI;
+        if (value == "insta360")
+            return CameraVendor::Insta360;
+        throw std::invalid_argument("Camera vendor must be auto, dji or insta360");
+    }
+
+    const char* cameraVendorName(const CameraVendor vendor) {
+        switch (vendor) {
+        case CameraVendor::Auto: return "auto";
+        case CameraVendor::DJI: return "dji";
+        case CameraVendor::Insta360: return "insta360";
+        }
+        throw std::invalid_argument("Invalid camera vendor");
+    }
+
+    namespace {
+        bool has_insta_trailer(const std::filesystem::path& path) {
+            constexpr std::string_view magic = "8db42d694ccc418790edff439fe026bf";
+            std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
+            if (!input || input.tellg() < std::streamoff(magic.size()))
+                return false;
+            input.seekg(-std::streamoff(magic.size()), std::ios::end);
+            std::string tail(magic.size(), '\0');
+            input.read(tail.data(), std::streamsize(tail.size()));
+            return input && tail == magic;
+        }
+
+        struct ReadBudget {
+            std::stop_token stop;
+            std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            bool interrupted() const { return stop.stop_requested() || std::chrono::steady_clock::now() >= deadline; }
+        };
+    } // namespace
+
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
+                                            const CameraVendor vendor, const std::stop_token stop) {
+        using nlohmann::json;
+        cameraVendorName(vendor); // Validate before any media reads.
+        std::error_code dir_ec;
+        if (lfs::core::native_fs::is_directory(video, dir_ec)) {
+            if (stop.stop_requested())
+                throw std::runtime_error("Camera metadata inspection cancelled");
+            const auto seq = discoverImageSequence(video);
+            RecordingMetadata result;
+            result.source = video;
+            auto& report = result.report;
+            constexpr double kDefaultSeqFps = 30.0;
+            const double duration = double(seq.frame_count) / kDefaultSeqFps;
+            report = {{"requested_vendor", cameraVendorName(vendor)},
+                      {"vendor", "image_sequence"},
+                      {"product", ""},
+                      {"input_kind", seq.isDual() ? "dual_image_sequence" : "image_sequence"},
+                      {"frame_count", seq.frame_count},
+                      {"has_masks", seq.hasMasks()},
+                      {"video_tracks", json::array()},
+                      {"auxiliary_video_tracks", json::array()},
+                      {"calibration_profiles", 0},
+                      {"tracking_calibration_ready", false},
+                      {"self_calibration_supported", false},
+                      {"rig_extrinsics_validated", false},
+                      {"status", ""}};
+            for (size_t i = 0; i < seq.tracks.size(); ++i) {
+                const auto& t = seq.tracks[i];
+                report["video_tracks"].push_back({{"stream_index", int(i)},
+                                                  {"name", t.name},
+                                                  {"width", t.width},
+                                                  {"height", t.height},
+                                                  {"frame_count", t.image_paths.size()},
+                                                  {"has_masks", t.has_masks},
+                                                  {"time_base", {1, 1000000000}},
+                                                  {"average_frame_rate", {30, 1}},
+                                                  {"duration_seconds", duration}});
+            }
+            if (seq.isDual()) {
+                const auto dir_sidecar = video / "rig.json";
+                const auto sibling_sidecar = recordingRigSidecar(video);
+                if (lfs::core::native_fs::is_regular_file(dir_sidecar, dir_ec))
+                    report["rig_calibration_path"] = dir_sidecar.string();
+                else if (lfs::core::native_fs::is_regular_file(sibling_sidecar, dir_ec))
+                    report["rig_calibration_path"] = sibling_sidecar.string();
+                report["self_calibration_supported"] = true;
+                report["tracking_calibration_ready"] = true;
+                report["status"] = "Synchronized dual-camera image sequence ready (automatic rig self-calibration enabled).";
+            } else {
+                const auto& t = seq.tracks[0];
+                Calibration est;
+                est.model = Calibration::Model::Pinhole;
+                est.width = t.width;
+                est.height = t.height;
+                const double focal = 0.60 * std::hypot(double(t.width), double(t.height));
+                est.fx = focal;
+                est.fy = focal;
+                est.cx = 0.5 * double(t.width);
+                est.cy = 0.5 * double(t.height);
+                est.source = "Automatic pinhole estimate for image sequence (provide calibration JSON for exact intrinsics)";
+                est.centered_principal_point = true;
+                result.tracking_calibration = est;
+                report["tracking_calibration_ready"] = true;
+                report["status"] = est.source;
+            }
+            appendRecordingLensReport(result);
+            return result;
+        }
+        if (!lfs::core::native_fs::is_regular_file(video))
+            throw std::invalid_argument("Choose an existing video file or image-sequence directory");
+        ReadBudget budget{stop};
+        if (budget.interrupted())
+            throw std::runtime_error("Camera metadata inspection cancelled");
+        AVFormatContext* raw = avformat_alloc_context();
+        if (!raw)
+            throw std::bad_alloc();
+        raw->interrupt_callback = {[](void* opaque) { return int(static_cast<ReadBudget*>(opaque)->interrupted()); }, &budget};
+        if (avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr) < 0) {
+            avformat_free_context(raw);
+            throw std::runtime_error("Cannot open recording metadata");
+        }
+        const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
+        std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+        RecordingMetadata result;
+        result.source = video;
+        auto& report = result.report;
+        report = {{"requested_vendor", cameraVendorName(vendor)}, {"vendor", "unknown"}, {"product", ""}, {"video_tracks", json::array()}, {"auxiliary_video_tracks", json::array()}, {"calibration_profiles", 0}, {"tracking_calibration_ready", false}, {"rig_extrinsics_validated", false}, {"status", "No supported embedded calibration found. Choose a calibration JSON."}};
+        std::set<int> dji_tracks;
+        std::string spherical_projection;
+        for (unsigned i = 0; i < raw->nb_streams; ++i) {
+            const auto* stream = raw->streams[i];
+            if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                const bool camera_image = stream->codecpar->width > 0 && stream->codecpar->height > 0 &&
+                                          !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
+                if (camera_image && spherical_projection.empty()) {
+                    const AVPacketSideData* sd = av_packet_side_data_get(
+                        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+                        AV_PKT_DATA_SPHERICAL);
+                    if (sd && sd->size >= sizeof(AVSphericalMapping)) {
+                        const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
+                        if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR ||
+                            sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
+                            spherical_projection = "equirectangular";
+                        } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
+                            spherical_projection = "cubemap";
+                        }
+                    }
+                }
+                const double duration = stream->duration != AV_NOPTS_VALUE
+                                            ? stream->duration * av_q2d(stream->time_base)
+                                        : raw->duration != AV_NOPTS_VALUE ? double(raw->duration) / AV_TIME_BASE
+                                                                          : 0.0;
+                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+            }
+            if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
+                dji_tracks.insert(int(i));
+        }
+        auto extension = video.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        const bool insta = has_insta_trailer(video);
+        if (insta && !dji_tracks.empty())
+            throw std::runtime_error("Recording contains conflicting DJI and Insta360 metadata");
+        if (vendor == CameraVendor::Insta360 || (vendor == CameraVendor::Auto && (insta || extension == ".insv"))) {
+            if (!dji_tracks.empty())
+                throw std::runtime_error("DJI metadata found. Select DJI or Auto.");
+            result.insta360 = std::make_shared<const InsvMetadata>(readInsvMetadata(video, {.stop = stop}));
+            result.detected_vendor = CameraVendor::Insta360;
+            report["vendor"] = "insta360";
+            report["metadata"] = insvMetadataToJson(*result.insta360);
+            if (result.insta360->maker) {
+                report["product"] = result.insta360->maker->camera_type;
+                report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
+            }
+            report["status"] = "Insta360 lens profiles and sensor metadata loaded. Inter-lens calibration still needs validation before shared-rig tracking.";
+            appendRecordingLensReport(result);
+            return result;
+        }
+        if (vendor == CameraVendor::DJI && insta)
+            throw std::runtime_error("Insta360 metadata found. Select Insta360 or Auto.");
+        if (dji_tracks.empty()) {
+            if (vendor == CameraVendor::DJI || extension == ".osv")
+                throw std::runtime_error("No embedded DJI metadata found. Use the original recording or choose a calibration JSON with Auto selected.");
+            if (report["video_tracks"].size() == 1) {
+                if (!spherical_projection.empty()) {
+                    report["spherical_projection"] = spherical_projection;
+                    report["tracking_calibration_ready"] = false;
+                    report["status"] = "Stitched 360 spherical video (" + spherical_projection +
+                                       ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
+                } else {
+                    const auto& track = report["video_tracks"][0];
+                    const int w = track.at("width").get<int>();
+                    const int h = track.at("height").get<int>();
+                    if (w > 0 && h > 0) {
+                        Calibration est;
+                        est.model = Calibration::Model::Pinhole;
+                        est.width = w;
+                        est.height = h;
+                        const double focal = 0.60 * std::hypot(double(w), double(h));
+                        est.fx = focal;
+                        est.fy = focal;
+                        est.cx = 0.5 * double(w);
+                        est.cy = 0.5 * double(h);
+                        est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                        est.centered_principal_point = true;
+                        result.tracking_calibration = est;
+                        report["tracking_calibration_ready"] = true;
+                        report["status"] = est.source;
+                    }
+                }
+            }
+            appendRecordingLensReport(result);
+            return result;
+        }
+        result.detected_vendor = CameraVendor::DJI;
+        report["vendor"] = "dji";
+        report["metadata_streams"] = json::array();
+        const auto free_packet = [](AVPacket* packet) { av_packet_free(&packet); };
+        std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
+        if (!packet)
+            throw std::bad_alloc();
+        std::set<int> inspected;
+        uint64_t scanned_bytes = 0;
+        for (unsigned count = 0; count < 4096 && scanned_bytes <= 64ull * 1024 * 1024; ++count) {
+            if (budget.interrupted())
+                throw std::runtime_error("Camera metadata inspection cancelled or exceeded its read budget");
+            if (av_read_frame(raw, packet.get()) < 0)
+                break;
+            if (packet->size < 0)
+                throw std::runtime_error("Invalid recording packet size");
+            scanned_bytes += uint64_t(packet->size);
+            const int stream = packet->stream_index;
+            if (dji_tracks.contains(stream) && !inspected.contains(stream)) {
+                if (packet->size > 16 * 1024 * 1024)
+                    throw std::runtime_error("DJI metadata packet is too large");
+                const std::string_view bytes(reinterpret_cast<const char*>(packet->data), size_t(packet->size));
+                const auto header = dji::field(dji::field(bytes, 1).bytes, 1).bytes;
+                const auto schema = dji::field(header, 1).bytes;
+                if (!schema.empty()) {
+                    if (dji::field(header, 7).integer || dji::field(header, 8).integer)
+                        throw std::runtime_error("Encrypted or compressed DJI metadata is unsupported");
+                    const std::string product(dji::field(header, 10).bytes);
+                    if (!report["product"].get<std::string>().empty() && report["product"] != product)
+                        throw std::runtime_error("DJI metadata streams disagree about camera product");
+                    report["product"] = product;
+                    if (schema == "dvtm_oq101.proto") {
+                        result.dji_osmo.push_back(osmo::parse(bytes, stream));
+                        report["metadata_streams"].push_back(json::parse(osmo::calibration_json(result.dji_osmo.back())));
+                        report["calibration_profiles"] = report["calibration_profiles"].get<size_t>() + result.dji_osmo.back().dewarp_profiles.size();
+                        report["status"] = "DJI Osmo 360 lens profiles and module rotations loaded. Lens projection, track assignment and baseline still need validation before shared-rig tracking.";
+                    } else {
+                        report["metadata_streams"].push_back({{"stream_index", stream}, {"schema", schema}, {"product", product}});
+                        try {
+                            if (report["video_tracks"].size() != 1 || dji_tracks.size() != 1)
+                                throw std::runtime_error("Multiple camera tracks require a validated rig calibration");
+                            const auto& track = report["video_tracks"][0];
+                            result.tracking_calibration = calibrationFromDjiPacket(bytes, track["width"], track["height"]);
+                            const auto& c = *result.tracking_calibration;
+                            report["calibration"] = {{"projection_model", "OPENCV_FISHEYE"}, {"width", c.width}, {"height", c.height}, {"fx", c.fx}, {"fy", c.fy}, {"cx", c.cx}, {"cy", c.cy}, {"distortion_coefficients_k1_k2_k3_k4", c.k}, {"centered_principal_point", c.centered_principal_point}};
+                            report["calibration_profiles"] = 1;
+                            report["tracking_calibration_ready"] = true;
+                            report["status"] = "DJI embedded fisheye calibration ready. Principal point assumed at image center.";
+                        } catch (const std::exception& error) {
+                            LOG_DEBUG("DJI calibration packet unavailable: {}", error.what());
+                            if (vendor == CameraVendor::Auto && report["video_tracks"].size() == 1) {
+                                const auto& track = report["video_tracks"][0];
+                                const int w = track.at("width").get<int>();
+                                const int h = track.at("height").get<int>();
+                                if (w > 0 && h > 0) {
+                                    Calibration est;
+                                    est.model = Calibration::Model::Pinhole;
+                                    est.width = w;
+                                    est.height = h;
+                                    const double focal = 0.60 * std::hypot(double(w), double(h));
+                                    est.fx = focal;
+                                    est.fy = focal;
+                                    est.cx = 0.5 * double(w);
+                                    est.cy = 0.5 * double(h);
+                                    est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                                    est.centered_principal_point = true;
+                                    result.tracking_calibration = est;
+                                    report["tracking_calibration_ready"] = true;
+                                    report["status"] = est.source;
+                                } else {
+                                    report["status"] = error.what();
+                                }
+                            } else {
+                                report["status"] = error.what();
+                            }
+                        }
+                    }
+                    inspected.insert(stream);
+                }
+            }
+            av_packet_unref(packet.get());
+            if (inspected == dji_tracks)
+                break;
+        }
+        if (inspected != dji_tracks)
+            throw std::runtime_error("DJI calibration headers were unavailable within the bounded metadata prefix");
+        report["scanned_packet_bytes"] = scanned_bytes;
+        appendRecordingLensReport(result);
+        return result;
+    }
+
+    std::string inspectRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor, const std::stop_token stop) {
+        return readRecordingMetadata(video, vendor, stop).report.dump();
+    }
+} // namespace lfs::slam
