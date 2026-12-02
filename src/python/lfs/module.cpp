@@ -4379,8 +4379,13 @@ Example:
                 }
                 return lfs::training::read_temporal_capture(manifest, manifest.parent_path());
             }();
-            if (!frames || !*frames)
+            if (!frames)
                 return std::nullopt;
+            if (!*frames) {
+                if (lfs::training::is_synchronized_colmap_capture_manifest(manifest))
+                    throw nb::value_error(lfs::format_for_developer(frames->error()).c_str());
+                return std::nullopt;
+            }
 
             nb::dict summary;
             summary["manifest"] = lfs::core::path_to_utf8(manifest);

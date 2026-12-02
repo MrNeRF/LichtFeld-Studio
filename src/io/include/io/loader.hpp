@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +61,12 @@ namespace lfs::io {
         ByCameras
     };
 
+    struct ColmapTimedObservation {
+        std::string camera_name;
+        std::string relative_image;
+        double seconds;
+    };
+
     // Public types that clients need
     struct LoadOptions {
         int resize_factor = -1;
@@ -93,6 +100,7 @@ namespace lfs::io {
         // external seed. Synthetic fallback points do not belong to a capture.
         bool allow_random_seed = true;
         bool load_seed_points = true;
+        std::span<const ColmapTimedObservation> colmap_timed_observations = {};
     };
 
     class LoadCancelledError : public std::runtime_error {

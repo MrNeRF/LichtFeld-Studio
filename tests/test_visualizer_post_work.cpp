@@ -69,6 +69,7 @@
 #include "tools/unified_tool_registry.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/ppisp_file.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/dataset.hpp"
 #include "training/strategies/mcmc.hpp"
 #include "training/trainer.hpp"
@@ -8634,6 +8635,32 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_EQ(params.add_splat_freeze, std::vector<bool>{true});
         EXPECT_FLOAT_EQ(params.freeze_lr_scale, 0.05f);
         EXPECT_TRUE(params.exclude_frozen_add_splats_from_export);
+    }
+
+    TEST(SynchronizedColmapCaptureTest, UsesNanosecondOriginAndRejectsMismatchedCameraClocks) {
+        const auto root = std::filesystem::path("capture");
+        constexpr std::int64_t origin = 1700000000000000000;
+        nlohmann::json timestamps{
+            {"logical_origin_timestamp_ns", origin},
+            {"cameras", {
+                            {"cam0", {{"timestamp_ns", {origin + 1, origin + 40000001}}}},
+                            {"cam1", {{"timestamp_ns", {origin + 1, origin + 40000001}}}},
+                        }},
+        };
+        auto capture = lfs::training::parse_synchronized_colmap_capture(timestamps, root);
+        ASSERT_TRUE(capture);
+        ASSERT_EQ(capture->size(), 2u);
+        EXPECT_DOUBLE_EQ(capture->front().seconds, 1e-9);
+        EXPECT_NEAR(capture->back().seconds, 0.040000001, 1e-15);
+        EXPECT_EQ(capture->front().dataset, root);
+        ASSERT_TRUE(capture->front().colmap);
+        EXPECT_EQ(capture->front().colmap->cameras, (std::vector<std::string>{"cam0", "cam1"}));
+
+        timestamps["cameras"]["cam1"]["timestamp_ns"][1] = origin + 40000002;
+        EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
+        timestamps["cameras"]["cam1"]["timestamp_ns"] = timestamps["cameras"]["cam0"]["timestamp_ns"];
+        timestamps["cameras"]["../camera"] = timestamps["cameras"]["cam0"];
+        EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
     }
 
     TEST(TemporalAutoScheduleTest, CountsDistinctEnabledTimesAndRestoresStaticScaling) {

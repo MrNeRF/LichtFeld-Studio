@@ -3467,7 +3467,8 @@ namespace lfs::vis {
                     has_unrecognized_files = true;
                 }
             } else if (ext == ".json") {
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
+                    lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;
                 } else {
                     cmd::LoadConfigFile{.path = filepath}.emit();

@@ -3074,8 +3074,10 @@ namespace lfs::vis::gui {
     }
 
     std::optional<std::filesystem::path> SequencerUIManager::datasetCaptureManifest(const std::filesystem::path& directory) {
+        if (lfs::training::is_synchronized_colmap_capture_manifest(directory))
+            return directory;
         auto manifest = lfs::training::temporal_capture_manifest_in_directory(directory);
-        if (manifest && !readPlySequenceReference(directory).is_null())
+        if (manifest && manifest->filename() == "sequence.json" && !readPlySequenceReference(directory).is_null())
             return std::nullopt;
         return manifest;
     }

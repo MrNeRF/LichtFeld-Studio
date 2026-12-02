@@ -197,8 +197,12 @@ namespace lfs::io {
             return make_error(ErrorCode::PATH_NOT_FOUND, "", path);
         }
 
-        // Find appropriate loader
-        auto* loader = registry_->findLoader(path);
+        // An explicitly timed COLMAP capture keeps its selected calibration
+        // even if the directory also contains files from another dataset loader.
+        std::optional<ColmapLoader> timed_colmap;
+        auto* loader = options.colmap_timed_observations.empty()
+                           ? registry_->findLoader(path)
+                           : static_cast<IDataLoader*>(&timed_colmap.emplace());
         if (!loader) {
             // Build user-friendly error message
             const bool is_directory = lfs::core::native_fs::is_directory(path, ec);
