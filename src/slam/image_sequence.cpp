@@ -522,6 +522,7 @@ namespace lfs::slam {
                 mh = gh;
                 ch = 1;
             } catch (const std::exception&) {
+                // LFS-CENSUS-OK(empty-catch): The file decoder below handles formats unsupported by the in-memory grayscale decoder.
                 data = nullptr;
             }
         }
