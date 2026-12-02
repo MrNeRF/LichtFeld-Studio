@@ -1137,25 +1137,42 @@ namespace lfs::core {
                 float hi_x = std::numeric_limits<float>::lowest();
                 float hi_y = std::numeric_limits<float>::lowest();
                 float hi_z = std::numeric_limits<float>::lowest();
-#pragma omp parallel for schedule(static) \
-    reduction(min : lo_x, lo_y, lo_z) reduction(max : hi_x, hi_y, hi_z) if (n >= 65536)
-                for (int64_t i = 0; i < n; ++i) {
-                    const float x = data[static_cast<size_t>(i) * 3 + 0];
-                    const float y = data[static_cast<size_t>(i) * 3 + 1];
-                    const float z = data[static_cast<size_t>(i) * 3 + 2];
-                    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-                        if (x < lo_x)
-                            lo_x = x;
-                        if (y < lo_y)
-                            lo_y = y;
-                        if (z < lo_z)
-                            lo_z = z;
-                        if (x > hi_x)
-                            hi_x = x;
-                        if (y > hi_y)
-                            hi_y = y;
-                        if (z > hi_z)
-                            hi_z = z;
+#pragma omp parallel if (n >= 65536)
+                {
+                    float local_lo_x = std::numeric_limits<float>::max();
+                    float local_lo_y = std::numeric_limits<float>::max();
+                    float local_lo_z = std::numeric_limits<float>::max();
+                    float local_hi_x = std::numeric_limits<float>::lowest();
+                    float local_hi_y = std::numeric_limits<float>::lowest();
+                    float local_hi_z = std::numeric_limits<float>::lowest();
+#pragma omp for schedule(static)
+                    for (int64_t i = 0; i < n; ++i) {
+                        const float x = data[static_cast<size_t>(i) * 3 + 0];
+                        const float y = data[static_cast<size_t>(i) * 3 + 1];
+                        const float z = data[static_cast<size_t>(i) * 3 + 2];
+                        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                            if (x < local_lo_x)
+                                local_lo_x = x;
+                            if (y < local_lo_y)
+                                local_lo_y = y;
+                            if (z < local_lo_z)
+                                local_lo_z = z;
+                            if (x > local_hi_x)
+                                local_hi_x = x;
+                            if (y > local_hi_y)
+                                local_hi_y = y;
+                            if (z > local_hi_z)
+                                local_hi_z = z;
+                        }
+                    }
+#pragma omp critical(lfs_point_cloud_bounds)
+                    {
+                        lo_x = std::min(lo_x, local_lo_x);
+                        lo_y = std::min(lo_y, local_lo_y);
+                        lo_z = std::min(lo_z, local_lo_z);
+                        hi_x = std::max(hi_x, local_hi_x);
+                        hi_y = std::max(hi_y, local_hi_y);
+                        hi_z = std::max(hi_z, local_hi_z);
                     }
                 }
                 if (lo_x > hi_x)
