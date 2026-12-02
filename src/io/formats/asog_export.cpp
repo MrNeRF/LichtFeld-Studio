@@ -10,9 +10,11 @@
 #include "io/atomic_output.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "sog_quantization.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <set>
 #include <unordered_map>
 
 namespace lfs::io {
@@ -30,23 +32,34 @@ namespace lfs::io {
             return std::llround(x);
         }
 
-        struct LinearTable {
-            std::array<float, 256> values;
-            double lo, hi;
+        struct AttributeTable {
+            std::vector<float> values;
 
-            explicit LinearTable(const core::Tensor& data) {
+            explicit AttributeTable(const core::Tensor& data) {
                 const auto* start = data.ptr<float>();
-                const auto [low, high] = std::minmax_element(start, start + data.numel());
-                lo = *low;
-                hi = *high;
-                if (!std::isfinite(lo) || !std::isfinite(hi))
-                    throw std::runtime_error("Non-finite ASOG attribute");
-                for (size_t i = 0; i < values.size(); ++i)
-                    values[i] = static_cast<float>(std::lerp(lo, hi, i / 255.0));
+                std::set<float> exact;
+                for (size_t i = 0; i < data.numel(); ++i) {
+                    if (!std::isfinite(start[i]))
+                        throw std::runtime_error("Non-finite ASOG attribute");
+                    if (exact.size() <= 256)
+                        exact.insert(start[i]);
+                }
+                if (exact.size() <= 256) {
+                    values.assign(exact.begin(), exact.end());
+                    values.resize(256, values.back());
+                } else {
+                    values = sog::cluster_codebook(start, data.numel());
+                    std::ranges::sort(values);
+                }
             }
 
             uint8_t index(float value) const {
-                return static_cast<uint8_t>(hi == lo ? 0 : quantize(std::clamp((value - lo) / (hi - lo), 0.0, 1.0) * 255));
+                const auto next = std::ranges::lower_bound(values, value);
+                const auto best = next == values.end() ||
+                                          (next != values.begin() && value - next[-1] < *next - value)
+                                      ? next - 1
+                                      : next;
+                return static_cast<uint8_t>(best - values.begin());
             }
         };
 
@@ -125,7 +138,7 @@ namespace lfs::io {
             const auto logits = model.opacity_raw().cpu().contiguous();
             const auto dc = model.sh0_raw().cpu().contiguous();
             const auto sh = model.shN_canonical_cpu();
-            const LinearTable scale_table(scales), dc_table(dc);
+            const AttributeTable scale_table(scales), dc_table(dc);
             Vec minimum{INFINITY, INFINITY, INFINITY}, maximum{-INFINITY, -INFINITY, -INFINITY};
             const auto logged = [](double x) { return std::copysign(std::log1p(std::abs(x)), x); };
             double duration_min = INFINITY, duration_max = -INFINITY;
@@ -135,9 +148,13 @@ namespace lfs::io {
                     minimum[axis] = std::min(minimum[axis], value);
                     maximum[axis] = std::max(maximum[axis], value);
                 }
-                duration_min = std::min(duration_min, model.temporal_rows->at(i)[1]);
-                duration_max = std::max(duration_max, model.temporal_rows->at(i)[1]);
+                if (model.temporal_rows->at(i)[2] != 1) {
+                    duration_min = std::min(duration_min, model.temporal_rows->at(i)[1]);
+                    duration_max = std::max(duration_max, model.temporal_rows->at(i)[1]);
+                }
             }
+            if (duration_min == INFINITY)
+                duration_min = duration_max = 0;
             constexpr double position_step = 0.002, anchor_step = 0.008, support_scale = 2.45, min_radius = 0.02;
             constexpr size_t reference_samples = 9;
             const bool segmented = clips.size() > 1;
@@ -203,7 +220,7 @@ namespace lfs::io {
                         values[j++] = quantize(std::clamp(q[k] * normalization + 0.5, 0.0, 1.0) * 255);
             });
             push_stream("quatmode", 1, modes);
-            const auto encode_table = [&](const char* name, const core::Tensor& tensor, const LinearTable& table) {
+            const auto encode_table = [&](const char* name, const core::Tensor& tensor, const AttributeTable& table) {
                 add(name, 3, [&](size_t, size_t row, auto values) {
                     for (size_t k = 0; k < 3; ++k)
                         values[k] = table.index(tensor.ptr<float>()[row * 3 + k]);
@@ -213,7 +230,7 @@ namespace lfs::io {
             encode_table("sh0", dc, dc_table);
             add("opacity", 1, [&](size_t, size_t row, auto values) { values[0] = quantize(255 / (1 + std::exp(-logits.ptr<float>()[row]))); });
             if (sh.is_valid() && sh.numel()) {
-                LinearTable table(sh);
+                AttributeTable table(sh);
                 const size_t width = sh.numel() / model.size();
                 std::unordered_map<std::string, size_t> entries;
                 std::vector<int64_t> palette;
@@ -248,7 +265,7 @@ namespace lfs::io {
                         throw std::runtime_error("Cannot cluster the Animated SOG spherical harmonic palette");
                     centroids = centroids.cpu().contiguous();
                     assignment = assignment.cpu().contiguous();
-                    table = LinearTable(centroids);
+                    table = AttributeTable(centroids);
                     palette.resize(centroids.numel());
                     for (size_t k = 0; k < palette.size(); ++k)
                         palette[k] = table.index(centroids.ptr<float>()[k]);
@@ -262,12 +279,18 @@ namespace lfs::io {
             }
             const auto qduration = [&](double value) { return duration_min == duration_max ? INT64_C(0) : quantize((value - duration_min) * 65535 / (duration_max - duration_min)); };
             add("mu", 1, [&](size_t i, size_t row, auto values) {
-                values[0] = quantize((model.temporal_rows->at(row)[0] - range.first_seconds - clips[flags[i] / 2].local_origin / rate) * 2048);
+                if (!(flags[i] & 1))
+                    values[0] = quantize((model.temporal_rows->at(row)[0] - range.first_seconds - clips[flags[i] / 2].local_origin / rate) * 2048);
             });
-            add("logsigma", 1, [&](size_t, size_t row, auto values) { values[0] = qduration(model.temporal_rows->at(row)[1]); });
+            add("logsigma", 1, [&](size_t i, size_t row, auto values) {
+                if (!(flags[i] & 1))
+                    values[0] = qduration(model.temporal_rows->at(row)[1]);
+            });
             add("anchor", 3, [&](size_t, size_t row, auto values) {
-                for (size_t k = 0; k < 3; ++k)
-                    values[k] = quantize(model.temporal_rows->at(row)[3 + k] / anchor_step);
+                const auto& motion = model.temporal_rows->at(row);
+                if (motion[2] != 1)
+                    for (size_t k = 0; k < 3; ++k)
+                        values[k] = quantize(motion[3 + k] / anchor_step);
             });
             std::vector<int64_t> translation(rows.size() * 5);
             add("omega", 9, [&](size_t i, size_t row, auto values) {
@@ -328,6 +351,12 @@ namespace lfs::io {
                 }
             };
             describe_streams(streams, manifest["streams"]);
+            const auto audio = timeline ? timeline->audio : nullptr;
+            const size_t shared_streams = streams.size();
+            if (audio) {
+                manifest["audio"] = {{"mime", audio->mime}, {"byteOffset", payload_size}, {"byteLength", audio->bytes.size()}};
+                payload_size += audio->bytes.size();
+            }
             if (segmented) {
                 manifest["segments"] = json::array();
                 std::vector<size_t> order(segments.size());
@@ -359,9 +388,15 @@ namespace lfs::io {
             out.write(text.data(), text.size());
             constexpr std::array<char, 64> padding{};
             out.write(padding.data(), payload_offset - sizeof(header) - text.size());
-            for (const auto& stream : streams)
-                out.write(reinterpret_cast<const char*>(stream.bytes.data()), stream.bytes.size());
+            for (size_t i = 0; i <= streams.size(); ++i) {
+                if (audio && i == shared_streams)
+                    out.write(reinterpret_cast<const char*>(audio->bytes.data()), audio->bytes.size());
+                if (i < streams.size())
+                    out.write(reinterpret_cast<const char*>(streams[i].bytes.data()), streams[i].bytes.size());
+            }
             out.close();
+            if (progress && !progress(100, "Writing Animated SOG"))
+                throw LoadCancelledError("Animated SOG export cancelled");
             return staged.commit();
         } catch (const LoadCancelledError& error) {
             return make_error(ErrorCode::CANCELLED, error.what(), output);

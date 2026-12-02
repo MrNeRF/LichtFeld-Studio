@@ -7,8 +7,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace lfs::io::sog {
+    std::vector<float> cluster_codebook(const float* values, size_t count);
+
     inline float inverse_log_transform(float value) {
         float sign = value >= 0 ? 1.0f : -1.0f;
         return sign * (std::exp(std::abs(value)) - 1.0f);

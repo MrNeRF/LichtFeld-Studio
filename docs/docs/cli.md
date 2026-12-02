@@ -96,7 +96,11 @@ LichtFeld-Studio convert animation.asog frames --sequence-fps 12
 
 Animated SOG quantizes appearance and motion. LichtFeld writes a single clip as
 version 1 and multiple clips as version 2. File imports read the segments into
-one playback model. Assets with embedded audio are rejected. The export accepts
+one playback model. Embedded audio is preserved byte for byte in `.licht`
+projects and Animated SOG exports. LichtFeld playback is currently silent.
+Clip boundaries must fall on the recorded frame clock. If a manifest provides
+its boundaries in both seconds and frames, the two representations must agree.
+The export accepts
 smoothstep fades and uses the Animated SOG opacity cutoff. It rejects independent
 linear motion around a zero rotation axis. Large SH palettes use the SOG
 clustering pipeline. Use a frame rate that includes both capture

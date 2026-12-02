@@ -134,6 +134,10 @@ namespace lfs::io::asog {
         const auto& manifest = file.manifest;
         const auto payload_size = file.header.payload_bytes;
         auto remaining = row_count(manifest);
+        // Even a single byte plane per row needs this much Deflate input.
+        // The divisor is deliberately above Deflate's worst-case ratio.
+        if ((remaining + 2047) / 2048 > payload_size)
+            throw std::runtime_error("ASOG row count exceeds the payload expansion bound");
         const auto& shared = manifest.at("streams");
         if (!shared.is_array())
             throw std::runtime_error("Invalid ASOG stream list");
@@ -180,6 +184,7 @@ namespace lfs::io::asog {
             read_uint("count") != rows || read_uint("channels") != channels ||
             rows > std::numeric_limits<uLong>::max() / channels / planes ||
             !length || length > std::numeric_limits<uLong>::max() ||
+            (static_cast<uint64_t>(rows) * channels * planes + 2047) / 2048 > length ||
             offset < payload_offset || !animated::fits(offset - payload_offset, length, payload_length))
             throw std::runtime_error("Invalid ASOG stream dimensions or payload range");
         return {rows, channels, static_cast<size_t>(planes), descriptor.at("delta").get<bool>(),

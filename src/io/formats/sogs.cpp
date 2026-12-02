@@ -1566,6 +1566,12 @@ namespace lfs::io {
 
     } // anonymous namespace
 
+    std::vector<float> sog::cluster_codebook(const float* values, size_t count) {
+        if (count == 0 || count > INT32_MAX)
+            throw std::runtime_error("SOG codebook input exceeds the supported size");
+        return cluster1d(values, static_cast<int>(count), 1, 10, true).centroids;
+    }
+
     Result<void> encode_sog(const SplatData& splat_data, const SogEncodeOptions& options_in, SogSink& archive) {
         if (splat_data.temporal_time_range.has_value())
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);

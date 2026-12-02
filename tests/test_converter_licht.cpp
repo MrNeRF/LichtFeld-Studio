@@ -416,6 +416,10 @@ namespace {
         timeline->opacity_cutoff = 0.05;
         timeline->clips = {{0, 3, 0, 3}, {1, 3, 2, 3, 1, 1, 0}};
         timeline->groups = {{1, 0}, {1, 1}};
+        const auto soundtrack = std::make_shared<TemporalPlaybackAudio>();
+        soundtrack->mime = "audio/wav";
+        soundtrack->bytes = {std::byte{'R'}, std::byte{'I'}, std::byte{'F'}, std::byte{'F'}};
+        timeline->audio = soundtrack;
         model->playback_timeline = timeline;
         const auto asset = temp_dir / "motion.asog";
         const auto encoded = save_asog(*model, asset, 2.0);
@@ -425,12 +429,45 @@ namespace {
         const auto container = asog::open(input);
         EXPECT_EQ(container.manifest.at("version"), 2);
         ASSERT_EQ(asog::stream_blocks(container).size(), 2u);
+        auto time_manifest = container.manifest;
+        time_manifest["timeline"].erase("totalFrames");
+        for (auto& clip : time_manifest["clips"]) {
+            for (const auto* key : {"activeFrameStart", "activeFrameEndExclusive", "coreFrameStart", "coreFrameEndExclusive"})
+                clip["global"].erase(key);
+        }
+        std::vector<std::byte> payload(container.header.payload_bytes);
+        container.read(input, 0, payload);
+        auto load_time_manifest = [&](const nlohmann::json& manifest) {
+            const auto json = manifest.dump();
+            auto header = container.header;
+            header.manifest_bytes = json.size();
+            header.payload_offset = (64 + json.size() + 63) & ~uint64_t{63};
+            const auto path = temp_dir / "time-fields.asog";
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            out.write(json.data(), json.size());
+            const std::string pad(header.payload_offset - 64 - json.size(), '\0');
+            out.write(pad.data(), pad.size());
+            out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+            out.close();
+            return Loader::create()->load(path);
+        };
+        const auto time_only = load_time_manifest(time_manifest);
+        ASSERT_TRUE(time_only);
+        const auto& time_only_splat = std::get<std::shared_ptr<SplatData>>(time_only->data);
+        EXPECT_EQ(time_only_splat->playback_timeline->clips[1].active_start, 1);
+        EXPECT_NEAR(time_only_splat->temporal_rows->at(1)[0], dynamic[0], 1.0 / 2048);
+        time_manifest["clips"][1]["global"]["activeFrameStart"] = 0;
+        EXPECT_FALSE(load_time_manifest(time_manifest));
         const auto project = temp_dir / "motion.licht";
         ASSERT_TRUE(create_splat_project(asset, project, false, true));
         const auto reopened = load_project_splats(project, false, {}, ProjectSplatMotion::Preserve);
         ASSERT_TRUE(reopened);
         const auto& splat = *reopened->splats;
         ASSERT_TRUE(splat.has_temporal_motion());
+        ASSERT_TRUE(splat.playback_timeline && splat.playback_timeline->audio);
+        EXPECT_EQ(splat.playback_timeline->audio->mime, soundtrack->mime);
+        EXPECT_EQ(splat.playback_timeline->audio->bytes, soundtrack->bytes);
         ASSERT_EQ(splat.size(), 2u);
         EXPECT_DOUBLE_EQ(splat.temporal_rows->at(0)[2], 1);
         const auto& decoded = splat.temporal_rows->at(1);
@@ -449,6 +486,8 @@ namespace {
         ASSERT_TRUE(loaded);
         const auto& trimmed_timeline = std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline;
         ASSERT_TRUE(trimmed_timeline);
+        ASSERT_TRUE(trimmed_timeline->audio);
+        EXPECT_EQ(trimmed_timeline->audio->bytes, soundtrack->bytes);
         ASSERT_EQ(trimmed_timeline->clips.size(), 1u);
         EXPECT_EQ(trimmed_timeline->frames, 3);
         EXPECT_EQ(trimmed_timeline->clips.front().active_start, 1);

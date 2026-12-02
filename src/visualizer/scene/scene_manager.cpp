@@ -4052,6 +4052,8 @@ namespace lfs::vis {
                 temporal |= node->model->has_temporal_motion();
                 if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && !node->model->playback_timeline)
                     return true;
+                if (format == core::ExportFormat::TRIGSBIN && node->model->playback_timeline->audio)
+                    return true;
             }
         }
         if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)

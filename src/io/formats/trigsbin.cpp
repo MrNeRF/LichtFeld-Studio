@@ -228,6 +228,8 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "TRiGS export requires an animated model with its motion rows", output);
         const auto& range = *model.temporal_time_range;
         const auto stored = model.playback_timeline;
+        if (stored && stored->audio)
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve the embedded soundtrack", output);
         if (!stored && !fps)
             return make_error(ErrorCode::INVALID_DATASET, "Specify --output-fps for a temporal model without a recorded frame rate", output);
         if (stored && fps && *fps != stored->fps)

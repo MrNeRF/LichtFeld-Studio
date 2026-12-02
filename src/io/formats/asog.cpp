@@ -59,19 +59,60 @@ namespace lfs::io::asog {
                 throw std::runtime_error("Invalid ASOG codebook");
             return result;
         }
+
+        int64_t frame_at(double seconds, double fps) {
+            const double frames = seconds * fps;
+            const double rounded = std::round(frames);
+            if (!std::isfinite(frames) || rounded < 0 || rounded > INT32_MAX ||
+                std::abs(frames - rounded) > 1e-5)
+                throw std::runtime_error("ASOG time does not align with the playback frame clock");
+            return static_cast<int64_t>(rounded);
+        }
+
+        int64_t clip_boundary(const json& clip, const char* seconds, const char* frames, double fps) {
+            const auto time = clip.find(seconds);
+            if (time == clip.end())
+                return animated::integer(clip.at(frames));
+            const auto index = frame_at(time->get<double>(), fps);
+            if (clip.contains(frames) && animated::integer(clip.at(frames)) != index)
+                throw std::runtime_error(std::string("Conflicting ASOG clip boundary: ") + seconds);
+            return index;
+        }
+
+        core::TemporalPlaybackClip read_clip(const json& clip, double fps, int64_t frames) {
+            const auto& global = clip.at("global");
+            const auto& local = clip.at("local");
+            const auto render = clip.find("render");
+            const auto fade = [&](const char* key) {
+                if (render == clip.end() || !render->contains(key))
+                    return int64_t{0};
+                return animated::integer(render->at(key));
+            };
+            const core::TemporalPlaybackClip result{
+                .active_start = clip_boundary(global, "activeTimeStart", "activeFrameStart", fps),
+                .active_end = clip_boundary(global, "activeTimeEnd", "activeFrameEndExclusive", fps),
+                .core_start = clip_boundary(global, "coreTimeStart", "coreFrameStart", fps),
+                .core_end = clip_boundary(global, "coreTimeEnd", "coreFrameEndExclusive", fps),
+                .local_origin = animated::integer(global.at("frameStart")) - animated::integer(local.at("frameStart")),
+                .fade_in = fade("fadeInFrames"),
+                .fade_out = fade("fadeOutFrames"),
+            };
+            if (!result.valid(frames))
+                throw std::runtime_error("Invalid ASOG clip interval");
+            return result;
+        }
     } // namespace
 
     std::shared_ptr<core::SplatData> load(std::istream& input, const LoadOptions& options) {
         const auto file = open(input);
         const auto& m = file.manifest;
-        if (m.contains("audio"))
-            throw std::runtime_error("ASOG assets with embedded audio are not supported");
-        const auto blocks = stream_blocks(file);
+        auto blocks = stream_blocks(file);
+        const bool segmented = m.at("version") == 2;
         const size_t rows = m.at("count").get<size_t>();
         auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
         const auto& clock = m.at("timeline");
         timeline->fps = clock.at("frameRate").get<double>();
-        timeline->frames = animated::integer(clock.at("totalFrames"));
+        timeline->frames = clip_boundary(clock, "durationSeconds", "totalFrames", timeline->fps);
         timeline->opacity_cutoff = 0.05;
         if (!std::isfinite(timeline->fps) || timeline->fps <= 0 || timeline->frames < 2)
             throw std::runtime_error("Invalid ASOG playback clock");
@@ -79,10 +120,30 @@ namespace lfs::io::asog {
         const auto& clips = m.at("clips");
         if (!clips.is_array() || clips.empty())
             throw std::runtime_error("Missing ASOG clips");
-        for (const auto& clip : clips) {
-            auto schedule = animated::clip_schedule(clip, timeline->frames);
-            schedule.smooth_fade = true;
-            timeline->clips.push_back(schedule);
+        for (const auto& clip : clips)
+            timeline->clips.push_back(read_clip(clip, timeline->fps, timeline->frames));
+        uint64_t shared_extent = file.header.payload_bytes;
+        if (segmented)
+            shared_extent = blocks.front().offset;
+        if (const auto descriptor = m.find("audio"); descriptor != m.end()) {
+            const auto& offset = descriptor->at("byteOffset");
+            const auto& length = descriptor->at("byteLength");
+            if (!offset.is_number_unsigned() || !length.is_number_unsigned() || length == 0 ||
+                length.get<uint64_t>() > core::TemporalPlaybackAudio::max_bytes ||
+                !animated::fits(offset.get<uint64_t>(), length.get<uint64_t>(), shared_extent))
+                throw std::runtime_error("Invalid ASOG audio extent");
+            shared_extent = offset.get<uint64_t>();
+            if (!segmented)
+                blocks.front().length = shared_extent;
+            auto audio = std::make_shared<core::TemporalPlaybackAudio>();
+            audio->mime = descriptor->at("mime").get<std::string>();
+            audio->bytes.resize(options.validate_only ? 1 : length.get<size_t>());
+            if (!audio->valid())
+                throw std::runtime_error("Invalid ASOG audio MIME type");
+            if (!options.validate_only) {
+                file.read(input, shared_extent, audio->bytes);
+                timeline->audio = std::move(audio);
+            }
         }
         const auto scale_table = codebook(m.at("scales"));
         const auto dc_table = codebook(m.at("sh0"));
@@ -108,7 +169,7 @@ namespace lfs::io::asog {
                 throw std::runtime_error("Invalid ASOG spherical harmonic palette");
             sh_table = codebook(*sh);
             const Fields shared(m.at("streams"));
-            palette_stream = Stream::parse(shared.at("shpalette"), sh_count, coefficients * 3, 0, file.header.payload_bytes);
+            palette_stream = Stream::parse(shared.at("shpalette"), sh_count, coefficients * 3, 0, shared_extent);
         }
 
         const auto cpu = core::Device::CPU;
@@ -132,16 +193,24 @@ namespace lfs::io::asog {
         }
         size_t start = 0;
         std::vector<bool> assigned_clips(timeline->clips.size());
-        for (const auto& block : blocks) {
+        for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+            const auto& block = blocks[block_index];
             const Fields fields(*block.descriptors);
             std::vector<bool> segment_clips(timeline->clips.size(), !block.clips);
             if (block.clips) {
+                int64_t first = timeline->frames, end = 0;
                 for (const auto& value : *block.clips) {
                     const auto clip = index(animated::integer(value), timeline->clips.size());
                     if (assigned_clips[clip])
                         throw std::runtime_error("ASOG clip appears in multiple segment assignments");
                     assigned_clips[clip] = segment_clips[clip] = true;
+                    first = std::min(first, timeline->clips[clip].active_start);
+                    end = std::max(end, timeline->clips[clip].active_end);
                 }
+                const auto& segment = m.at("segments").at(block_index);
+                if (frame_at(segment.at("timeStart").get<double>(), timeline->fps) != first ||
+                    frame_at(segment.at("timeEnd").get<double>(), timeline->fps) != end)
+                    throw std::runtime_error("ASOG segment times do not match its clips");
             }
             const auto read = [&](const char* name, size_t width, auto consume) {
                 const auto stream = Stream::parse(fields.at(name), block.rows, width, block.offset, block.length);
@@ -238,6 +307,8 @@ namespace lfs::io::asog {
             }
             start += block.rows;
         }
+        if (segmented && !std::ranges::all_of(assigned_clips, [](bool assigned) { return assigned; }))
+            throw std::runtime_error("ASOG clip has no segment assignment");
         if (options.validate_only)
             return {};
         if (!timeline->valid(rows, 0, last))

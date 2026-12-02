@@ -63,6 +63,10 @@ namespace lfs::io::project {
                         commit.extra_reader_capabilities.set(TEMPORAL_AXIAL_QUARTIC_V1);
                         commit.extra_writer_capabilities.set(TEMPORAL_AXIAL_QUARTIC_V1);
                     }
+                    if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_embedded_audio(); })) {
+                        commit.extra_reader_capabilities.set(TEMPORAL_EMBEDDED_AUDIO_V1);
+                        commit.extra_writer_capabilities.set(TEMPORAL_EMBEDDED_AUDIO_V1);
+                    }
                 }
             }
         }

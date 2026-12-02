@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace lfs::core {
@@ -42,15 +44,28 @@ namespace lfs::core {
         int clip = -1; // Global static background.
     };
 
+    struct TemporalPlaybackAudio {
+        static constexpr size_t max_bytes = 60 * 1024 * 1024;
+        std::string mime;
+        std::vector<std::byte> bytes;
+
+        [[nodiscard]] bool valid() const noexcept {
+            return mime.starts_with("audio/") && mime.size() > 6 && mime.size() <= 255 &&
+                   std::ranges::all_of(mime, [](unsigned char ch) { return ch > 32 && ch < 127; }) &&
+                   !bytes.empty() && bytes.size() <= max_bytes;
+        }
+    };
+
     struct TemporalPlaybackTimeline {
         double fps{};
         int64_t frames{};
         double opacity_cutoff{};
         std::vector<TemporalPlaybackClip> clips;
         std::vector<TemporalPlaybackGroup> groups;
+        std::shared_ptr<const TemporalPlaybackAudio> audio;
 
         [[nodiscard]] bool requires_clip_playback() const noexcept {
-            return opacity_cutoff != 0 ||
+            return audio || opacity_cutoff != 0 ||
                    std::ranges::any_of(clips, [&](const auto& clip) {
                        return clip.active_start != 0 || clip.active_end != frames ||
                               clip.fade_in != 0 || clip.fade_out != 0;
@@ -61,7 +76,8 @@ namespace lfs::core {
             if (!std::isfinite(fps) || fps <= 0 || frames < 2 || frames > INT32_MAX ||
                 !std::isfinite(opacity_cutoff) || opacity_cutoff < 0 || opacity_cutoff >= 1 ||
                 first != 0 || !std::isfinite(last) || std::abs(last * fps - (frames - 1)) > 1e-5 ||
-                clips.empty() || !std::ranges::all_of(clips, [&](const auto& clip) { return clip.valid(frames); }))
+                (audio && !audio->valid()) || clips.empty() ||
+                !std::ranges::all_of(clips, [&](const auto& clip) { return clip.valid(frames); }))
                 return false;
             for (const auto& group : groups) {
                 if (!group.rows || group.rows > rows || group.clip < -1 ||

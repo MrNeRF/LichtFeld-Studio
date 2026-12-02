@@ -92,6 +92,11 @@ rows, the angular residual slots store the three angular control points and
 the five scalar axial coefficients occupy row offsets 9, 10, 11, 15 and 16.
 This keeps independently quantized Animated SOG motion playable without
 reconstructing a quadratic linear velocity curve.
+Envelope version 4 additionally requires `TEMPORAL_EMBEDDED_AUDIO_V1` (bit 18).
+After the timeline groups it stores the MIME string length as a little-endian
+64-bit value, the MIME string bytes, and the original soundtrack up to the
+end of the envelope. The MIME identifier has at most 255 bytes and starts with
+`audio/`. The soundtrack is limited to 60 MiB.
 The project loader hydrates the canonical model and motion together for playback.
 Readers that only accept static splats reject this payload.
 The project contains the model for playback and has no resumable checkpoint.
