@@ -128,44 +128,51 @@ namespace {
      * @brief Compute mean distance to 3 nearest neighbors for each point
      */
     lfs::core::Tensor compute_mean_neighbor_distances(const lfs::core::Tensor& points) {
-        auto cpu_points = points.cpu();
-        const int num_points = cpu_points.size(0);
-
-        if (cpu_points.ndim() != 2 || cpu_points.size(1) != 3) {
-            LOG_ERROR("Input points must have shape [N, 3], got {}", cpu_points.shape().str());
+        if (!points.is_valid() || points.ndim() != 2 || points.size(1) != 3) {
+            LOG_ERROR("Input points must have shape [N, 3], got {}", points.shape().str());
             return lfs::core::Tensor();
         }
-
-        if (cpu_points.dtype() != lfs::core::DataType::Float32) {
+        if (points.dtype() != lfs::core::DataType::Float32) {
             LOG_ERROR("Input points must be float32");
             return lfs::core::Tensor();
         }
 
+        const size_t num_points = static_cast<size_t>(points.size(0));
         if (num_points <= 1) {
-            return lfs::core::Tensor::full({static_cast<size_t>(num_points)}, 0.01f, points.device());
+            return lfs::core::Tensor::full({num_points}, 0.01f, points.device());
         }
 
-        const float* data = cpu_points.ptr<float>();
+        if (points.device() == lfs::core::Device::CUDA && num_points >= 4) {
+            const auto contig = points.is_contiguous() ? points : points.contiguous();
+            auto result = lfs::core::Tensor::empty({num_points}, lfs::core::Device::CUDA,
+                                                   lfs::core::DataType::Float32);
+            lfs::core::cuda::mean_knn_distances(contig, result);
+            return result;
+        }
 
-        PointCloudAdaptor cloud(data, num_points);
+        const auto cpu_points =
+            (points.device() == lfs::core::Device::CPU ? points : points.cpu()).contiguous();
+        const float* const data = cpu_points.ptr<float>();
+
+        PointCloudAdaptor cloud(data, static_cast<int>(num_points));
         KDTree index(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
 
-        auto result = lfs::core::Tensor::zeros({static_cast<size_t>(num_points)}, lfs::core::Device::CPU);
-        float* result_data = result.ptr<float>();
+        auto result = lfs::core::Tensor::empty({num_points}, lfs::core::Device::CPU);
+        float* const result_data = result.ptr<float>();
 
 #pragma omp parallel for if (num_points > 1000)
-        for (int i = 0; i < num_points; i++) {
+        for (int i = 0; i < static_cast<int>(num_points); i++) {
             const float query_pt[3] = {
-                data[i * 3 + 0],
-                data[i * 3 + 1],
-                data[i * 3 + 2]};
+                data[static_cast<size_t>(i) * 3 + 0],
+                data[static_cast<size_t>(i) * 3 + 1],
+                data[static_cast<size_t>(i) * 3 + 2]};
 
-            const size_t num_results = std::min(4, num_points);
-            std::vector<size_t> ret_indices(num_results);
-            std::vector<float> out_dists_sqr(num_results);
+            const size_t num_results = std::min<size_t>(4, num_points);
+            size_t ret_indices[4];
+            float out_dists_sqr[4];
 
             nanoflann::KNNResultSet<float> resultSet(num_results);
-            resultSet.init(&ret_indices[0], &out_dists_sqr[0]);
+            resultSet.init(ret_indices, out_dists_sqr);
             index.findNeighbors(resultSet, &query_pt[0], nanoflann::SearchParameters(10));
 
             float sum_dist = 0.0f;
@@ -181,7 +188,7 @@ namespace {
             result_data[i] = (valid_neighbors > 0) ? (sum_dist / valid_neighbors) : 0.01f;
         }
 
-        return result.to(points.device());
+        return points.device() == lfs::core::Device::CPU ? result : result.to(points.device());
     }
 
     // Allocate a 1D swizzled-layout shN tensor sized for `n` primitives with `capacity`
@@ -2883,24 +2890,33 @@ namespace lfs::core {
                 }
 
                 LOG_DEBUG("  Converting pcd.means to CUDA...");
-                positions = pcd.means.cuda();
+                positions = (pcd.means.device() == Device::CUDA && pcd.means.dtype() == DataType::Float32)
+                                ? pcd.means
+                                : (pcd.means.dtype() == DataType::Float32
+                                       ? pcd.means.cuda()
+                                       : pcd.means.to(DataType::Float32).cuda());
                 LOG_DEBUG("  positions after .cuda(): is_valid={}, device={}, ptr={}, shape={}, numel={}",
                           positions.is_valid(),
                           positions.device() == Device::CUDA ? "CUDA" : "CPU",
                           static_cast<void*>(positions.ptr<float>()),
                           positions.shape().str(), positions.numel());
 
-                // Normalize colors from uint8 [0,255] to float32 [0,1]. When
-                // the caller already provided floats (e.g. in-memory plugins
-                // pushing scenes via PyScene::add_point_cloud), assume the
-                // values are already in [0,1] and skip the /255 step — that
-                // unconditional divide would otherwise crush them to near-zero.
+                // Normalize colors from uint8 [0,255] to float32 [0,1] on GPU so CPU
+                // uint8 point clouds upload 4x fewer bytes with no host float32 temporary.
                 LOG_DEBUG("  Converting pcd.colors (dtype={}) to float32...",
                           pcd.colors.dtype() == DataType::UInt8 ? "UInt8" : "Float32");
                 if (pcd.colors.dtype() == DataType::UInt8) {
-                    colors = pcd.colors.to(DataType::Float32).div(255.0f).cuda();
+                    Tensor colors_u8 =
+                        pcd.colors.device() == Device::CUDA ? pcd.colors : pcd.colors.cuda();
+                    colors = colors_u8.to(DataType::Float32);
+                    colors.div_(255.0f);
+                } else if (pcd.colors.device() == Device::CUDA &&
+                           pcd.colors.dtype() == DataType::Float32) {
+                    colors = pcd.colors;
                 } else {
-                    colors = pcd.colors.to(DataType::Float32).cuda();
+                    colors = pcd.colors.dtype() == DataType::Float32
+                                 ? pcd.colors.cuda()
+                                 : pcd.colors.to(DataType::Float32).cuda();
                 }
                 LOG_DEBUG("  colors after conversion: is_valid={}, device={}, shape={}, numel={}",
                           colors.is_valid(),
@@ -2908,8 +2924,17 @@ namespace lfs::core {
                           colors.shape().str(), colors.numel());
             }
 
-            auto scene_center_device = scene_center.to(positions.device());
-            const Tensor dists = positions.sub(scene_center_device).norm(2.0f, {1}, false);
+            auto scene_center_device = scene_center.device() == positions.device()
+                                           ? scene_center
+                                           : scene_center.to(positions.device());
+            const size_t n_pos_for_scale = static_cast<size_t>(positions.size(0));
+            constexpr size_t kMaxScaleSortPoints = 1'000'000;
+            constexpr size_t kScaleSampleTarget = 262'144;
+            const Tensor scale_positions =
+                n_pos_for_scale > kMaxScaleSortPoints
+                    ? positions.slice(0, 0, n_pos_for_scale, n_pos_for_scale / kScaleSampleTarget).contiguous()
+                    : positions;
+            const Tensor dists = scale_positions.sub(scene_center_device).norm(2.0f, {1}, false);
 
             // Get median distance for scene scale
             auto sorted_dists = dists.sort(0, false);
@@ -3036,12 +3061,12 @@ namespace lfs::core {
                     shN_.zero_();
                 }
             } else {
-                // No capacity specified - use pool
-                Tensor means_temp;
-                if (params.optimization.random) {
-                    means_temp = positions.mul(scene_scale).cuda();
-                } else {
-                    means_temp = positions.cuda();
+                // No capacity specified - allocate directly on GPU without CPU roundtrips.
+                Tensor means_temp = params.optimization.random
+                                        ? positions.mul(scene_scale)
+                                        : (positions.device() == Device::CUDA ? positions.clone() : positions.cuda());
+                if (!means_temp.is_contiguous()) {
+                    means_temp = means_temp.contiguous();
                 }
 
                 Tensor scaling_temp;
@@ -3057,47 +3082,30 @@ namespace lfs::core {
                                        .log()
                                        .unsqueeze(-1)
                                        .expand(std::span<const int>(scale_expand_shape))
-                                       .cuda();
+                                       .contiguous();
                 }
 
-                auto ones_col = Tensor::ones({num_points, 1}, Device::CUDA);
-                auto zeros_cols = Tensor::zeros({num_points, 3}, Device::CUDA);
-                auto rotation_temp = ones_col.cat(zeros_cols, 1);
+                auto rotation_temp = Tensor::zeros({num_points, 4}, Device::CUDA);
+                rotation_temp.slice(1, 0, 1).fill_(1.0f);
 
-                auto opacity_temp = Tensor::full({num_points, 1}, params.optimization.init_opacity, Device::CUDA).logit();
+                const float init_opacity = std::clamp(params.optimization.init_opacity, 1e-7f, 1.0f - 1e-7f);
+                auto opacity_temp = Tensor::full({num_points, 1},
+                                                 std::log(init_opacity / (1.0f - init_opacity)),
+                                                 Device::CUDA);
 
-                auto colors_device = colors.cuda();
-                auto fused_color = rgb_to_sh(colors_device);
+                Tensor colors_device = colors.device() == Device::CUDA ? colors : colors.cuda();
+                auto sh0_temp = rgb_to_sh(colors_device).unsqueeze(1).contiguous();
+                Tensor shN_temp = feature_shape > 1
+                                      ? Tensor::zeros({num_points, static_cast<size_t>(feature_shape - 1), 3},
+                                                      Device::CUDA)
+                                      : Tensor::zeros({num_points, 0, 3}, Device::CUDA);
 
-                auto shs = Tensor::zeros({fused_color.size(0), static_cast<size_t>(feature_shape), 3}, Device::CUDA);
-                auto shs_cpu_tmp = shs.cpu();
-                auto fused_cpu_tmp = fused_color.cpu();
-
-                auto shs_acc = shs_cpu_tmp.accessor<float, 3>();
-                auto fused_acc = fused_cpu_tmp.accessor<float, 2>();
-
-                for (size_t i = 0; i < fused_color.size(0); ++i) {
-                    for (size_t c = 0; c < 3; ++c) {
-                        shs_acc(i, 0, c) = fused_acc(i, c);
-                    }
-                }
-
-                shs = shs_cpu_tmp.cuda();
-                auto sh0_temp = shs.slice(1, 0, 1).contiguous();
-                Tensor shN_temp;
-                if (feature_shape > 1) {
-                    shN_temp = shs.slice(1, 1, feature_shape).contiguous();
-                } else {
-                    // sh-degree 0: create empty shN tensor [N, 0, 3]
-                    shN_temp = Tensor::zeros({shs.size(0), 0, 3}, Device::CUDA);
-                }
-
-                means_ = means_temp;
-                scaling_ = scaling_temp;
-                rotation_ = rotation_temp;
-                opacity_ = opacity_temp;
-                sh0_ = sh0_temp;
-                shN_ = shN_temp;
+                means_ = std::move(means_temp);
+                scaling_ = std::move(scaling_temp);
+                rotation_ = std::move(rotation_temp);
+                opacity_ = std::move(opacity_temp);
+                sh0_ = std::move(sh0_temp);
+                shN_ = std::move(shN_temp);
             }
 
             LOG_INFO("Scene scale: {}", scene_scale);

@@ -4777,8 +4777,11 @@ namespace lfs::vis {
                     .include_scene_context = false,
                 };
                 auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
-                node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+                const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+                auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
+                cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+                node->point_cloud = std::move(cropped_pc);
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
                 scene_.markPayloadDiverged(node->id);
 
@@ -4955,8 +4958,11 @@ namespace lfs::vis {
                     .include_scene_context = false,
                 };
                 auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
-                node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+                const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+                auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
+                cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+                node->point_cloud = std::move(cropped_pc);
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
                 scene_.markPayloadDiverged(node->id);
                 LOG_INFO("Ellipsoid cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
@@ -5115,8 +5121,11 @@ namespace lfs::vis {
         if (filtered_count == 0 || filtered_count == num_points)
             return;
 
-        node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+        const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+        auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
             means.index_select(0, indices), node->point_cloud->colors.index_select(0, indices));
+        cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+        node->point_cloud = std::move(cropped_pc);
         node->gaussian_count.store(filtered_count, std::memory_order_release);
         scene_.markPayloadDiverged(node->id);
         LOG_INFO("Polygon cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);

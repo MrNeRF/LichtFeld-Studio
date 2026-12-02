@@ -98,27 +98,32 @@ namespace lfs::io {
             const size_t N = static_cast<size_t>(pc.size());
             assert(N > 0);
 
-            Tensor means = pc.means.to(Device::CUDA);
+            Tensor means = pc.means.device() == Device::CUDA ? pc.means : pc.means.to(Device::CUDA);
             assert(means.shape()[0] == N && means.shape()[1] == 3);
 
-            Tensor sh0 = (pc.colors.is_valid() && pc.colors.numel() > 0)
-                             ? (((pc.colors.dtype() == DataType::UInt8
-                                      ? pc.colors.to(DataType::Float32) / 255.0f
-                                      : pc.colors) -
-                                 0.5f) /
-                                ply_constants::SH_C0)
-                                   .reshape({static_cast<int>(N), 1, 3})
-                                   .to(Device::CUDA)
-                             : Tensor::zeros({N, 1, 3}, Device::CUDA);
+            Tensor sh0;
+            if (pc.colors.is_valid() && pc.colors.numel() > 0) {
+                Tensor col_gpu =
+                    pc.colors.device() == Device::CUDA ? pc.colors : pc.colors.to(Device::CUDA);
+                if (col_gpu.dtype() == DataType::UInt8) {
+                    col_gpu = col_gpu.to(DataType::Float32);
+                    col_gpu.div_(255.0f);
+                } else if (col_gpu.dtype() != DataType::Float32) {
+                    col_gpu = col_gpu.to(DataType::Float32);
+                } else if (pc.colors.device() == Device::CUDA) {
+                    col_gpu = col_gpu.clone();
+                }
+                col_gpu.sub_(0.5f).div_(ply_constants::SH_C0);
+                sh0 = col_gpu.reshape({static_cast<int>(N), 1, 3});
+            } else {
+                sh0 = Tensor::zeros({N, 1, 3}, Device::CUDA);
+            }
 
             Tensor shN = Tensor::zeros({N, 0, 3}, Device::CUDA);
             Tensor scaling = Tensor::full({N, 3}, ply_constants::DEFAULT_LOG_SCALE, Device::CUDA);
 
-            auto rot_cpu = Tensor::zeros({N, 4}, Device::CPU);
-            float* const rot_ptr = rot_cpu.ptr<float>();
-            for (size_t i = 0; i < N; ++i)
-                rot_ptr[i * 4] = 1.0f;
-            Tensor rotation = rot_cpu.to(Device::CUDA);
+            Tensor rotation = Tensor::zeros({N, 4}, Device::CUDA);
+            rotation.slice(1, 0, 1).fill_(1.0f);
 
             Tensor opacity = Tensor::zeros({N, 1}, Device::CUDA);
 

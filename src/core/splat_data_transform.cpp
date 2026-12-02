@@ -32,33 +32,45 @@ namespace lfs::core {
 
     namespace {
 
-        // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions. Host positions use selection
-        // instead of a full sort: the same order statistics without the seconds a sort of millions of points takes.
+        // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions.
+        // Clouds up to 512K points use exact order statistics; larger clouds use a uniform
+        // 262K-point stride sample so bounds computation stays ~1-2 ms even at 50M points.
         void percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding) {
             LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32);
+            constexpr int64_t kExactPercentileLimit = 524288;
+            constexpr int64_t kTargetPercentileSamples = 262144;
             const int64_t n = means.size(0);
-            const int64_t lo = n / 100;
-            const int64_t hi = n - 1 - lo;
+            const int64_t step = (n > kExactPercentileLimit) ? (n / kTargetPercentileSamples) : 1;
+
             if (means.device() == Device::CUDA) {
+                const Tensor sampled =
+                    step > 1 ? means.slice(0, 0, static_cast<size_t>(n), static_cast<size_t>(step)).contiguous()
+                             : means;
+                const int64_t sn = sampled.size(0);
+                const int64_t lo = sn / 100;
+                const int64_t hi = sn - 1 - lo;
                 for (int i = 0; i < 3; ++i) {
-                    const auto sorted = means.slice(1, i, i + 1).squeeze(1).sort(0, false).first;
+                    const auto sorted = sampled.slice(1, i, i + 1).squeeze(1).sort(0, false).first;
                     min_bounds[i] = sorted[lo].item() - padding;
                     max_bounds[i] = sorted[hi].item() + padding;
                 }
                 return;
             }
-            const auto host = means.contiguous();
+            const auto host = means.is_contiguous() ? means : means.contiguous();
             const float* const data = host.ptr<float>();
+            const int64_t sn = (n + step - 1) / step;
+            const int64_t lo = sn / 100;
+            const int64_t hi = sn - 1 - lo;
             // NaN orders last so the comparison stays a strict weak ordering.
             const auto less = [](const float a, const float b) { return a < b || (!std::isnan(a) && std::isnan(b)); };
             std::array<std::vector<float>, 3> columns;
             for (auto& column : columns)
-                column.resize(static_cast<size_t>(n));
-#pragma omp parallel for num_threads(3) if (n > 100000)
+                column.resize(static_cast<size_t>(sn));
+#pragma omp parallel for num_threads(3) if (sn > 50000)
             for (int axis = 0; axis < 3; ++axis) {
                 auto& column = columns[static_cast<size_t>(axis)];
-                for (int64_t row = 0; row < n; ++row)
-                    column[static_cast<size_t>(row)] = data[row * 3 + axis];
+                for (int64_t s = 0; s < sn; ++s)
+                    column[static_cast<size_t>(s)] = data[static_cast<size_t>(s * step) * 3 + axis];
                 const auto lower = column.begin() + lo;
                 const auto upper = column.begin() + hi;
                 std::nth_element(column.begin(), lower, column.end(), less);
@@ -1094,14 +1106,71 @@ namespace lfs::core {
 
         if (use_percentile && n > 100) {
             percentile_bounds(means, min_bounds, max_bounds, padding);
-        } else {
-            for (int i = 0; i < 3; ++i) {
-                const auto col = means.slice(1, i, i + 1).squeeze(1);
-                min_bounds[i] = col.min().item() - padding;
-                max_bounds[i] = col.max().item() + padding;
+            return true;
+        }
+
+        if (means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32) {
+            if (means.device() == Device::CUDA && means.is_contiguous()) {
+                const auto stream = means.stream();
+                means.sync_to_stream(stream);
+                auto scratch = Tensor::empty({6}, Device::CUDA, DataType::UInt32);
+                scratch.set_stream(stream);
+                float lo[3], hi[3];
+                const bool found = cuda::splat_position_bounds(
+                    means.ptr<float>(), nullptr, static_cast<std::size_t>(n),
+                    scratch.ptr<uint32_t>(), lo, hi, stream);
+                scratch.record_stream(stream);
+                if (!found)
+                    return false;
+                for (int i = 0; i < 3; ++i) {
+                    min_bounds[i] = lo[i] - padding;
+                    max_bounds[i] = hi[i] + padding;
+                }
+                return true;
+            }
+            if (means.device() == Device::CPU) {
+                const Tensor contig = means.is_contiguous() ? means : means.contiguous();
+                const float* const data = contig.ptr<float>();
+                float lo_x = std::numeric_limits<float>::max();
+                float lo_y = std::numeric_limits<float>::max();
+                float lo_z = std::numeric_limits<float>::max();
+                float hi_x = std::numeric_limits<float>::lowest();
+                float hi_y = std::numeric_limits<float>::lowest();
+                float hi_z = std::numeric_limits<float>::lowest();
+#pragma omp parallel for schedule(static) \
+    reduction(min : lo_x, lo_y, lo_z) reduction(max : hi_x, hi_y, hi_z) if (n >= 65536)
+                for (int64_t i = 0; i < n; ++i) {
+                    const float x = data[static_cast<size_t>(i) * 3 + 0];
+                    const float y = data[static_cast<size_t>(i) * 3 + 1];
+                    const float z = data[static_cast<size_t>(i) * 3 + 2];
+                    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                        if (x < lo_x)
+                            lo_x = x;
+                        if (y < lo_y)
+                            lo_y = y;
+                        if (z < lo_z)
+                            lo_z = z;
+                        if (x > hi_x)
+                            hi_x = x;
+                        if (y > hi_y)
+                            hi_y = y;
+                        if (z > hi_z)
+                            hi_z = z;
+                    }
+                }
+                if (lo_x > hi_x)
+                    return false;
+                min_bounds = {lo_x - padding, lo_y - padding, lo_z - padding};
+                max_bounds = {hi_x + padding, hi_y + padding, hi_z + padding};
+                return true;
             }
         }
 
+        for (int i = 0; i < 3; ++i) {
+            const auto col = means.slice(1, i, i + 1).squeeze(1);
+            min_bounds[i] = col.min().item() - padding;
+            max_bounds[i] = col.max().item() + padding;
+        }
         return true;
     }
 

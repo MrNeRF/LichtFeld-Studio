@@ -402,14 +402,20 @@ namespace lfs::vis {
         assert(tensor.shape().rank() == 2 && tensor.shape()[1] == 3);
         const size_t count = tensor.shape()[0];
         if (count >= 100) {
-            const auto host = tensor.contiguous().cpu();
-            const float* data = host.ptr<float>();
             const size_t step = std::max<size_t>(1, count / 16384);
+            const auto sampled_host =
+                tensor.device() == core::Device::CUDA
+                    ? tensor.slice(0, 0, count, step).contiguous().cpu()
+                    : (tensor.is_contiguous() ? tensor : tensor.contiguous());
+            const float* data = sampled_host.ptr<float>();
+            const size_t data_stride = tensor.device() == core::Device::CUDA ? 1 : step;
+            const size_t sample_count =
+                tensor.device() == core::Device::CUDA ? sampled_host.shape()[0] : count;
             std::array<std::vector<float>, 3> axes;
             const size_t reserve_n = (count + step - 1) / step;
             for (auto& axis : axes)
                 axis.reserve(reserve_n);
-            for (size_t idx = 0; idx < count; idx += step) {
+            for (size_t idx = 0; idx < sample_count; idx += data_stride) {
                 const float x = data[idx * 3 + 0];
                 const float y = data[idx * 3 + 1];
                 const float z = data[idx * 3 + 2];
@@ -565,6 +571,34 @@ namespace lfs::vis {
         core::Tensor depth_source_;
         core::Tensor depth_colors_source_;
         core::Tensor depth_normals_source_;
+        // Cached CUDA mirrors for CPU-backed dense snapshots so wavefront ticks avoid re-uploading.
+        core::Tensor depth_source_gpu_cache_;
+        const void* depth_source_gpu_key_ = nullptr;
+        size_t depth_source_gpu_count_ = 0;
+        core::Tensor depth_colors_gpu_cache_;
+        const void* depth_colors_gpu_key_ = nullptr;
+        size_t depth_colors_gpu_count_ = 0;
+        core::Tensor depth_normals_gpu_cache_;
+        const void* depth_normals_gpu_key_ = nullptr;
+        size_t depth_normals_gpu_count_ = 0;
+
+        const core::Tensor& cachedGpuTensor(const core::Tensor& src,
+                                            core::Tensor& cache,
+                                            const void*& cached_key,
+                                            size_t& cached_count) {
+            if (!src.is_valid() || src.device() == core::Device::CUDA) {
+                return src;
+            }
+            const void* const key = src.data_ptr();
+            const size_t count = src.numel();
+            if (!cache.is_valid() || cached_key != key || cached_count != count) {
+                cache = src.to(core::Device::CUDA);
+                cached_key = key;
+                cached_count = count;
+            }
+            return cache;
+        }
+
         core::Tensor point_source_;
         core::Tensor point_colors_source_;
         core::Tensor sparse_filtered_colors_source_;
@@ -674,17 +708,14 @@ namespace lfs::vis {
                 depth_source_.shape()[0] > 0 && depth_colors_source_.is_valid() &&
                 depth_colors_source_.shape()[0] == depth_source_.shape()[0]) {
                 const size_t n = depth_source_.shape()[0];
-                const auto src_pts_gpu = depth_source_.device() == core::Device::CUDA
-                                             ? depth_source_
-                                             : depth_source_.to(core::Device::CUDA);
-                const auto src_cols_gpu = depth_colors_source_.device() == core::Device::CUDA
-                                              ? depth_colors_source_
-                                              : depth_colors_source_.to(core::Device::CUDA);
-                const auto src_nrms_gpu =
+                const auto& src_pts_gpu = cachedGpuTensor(
+                    depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
+                const auto& src_cols_gpu = cachedGpuTensor(
+                    depth_colors_source_, depth_colors_gpu_cache_, depth_colors_gpu_key_, depth_colors_gpu_count_);
+                const core::Tensor src_nrms_gpu =
                     depth_normals_source_.is_valid() && depth_normals_source_.shape()[0] == n
-                        ? (depth_normals_source_.device() == core::Device::CUDA
-                               ? depth_normals_source_
-                               : depth_normals_source_.to(core::Device::CUDA))
+                        ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
+                                          depth_normals_gpu_key_, depth_normals_gpu_count_)
                         : core::Tensor{};
 
                 if (cutaway_mode_ == SlamCutawayMode::Off) {
@@ -948,17 +979,14 @@ namespace lfs::vis {
                     (now_s - last_wave_tick_sec_) >= min_interval) {
                     const size_t begin = std::min(wave_active_begin_, n);
                     if (begin < n) {
-                        const auto src_pts_gpu = depth_source_.device() == core::Device::CUDA
-                                                     ? depth_source_
-                                                     : depth_source_.to(core::Device::CUDA);
-                        const auto src_cols_gpu = depth_colors_source_.device() == core::Device::CUDA
-                                                      ? depth_colors_source_
-                                                      : depth_colors_source_.to(core::Device::CUDA);
-                        const auto src_nrms_gpu =
+                        const auto& src_pts_gpu = cachedGpuTensor(
+                            depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
+                        const auto& src_cols_gpu = cachedGpuTensor(
+                            depth_colors_source_, depth_colors_gpu_cache_, depth_colors_gpu_key_, depth_colors_gpu_count_);
+                        const core::Tensor src_nrms_gpu =
                             depth_normals_source_.is_valid() && depth_normals_source_.shape()[0] == n
-                                ? (depth_normals_source_.device() == core::Device::CUDA
-                                       ? depth_normals_source_
-                                       : depth_normals_source_.to(core::Device::CUDA))
+                                ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
+                                                  depth_normals_gpu_key_, depth_normals_gpu_count_)
                                 : core::Tensor{};
                         runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n, elapsedSec());
                         if (depth_node->point_cloud->render_cache_revision)

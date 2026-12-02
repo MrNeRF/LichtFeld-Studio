@@ -1919,7 +1919,9 @@ namespace lfs::io::opf {
         Tensor means = Tensor::from_vector(positions, {valid_count, size_t{3}}, Device::CPU);
         Tensor colors_tensor = Tensor::empty({valid_count, size_t{3}}, Device::CPU, DataType::UInt8);
         std::memcpy(colors_tensor.data_ptr(), colors.data(), colors.size());
-        return PointCloud(std::move(means), std::move(colors_tensor));
+        PointCloud cloud(std::move(means), std::move(colors_tensor));
+        cloud.render_cache_revision = 1;
+        return cloud;
     }
 
     std::vector<std::pair<std::filesystem::path, std::string>>

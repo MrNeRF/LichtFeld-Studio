@@ -29,9 +29,9 @@ namespace lfs::core {
         Tensor rotation; // [N, 4] float32
 
         // Optional immutable-streaming generation used by the visualizer's
-        // merged point-cloud render cache. Zero keeps the historical mutable
-        // behavior; publishers must change the value whenever they replace
-        // the tensors while opting in.
+        // merged point-cloud render cache and scene bounds cache. Zero keeps
+        // the mutable behavior (always refreshed); file loaders and publishers
+        // set non-zero revisions to enable caching.
         uint64_t render_cache_revision = 0;
 
         // Metadata
@@ -67,6 +67,7 @@ namespace lfs::core {
             pc.opacity = opacity.is_valid() ? opacity.to(device) : opacity;
             pc.scaling = scaling.is_valid() ? scaling.to(device) : scaling;
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
+            pc.render_cache_revision = render_cache_revision;
             pc.attribute_names = attribute_names;
             return pc;
         }
