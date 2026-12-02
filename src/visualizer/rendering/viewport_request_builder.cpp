@@ -349,6 +349,28 @@ namespace lfs::vis {
             filters.push_back(std::move(filter));
         }
 
+        // The crop tool previews its pending bounds with the inverse of the edited volume, read from the scene
+        // state so Invert and undo show at once. Only the gizmo owner's volumes count: the selected one, else its
+        // only enabled one. An ambiguous owner is not inverted, so another owner's inverse is never borrowed.
+        template <typename Volume>
+        bool editedCropInverse(const std::vector<Volume>& volumes, const core::NodeId selected, const int parent,
+                               const core::Scene* point_cloud_scene = nullptr) {
+            const Volume* candidate = nullptr;
+            int enabled = 0;
+            for (const auto& volume : volumes) {
+                if (!volume.data || volume.parent_node_index != parent ||
+                    (point_cloud_scene && !isPointCloudCropFilter(volume, point_cloud_scene)))
+                    continue;
+                if (selected != core::NULL_NODE && volume.node_id == selected)
+                    return volume.data->inverse;
+                if (volume.data->enabled) {
+                    candidate = &volume;
+                    ++enabled;
+                }
+            }
+            return enabled == 1 && candidate->data->inverse;
+        }
+
         // The bound training ROI bounds training only; it never crops the model in the viewport.
         bool isTrainingRoiVolume(const FrameContext& ctx, const core::NodeId id) {
             if (!ctx.scene_manager)
@@ -383,7 +405,10 @@ namespace lfs::vis {
                                             {.min = ctx.gizmo.cropbox_min,
                                              .max = ctx.gizmo.cropbox_max,
                                              .transform = glm::inverse(ctx.gizmo.cropbox_transform)},
-                                        .inverse = false,
+                                        .inverse = editedCropInverse(
+                                            ctx.scene_state.cropboxes,
+                                            ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE,
+                                            ctx.gizmo.cropbox_parent_node_index),
                                         .desaturate = ctx.settings.desaturate_cropping,
                                         .parent_node_index = ctx.gizmo.cropbox_parent_node_index});
             }
@@ -420,7 +445,10 @@ namespace lfs::vis {
                     .transform = glm::inverse(ctx.gizmo.cropbox_transform)};
                 filters.crop_ellipsoid.reset();
                 filters.crop_polygon.reset();
-                filters.crop_inverse = false;
+                filters.crop_inverse = editedCropInverse(
+                    ctx.scene_state.cropboxes,
+                    ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE,
+                    ctx.gizmo.cropbox_parent_node_index, scene);
                 filters.crop_desaturate = ctx.settings.desaturate_cropping;
                 return;
             }
@@ -432,7 +460,10 @@ namespace lfs::vis {
                     .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)};
                 filters.crop_box.reset();
                 filters.crop_polygon.reset();
-                filters.crop_inverse = false;
+                filters.crop_inverse = editedCropInverse(
+                    ctx.scene_state.ellipsoids,
+                    ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE,
+                    ctx.gizmo.ellipsoid_parent_node_index, scene);
                 filters.crop_desaturate = ctx.settings.desaturate_cropping;
                 return;
             }
@@ -524,7 +555,10 @@ namespace lfs::vis {
                                           .bounds =
                                               {.radii = ctx.gizmo.ellipsoid_radii,
                                                .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)},
-                                          .inverse = false,
+                                          .inverse = editedCropInverse(
+                                              ctx.scene_state.ellipsoids,
+                                              ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE,
+                                              ctx.gizmo.ellipsoid_parent_node_index),
                                           .desaturate = ctx.settings.desaturate_cropping,
                                           .parent_node_index = ctx.gizmo.ellipsoid_parent_node_index});
             }
