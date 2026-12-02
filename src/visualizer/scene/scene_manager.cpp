@@ -4048,21 +4048,23 @@ namespace lfs::vis {
                 if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
                     return unavailable();
                 const auto& timeline = node->model->playback_timeline;
-                if (format == core::ExportFormat::ASOG) {
-                    if (auto reason = io::asog_opacity_rejection(*node->model, options.opacity_tolerance.value_or(0.0)); !reason.empty())
-                        return reason;
-                }
                 if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
                     (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
                     return unavailable();
                 ++count;
                 temporal |= node->model->has_temporal_motion();
-                if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) {
-                    if ((!timeline && !options.fps) || (timeline && options.fps && *options.fps != timeline->fps))
-                        return unavailable();
-                    if (format == core::ExportFormat::TRIGSBIN && timeline &&
-                        (timeline->audio || timeline->requires_extended_clip_boundaries()))
-                        return unavailable();
+                if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && node->model->has_temporal_motion()) {
+                    if (const auto clock = io::temporal_export_clock(*node->model, options.fps); !clock)
+                        return clock.error().message;
+                    if (format == core::ExportFormat::ASOG) {
+                        if (auto reason = io::asog_clip_rejection(*node->model); !reason.empty())
+                            return reason;
+                        if (auto reason = io::asog_opacity_rejection(*node->model, options.opacity_tolerance.value_or(0.0)); !reason.empty())
+                            return reason;
+                    } else if (timeline) {
+                        if (auto reason = io::trigsbin_clip_rejection(*timeline); !reason.empty())
+                            return reason;
+                    }
                 }
             }
         }

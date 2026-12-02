@@ -26,6 +26,16 @@ namespace lfs::io {
         const core::SplatData& model, core::ExportFormat format, const core::TemporalExportOptions& options,
         const std::function<bool()>& cancelled = {});
 
+    struct TemporalExportClock {
+        double rate;
+        int64_t frames;
+    };
+
+    [[nodiscard]] LFS_IO_API Result<TemporalExportClock> temporal_export_clock(
+        const core::SplatData& model, std::optional<double> fps);
+    [[nodiscard]] LFS_IO_API std::string asog_clip_rejection(const core::SplatData& model, const bool* deleted_mask = nullptr);
+    [[nodiscard]] LFS_IO_API std::string trigsbin_clip_rejection(const core::TemporalPlaybackTimeline& timeline);
+
     [[nodiscard]] LFS_IO_API std::string asog_opacity_rejection(const core::SplatData& model, double tolerance);
 
     [[nodiscard]] LFS_IO_API bool temporal_ply_can_omit_cutoff(

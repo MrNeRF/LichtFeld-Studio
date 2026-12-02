@@ -2371,7 +2371,10 @@ NB_MODULE(lichtfeld, m) {
         "For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. "
         "spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. "
         "include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. "
-        "Ignored for COLMAP and SPZ v3.");
+        "Ignored for COLMAP and SPZ v3. "
+        "output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. "
+        "motion_tolerance sets the maximum sampled position error in scene units. "
+        "opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.");
 
     m.def(
         "save_config_file",

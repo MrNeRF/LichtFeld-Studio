@@ -8,6 +8,7 @@
 #include "io/atomic_output.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
+#include "io/temporal_export.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -252,19 +253,14 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "TRiGS export requires an animated model with its motion rows", output);
         const auto& range = *model.temporal_time_range;
         const auto stored = model.playback_timeline;
-        if (stored && stored->audio)
-            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve the embedded soundtrack", output);
-        if (stored && stored->requires_extended_clip_boundaries())
-            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve extended clip boundaries", output);
-        if (!stored && !fps)
-            return make_error(ErrorCode::INVALID_DATASET, "Specify --output-fps for a temporal model without a recorded frame rate", output);
-        if (stored && fps && *fps != stored->fps)
-            return make_error(ErrorCode::INVALID_DATASET, "Changing an existing clip schedule requires resampling", output);
-        const double rate = stored ? stored->fps : *fps;
-        const double last = (range.last_seconds - range.first_seconds) * rate;
-        if (!std::isfinite(last) || last < 1 || last >= INT32_MAX || std::abs(last - std::round(last)) > 1e-5)
-            return make_error(ErrorCode::INVALID_DATASET, "The selected frame rate must include both ends of the capture interval", output);
-        const auto frames = static_cast<int64_t>(std::llround(last)) + 1;
+        const auto clock = temporal_export_clock(model, fps);
+        if (!clock)
+            return make_error(clock.error().code, clock.error().message, output);
+        const auto [rate, frames] = *clock;
+        if (stored) {
+            if (auto reason = trigsbin_clip_rejection(*stored); !reason.empty())
+                return make_error(ErrorCode::UNSUPPORTED_FORMAT, std::move(reason), output);
+        }
         try {
             const double end_frame = static_cast<double>(frames);
             std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};

@@ -677,6 +677,45 @@ namespace {
         ASSERT_TRUE(save_asog(*model, temp_dir / "only-static.asog"));
     }
 
+    TEST_F(ConverterLichtTest, AsogExportRejectsInvalidCadenceAndVisibleLinearFades) {
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        for (auto& row : *rows)
+            row[2] = 1;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        const auto output = temp_dir / "checked-schedule.asog";
+        const auto invalid_fps = save_asog(*model, output, 2.5);
+        ASSERT_FALSE(invalid_fps);
+        EXPECT_NE(invalid_fps.error().message.find("2.5 FPS"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+        const auto invalid_number = save_asog(*model, output, std::numeric_limits<double>::quiet_NaN());
+        ASSERT_FALSE(invalid_number);
+        EXPECT_NE(invalid_number.error().message.find("positive and finite"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 3, 1, 3, 0, 1, 0, false}, {0, 3, 0, 3}};
+        timeline->groups = {{1, 0}, {1, 1}};
+        model->playback_timeline = timeline;
+        const auto linear = save_asog(*model, output);
+        ASSERT_FALSE(linear);
+        EXPECT_NE(linear.error().message.find("linear fade in clip 1"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        const auto accepted = save_asog(*model, output);
+        ASSERT_TRUE(accepted) << accepted.error().format();
+        const auto loaded = Loader::create()->load(output);
+        ASSERT_TRUE(loaded);
+        EXPECT_EQ(std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline->clips.size(), 1u);
+    }
+
     TEST_F(ConverterLichtTest, AsogExportChecksMotionBetweenLegacyQuantizationSamples) {
         auto model = make_shaped_splat(2, 0);
         auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);

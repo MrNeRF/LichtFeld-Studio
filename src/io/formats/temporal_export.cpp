@@ -51,6 +51,63 @@ namespace lfs::io {
         }
     } // namespace
 
+    Result<TemporalExportClock> temporal_export_clock(const SplatData& model, std::optional<double> fps) {
+        if (fps && (!std::isfinite(*fps) || *fps <= 0))
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_invalid", "Output FPS must be positive and finite"));
+        if (!model.temporal_time_range || !model.temporal_time_range->valid())
+            return make_error(ErrorCode::INVALID_DATASET, export_message("scene.temporal_operation_unavailable", "This operation is unavailable for temporal splats."));
+        const auto& range = *model.temporal_time_range;
+        const auto& timeline = model.playback_timeline;
+        if (timeline && !timeline->valid(model.size(), range.first_seconds, range.last_seconds))
+            return make_error(ErrorCode::INVALID_DATASET, export_message("scene.temporal_operation_unavailable", "This operation is unavailable for temporal splats."));
+        if (!timeline && !fps)
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_required", "Enter output FPS for this asset, which has no recorded frame rate."));
+        if (timeline && fps && *fps != timeline->fps)
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_recorded",
+                                                                         "Use the recorded frame rate {} FPS. Changing it to {} FPS requires resampling.",
+                                                                         timeline->fps, *fps));
+        const double rate = timeline ? timeline->fps : *fps;
+        const double duration = range.last_seconds - range.first_seconds;
+        const double intervals = duration * rate;
+        if (!std::isfinite(intervals) || intervals < 1 || intervals >= INT32_MAX ||
+            std::abs(intervals - std::round(intervals)) > 1e-5)
+            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_endpoints",
+                                                                         "{} FPS does not place both endpoints of the {:.6g}-second capture on the output cadence.",
+                                                                         rate, duration));
+        return TemporalExportClock{rate, static_cast<int64_t>(std::llround(intervals)) + 1};
+    }
+
+    std::string trigsbin_clip_rejection(const TemporalPlaybackTimeline& timeline) {
+        if (timeline.audio)
+            return export_message("io.trigsbin_audio", "TRiGS cannot preserve the embedded soundtrack.");
+        if (timeline.requires_extended_clip_boundaries())
+            return export_message("io.trigsbin_clip_bounds", "TRiGS cannot preserve clip boundaries between frames or outside the capture.");
+        return {};
+    }
+
+    std::string asog_clip_rejection(const SplatData& model, const bool* deleted_mask) {
+        const auto& timeline = model.playback_timeline;
+        if (!timeline)
+            return {};
+        const auto has_linear_fade = [](const TemporalPlaybackClip& clip) {
+            return !clip.smooth_fade && (clip.fade_in || clip.fade_out);
+        };
+        if (std::ranges::none_of(timeline->clips, has_linear_fade))
+            return {};
+        const auto deleted = !deleted_mask && model.has_deleted_mask() ? model.deleted().cpu().contiguous() : Tensor{};
+        if (deleted.is_valid())
+            deleted_mask = deleted.ptr<bool>();
+        size_t first = 0;
+        for (const auto& group : timeline->groups) {
+            const size_t end = first + group.rows;
+            if (group.clip >= 0 && has_linear_fade(timeline->clips.at(group.clip)) &&
+                (!deleted_mask || std::find(deleted_mask + first, deleted_mask + end, false) != deleted_mask + end))
+                return export_message("io.asog_linear_fade", "ASOG cannot preserve the linear fade in clip {}.", group.clip + 1);
+            first = end;
+        }
+        return {};
+    }
+
     std::string asog_opacity_rejection(const SplatData& model, double tolerance) {
         if (!model.has_temporal_motion())
             return {};
@@ -81,8 +138,6 @@ namespace lfs::io {
         if (params.opacity_tolerance && ((format != core::ExportFormat::PLY && format != core::ExportFormat::ASOG) ||
                                          !std::isfinite(*params.opacity_tolerance) || *params.opacity_tolerance < 0 || *params.opacity_tolerance > 1))
             return make_error(ErrorCode::INVALID_DATASET, export_message("io.opacity_tolerance_invalid", "Opacity tolerance requires PLY or ASOG output and a value between zero and one"));
-        if (params.fps && (!std::isfinite(*params.fps) || *params.fps <= 0))
-            return make_error(ErrorCode::INVALID_DATASET, export_message("io.temporal_fps_invalid", "Output FPS must be positive and finite"));
         const bool to_asog = format == core::ExportFormat::ASOG;
         if (!model.has_temporal_motion() ||
             (!to_asog && format != core::ExportFormat::TRIGSBIN && format != core::ExportFormat::PLY))

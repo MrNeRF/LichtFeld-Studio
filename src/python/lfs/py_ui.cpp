@@ -6419,7 +6419,7 @@ namespace lfs::python {
             [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
                 return invoke_on_viewer([&] {
                     const auto* sm = get_scene_manager();
-                    return sm && sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
+                    return !sm || sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
                 },
                                         true);
             },
@@ -6431,9 +6431,9 @@ namespace lfs::python {
             [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
                 return invoke_on_viewer([&] {
                     const auto* sm = get_scene_manager();
-                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string{};
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string(LOC("scene.temporal_operation_unavailable"));
                 },
-                                        std::string{});
+                                        std::string(LOC("scene.temporal_operation_unavailable")));
             },
             nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
             "Return the native export rejection reason, or an empty string when allowed.");

@@ -94,21 +94,20 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "Animated SOG requires temporal motion and a capture interval", output);
         const auto range = *model.temporal_time_range;
         const auto timeline = model.playback_timeline;
-        const double rate = timeline ? timeline->fps : fps.value_or(0.0);
-        const double intervals = (range.last_seconds - range.first_seconds) * rate;
-        if (!std::isfinite(intervals) || intervals < 1 || intervals >= INT32_MAX ||
-            std::abs(intervals - std::round(intervals)) > 1e-5 || (fps && *fps != rate))
-            return make_error(ErrorCode::INVALID_DATASET, "Animated SOG needs a frame rate that matches the capture endpoints", output);
-        const auto frames = static_cast<int64_t>(std::llround(intervals)) + 1;
+        const auto clock = temporal_export_clock(model, fps);
+        if (!clock)
+            return make_error(clock.error().code, clock.error().message, output);
+        const auto [rate, frames] = *clock;
         try {
-            if (timeline && !timeline->valid(model.size(), range.first_seconds, range.last_seconds))
-                throw std::runtime_error("Invalid source clip schedule");
             constexpr auto stage_key = "runtime.export_preparing_data";
             const auto stage = lfs::event::LocalizationManager::getInstance().hasKey(stage_key)
                                    ? LOC(stage_key)
                                    : "Preparing export data";
             if (!report_export_progress(progress, 0.0f, stage))
                 return make_error(ErrorCode::CANCELLED, "Export cancelled", output);
+            const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : core::Tensor{};
+            if (auto reason = asog_clip_rejection(model, deleted.is_valid() ? deleted.ptr<bool>() : nullptr); !reason.empty())
+                return make_error(ErrorCode::UNSUPPORTED_FORMAT, std::move(reason), output);
             const auto planned = prepare_temporal_export(model, core::ExportFormat::ASOG, options, cancelled);
             if (!planned)
                 return std::unexpected(planned.error());
@@ -121,7 +120,6 @@ namespace lfs::io {
             auto clips = timeline ? timeline->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             std::vector<size_t> rows;
             std::vector<int64_t> flags;
-            const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : core::Tensor{};
             size_t row = 0;
             std::optional<size_t> backdrop;
             const auto assign = [&](size_t count, int clip) {
@@ -157,8 +155,6 @@ namespace lfs::io {
                 if (!clip_ids[i])
                     continue;
                 const auto clip = clips[i];
-                if (!clip.smooth_fade && (clip.fade_in || clip.fade_out))
-                    throw std::runtime_error("Animated SOG cannot preserve linear clip fades");
                 clips[clip_count] = clip;
                 clip_ids[i] = clip_count++;
             }
