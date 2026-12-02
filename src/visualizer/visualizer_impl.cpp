@@ -2469,6 +2469,15 @@ namespace lfs::vis {
             if (const auto result = data_loader_->loadSplatFiles(paths); !result) {
                 LOG_ERROR("Failed to load startup splat batch: {}", result.error());
             }
+        } else if (!pending_slam_capture_path_.empty() && !python::is_plugin_preload_blocking_python()) {
+            auto path = std::exchange(pending_slam_capture_path_, {});
+            auto output_path = std::exchange(pending_slam_output_path_, {});
+            const bool auto_start = std::exchange(pending_slam_auto_start_, false);
+            LOG_INFO("Opening SLAM capture in Camera Tracking: {} (auto_start={})",
+                     lfs::core::path_to_utf8(path), auto_start);
+            if (!python::open_slam_capture(path, auto_start, output_path)) {
+                LOG_ERROR("Failed to open SLAM capture in Camera Tracking: {}", lfs::core::path_to_utf8(path));
+            }
         } else if (!pending_dataset_path_.empty()) {
             auto path = std::exchange(pending_dataset_path_, {});
             const auto& params = data_loader_->getParameters();
@@ -3608,9 +3617,12 @@ namespace lfs::vis {
         if (parameter_manager_) {
             parameter_manager_->setSessionDefaults(params);
         }
-        pending_auto_train_ = params.optimization.auto_train;
+        pending_auto_train_ = params.optimization.auto_train && !params.slam_capture_path.has_value();
         pending_view_paths_ = params.view_paths;
         pending_dataset_path_ = params.dataset.data_path;
+        pending_slam_capture_path_ = params.slam_capture_path.value_or(std::filesystem::path{});
+        pending_slam_output_path_ = params.slam_capture_path ? params.dataset.output_path : std::filesystem::path{};
+        pending_slam_auto_start_ = params.slam_capture_path.has_value() && params.optimization.auto_train;
 
         if (params.cli_bg_color_set && rendering_manager_) {
             auto render_settings = rendering_manager_->getSettings();
@@ -3691,6 +3703,9 @@ namespace lfs::vis {
         if (result) {
             pending_view_paths_.clear();
             pending_dataset_path_.clear();
+            pending_slam_capture_path_.clear();
+            pending_slam_output_path_.clear();
+            pending_slam_auto_start_ = false;
         }
         return result;
     }
@@ -3946,6 +3961,9 @@ namespace lfs::vis {
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_open_path_.clear();
         if (pending_training_action_ == PendingTrainingAction::Reset) {
@@ -4078,6 +4096,9 @@ namespace lfs::vis {
         }
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         if (shouldDeferProjectSwitchForTraining()) {
             pending_training_action_ =
@@ -4260,6 +4281,9 @@ namespace lfs::vis {
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_training_action_ = PendingTrainingAction::None;
         pending_training_action_posted_ = false;

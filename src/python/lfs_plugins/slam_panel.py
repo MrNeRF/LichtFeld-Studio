@@ -26,23 +26,33 @@ def _tr(key, fallback):
 
 _instance = None
 _pending_video = ""
+_pending_auto_start = False
+_pending_output_path = ""
 _SCENE_PUBLISH_INTERVAL_S = 0.25
 _UI_POLL_INTERVAL_S = 0.033
 
 
-def open_video(path: str):
-    """Open the tracking panel with a local video selected."""
-    global _pending_video
+def open_video(path: str, auto_start: bool = False, output_path: str = ""):
+    """Open the tracking panel with a local capture selected."""
+    global _pending_video, _pending_auto_start, _pending_output_path
     video = str(path)
+    out_dir = str(output_path) if output_path else ""
     _pending_video = video
+    _pending_auto_start = bool(auto_start)
+    _pending_output_path = out_dir
     lf.ui.set_panel_enabled("lfs.slam", True)
     activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
     if callable(activate):
         activate("lfs.slam")
     if _instance is not None and not _instance._state.get("running", False):
         _pending_video = ""
+        _pending_auto_start = False
+        _pending_output_path = ""
         _instance._video = video
         _instance._calibration = ""
+        _instance._error = ""
+        _instance._auto_start_pending = bool(auto_start)
+        _instance._cli_output_path = out_dir
         _instance._request_metadata()
         _instance._start_preview(autoplay=False)
         _instance._dirty()
@@ -198,7 +208,7 @@ def _world_point(point, transform):
 @panel_class("slam")
 class SlamPanel(Panel):
     def __init__(self):
-        global _instance, _pending_video
+        global _instance, _pending_video, _pending_auto_start, _pending_output_path
         _instance = self
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
@@ -210,7 +220,11 @@ class SlamPanel(Panel):
         self._preview_mode = False
         self._handle = None
         self._video = _pending_video
+        self._auto_start_pending = _pending_auto_start
+        self._cli_output_path = _pending_output_path
         _pending_video = ""
+        _pending_auto_start = False
+        _pending_output_path = ""
         self._calibration = ""
         self._vendor = "auto"
         self._metadata = None
@@ -1105,20 +1119,24 @@ class SlamPanel(Panel):
             return
         self._error = ""
         video_path = Path(self._video)
-        if video_path.suffix.lower() == ".mcap":
-            capture_root = video_path.parent.parent if video_path.parent.name == "data" else video_path.parent
-            target_parent = capture_root.parent
-            dataset_name = f"{capture_root.name}_slam_dataset"
-        else:
-            target_parent = video_path.parent
-            dataset_name = f"{video_path.stem}_slam_dataset"
-        candidate_dir = target_parent / dataset_name
-        try:
-            candidate_dir.mkdir(parents=True, exist_ok=True)
-            dataset_dir = candidate_dir
-        except OSError:
-            dataset_dir = Path(tempfile.gettempdir()) / dataset_name
+        if self._cli_output_path:
+            dataset_dir = Path(self._cli_output_path)
             dataset_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            if video_path.suffix.lower() == ".mcap":
+                capture_root = video_path.parent.parent if video_path.parent.name == "data" else video_path.parent
+                target_parent = capture_root.parent
+                dataset_name = f"{capture_root.name}_slam_dataset"
+            else:
+                target_parent = video_path.parent
+                dataset_name = f"{video_path.stem}_slam_dataset"
+            candidate_dir = target_parent / dataset_name
+            try:
+                candidate_dir.mkdir(parents=True, exist_ok=True)
+                dataset_dir = candidate_dir
+            except OSError:
+                dataset_dir = Path(tempfile.gettempdir()) / dataset_name
+                dataset_dir.mkdir(parents=True, exist_ok=True)
         self._export_dataset_dir = dataset_dir
         if self._export_executor is None:
             self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-export")
@@ -1171,6 +1189,8 @@ class SlamPanel(Panel):
             self._video = path
             self._calibration = ""
             self._error = ""
+            self._auto_start_pending = False
+            self._cli_output_path = ""
             self._request_metadata()
             self._start_preview(autoplay=False)
             self._dirty()
@@ -1181,6 +1201,8 @@ class SlamPanel(Panel):
             self._video = path
             self._calibration = ""
             self._error = ""
+            self._auto_start_pending = False
+            self._cli_output_path = ""
             self._request_metadata()
             self._start_preview(autoplay=False)
             self._dirty()
@@ -1212,14 +1234,17 @@ class SlamPanel(Panel):
 
     def _poll_metadata(self):
         changed = False
+        auto_start_ready = False
         if self._metadata_future is not None and self._metadata_future.done():
             try:
                 report = self._metadata_future.result()
                 if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
                     self._metadata = report
+                    auto_start_ready = self._auto_start_pending
             except Exception as error:
                 if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
                     self._metadata_error = str(error)
+                    self._auto_start_pending = False
             self._metadata_future = None
             changed = True
         if self._metadata_future is None and self._metadata_pending is not None:
@@ -1229,6 +1254,14 @@ class SlamPanel(Panel):
             self._metadata_pending = None
             self._metadata_future = self._metadata_executor.submit(lf.slam.inspect_recording, *self._metadata_future_key)
             self._metadata_future.add_done_callback(lambda _: lf.ui.request_redraw())
+            changed = True
+        if auto_start_ready and self._auto_start_pending and not self._state.get("running", False):
+            self._auto_start_pending = False
+            reason = self._tracking_unavailable_reason()
+            if not reason:
+                self._start()
+            else:
+                self._error = reason
             changed = True
         if changed:
             self._dirty()

@@ -565,9 +565,11 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] std::vector<DialogFilter> slamCaptureFilters() {
             std::vector<std::string> extensions;
-            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 1);
+            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 3);
             for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
                 extensions.emplace_back(ext);
+            extensions.emplace_back(".insv");
+            extensions.emplace_back(".osv");
             extensions.emplace_back(".mcap");
             return {makeFilter("Video & MCAP Captures", std::move(extensions))};
         }

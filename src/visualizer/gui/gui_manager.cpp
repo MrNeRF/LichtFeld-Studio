@@ -8778,6 +8778,13 @@ namespace lfs::vis::gui {
             }
         });
 
+        cmd::OpenSlamCapture::when([](const auto& e) {
+            if (!lfs::python::open_slam_capture(e.path, e.auto_start)) {
+                LOG_WARN("Failed to open dropped capture in Camera Tracking: {}",
+                         lfs::core::path_to_utf8(e.path));
+            }
+        });
+
         cmd::GoToCamView::when([this](const auto& e) {
             if (auto* sm = viewer_->getSceneManager()) {
                 const auto& scene = sm->getScene();

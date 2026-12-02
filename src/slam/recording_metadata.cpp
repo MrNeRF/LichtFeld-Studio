@@ -8,6 +8,7 @@
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <core/slam_capture_path.hpp>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -63,10 +64,16 @@ namespace lfs::slam {
         };
     } // namespace
 
-    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& requested_video,
                                             const CameraVendor vendor, const std::stop_token stop) {
         using nlohmann::json;
         cameraVendorName(vendor); // Validate before any media reads.
+        std::filesystem::path video = requested_video;
+        std::error_code resolve_ec;
+        if (lfs::core::native_fs::is_directory(video, resolve_ec)) {
+            if (const auto resolved = lfs::core::resolve_slam_capture_path(video); resolved && *resolved != video)
+                video = *resolved;
+        }
         if (isTersusMvpS1Capture(video))
             return readTersusMvpS1Metadata(video, vendor, stop);
         std::error_code dir_ec;

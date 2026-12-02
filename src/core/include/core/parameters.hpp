@@ -670,6 +670,10 @@ namespace lfs::core {
             // or the embedded dataset copy, becomes the training data source.
             std::optional<std::filesystem::path> dataset_project = std::nullopt;
 
+            // Raw SLAM capture passed to --data-path (.mp4, .mov, .insv, .osv, .mcap,
+            // Tersus capture directory, or mono/dual image-sequence directory).
+            std::optional<std::filesystem::path> slam_capture_path = std::nullopt;
+
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty
             // save_project_path saves into the bound project destination.

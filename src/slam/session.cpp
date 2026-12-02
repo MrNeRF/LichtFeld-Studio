@@ -22,6 +22,7 @@
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <core/slam_capture_path.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <core/tensor/internal/memory_pool.hpp>
 #include <cuda_runtime.h>
@@ -1585,6 +1586,15 @@ namespace lfs::slam {
         if (options.video.empty() ||
             (!lfs::core::native_fs::is_regular_file(options.video) && !lfs::core::native_fs::is_directory(options.video)))
             throw std::invalid_argument("Choose an existing video file or image sequence directory");
+        {
+            std::error_code resolve_ec;
+            if (lfs::core::native_fs::is_directory(options.video, resolve_ec)) {
+                if (const auto resolved = lfs::core::resolve_slam_capture_path(options.video);
+                    resolved && *resolved != options.video) {
+                    options.video = *resolved;
+                }
+            }
+        }
         if (options.processing_width < 640 || options.processing_width > 2560 || !std::isfinite(options.target_fps) || options.target_fps < 1 || options.target_fps > 60)
             throw std::invalid_argument("Tracking width must be 640-2560 and frame rate 1-60");
         if (options.rig_face_size < 256 || options.rig_face_size > 1536)
