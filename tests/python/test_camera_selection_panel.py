@@ -76,7 +76,10 @@ def test_camera_selection_uses_viewer_thread_and_safe_crop_projection():
     assert "camera_selection_stale" in tasks
     assert "same_cropbox_points" in tasks
     assert "panel->on_content_changed()" in scene_graph
-    assert "enabled_cameras" in interaction
+    assert "scene.getVisibleCamerasCached()" in interaction
+    assert "scene.getTrainingDisabledCameraUids()" in interaction
+    assert "settings.hide_disabled_camera_frustums && !style.always_visible" in interaction
+    assert "disabled.contains(camera->uid())" in interaction
 
 
 def test_camera_selection_is_group_scoped_and_reports_validation_errors():
