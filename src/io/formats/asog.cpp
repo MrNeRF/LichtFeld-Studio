@@ -5,7 +5,9 @@
 #include "animated_clip_schedule.hpp"
 #include "asog_stream.hpp"
 #include "core/splat_data.hpp"
+#include "io/cache_image_loader.hpp"
 #include "sog_quantization.hpp"
+#include <map>
 #include <unordered_map>
 
 namespace lfs::io::asog {
@@ -125,6 +127,8 @@ namespace lfs::io::asog {
         uint64_t shared_extent = file.header.payload_bytes;
         if (segmented)
             shared_extent = blocks.front().offset;
+        std::shared_ptr<core::TemporalPlaybackAudio> audio;
+        size_t audio_bytes = 0;
         if (const auto descriptor = m.find("audio"); descriptor != m.end()) {
             const auto& offset = descriptor->at("byteOffset");
             const auto& length = descriptor->at("byteLength");
@@ -135,15 +139,12 @@ namespace lfs::io::asog {
             shared_extent = offset.get<uint64_t>();
             if (!segmented)
                 blocks.front().length = shared_extent;
-            auto audio = std::make_shared<core::TemporalPlaybackAudio>();
+            audio = std::make_shared<core::TemporalPlaybackAudio>();
+            audio_bytes = length.get<size_t>();
             audio->mime = descriptor->at("mime").get<std::string>();
-            audio->bytes.resize(options.validate_only ? 1 : length.get<size_t>());
+            audio->bytes.resize(1);
             if (!audio->valid())
                 throw std::runtime_error("Invalid ASOG audio MIME type");
-            if (!options.validate_only) {
-                file.read(input, shared_extent, audio->bytes);
-                timeline->audio = std::move(audio);
-            }
         }
         const auto scale_table = codebook(m.at("scales"));
         const auto dc_table = codebook(m.at("sh0"));
@@ -172,38 +173,41 @@ namespace lfs::io::asog {
             palette_stream = Stream::parse(shared.at("shpalette"), sh_count, coefficients * 3, 0, shared_extent);
         }
 
-        const auto cpu = core::Device::CPU;
-        Tensor means, scales, rotations, logits, dc, sh;
-        std::shared_ptr<std::vector<core::TemporalSplatRow>> motion;
-        if (!options.validate_only) {
-            means = Tensor::empty({rows, 3}, cpu);
-            scales = Tensor::empty({rows, 3}, cpu);
-            rotations = Tensor::empty({rows, 4}, cpu);
-            logits = Tensor::empty({rows, 1}, cpu);
-            dc = Tensor::empty({rows, 1, 3}, cpu);
-            sh = Tensor::empty({rows, coefficients, 3}, cpu);
-            motion = std::make_shared<std::vector<core::TemporalSplatRow>>(rows);
-            if (palette_stream) {
-                palette.resize(sh_count * coefficients * 3);
-                read_values(input, file, *palette_stream, options, [&](size_t row, const auto& values) {
-                    for (size_t k = 0; k < values.size(); ++k)
-                        palette[row * values.size() + k] = sh_table[index(values[k], sh_table.size())];
-                });
-            }
-        }
-        size_t start = 0;
-        std::vector<bool> assigned_clips(timeline->clips.size());
+        // Prepare the descriptors once. Metadata-only validation and the
+        // decoder consume the same validated plan.
+        static constexpr std::pair<const char*, size_t> attributes[]{
+            {"flags", 1},
+            {"means", 3},
+            {"quats", 3},
+            {"quatmode", 1},
+            {"scales", 3},
+            {"sh0", 3},
+            {"opacity", 1},
+            {"mu", 1},
+            {"logsigma", 1},
+            {"anchor", 3},
+            {"omega", 9},
+            {"g", 5},
+            {"shlabels", 1}};
+        struct PreparedBlock {
+            std::map<std::string_view, Stream, std::less<>> streams;
+            std::vector<size_t> clips;
+        };
+        std::vector<PreparedBlock> prepared(blocks.size());
+        std::vector<size_t> clip_owner(timeline->clips.size(), blocks.size());
+        uint64_t peak_scratch = 0;
         for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+            throw_if_load_cancel_requested(options);
             const auto& block = blocks[block_index];
             const Fields fields(*block.descriptors);
-            std::vector<bool> segment_clips(timeline->clips.size(), !block.clips);
             if (block.clips) {
                 int64_t first = timeline->frames, end = 0;
                 for (const auto& value : *block.clips) {
                     const auto clip = index(animated::integer(value), timeline->clips.size());
-                    if (assigned_clips[clip])
+                    if (clip_owner[clip] != blocks.size())
                         throw std::runtime_error("ASOG clip appears in multiple segment assignments");
-                    assigned_clips[clip] = segment_clips[clip] = true;
+                    clip_owner[clip] = block_index;
+                    prepared[block_index].clips.push_back(clip);
                     first = std::min(first, timeline->clips[clip].active_start);
                     end = std::max(end, timeline->clips[clip].active_end);
                 }
@@ -211,27 +215,84 @@ namespace lfs::io::asog {
                 if (frame_at(segment.at("timeStart").get<double>(), timeline->fps) != first ||
                     frame_at(segment.at("timeEnd").get<double>(), timeline->fps) != end)
                     throw std::runtime_error("ASOG segment times do not match its clips");
+                std::ranges::sort(prepared[block_index].clips);
+            } else {
+                for (size_t clip = 0; clip < timeline->clips.size(); ++clip)
+                    prepared[block_index].clips.push_back(clip);
             }
-            const auto read = [&](const char* name, size_t width, auto consume) {
+            std::vector<std::pair<uint64_t, uint64_t>> extents;
+            if (!segmented && palette_stream)
+                extents.emplace_back(palette_stream->offset, palette_stream->offset + palette_stream->length);
+            uint64_t peak_stream = 0;
+            for (const auto& [name, width] : attributes) {
+                if (!coefficients && std::string_view(name) == "shlabels")
+                    continue;
                 const auto stream = Stream::parse(fields.at(name), block.rows, width, block.offset, block.length);
-                if (!options.validate_only)
-                    read_values(input, file, stream, options, consume);
+                extents.emplace_back(stream.offset, stream.offset + stream.length);
+                peak_stream = std::max(peak_stream, stream.length +
+                                                        static_cast<uint64_t>(stream.rows) * stream.channels * stream.planes);
+                prepared[block_index].streams.emplace(name, stream);
+            }
+            std::ranges::sort(extents);
+            for (size_t i = 1; i < extents.size(); ++i)
+                if (extents[i].first < extents[i - 1].second)
+                    throw std::runtime_error("Overlapping ASOG stream extents");
+            peak_scratch = std::max(peak_scratch, peak_stream + static_cast<uint64_t>(block.rows) *
+                                                                    (sizeof(QuantizedMotion) + sizeof(size_t) + sizeof(uint32_t) + 3));
+        }
+        if (segmented && std::ranges::find(clip_owner, blocks.size()) != clip_owner.end())
+            throw std::runtime_error("ASOG clip has no segment assignment");
+        if (options.validate_only)
+            return {};
+
+        const auto model_bytes = static_cast<uint64_t>(rows) *
+                                 (sizeof(core::TemporalSplatRow) + (14 + coefficients * 3) * sizeof(float));
+        const auto available = get_available_physical_memory();
+        if (available && model_bytes + peak_scratch + audio_bytes > available)
+            throw std::runtime_error("Decoded ASOG model and scratch space exceed available host memory");
+        throw_if_load_cancel_requested(options);
+        if (audio) {
+            audio->bytes.resize(audio_bytes);
+            file.read(input, shared_extent, audio->bytes);
+            timeline->audio = std::move(audio);
+        }
+        const auto cpu = core::Device::CPU;
+        auto means = Tensor::empty({rows, 3}, cpu);
+        auto scales = Tensor::empty({rows, 3}, cpu);
+        auto rotations = Tensor::empty({rows, 4}, cpu);
+        auto logits = Tensor::empty({rows, 1}, cpu);
+        auto dc = Tensor::empty({rows, 1, 3}, cpu);
+        auto sh = Tensor::empty({rows, coefficients, 3}, cpu);
+        auto motion = std::make_shared<std::vector<core::TemporalSplatRow>>(rows);
+        if (palette_stream) {
+            palette.resize(sh_count * coefficients * 3);
+            read_values(input, file, *palette_stream, options, [&](size_t row, const auto& values) {
+                for (size_t k = 0; k < values.size(); ++k)
+                    palette[row * values.size() + k] = sh_table[index(values[k], sh_table.size())];
+            });
+        }
+        size_t start = 0;
+        std::vector<size_t> clip_counts(timeline->clips.size());
+        std::vector<size_t> clip_offsets(timeline->clips.size());
+        for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+            const auto& block = blocks[block_index];
+            const auto& plan = prepared[block_index];
+            const auto read = [&](std::string_view name, auto consume) {
+                read_values(input, file, plan.streams.find(name)->second, options, consume);
             };
-            const auto checked_rows = options.validate_only ? 0 : block.rows;
+            const auto checked_rows = block.rows;
             std::vector<uint32_t> flags(checked_rows);
-            std::vector<size_t> clip_counts(timeline->clips.size());
-            read("flags", 1, [&](size_t row, const auto& values) {
+            read("flags", [&](size_t row, const auto& values) {
                 if (values[0] < 0 || values[0] > UINT32_MAX)
                     throw std::runtime_error("Invalid ASOG row flags");
                 flags[row] = static_cast<uint32_t>(values[0]);
                 const auto clip = index(flags[row] / 2, timeline->clips.size());
-                if (!segment_clips[clip])
+                if (segmented && clip_owner[clip] != block_index)
                     throw std::runtime_error("ASOG row references a clip outside its segment");
                 ++clip_counts[clip];
             });
-            std::vector<size_t> clip_offsets(clip_counts.size());
             size_t next = start;
-            for (size_t clip = 0; clip < clip_counts.size(); ++clip) {
+            for (const size_t clip : plan.clips) {
                 clip_offsets[clip] = next;
                 next += clip_counts[clip];
                 if (clip_counts[clip])
@@ -244,7 +305,7 @@ namespace lfs::io::asog {
                 for (size_t axis = 0; axis < 3; ++axis)
                     dest.ptr<float>()[destination[row] * 3 + axis] = table[index(values[axis], table.size())];
             };
-            read("means", 3, [&](size_t row, const auto& values) {
+            read("means", [&](size_t row, const auto& values) {
                 for (size_t axis = 0; axis < 3; ++axis) {
                     const auto log = std::lerp(minima[axis], maxima[axis], static_cast<float>(index(values[axis], 65536)) / 65535.0f);
                     const auto value = sog::inverse_log_transform(log);
@@ -253,38 +314,38 @@ namespace lfs::io::asog {
                     means.ptr<float>()[destination[row] * 3 + axis] = value;
                 }
             });
-            std::vector<std::array<uint8_t, 3>> quaternions(options.validate_only ? 0 : block.rows);
-            read("quats", 3, [&](size_t row, const auto& values) {
+            std::vector<std::array<uint8_t, 3>> quaternions(block.rows);
+            read("quats", [&](size_t row, const auto& values) {
                 for (size_t axis = 0; axis < 3; ++axis)
                     quaternions[row][axis] = static_cast<uint8_t>(index(values[axis], 256));
             });
-            read("quatmode", 1, [&](size_t row, const auto& values) {
+            read("quatmode", [&](size_t row, const auto& values) {
                 const auto& q = quaternions[row];
                 const auto xyzw = sog::unpack_quaternion(q[0], q[1], q[2], static_cast<uint8_t>(252 + index(values[0], 4)));
                 float* dst = rotations.ptr<float>() + destination[row] * 4;
                 dst[0] = xyzw[3];
                 std::copy_n(xyzw.data(), 3, dst + 1);
             });
-            read("scales", 3, [&](size_t row, const auto& values) { write_triplet(scales, row, values, scale_table); });
-            read("sh0", 3, [&](size_t row, const auto& values) { write_triplet(dc, row, values, dc_table); });
-            read("opacity", 1, [&](size_t row, const auto& values) {
+            read("scales", [&](size_t row, const auto& values) { write_triplet(scales, row, values, scale_table); });
+            read("sh0", [&](size_t row, const auto& values) { write_triplet(dc, row, values, dc_table); });
+            read("opacity", [&](size_t row, const auto& values) {
                 const double a = static_cast<double>(index(values[0], 256)) / 255.0;
                 logits.ptr<float>()[destination[row]] = a == 0 ? -100.0f : a == 1 ? 100.0f
                                                                                   : static_cast<float>(std::log(a / (1.0 - a)));
             });
             if (coefficients) {
-                read("shlabels", 1, [&](size_t row, const auto& values) {
+                read("shlabels", [&](size_t row, const auto& values) {
                     const auto width = coefficients * 3;
                     std::copy_n(palette.data() + index(values[0], sh_count) * width, width,
                                 sh.ptr<float>() + destination[row] * width);
                 });
             }
-            std::vector<QuantizedMotion> encoded(options.validate_only ? 0 : block.rows);
-            read("mu", 1, [&](size_t row, const auto& v) { encoded[row].center = v[0]; });
-            read("logsigma", 1, [&](size_t row, const auto& v) { encoded[row].duration = v[0]; });
-            read("anchor", 3, [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].anchor.begin()); });
-            read("omega", 9, [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].rotation.begin()); });
-            read("g", 5, [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].translation.begin()); });
+            std::vector<QuantizedMotion> encoded(block.rows);
+            read("mu", [&](size_t row, const auto& v) { encoded[row].center = v[0]; });
+            read("logsigma", [&](size_t row, const auto& v) { encoded[row].duration = v[0]; });
+            read("anchor", [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].anchor.begin()); });
+            read("omega", [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].rotation.begin()); });
+            read("g", [&](size_t row, const auto& v) { std::ranges::copy(v, encoded[row].translation.begin()); });
             for (size_t row = 0; row < checked_rows; ++row) {
                 if (!(row & 0x3fff))
                     throw_if_load_cancel_requested(options);
@@ -307,10 +368,6 @@ namespace lfs::io::asog {
             }
             start += block.rows;
         }
-        if (segmented && !std::ranges::all_of(assigned_clips, [](bool assigned) { return assigned; }))
-            throw std::runtime_error("ASOG clip has no segment assignment");
-        if (options.validate_only)
-            return {};
         if (!timeline->valid(rows, 0, last))
             throw std::runtime_error("Invalid ASOG row schedule");
         auto model = std::make_shared<core::SplatData>(degree, means.cuda(), dc.cuda(), sh.cuda(),

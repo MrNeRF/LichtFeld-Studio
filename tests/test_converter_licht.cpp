@@ -424,6 +424,17 @@ namespace {
         const auto asset = temp_dir / "motion.asog";
         const auto encoded = save_asog(*model, asset, 2.0);
         ASSERT_TRUE(encoded) << encoded.error().format();
+        const auto cancelled_path = temp_dir / "cancelled.asog";
+        float progress_seen = 0;
+        const auto cancelled = save_asog(*model, cancelled_path, 2.0, [&](float percent, const std::string&) {
+            EXPECT_GE(percent, progress_seen);
+            progress_seen = percent;
+            return percent < 65;
+        });
+        ASSERT_FALSE(cancelled);
+        EXPECT_EQ(cancelled.error().code, ErrorCode::CANCELLED);
+        EXPECT_GE(progress_seen, 65);
+        EXPECT_FALSE(fs::exists(cancelled_path));
         std::ifstream input;
         ASSERT_TRUE(open_file_for_read(asset, std::ios::binary, input));
         const auto container = asog::open(input);
@@ -457,6 +468,12 @@ namespace {
         const auto& time_only_splat = std::get<std::shared_ptr<SplatData>>(time_only->data);
         EXPECT_EQ(time_only_splat->playback_timeline->clips[1].active_start, 1);
         EXPECT_NEAR(time_only_splat->temporal_rows->at(1)[0], dynamic[0], 1.0 / 2048);
+        auto overlap = time_manifest;
+        auto& streams = overlap["segments"][0]["streams"];
+        streams[1]["byteOffset"] = streams[0]["byteOffset"];
+        const auto rejected_overlap = load_time_manifest(overlap);
+        ASSERT_FALSE(rejected_overlap);
+        EXPECT_NE(rejected_overlap.error().message.find("Overlapping ASOG"), std::string::npos);
         time_manifest["clips"][1]["global"]["activeFrameStart"] = 0;
         EXPECT_FALSE(load_time_manifest(time_manifest));
         const auto project = temp_dir / "motion.licht";

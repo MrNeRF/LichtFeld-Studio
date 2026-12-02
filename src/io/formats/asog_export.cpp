@@ -186,13 +186,21 @@ namespace lfs::io {
                 }
             };
             size_t encoded_count = 0;
+            float reported = 0;
+            const auto update = [&](float percent, const char* stage) {
+                reported = std::max(reported, percent);
+                if (progress && !progress(reported, stage))
+                    throw LoadCancelledError("Animated SOG export cancelled");
+            };
             const auto add = [&](const char* name, size_t width, auto fill) {
                 std::vector<int64_t> values(rows.size() * width);
-                for (size_t i = 0; i < rows.size(); ++i)
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (!(i & 0x3fff))
+                        update(reported, "Encoding Animated SOG");
                     fill(i, rows[i], std::span(values).subspan(i * width, width));
+                }
                 push_stream(name, width, values);
-                if (progress && !progress(static_cast<float>(++encoded_count) * 5, "Encoding Animated SOG"))
-                    throw LoadCancelledError("Animated SOG export cancelled");
+                update(static_cast<float>(++encoded_count) * 6, "Encoding Animated SOG");
             };
             const auto qmean = [&](double value, size_t axis) {
                 return maximum[axis] == minimum[axis] ? INT64_C(0) : quantize((logged(value) - minimum[axis]) * 65535 / (maximum[axis] - minimum[axis]));
@@ -252,8 +260,7 @@ namespace lfs::io {
                     labels[i] = found->second;
                 }
                 if (needs_clustering) {
-                    if (progress && !progress(40, "Clustering Animated SOG SH palette"))
-                        throw LoadCancelledError("Animated SOG export cancelled");
+                    update(40, "Clustering Animated SOG SH palette");
                     const auto n = static_cast<size_t>(model.size());
                     const auto coeffs = static_cast<uint32_t>(width / 3);
                     const auto canonical = sh.cuda();
@@ -388,15 +395,24 @@ namespace lfs::io {
             out.write(text.data(), text.size());
             constexpr std::array<char, 64> padding{};
             out.write(padding.data(), payload_offset - sizeof(header) - text.size());
+            uint64_t written = 0;
+            const auto write_payload = [&](std::span<const std::byte> bytes) {
+                while (!bytes.empty()) {
+                    update(65 + static_cast<float>(34.0 * written / payload_size), "Writing Animated SOG");
+                    const auto chunk = bytes.first(std::min<size_t>(bytes.size(), 4 * 1024 * 1024));
+                    out.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+                    written += chunk.size();
+                    bytes = bytes.subspan(chunk.size());
+                }
+            };
             for (size_t i = 0; i <= streams.size(); ++i) {
                 if (audio && i == shared_streams)
-                    out.write(reinterpret_cast<const char*>(audio->bytes.data()), audio->bytes.size());
+                    write_payload(audio->bytes);
                 if (i < streams.size())
-                    out.write(reinterpret_cast<const char*>(streams[i].bytes.data()), streams[i].bytes.size());
+                    write_payload(streams[i].bytes);
             }
             out.close();
-            if (progress && !progress(100, "Writing Animated SOG"))
-                throw LoadCancelledError("Animated SOG export cancelled");
+            update(100, "Writing Animated SOG");
             return staged.commit();
         } catch (const LoadCancelledError& error) {
             return make_error(ErrorCode::CANCELLED, error.what(), output);
