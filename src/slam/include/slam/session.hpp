@@ -413,6 +413,7 @@ namespace lfs::slam {
         uint64_t depth_completed_ns = 0;
         double depth_source_timestamp = 0, depth_work_source_timestamp = 0;
         bool running = false, paused = false;
+        double startup_progress = 0.0;
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
@@ -563,7 +564,7 @@ namespace lfs::slam {
         void recordViewportConsumption(size_t frame, size_t batch_size = 1, uint64_t publish_started_ns = 0,
                                        uint64_t sparse_finished_ns = 0, uint64_t surface_finished_ns = 0) const;
         void recordSurfaceConsumption(uint64_t depth_revision) const;
-        void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 250000) const;
+        void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 4000000) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

@@ -30,6 +30,8 @@ namespace lfs::vis {
     struct SlamLiveOverlayData {
         bool active = false;
         bool running = false;
+        bool has_lidar = false;
+        bool tracking_lost = false;
         std::string root_uuid;
         float scale_unit = 1.0f;
         SlamVisualOptions options{};

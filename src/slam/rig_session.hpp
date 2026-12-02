@@ -3,6 +3,7 @@
 #pragma once
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
+#include "rig_self_calibration.hpp"
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -34,7 +35,8 @@ namespace lfs::slam {
     // Session owns thread lifetime, pause, cancellation and publication.
     class RigTrackingPipeline {
     public:
-        RigTrackingPipeline(const Options&, const RecordingMetadata&, std::stop_token);
+        RigTrackingPipeline(const Options&, const RecordingMetadata&, std::stop_token,
+                            const SelfCalibProgressCallback& startup_progress = {});
         ~RigTrackingPipeline();
         void setSourceEpoch(std::chrono::steady_clock::time_point);
         void shiftSourceEpoch(std::chrono::steady_clock::duration);

@@ -2886,3 +2886,36 @@ def test_mask_mode_control_refreshes_scene_sidecars(training_panel_module, monke
     # Missing scene fails gracefully.
     monkeypatch.setattr(module.lf, "get_scene", lambda: None)
     assert panel._set_mask_mode("1") is True
+
+
+def test_auto_scale_uses_expanded_training_views_for_undistort(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    dataset = _DatasetStub()
+    scene = SimpleNamespace(
+        active_camera_count=582,
+        active_training_view_count=lambda undistort=False: 2910 if undistort else 582,
+    )
+    monkeypatch.setattr(module.lf, "dataset_params", lambda: dataset)
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    params = _ParamsStub()
+    params.undistort = True
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    assert panel._try_auto_scale_steps(params) is True
+    assert params.auto_scaled_for == 2910
+
+    # Toggling undistort off rescales back to the unexpanded active camera count.
+    monkeypatch.setattr(module.RuntimeState.trainer_state, "value", "ready")
+    monkeypatch.setattr(module.RuntimeState.iteration, "value", 0)
+    assert panel._set_bool_prop("undistort", False) is True
+    assert params.auto_scaled_for == 582
+
+    # Toggling undistort back on rescales back to the expanded pinhole view count.
+    assert panel._set_bool_prop("undistort", True) is True
+    assert params.auto_scaled_for == 2910

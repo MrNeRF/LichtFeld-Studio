@@ -780,3 +780,8 @@ TEST(SlamRigDepthSchedule, ProvenancePickDoesNotOrphanPeriodicAndFillsWidestHole
     weak.sibling_calibrated = true;
     EXPECT_TRUE(rigDepthAdmissionEligible(weak, admitted));
 }
+
+TEST(SlamColmapExport, DefaultAndHardPointCapIsFourMillion) {
+    EXPECT_EQ(lfs::slam::kDefaultColmapExportMaxPoints, 4'000'000u);
+    EXPECT_EQ(lfs::slam::kHardColmapExportMaxPoints, 4'000'000u);
+}

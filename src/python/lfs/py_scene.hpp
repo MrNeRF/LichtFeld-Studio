@@ -646,6 +646,9 @@ namespace lfs::python {
         // Camera training control
         void set_camera_training_enabled(const std::string& name, bool enabled);
         size_t active_camera_count() const { return scene_->getActiveCameraCount(); }
+        size_t active_training_view_count(bool undistort) const {
+            return scene_->getActiveTrainingViewCount(undistort);
+        }
         std::vector<PySceneNode> get_active_cameras();
         bool has_active_distorted_cameras() const;
         bool can_undistort_active_cameras() const;

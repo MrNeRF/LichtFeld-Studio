@@ -27,6 +27,7 @@ namespace lfs::core {
         std::span<const std::shared_ptr<Camera>> drawn, std::span<const std::shared_ptr<Camera>> scene);
 
     LFS_CORE_API std::vector<PinholeView> plan_camera_views(const Camera& source, float lens_limit);
+    LFS_CORE_API size_t count_camera_views(const Camera& source);
     LFS_CORE_API std::vector<std::shared_ptr<Camera>> make_camera_views(
         const Camera& source, std::span<const PinholeView> plan, int first_uid);
     LFS_CORE_API std::string photograph_image_name(const std::string& view_image_name);

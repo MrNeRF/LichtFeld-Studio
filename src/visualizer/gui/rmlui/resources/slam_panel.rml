@@ -17,7 +17,7 @@
       </div>
 
       <div class="slam-row">
-        <button class="btn btn--primary" data-event-click="start" data-attrif-disabled="!can_start" data-attr-title="tracking_availability">@tr:slam.start_tracking</button>
+        <button class="btn btn--primary" data-event-click="start" data-attrif-disabled="!can_start" data-attr-title="tracking_availability">{{start_button_label}}</button>
         <button class="btn" data-event-click="preview" data-attrif-disabled="!can_preview">@tr:slam.preview_streams</button>
         <button class="btn" data-event-click="preview_pause" data-if="preview_mode">{{preview_pause_label}}</button>
         <button class="btn" data-event-click="pause" data-if="!preview_mode" data-attrif-disabled="!running">{{pause_label}}</button>
@@ -150,12 +150,13 @@
         <div class="slam-preview-lens">
           <span class="slam-lens-label">{{preview_lens0}}</span>
           <div id="slam-preview"></div>
+          <span class="slam-empty text-muted" data-if="!has_preview_left">@tr:slam.preview_placeholder</span>
         </div>
         <div class="slam-preview-lens" data-if="dual_preview">
           <span class="slam-lens-label">{{preview_lens1}}</span>
           <div id="slam-preview-right"></div>
+          <span class="slam-empty text-muted" data-if="!has_preview_right">@tr:slam.preview_placeholder</span>
         </div>
-        <span class="slam-empty text-muted" data-if="!has_preview">@tr:slam.preview_placeholder</span>
       </div>
       <div class="slam-row slam-legend" data-if="!preview_mode">
         <span>@tr:slam.feature_legend</span>

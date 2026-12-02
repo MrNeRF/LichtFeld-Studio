@@ -926,6 +926,8 @@ namespace lfs::vis {
             SlamLiveOverlayData overlay;
             overlay.active = true;
             overlay.running = latest ? latest->running : false;
+            overlay.has_lidar = latest && latest->calibration_source.find("LiDAR") != std::string::npos;
+            overlay.tracking_lost = latest && latest->state == "Lost";
             overlay.root_uuid = root_.to_string();
             overlay.scale_unit = std::max(0.15f, scene_h_cam_ * world_scale);
             overlay.options = visual_options_;

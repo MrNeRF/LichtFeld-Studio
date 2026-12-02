@@ -771,7 +771,10 @@ namespace lfs::slam {
                                       raw_normals.shape()[0] == total && raw_normals.shape()[1] == 3 &&
                                       raw_normals.dtype() == core::DataType::Float32;
             const auto normals_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
-            const size_t target = (max_points > 0 && total > max_points) ? max_points : total;
+            const size_t effective_max_points =
+                max_points == 0 ? kHardColmapExportMaxPoints
+                                : std::min(max_points, kHardColmapExportMaxPoints);
+            const size_t target = total > effective_max_points ? effective_max_points : total;
             exported_points.reserve(target);
 
             const bool points_f32 = points_cpu.dtype() == core::DataType::Float32;

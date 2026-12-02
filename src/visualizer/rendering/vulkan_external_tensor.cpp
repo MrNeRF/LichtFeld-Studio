@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cuda_runtime.h>
 #include <format>
 #include <limits>
@@ -26,6 +27,11 @@ namespace lfs::vis {
                 .user_message = std::move(message),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
+        }
+
+        [[nodiscard]] std::uint64_t nextExternalBufferGeneration() noexcept {
+            static std::atomic<std::uint64_t> counter{1};
+            return counter.fetch_add(1, std::memory_order_relaxed);
         }
 
         [[nodiscard]] std::size_t rowSize(const lfs::core::TensorShape& shape) {
@@ -52,6 +58,7 @@ namespace lfs::vis {
         const void* cuda_ptr)
         : context_(&context),
           buffer_(buffer),
+          generation_(buffer.buffer != VK_NULL_HANDLE ? nextExternalBufferGeneration() : 0),
           bytes_(bytes),
           extra_owner_(std::move(extra_owner)) {
         registered_cuda_base_ = cuda_ptr;
@@ -102,6 +109,10 @@ namespace lfs::vis {
 
     VkBuffer VulkanExternalTensorStorage::vkBuffer() const {
         return parent_ ? parent_->vkBuffer() : buffer_.buffer;
+    }
+
+    std::uint64_t VulkanExternalTensorStorage::vkBufferGeneration() const {
+        return parent_ ? parent_->vkBufferGeneration() : generation_;
     }
 
     VkDeviceSize VulkanExternalTensorStorage::vkBufferSize() const {

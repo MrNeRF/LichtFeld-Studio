@@ -772,6 +772,66 @@ namespace {
         EXPECT_EQ(bound_hint->GetDisplay(), Rml::Style::Display::None);
     }
 
+    TEST_F(ViewportDepthLayoutTest, WrappedEmptyStateSubtitleDoesNotOverlapImportHint) {
+        const auto path = std::filesystem::path(PROJECT_ROOT_PATH) /
+                          "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+        std::ifstream input(path);
+        std::string markup((std::istreambuf_iterator<char>(input)), {});
+        const std::string opener = "<body id=\"overlay-body\">";
+        const auto body = markup.find(opener);
+        ASSERT_NE(body, std::string::npos);
+        markup.replace(body, opener.size(), "<body id=\"overlay-body\" data-model=\"test_empty_wrap\">");
+
+        for (const Rml::Vector2i vp_size : {Rml::Vector2i{1280, 720}, Rml::Vector2i{640, 480}}) {
+            const std::string ctx_name =
+                "viewport_empty_wrap_" + std::to_string(vp_size.x) + "x" + std::to_string(vp_size.y);
+            auto* const ctx = Rml::CreateContext(ctx_name, vp_size, &renderer_);
+            ASSERT_NE(ctx, nullptr);
+
+            bool show_empty_state = true;
+            std::string title = "Drop files here to get started";
+            std::string subtitle =
+                "PLY, SOG, SSOG, SPZ, GLB, RAD, USD, COLMAP dataset, video (.mp4, .insv, .osv), .mcap, or Project file";
+            std::string import_hint = "Or use File > Import";
+            auto constructor = ctx->CreateDataModel("test_empty_wrap");
+            ASSERT_TRUE(static_cast<bool>(constructor));
+            ASSERT_TRUE(constructor.Bind("show_empty_state", &show_empty_state));
+            ASSERT_TRUE(constructor.Bind("empty_state_title", &title));
+            ASSERT_TRUE(constructor.Bind("empty_state_subtitle", &subtitle));
+            ASSERT_TRUE(constructor.Bind("empty_state_import_hint", &import_hint));
+
+            auto* const doc = ctx->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+            ASSERT_NE(doc, nullptr);
+            doc->Show();
+            ctx->Update();
+
+            auto* const hint = doc->GetElementById("empty-state-hint");
+            ASSERT_NE(hint, nullptr);
+            Rml::ElementList titles, subtitles, imports;
+            hint->GetElementsByClassName(titles, "empty-state-title");
+            hint->GetElementsByClassName(subtitles, "empty-state-subtitle");
+            hint->GetElementsByClassName(imports, "empty-state-import");
+            ASSERT_EQ(titles.size(), 1u);
+            ASSERT_EQ(subtitles.size(), 1u);
+            ASSERT_EQ(imports.size(), 1u);
+
+            const float title_bottom = titles[0]->GetAbsoluteTop() + titles[0]->GetOffsetHeight();
+            const float subtitle_top = subtitles[0]->GetAbsoluteTop();
+            const float subtitle_height = subtitles[0]->GetOffsetHeight();
+            const float subtitle_bottom = subtitle_top + subtitle_height;
+            const float import_top = imports[0]->GetAbsoluteTop();
+
+            EXPECT_GT(subtitle_height, titles[0]->GetOffsetHeight() * 1.35f)
+                << "Subtitle must wrap and measure its full multi-line height at "
+                << vp_size.x << "x" << vp_size.y;
+            EXPECT_GE(subtitle_top, title_bottom + 6.0f);
+            EXPECT_GE(import_top, subtitle_bottom + 8.0f)
+                << "Wrapped subtitle overlapped import hint at " << vp_size.x << "x" << vp_size.y
+                << " (subtitle_bottom=" << subtitle_bottom << ", import_top=" << import_top << ")";
+            Rml::RemoveContext(ctx_name);
+        }
+    }
+
     std::string viewportGtMetricsMarkup() {
         const auto path = std::filesystem::path(PROJECT_ROOT_PATH) /
                           "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";

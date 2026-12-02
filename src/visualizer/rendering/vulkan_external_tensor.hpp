@@ -55,6 +55,7 @@ namespace lfs::vis {
         VulkanExternalTensorStorage& operator=(VulkanExternalTensorStorage&&) = delete;
 
         [[nodiscard]] VkBuffer vkBuffer() const;
+        [[nodiscard]] std::uint64_t vkBufferGeneration() const;
         [[nodiscard]] VkDeviceSize vkBufferSize() const;
         [[nodiscard]] VkDeviceSize vkOffset() const;
         [[nodiscard]] VkDeviceAddress vkDeviceAddress() const;
@@ -65,6 +66,7 @@ namespace lfs::vis {
         // Owned-variant members (only meaningful when parent_ is nullptr).
         VulkanContext* context_ = nullptr;
         VulkanContext::ExternalBuffer buffer_{};
+        std::uint64_t generation_ = 0;
         const void* registered_cuda_base_ = nullptr;
         // Sub-view members.
         std::shared_ptr<VulkanExternalTensorStorage> parent_;

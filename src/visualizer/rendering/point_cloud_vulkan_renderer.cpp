@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -118,11 +119,17 @@ namespace lfs::vis {
         static_assert(sizeof(PushConstants) == 256,
                       "Push constants must fit Vulkan's portable upper bound");
 
+        [[nodiscard]] std::uint64_t nextManagedBufferGeneration() noexcept {
+            static std::atomic<std::uint64_t> counter{1};
+            return counter.fetch_add(1, std::memory_order_relaxed);
+        }
+
         struct ManagedBuffer {
             VkBuffer buffer = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkDeviceSize size = 0;
             VkBufferUsageFlags usage = 0;
+            std::uint64_t generation = 0;
             std::string vram_scope;
             std::string vram_label;
 
@@ -136,6 +143,7 @@ namespace lfs::vis {
                     allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
                     size = std::exchange(other.size, 0);
                     usage = std::exchange(other.usage, 0);
+                    generation = std::exchange(other.generation, 0);
                     vram_scope = std::move(other.vram_scope);
                     vram_label = std::move(other.vram_label);
                 }
@@ -151,13 +159,28 @@ namespace lfs::vis {
             ManagedBuffer staged;
         };
 
-        [[nodiscard]] VkDescriptorBufferInfo binding(const PointBuffer& input) {
+        struct DescriptorBinding {
+            VkDescriptorBufferInfo info{};
+            std::uint64_t generation = 0;
+        };
+
+        [[nodiscard]] DescriptorBinding managedBinding(const ManagedBuffer& buf,
+                                                       const VkDeviceSize range = VK_WHOLE_SIZE) {
+            return {{buf.buffer, 0, range}, buf.generation};
+        }
+
+        [[nodiscard]] DescriptorBinding bindingWithGen(const PointBuffer& input) {
             if (input.shared.is_valid()) {
                 const auto storage = std::static_pointer_cast<VulkanExternalTensorStorage>(
                     input.shared.external_storage_owner());
-                return {storage->vkBuffer(), storage->vkOffset(), storage->bytes()};
+                return {{storage->vkBuffer(), storage->vkOffset(), storage->bytes()},
+                        storage->vkBufferGeneration()};
             }
-            return {input.staged.buffer, 0, input.staged.size};
+            return {{input.staged.buffer, 0, input.staged.size}, input.staged.generation};
+        }
+
+        [[nodiscard]] VkDescriptorBufferInfo binding(const PointBuffer& input) {
+            return bindingWithGen(input).info;
         }
 
         void destroyBuffer(VmaAllocator allocator, ManagedBuffer& buf) {
@@ -205,6 +228,7 @@ namespace lfs::vis {
             }
             out.size = bi.size;
             out.usage = bi.usage;
+            out.generation = nextManagedBufferGeneration();
             out.vram_scope = std::string(vram_scope);
             out.vram_label = vram_label.empty()
                                  ? std::format("buffer.{}B", static_cast<std::size_t>(bi.size))
@@ -471,8 +495,8 @@ namespace lfs::vis {
         VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
         VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
         VkDescriptorSet cull_descriptor_set = VK_NULL_HANDLE;
-        std::array<VkDescriptorBufferInfo, kDescriptorBindingCount> last_graphics_buffers{};
-        std::array<VkDescriptorBufferInfo, kCullBindingCount> last_cull_buffers{};
+        std::array<DescriptorBinding, kDescriptorBindingCount> last_graphics_buffers{};
+        std::array<DescriptorBinding, kCullBindingCount> last_cull_buffers{};
         bool graphics_descriptors_valid = false;
         bool cull_descriptors_valid = false;
 
@@ -500,6 +524,8 @@ namespace lfs::vis {
             bool cached_spatial_chunked = false;
             bool cached_has_point_order = false;
             bool cached_spatial_has_indices = false;
+            bool streaming_linear_mode = false;
+            std::chrono::steady_clock::time_point last_streaming_update{};
 
             const void* cached_positions_ptr = nullptr;
             std::size_t cached_positions_count = 0;
@@ -868,35 +894,44 @@ namespace lfs::vis {
             return true;
         }
 
-        // Allocate a fresh device-local buffer and stage `bytes` from `src` into
-        // it. The transient host staging buffer is parked in pending_stagings
-        // and released after the next fence-wait.
+        // Reuse an existing device-local buffer when it already fits `bytes`
+        // with compatible usage; otherwise allocate a fresh buffer and stage
+        // `bytes` from `src`. Safe because doRender() waits on `fence` before
+        // recording uploads. Transient staging buffers are released after the
+        // next fence-wait.
         std::expected<void, std::string> uploadInto(VkCommandBuffer cb,
                                                     VkBufferUsageFlags usage,
                                                     const void* src,
                                                     VkDeviceSize bytes,
                                                     ManagedBuffer& dst,
                                                     const char* what) {
-            if (!createDeviceBuffer(allocator,
-                                    bytes,
-                                    usage,
-                                    dst,
-                                    "vulkan.point_cloud.buffer",
-                                    what)) {
-                return std::unexpected<std::string>(std::format(
-                    "Point-cloud input buffer allocation failed (label='{}', requested_size={}, usage={:#x}, allocator={:#x}) ({}:{})",
-                    what,
-                    bytes,
-                    static_cast<std::uint32_t>(usage),
-                    reinterpret_cast<std::uintptr_t>(allocator),
-                    __FILE__,
-                    __LINE__));
+            const VkBufferUsageFlags required_usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            const bool can_reuse =
+                dst.buffer != VK_NULL_HANDLE &&
+                dst.size >= bytes &&
+                (dst.usage & required_usage) == required_usage;
+            if (!can_reuse) {
+                if (!createDeviceBuffer(allocator,
+                                        bytes,
+                                        usage,
+                                        dst,
+                                        "vulkan.point_cloud.buffer",
+                                        what)) {
+                    return std::unexpected<std::string>(std::format(
+                        "Point-cloud input buffer allocation failed (label='{}', requested_size={}, usage={:#x}, allocator={:#x}) ({}:{})",
+                        what,
+                        bytes,
+                        static_cast<std::uint32_t>(usage),
+                        reinterpret_cast<std::uintptr_t>(allocator),
+                        __FILE__,
+                        __LINE__));
+                }
+                context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
+                                             dst.buffer,
+                                             "point_cloud.input.{}[{}]",
+                                             what,
+                                             dst.size);
             }
-            context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
-                                         dst.buffer,
-                                         "point_cloud.input.{}[{}]",
-                                         what,
-                                         dst.size);
             ManagedBuffer staging{};
             if (!stageBufferUpload(allocator, cb, src, bytes, dst, staging)) {
                 destroyBuffer(allocator, staging);
@@ -1622,6 +1657,8 @@ namespace lfs::vis {
             cache.cached_spatial_chunked = false;
             cache.cached_has_point_order = false;
             cache.cached_spatial_has_indices = false;
+            cache.streaming_linear_mode = false;
+            cache.last_streaming_update = {};
             destroyBuffer(allocator, placeholder);
             for (auto& s : pending_stagings) {
                 destroyBuffer(allocator, s);
@@ -2108,6 +2145,8 @@ namespace lfs::vis {
                     cache.cached_spatial_chunked = false;
                     cache.cached_has_point_order = false;
                     cache.cached_spatial_has_indices = false;
+                    graphics_descriptors_valid = false;
+                    cull_descriptors_valid = false;
                     return false;
                 }
                 cache.cached_chunk_count = chunk_count;
@@ -2123,6 +2162,8 @@ namespace lfs::vis {
                 cache.cached_spatial_chunked = false;
                 cache.cached_has_point_order = false;
                 cache.cached_spatial_has_indices = false;
+                graphics_descriptors_valid = false;
+                cull_descriptors_valid = false;
                 return false;
             }
         }
@@ -2226,6 +2267,21 @@ namespace lfs::vis {
                 cache.cached_positions_count <= n_points &&
                 !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
 
+            const auto now = std::chrono::steady_clock::now();
+            constexpr auto kStreamingSpatialSettleDelay = std::chrono::milliseconds(1000);
+            if (is_partial_dirty) {
+                cache.streaming_linear_mode = true;
+                cache.last_streaming_update = now;
+            } else if (req.dirty_ranges == nullptr) {
+                cache.streaming_linear_mode = false;
+            } else if (cache.streaming_linear_mode) {
+                if (pos_changed || col_changed || indices_changed) {
+                    cache.last_streaming_update = now;
+                } else if (now - cache.last_streaming_update >= kStreamingSpatialSettleDelay) {
+                    cache.streaming_linear_mode = false;
+                }
+            }
+
             const bool need_point_order =
                 hasPointMask(req.selection_mask, n_points) ||
                 hasPointMask(req.deleted_mask, n_points) ||
@@ -2233,7 +2289,7 @@ namespace lfs::vis {
             const bool can_spatial_chunk =
                 !device_copy_failed && context->externalMemoryInteropEnabled() &&
                 context->multiDrawIndirectEnabled() &&
-                !is_partial_dirty && !incremental &&
+                !is_partial_dirty && !incremental && !cache.streaming_linear_mode &&
                 n_points >= lfs::core::cuda::kPointCloudChunkThreshold;
             const bool spatial_needs_rebuild =
                 can_spatial_chunk &&
@@ -2270,6 +2326,8 @@ namespace lfs::vis {
                 cache.cached_spatial_chunked = false;
                 cache.cached_has_point_order = false;
                 cache.cached_spatial_has_indices = false;
+                graphics_descriptors_valid = false;
+                cull_descriptors_valid = false;
             }
 
             if (!uploaded_spatially && !cache.cached_spatial_chunked) {
@@ -2468,62 +2526,62 @@ namespace lfs::vis {
         }
 
         void updateDescriptorSet(const bool has_polygon) {
-            const VkDescriptorBufferInfo unused{placeholder.buffer, 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo transforms_info{
+            const DescriptorBinding unused = managedBinding(placeholder);
+            const DescriptorBinding transforms_binding =
                 (cache.cached_n_transforms > 0 && cache.transforms.buffer != VK_NULL_HANDLE)
-                    ? cache.transforms.buffer
-                    : placeholder.buffer,
-                0,
-                VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo indices_info =
-                (cache.cached_transform_indices_count > 0 &&
-                 binding(cache.transform_indices).buffer != VK_NULL_HANDLE)
-                    ? binding(cache.transform_indices)
+                    ? managedBinding(cache.transforms)
                     : unused;
-            const VkDescriptorBufferInfo visibility_info{
+            const DescriptorBinding raw_indices = bindingWithGen(cache.transform_indices);
+            const DescriptorBinding indices_binding =
+                (cache.cached_transform_indices_count > 0 && raw_indices.info.buffer != VK_NULL_HANDLE)
+                    ? raw_indices
+                    : unused;
+            const DescriptorBinding visibility_binding =
                 (cache.cached_n_visibility > 0 && cache.visibility.buffer != VK_NULL_HANDLE)
-                    ? cache.visibility.buffer
-                    : placeholder.buffer,
-                0,
-                VK_WHOLE_SIZE};
+                    ? managedBinding(cache.visibility)
+                    : unused;
             const bool has_selection_colors =
                 cache.cached_selection_colors_valid &&
                 cache.selection_colors.buffer != VK_NULL_HANDLE;
-            const VkDescriptorBufferInfo selection_colors_info{
-                has_selection_colors ? cache.selection_colors.buffer : placeholder.buffer,
-                0,
-                VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo crop_polygon_info{
+            const DescriptorBinding selection_colors_binding =
+                has_selection_colors ? managedBinding(cache.selection_colors) : unused;
+            const DescriptorBinding crop_polygon_binding =
                 (has_polygon && cache.crop_polygon.buffer != VK_NULL_HANDLE)
-                    ? cache.crop_polygon.buffer
-                    : placeholder.buffer,
-                0,
-                VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo point_order_info =
+                    ? managedBinding(cache.crop_polygon)
+                    : unused;
+            const DescriptorBinding raw_point_order = bindingWithGen(cache.point_order);
+            const DescriptorBinding point_order_binding =
                 (cache.cached_spatial_chunked && cache.cached_has_point_order &&
-                 binding(cache.point_order).buffer != VK_NULL_HANDLE)
-                    ? binding(cache.point_order)
+                 raw_point_order.info.buffer != VK_NULL_HANDLE)
+                    ? raw_point_order
                     : unused;
 
-            std::array<VkDescriptorBufferInfo, kDescriptorBindingCount> infos{};
-            infos[kBindingModelTransforms] = transforms_info;
-            infos[kBindingTransformIndices] = indices_info;
-            infos[kBindingVisibility] = visibility_info;
-            infos[kBindingSelectionMask] =
-                cache.cached_selection_mask_count > 0 ? binding(cache.selection_mask) : unused;
-            infos[kBindingPreviewSelectionMask] =
-                cache.cached_preview_selection_mask_count > 0 ? binding(cache.preview_selection_mask) : unused;
-            infos[kBindingSelectionColors] = selection_colors_info;
-            infos[kBindingDeletedMask] = cache.cached_deleted_mask_count > 0 ? binding(cache.deleted_mask) : unused;
-            infos[kBindingCropPolygon] = crop_polygon_info;
-            infos[kBindingPointOrder] = point_order_info;
+            std::array<DescriptorBinding, kDescriptorBindingCount> bindings{};
+            bindings[kBindingModelTransforms] = transforms_binding;
+            bindings[kBindingTransformIndices] = indices_binding;
+            bindings[kBindingVisibility] = visibility_binding;
+            bindings[kBindingSelectionMask] =
+                cache.cached_selection_mask_count > 0 ? bindingWithGen(cache.selection_mask) : unused;
+            bindings[kBindingPreviewSelectionMask] =
+                cache.cached_preview_selection_mask_count > 0
+                    ? bindingWithGen(cache.preview_selection_mask)
+                    : unused;
+            bindings[kBindingSelectionColors] = selection_colors_binding;
+            bindings[kBindingDeletedMask] =
+                cache.cached_deleted_mask_count > 0 ? bindingWithGen(cache.deleted_mask) : unused;
+            bindings[kBindingCropPolygon] = crop_polygon_binding;
+            bindings[kBindingPointOrder] = point_order_binding;
 
-            const auto same_info = [](const VkDescriptorBufferInfo& a, const VkDescriptorBufferInfo& b) {
-                return a.buffer == b.buffer && a.offset == b.offset && a.range == b.range;
+            const auto same_binding = [](const DescriptorBinding& a, const DescriptorBinding& b) {
+                return a.generation != 0 &&
+                       a.generation == b.generation &&
+                       a.info.buffer == b.info.buffer &&
+                       a.info.offset == b.info.offset &&
+                       a.info.range == b.info.range;
             };
             bool graphics_dirty = !graphics_descriptors_valid;
-            for (std::size_t i = 0; !graphics_dirty && i < infos.size(); ++i) {
-                if (!same_info(infos[i], last_graphics_buffers[i])) {
+            for (std::size_t i = 0; !graphics_dirty && i < bindings.size(); ++i) {
+                if (!same_binding(bindings[i], last_graphics_buffers[i])) {
                     graphics_dirty = true;
                 }
             }
@@ -2535,26 +2593,26 @@ namespace lfs::vis {
                     writes[i].dstBinding = i;
                     writes[i].descriptorCount = 1;
                     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    writes[i].pBufferInfo = &infos[i];
+                    writes[i].pBufferInfo = &bindings[i].info;
                 }
                 vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()),
                                        writes.data(), 0, nullptr);
-                last_graphics_buffers = infos;
+                last_graphics_buffers = bindings;
                 graphics_descriptors_valid = true;
             }
 
             if (cache.cached_spatial_chunked && cache.cached_chunk_count > 0) {
-                std::array<VkDescriptorBufferInfo, kCullBindingCount> cull_infos{};
-                cull_infos[kCullBindingChunks] = binding(cache.chunk_meta);
-                cull_infos[kCullBindingTransforms] = transforms_info;
-                cull_infos[kCullBindingVisibility] = visibility_info;
-                cull_infos[kCullBindingFastDraws] = {cache.indirect_fast.buffer, 0, VK_WHOLE_SIZE};
-                cull_infos[kCullBindingDiskDraws] = {cache.indirect_disk.buffer, 0, VK_WHOLE_SIZE};
-                cull_infos[kCullBindingDrawCounts] = {cache.indirect_counts.buffer, 0, VK_WHOLE_SIZE};
+                std::array<DescriptorBinding, kCullBindingCount> cull_bindings{};
+                cull_bindings[kCullBindingChunks] = bindingWithGen(cache.chunk_meta);
+                cull_bindings[kCullBindingTransforms] = transforms_binding;
+                cull_bindings[kCullBindingVisibility] = visibility_binding;
+                cull_bindings[kCullBindingFastDraws] = managedBinding(cache.indirect_fast);
+                cull_bindings[kCullBindingDiskDraws] = managedBinding(cache.indirect_disk);
+                cull_bindings[kCullBindingDrawCounts] = managedBinding(cache.indirect_counts);
 
                 bool cull_dirty = !cull_descriptors_valid;
-                for (std::size_t i = 0; !cull_dirty && i < cull_infos.size(); ++i) {
-                    if (!same_info(cull_infos[i], last_cull_buffers[i])) {
+                for (std::size_t i = 0; !cull_dirty && i < cull_bindings.size(); ++i) {
+                    if (!same_binding(cull_bindings[i], last_cull_buffers[i])) {
                         cull_dirty = true;
                     }
                 }
@@ -2566,11 +2624,11 @@ namespace lfs::vis {
                         cull_writes[i].dstBinding = i;
                         cull_writes[i].descriptorCount = 1;
                         cull_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                        cull_writes[i].pBufferInfo = &cull_infos[i];
+                        cull_writes[i].pBufferInfo = &cull_bindings[i].info;
                     }
                     vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(cull_writes.size()),
                                            cull_writes.data(), 0, nullptr);
-                    last_cull_buffers = cull_infos;
+                    last_cull_buffers = cull_bindings;
                     cull_descriptors_valid = true;
                 }
             }
@@ -2614,6 +2672,44 @@ namespace lfs::vis {
                     *wait_outcome != lfs::rendering::WaitOutcome::Ready) {
                     return std::unexpected<std::string>(
                         formatFenceWaitUnexpected("render prewait", wait_outcome));
+                }
+            }
+
+            // Retire completed depth-snapshot transfers and ensure any pending
+            // snapshot reading this slot finishes before we clear/overwrite it.
+            if (depth_snapshot.state == DepthSnapshot::State::Pending) {
+                VkResult depth_status = vkGetFenceStatus(device, depth_snapshot.fence);
+                if (depth_status == VK_NOT_READY && depth_snapshot.target == output_slot) {
+                    auto depth_wait_ctx = makeWaitContext("point_cloud.render.depth_snapshot_prewait");
+                    auto depth_outcome = lfs::rendering::wait_fence_bounded(
+                        device,
+                        depth_snapshot.fence,
+                        std::stop_token{},
+                        lfs::rendering::VulkanWaitPolicy{},
+                        depth_wait_ctx);
+                    if (!depth_outcome.has_value() ||
+                        *depth_outcome != lfs::rendering::WaitOutcome::Ready) {
+                        return std::unexpected<std::string>(
+                            formatFenceWaitUnexpected("depth snapshot prewait", depth_outcome));
+                    }
+                    depth_status = VK_SUCCESS;
+                }
+                if (depth_status == VK_SUCCESS) {
+                    depth_snapshot.state = DepthSnapshot::State::Empty;
+                    if (depth_snapshot.staging.allocation != VK_NULL_HANDLE) {
+                        const VkResult inv = vmaInvalidateAllocation(
+                            allocator, depth_snapshot.staging.allocation, 0, VK_WHOLE_SIZE);
+                        if (inv == VK_SUCCESS) {
+                            depth_snapshot.state = DepthSnapshot::State::Ready;
+                        }
+                    }
+                    for (auto& retired : retired_depth_outputs) {
+                        destroySlot(retired);
+                    }
+                    retired_depth_outputs.clear();
+                } else if (depth_status != VK_NOT_READY) {
+                    return std::unexpected<std::string>(
+                        vkError("vkGetFenceStatus(point-cloud depth)", depth_status));
                 }
             }
 

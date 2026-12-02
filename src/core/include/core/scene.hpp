@@ -818,6 +818,7 @@ namespace lfs::core {
         // the image names of cameras whose files are currently missing.
         std::vector<std::string> revalidateCameraImagePresence();
         [[nodiscard]] size_t getActiveCameraCount() const;
+        [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
         [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id) const;
         void setCameraTrainingEnabled(const std::string& name, bool enabled);
         void setCameraTrainingEnabled(NodeId id, bool enabled);

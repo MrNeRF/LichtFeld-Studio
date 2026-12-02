@@ -3,9 +3,11 @@
 
 #include "core/camera.hpp"
 #include "core/camera_distortion_layout.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/undistort/distortion_model.cuh"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/image_io.hpp"
+#include "core/scene.hpp"
 #include "gut_camera_model_cuda.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/pipelined_image_loader.hpp"
@@ -2029,4 +2031,37 @@ TEST(UndistortScale, ScaleUndistortParams) {
 
     run_image_undistort(scaled);
     run_mask_undistort(scaled);
+}
+
+TEST(UndistortViews, SceneActiveTrainingViewCountMatchesUndistortExpansion) {
+    Scene scene;
+    const auto group = scene.addCameraGroup("Cameras", NULL_NODE, 4);
+    const Tensor eye = Tensor::eye(3, Device::CPU);
+    const Tensor zero = Tensor::zeros({3}, Device::CPU);
+
+    auto pinhole = std::make_shared<Camera>(
+        eye, zero, 800.0f, 800.0f, 400.0f, 300.0f, Tensor(), Tensor(),
+        CameraModelType::PINHOLE, "pinhole.jpg", "", "", 800, 600, 0);
+    auto wide_fisheye = std::make_shared<Camera>(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "fisheye.jpg", "", "", 1920, 1920, 1);
+    auto equirect = std::make_shared<Camera>(
+        eye, zero, 640.0f, 640.0f, 1024.0f, 512.0f, Tensor(), Tensor(),
+        CameraModelType::EQUIRECTANGULAR, "pano.jpg", "", "", 2048, 1024, 2);
+    auto disabled_fisheye = std::make_shared<Camera>(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "disabled.jpg", "", "", 1920, 1920, 3);
+
+    scene.addCamera("pinhole", group, pinhole);
+    scene.addCamera("fisheye", group, wide_fisheye);
+    scene.addCamera("pano", group, equirect);
+    const NodeId disabled_id = scene.addCamera("disabled", group, disabled_fisheye);
+    scene.setCameraTrainingEnabled(disabled_id, false);
+
+    EXPECT_EQ(scene.getActiveCameraCount(), 3u);
+    EXPECT_EQ(scene.getActiveTrainingViewCount(false), 3u);
+    // 1 pinhole + 5 wide fisheye faces + 6 equirectangular faces = 12 expanded training views.
+    EXPECT_EQ(scene.getActiveTrainingViewCount(true), 12u);
 }

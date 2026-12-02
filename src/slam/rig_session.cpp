@@ -627,18 +627,26 @@ namespace lfs::slam {
         static constexpr double preview_retention_seconds = 30.0;
         static constexpr double preview_publish_interval = 0.05;
         static constexpr size_t tracking_only_preview_ring = 8;
-        Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token) : options(o), stop(token) {
+        Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token,
+             const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
             const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
             std::error_code cal_ec;
             const bool has_rig_file = !calibration_path.empty() &&
                                       lfs::core::native_fs::is_regular_file(calibration_path, cal_ec);
             const bool can_self_calibrate = metadata.report.value("self_calibration_supported", false);
             if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
-                auto self_cal = selfCalibrateDualFisheyeRig(options, metadata, stop);
+                auto self_cal = selfCalibrateDualFisheyeRig(options, metadata, stop, startup_progress);
                 cameras = std::move(self_cal.cameras);
                 self_calib_report = std::move(self_cal.report);
                 calibration_source = "Self-calibrated dual-fisheye rig (" + self_calib_report.mode + ")";
             } else {
+                if (startup_progress) {
+                    startup_progress(SelfCalibProgress{
+                        .state = "Opening rig",
+                        .message = "Loading both lenses and rig calibration",
+                        .progress = 0.25,
+                    });
+                }
                 cameras = loadRecordingRigConfiguration(metadata, calibration_path, options.processing_width);
                 calibration_source = "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
             }
@@ -706,6 +714,13 @@ namespace lfs::slam {
             if (options.start_timestamp > 0)
                 video->seek(options.start_timestamp);
             next_time = options.start_timestamp;
+            if (startup_progress) {
+                startup_progress(SelfCalibProgress{
+                    .state = "Opening rig",
+                    .message = "Preparing GPU feature extractor and visual tracker",
+                    .progress = 0.94,
+                });
+            }
             frontend = std::make_unique<rig::RigFrontend>(cameras);
             tracker = std::make_unique<Tracker>(cameras, options, stop, metadata);
             if (liveDepthInventoryEnabled(options)) {
@@ -1864,7 +1879,9 @@ namespace lfs::slam {
             return snapshot_due;
         }
     };
-    RigTrackingPipeline::RigTrackingPipeline(const Options& o, const RecordingMetadata& metadata, std::stop_token stop) : impl_(std::make_unique<Impl>(o, metadata, stop)) {}
+    RigTrackingPipeline::RigTrackingPipeline(const Options& o, const RecordingMetadata& metadata, std::stop_token stop,
+                                             const SelfCalibProgressCallback& startup_progress)
+        : impl_(std::make_unique<Impl>(o, metadata, stop, startup_progress)) {}
     RigTrackingPipeline::~RigTrackingPipeline() {
         if (impl_)
             impl_->stopPersist();
