@@ -788,10 +788,6 @@ private:
     int m_frosted_glass_quad_width = 0;
     int m_frosted_glass_quad_height = 0;
     Rml::CompiledGeometryHandle m_texture_quad_geometry = {};
-    float m_texture_quad_x = 0.0f;
-    float m_texture_quad_y = 0.0f;
-    float m_texture_quad_w = 0.0f;
-    float m_texture_quad_h = 0.0f;
     Rml::Array<Rml::Vector<pool_allocation_t>, kSwapchainBackBufferCount> m_transient_shader_allocations_by_frame;
     VkImage m_external_swapchain_image = VK_NULL_HANDLE;
     VkImageView m_external_swapchain_image_view = VK_NULL_HANDLE;

@@ -676,6 +676,7 @@ namespace lfs::vis {
     void RenderingManager::releaseIdleVksplatScratch(const bool training_active) {
         if (!vksplat_viewport_renderer_) {
             vksplat_idle_since_ = {};
+            vksplat_scratch_released_ = true;
             return;
         }
         // A parked refresh polls for its turn on the training arena; releasing
@@ -686,39 +687,45 @@ namespace lfs::vis {
 
         auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const bool under_pressure = arena != nullptr && arena->is_under_memory_pressure();
-
-        if (!training_active) {
-            vksplat_idle_since_ = {};
-            if (under_pressure) {
-                vksplat_viewport_renderer_->releaseScratchOnIdle(true);
-            }
+        if (vksplat_scratch_released_ && !under_pressure) {
             return;
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (vksplat_idle_since_ == std::chrono::steady_clock::time_point{})
+        if (vksplat_idle_since_ == std::chrono::steady_clock::time_point{}) {
             vksplat_idle_since_ = now;
-        const bool release_private_scratch = now - vksplat_idle_since_ >= kVksplatIdleScratchReleaseDelay;
+        }
+        const bool release_private_scratch =
+            now - vksplat_idle_since_ >= kVksplatIdleScratchReleaseDelay;
         if (under_pressure || release_private_scratch) {
-            // During training the shared arena is owned by FastGS. Only release
-            // private viewer allocations here; the terminal callback below is
-            // the point at which the shared import may be relinquished.
+            // During training the shared arena is owned by FastGS; only mark the
+            // viewer prefix reclaimable. In viewer mode release both private and
+            // shared scratch and trim cached CUDA pool pages after idle settle.
             vksplat_viewport_renderer_->releaseScratchOnIdle(
-                false,
-                release_private_scratch);
+                !training_active,
+                training_active && release_private_scratch);
+            if (viewport_interop_ && last_vulkan_context_) {
+                viewport_interop_->trimIdle(*last_vulkan_context_);
+            }
+            if (!training_active) {
+                lfs::core::Tensor::trim_memory_pool();
+            }
             vksplat_idle_since_ = now;
+            if (release_private_scratch) {
+                vksplat_scratch_released_ = true;
+            }
         }
     }
 
     void RenderingManager::retainVksplatScratch() {
         vksplat_idle_since_ = std::chrono::steady_clock::now();
+        vksplat_scratch_released_ = false;
     }
 
     double RenderingManager::secondsUntilVksplatScratchRelease() const {
-        if (!vksplat_viewport_renderer_ || parked_arena_retry_ != 0)
+        if (!vksplat_viewport_renderer_ || parked_arena_retry_ != 0 || vksplat_scratch_released_ ||
+            vksplat_idle_since_ == std::chrono::steady_clock::time_point{})
             return std::numeric_limits<double>::infinity();
-        if (vksplat_idle_since_ == std::chrono::steady_clock::time_point{})
-            return std::chrono::duration<double>(kVksplatIdleScratchReleaseDelay).count();
         const auto due = vksplat_idle_since_ + kVksplatIdleScratchReleaseDelay;
         return std::max(0.0, std::chrono::duration<double>(due - std::chrono::steady_clock::now()).count());
     }
@@ -1613,6 +1620,10 @@ namespace lfs::vis {
 
         if (result.clear_viewport_output) {
             viewport_artifact_service_.clearViewportOutput();
+        }
+        if (splitViewUsesGTComparison(result.previous_mode) &&
+            !splitViewUsesGTComparison(result.current_mode)) {
+            invalidateGTComparisonImageCache();
         }
 
         if (result.restore_equirectangular) {

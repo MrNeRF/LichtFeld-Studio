@@ -179,9 +179,9 @@ namespace lfs::vis::gui {
 
     namespace {
         const FrameInputBuffer* s_frame_input = nullptr;
-        constexpr auto kInteractiveTransitionGuardDuration = std::chrono::milliseconds(1200);
-        constexpr auto kInteractiveIdleToggleMinInterval = std::chrono::milliseconds(750);
-        constexpr auto kInteractiveTrainingToggleMinInterval = std::chrono::milliseconds(3000);
+        constexpr auto kInteractiveTransitionGuardDuration = std::chrono::milliseconds(50);
+        constexpr auto kInteractiveIdleToggleMinInterval = std::chrono::milliseconds(100);
+        constexpr auto kInteractiveTrainingToggleMinInterval = std::chrono::milliseconds(250);
 
         void setCursorIfChanged(SDL_Cursor* const cursor) {
             if (NativeDragScheduler::ownsNativeCursor())
@@ -6363,7 +6363,6 @@ namespace lfs::vis::gui {
                 global_context_menu_->preload();
             if (rml_modal_overlay_)
                 rml_modal_overlay_->preload();
-            warmupNativeFileDialogBackend();
             {
                 LOG_TIMER_THRESHOLD("gui_render.panel_setup.preferences_preload", 2.0);
                 PanelRegistry::instance().preload_panel("lfs.preferences");
@@ -8760,6 +8759,10 @@ namespace lfs::vis::gui {
             drag_drop_.resetHovering();
         });
 
+        state::SceneCleared::when([](const auto&) {
+            cameraThumbnailCache().clear();
+        });
+
         cmd::ShowWindow::when([this](const auto& e) {
             showWindow(e.window_name, e.show);
         });
@@ -9067,6 +9070,33 @@ namespace lfs::vis::gui {
     bool GuiManager::passiveMouseMoveNeedsRender(const float mouse_x, const float mouse_y) const {
         if (rml_menu_bar_.isOpen())
             return true;
+
+        // Gizmo hover is refreshed only when the gizmo is drawn. Wake both while
+        // already hovered/using and when hovering into the viewport with an active
+        // gizmo tool so hover highlights and first-click grabs work immediately,
+        // including when docked UI chrome is hidden.
+        if (isTransformGizmoOverOrUsing())
+            return true;
+
+        // The axis widget shows its sphere and marker under the pointer at once.
+        if (gizmo_manager_.viewportGizmoHover(mouse_x, mouse_y) != drawn_viewport_gizmo_hover_)
+            return true;
+
+        if (!guiFocusState().want_capture_mouse && isPositionInViewport(mouse_x, mouse_y)) {
+            const ToolType tool = gizmo_manager_.getCurrentToolMode();
+            const bool gizmo_tool_active =
+                tool == ToolType::Translate || tool == ToolType::Rotate ||
+                tool == ToolType::Scale || tool == ToolType::Mirror ||
+                gizmo_manager_.isCropboxGizmoActive() ||
+                gizmo_manager_.isEllipsoidGizmoActive() ||
+                gizmo_manager_.isCropPolygonGizmoActive();
+            if (gizmo_tool_active)
+                return true;
+            if (auto* const sel = viewer_ ? viewer_->getSelectionTool() : nullptr; sel && sel->isEnabled()) {
+                return selectionCursorNeedsRender(mouse_x, mouse_y);
+            }
+        }
+
         if (ui_hidden_)
             return false;
 
@@ -9088,21 +9118,6 @@ namespace lfs::vis::gui {
              DockHorizontalLayout{bottom_tabs.x, bottom_tabs.width}.containsResizePointer(
                  mouse_x, mouse_y, panel_layout_.bottomDockTopY(), current_ui_scale_))) {
             return true;
-        }
-
-        // Gizmo hover is refreshed only when the gizmo is drawn. Without a frame,
-        // a pointer that left the gizmo keeps claiming the next viewport press.
-        if (isTransformGizmoOverOrUsing())
-            return true;
-
-        // The axis widget shows its sphere and marker under the pointer at once.
-        if (gizmo_manager_.viewportGizmoHover(mouse_x, mouse_y) != drawn_viewport_gizmo_hover_)
-            return true;
-
-        if (!guiFocusState().want_capture_mouse && isPositionInViewport(mouse_x, mouse_y)) {
-            if (auto* const sel = viewer_ ? viewer_->getSelectionTool() : nullptr; sel && sel->isEnabled()) {
-                return selectionCursorNeedsRender(mouse_x, mouse_y);
-            }
         }
 
         return rmlui_manager_.passiveMouseMoveNeedsRender(mouse_x, mouse_y);

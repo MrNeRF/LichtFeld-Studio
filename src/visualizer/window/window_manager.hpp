@@ -120,12 +120,15 @@ namespace lfs::vis {
         void processEvent(const ::SDL_Event& event);
         void dispatchQueuedEvent(const ::SDL_Event& event);
         void dispatchPolledEvent(const ::SDL_Event& event);
+        void queueOrDispatchPolledEvent(const ::SDL_Event& event);
+        void flushPendingMouseMotion();
         void flushGamepadEvents();
         std::vector<SDL_Event> gamepad_events_;
         bool drainQueuedEvents();
         static bool watchEvent(void* userdata, ::SDL_Event* event);
         bool pumping_events_ = false;
         bool watching_event_ = false;
+        std::optional<SDL_Event> pending_mouse_motion_;
         std::vector<std::pair<Uint32, Uint64>> dispatched_events_;
         [[nodiscard]] bool shouldSuppressGuiRoutingForResize(const ::SDL_Event& event,
                                                              unsigned int main_window_id) const;

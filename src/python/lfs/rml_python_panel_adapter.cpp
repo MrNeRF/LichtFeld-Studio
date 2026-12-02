@@ -645,8 +645,9 @@ namespace lfs::vis::gui {
 
     bool RmlPythonPanelAdapter::drawDirectCached(float x, float y, float w, float h,
                                                  const PanelDrawContext& ctx) {
-        (void)ctx;
         if (!host_)
+            return false;
+        if (ctx.scene && ctx.scene_generation != last_scene_gen_)
             return false;
         if (needsAnimationFrame())
             return false;

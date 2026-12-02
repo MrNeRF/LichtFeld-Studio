@@ -1203,12 +1203,17 @@ namespace lfs::vis::gui {
             input.mouse_clicked[1] || input.mouse_released[1] ||
             input.mouse_clicked[2] || input.mouse_released[2] ||
             input.mouse_wheel != 0.0f;
-        const bool pointer_drag =
+        const bool any_mouse_down =
             input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2];
+        if (!any_mouse_down && !mouse_clicked)
+            overlay_owns_pointer_drag_ = false;
         const bool keyboard_event =
             !input.keys_pressed.empty() || !input.input_events.empty();
         bool vram_drag_capture = vram_hud_ && vram_hud_->isCapturingPointer();
         bool toolbar_drag_capture = toolbar_drag_active_;
+        const bool pointer_drag =
+            any_mouse_down &&
+            (overlay_owns_pointer_drag_ || vram_drag_capture || toolbar_drag_capture);
         auto* const focused_before = rml_context_->GetFocusElement();
         const bool focused_text_target = rml_input::wantsTextInput(focused_before);
         if (mouse_pos_valid_ && !mouse_moved && !pointer_event && !pointer_drag &&
@@ -1237,6 +1242,7 @@ namespace lfs::vis::gui {
                                               static_cast<float>(rml_my)))
                                         : nullptr;
         const bool point_interactive = viewportOverlayHoverRoot(point_element) != nullptr;
+        bool has_interactive_button_down = false;
         const bool has_interactive_button_event = std::any_of(
             input.mouse_button_events.begin(), input.mouse_button_events.end(), [&](const auto& event) {
                 if (event.button >= 3)
@@ -1246,9 +1252,17 @@ namespace lfs::vis::gui {
                 if (event_x < 0.0f || event_y < 0.0f ||
                     event_x >= vp_size_.x || event_y >= vp_size_.y)
                     return false;
-                return viewportOverlayHoverRoot(rml_context_->GetElementAtPoint(
-                           Rml::Vector2f(event_x, event_y))) != nullptr;
+                const bool interactive = viewportOverlayHoverRoot(rml_context_->GetElementAtPoint(
+                                             Rml::Vector2f(event_x, event_y))) != nullptr;
+                if (interactive && event.down)
+                    has_interactive_button_down = true;
+                return interactive;
             });
+        if (has_interactive_button_down || (mouse_clicked && point_interactive))
+            overlay_owns_pointer_drag_ = true;
+        const bool effective_pointer_drag =
+            any_mouse_down &&
+            (overlay_owns_pointer_drag_ || vram_drag_capture || toolbar_drag_capture);
         const bool hover_target_changed = point_element != last_hover_element_;
         if (focused_text_target &&
             mouse_clicked &&
@@ -1265,7 +1279,7 @@ namespace lfs::vis::gui {
         const bool should_process_mouse_move =
             (mouse_moved || pointer_event) &&
             (was_inside || is_inside || vram_drag_capture || toolbar_drag_capture) &&
-            (pointer_event || pointer_drag || hover_target_changed ||
+            (pointer_event || effective_pointer_drag || hover_target_changed ||
              hovered_interactive_ || was_inside != is_inside || vram_drag_capture ||
              toolbar_drag_capture) &&
             (is_inside || hovered_interactive_ || was_inside != is_inside ||
@@ -1279,15 +1293,17 @@ namespace lfs::vis::gui {
             rml_context_->ProcessMouseMove(rml_mx, rml_my, mods);
             auto* const next_hover = rml_context_->GetHoverElement();
             const auto* const next_hover_root = viewportOverlayHoverRoot(next_hover);
-            if (pointer_event || pointer_drag || vram_drag_capture || toolbar_drag_capture ||
+            if (pointer_event || effective_pointer_drag || vram_drag_capture || toolbar_drag_capture ||
                 was_inside != is_inside || next_hover_root != prev_hover_root) {
-                if (input.mouse_wheel != 0.0f)
+                if (input.mouse_wheel != 0.0f && (point_interactive || hovered_interactive_ || effective_pointer_drag))
                     markRenderNeeded(RenderReason::PointerWheel);
-                if (input.mouse_clicked[0] || input.mouse_released[0] ||
-                    input.mouse_clicked[1] || input.mouse_released[1] ||
-                    input.mouse_clicked[2] || input.mouse_released[2])
+                if (has_interactive_button_event ||
+                    ((point_interactive || hovered_interactive_ || effective_pointer_drag) &&
+                     (input.mouse_clicked[0] || input.mouse_released[0] ||
+                      input.mouse_clicked[1] || input.mouse_released[1] ||
+                      input.mouse_clicked[2] || input.mouse_released[2])))
                     markRenderNeeded(RenderReason::PointerButton);
-                if (pointer_drag || vram_drag_capture || toolbar_drag_capture)
+                if (effective_pointer_drag || vram_drag_capture || toolbar_drag_capture)
                     markRenderNeeded(RenderReason::PointerDrag);
                 if (was_inside != is_inside || next_hover_root != prev_hover_root)
                     markRenderNeeded(RenderReason::PointerHover);
@@ -1805,7 +1821,7 @@ namespace lfs::vis::gui {
                                                 static_cast<int>(vp_pos_.x - screen_origin_.x),
                                                 static_cast<int>(vp_pos_.y - screen_origin_.y));
             }
-            {
+            if (size_changed) {
                 LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.set_dimensions", 0.25);
                 rml_context_->SetDimensions(Rml::Vector2i(w, h));
             }

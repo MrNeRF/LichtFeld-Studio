@@ -1123,6 +1123,12 @@ namespace lfs::vis {
         // when present, otherwise the staging-uploaded view (filling it in if needed).
         VkImageView resolvePanelView(PanelImage& panel, const VulkanSplitViewPanel& spec) {
             if (spec.external_image_view != VK_NULL_HANDLE) {
+                if (panel.image != VK_NULL_HANDLE || panel.staging_buffer != VK_NULL_HANDLE) {
+                    if (context) {
+                        (void)context->waitForSubmittedFrames();
+                    }
+                    destroyPanel(panel);
+                }
                 return spec.external_image_view;
             }
             if (spec.image && spec.image.get() != panel.uploaded_tensor) {
@@ -1137,6 +1143,14 @@ namespace lfs::vis {
             auto& descriptor = descriptorForFrame(frame_slot);
             descriptor.ready = false;
             if (!params.enabled) {
+                if (left.image != VK_NULL_HANDLE || left.staging_buffer != VK_NULL_HANDLE ||
+                    right.image != VK_NULL_HANDLE || right.staging_buffer != VK_NULL_HANDLE) {
+                    if (context) {
+                        (void)context->waitForSubmittedFrames();
+                    }
+                    destroyPanel(left);
+                    destroyPanel(right);
+                }
                 return;
             }
             const VkImageView left_view = resolvePanelView(left, params.left);

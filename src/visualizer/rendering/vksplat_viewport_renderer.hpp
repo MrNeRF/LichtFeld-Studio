@@ -595,6 +595,8 @@ namespace lfs::vis {
                                       std::size_t image_width,
                                       std::size_t image_height);
         LFS_VIS_API void releasePrivateScratchBuffers();
+        void releaseLegacyWarmupBuffers(std::uint64_t retire_value);
+        void releaseIdleReadbackStagingBuffersLocked();
         void releaseGpuLodTreeStorage();
         void renewArenaHandoff();
         void detachSharedScratchBuffers();

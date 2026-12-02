@@ -116,37 +116,50 @@ namespace lfs::io {
                 return dst;
             };
 
+            const auto migrate_and_release =
+                [&](lfs::core::Tensor& source, const std::string_view name) -> lfs::core::Tensor {
+                lfs::core::Tensor dst = copy_to_allocator(source, name);
+                source = lfs::core::Tensor{};
+                return dst;
+            };
+
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
             const bool shN_q16 = model.shN_value_quantized();
             const bool encode_q16 = lfs::core::sh_value_quant::enabled() && !shN_q16;
-            lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
+            lfs::core::Tensor deleted = model.has_deleted_mask() ? std::move(model.deleted()) : lfs::core::Tensor{};
 
+            // Migrate the largest tensor (shN) first and release each source
+            // tensor immediately after copying to cut peak migration VRAM.
             lfs::core::Tensor shN;
             lfs::core::Tensor shN_bounds;
-            const auto& shN_src = model.shN_raw();
-            if (shN_src.is_valid() && shN_src.numel() > 0) {
+            if (model.shN_raw().is_valid() && model.shN_raw().numel() > 0) {
                 if (encode_q16) {
                     // Keep the source float/f16 workspace; encode into allocator
                     // q16 after the migrate so we do not import a full-size float
                     // rest buffer just to throw it away.
-                    shN = shN_src;
+                    shN = std::move(model.shN_raw());
                 } else {
-                    shN = copy_to_allocator(shN_src, "SplatData.shN");
+                    shN = migrate_and_release(model.shN_raw(), "SplatData.shN");
                 }
             }
             if (shN_q16) {
                 shN_bounds = copy_to_allocator(
                     model.shN_value_bounds(), "SplatData.shN_value_bounds");
             }
+            lfs::core::Tensor means = migrate_and_release(model.means_raw(), "SplatData.means");
+            lfs::core::Tensor sh0 = migrate_and_release(model.sh0_raw(), "SplatData.sh0");
+            lfs::core::Tensor scaling = migrate_and_release(model.scaling_raw(), "SplatData.scaling");
+            lfs::core::Tensor rotation = migrate_and_release(model.rotation_raw(), "SplatData.rotation");
+            lfs::core::Tensor opacity = migrate_and_release(model.opacity_raw(), "SplatData.opacity");
             lfs::core::SplatData migrated(max_sh,
-                                          copy_to_allocator(model.means_raw(), "SplatData.means"),
-                                          copy_to_allocator(model.sh0_raw(), "SplatData.sh0"),
+                                          std::move(means),
+                                          std::move(sh0),
                                           std::move(shN),
-                                          copy_to_allocator(model.scaling_raw(), "SplatData.scaling"),
-                                          copy_to_allocator(model.rotation_raw(), "SplatData.rotation"),
-                                          copy_to_allocator(model.opacity_raw(), "SplatData.opacity"),
+                                          std::move(scaling),
+                                          std::move(rotation),
+                                          std::move(opacity),
                                           scene_scale,
                                           lfs::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));

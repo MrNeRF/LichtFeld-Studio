@@ -1555,6 +1555,7 @@ namespace lfs::core {
         if (banded_q16) {
             result.model->set_active_sh_degree(stats.max_active_sh_degree, std::move(shN_bounds));
             result.model->set_tensor_allocator(allocator);
+            result.needs_memory_pool_trim = true;
         } else {
             result.model->set_active_sh_degree(stats.max_active_sh_degree);
             result.needs_memory_pool_trim = commit_combined_model_q16(*result.model, allocator);

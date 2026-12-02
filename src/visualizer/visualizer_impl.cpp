@@ -2308,6 +2308,9 @@ namespace lfs::vis {
             LOG_TIMER("startup.window.showWindow");
             window_manager_->showWindow();
         }
+        if (options_.on_window_shown) {
+            options_.on_window_shown();
+        }
 
         // InputController requires the GUI focus state to be initialized.
         if (!input_controller_) {
@@ -2768,9 +2771,11 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_ && is_training)
-            consider_timeout(rendering_manager_->secondsUntilVksplatScratchRelease(),
-                             "scratch_release");
+        if (rendering_manager_) {
+            const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
+            if (std::isfinite(scratch_wait))
+                consider_timeout(scratch_wait, "scratch_release");
+        }
         if (const auto progress_wait =
                 training_progress_publisher_.secondsUntilDue(std::chrono::steady_clock::now()))
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, *progress_wait),
@@ -2933,7 +2938,8 @@ namespace lfs::vis {
 
         if (motion_only_wake_skipped_) {
             motion_only_wake_skipped_ = false;
-            window_manager_->pollEvents();
+            const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
+            waitForNextEvent(is_training, false);
             return;
         }
         if (vr_active_ && !renderVrFrame())

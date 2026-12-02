@@ -11,7 +11,7 @@
 namespace lfs::vis {
 
     namespace {
-        constexpr auto kResizeSettleQuietDelay = std::chrono::milliseconds(96);
+        constexpr auto kResizeSettleQuietDelay = std::chrono::milliseconds(24);
     }
 
     ViewportFrameLifecycleService::ResizeResult

@@ -208,8 +208,45 @@ namespace lfs::vis {
         interop_pool_->pool.drain(force, producer_pred, consumer_pred, destroy_fn);
     }
 
+    void ViewportInteropService::trimInteropPoolAged(VulkanContext& context) {
+        if (!interop_pool_) {
+            return;
+        }
+        const auto destroy_fn = [&context](PooledInteropUnit& unit) {
+            if (!context.waitForImmediateSubmits()) {
+                LOG_ERROR("Could not drain Vulkan interop transitions before aged unit destruction: {}",
+                          context.lastError());
+            }
+            unit.interop.reset();
+            context.destroyExternalSemaphore(unit.semaphore);
+            context.destroyExternalImage(unit.image);
+            unit.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            unit.timeline_value = 0;
+        };
+        interop_pool_->pool.trimAged(destroy_fn);
+    }
+
+    void ViewportInteropService::trimInteropPoolIdle(VulkanContext& context) {
+        if (!interop_pool_) {
+            return;
+        }
+        const auto destroy_fn = [&context](PooledInteropUnit& unit) {
+            if (!context.waitForImmediateSubmits()) {
+                LOG_ERROR("Could not drain Vulkan interop transitions before idle unit destruction: {}",
+                          context.lastError());
+            }
+            unit.interop.reset();
+            context.destroyExternalSemaphore(unit.semaphore);
+            context.destroyExternalImage(unit.image);
+            unit.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            unit.timeline_value = 0;
+        };
+        interop_pool_->pool.trimIdle(destroy_fn);
+    }
+
     void ViewportInteropService::releaseSlotTarget(VulkanContext& context,
-                                                   VulkanSceneInteropTarget& target) {
+                                                   VulkanSceneInteropTarget& target,
+                                                   const bool evict) {
         // Pending vectors must never outlive the units they reference.
         if (target.unit != nullptr) {
             std::erase_if(pending_layout_commits_, [&](const PendingLayoutCommit& commit) {
@@ -224,7 +261,7 @@ namespace lfs::vis {
         const std::uint64_t producer =
             target.unit != nullptr ? target.unit->timeline_value : 0;
         const std::uint64_t consumer = context.lastFrameSubmitSerial();
-        interop_pool_->pool.release(target.pool_serial, producer, consumer);
+        interop_pool_->pool.release(target.pool_serial, producer, consumer, evict);
         target = {};
     }
 
@@ -347,11 +384,12 @@ namespace lfs::vis {
             (void)teardown_context_->waitForSubmittedFrames();
             for (auto& target : channel.targets) {
                 if (target) {
-                    releaseSlotTarget(*teardown_context_, *target);
+                    releaseSlotTarget(*teardown_context_, *target, /*evict=*/true);
                 }
             }
             // Force-drain retired/free units (destroy path includes waitForImmediateSubmits).
             drainInteropPool(*teardown_context_, /*force=*/true);
+            trimInteropPoolIdle(*teardown_context_);
         } else {
             // No context: drop CUDA side only; Vulkan objects orphaned (same as prior interop.reset).
             for (auto& target : channel.targets) {
@@ -417,8 +455,20 @@ namespace lfs::vis {
         // ~kFrameDuration ms per frame (10–12 ms with kFramesInFlight=1) for no reason on
         // every renderer cache-HIT frame, which dominated gui_render time.
         const ViewportInteropDecision decision = decideViewportInteropEarly(inputs);
-        if (decision.action == ViewportInteropAction::Disabled ||
-            decision.action == ViewportInteropAction::ExternalSkip) {
+        if (decision.action == ViewportInteropAction::Disabled) {
+            return;
+        }
+        if (decision.action == ViewportInteropAction::ExternalSkip) {
+            // External VkSplat image owns presentation now; retire unused tensor
+            // interop images so their full-viewport allocations can be reclaimed.
+            if (!channel.targets.empty()) {
+                for (auto& target : channel.targets) {
+                    if (target) {
+                        releaseSlotTarget(context, *target, /*evict=*/true);
+                    }
+                }
+                channel.targets.clear();
+            }
             return;
         }
         if (decision.action == ViewportInteropAction::InvalidReset) {
@@ -503,9 +553,11 @@ namespace lfs::vis {
         }
 
         if (recreate) {
-            // Retire previous unit into the pool (Live→Retired); no destroy on this path.
+            // Retire previous unit into the pool (Live->Retired); evict outdated
+            // resize buckets instead of keeping stale dimensions resident forever.
             if (target_ptr->pool_serial != 0) {
-                releaseSlotTarget(context, *target_ptr);
+                const bool size_mismatch = target_ptr->alloc_size != alloc_size;
+                releaseSlotTarget(context, *target_ptr, /*evict=*/size_mismatch);
             }
 
             const VkExtent2D extent{
@@ -692,13 +744,23 @@ namespace lfs::vis {
         rollbackUnsubmittedLayoutCommits(context);
     }
 
+    void ViewportInteropService::trimIdle(VulkanContext& context) {
+        if (shut_down_ || !interop_pool_) {
+            return;
+        }
+        teardown_context_ = &context;
+        drainInteropPool(context, /*force=*/false);
+        trimInteropPoolIdle(context);
+    }
+
     void ViewportInteropService::prepareFrame(VulkanContext& context, const bool resize_deferring) {
         teardown_context_ = &context;
         // Frame accounting starts here (prepare runs before beginFrame).
         context.resetImmediateSubmitsThisFrame();
         ensureUploadStream();
-        // Non-blocking drain once per prepareFrame (retired → free when safe).
+        // Non-blocking drain + age-based trim once per prepareFrame.
         drainInteropPool(context, /*force=*/false);
+        trimInteropPoolAged(context);
 
         syncUnsubmittedLayoutCommits(context);
 

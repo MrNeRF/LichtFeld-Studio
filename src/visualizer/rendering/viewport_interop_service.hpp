@@ -147,6 +147,7 @@ namespace lfs::vis {
         // #1575: coalesces transitions to GENERAL and CUDA uploads, then defers
         // transitions to READ_ONLY until recordFrameBarriers.
         LFS_VIS_API void prepareFrame(VulkanContext& context, bool resize_deferring);
+        LFS_VIS_API void trimIdle(VulkanContext& context);
 
         // Roll back layout commits and discard unrecorded frame barriers on
         // every GUI frame that may endFrame, including export-locked frames that
@@ -224,7 +225,9 @@ namespace lfs::vis {
         void publishFromTarget(Channel& channel, const VulkanSceneInteropTarget& target);
         void ensureUploadStream();
         void drainInteropPool(VulkanContext& context, bool force);
-        void releaseSlotTarget(VulkanContext& context, VulkanSceneInteropTarget& target);
+        void trimInteropPoolAged(VulkanContext& context);
+        void trimInteropPoolIdle(VulkanContext& context);
+        void releaseSlotTarget(VulkanContext& context, VulkanSceneInteropTarget& target, bool evict = false);
         void rollbackUnsubmittedLayoutCommits(VulkanContext& context);
         [[nodiscard]] bool sourceOk(const Channel& channel) const;
         [[nodiscard]] static ChannelPolicy policyFor(ChannelId id);

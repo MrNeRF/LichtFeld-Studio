@@ -338,6 +338,10 @@ namespace lfs::vis::gui {
         uint64_t last_bound_revision_ = 0;
         uint32_t last_selection_generation_ = std::numeric_limits<uint32_t>::max();
         size_t last_training_model_gaussian_count_ = std::numeric_limits<size_t>::max();
+        const void* last_loss_color_trainer_ = nullptr;
+        uint64_t last_loss_color_generation_ = std::numeric_limits<uint64_t>::max();
+        uint64_t last_loss_color_scene_gen_ = std::numeric_limits<uint64_t>::max();
+        std::optional<bool> last_camera_frustum_visible_;
         size_t last_visible_start_ = kUnsetVisibleRange;
         size_t last_visible_end_ = kUnsetVisibleRange;
         float last_bound_dp_ratio_ = -1.0f;

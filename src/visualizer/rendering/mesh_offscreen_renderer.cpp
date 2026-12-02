@@ -24,7 +24,7 @@ namespace lfs::vis {
 
     namespace {
 
-        constexpr VkFormat kMeshLayerColorFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+        constexpr VkFormat kMeshLayerColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
         constexpr VkFormat kMeshLayerDepthFormat = VK_FORMAT_D32_SFLOAT;
 
         [[nodiscard]] std::unexpected<std::string> vkUnexpected(
@@ -323,7 +323,7 @@ namespace lfs::vis {
             height = requested_height;
 
             const auto pixel_count = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
-            constexpr std::uint64_t bytes_per_pixel = 5u * sizeof(float);
+            constexpr std::uint64_t bytes_per_pixel = 4u + sizeof(float);
             if (pixel_count > std::numeric_limits<VkDeviceSize>::max() / bytes_per_pixel) {
                 destroyTargets();
                 return std::unexpected("Mesh offscreen readback size overflow");
@@ -508,7 +508,7 @@ namespace lfs::vis {
 
             const VkDeviceSize pixel_count =
                 static_cast<VkDeviceSize>(requested_width) * static_cast<VkDeviceSize>(requested_height);
-            const VkDeviceSize color_bytes = pixel_count * 4u * sizeof(float);
+            const VkDeviceSize color_bytes = pixel_count * 4u;
             VkBufferImageCopy color_copy{};
             color_copy.bufferOffset = 0;
             color_copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -582,14 +582,15 @@ namespace lfs::vis {
                 return vkUnexpected("vmaInvalidateAllocation(mesh offscreen readback)", result);
             }
 
-            const auto* color = static_cast<const float*>(mapped);
+            const auto* color = static_cast<const std::uint8_t*>(mapped);
             const auto* depth = reinterpret_cast<const float*>(
                 static_cast<const std::byte*>(mapped) + color_bytes);
+            constexpr float kInv255 = 1.0f / 255.0f;
             for (std::size_t pixel = 0; pixel < count; ++pixel) {
                 const float z_ndc = depth[pixel];
-                rgba[pixel] = color[4u * pixel];
-                rgba[count + pixel] = color[4u * pixel + 1u];
-                rgba[2u * count + pixel] = color[4u * pixel + 2u];
+                rgba[pixel] = static_cast<float>(color[4u * pixel]) * kInv255;
+                rgba[count + pixel] = static_cast<float>(color[4u * pixel + 1u]) * kInv255;
+                rgba[2u * count + pixel] = static_cast<float>(color[4u * pixel + 2u]) * kInv255;
                 if (z_ndc >= 1.0f) {
                     rgba[3u * count + pixel] = 0.0f;
                     view_depth[pixel] = std::numeric_limits<float>::infinity();

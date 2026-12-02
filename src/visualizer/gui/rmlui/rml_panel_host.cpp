@@ -624,8 +624,13 @@ namespace lfs::vis::gui {
 
                 const int measured = std::clamp(
                     static_cast<int>(std::ceil(content_h)), 1, kMaxFboSize);
-                content_height_settled = previous_content_h >= 0.0f &&
-                                         std::abs(content_h - previous_content_h) <= 2.0f;
+                const bool settled_on_initial_dims =
+                    pass == 0 && !dims_changed &&
+                    std::abs(content_h - static_cast<float>(layout_h)) <= 2.0f;
+                content_height_settled =
+                    settled_on_initial_dims ||
+                    (previous_content_h >= 0.0f &&
+                     std::abs(content_h - previous_content_h) <= 2.0f);
                 if (content_height_settled || layout_h == kMaxFboSize)
                     break;
 

@@ -79,65 +79,6 @@ namespace {
         }
     }
 
-    // Probe what the CUDA driver allocates during context creation, *attributed to this
-    // process* (NVML per-PID, not device-wide cudaMemGetInfo). Each phase is the delta
-    // against the previous probe so the sum reconstructs the total context cost.
-    void analyzeCudaContextDistribution() {
-        auto& p = lfs::diagnostics::VramProfiler::instance();
-
-        // Phase 1: primary context creation. cudaFree(nullptr) is a documented idiom that
-        // forces the primary context to exist on device 0.
-        cudaFree(nullptr);
-
-        // Shrink the per-thread stack reserve from the 1 KiB default. Our kernels do not
-        // recurse and have small frames; 256 B is comfortable. Default reservation is
-        // per_thread_stack × num_SMs × max_threads_per_SM = ~192 MiB on a 4090. Driver
-        // accepts the request post-context but applies it on the *next* launch — well
-        // before any real kernel runs.
-        cudaDeviceSetLimit(cudaLimitStackSize, 256);
-
-        // Phase 2: default cudaMallocAsync pool. Query its initial backing reservation.
-        std::size_t pool_reserved = 0;
-        int device = 0;
-        if (cudaGetDevice(&device) == cudaSuccess) {
-#if CUDART_VERSION >= 12080
-            cudaMemPool_t pool = nullptr;
-            if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
-                std::uint64_t reserved = 0;
-                if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) ==
-                    cudaSuccess) {
-                    pool_reserved = static_cast<std::size_t>(reserved);
-                }
-            }
-#endif
-        }
-        p.recordCudaPhaseBytes("default_pool", pool_reserved);
-
-        // Phase 3: driver limits the user can query exactly.
-        std::size_t printf_fifo = 0;
-        std::size_t per_thread_stack = 0;
-        std::size_t malloc_heap = 0;
-        cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize);
-        cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize);
-        cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize);
-
-        // Stack is per-thread; total reservation = stack * max_threads_per_sm * num_sms.
-        cudaDeviceProp prop{};
-        std::size_t stack_total = 0;
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
-            stack_total = per_thread_stack *
-                          static_cast<std::size_t>(prop.multiProcessorCount) *
-                          static_cast<std::size_t>(prop.maxThreadsPerMultiProcessor);
-        }
-        p.recordCudaPhaseBytes("printf_fifo", printf_fifo);
-        p.recordCudaPhaseBytes("stack_reserve", stack_total);
-        p.recordCudaPhaseBytes("malloc_heap", malloc_heap);
-
-        // Device-wide baseline is cheap and does not load NVML. The per-process
-        // measurements and libcurand probe are completed by the warmup worker.
-        p.captureCudaDeviceBaseline();
-    }
-
     int run_mode(lfs::core::args::ParsedArgs args) {
         return std::visit([](auto&& mode) -> int {
             using T = std::decay_t<decltype(mode)>;
@@ -150,7 +91,7 @@ namespace {
             } else if constexpr (std::is_same_v<T, lfs::core::args::WarmupMode>) {
                 applyCudaContextTuning();
                 preflightGpuOrExit(false);
-                analyzeCudaContextDistribution();
+                lfs::app::analyzeCudaContextDistribution();
                 return 0;
             } else if constexpr (std::is_same_v<T, lfs::core::args::ConvertMode>) {
                 preflightGpuOrExit(false);
@@ -221,11 +162,12 @@ namespace {
                     !mode.params->optimization.headless && !mode.params->render_path;
                 preflightGpuOrExit(interactive);
 
-                // Probe and decompose the CUDA driver's context-creation cost only for the
-                // GPU app path. CLI-only modes such as --help, convert, preprocess,
-                // plugin, and mesh2splat must not create a CUDA primary context just
-                // for HUD metrics.
-                analyzeCudaContextDistribution();
+                // In interactive GUI mode, primary CUDA context creation and stack-limit tuning
+                // run asynchronously in warmupCudaAsync() in parallel with window creation so
+                // startup reaches first paint without blocking on CUDA driver init.
+                if (!interactive) {
+                    lfs::app::analyzeCudaContextDistribution();
+                }
                 if (mode.params->optimization.debug_python) {
                     lfs::python::start_debugpy(mode.params->optimization.debug_python_port);
                 }

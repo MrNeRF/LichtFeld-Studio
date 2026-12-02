@@ -1776,39 +1776,30 @@ void RenderInterface_VK::RenderTextureQuad(Rml::TextureHandle texture, const flo
     if (m_p_current_command_buffer == nullptr || texture == 0 || w <= 0.0f || h <= 0.0f)
         return;
 
-    if (!m_texture_quad_geometry ||
-        m_texture_quad_x != x || m_texture_quad_y != y ||
-        m_texture_quad_w != w || m_texture_quad_h != h) {
-        if (m_texture_quad_geometry) {
-            ReleaseGeometry(m_texture_quad_geometry);
-            m_texture_quad_geometry = {};
-        }
-
+    if (!m_texture_quad_geometry) {
         Rml::Vertex vertices[4];
-        vertices[0].position = {x, y};
+        vertices[0].position = {0.0f, 0.0f};
         vertices[0].tex_coord = {0.0f, 0.0f};
-        vertices[1].position = {x + w, y};
+        vertices[1].position = {1.0f, 0.0f};
         vertices[1].tex_coord = {1.0f, 0.0f};
-        vertices[2].position = {x + w, y + h};
+        vertices[2].position = {1.0f, 1.0f};
         vertices[2].tex_coord = {1.0f, 1.0f};
-        vertices[3].position = {x, y + h};
+        vertices[3].position = {0.0f, 1.0f};
         vertices[3].tex_coord = {0.0f, 1.0f};
         for (Rml::Vertex& vertex : vertices)
             vertex.colour = Rml::ColourbPremultiplied(255, 255, 255, 255);
 
         static constexpr int indices[6] = {0, 1, 2, 0, 2, 3};
         m_texture_quad_geometry = CompileGeometry({vertices, 4}, {indices, 6});
-        m_texture_quad_x = x;
-        m_texture_quad_y = y;
-        m_texture_quad_w = w;
-        m_texture_quad_h = h;
     }
 
     const shader_vertex_user_data_t user_data = m_user_data_for_vertex_shader;
     const Rml::Matrix4f rml_transform = m_rml_transform;
     const Rml::Matrix4f context_transform = m_context_transform;
     const Rml::Vector2f context_offset = m_context_offset;
-    SetTransform(nullptr);
+    const Rml::Matrix4f quad_transform =
+        Rml::Matrix4f::Translate(x, y, 0.0f) * Rml::Matrix4f::Scale(w, h, 1.0f);
+    SetTransform(&quad_transform);
     if (m_texture_quad_geometry) {
         RenderGeometry(m_texture_quad_geometry, {}, texture);
     }
@@ -2162,7 +2153,10 @@ void RenderInterface_VK::BeginExternalFrame(const VkCommandBuffer command_buffer
         depth_stencil_image_view == VK_NULL_HANDLE)
         return;
 
-    if (extent.width != static_cast<uint32_t>(m_width) || extent.height != static_cast<uint32_t>(m_height)) {
+    const bool viewport_resized =
+        extent.width != static_cast<uint32_t>(m_width) ||
+        extent.height != static_cast<uint32_t>(m_height);
+    if (viewport_resized) {
         m_width = static_cast<int>(extent.width);
         m_height = static_cast<int>(extent.height);
         UpdateViewportState(extent);
@@ -2173,6 +2167,9 @@ void RenderInterface_VK::BeginExternalFrame(const VkCommandBuffer command_buffer
     FreeTransientShaderAllocations(m_reclaim_resource_slot);
     Update_PendingForDeletion_Textures_By_Frame(m_reclaim_resource_slot);
     Update_PendingForDeletion_Geometries(m_reclaim_resource_slot);
+    if (viewport_resized && !m_render_layers.empty()) {
+        DestroyRenderLayers();
+    }
     ProcessAsyncPreviewUploads();
 
     m_p_current_command_buffer = command_buffer;
@@ -3353,28 +3350,8 @@ bool RenderInterface_VK::CopySwapchainToLayer(Rml::LayerHandle destination) {
 
 void RenderInterface_VK::RenderFullscreenTexture(texture_data_t& texture, Rml::BlendMode blend_mode) {
     (void)blend_mode;
-
-    Rml::Vertex vertices[4];
-    vertices[0].position = {0.0f, 0.0f};
-    vertices[0].tex_coord = {0.0f, 0.0f};
-    vertices[1].position = {static_cast<float>(m_width), 0.0f};
-    vertices[1].tex_coord = {1.0f, 0.0f};
-    vertices[2].position = {static_cast<float>(m_width), static_cast<float>(m_height)};
-    vertices[2].tex_coord = {1.0f, 1.0f};
-    vertices[3].position = {0.0f, static_cast<float>(m_height)};
-    vertices[3].tex_coord = {0.0f, 1.0f};
-    for (Rml::Vertex& vertex : vertices)
-        vertex.colour = Rml::ColourbPremultiplied(255, 255, 255, 255);
-
-    int indices[6] = {0, 1, 2, 0, 2, 3};
-
-    const Rml::Matrix4f transform = m_user_data_for_vertex_shader.m_transform;
-    SetTransform(nullptr);
-    if (Rml::CompiledGeometryHandle handle = CompileGeometry({vertices, 4}, {indices, 6})) {
-        RenderGeometry(handle, {}, reinterpret_cast<Rml::TextureHandle>(&texture));
-        ReleaseGeometry(handle);
-    }
-    m_user_data_for_vertex_shader.m_transform = transform;
+    RenderTextureQuad(reinterpret_cast<Rml::TextureHandle>(&texture),
+                      0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height));
 }
 
 void RenderInterface_VK::DestroyRenderLayer(render_layer_t& layer) noexcept {
