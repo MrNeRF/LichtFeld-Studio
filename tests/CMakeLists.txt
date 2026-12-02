@@ -1015,6 +1015,7 @@ set(TEST_FILES
     test_fastgs_analytical_gradients.cpp
     test_normal_prior_decode.cpp
     test_prior_own_size.cpp
+    test_gpu_jpeg_decode_selection.cpp
     test_normal_auto_generate.cpp
     test_sidecar_discovery.cpp
     test_lens_priors.cpp

@@ -6,6 +6,7 @@
 
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
+#include "core/checked_arithmetic.hpp"
 #include "core/image_sharpen.hpp"
 #include "core/logger.hpp"
 #include "core/normal_prior_rotation.hpp"
@@ -403,6 +404,45 @@ namespace lfs::training {
         return prior_keeps_own_size(cam, prior, width, height)
                    ? static_cast<size_t>(prior.width) * static_cast<size_t>(prior.height)
                    : static_cast<size_t>(width) * static_cast<size_t>(height);
+    }
+
+    // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
+    // holding the ~45 MiB GPU nvImageCodec decoder context and ring buffers.
+    // Keep GPU decode for high-res (>2.5 MP) source files, 16-bit color,
+    // sidecar-cached runs, sharpened runs, or cameras requiring undistortion
+    // (the CPU path bypasses the processed-image blob cache, so undistortion
+    // or sharpening would otherwise re-run on every visit).
+    inline constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
+
+    [[nodiscard]] inline bool dataset_wants_gpu_jpeg_decode(
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const bool use_16bit_color,
+        const bool uses_sidecars,
+        const bool undistort = false,
+        const bool sharpen = false) {
+        if (use_16bit_color || uses_sidecars || sharpen || cameras.empty()) {
+            return true;
+        }
+        size_t max_pixels = 0;
+        for (const auto& cam : cameras) {
+            if (!cam) {
+                continue;
+            }
+            if (cam->is_undistort_prepared() || (undistort && cam->has_distortion())) {
+                return true;
+            }
+            // Prefer calibration/source dimensions over image_width()/image_height(),
+            // which are overwritten with resized output dimensions during training and
+            // persisted in project files.
+            const int w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+            const int h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
+            if (w > 0 && h > 0) {
+                max_pixels = std::max(
+                    max_pixels,
+                    lfs::core::saturating_multiply(static_cast<size_t>(w), static_cast<size_t>(h)));
+            }
+        }
+        return max_pixels == 0 || max_pixels > GPU_JPEG_DECODE_MIN_PIXELS;
     }
 
     // Pipelined DataLoader with GPU batch JPEG decoding

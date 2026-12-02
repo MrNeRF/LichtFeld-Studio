@@ -222,33 +222,6 @@ namespace lfs::training {
         // Datasets with at most this share of non-JPEG images take the JPEG hot path.
         constexpr float NON_JPEG_THRESHOLD = 0.1f;
         constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 1;
-        // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
-        // holding the ~45 MiB GPU nvImageCodec decoder context and ring buffers.
-        // Keep GPU decode for high-res (>2.5 MP), 16-bit, or sidecar-cached datasets.
-        constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
-
-        [[nodiscard]] bool dataset_wants_gpu_jpeg_decode(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-            const bool use_16bit_color,
-            const bool uses_sidecars) {
-            if (use_16bit_color || uses_sidecars || cameras.empty()) {
-                return true;
-            }
-            size_t max_pixels = 0;
-            for (const auto& cam : cameras) {
-                if (!cam) {
-                    continue;
-                }
-                const int w = cam->image_width() > 0 ? cam->image_width() : cam->camera_width();
-                const int h = cam->image_height() > 0 ? cam->image_height() : cam->camera_height();
-                if (w > 0 && h > 0) {
-                    max_pixels = std::max(
-                        max_pixels,
-                        lfs::core::saturating_multiply(static_cast<size_t>(w), static_cast<size_t>(h)));
-                }
-            }
-            return max_pixels == 0 || max_pixels > GPU_JPEG_DECODE_MIN_PIXELS;
-        }
 
         [[nodiscard]] std::optional<std::string_view> first_non_finite_parameter(
             const lfs::core::SplatData& model) {
@@ -4294,7 +4267,12 @@ namespace lfs::training {
             params_.optimization.mask_mode != lfs::core::param::MaskMode::None ||
             (params_.optimization.use_alpha_as_mask && scene_->imagesHaveAlpha());
         if (non_jpeg_ratio(cameras) > NON_JPEG_THRESHOLD ||
-            !dataset_wants_gpu_jpeg_decode(cameras, params_.dataset.loading_params.use_16bit_color, uses_sidecars))
+            !dataset_wants_gpu_jpeg_decode(
+                cameras,
+                params_.dataset.loading_params.use_16bit_color,
+                uses_sidecars,
+                params_.optimization.undistort,
+                params_.dataset.loading_params.sharpen.enabled()))
             return;
         image_decoder_warmup_ = std::async(std::launch::async, [] {
             return std::make_unique<lfs::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
@@ -10781,7 +10759,11 @@ namespace lfs::training {
                 aux_pipeline_config.load_masks || aux_pipeline_config.use_alpha_as_mask ||
                 aux_pipeline_config.load_depths || aux_pipeline_config.load_normals;
             pipelined_config.use_gpu_jpeg_decode = dataset_wants_gpu_jpeg_decode(
-                train_dataset_->get_cameras(), pipelined_config.use_16bit_color, uses_sidecars);
+                train_dataset_->get_cameras(),
+                pipelined_config.use_16bit_color,
+                uses_sidecars,
+                params_.optimization.undistort,
+                params_.dataset.loading_params.sharpen.enabled());
             if (!pipelined_config.use_gpu_jpeg_decode && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
                 pipelined_config.cold_process_threads = std::max(
                     pipelined_config.cold_process_threads, MIN_COLD_THREADS);
