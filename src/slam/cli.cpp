@@ -39,7 +39,8 @@ static int run_cli(int argc, char** argv) {
         }
     }
     if (argc < 2) {
-        std::cerr << "Usage: lfs_slam_cli VIDEO_OR_IMAGE_DIR [options]\n"
+        std::cerr << "Usage: lfs_slam_cli VIDEO_OR_CAPTURE_DIR [options]\n"
+                     "  Accepts video files, image directories, or Tersus MVP-S1 MCAP captures/folders.\n"
                      "Options:\n"
                      "  --calibration PATH          Camera calibration JSON\n"
                      "  --width N                   Processing width (default: 1920)\n"
@@ -137,7 +138,7 @@ static int run_cli(int argc, char** argv) {
         snapshot = session.snapshot();
         const double wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
 
-        if (!colmap_output.empty() && snapshot->error.empty())
+        if (!colmap_output.empty() && snapshot->error.empty() && snapshot->state != "Stopped")
             session.exportColmap(colmap_output);
 
         const nlohmann::json summary = {
@@ -151,6 +152,10 @@ static int run_cli(int argc, char** argv) {
             {"depth_points", snapshot->depth_point_count},
             {"depth_views", snapshot->depth_views},
             {"loop_closures", snapshot->loop_closures},
+            {"rmse", snapshot->rmse},
+            {"image_rmse", snapshot->image_rmse},
+            {"final_ba_status", snapshot->final_ba_status},
+            {"message", snapshot->message},
             {"wall_seconds", wall_seconds},
         };
         if (!report_output.empty()) {

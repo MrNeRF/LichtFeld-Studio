@@ -1,0 +1,65 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "lidar/lio_types.hpp"
+
+#include <Eigen/Core>
+
+#include <array>
+#include <cstddef>
+#include <stop_token>
+#include <vector>
+
+namespace lfs::slam::lidar {
+
+    struct VisualTrackObs {
+        size_t pair_idx = 0;
+        size_t lens_idx = 0;
+        Eigen::Vector2d uv = Eigen::Vector2d::Zero();
+    };
+
+    struct VisualTrack {
+        Eigen::Vector3d X = Eigen::Vector3d::Zero();
+        std::vector<VisualTrackObs> obs;
+        bool active = true;
+    };
+
+    struct VisualRefinementStats {
+        double optimal_dt_ms = 0.0;
+        double reproj_before_median_px = 0.0;
+        double reproj_after_median_px = 0.0;
+        double reproj_after_rmse_px = 0.0;
+        size_t num_tracks = 0;
+        size_t num_observations = 0;
+        double max_rig_shift_mm = 0.0;
+        std::array<double, 2> extrinsic_shift_mm{};
+        std::array<double, 2> extrinsic_rot_deg{};
+        std::array<Eigen::Matrix3d, 2> refined_R_cam_imu{Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+        std::array<Eigen::Vector3d, 2> refined_t_cam_imu{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+    };
+
+    // Pure CPU LiDAR-anchored Schur-complement fisheye bundle adjuster for a stereo camera rig.
+    // Jointly refines rig poses (anchored to LiDAR poses), per-lens camera-to-IMU extrinsics
+    // (anchored to factory extrinsics), and 3D landmarks with monotone Huber cost acceptance.
+    [[nodiscard]] VisualRefinementStats optimizeVisualLidarBa(
+        std::vector<CapturedRigPair>& rig_pairs,
+        const std::vector<TersusCameraCalibration>& factory_cameras,
+        std::vector<VisualTrack>& tracks,
+        std::stop_token stop = {});
+
+    // End-to-end visual-LiDAR calibration and refinement: GPU PopSIFT extraction, spatial-temporal
+    // pair matching, camera-to-LiDAR time-offset calibration, track triangulation, and anchored BA.
+    // Returns refined extrinsics in stats without mutating factory capture calibration directly.
+    [[nodiscard]] VisualRefinementStats runVisualLidarRefinement(
+        std::vector<CapturedRigPair>& rig_pairs,
+        std::vector<CapturedCameraFrame>& cam_frames,
+        const TersusMvpS1Capture& cap,
+        const std::vector<TimedPose>& continuous_poses,
+        const std::array<std::vector<uint8_t>, 2>& lowres_masks,
+        const std::array<int, 2>& mask_w,
+        const std::array<int, 2>& mask_h,
+        const LioParams& params,
+        std::stop_token stop = {});
+
+} // namespace lfs::slam::lidar

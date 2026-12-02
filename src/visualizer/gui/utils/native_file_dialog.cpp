@@ -563,6 +563,15 @@ namespace lfs::vis::gui {
             return {makeFilter("Video Files", std::move(extensions))};
         }
 
+        [[nodiscard]] std::vector<DialogFilter> slamCaptureFilters() {
+            std::vector<std::string> extensions;
+            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 1);
+            for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
+                extensions.emplace_back(ext);
+            extensions.emplace_back(".mcap");
+            return {makeFilter("Video & MCAP Captures", std::move(extensions))};
+        }
+
         [[nodiscard]] std::vector<DialogFilter> editorFilters(const editor::DocumentKind kind, const bool save) {
             const bool shader = kind == editor::DocumentKind::Shader;
             return {makeFilter(!save ? LOC("editor.documents") : shader ? LOC("editor.shader_files")
@@ -811,6 +820,12 @@ namespace lfs::vis::gui {
     std::filesystem::path OpenVideoFileDialog(const std::filesystem::path& defaultPath) {
         std::filesystem::path result;
         runDialog(makeOpenFileRequest(videoFilters(), defaultPath), result);
+        return result;
+    }
+
+    std::filesystem::path OpenSlamCaptureFileDialog(const std::filesystem::path& defaultPath) {
+        std::filesystem::path result;
+        runDialog(makeOpenFileRequest(slamCaptureFilters(), defaultPath), result);
         return result;
     }
 

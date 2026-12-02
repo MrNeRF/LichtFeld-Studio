@@ -2124,6 +2124,11 @@ def open_video_file_dialog() -> str:
     Open a file dialog to select a video file. Returns empty string if cancelled.
     """
 
+def open_slam_capture_file_dialog() -> str:
+    """
+    Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
+    """
+
 def open_url(url: str) -> None:
     """Open a URL in the default browser."""
 
