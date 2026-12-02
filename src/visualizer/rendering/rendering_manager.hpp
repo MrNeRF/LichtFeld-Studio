@@ -10,6 +10,8 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/export.hpp"
 #include "core/tensor.hpp"
+#include "core/temporal_playback.hpp"
+#include <tuple>
 #include "core/uuid.hpp"
 #include "dirty_flags.hpp"
 #include "frame_demand.hpp"
@@ -1224,10 +1226,11 @@ namespace lfs::vis {
             const core::SplatData* model = nullptr;
             size_t count = 0;
             const void* rows = nullptr;
+            const void* timeline = nullptr;
             bool operator==(const TemporalMotionSlotKey&) const = default;
         };
         std::vector<TemporalMotionSlotKey> temporal_motion_slots_;
-        std::vector<std::pair<core::Uuid, size_t>> temporal_motion_ranges_;
+        std::vector<std::tuple<core::Uuid, size_t, std::shared_ptr<const core::TemporalPlaybackTimeline>>> temporal_motion_ranges_;
         const core::SplatData* temporal_source_ = nullptr;
         uint64_t temporal_source_generation_ = 0;
         core::Tensor temporal_motion_gpu_;

@@ -3937,6 +3937,8 @@ namespace lfs::training {
                 if (!model) {
                     return std::unexpected("Scene has no training model set");
                 }
+                if (model->playback_timeline)
+                    return std::unexpected("A splat with a clip schedule cannot be used as a training model");
 
                 auto result = StrategyFactory::instance().create(params.optimization.strategy, *model);
                 if (!result) {
@@ -3947,6 +3949,8 @@ namespace lfs::training {
             }
 
             auto& splat = strategy_->get_model();
+            if (splat.playback_timeline)
+                return std::unexpected("A splat with a clip schedule cannot be used as a training model");
 
             // Frozen rows share one learning-rate scale, and the noise must not move.
             if (params.freeze_lr_scale != 0.0f && noise_infill_rows(splat) > 0)

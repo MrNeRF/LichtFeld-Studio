@@ -54,6 +54,11 @@ namespace lfs::io::trigsbin {
                 .smooth_fade = curve == "smoothstep"};
             if (!c.valid(frames))
                 throw std::runtime_error("Invalid TRiGS clip interval");
+            const auto transition = r.value("transitionMode", c.fade_in || c.fade_out ? std::string("opacity_fade") : std::string("hard_cut"));
+            if (r.value("blendMode", std::string("weighted_opacity")) != "weighted_opacity" ||
+                (transition != "opacity_fade" && transition != "hard_cut") ||
+                (transition == "hard_cut" && (c.fade_in || c.fade_out)))
+                throw std::runtime_error("Unsupported TRiGS clip compositing or transition");
             return c;
         }
 
@@ -78,6 +83,16 @@ namespace lfs::io::trigsbin {
         const auto& manifest = file.manifest;
         const auto& semantics = manifest.at("semantics");
         const auto& clock = manifest.at("timeline");
+        if (const auto playback = manifest.find("playback"); playback != manifest.end()) {
+            if (playback->value("blendMode", std::string("weighted_opacity")) != "weighted_opacity" ||
+                playback->value("chunkSelection", std::string("activeFrameRange")) != "activeFrameRange")
+                throw std::runtime_error("Unsupported TRiGS timeline compositing or clip selection");
+            const auto transition = playback->value("transitionMode", std::string("hard_cut"));
+            if (transition != "hard_cut" && transition != "opacity_fade")
+                throw std::runtime_error("Unsupported TRiGS timeline transition");
+            if (playback->contains("loop") && !playback->at("loop").is_boolean())
+                throw std::runtime_error("Invalid TRiGS loop preference");
+        }
         const auto times_domain = semantics.value("dynamicTimesDomain", std::string("clip-local"));
         if ((times_domain != "clip-local" && times_domain != "global") ||
             semantics.value("tensorByteOffsets", std::string("relative_to_payload")) != "relative_to_payload" ||

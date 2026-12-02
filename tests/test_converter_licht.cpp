@@ -27,6 +27,7 @@
 #include "io/project_operations.hpp"
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
+#include "training/training_setup.hpp"
 #include "training/strategies/mcmc.hpp"
 
 namespace fs = std::filesystem;
@@ -404,9 +405,43 @@ namespace {
         EXPECT_DOUBLE_EQ(restored.playback_timeline->clips.at(1).opacity(2.5), 0.15625);
         EXPECT_DOUBLE_EQ(restored.playback_timeline->opacity_cutoff, 0.05);
 
+        TrainingParameters training;
+        training.init_path = path_to_utf8(path);
+        const auto init = lfs::training::loadInitialPointCloud(training, glm::vec3{0.0f});
+        ASSERT_FALSE(init);
+        EXPECT_NE(init.error().user_message().find("clip schedule"), std::string_view::npos);
+
         fs::resize_file(path, fs::file_size(path) - 1);
         EXPECT_FALSE(Loader::create()->load(path, {.full_detail = true}));
-        model->deleted() = Tensor::ones({std::size_t{4}}, Device::CPU, DataType::Bool);
+        ASSERT_TRUE(save_trigsbin(*model, path));
+        const auto blend = manifest_bytes.find("weighted_opacity");
+        ASSERT_NE(blend, std::string::npos);
+        const auto check_bad_blend = [&](const size_t offset) {
+            std::fstream invalid(path, std::ios::in | std::ios::out | std::ios::binary);
+            invalid.seekp(extents[0] + offset);
+            ASSERT_TRUE(invalid.write("invalid_opacity!", 16));
+            invalid.close();
+            const auto unsupported = Loader::create()->load(path, {.validate_only = true});
+            ASSERT_FALSE(unsupported);
+            EXPECT_NE(unsupported.error().message.find("compositing"), std::string::npos);
+            ASSERT_TRUE(save_trigsbin(*model, path));
+        };
+        check_bad_blend(blend);
+        const auto global_blend = manifest_bytes.rfind("weighted_opacity");
+        ASSERT_GT(global_blend, blend);
+        check_bad_blend(global_blend);
+
+        model->deleted().ptr<bool>()[1] = true;
+        model->refresh_deleted_count();
+        ASSERT_EQ(model->apply_deleted(), 2u);
+        ASSERT_TRUE(model->has_temporal_motion());
+        ASSERT_TRUE(model->playback_timeline);
+        ASSERT_EQ(model->playback_timeline->groups.size(), 2u);
+        EXPECT_EQ(model->playback_timeline->groups[0].clip, 1);
+        EXPECT_EQ(model->playback_timeline->groups[1].clip, -1);
+        EXPECT_EQ(model->temporal_rows->at(0), motion->at(0));
+        EXPECT_EQ(model->temporal_rows->at(1), motion->at(2));
+        model->deleted() = Tensor::ones({std::size_t{2}}, Device::CPU, DataType::Bool);
         model->refresh_deleted_count();
         const auto empty_path = dir / "empty.trigsbin";
         EXPECT_FALSE(save_trigsbin(*model, empty_path));
