@@ -1718,6 +1718,14 @@ class _ViewportToolbarController:
             lambda: _ui_label("toolbar.roi_growth_inside", "ROI growth inside"),
         )
         model.bind_func(
+            "cropbox_lr_scale_percent",
+            lambda: f"{round(self._cropbox_lr_scale * 100.0):.0f}%",
+        )
+        model.bind_func(
+            "cropbox_loss_weight_percent",
+            lambda: f"{round(self._cropbox_loss_weight * 100.0):.0f}%",
+        )
+        model.bind_func(
             "cropbox_growth_inside_percent",
             lambda: (
                 f"{round(self._cropbox_growth_inside * 100.0):.0f}%"
@@ -1956,8 +1964,14 @@ class _ViewportToolbarController:
             return dirty
         _node_name, _enabled, _available, lr_scale, loss_weight, growth_inside, crop_at_end = cropbox_toolbar_signature
 
-        dirty |= self._sync_value("cropbox_lr_scale", float(lr_scale))
-        dirty |= self._sync_value("cropbox_loss_weight", float(loss_weight))
+        if self._sync_value("cropbox_lr_scale", float(lr_scale)):
+            dirty = True
+            if self._handle:
+                self._handle.dirty("cropbox_lr_scale_percent")
+        if self._sync_value("cropbox_loss_weight", float(loss_weight)):
+            dirty = True
+            if self._handle:
+                self._handle.dirty("cropbox_loss_weight_percent")
         if self._sync_value("cropbox_growth_inside", float(growth_inside)):
             dirty = True
             if self._handle:
@@ -2123,8 +2137,8 @@ class _ViewportToolbarController:
             return
 
         self._sync_value(name, parsed)
-        if name == "cropbox_growth_inside" and self._handle:
-            self._handle.dirty("cropbox_growth_inside_percent")
+        if self._handle:
+            self._handle.dirty(f"{name}_percent")
         self._last_toolbar_signature = None
         if self._handle:
             request_update = getattr(self._handle, "request_update", None)

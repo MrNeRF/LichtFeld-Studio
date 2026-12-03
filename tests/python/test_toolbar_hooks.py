@@ -1292,6 +1292,8 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     loss_getter, loss_setter = model.bound_binds["cropbox_loss_weight"]
     growth_getter, growth_setter = model.bound_binds["cropbox_growth_inside"]
     growth_percent = model.bound_funcs["cropbox_growth_inside_percent"]
+    lr_percent = model.bound_funcs["cropbox_lr_scale_percent"]
+    loss_percent = model.bound_funcs["cropbox_loss_weight_percent"]
 
     assert controller._gizmo.cropbox_toolbar_signature() == (
         "bicycle_cropbox",
@@ -1304,18 +1306,28 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     )
     assert controller._gizmo._build_crop_settings_records(True)[0]["selected"] is True
 
-    lr_setter("0.35")
-    loss_setter("0.65")
+    model.handle.dirty_calls.clear()
+    # Exact quarter values are common float32 slider stops. The percentage
+    # BindFuncs must refresh immediately, even if polling sees no mismatch.
+    lr_setter("0.25")
+    loss_setter("0.75")
     growth_setter("0.5")
 
     assert set_calls == [
-        ("cropbox_lr_scale", 0.35),
-        ("cropbox_loss_weight", 0.65),
+        ("cropbox_lr_scale", 0.25),
+        ("cropbox_loss_weight", 0.75),
         ("cropbox_growth_inside", 0.5),
     ]
-    assert lr_getter() == "0.350"
-    assert loss_getter() == "0.650"
+    assert all(name in model.handle.dirty_calls for name in (
+        "cropbox_lr_scale_percent",
+        "cropbox_loss_weight_percent",
+        "cropbox_growth_inside_percent",
+    ))
+    assert lr_getter() == "0.250"
+    assert loss_getter() == "0.750"
     assert growth_getter() == "0.50"
+    assert lr_percent() == "25%"
+    assert loss_percent() == "75%"
     assert growth_percent() == "50%"
     assert model.handle.request_update_calls == 3
 
@@ -1337,8 +1349,12 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     assert lr_getter() == "0.420"
     assert loss_getter() == "0.730"
     assert growth_percent() == "100%"
+    assert lr_percent() == "42%"
+    assert loss_percent() == "73%"
     assert "cropbox_lr_scale" in model.handle.dirty_calls
     assert "cropbox_loss_weight" in model.handle.dirty_calls
+    assert "cropbox_lr_scale_percent" in model.handle.dirty_calls
+    assert "cropbox_loss_weight_percent" in model.handle.dirty_calls
     assert "cropbox_growth_inside_percent" in model.handle.dirty_calls
     assert crop_getter() is False
     assert "crop_to_cropbox" in model.handle.dirty_calls

@@ -307,7 +307,7 @@
                                step="0.01"
                                data-value="cropbox_lr_scale"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_lr_scale}}</span>
+                        <span class="slider-value">{{cropbox_lr_scale_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -322,7 +322,7 @@
                                step="0.01"
                                data-value="cropbox_loss_weight"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_loss_weight}}</span>
+                        <span class="slider-value">{{cropbox_loss_weight_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -620,7 +620,7 @@
                                step="0.01"
                                data-value="cropbox_lr_scale"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_lr_scale}}</span>
+                        <span class="slider-value">{{cropbox_lr_scale_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -635,7 +635,7 @@
                                step="0.01"
                                data-value="cropbox_loss_weight"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_loss_weight}}</span>
+                        <span class="slider-value">{{cropbox_loss_weight_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
