@@ -1286,8 +1286,8 @@ class SlamPanel(Panel):
         self._export_future = None
         self._export_dataset_dir = None
         try:
+            future.result()
             if dataset_dir is not None:
-                future.result()
                 # Exit point-cloud preview and release SLAM viewport lock before loading the 3DGS dataset.
                 self._set_viewport_mode("free")
                 settings = lf.get_render_settings()
@@ -1313,6 +1313,10 @@ class SlamPanel(Panel):
                     discard_changes=True,
                 )
         except Exception as error:
+            if dataset_dir is None:
+                lf.log.error(f"Camera Tracking export from the previous project failed: {error}")
+                self._dirty()
+                return
             self._error = str(error)
         self._dirty()
 
