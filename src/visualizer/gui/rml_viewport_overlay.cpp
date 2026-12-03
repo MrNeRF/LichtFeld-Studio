@@ -478,8 +478,15 @@ namespace lfs::vis::gui {
             }
         }
         if (command.toggle || command.frame || command.fps || command.loop || command.reverse) {
-            if (auto state = owner->source_transport_manager_->applyPlySourceTransport(source.uuid, command))
+            if (auto state = owner->source_transport_manager_->applyPlySourceTransport(source.uuid, command)) {
                 owner->setSourceTransport(*owner->source_transport_manager_, std::move(state));
+            } else if (id == "ply-source-frame-number" || id == "ply-source-fps") {
+                auto* input = static_cast<Rml::ElementFormControlInput*>(el);
+                owner->syncing_source_transport_ = true;
+                input->SetValue(id == "ply-source-fps" ? std::format("{:g}", source.fps)
+                                                       : std::format("{}", source.requested_frame + 1));
+                owner->syncing_source_transport_ = false;
+            }
         }
         event.StopPropagation();
     }
@@ -521,6 +528,7 @@ namespace lfs::vis::gui {
         auto* repeat = document_->GetElementById("ply-source-repeat");
         repeat->SetClass("active", state.loop != LoopMode::ONCE);
         repeat->SetClass("ping-pong", state.loop == LoopMode::PING_PONG);
+        repeat->SetAttribute("aria-pressed", state.loop != LoopMode::ONCE ? "true" : "false");
         repeat->SetAttribute("data-tooltip", state.loop == LoopMode::ONCE ? "sequencer.source_once" : state.loop == LoopMode::LOOP ? "sequencer.source_loop"
                                                                                                                                    : "sequencer.source_pingpong");
         auto* range = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById("ply-source-frame"));

@@ -586,10 +586,13 @@ namespace lfs::vis::gui {
         if (const auto* gui = services().guiOrNull()) {
             const auto& transport = gui->sequencerUI();
             const auto revision = transport.sourceTransportRevision();
-            const bool playing = transport.controller().isPlaying();
-            if (transport_revision_ != revision || sequence_playing_ != playing) {
+            const bool playing = transport.controller().isPlaying() ||
+                                 transport.controller().state() == PlaybackState::SCRUBBING;
+            const bool export_locked = gui->isViewportExportLocked();
+            if (transport_revision_ != revision || sequence_playing_ != playing || transport_export_locked_ != export_locked) {
                 transport_revision_ = revision;
                 sequence_playing_ = playing;
+                transport_export_locked_ = export_locked;
                 markStateDirty();
             }
         }

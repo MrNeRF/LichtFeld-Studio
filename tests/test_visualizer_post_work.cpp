@@ -2473,15 +2473,70 @@ namespace lfs::vis {
         const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
         ASSERT_TRUE(last);
         EXPECT_EQ(last->requested_frame, last->frame_count - 1);
+        const auto* renderer = viewer.getRenderingManager();
+        ASSERT_NE(renderer, nullptr);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 3.01);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(second), 10.0);
         EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
         EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.frame = last->frame_count}));
         EXPECT_EQ(sequencer.plySourceTransport(first), last);
+        const auto resampled = sequencer.applyPlySourceTransport(first, {.frame = 36, .fps = 48.0f});
+        ASSERT_TRUE(resampled);
+        EXPECT_EQ(resampled->requested_frame, 36u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.fps = std::numeric_limits<float>::quiet_NaN()}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), resampled);
 
         const auto playing = sequencer.applyPlySourceTransport(second, {.loop = LoopMode::LOOP, .toggle = true});
         ASSERT_TRUE(playing);
         EXPECT_TRUE(playing->playing);
         EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
         EXPECT_FALSE(sequencer.controller().isPlaying());
+
+        const auto reverse = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::PING_PONG, .reverse = true, .toggle = true});
+        ASSERT_TRUE(reverse && reverse->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->reverse);
+        EXPECT_FALSE(sequencer.source_previews_.at(first).clock.playbackReverse());
+        EXPECT_GT(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_GT(renderer->temporal_preview_times_.at(second), 10.0);
+
+        const auto second_time = renderer->temporal_preview_times_.at(second);
+        scene.setNodeVisibility(scene.getNodeByUuid(second)->id, false);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(second).clock.isPlaying());
+        EXPECT_DOUBLE_EQ(sequencer.temporal_positions_.at(second), second_time);
+
+        sequencer.controller().seek(0.5f);
+        sequencer.controller().play();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(first).owns_playhead);
+        EXPECT_NEAR(renderer->temporal_preview_times_.at(first), 2.0 + sequencer.controller().playhead(), 1e-6);
+        sequencer.controller().pause();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto once = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::ONCE, .reverse = true, .toggle = true});
+        ASSERT_TRUE(once && once->playing);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(sequencer.plySourceTransport(first)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto loop = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(loop && loop->playing && loop->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_GT(sequencer.plySourceTransport(first)->requested_frame, 1u);
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->playing);
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(first, {.toggle = true}));
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        scene.removeNodeById(scene.getNodeByUuid(second)->id);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.contains(second));
     }
 
     TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
@@ -2576,6 +2631,16 @@ namespace lfs::vis {
                 EXPECT_FLOAT_EQ(clip->fps, 18.0f);
             if (index != 2)
                 EXPECT_EQ(clip->frames[1].path, second);
+            if (index == 0) {
+                auto& transport = gui->sequencerUI();
+                const auto preview = transport.applyPlySourceTransport(clip->node_uuid, {.frame = clip->frames.size() - 1, .reverse = true, .toggle = true});
+                ASSERT_TRUE(preview && preview->playing && preview->reverse);
+                EXPECT_EQ(preview->requested_frame, clip->frames.size() - 1);
+                EXPECT_FALSE(gui->sequencer().isPlaying());
+                EXPECT_FALSE(gui->sequencer().playbackReverse());
+                (void)transport.scrubToTime(0.0f, false);
+                EXPECT_EQ(transport.plySourceTransport(clip->node_uuid)->requested_frame, 0u);
+            }
         }
     }
 

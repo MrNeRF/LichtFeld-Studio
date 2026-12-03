@@ -5,6 +5,7 @@
 #pragma once
 
 #include "sequencer/sequencer_controller.hpp"
+#include <optional>
 
 namespace lfs::vis {
     struct PlySourceTransport {

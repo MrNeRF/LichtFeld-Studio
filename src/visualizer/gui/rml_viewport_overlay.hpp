@@ -102,8 +102,8 @@ namespace lfs::vis::gui {
         void shutdown();
         void setViewportBounds(glm::vec2 pos, glm::vec2 size, glm::vec2 screen_origin);
         void setViewportContentOffset(float x);
-        // Python may request the next sync from inside a sync; that request survives it.
         void setSourceTransport(SequencerUIManager& manager, std::optional<PlySourceTransport> state);
+        // Python may request the next sync from inside a sync; that request survives it.
         void requestDocumentSync() { document_sync_requested_ = true; }
         void setToolbarPanels(float primary_x, float primary_width, float inset,
                               bool show_secondary = false,

@@ -1286,6 +1286,7 @@ namespace lfs::vis {
         lfs::event::ScopedHandler event_handlers_;
 
         friend class RenderingManagerEventsTest_SceneClearedResetsFrustumLoaderSyncCache_Test;
+        friend class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
         friend class SceneManager;
         friend class AlignDepthIntegrationTest;
         friend struct SplitOutputLifetimeTestAccess;

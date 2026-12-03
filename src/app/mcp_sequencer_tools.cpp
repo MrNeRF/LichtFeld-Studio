@@ -194,8 +194,11 @@ namespace lfs::app {
             if (backend.ply_sequence_status) {
                 const std::string status = backend.ply_sequence_status();
                 if (!status.empty()) {
-                    if (auto parsed = json::parse(status, nullptr, false); !parsed.is_discarded())
+                    if (auto parsed = json::parse(status, nullptr, false); parsed.is_object()) {
+                        if (parsed.contains("requested_frame"))
+                            result["ply_sequence_current_frame"] = parsed["requested_frame"];
                         result["ply_player"] = std::move(parsed);
+                    }
                 }
             }
             return result;

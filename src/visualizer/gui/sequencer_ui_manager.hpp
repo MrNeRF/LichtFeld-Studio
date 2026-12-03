@@ -51,6 +51,7 @@ namespace lfs::vis {
     class SequencerPreviewLayoutTest;
     class SequencerFrameIntegrityTest;
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+    class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
     class SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
     class SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
@@ -103,12 +104,11 @@ namespace lfs::vis {
             [[nodiscard]] bool blocksKeyboard() const;
             [[nodiscard]] bool needsAnimationFrame(bool ui_visible = true) const;
             [[nodiscard]] float preferredFloatingHeight() const;
-            // Serialized status of the active PLY sequence (empty when inactive).
-            // Used by MCP tooling to verify playback/scrub behaviour.
             [[nodiscard]] std::optional<PlySourceTransport> selectedPlySourceTransport() const;
             [[nodiscard]] std::optional<PlySourceTransport> plySourceTransport(const core::Uuid& uuid) const;
             [[nodiscard]] std::optional<PlySourceTransport> applyPlySourceTransport(const core::Uuid& uuid, const PlySourceTransportCommand& command);
             [[nodiscard]] uint64_t sourceTransportRevision() const { return source_transport_revision_; }
+            // Serialized active PLY sequence status, used by MCP playback and scrub.
             [[nodiscard]] std::string plyPlayerStatusJson() const;
             [[nodiscard]] float timelineZoom() const;
             [[nodiscard]] float timelinePan() const;
@@ -120,6 +120,7 @@ namespace lfs::vis {
             friend class lfs::vis::SequencerPreviewLayoutTest;
             friend class lfs::vis::SequencerFrameIntegrityTest;
             friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+            friend class lfs::vis::SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
             friend class lfs::vis::SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
             friend class lfs::vis::SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
@@ -142,8 +143,9 @@ namespace lfs::vis {
             void synchronizeTemporalCapturePreview();
             void applyTemporalCaptureFrame();
             [[nodiscard]] std::optional<size_t> requestedPlySequenceFrame() const {
-                return export_ply_frame_ ? export_ply_frame_ : controller_.currentPlySequenceFrameIndex();
+                return export_ply_frame_ ? export_ply_frame_ : controller_.plySequenceFrameIndex(plyPlaybackClock().playhead());
             }
+            [[nodiscard]] const SequencerController& plyPlaybackClock() const;
             std::optional<size_t> export_ply_frame_;
             void startPlySequenceStreaming(std::vector<std::filesystem::path> paths,
                                            lfs::io::SplatTensorAllocator allocator);
@@ -218,17 +220,23 @@ namespace lfs::vis {
             std::optional<std::chrono::steady_clock::time_point> last_playback_tick_time_;
             std::optional<std::uint64_t> temporal_camera_generation_;
             std::optional<std::uint64_t> temporal_scene_generation_;
+            std::optional<std::uint32_t> temporal_selection_generation_;
             std::optional<std::pair<double, double>> temporal_playback_range_;
             std::optional<core::Uuid> temporal_target_;
             std::unordered_map<core::Uuid, double> temporal_positions_;
-            struct TemporalPreview {
+            struct SourcePreview {
                 SequencerController clock;
                 float fps = DEFAULT_SEQUENCE_FPS;
+                bool reverse = false;
+                bool owns_playhead = false;
             };
-            std::unordered_map<core::Uuid, TemporalPreview> temporal_previews_;
+            std::unordered_map<core::Uuid, SourcePreview> source_previews_;
+            std::optional<float> last_timeline_playhead_;
             std::optional<std::chrono::steady_clock::time_point> object_tick_;
             uint64_t source_transport_revision_ = 0;
             void tickObjectPlayback();
+            void yieldSourceToTimeline(const core::Uuid& uuid);
+            void synchronizeTimelinePlayback();
             [[nodiscard]] bool objectTransportLocked() const;
             bool has_visible_temporal_splats_ = false;
             std::vector<double> temporal_frame_seconds_;
@@ -283,6 +291,7 @@ namespace lfs::vis {
             std::atomic<uint64_t> ply_stream_generation_{0};
             std::atomic<size_t> ply_stream_target_frame_{0};
             std::atomic<bool> ply_stream_target_loop_{false};
+            std::atomic<bool> ply_stream_target_reverse_{false};
             std::vector<std::filesystem::path> ply_stream_paths_;
             lfs::io::SplatTensorAllocator ply_stream_allocator_;
             std::vector<PlyStreamFrameState> ply_stream_states_;

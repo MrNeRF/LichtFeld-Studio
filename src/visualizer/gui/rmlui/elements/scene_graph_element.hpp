@@ -345,6 +345,7 @@ namespace lfs::vis::gui {
         uint64_t last_bound_revision_ = 0;
         uint64_t transport_revision_ = 0;
         bool sequence_playing_ = false;
+        bool transport_export_locked_ = false;
         uint32_t last_selection_generation_ = std::numeric_limits<uint32_t>::max();
         size_t last_training_model_gaussian_count_ = std::numeric_limits<size_t>::max();
         const void* last_loss_color_trainer_ = nullptr;
