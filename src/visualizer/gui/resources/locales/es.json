@@ -2195,6 +2195,7 @@
     "disabled": "Desactivado"
   },
   "image_preview": {
+    "resize_thumbnails": "Arrastra para cambiar el tamaño de las miniaturas, doble clic para restablecer",
     "sam_title": "Máscara · SAM2.1",
     "sam_positive": "Primer plano +",
     "sam_negative": "Fondo −",

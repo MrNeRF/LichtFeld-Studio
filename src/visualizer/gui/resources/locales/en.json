@@ -2206,6 +2206,7 @@
     "disabled": "Disabled"
   },
   "image_preview": {
+    "resize_thumbnails": "Drag to resize thumbnails, double-click to reset",
     "sam_title": "Mask · SAM2.1",
     "sam_positive": "Foreground +",
     "sam_negative": "Background −",

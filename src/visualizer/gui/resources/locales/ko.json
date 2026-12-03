@@ -2195,6 +2195,7 @@
     "disabled": "비활성화됨"
   },
   "image_preview": {
+    "resize_thumbnails": "드래그하여 썸네일 크기 조정, 두 번 클릭하여 초기화",
     "sam_title": "마스크 · SAM2.1",
     "sam_positive": "전경 +",
     "sam_negative": "배경 −",

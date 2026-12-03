@@ -2195,6 +2195,7 @@
     "disabled": "Uitgeschakeld"
   },
   "image_preview": {
+    "resize_thumbnails": "Sleep om de miniaturen te vergroten of verkleinen, dubbelklik om te herstellen",
     "sam_title": "Masker · SAM2.1",
     "sam_positive": "Voorgrond +",
     "sam_negative": "Achtergrond −",

@@ -28,6 +28,11 @@
     border-right-color: @{border};
 }
 
+#filmstrip-resize:hover,
+#filmstrip-resize:active {
+    background-color: @{alpha(primary,0.45)};
+}
+
 #preview-toolbar, #sampled-color-controls, #shortcut-help {
     border-bottom-color: @{border};
     background-color: @{surface};

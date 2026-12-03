@@ -2195,6 +2195,7 @@
     "disabled": "已禁用"
   },
   "image_preview": {
+    "resize_thumbnails": "拖动以调整缩略图大小，双击重置",
     "sam_title": "蒙版 · SAM2.1",
     "sam_positive": "前景 +",
     "sam_negative": "背景 −",

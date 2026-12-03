@@ -2195,6 +2195,7 @@
     "disabled": "Désactivé"
   },
   "image_preview": {
+    "resize_thumbnails": "Faites glisser pour redimensionner les miniatures, double-cliquez pour réinitialiser",
     "sam_title": "Masque · SAM2.1",
     "sam_positive": "Premier plan +",
     "sam_negative": "Arrière-plan −",
