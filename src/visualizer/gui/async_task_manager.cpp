@@ -4330,20 +4330,27 @@ namespace lfs::vis::gui {
         dropSceneReplacement();
         collision_replacement_ = [this, epoch = viewer_->project_lifecycle_->documentEpoch(),
                                   scene_epoch = splat_simplify_scene_epoch_, replacement = std::move(replacement)]() mutable {
-            if (!viewer_->project_lifecycle_->isApplicationClosePending() &&
-                viewer_->project_lifecycle_->documentEpoch() == epoch && splat_simplify_scene_epoch_ == scene_epoch)
-                replacement();
-            else
+            if (viewer_->project_lifecycle_->isApplicationClosePending() ||
+                viewer_->project_lifecycle_->documentEpoch() != epoch || splat_simplify_scene_epoch_ != scene_epoch) {
                 LOG_WARN("Discarding stale collision scene replacement");
+                return false;
+            }
+            replacement();
+            return true;
         };
         return true;
     }
 
-    void AsyncTaskManager::runAfterPendingSceneReplacement(std::move_only_function<void()> action) {
+    bool AsyncTaskManager::deferUntilSceneReplacement(std::move_only_function<void()> action) {
+        if (!collision_replacement_)
+            return false;
         collision_replacement_ = [replacement = std::move(collision_replacement_), action = std::move(action)]() mutable {
-            replacement();
+            if (!replacement())
+                return false;
             action();
+            return true;
         };
+        return true;
     }
 
     void AsyncTaskManager::cancelCollision() {
