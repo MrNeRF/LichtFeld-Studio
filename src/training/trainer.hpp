@@ -64,10 +64,6 @@ namespace lfs::core {
     class Scene;
 }
 
-namespace lfs::training {
-    struct TemporalMotion;
-}
-
 namespace lfs::vis {
     class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;

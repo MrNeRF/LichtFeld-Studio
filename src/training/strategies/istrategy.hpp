@@ -19,6 +19,10 @@ namespace lfs::io {
     class PipelinedImageLoader;
 }
 
+namespace lfs::core {
+    struct TemporalMotion;
+}
+
 namespace lfs::training {
 
     struct FastGSFusedMrnfHooks;
@@ -127,8 +131,8 @@ namespace lfs::training {
         virtual bool regularize_rendered_only() const { return false; }
     };
 
-    struct TemporalMotion;
     class TemporalMotionState;
+    using core::TemporalMotion;
 
     // Strategies implementing this interface keep motion rows aligned with their model.
     class ITemporalTrainingStrategy {
