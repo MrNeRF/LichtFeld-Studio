@@ -31,6 +31,50 @@ namespace lfs::io::project {
 
     } // namespace
 
+    namespace {
+        constexpr size_t timeline_header = 40, clip_bytes = 64, group_bytes = 16;
+        constexpr size_t max_timeline_bytes = 64 * 1024 * 1024;
+    } // namespace
+
+    lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
+    decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range) {
+        using namespace chapter_binary;
+        if (bytes.size() < timeline_header || bytes.size() > max_timeline_bytes)
+            return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback timeline length");
+        auto result = std::make_shared<core::TemporalPlaybackTimeline>();
+        size_t offset = 0;
+        const auto next = [&] { const auto v = read_u64(bytes, offset); offset += 8; return v; };
+        result->fps = std::bit_cast<double>(next());
+        result->frames = std::bit_cast<int64_t>(next());
+        result->opacity_cutoff = std::bit_cast<double>(next());
+        const auto clips = next(), groups = next();
+        if (clips == 0 || clips > (bytes.size() - offset) / clip_bytes ||
+            groups > (bytes.size() - offset - clips * clip_bytes) / group_bytes ||
+            bytes.size() != offset + clips * clip_bytes + groups * group_bytes)
+            return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback timeline");
+        const auto index = [&] { return std::bit_cast<int64_t>(next()); };
+        result->clips.reserve(clips);
+        for (size_t i = 0; i < clips; ++i) {
+            core::TemporalPlaybackClip c{index(), index(), index(), index(), index(), index(), index()};
+            const auto smooth = next();
+            if (smooth > 1)
+                return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback clip");
+            c.smooth_fade = smooth != 0;
+            result->clips.push_back(c);
+        }
+        result->groups.reserve(groups);
+        for (size_t i = 0; i < groups; ++i) {
+            const auto count = next();
+            const auto clip = index();
+            if (clip < -1 || clip > INT32_MAX)
+                return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback row group");
+            result->groups.push_back({static_cast<size_t>(count), static_cast<int>(clip)});
+        }
+        if (!result->valid(rows, range.first_seconds, range.last_seconds))
+            return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback schedule");
+        return std::shared_ptr<const core::TemporalPlaybackTimeline>(std::move(result));
+    }
+
     bool has_temporal_splat_prefix(const std::span<const std::byte> bytes) noexcept {
         return bytes.size() >= magic.size() && std::ranges::equal(bytes.first(magic.size()), magic);
     }
@@ -40,7 +84,8 @@ namespace lfs::io::project {
         using namespace chapter_binary;
         if (bytes.size() < header_bytes || payload_bytes < header_bytes || !has_temporal_splat_prefix(bytes))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat header");
-        if (read_u16(bytes, 6) != 1)
+        const auto version = read_u16(bytes, 6);
+        if (version != 1 && version != 2)
             return temporal_error(lfs::ErrorCode::Unsupported, "Unsupported temporal splat version");
 
         const auto canonical_length = read_u64(bytes, 8);
@@ -52,12 +97,16 @@ namespace lfs::io::project {
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat dimensions or time range");
 
         const size_t motion_bytes = payload_bytes - header_bytes - static_cast<size_t>(canonical_length);
-        if (motion_bytes % sizeof(TemporalSplatRow) != 0 || count != motion_bytes / sizeof(TemporalSplatRow))
+        if (count > motion_bytes / sizeof(TemporalSplatRow))
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat motion length");
+        const auto tail = static_cast<size_t>(motion_bytes - count * sizeof(TemporalSplatRow));
+        if ((version == 1 && tail != 0) || (version == 2 && (tail < timeline_header || tail > max_timeline_bytes)))
+            return temporal_error(lfs::ErrorCode::DataLoss, "Invalid temporal splat timeline length");
         return TemporalSplatPayloadHeader{
             static_cast<size_t>(canonical_length),
             static_cast<size_t>(count),
-            {first, last}};
+            {first, last},
+            tail};
     }
 
     lfs::Result<TemporalSplatPayloadView>
@@ -65,9 +114,16 @@ namespace lfs::io::project {
         auto header = parse_temporal_splat_header(bytes, bytes.size());
         if (!header)
             return std::move(header).error();
-        return TemporalSplatPayloadView{bytes.subspan(header_bytes, header->canonical_bytes),
-                                        bytes.subspan(header_bytes + header->canonical_bytes),
-                                        header->time_range.first_seconds, header->time_range.last_seconds};
+        TemporalSplatPayloadView view{bytes.subspan(header_bytes, header->canonical_bytes),
+                                      bytes.subspan(header_bytes + header->canonical_bytes, header->row_count * sizeof(TemporalSplatRow)),
+                                      header->time_range.first_seconds, header->time_range.last_seconds};
+        if (header->timeline_bytes) {
+            auto timeline = decode_playback_timeline(bytes.last(header->timeline_bytes), header->row_count, header->time_range);
+            if (!timeline)
+                return std::move(timeline).error();
+            view.timeline_ = std::move(*timeline);
+        }
+        return view;
     }
 
     lfs::Result<TemporalSplatPayloadView> parse_temporal_splat_payload(const std::span<const std::byte> bytes) {
@@ -88,6 +144,7 @@ namespace lfs::io::project {
         TemporalSplatPlayback result;
         result.first_seconds = first_seconds_;
         result.last_seconds = last_seconds_;
+        result.timeline = timeline_;
         result.rows.resize(row_count());
         std::memcpy(result.rows.data(), motion_rows_.data(), motion_rows_.size());
         return result;
@@ -100,6 +157,7 @@ namespace lfs::io::project {
         size_t payload_bytes = 0;
         size_t total_bytes = 0;
         if (canonical_splat.empty() || playback.rows.empty() ||
+            (playback.timeline && !playback.timeline->valid(playback.rows.size(), playback.first_seconds, playback.last_seconds)) ||
             !core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds}.valid() ||
             !std::ranges::all_of(playback.rows, core::valid_temporal_splat_row<double>) ||
             !checked_mul(playback.rows.size(), sizeof(TemporalSplatRow), payload_bytes) ||
@@ -107,15 +165,46 @@ namespace lfs::io::project {
             !checked_add(total_bytes, header_bytes, total_bytes))
             return temporal_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal splat playback data");
 
+        const size_t timeline_start = total_bytes;
+        if (const auto& t = playback.timeline) {
+            size_t clips{}, groups{};
+            if (!checked_mul(t->clips.size(), clip_bytes, clips) || !checked_mul(t->groups.size(), group_bytes, groups) ||
+                !checked_add(total_bytes, timeline_header, total_bytes) || !checked_add(total_bytes, clips, total_bytes) ||
+                !checked_add(total_bytes, groups, total_bytes) || total_bytes - timeline_start > max_timeline_bytes)
+                return temporal_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal splat timeline length");
+        }
         std::vector<std::byte> bytes(total_bytes);
         std::ranges::copy(magic, bytes.begin());
-        write_u16(bytes, 6, 1);
+        write_u16(bytes, 6, playback.timeline ? 2 : 1);
         write_u64(bytes, 8, canonical_splat.size());
         write_u64(bytes, 16, playback.rows.size());
         write_u64(bytes, 24, std::bit_cast<std::uint64_t>(playback.first_seconds));
         write_u64(bytes, 32, std::bit_cast<std::uint64_t>(playback.last_seconds));
         std::memcpy(bytes.data() + header_bytes, canonical_splat.data(), canonical_splat.size());
         std::memcpy(bytes.data() + header_bytes + canonical_splat.size(), playback.rows.data(), payload_bytes);
+        if (const auto& t = playback.timeline) {
+            size_t offset = timeline_start;
+            const auto put = [&](uint64_t v) { write_u64(bytes, offset, v); offset += 8; };
+            put(std::bit_cast<uint64_t>(t->fps));
+            put(t->frames);
+            put(std::bit_cast<uint64_t>(t->opacity_cutoff));
+            put(t->clips.size());
+            put(t->groups.size());
+            for (const auto& c : t->clips) {
+                put(c.active_start);
+                put(c.active_end);
+                put(c.core_start);
+                put(c.core_end);
+                put(c.local_origin);
+                put(c.fade_in);
+                put(c.fade_out);
+                put(c.smooth_fade);
+            }
+            for (const auto& g : t->groups) {
+                put(g.rows);
+                put(static_cast<uint64_t>(g.clip));
+            }
+        }
         return bytes;
     }
 } // namespace lfs::io::project

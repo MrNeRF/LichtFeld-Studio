@@ -77,6 +77,15 @@ coordinate system of the canonical splat model. The capture range may be
 shorter than the support of individual splats.
 
 Temporal SPLT requires the `TEMPORAL_SPLATS_V1` reader and writer capabilities.
+An imported model with a clip schedule uses envelope version 2 and also requires
+`TEMPORAL_PLAYBACK_TIMELINE_V1` (bit 16). After the motion rows it stores the
+frame rate, frame count, opacity cutoff, clip count and row-group count as
+five little-endian 64-bit values. The rate and cutoff are IEEE 754 doubles.
+Each clip stores eight 64-bit values for its active start and exclusive end,
+core start and exclusive end, local frame origin, fade-in and fade-out lengths,
+and smoothstep flag. Each consecutive row group stores its row count and signed
+clip index. Index −1 identifies the global static background. The groups cover
+the canonical rows exactly once. Models without a clip schedule use version 1.
 The project loader hydrates the canonical model and motion together for playback.
 Readers that only accept static splats reject this payload.
 The project contains the model for playback and has no resumable checkpoint.

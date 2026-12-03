@@ -5693,6 +5693,7 @@ namespace lfs::core {
                 auto result = std::make_unique<SplatData>(
                     source->render_pose(source->means_raw(), source->rotation_raw(), source->opacity_raw()));
                 result->temporal_rows = source->temporal_rows;
+                result->playback_timeline = source->playback_timeline;
                 result->temporal_time_range = source->temporal_time_range;
                 return limit_degree(std::move(result));
             }

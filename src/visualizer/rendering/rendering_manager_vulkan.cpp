@@ -64,7 +64,7 @@ namespace lfs::vis {
         constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
 
         [[nodiscard]] core::Tensor uploadTemporalMotion(const core::Scene& scene, const core::SplatData& model,
-                                                        std::vector<std::pair<core::Uuid, size_t>>& ranges) {
+                                                        std::vector<std::tuple<core::Uuid, size_t, std::shared_ptr<const core::TemporalPlaybackTimeline>>>& ranges) {
             ranges.clear();
             const auto slots = scene.getCombinedSplatNodeSlots(&model);
             if (!std::ranges::any_of(slots, [](const auto& slot) {
@@ -80,7 +80,14 @@ namespace lfs::vis {
                 const auto* source = slot.node ? slot.node->model.get() : nullptr;
                 if (!source || source->size() > model.size() - offset)
                     return {};
-                ranges.emplace_back(slot.node->uuid, source->size());
+                if (const auto& timeline = source->playback_timeline;
+                    timeline && (!source->has_temporal_motion() ||
+                                 !timeline->valid(source->size(), source->temporal_time_range->first_seconds,
+                                                  source->temporal_time_range->last_seconds))) {
+                    LOG_ERROR("Invalid temporal playback schedule for splat '{}'", slot.node->name);
+                    return {};
+                }
+                ranges.emplace_back(slot.node->uuid, source->size(), source->playback_timeline);
                 lfs::training::pack_temporal_motion_rows(*source, destination + offset * word_count);
                 offset += source->size();
             }
@@ -5654,6 +5661,7 @@ namespace lfs::vis {
                 .model = source,
                 .count = source ? source->size() : 0,
                 .rows = source ? static_cast<const void*>(source->temporal_rows.get()) : nullptr,
+                .timeline = source ? static_cast<const void*>(source->playback_timeline.get()) : nullptr,
             });
         }
         if (temporal_sample_live_revision_ || temporal_source_ != model || temporal_motion_slots_ != current_slots) {
@@ -5667,17 +5675,14 @@ namespace lfs::vis {
         if (temporal_motion_gpu_.is_valid()) {
             if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
                 std::vector<lfs::training::TemporalRasterRange> ranges;
-                if (!temporal_preview_times_.empty()) {
+                if (!temporal_motion_ranges_.empty()) {
                     ranges.reserve(temporal_motion_ranges_.size());
-                    for (const auto& [uuid, count] : temporal_motion_ranges_) {
+                    for (const auto& [uuid, count, timeline] : temporal_motion_ranges_) {
                         const auto preview = temporal_preview_times_.find(uuid);
                         const double seconds = preview == temporal_preview_times_.end()
                                                    ? *temporal_splat_seconds_
                                                    : preview->second;
-                        if (!ranges.empty() && ranges.back().seconds == seconds)
-                            ranges.back().count += count;
-                        else
-                            ranges.push_back({count, seconds});
+                        lfs::training::append_playback_ranges(ranges, count, timeline.get(), seconds);
                     }
                 }
                 const cudaStream_t stream =

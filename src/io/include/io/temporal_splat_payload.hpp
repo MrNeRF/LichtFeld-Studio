@@ -5,7 +5,9 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/temporal_splat_row.hpp"
+#include <memory>
 
 #include <array>
 #include <cstddef>
@@ -21,6 +23,7 @@ namespace lfs::io::project {
         size_t canonical_bytes;
         size_t row_count;
         core::TemporalSplatTimeRange time_range;
+        size_t timeline_bytes{};
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadHeader>
@@ -30,7 +33,11 @@ namespace lfs::io::project {
         double first_seconds = 0.0;
         double last_seconds = 0.0;
         std::vector<TemporalSplatRow> rows;
+        std::shared_ptr<const core::TemporalPlaybackTimeline> timeline;
     };
+
+    [[nodiscard]] LFS_IO_API lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
+    decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range);
 
     class LFS_IO_API TemporalSplatPayloadView;
 
@@ -58,6 +65,7 @@ namespace lfs::io::project {
         std::span<const std::byte> motion_rows_;
         double first_seconds_;
         double last_seconds_;
+        std::shared_ptr<const core::TemporalPlaybackTimeline> timeline_;
     };
 
     [[nodiscard]] LFS_IO_API bool has_temporal_splat_prefix(std::span<const std::byte> bytes) noexcept;

@@ -91,7 +91,33 @@ namespace lfs::training {
     struct TemporalRasterRange {
         std::size_t count;
         double seconds;
+        double clip_opacity = 1.0;
+        double opacity_cutoff = 0.0;
     };
+
+    inline void append_playback_ranges(std::vector<TemporalRasterRange>& ranges, size_t count,
+                                       const core::TemporalPlaybackTimeline* timeline, double seconds) {
+        const auto append = [&](size_t rows, double opacity, double cutoff) {
+            if (!ranges.empty() && ranges.back().seconds == seconds &&
+                ranges.back().clip_opacity == opacity && ranges.back().opacity_cutoff == cutoff)
+                ranges.back().count += rows;
+            else
+                ranges.push_back({rows, seconds, opacity, cutoff});
+        };
+        if (!timeline) {
+            append(count, 1.0, 0.0);
+            return;
+        }
+        for (const auto& group : timeline->groups) {
+            if (group.rows > count)
+                throw std::invalid_argument("Invalid playback group size");
+            append(group.rows, group.clip < 0 ? 1.0 : timeline->clips.at(group.clip).opacity(seconds * timeline->fps),
+                   timeline->opacity_cutoff);
+            count -= group.rows;
+        }
+        if (count)
+            throw std::invalid_argument("Playback groups do not cover the model");
+    }
 
     inline TemporalRasterTensors deform_temporal_tensors(
         const lfs::core::Tensor& means, const lfs::core::Tensor& rotations,
@@ -131,22 +157,22 @@ namespace lfs::training {
         for (auto* tensor : {&result.means, &result.rotations, &result.logits})
             tensor->set_stream(stream);
         const auto* motion = reinterpret_cast<const TemporalMotion*>(sample.motion.ptr<std::int32_t>());
-        const auto deform = [&](const size_t first, const size_t size, const double seconds) {
+        const auto deform = [&](const size_t first, const size_t size, const double seconds, double opacity, double cutoff) {
             deform_temporal_rows({means.ptr<float>() + first * 3, rotations.ptr<float>() + first * 4,
                                   logits.ptr<float>() + first},
                                  motion + first, size, seconds,
                                  {result.means.ptr<float>() + first * 3, result.rotations.ptr<float>() + first * 4,
                                   result.logits.ptr<float>() + first},
-                                 stream);
+                                 stream, opacity, cutoff);
         };
         if (ranges.empty()) {
             if (count > 0)
-                deform(0, count, sample.seconds);
+                deform(0, count, sample.seconds, 1.0, 0.0);
         } else {
             size_t first = 0;
             for (const auto& range : ranges) {
                 if (range.count > 0)
-                    deform(first, range.count, range.seconds);
+                    deform(first, range.count, range.seconds, range.clip_opacity, range.opacity_cutoff);
                 first += range.count;
             }
         }

@@ -10,6 +10,7 @@
 #include "core/splat_data.hpp"
 #include "io/error.hpp"
 #include "io/formats/rad.hpp"
+#include "io/loaders/animated_splat_loader.hpp"
 #include "io/loaders/blender_loader.hpp"
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
@@ -34,6 +35,7 @@ namespace lfs::io {
 
         // Register default loaders
         registry_->registerLoader(std::make_unique<PLYLoader>());
+        registry_->registerLoader(std::make_unique<AnimatedSplatLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
         registry_->registerLoader(std::make_unique<SsogLoader>());
         registry_->registerLoader(std::make_unique<SpzLoader>());
@@ -168,6 +170,9 @@ namespace lfs::io {
                 migrated.refresh_deleted_count();
             }
             auto lod_tree = std::move(model.lod_tree);
+            migrated.temporal_rows = std::move(model.temporal_rows);
+            migrated.temporal_time_range = model.temporal_time_range;
+            migrated.playback_timeline = std::move(model.playback_timeline);
             model = std::move(migrated);
             model.lod_tree = std::move(lod_tree);
             model.set_tensor_allocator(allocator);

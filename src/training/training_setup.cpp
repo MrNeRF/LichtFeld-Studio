@@ -435,6 +435,8 @@ namespace lfs::training {
                 return initFileError(std::format("'{}': invalid SplatData", path_utf8));
             }
 
+            if ((*splat_ptr)->playback_timeline)
+                return initFileError("A splat with a clip schedule cannot initialize training");
             auto preview = pointCloudPreviewFromSplat(**splat_ptr);
             if (!preview || preview->size() <= 0) {
                 return initFileError(std::format("'{}' contains no points", path_utf8));
@@ -549,6 +551,8 @@ namespace lfs::training {
                                                                .user_message()));
                     }
                     warnIfMeshResolutionIgnored(params.optimization);
+                    if ((*splat_ptr)->playback_timeline)
+                        return std::unexpected("A splat with a clip schedule cannot initialize training");
                     model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
                 }
             }
@@ -597,6 +601,8 @@ namespace lfs::training {
                                                    lfs::core::path_to_utf8(path)));
             }
 
+            if ((*splat_ptr)->playback_timeline)
+                return std::unexpected("A splat with a clip schedule cannot be added to training");
             auto model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
             applyTrainingSHDegree(*model, target_degree);
             LOG_INFO("Loaded added splat {}: {} Gaussians (sh={})",

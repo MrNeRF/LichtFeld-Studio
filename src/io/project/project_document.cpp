@@ -56,6 +56,10 @@ namespace lfs::io::project {
             if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.is_temporal(); })) {
                 commit.extra_reader_capabilities.set(TEMPORAL_SPLATS_V1);
                 commit.extra_writer_capabilities.set(TEMPORAL_SPLATS_V1);
+                if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_playback_timeline(); })) {
+                    commit.extra_reader_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
+                    commit.extra_writer_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
+                }
             }
         }
 

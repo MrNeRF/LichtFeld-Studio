@@ -733,7 +733,8 @@ namespace lfs::core {
                                   RAD,
                                   SSOG,
                                   GLB,
-                                  LICHT };
+                                  LICHT,
+                                  TRIGSBIN };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -745,6 +746,7 @@ namespace lfs::core {
             case OutputFormat::SPZ: return ".spz";
             case OutputFormat::GLB: return ".glb";
             case OutputFormat::LICHT: return ".licht";
+            case OutputFormat::TRIGSBIN: return ".trigsbin";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";
@@ -773,6 +775,7 @@ namespace lfs::core {
             std::filesystem::path input_path;
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;
+            std::optional<double> output_fps;
             int sh_degree = 3; // 0-3, -1 = keep original
             int sog_iterations = 10;
             int lod_levels = 4;

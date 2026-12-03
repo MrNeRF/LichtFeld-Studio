@@ -427,6 +427,28 @@ TEST(ShValueStorageTest, ViewerExternalBindAcceptsCompleteQ16PairWithoutRehome) 
     sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
 }
 
+TEST(ShValueStorageTest, ViewerExternalBindRetainsClipPlayback) {
+    auto splat = make_random_sh3(64);
+    auto motion = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(splat.size());
+    auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+    timeline->fps = 2;
+    timeline->frames = 4;
+    timeline->clips = {{0, 4, 0, 4}};
+    timeline->groups = {{splat.size(), 0}};
+    splat.temporal_rows = motion;
+    splat.temporal_time_range = lfs::core::TemporalSplatTimeRange{0, 1.5};
+    splat.playback_timeline = timeline;
+
+    int allocations = 0;
+    const auto result = lfs::io::migrateSplatTensorsToAllocator(splat, counting_viewer_allocator(allocations));
+    ASSERT_TRUE(result.has_value()) << result.error().format();
+    ASSERT_GT(allocations, 0);
+    EXPECT_TRUE(splat.has_temporal_motion());
+    EXPECT_EQ(splat.temporal_rows, motion);
+    EXPECT_EQ(splat.playback_timeline, timeline);
+    EXPECT_EQ(splat.temporal_time_range->last_seconds, 1.5);
+}
+
 TEST(ShValueStorageTest, ViewerExternalBindRehomesDegradedQ16BoundsAsPair) {
     sh_value::set_sh_value_quant_enabled_for_testing(true);
     auto splat = make_random_sh3(64);

@@ -309,6 +309,8 @@ add_library(lfs_io STATIC
         loaders/missing_dataset_images.hpp
         loaders/ply_loader.hpp
         loaders/ply_loader.cpp
+        loaders/animated_splat_loader.cpp
+        formats/trigsbin.cpp
         loaders/colmap_loader.hpp
         loaders/colmap_loader.cpp
         loaders/blender_loader.hpp

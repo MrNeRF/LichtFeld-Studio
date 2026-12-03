@@ -65,8 +65,10 @@ namespace lfs::training {
             return q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z == 0.0;
         }
 
+        template <bool ApplyClipOpacity>
         __global__ void deform_kernel(TemporalRasterRows<const float> canonical, const TemporalMotion* motion,
-                                      std::size_t count, double seconds, TemporalRasterRows<float> deformed) {
+                                      std::size_t count, double seconds, TemporalRasterRows<float> deformed,
+                                      double clip_opacity, double cutoff) {
             const std::size_t row = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (row >= count)
                 return;
@@ -84,12 +86,15 @@ namespace lfs::training {
             deformed.rotations[row * 4 + 3] = static_cast<float>(q.z);
 
             const double raw = canonical.logits[row];
-            if (pose.visibility == 0.0) {
+            double visibility = pose.visibility;
+            if constexpr (ApplyClipOpacity)
+                visibility = clip_opacity * fmax(visibility - cutoff, 0.0) / (1.0 - cutoff);
+            if (visibility == 0.0) {
                 deformed.logits[row] = -80.f;
-            } else if (pose.visibility == 1.0) {
+            } else if (visibility == 1.0) {
                 deformed.logits[row] = static_cast<float>(raw);
             } else {
-                const double log_alpha = log_opacity(raw) + log(pose.visibility);
+                const double log_alpha = log_opacity(raw) + log(visibility);
                 deformed.logits[row] = static_cast<float>(log_alpha - log(-expm1(log_alpha)));
             }
         }
@@ -149,11 +154,14 @@ namespace lfs::training {
 
     void deform_temporal_rows(TemporalRasterRows<const float> canonical, const TemporalMotion* motion,
                               const std::size_t count, const double seconds, TemporalRasterRows<float> deformed,
-                              const cudaStream_t stream) {
+                              const cudaStream_t stream, const double clip_opacity, const double opacity_cutoff) {
         if (count == 0)
             return;
         const auto blocks = static_cast<unsigned>((count - 1) / BLOCK_SIZE + 1);
-        deform_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(canonical, motion, count, seconds, deformed);
+        if (clip_opacity == 1.0 && opacity_cutoff == 0.0)
+            deform_kernel<false><<<blocks, BLOCK_SIZE, 0, stream>>>(canonical, motion, count, seconds, deformed, 1.0, 0.0);
+        else
+            deform_kernel<true><<<blocks, BLOCK_SIZE, 0, stream>>>(canonical, motion, count, seconds, deformed, clip_opacity, opacity_cutoff);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.temporal_motion.forward");
     }
 

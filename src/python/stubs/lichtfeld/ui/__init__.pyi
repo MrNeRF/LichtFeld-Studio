@@ -2084,6 +2084,11 @@ def save_spz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
     """
 
+def save_trigsbin_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for a TRiGS file. Returns empty string if cancelled.
+    """
+
 def save_glb_file_dialog(default_name: str = 'export') -> str:
     """
     Open a save file dialog for GLB (SPZ glTF) files. Returns empty string if cancelled.

@@ -944,6 +944,7 @@ namespace lfs::core {
             copy._shN.reserve(copy._shN.shape()[0]);
         }
         copy.temporal_rows = temporal_rows;
+        copy.playback_timeline = playback_timeline;
         copy.temporal_time_range = temporal_time_range;
         return copy;
     }
@@ -1018,6 +1019,7 @@ namespace lfs::core {
             std::memory_order_relaxed);
         copy._frozen_ranges = _frozen_ranges;
         copy.temporal_rows = temporal_rows;
+        copy.playback_timeline = playback_timeline;
         copy.temporal_time_range = temporal_time_range;
         return copy;
     }
@@ -1046,6 +1048,7 @@ namespace lfs::core {
           lod_tree(std::move(other.lod_tree)),
           temporal_rows(std::move(other.temporal_rows)),
           temporal_time_range(std::exchange(other.temporal_time_range, std::nullopt)),
+          playback_timeline(std::move(other.playback_timeline)),
           _frozen_ranges(std::move(other._frozen_ranges)) {
         // Reset the moved-from object
         other._active_sh_degree = 0;
@@ -1079,6 +1082,7 @@ namespace lfs::core {
             // Move LOD tree
             lod_tree = std::move(other.lod_tree);
             temporal_rows = std::move(other.temporal_rows);
+            playback_timeline = std::move(other.playback_timeline);
             temporal_time_range = std::exchange(other.temporal_time_range, std::nullopt);
             _deleted_count.store(other._deleted_count.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
@@ -2052,6 +2056,24 @@ namespace lfs::core {
             return kept;
         };
         auto gathered = gather(source.temporal_rows);
+        if (source.playback_timeline) {
+            auto kept = std::make_shared<TemporalPlaybackTimeline>(*source.playback_timeline);
+            kept->groups.clear();
+            std::vector<size_t> ends;
+            size_t end = 0;
+            for (const auto& group : source.playback_timeline->groups) {
+                end += group.rows;
+                ends.push_back(end);
+            }
+            for (const int index : indices) {
+                const auto group = std::upper_bound(ends.begin(), ends.end(), size_t(index)) - ends.begin();
+                const int clip = source.playback_timeline->groups.at(group).clip;
+                if (kept->groups.empty() || kept->groups.back().clip != clip)
+                    kept->groups.push_back({0, clip});
+                ++kept->groups.back().rows;
+            }
+            playback_timeline = std::move(kept);
+        }
         temporal_time_range = source.temporal_time_range;
         temporal_rows = std::move(gathered);
     }
@@ -2223,6 +2245,7 @@ namespace lfs::core {
             }
             clear_deleted();
             temporal_rows = std::move(kept_motion.temporal_rows);
+            playback_timeline = std::move(kept_motion.playback_timeline);
 
             const size_t removed = old_size - new_size;
             LOG_INFO("apply_deleted: removed {} gaussians ({} -> {})", removed, old_size, new_size);

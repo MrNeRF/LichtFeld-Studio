@@ -568,8 +568,8 @@ namespace {
             return {};
         }
 
-        constexpr std::array<std::string_view, 18> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume",
+        constexpr std::array<std::string_view, 19> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume", ".trigsbin",
             ".usd", ".usda", ".usdc", ".usdz",
             ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
         const auto is_supported = [&](const std::filesystem::path& p) {
@@ -2370,16 +2370,18 @@ namespace {
         "\n"
         "SUPPORTED FORMATS:\n"
         "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .rad, .resume (checkpoint),\n"
-        "          .licht (visible splat nodes of a project with their transforms and enabled crops)\n"
-        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht\n"
+        "          .licht (visible splat nodes of a project with their transforms and enabled crops), .trigsbin\n"
+        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht, .trigsbin\n"
         "  SPZ:    --spz-version 4 (default, zstd) or 3 (legacy gzip)\n"
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "  Scripts:  --capabilities prints stable feature identifiers, one per line\n"
         "\n";
 
+    constexpr std::string_view CONVERT_OUTPUT_FORMATS = "ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht, trigsbin";
+
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
-    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\n";
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\ntrigsbin-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =
@@ -2424,13 +2426,14 @@ namespace {
         namespace param = lfs::core::param;
 
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
-        ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal PLY or .licht into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
+        ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
+        ::args::ValueFlag<double> output_fps(parser, "fps", "Frame rate of an animated delivery file", {"output-fps"});
         ::args::HelpFlag help(parser, "help", "Display help menu", {'h', "help"});
         ::args::Positional<std::string> input(parser, "input", "Input file or directory");
         ::args::Positional<std::string> output(parser, "output", "Output file (optional)");
         ::args::ValueFlag<std::string> output_flag(parser, "path", "Output file or SSOG directory", {'o', "output"});
         ::args::ValueFlag<int> sh_degree(parser, "degree", "SH degree [0-3], -1 to keep original (default: -1)", {"sh-degree"});
-        ::args::ValueFlag<std::string> format(parser, "format", "Output format: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht", {'f', "format"});
+        ::args::ValueFlag<std::string> format(parser, "format", std::format("Output format: {}", CONVERT_OUTPUT_FORMATS), {'f', "format"});
         ::args::ValueFlag<int> spz_version(parser, "version", "SPZ container version: 3 (legacy gzip) or 4 (zstd, default)", {"spz-version"});
         ::args::Flag no_provenance(parser, "no-provenance", "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded", {"no-provenance"});
         SogFlags sog_flags(parser);
@@ -2469,6 +2472,8 @@ namespace {
             return std::unexpected(log_level_error);
 
         const auto convert_format = [](const std::string& value) {
+            if (value == "trigsbin" || value == ".trigsbin")
+                return std::optional{param::OutputFormat::TRIGSBIN};
             return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
         };
         param::ConvertParameters params;
@@ -2503,7 +2508,7 @@ namespace {
             if (const auto fmt = convert_format(::args::get(format))) {
                 params.format = *fmt;
             } else {
-                return std::unexpected(std::format("Invalid format '{}'. Use: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht", ::args::get(format)));
+                return std::unexpected(std::format("Invalid format '{}'. Use: {}", ::args::get(format), CONVERT_OUTPUT_FORMATS));
             }
         } else if (!sequence_fps && !params.output_path.empty()) {
             if (const auto fmt = convert_format(lfs::core::path_to_utf8(params.output_path.extension()))) {
@@ -2513,6 +2518,11 @@ namespace {
             }
         }
 
+        if (output_fps) {
+            params.output_fps = ::args::get(output_fps);
+            if (params.format != param::OutputFormat::TRIGSBIN || sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
+                return std::unexpected("--output-fps requires animated output and a positive finite frame rate");
+        }
         if (sequence_fps) {
             params.sequence_fps = ::args::get(sequence_fps);
             if (!params.valid_sequence_output())

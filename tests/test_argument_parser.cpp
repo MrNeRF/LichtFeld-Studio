@@ -1524,7 +1524,7 @@ TEST(ArgumentParserTest, ConvertNoProvenanceDisablesStamp) {
     EXPECT_FALSE(mode->params.include_provenance);
 }
 
-TEST(ArgumentParserTest, ConvertHelpListsLichtProjectInput) {
+TEST(ArgumentParserTest, ConvertHelpListsLichtProjectAndTrigsFormats) {
     const char* argv[] = {"LichtFeld-Studio", "convert", "--help"};
     testing::internal::CaptureStdout();
     auto parsed = lfs::core::args::parse_args(static_cast<int>(std::size(argv)), argv);
@@ -1534,6 +1534,33 @@ TEST(ArgumentParserTest, ConvertHelpListsLichtProjectInput) {
     EXPECT_TRUE(std::holds_alternative<lfs::core::args::HelpMode>(*parsed));
     EXPECT_NE(help.find(".licht (visible splat nodes of a project"), std::string::npos);
     EXPECT_NE(help.find("LichtFeld-Studio convert project.licht output.ply"), std::string::npos);
+    const auto formats = help.find("SUPPORTED FORMATS:");
+    ASSERT_NE(formats, std::string::npos);
+    const auto input = help.find("Input:", formats);
+    const auto output = help.find("Output:", formats);
+    const auto spz = help.find("SPZ:", formats);
+    ASSERT_LT(input, output);
+    ASSERT_LT(output, spz);
+    ASSERT_NE(spz, std::string::npos);
+    EXPECT_NE(help.substr(input, output - input).find(".trigsbin"), std::string::npos);
+    EXPECT_NE(help.substr(output, spz - output).find(".trigsbin"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, ConvertSuggestsTrigsWhenAnExplicitFormatIsInvalid) {
+    const auto dir = make_test_path("lfs_convert_arg_parser_invalid_format");
+    const auto input = std::filesystem::path(dir) / "input.ply";
+    const auto output = std::filesystem::path(dir) / "output.trigsbin";
+    std::ofstream(input).put('\n');
+
+    const auto input_str = input.string();
+    const auto output_str = output.string();
+    const char* argv[] = {"LichtFeld-Studio", "convert", input_str.c_str(), output_str.c_str(), "--format", "typo"};
+    const auto parsed = lfs::core::args::parse_args(static_cast<int>(std::size(argv)), argv);
+
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().find("Invalid format 'typo'"), std::string::npos);
+    EXPECT_NE(parsed.error().find("trigsbin"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output));
 }
 
 TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput) {
@@ -1545,7 +1572,7 @@ TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput)
 
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_TRUE(std::holds_alternative<lfs::core::args::HelpMode>(*parsed));
-    EXPECT_EQ(output, "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\n");
+    EXPECT_EQ(output, "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\ntrigsbin-v1\n");
 }
 
 TEST(ArgumentParserTest, TrainingParsesAddSplats) {
