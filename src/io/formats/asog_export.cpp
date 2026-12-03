@@ -200,7 +200,7 @@ namespace lfs::io {
             constexpr double support_scale = 2.45;
             constexpr size_t reference_samples = 9;
             const bool segmented = clips.size() > 1;
-            json manifest{{"format", "asog"}, {"version", segmented ? 2 : 1}, {"count", rows.size()}, {"clips", json::array()}, {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate}}}, {"means", {{"mins", minimum}, {"maxs", maximum}}}, {"scales", {{"codebook", scale_table.values}}}, {"sh0", {{"codebook", dc_table.values}}}, {"mu", {{"scale", 2048}}}, {"logsigma", {{"min", duration_min}, {"max", duration_max}, {"bits", 16}}}, {"motion", {{"qp", position_step * 1000.0}, {"qa", anchor_step * 1000.0}, {"sm", support_scale}, {"midO", 1}, {"midG", 1}, {"mref_samples", reference_samples}, {"r_min", min_radius}}}, {"streams", json::array()}};
+            json manifest{{"format", "asog"}, {"version", segmented ? 2 : 1}, {"count", rows.size()}, {"clips", json::array()}, {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate}}}, {"means", {{"mins", minimum}, {"maxs", maximum}}}, {"scales", {{"codebook", scale_table.values}}}, {"sh0", {{"codebook", dc_table.values}}}, {"mu", {{"scale", 2048}}}, {"logsigma", {{"min", duration_min}, {"max", duration_max}, {"bits", 16u}}}, {"motion", {{"qp", position_step * 1000.0}, {"qa", anchor_step * 1000.0}, {"sm", support_scale}, {"midO", 1}, {"midG", 1}, {"mref_samples", reference_samples}, {"r_min", min_radius}}}, {"streams", json::array()}};
             for (const auto& clip : clips)
                 manifest["clips"].push_back(clip_json(clip, rate));
             std::vector<asog::EncodedStream> streams;
