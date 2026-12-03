@@ -1253,6 +1253,19 @@ def test_load_file_confirmation_preserves_one_ordered_batch(monkeypatch, paths):
     ]
 
 
+def test_load_file_confirmation_resumes_native_sequence_command(monkeypatch):
+    file_menu = _load_file_menu(monkeypatch)
+    file_menu.lf.project_is_dirty = lambda: True
+    file_menu.lf.project_has_path = lambda: True
+    calls = []
+    file_menu.lf.load_files = lambda *args, **kwargs: pytest.fail("sequence lost its native import settings")
+    file_menu._show_load_file_confirmation(["/tmp/frame_1.ply"], False, True, True, calls.append)
+    assert calls == []
+    _, _, buttons, callback = file_menu.lf.confirm_dialogs[0]
+    callback(buttons[1])
+    assert calls == [False]
+
+
 def test_splat_picker_imports_ssog_as_splat(monkeypatch):
     file_menu = _load_file_menu(monkeypatch)
     selected = "/tmp/garden.ssog"

@@ -2908,6 +2908,13 @@
     "save_camera_path": "Camerapad opslaan…",
     "clear_camera_path": "Cameratijdlijn wissen…",
     "clear_camera_path_hint": "Camerakeyframes en animatieclips wissen? De geladen PLY-reeks blijft behouden.",
+    "import_as_sequence": "Importeren als reeks",
+    "import_single_splat": "Eén splat importeren",
+    "import_separate_splats": "Afzonderlijk importeren",
+    "import_group": "Reeksgroep",
+    "import_group_frames": "{} ({} frames)",
+    "import_duplicate_frames": "Dubbele framenummers",
+    "import_missing_frames": "Ontbrekende framenummers",
     "load_ply_sequence": "PLY-reeks laden…"
   },
   "file_association": {

@@ -102,6 +102,7 @@
 #include "visualizer/gui/async_task_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
+#include "visualizer/gui/sequencer_ui_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operator/operator_registry.hpp"
@@ -4339,7 +4340,7 @@ Example:
             const auto frames = [&]() -> std::optional<Capture> {
                 nb::gil_scoped_release release;
                 if (lfs::io::safe_is_directory(manifest)) {
-                    auto source = lfs::training::temporal_capture_manifest_in_directory(manifest);
+                    auto source = lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(manifest);
                     if (!source)
                         return std::nullopt;
                     manifest = std::move(*source);
@@ -4366,7 +4367,7 @@ Example:
         [](const std::string& path) {
             const auto directory = python_utf8_path(path);
             nb::gil_scoped_release release;
-            return lfs::training::temporal_capture_manifest_in_directory(directory).has_value();
+            return lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(directory).has_value();
         },
         nb::arg("path"));
 

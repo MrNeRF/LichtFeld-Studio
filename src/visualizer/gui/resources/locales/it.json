@@ -2921,6 +2921,13 @@
     "save_camera_path": "Salva percorso camera…",
     "clear_camera_path": "Cancella timeline camera…",
     "clear_camera_path_hint": "Cancellare i keyframe camera e le clip di animazione? La sequenza PLY caricata viene conservata.",
+    "import_as_sequence": "Importa come sequenza",
+    "import_single_splat": "Importa uno splat",
+    "import_separate_splats": "Importa separatamente",
+    "import_group": "Gruppo della sequenza",
+    "import_group_frames": "{} ({} fotogrammi)",
+    "import_duplicate_frames": "Numeri di fotogramma duplicati",
+    "import_missing_frames": "Numeri di fotogramma mancanti",
     "load_ply_sequence": "Carica sequenza PLY…"
   },
   "file_association": {

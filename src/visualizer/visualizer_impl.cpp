@@ -3899,11 +3899,21 @@ namespace lfs::vis {
                 cmd.is_dataset, cmd.replace, cmd.discard_changes)) {
             return false;
         }
+        std::function<void(bool)> continue_load;
+        if (cmd.ply_sequence_fps > 0.0f) {
+            continue_load = [cmd](bool stop_training) {
+                auto confirmed = cmd;
+                confirmed.discard_changes = true;
+                confirmed.stop_training = stop_training;
+                confirmed.emit();
+            };
+        }
         lfs::core::events::cmd::ShowLoadFileConfirmation{
             .paths = cmd.paths.empty() ? std::vector<std::filesystem::path>{cmd.path} : cmd.paths,
             .is_dataset = cmd.is_dataset,
             .replace = cmd.replace,
-            .user_batch = cmd.user_batch}
+            .user_batch = cmd.user_batch,
+            .continue_load = std::move(continue_load)}
             .emit();
         return true;
     }

@@ -1346,10 +1346,8 @@ namespace lfs::vis {
 
         if (commit && el_sequence_fps_input_) {
             const auto text = el_sequence_fps_input_->GetAttribute<Rml::String>("value", "");
-            char* end = nullptr;
-            const float parsed = std::strtof(text.c_str(), &end);
-            if (end != text.c_str()) {
-                ui_state_.sequence_fps = std::clamp(parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
+            if (const auto parsed = parsePlySequenceFps(text)) {
+                ui_state_.sequence_fps = std::clamp(*parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
                 controller_.setPlySequenceFps(ui_state_.sequence_fps);
             }
         }
