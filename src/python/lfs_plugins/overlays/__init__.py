@@ -299,7 +299,7 @@ class _OverlayDocumentController:
         model.bind_func("video_cancel_label", lambda: lf.ui.tr("common.cancel"))
 
         model.bind_func("show_slam_overlay", lambda: bool(self._slam_state.get("active", False)))
-        model.bind_func("slam_title", lambda: self._slam_state.get("title", "") or "Starting Camera Tracking")
+        model.bind_func("slam_title", lambda: self._slam_state.get("title", "") or lf.ui.tr("slam.starting_camera_tracking"))
         model.bind_func("slam_progress_value", self._slam_progress_value)
         model.bind_func("slam_progress_pct", self._slam_progress_pct)
         model.bind_func("show_slam_stage", lambda: bool(self._slam_state.get("stage", "")))

@@ -4134,6 +4134,7 @@
   "external_training.result_best": "최고 평가: 단계 {step} · 가우시안 {count}개 · SH{degree}",
   "external_training.result_last": "마지막 저장: 단계 {step} · 가우시안 {count}개 · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "카메라 추적 시작 중",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

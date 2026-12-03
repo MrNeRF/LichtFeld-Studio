@@ -422,6 +422,10 @@ def test_slam_startup_overlay_hides_empty_state_and_cancels(overlays_module, mon
     document.model.bound_events["overlay_action"](document.model.handle, None, ["cancel_slam"])
     assert cancelled == [True]
 
+    slam_state["title"] = ""
+    module._sync_viewport_overlay_document(document)
+    assert funcs["slam_title"]() == "slam.starting_camera_tracking"
+
     # Once first map publishes, startup overlay hides while empty state stays hidden while SLAM runs.
     slam_state["active"] = False
     module._sync_viewport_overlay_document(document)
