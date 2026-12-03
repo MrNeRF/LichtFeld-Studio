@@ -563,7 +563,13 @@ TEST_F(MissingDatasetImagesTest, SynchronizedColmapFollowsSymlinkedCamerasAndVal
 #endif
 
     const fs::path timestamps = root / "frame_timestamps.json";
-    write_text_file(timestamps, R"([{"frame":0,"timestamp_ns":0},{"frame":1,"timestamp_ns":100000000}])");
+    write_text_file(timestamps, R"({
+        "logical_origin_timestamp_ns": 0,
+        "cameras": {
+            "cam01": {"timestamp_ns": [0, 100000000]},
+            "cam02": {"timestamp_ns": [0, 100000000]}
+        }
+    })");
 
     const auto parsed = lfs::training::read_temporal_capture(timestamps, root);
     ASSERT_TRUE(parsed) << parsed.error().user_message();
