@@ -497,6 +497,7 @@ namespace lfs::slam {
         std::vector<CameraSample> cameras;       // Optimized keyframes plus the live camera.
         std::vector<CameraSample> depth_cameras; // Calibrated perspective samples of a rig; raw lens cameras stay above.
         int image_width = 0, image_height = 0;
+        int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
         std::string source_color_matrix = "legacy";

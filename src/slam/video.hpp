@@ -146,6 +146,7 @@ namespace lfs::slam {
     };
 
     struct VideoFrame {
+        int display_rotation = 0;
         core::Tensor rgb;
         // Optional immutable CPU uint8 [H, W] binary validity mask (255 = valid, 0 = masked out).
         core::Tensor mask;

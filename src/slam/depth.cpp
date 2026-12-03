@@ -5394,7 +5394,7 @@ namespace lfs::slam {
                         result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
                         const auto normals_cpu = result.normals.cpu().contiguous();
                         const auto visual = estimateVisualGravityFromPoses(
-                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0]);
+                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
                         if (visual.available && visual.source == GravitySource::VisualNormals)
                             state.gravity_alignment = visual;
                     }
@@ -5489,7 +5489,7 @@ namespace lfs::slam {
                                 result.normals.shape()[0] >= 1500 && result.normals.shape()[1] == 3) {
                                 const auto normals_cpu = result.normals.cpu().contiguous();
                                 const auto visual = estimateVisualGravityFromPoses(
-                                    state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0]);
+                                    state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
                                 if (visual.available && visual.source == GravitySource::VisualNormals)
                                     state.gravity_alignment = visual;
                             }
@@ -5571,7 +5571,7 @@ namespace lfs::slam {
                         result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
                         const auto normals_cpu = result.normals.cpu().contiguous();
                         const auto visual = estimateVisualGravityFromPoses(
-                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0]);
+                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
                         if (visual.available && visual.source == GravitySource::VisualNormals)
                             state.gravity_alignment = visual;
                     }

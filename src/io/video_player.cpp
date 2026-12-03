@@ -9,13 +9,13 @@
 #include "hdr_tonemap.hpp"
 #include "video/frame_color_range.hpp"
 #include "video/probed_stream_rewind.hpp"
+#include "video/stream_display_rotation.hpp"
 #include "video/sws_packed_rgb.hpp"
 #include "video/video_metadata.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/imgutils.h>
@@ -341,20 +341,8 @@ namespace lfs::io {
                 current_raw_timestamp_ = decoded_frame_.raw_timestamp;
 
                 // Fallback: check decoded frame for display matrix
-                if (rotation_ == 0 && frame_) {
-                    for (int i = 0; i < frame_->nb_side_data; i++) {
-                        if (frame_->side_data[i]->type == AV_FRAME_DATA_DISPLAYMATRIX) {
-                            const double angle = av_display_rotation_get(
-                                reinterpret_cast<int32_t*>(frame_->side_data[i]->data));
-                            // av_display_rotation_get returns CCW, our convention is CW
-                            rotation_ = static_cast<int>(std::round(-angle));
-                            break;
-                        }
-                    }
-                    rotation_ = ((rotation_ % 360) + 360) % 360;
-                    if (rotation_ != 0 && rotation_ != 90 && rotation_ != 180 && rotation_ != 270)
-                        rotation_ = 0;
-                }
+                if (rotation_ == 0 && frame_)
+                    rotation_ = video::frameDisplayRotation(*frame_);
             } else {
                 if (first_frame_result == DecodeResult::EndOfStream)
                     setError("Video contains no decodable frames");

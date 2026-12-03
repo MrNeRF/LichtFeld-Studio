@@ -174,3 +174,17 @@ TEST(Gravity, VisualTrajectoryFallbackRecoversPlanarLoopWithoutNormals) {
                            180.0 / std::numbers::pi;
     EXPECT_LT(err_deg, 1.0);
 }
+
+TEST(Gravity, PortraitCameraDownUsesDisplayBasis) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+    };
+    const std::vector<Pose> poses(16);
+    for (const auto& [degrees, expected] : std::array<std::pair<int, glm::dvec3>, 4>{{{0, {0, 1, 0}}, {90, {1, 0, 0}}, {180, {0, -1, 0}}, {270, {-1, 0, 0}}}}) {
+        const auto gravity = estimateVisualGravityFromPoses(poses, nullptr, 0, degrees);
+        ASSERT_TRUE(gravity.available);
+        EXPECT_LT(glm::length(gravity.down_map - expected), 1e-8);
+        EXPECT_LT(glm::length(gravity.rotation * expected - glm::dvec3(0, 1, 0)), 1e-8);
+    }
+}

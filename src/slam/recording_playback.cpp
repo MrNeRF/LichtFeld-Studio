@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "preview.hpp"
 #include "recording_metadata.hpp"
 #include "rig_video.hpp"
 #include "video.hpp"
@@ -58,11 +59,11 @@ namespace lfs::slam {
             state.revision = latest->revision + 1;
             latest = std::make_shared<const RecordingPlaybackSnapshot>(std::move(state));
         }
-        static void fill(const VideoFrame& frame, size_t lens, RecordingPlaybackSnapshot& state) {
+        static void fill(const VideoFrame& frame, size_t lens, RecordingPlaybackSnapshot& state, int rotation = 0) {
             const auto& rgb = frame.preview_rgb.is_valid() ? frame.preview_rgb : frame.rgb;
             if (!rgb.is_valid())
                 throw std::runtime_error("Decoded camera image is unavailable");
-            state.preview[lens] = rgb.device() == core::Device::CPU ? rgb : rgb.to(core::Device::CPU);
+            state.preview[lens] = orientPlaybackPreview(rgb, rotation);
             state.source_pts[lens] = frame.source_pts;
             state.source_time_base_num[lens] = frame.source_time_base_num;
             state.source_time_base_den[lens] = frame.source_time_base_den;
@@ -81,7 +82,7 @@ namespace lfs::slam {
                 VideoFrame frame;
                 if (!video->next(frame, minimum))
                     return false;
-                fill(frame, 0, state);
+                fill(frame, 0, state, frame.display_rotation);
                 state.timestamp = frame.timestamp;
             } else
                 return false;

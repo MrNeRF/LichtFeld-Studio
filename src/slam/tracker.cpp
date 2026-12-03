@@ -528,7 +528,7 @@ namespace lfs::slam {
             if (imu_est.available) {
                 state.gravity_alignment = imu_est;
             } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
-                const auto visual = estimateVisualGravityFromPoses(state.trajectory);
+                const auto visual = estimateVisualGravityFromPoses(state.trajectory, nullptr, 0, state.display_rotation);
                 if (visual.available) {
                     const bool accept_visual =
                         !state.gravity_alignment.available ||

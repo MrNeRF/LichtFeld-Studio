@@ -1426,6 +1426,7 @@ namespace lfs::slam {
                     }
                     queue_condition.notify_all();
                     auto& frame = queued.frame;
+                    state.display_rotation = frame.display_rotation;
                     const auto began = Clock::now();
                     state.startup_progress = 1.0;
                     state.timestamp = frame.timestamp;
