@@ -2800,7 +2800,9 @@ namespace {
         ASSERT_NE(transient_shell, nullptr);
         const auto transient_id = scene.addSplat("TransientPreview", std::move(transient_shell));
         ASSERT_NE(transient_id, lfs::core::NULL_NODE);
-        scene.getMutableNode("TransientPreview")->transient = true;
+        auto* transient_node = scene.getNodeById(transient_id);
+        ASSERT_NE(transient_node, nullptr);
+        transient_node->transient = true;
 
         auto make_gui_context = [&](const std::optional<std::filesystem::path>& source_path,
                                     const lfs::io::project::ProjectChapter& proj_chapter) {
@@ -2876,6 +2878,194 @@ namespace {
             }
             EXPECT_EQ(bg_count, 1);
             EXPECT_EQ(opened->find_splat(bg1_uuid), nullptr);
+        }
+
+        trainer.shutdown();
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall,
+           SnapshotOmitsSelectedTransientSubtreeAndCapturesMissingInheritedBindings) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_snapshot_edge_cases_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto project_path = output / "project.licht";
+        const auto fresh_headless_path = output / "fresh_headless.licht";
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+
+        const auto snap = trainer.skybox_snapshot();
+        ASSERT_NE(snap, nullptr);
+        ASSERT_TRUE(lfs::core::skybox_snapshot_is_non_black(*snap));
+
+        // Transient group owning a non-transient child splat, with both selected.
+        const auto transient_group_id = scene.addGroup("TransientGroup");
+        ASSERT_NE(transient_group_id, lfs::core::NULL_NODE);
+        auto* transient_group = scene.getNodeById(transient_group_id);
+        ASSERT_NE(transient_group, nullptr);
+        transient_group->transient = true;
+        const auto transient_group_uuid = transient_group->uuid;
+
+        auto child_shell = lfs::core::build_skybox_shell_splat_data(*snap, &trainer.get_strategy().get_model());
+        ASSERT_NE(child_shell, nullptr);
+        const auto transient_child_id = scene.addSplat("TransientChild", std::move(child_shell), transient_group_id);
+        ASSERT_NE(transient_child_id, lfs::core::NULL_NODE);
+        const auto* transient_child = scene.getNodeById(transient_child_id);
+        ASSERT_NE(transient_child, nullptr);
+        ASSERT_FALSE(transient_child->transient);
+        const auto transient_child_uuid = transient_child->uuid;
+
+        auto fresh_doc = lfs::io::project::ProjectDocument::create(lfs::core::generate_uuid_v4(), 1);
+        ASSERT_TRUE(fresh_doc) << lfs::format_for_developer(fresh_doc.error());
+
+        lfs::training::ProjectSnapshotDocumentContext ctx;
+        ctx.project_uuid = fresh_doc->project_uuid();
+        ctx.project = fresh_doc->project();
+        ctx.selected_node_uuids = {transient_group_uuid, transient_child_uuid};
+        ctx.parameters.dataset = params.dataset;
+        ctx.parameters.active_strategy = std::string(lfs::core::param::kStrategyMCMC);
+        ctx.parameters.mcmc_session = params.optimization;
+        ctx.parameters.mcmc_current = params.optimization;
+        ctx.parameters.mrnf_session = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        ctx.parameters.mrnf_current = ctx.parameters.mrnf_session;
+        ctx.parameters.igs_session = lfs::core::param::OptimizationParameters::igs_plus_defaults();
+        ctx.parameters.igs_current = ctx.parameters.igs_session;
+
+        auto saved_gui = trainer.save_project_to(project_path, 2, ctx);
+        ASSERT_TRUE(saved_gui) << saved_gui.error();
+
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            const auto nodes = opened->scene_graph().nodes();
+            ASSERT_TRUE(nodes);
+            for (const auto& rec : *nodes) {
+                EXPECT_NE(rec.uuid, transient_group_uuid);
+                EXPECT_NE(rec.uuid, transient_child_uuid);
+            }
+            EXPECT_TRUE(opened->selection().selected_node_uuids().empty());
+            EXPECT_EQ(opened->find_splat(transient_child_uuid), nullptr);
+            const auto decisions = opened->project().embed_decisions();
+            ASSERT_TRUE(decisions);
+            EXPECT_FALSE(std::ranges::any_of(*decisions, [&](const auto& d) {
+                return d.node_uuid == transient_child_uuid;
+            }));
+            const auto provenance = opened->project().embedded_payload_provenance();
+            ASSERT_TRUE(provenance);
+            EXPECT_FALSE(std::ranges::any_of(*provenance, [&](const auto& p) {
+                return p.node_uuid == transient_child_uuid;
+            }));
+        }
+
+        // An inherited SPLT binding targeting a fresh file with no source reader
+        // must still capture the resident payload instead of failing validation.
+        auto extra_shell = lfs::core::build_skybox_shell_splat_data(*snap, &trainer.get_strategy().get_model());
+        ASSERT_NE(extra_shell, nullptr);
+        const auto extra_id = scene.addSplat("InheritedExtra", std::move(extra_shell));
+        ASSERT_NE(extra_id, lfs::core::NULL_NODE);
+        const auto extra_uuid = scene.getNodeById(extra_id)->uuid;
+        const auto bg_id = lfs::core::upsert_skybox_background_node(scene, *snap);
+        ASSERT_NE(bg_id, lfs::core::NULL_NODE);
+        const auto bg_uuid = scene.getNodeById(bg_id)->uuid;
+        trainer.set_project_snapshot_payload_bindings({
+            {extra_uuid, lfs::io::project::PayloadBinding{
+                             .fourcc = "SPLT",
+                             .instance_uuid = extra_uuid,
+                             .reference_uuid = std::nullopt,
+                             .source_kind = "generated",
+                         }},
+        });
+
+        auto saved_fresh = trainer.save_project_to(fresh_headless_path, 2);
+        ASSERT_TRUE(saved_fresh) << saved_fresh.error();
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(fresh_headless_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            EXPECT_NE(opened->find_splat(extra_uuid), nullptr);
+            EXPECT_NE(opened->find_splat(bg_uuid), nullptr);
+
+            // Rewrite Background's embed decision and provenance with fresh record UUIDs
+            // (matching project_operations.cpp) and verify headless re-save does not duplicate them.
+            const auto rewritten_path = output / "rewritten_bg_meta.licht";
+            auto rebuilt = lfs::io::project::ProjectDocument::open(fresh_headless_path);
+            ASSERT_TRUE(rebuilt);
+            auto& edit_proj = rebuilt->edit_project();
+            ASSERT_TRUE(edit_proj.dom().remove("embed_decisions"));
+            ASSERT_TRUE(edit_proj.dom().remove("embedded_payloads"));
+            ASSERT_TRUE(edit_proj.upsert_embed_decision({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = extra_uuid,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reference_uuid = std::nullopt,
+                .reason = "imported splat",
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embedded_payload_provenance({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = extra_uuid,
+                .fourcc = "SPLT",
+                .import_locator = {.preferred = std::format("generated:{}", extra_uuid.to_string()),
+                                   .base = lfs::io::project::LocatorBase::Absolute,
+                                   .absolute_fallback = std::nullopt},
+                .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                .content_xxh3_128 = {},
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embed_decision({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = bg_uuid,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reference_uuid = std::nullopt,
+                .reason = "generated skybox background shell",
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embedded_payload_provenance({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = bg_uuid,
+                .fourcc = "SPLT",
+                .import_locator = {.preferred = std::format("generated:{}", bg_uuid.to_string()),
+                                   .base = lfs::io::project::LocatorBase::Absolute,
+                                   .absolute_fallback = std::nullopt},
+                .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                .content_xxh3_128 = {},
+            }));
+            ASSERT_TRUE(rebuilt->set_splat(extra_uuid, *opened->find_splat(extra_uuid)));
+            ASSERT_TRUE(rebuilt->set_splat(bg_uuid, *opened->find_splat(bg_uuid)));
+            auto save_opts = lfs::io::project::ProjectDocumentSaveOptions{};
+            save_opts.commit.kind = lfs::io::project::CommitKind::Explicit;
+            save_opts.commit.commit_uuid = lfs::core::generate_uuid_v4();
+            save_opts.commit.wallclock_unix_ns = 1000;
+            save_opts.file_uuid = lfs::core::generate_uuid_v4();
+            ASSERT_TRUE(rebuilt->save_as(rewritten_path, save_opts));
+
+            auto resaved = trainer.save_project_to(rewritten_path, 2);
+            ASSERT_TRUE(resaved) << resaved.error();
+            auto reopened = lfs::io::project::ProjectDocument::open(rewritten_path);
+            ASSERT_TRUE(reopened) << lfs::format_for_developer(reopened.error());
+            EXPECT_NE(reopened->find_splat(bg_uuid), nullptr);
+            EXPECT_NE(reopened->find_splat(extra_uuid), nullptr);
         }
 
         trainer.shutdown();

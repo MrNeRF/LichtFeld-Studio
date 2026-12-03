@@ -1966,6 +1966,283 @@ namespace lfs::vis {
         EXPECT_EQ(bg_count, 1);
     }
 
+    TEST_F(CameraMaskApplyTest, TrainingSnapshotHandlesUnloadedDivergedEditedGeometryAndSaveAsWithUnsavedDsrc) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = temporary_.path / "snapshot-extra-geometry-dataset";
+        const auto init = temporary_.path / "init-extra.ply";
+        const auto project_a = temporary_.path / "extra-a.licht";
+        const auto project_b = temporary_.path / "extra-b.licht";
+        write_transforms_dataset_with_cameras(dataset, 2);
+        const std::array<std::uint8_t, 3> rgb{128, 128, 128};
+        for (int i = 1; i <= 2; ++i)
+            ASSERT_TRUE(core::save_png(dataset / std::format("frame_{:04}.png", i), rgb.data(), 1, 1, 3, 8, 1));
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        auto init_splat = lfs::test::licht::make_splat(8);
+        ASSERT_TRUE(io::save_ply(*init_splat, {.output_path = init, .binary = true, .async = false}));
+
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 2000;
+            params.max_cap = 64;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .init_path = init,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+
+        auto& scene = viewer.getScene();
+        const auto diverged_id = scene.addSplat("DivergedExtra", lfs::test::licht::make_splat(6));
+        ASSERT_NE(diverged_id, core::NULL_NODE);
+        scene.markPayloadDiverged(diverged_id);
+        const auto diverged_uuid = scene.getNodeById(diverged_id)->uuid;
+
+        const auto cloud_id = scene.addPointCloud("ExtraCloud", lfs::test::licht::make_point_cloud(3));
+        ASSERT_NE(cloud_id, core::NULL_NODE);
+        const auto cloud_uuid = scene.getNodeById(cloud_id)->uuid;
+
+        const auto mesh_id = scene.addMesh("ExtraMesh", lfs::test::licht::make_triangle_mesh());
+        ASSERT_NE(mesh_id, core::NULL_NODE);
+        const auto mesh_uuid = scene.getNodeById(mesh_id)->uuid;
+
+        ASSERT_TRUE(viewer.projectSaveAs(project_a, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        // Add a transient group owning an unloaded non-transient child splat and select it
+        // to verify training snapshot capture omits the entire transient subtree from SCNG and SELM.
+        const auto transient_group_id = scene.addGroup("TransientOverlay");
+        ASSERT_NE(transient_group_id, core::NULL_NODE);
+        scene.getNodeById(transient_group_id)->transient = true;
+        const auto transient_child_id = scene.addSplat("TransientOverlayChild", lfs::test::licht::make_splat(2), transient_group_id);
+        ASSERT_NE(transient_child_id, core::NULL_NODE);
+        scene.getNodeById(transient_child_id)->model.reset();
+        scene.getNodeById(transient_child_id)->payload_hydration = core::PayloadHydrationState::Unloaded;
+        viewer.getSceneManager()->selectNode(transient_group_id);
+
+        // Simulate a reopened project where the previously-diverged SPLT node is
+        // still clean on disk but not yet hydrated in memory.
+        auto* diverged_node = scene.getNodeById(diverged_id);
+        ASSERT_NE(diverged_node, nullptr);
+        ASSERT_TRUE(diverged_node->payload_diverged);
+        diverged_node->model.reset();
+        diverged_node->payload_hydration = core::PayloadHydrationState::Unloaded;
+
+        // Edit ExtraCloud without setting payload_diverged; MODEL_CHANGED marks payload_dirty_.
+        auto* cloud_node = scene.getNodeById(cloud_id);
+        ASSERT_NE(cloud_node, nullptr);
+        ASSERT_FALSE(cloud_node->payload_diverged);
+        cloud_node->point_cloud = lfs::test::licht::make_point_cloud(7);
+        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+
+        // Attach an unsaved in-memory DSRC camera mask (absent from project_a on disk)
+        // before starting training so Save As must carry the dirty DSRC across rebind.
+        const auto nodes = scene.getNodes();
+        const auto cam_it = std::ranges::find_if(nodes, [](const auto* n) { return n && n->camera; });
+        ASSERT_NE(cam_it, nodes.end());
+        const auto* cam_node = *cam_it;
+        const auto [width, height, channels] = core::probe_image_info(cam_node->camera->image_path());
+        auto mask_png = std::make_shared<const std::vector<std::byte>>(
+            core::image_codecs::encode_png(std::vector<std::uint8_t>(width * height, 255), width, height, 1));
+        ASSERT_TRUE(viewer.applyCameraMask(cam_node->uuid, cam_node->camera->image_path(), mask_png, width, height));
+        const auto mask_asset = cam_node->camera->mask_asset_uuid();
+        ASSERT_TRUE(mask_asset.has_value());
+
+        ASSERT_TRUE(viewer.startTraining());
+        ASSERT_TRUE(wait([&] {
+            auto* trainer = viewer.getTrainer();
+            return trainer && trainer->get_current_iteration() >= 2;
+        }));
+        viewer.getTrainerManager()->stopTraining();
+        ASSERT_TRUE(wait([&] {
+            return viewer.getTrainerManager()->isFinished() &&
+                   !viewer.getTrainerManager()->isCompletionPending();
+        }));
+
+        // Save As routes through finished trainer snapshot capture -> captureTrainingDocumentContext
+        // -> ProjectDocument::save_as, exercising unloaded diverged SPLT reuse, dirty non-diverged
+        // PCLD capture, clean deferred MESH reuse, transient subtree omission, and unsaved DSRC retention.
+        const auto save_b = viewer.projectSaveAs(project_b, false);
+        ASSERT_TRUE(save_b) << lfs::format_for_developer(save_b.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        std::error_code remove_err;
+        std::filesystem::remove(project_a, remove_err);
+        ASSERT_FALSE(std::filesystem::exists(project_a));
+
+        {
+            auto opened_b = io::project::ProjectDocument::open(project_b);
+            ASSERT_TRUE(opened_b) << lfs::format_for_developer(opened_b.error());
+            EXPECT_FALSE(opened_b->checkpoint_uuids().empty());
+            const auto* b_splat = opened_b->find_splat(diverged_uuid);
+            ASSERT_NE(b_splat, nullptr);
+            auto b_hydrated = b_splat->hydrate();
+            ASSERT_TRUE(b_hydrated) << lfs::format_for_developer(b_hydrated.error());
+            EXPECT_EQ((*b_hydrated)->size(), 6u);
+            const auto* b_cloud = opened_b->find_point_cloud(cloud_uuid);
+            ASSERT_NE(b_cloud, nullptr);
+            ASSERT_NE(b_cloud->point_cloud(), nullptr);
+            EXPECT_EQ(b_cloud->point_cloud()->size(), 7u);
+            EXPECT_NE(opened_b->find_mesh(mesh_uuid), nullptr);
+            EXPECT_TRUE(opened_b->selection().selected_node_uuids().empty());
+            const auto* b_mask = opened_b->find_dataset_source(*mask_asset);
+            ASSERT_NE(b_mask, nullptr);
+            EXPECT_EQ(b_mask->size(), mask_png->size());
+        }
+
+        // Verify subsequent in-place explicit save after snapshot adoption
+        // (through synchronizeDocumentFromViewer) still preserves unloaded diverged SPLT,
+        // omits the transient subtree, carries the DSRC mask, and persists new PCLD edits.
+        auto* cloud_node_after = scene.getNodeById(cloud_id);
+        ASSERT_NE(cloud_node_after, nullptr);
+        cloud_node_after->point_cloud = lfs::test::licht::make_point_cloud(9);
+        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+
+        const auto save_b_inplace = viewer.projectSave(false);
+        ASSERT_TRUE(save_b_inplace) << lfs::format_for_developer(save_b_inplace.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        auto opened_b2 = io::project::ProjectDocument::open(project_b);
+        ASSERT_TRUE(opened_b2) << lfs::format_for_developer(opened_b2.error());
+        const auto* b2_cloud = opened_b2->find_point_cloud(cloud_uuid);
+        ASSERT_NE(b2_cloud, nullptr);
+        ASSERT_NE(b2_cloud->point_cloud(), nullptr);
+        EXPECT_EQ(b2_cloud->point_cloud()->size(), 9u);
+        const auto* b2_splat = opened_b2->find_splat(diverged_uuid);
+        ASSERT_NE(b2_splat, nullptr);
+        auto b2_hydrated = b2_splat->hydrate();
+        ASSERT_TRUE(b2_hydrated) << lfs::format_for_developer(b2_hydrated.error());
+        EXPECT_EQ((*b2_hydrated)->size(), 6u);
+        EXPECT_NE(opened_b2->find_mesh(mesh_uuid), nullptr);
+        EXPECT_NE(opened_b2->find_dataset_source(*mask_asset), nullptr);
+    }
+
+    TEST_F(CameraMaskApplyTest, ExplicitSaveAfterSecondSkyboxTrainingReplacesBackgroundNode) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = std::filesystem::path(PROJECT_ROOT_PATH) / "data/bicycle";
+        if (!std::filesystem::is_directory(dataset / "images_8"))
+            GTEST_SKIP() << "bicycle dataset unavailable";
+        const auto project = temporary_.path / "skybox-replace.licht";
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+        auto& dataset_config = viewer.getParameterManager()->getDatasetConfig();
+        dataset_config.images = "images_8";
+        dataset_config.max_width = 64;
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 500;
+            params.max_cap = 512;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        ASSERT_TRUE(viewer.projectSaveAs(project, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+
+        const auto run_stop_and_save = [&]() -> core::Uuid {
+            EXPECT_TRUE(viewer.startTraining());
+            EXPECT_TRUE(wait([&] {
+                auto* trainer = viewer.getTrainer();
+                return trainer && trainer->get_current_iteration() >= 2;
+            }));
+            viewer.getTrainerManager()->stopTraining();
+            EXPECT_TRUE(wait([&] {
+                return viewer.getTrainerManager()->isFinished() &&
+                       !viewer.getTrainerManager()->isCompletionPending();
+            }));
+            const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
+            EXPECT_NE(bg_node, nullptr);
+            const auto bg_uuid = bg_node ? bg_node->uuid : core::Uuid{};
+            const auto saved_req = viewer.projectSave(false);
+            EXPECT_TRUE(saved_req) << (saved_req ? std::string{} : lfs::format_for_developer(saved_req.error()));
+            EXPECT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+            EXPECT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+            return bg_uuid;
+        };
+
+        const auto bg1_uuid = run_stop_and_save();
+        ASSERT_FALSE(bg1_uuid.is_nil());
+        lfs::core::events::cmd::ResetTraining{}.emit();
+        ASSERT_TRUE(wait([&] { return viewer.getTrainerManager()->getState() == TrainingState::Ready; }));
+        const auto bg2_uuid = run_stop_and_save();
+        ASSERT_FALSE(bg2_uuid.is_nil());
+        ASSERT_NE(bg2_uuid, bg1_uuid);
+
+        auto saved = io::project::ProjectDocument::open(project);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_EQ(saved->find_splat(bg1_uuid), nullptr);
+        EXPECT_NE(saved->find_splat(bg2_uuid), nullptr);
+        const auto saved_nodes = saved->scene_graph().nodes();
+        ASSERT_TRUE(saved_nodes);
+        int bg_count = 0;
+        for (const auto& rec : *saved_nodes) {
+            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+                ++bg_count;
+                EXPECT_EQ(rec.uuid, bg2_uuid);
+            }
+        }
+        EXPECT_EQ(bg_count, 1);
+    }
+
     TEST_F(CameraMaskApplyTest, DeletedCameraMaskIsPrunedButRetainedBySharedUndo) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
