@@ -1656,6 +1656,8 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
     def _embed_contents_dataset(self, path, progress, cancel):
         details = self._native_io_call("inspect_project_details", path)
+        if not details.parameters.dataset_embedding_supported:
+            raise ValueError(tr("project.temporal_capture_external"))
         legacy = next((ref for ref in details.references if ref.key == "training_parameters"), None)
         if legacy is not None:
             self._native_io_call("set_dataset_reference", path, str(legacy.path))

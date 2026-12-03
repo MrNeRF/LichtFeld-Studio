@@ -680,6 +680,7 @@ namespace lfs::python {
         nb::class_<project::ProjectInspectorParameters>(m, "ProjectInspectorParameters")
             .def_ro("active_strategy", &project::ProjectInspectorParameters::active_strategy)
             .def_ro("planned_iterations", &project::ProjectInspectorParameters::planned_iterations)
+            .def_ro("dataset_embedding_supported", &project::ProjectInspectorParameters::dataset_embedding_supported)
             .def_ro("embedded_dataset_present", &project::ProjectInspectorParameters::embedded_dataset_present)
             .def_ro("embedded_dataset_complete", &project::ProjectInspectorParameters::embedded_dataset_complete)
             .def_ro("embedded_images", &project::ProjectInspectorParameters::embedded_images)

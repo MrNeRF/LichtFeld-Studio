@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "OpenXR 런타임 연결이 끊어졌습니다. 다시 연결하려면 LichtFeld Studio를 다시 시작하세요.",
   "vr.status_unavailable": "VR을 사용할 수 없음: {}",
   "vr.enter_blocked": "VR에 들어갈 수 없습니다. 편집 모드의 Gaussian 장면이 필요하며, 학습, 모달 도구 또는 내보내기가 실행 중이 아니어야 합니다.",
+  "project.temporal_capture_external": "시간별 촬영 데이터 세트는 프로젝트 외부에 보관해야 합니다.",
   "scene.remove_temporal_camera_group": "시간별 관측 데이터를 삭제하려면 카메라 그룹을 삭제하세요.",
   "vr.enter_failed": "VR에 들어갈 수 없습니다. {}",
   "vr.stopped": "VR이 중지되었습니다. {}",
@@ -565,6 +566,8 @@
     "status.showing_projects.other": "{count}개 프로젝트 표시 중"
   },
   "training": {
+    "frame": "프레임",
+    "parameters_rejected": "학습 설정을 적용하지 못했습니다.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -1519,6 +1522,7 @@
     "stop": "학습 중지",
     "reset": "학습 재설정",
     "clear": "지우기",
+    "temporal_edit_unavailable": "편집 모드에서는 이 학습된 모델의 움직임을 유지할 수 없습니다.",
     "switch_edit_mode": "편집 모드",
     "save_project": "프로젝트 저장",
     "project_saved": "프로젝트가 저장되었습니다!",

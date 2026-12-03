@@ -76,6 +76,8 @@ no active crop. The embedded temporal asset requires a reader with the temporal 
 
 ## Embed a dataset in a project
 
+Temporal capture datasets remain external. Keep the capture manifest and the per-frame dataset directories together when moving a training project.
+
 `LichtFeld-Studio licht <project.licht> --embed` embeds the dataset currently referenced by a project. To select a
 different dataset, provide its path after `--embed`:
 

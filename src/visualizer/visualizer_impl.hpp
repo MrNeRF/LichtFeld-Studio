@@ -481,6 +481,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_HydratedDatasetReopenAllImagesMissingDoesNotCrash_Test;
         friend class VisualizerImplResetTest_MissingDatasetProjectArmsRelocationInsteadOfImport_Test;
         friend class VisualizerImplResetTest_RelocateProjectDatasetRestoresTrainerFromNewRoot_Test;
+        friend class VisualizerImplResetTest_RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences_Test;
         friend class VisualizerImplResetTest_RelocateRejectsFolderWithoutDatasetElements_Test;
         friend class VisualizerImplResetTest_OpeningAnotherProjectClearsPendingRelocation_Test;
         friend class VisualizerImplResetTest_MissingCheckpointDatasetProjectArmsRelocationInsteadOfInstall_Test;

@@ -48,6 +48,19 @@ namespace {
         EXPECT_EQ(config.resize_factor, 4);
     }
 
+    TEST(ParameterManagerTest, RejectedEditsRestoreAcceptedValuesAndPreserveNewerEdits) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        const auto accepted = manager.copyActiveParams();
+        manager.modifyActiveParams([&](auto& opt) { opt.enable_eval = !accepted.enable_eval; });
+        const auto rejected_serial = manager.dirtySerial();
+        manager.restoreActiveParamsIfUnchanged(rejected_serial, accepted);
+        EXPECT_EQ(manager.copyActiveParams().enable_eval, accepted.enable_eval);
+        manager.modifyActiveParams([](auto& opt) { opt.iterations = 321; });
+        manager.restoreActiveParamsIfUnchanged(rejected_serial, accepted);
+        EXPECT_EQ(manager.copyActiveParams().iterations, 321u);
+    }
+
     TEST(ParameterManagerTest, EditableDatasetUsesConfigurationAuthorityWithHeadlessFallback) {
         lfs::vis::ParameterManager manager;
         ASSERT_TRUE(manager.ensureLoaded());

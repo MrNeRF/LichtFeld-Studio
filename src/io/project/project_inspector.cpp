@@ -3,6 +3,7 @@
 
 #include "io/project_inspector.hpp"
 #include "core/native_fs.hpp"
+#include "io/project_document.hpp"
 
 #include "core/checkpoint_format.hpp"
 #include "core/path_utils.hpp"
@@ -700,6 +701,7 @@ namespace lfs::io::project {
         }
 
         ProjectInspectorDetails result;
+        result.parameters.dataset_embedding_supported = ProjectDocument::supports_dataset_embedding(reader);
         result.card = card_from_reader(reader);
         result.storage = *storage;
         result.card.validation_scope = "structure";

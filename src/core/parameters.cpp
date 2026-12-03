@@ -1206,11 +1206,18 @@ namespace lfs::core {
                                opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 
+        std::span<const TemporalCalibrationProperty> temporal_calibration_properties() {
+            static constexpr std::array fields{
+                TemporalCalibrationProperty{"calibration_correction", &OptimizationParameters::calibration_correction},
+                TemporalCalibrationProperty{"use_exposure_correction", &OptimizationParameters::use_exposure_correction}};
+            return fields;
+        }
+
         void TrainingParameters::apply_temporal_defaults() {
-            if (!overrides.has_optimization_key("calibration_correction"))
-                optimization.calibration_correction = false;
-            if (!overrides.has_optimization_key("use_exposure_correction"))
-                optimization.use_exposure_correction = false;
+            for (const auto& [id, field] : temporal_calibration_properties()) {
+                if (!overrides.has_optimization_key(id))
+                    optimization.*field = false;
+            }
         }
 
         std::string TrainingParameters::validate_temporal_options() const {
@@ -1657,6 +1664,10 @@ namespace lfs::core {
                     }
                 }
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
+                if (params.temporal_training) {
+                    params.overrides.optimization_json = opt_json.dump();
+                    params.apply_temporal_defaults();
+                }
 
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object()) {

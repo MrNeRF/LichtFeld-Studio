@@ -242,6 +242,8 @@ namespace lfs::vis {
         void loadCheckpointForTraining(const std::filesystem::path& path,
                                        const lfs::core::param::TrainingParameters& params);
         [[nodiscard]] bool clear(bool internal_import = false);
+        [[nodiscard]] bool hasTemporalCapture() const;
+        [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
 
         // For rendering - gets appropriate model

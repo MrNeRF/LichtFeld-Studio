@@ -35,6 +35,7 @@ namespace lfs::vis {
 
         // Restore built-in defaults and clear cached dataset configuration.
         void clearSession();
+        void restoreActiveParamsIfUnchanged(std::uint64_t serial, const lfs::core::param::OptimizationParameters& accepted);
 
         // Set or replace session defaults from explicit params.
         void setSessionDefaults(const lfs::core::param::TrainingParameters& params);
@@ -45,7 +46,7 @@ namespace lfs::vis {
         void importParams(const lfs::core::param::OptimizationParameters& params);
 
         // Import editable configuration, preserving loaded dataset paths and omitted fields.
-        std::expected<void, lfs::Error> importConfigFile(const std::filesystem::path& path, bool import_dataset = true);
+        std::expected<void, lfs::Error> importConfigFile(const std::filesystem::path& path, bool import_dataset = true, bool temporal_training = false);
 
         // Import a fully resolved training configuration (e.g., checkpoint restore).
         void importTrainingParams(const lfs::core::param::TrainingParameters& params);

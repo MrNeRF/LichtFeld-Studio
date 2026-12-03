@@ -88,6 +88,8 @@ namespace lfs::vis {
         [[nodiscard]] bool isDatasetEditable() const;
         [[nodiscard]] bool canChangeStrategy(std::string_view strategy) const;
         [[nodiscard]] bool rejectsIterationLimit(std::size_t iterations) const;
+        [[nodiscard]] std::string validateTemporalOptimizationEdit(const core::param::OptimizationParameters& candidate) const;
+        [[nodiscard]] bool isFixedTemporalProperty(std::string_view property) const;
         [[nodiscard]] bool canChangeProperty(const core::prop::PropertyMeta& meta,
                                              const std::any& current_value,
                                              const std::any& new_value) const;
@@ -245,7 +247,8 @@ namespace lfs::vis {
         const lfs::core::param::DatasetConfig& getEditableDatasetParams() const;
         [[nodiscard]] lfs::core::param::TrainingParameters getEditableTrainingParams(
             const ParameterManager& parameter_manager) const;
-        void applyPendingParams();
+        [[nodiscard]] lfs::core::param::TrainingParameters pendingTrainingParams(const lfs::core::param::TrainingParameters& previous_params) const;
+        [[nodiscard]] std::string applyPendingParams();
 
     private:
         void notifyUnusedCameraMasks();

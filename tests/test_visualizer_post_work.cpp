@@ -8451,9 +8451,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(params.exclude_frozen_add_splats_from_export);
     }
 
-    // Catches the viewer sizing its shared training storage before --add-splat is appended: training
-    // failed to start once the added splats outgrew the headroom of the initial model.
-    TEST_F(VisualizerImplResetTest, TemporalDatasetPreviewRejectsTrainingWithoutChangingScene) {
+    TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {
         VisualizerImpl viewer(projectOptions());
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
         const auto manifest = temporary_.path / "sequence.json";
@@ -8471,14 +8469,97 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         auto* const manager = viewer.getSceneManager();
         auto& scene = manager->getScene();
         ASSERT_EQ(scene.getActiveCameraCount(), 2u);
-        EXPECT_EQ(viewer.getTrainer(), nullptr);
-        manager->prepareTrainingFromScene();
-        EXPECT_EQ(viewer.getTrainer(), nullptr);
-        EXPECT_FALSE(viewer.getTrainerManager()->startTraining());
+        for (const auto* node : scene.getNodes()) {
+            if (node->camera && node->camera->capture_seconds()) {
+                EXPECT_FALSE(manager->canRemoveNode(node->id));
+                EXPECT_FALSE(manager->removeNodeWithResult(node->id));
+            }
+        }
         EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_TRUE(viewer.getTrainer()->getParams().temporal_training);
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, manifest);
+        auto* const parameters = viewer.getParameterManager();
+        EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
+        EXPECT_TRUE(viewer.getTrainerManager()->isFixedTemporalProperty("calibration_correction"));
+        const auto config = temporary_.path / "calibration.json";
+        std::ofstream(config) << R"({"optimization":{"calibration_correction":true}})";
+        const auto before = parameters->dirtySerial();
+        EXPECT_FALSE(parameters->importConfigFile(config, true, true));
+        EXPECT_EQ(parameters->dirtySerial(), before);
+        parameters->modifyActiveParams([](auto& opt) { opt.enable_eval = true; });
+        EXPECT_FALSE(viewer.getTrainerManager()->startTraining());
+        const auto rejected = viewer.getTrainerManager()->lastTrainingError();
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->code(), lfs::ErrorCode::InvalidArgument);
+        EXPECT_NE(viewer.getTrainerManager()->getLastError().find("evaluation"), std::string::npos);
+        EXPECT_FALSE(viewer.getTrainer()->isInitialized());
+        EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
+        EXPECT_FALSE(manager->canDetachTrainingMotion());
+        manager->switchToEditMode();
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_FALSE(viewer.getTrainer()->isInitialized());
         EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
     }
 
+    TEST_F(VisualizerImplResetTest, RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences) {
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        auto* const parameters = viewer.getParameterManager();
+        ASSERT_TRUE(parameters->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        parameters->modifyActiveParams([](auto& opt) { opt.calibration_correction = true; });
+        const auto root = temporary_.path / "capture";
+        const auto moved = temporary_.path / "moved";
+        const auto name = "dialogue.json";
+        write_minimal_transforms_dataset(root / "first");
+        write_minimal_transforms_dataset(root / "second");
+        std::ofstream(root / name) << R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":1,"dataset":"second"}]})";
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        core::events::cmd::LoadFile{.path = root / name, .is_dataset = true, .discard_changes = true, .temporal_capture = true}.emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
+        EXPECT_TRUE(parameters->copyActiveParams().calibration_correction);
+        const auto project = temporary_.path / "capture.licht";
+        const auto saved = viewer.projectSaveAs(project, false);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        viewer.projectWaitWrite();
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+        const auto details = lfs::io::project::inspect_project_details(project);
+        ASSERT_TRUE(details) << lfs::format_for_developer(details.error());
+        EXPECT_FALSE(details->parameters.dataset_embedding_supported);
+        const auto size_before_embed = std::filesystem::file_size(project);
+        EXPECT_FALSE(viewer.project_lifecycle_->startDatasetEmbed());
+        EXPECT_EQ(std::filesystem::file_size(project), size_before_embed);
+        const auto copy = temporary_.path / "copy.licht";
+        std::filesystem::copy_file(project, copy);
+        std::filesystem::rename(root, moved);
+        ASSERT_TRUE(viewer.projectOpen(copy, ProjectSwitchDisposition::DiscardChanges));
+        viewer.noteGuiSessionRestoreOwnerReady(1);
+        auto& lifecycle = *viewer.project_lifecycle_;
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            return lifecycle.pendingDatasetRelocationPath().has_value();
+        }));
+        EXPECT_FALSE(lifecycle.relocateProjectDataset(moved / "first"));
+        EXPECT_TRUE(lifecycle.pendingDatasetRelocationPath());
+        std::string relocation_error;
+        ASSERT_TRUE(lifecycle.relocateProjectDataset(moved, &relocation_error)) << relocation_error;
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            return viewer.getTrainer() != nullptr;
+        }));
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, moved / name);
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 2u);
+        core::events::cmd::LoadFile{.path = moved / "first", .is_dataset = true, .discard_changes = true}.emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->getParams().temporal_training);
+        EXPECT_TRUE(parameters->copyActiveParams().calibration_correction);
+    }
+
+    // Catches the viewer sizing its shared training storage before --add-splat is appended: training
+    // failed to start once the added splats outgrew the headroom of the initial model.
     TEST_F(VisualizerImplResetTest, TrainingStartFitsAddedSplatsInSharedStorage) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";

@@ -316,6 +316,15 @@ namespace lfs::training {
         [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
 
         // Get current training state
+        struct TemporalFrameProgress {
+            int index;
+            int total;
+        };
+        bool isTemporalTraining() const {
+            std::lock_guard lock(params_mutex_);
+            return params_.temporal_training;
+        }
+        TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
         // A paused step has not run yet. Report the model's completed step,
         // while retaining the executing iteration for hooks and schedules.
@@ -1256,6 +1265,7 @@ namespace lfs::training {
         std::atomic<bool> shutdown_complete_{false};
 
         // Current training state
+        std::atomic<TemporalFrameProgress> active_temporal_frame_{TemporalFrameProgress{0, 0}};
         std::atomic<int> current_iteration_{0};
         std::atomic<float> current_loss_{0.0f};
 

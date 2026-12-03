@@ -5116,7 +5116,11 @@ namespace lfs::vis {
     void VisualizerImpl::performReset() {
         assert(scene_manager_ && scene_manager_->hasDataset());
 
-        const auto path = scene_manager_->getDatasetPath();
+        const auto& previous_params = data_loader_->getParameters();
+        const auto* trainer = trainer_manager_ ? trainer_manager_->getTrainer() : nullptr;
+        const auto& source_params = trainer ? trainer->getParams() : previous_params;
+        const bool temporal = source_params.temporal_training;
+        const auto path = temporal ? source_params.dataset.data_path : scene_manager_->getDatasetPath();
         if (path.empty()) {
             LOG_ERROR("Cannot reset: empty path");
             return;
@@ -5144,11 +5148,11 @@ namespace lfs::vis {
             preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
         }
 
-        const auto& previous_params = data_loader_->getParameters();
-        const auto& init_path = previous_params.init_path;
+        const auto init_path = previous_params.init_path;
         std::optional<lfs::core::param::TrainingParameters> reset_params;
         if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
             reset_params = param_mgr->createForDataset(path, {});
+            reset_params->temporal_training = temporal;
             if (trainer_manager_) {
                 reset_params->dataset = trainer_manager_->getEditableDatasetParams();
                 reset_params->dataset.data_path = path;
@@ -5227,7 +5231,7 @@ namespace lfs::vis {
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {
         const bool dataset_editable = !trainer_manager_ || trainer_manager_->isDatasetEditable();
-        auto result = parameter_manager_->importConfigFile(path, dataset_editable);
+        auto result = parameter_manager_->importConfigFile(path, dataset_editable, getTrainer() && getTrainer()->isTemporalTraining());
         if (!result) {
             state::ConfigLoadFailed{.path = path, .error = std::string(result.error().detail())}.emit();
             return;

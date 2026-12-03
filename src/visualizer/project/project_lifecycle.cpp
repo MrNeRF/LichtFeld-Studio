@@ -22,6 +22,7 @@
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
+#include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/modal_request.hpp"
 #include "core/parameter_manager.hpp"
@@ -56,6 +57,7 @@
 #include "scene/scene_manager.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/project_snapshot_chapters.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
@@ -404,6 +406,13 @@ namespace lfs::vis::project {
                             "project-trainer-restore-failed"),
                 });
             }
+        }
+
+        std::filesystem::path projectDatasetReferencePath(const std::filesystem::path& source, const SceneManager* scene_manager) {
+            if (lfs::core::native_fs::is_regular_file(source) && lfs::io::Loader::isDatasetPath(source) &&
+                !(scene_manager && scene_manager->hasTemporalCapture()))
+                return lfs::io::resolve_dataset_root(source);
+            return source;
         }
 
         [[nodiscard]] std::optional<
@@ -757,7 +766,7 @@ namespace lfs::vis::project {
             const RestoreFailureHandler& on_failure = {}) {
             const auto& live_scene = scene_manager.getScene();
             const auto bound_model = document.scene_graph().training_model_uuid();
-            if (!live_scene.hasTrainingData() || !bound_model ||
+            if (!live_scene.hasTrainingData(ckpt_params.temporal_training) || !bound_model ||
                 !bound_model->has_value() ||
                 **bound_model != live_scene.getTrainingModelNodeUuid()) {
                 reportTrainerRestoreFailure(
@@ -767,10 +776,13 @@ namespace lfs::vis::project {
                 return;
             }
 
-            const auto old_root =
-                lfs::io::resolve_dataset_root(ckpt_params.dataset.data_path);
+            const auto manifest_name = ckpt_params.dataset.data_path.filename();
+            const bool resolved_manifest = ckpt_params.temporal_training && lfs::core::has_extension(dataset_root, ".json");
             const auto new_root =
                 lfs::io::resolve_dataset_root(dataset_root);
+            const auto camera_root = resolved_manifest ? new_root : dataset_root;
+            const auto old_root =
+                lfs::io::resolve_dataset_root(ckpt_params.dataset.data_path);
             if (!old_root.empty() &&
                 old_root.lexically_normal() !=
                     new_root.lexically_normal()) {
@@ -787,18 +799,20 @@ namespace lfs::vis::project {
             }
             revalidateHydratedCameraImages(
                 scene_manager);
-            ckpt_params.dataset.data_path = dataset_root;
+            ckpt_params.dataset.data_path = ckpt_params.temporal_training && !resolved_manifest
+                                                ? camera_root / manifest_name
+                                                : dataset_root;
 
             // Reset path authority without re-applying
             // PRMS onto the live trainer (ownership
             // matrix rule 3).
-            scene_manager.setDatasetPath(dataset_root);
+            scene_manager.setDatasetPath(camera_root);
             if (auto* data_loader =
                     viewer.getDataLoader()) {
                 auto loader_params =
                     data_loader->getParameters();
                 loader_params.dataset.data_path =
-                    dataset_root;
+                    ckpt_params.dataset.data_path;
                 if (!ckpt_params.dataset.output_path
                          .empty()) {
                     loader_params.dataset.output_path =
@@ -809,7 +823,7 @@ namespace lfs::vis::project {
             if (auto* param_mgr =
                     viewer.getParameterManager()) {
                 param_mgr->getDatasetConfig().data_path =
-                    dataset_root;
+                    ckpt_params.dataset.data_path;
             }
 
             auto* trainer_manager =
@@ -908,8 +922,22 @@ namespace lfs::vis::project {
             const std::filesystem::path& rebase_from =
                 {},
             const RestoreFailureHandler& on_failure = {}) {
-            const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
+            const bool temporal = scene_manager.hasTemporalCapture();
+            const bool resolved_manifest = temporal && lfs::core::has_extension(dataset_root, ".json");
             const auto new_root = lfs::io::resolve_dataset_root(dataset_root);
+            const auto camera_root = resolved_manifest ? new_root : dataset_root;
+            auto training_source = dataset_root;
+            if (temporal && !resolved_manifest) {
+                if (lfs::core::has_extension(rebase_from, ".json")) {
+                    training_source = camera_root / rebase_from.filename();
+                } else if (auto manifest = lfs::training::temporal_capture_manifest_in_directory(camera_root)) {
+                    training_source = *manifest;
+                } else {
+                    reportTrainerRestoreFailure(viewer, "The temporal dataset folder is missing its capture manifest", on_failure);
+                    return;
+                }
+            }
+            const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
             if (!old_root.empty() &&
                 old_root.lexically_normal() !=
                     new_root.lexically_normal()) {
@@ -950,7 +978,7 @@ namespace lfs::vis::project {
                 return;
             }
             if (!scene_manager.getScene()
-                     .hasTrainingData()) {
+                     .hasTrainingData(temporal)) {
                 reportTrainerRestoreFailure(
                     viewer,
                     "Hydrated scene has no cameras", on_failure);
@@ -968,7 +996,11 @@ namespace lfs::vis::project {
 
             auto params =
                 parameter_manager->createForDataset(
-                    dataset_root, output_path);
+                    training_source, output_path);
+            if (temporal) {
+                params.temporal_training = true;
+                params.apply_temporal_defaults();
+            }
             auto initialization = document.project().training_initialization();
             if (!initialization) {
                 reportTrainerRestoreFailure(viewer, developerError(initialization.error()), on_failure);
@@ -1009,9 +1041,9 @@ namespace lfs::vis::project {
                 }
             }
             data_loader->setParameters(params);
-            scene_manager.setDatasetPath(dataset_root);
+            scene_manager.setDatasetPath(camera_root);
             parameter_manager->getDatasetConfig()
-                .data_path = dataset_root;
+                .data_path = params.dataset.data_path;
 
             try {
                 auto trainer = std::make_unique<
@@ -1851,10 +1883,7 @@ namespace lfs::vis::project {
                     existing = **current;
                 }
                 const auto dataset_ref_path =
-                    lfs::core::native_fs::is_regular_file(dataset_path) &&
-                            lfs::io::Loader::isDatasetPath(dataset_path)
-                        ? lfs::io::resolve_dataset_root(dataset_path)
-                        : dataset_path;
+                    projectDatasetReferencePath(dataset_path, viewer.getSceneManager());
                 if (auto minted =
                         lfs::io::project::
                             upsert_path_reference(
@@ -3268,15 +3297,30 @@ namespace lfs::vis::project {
                     UNAVAILABLE));
             return false;
         }
-        if (auto problem =
-                describeDatasetFolderProblem(new_root)) {
+        auto source = new_root;
+        if (const auto& manifest = pending_dataset_relocation_->temporal_manifest) {
+            if (manifest->empty()) {
+                const auto discovered = lfs::training::temporal_capture_manifest_in_directory(new_root);
+                if (!discovered) {
+                    set_error(LOC(lichtfeld::Strings::DatasetRelocate::UNAVAILABLE));
+                    return false;
+                }
+                source = *discovered;
+            } else {
+                source /= *manifest;
+            }
+            if (const auto capture = lfs::training::read_temporal_capture(source, new_root); !capture) {
+                set_error(std::string(capture.error().user_message()));
+                return false;
+            }
+        } else if (auto problem = describeDatasetFolderProblem(new_root)) {
             set_error(std::move(*problem));
             return false;
         }
         auto retry =
             std::move(pending_dataset_relocation_->retry);
         pending_dataset_relocation_.reset();
-        retry(new_root);
+        retry(source);
         return true;
     }
 
@@ -3291,6 +3335,7 @@ namespace lfs::vis::project {
 
     void ProjectLifecycle::beginPendingDatasetRelocation(
         std::filesystem::path missing_path,
+        std::optional<std::filesystem::path> temporal_manifest,
         std::function<void(const std::filesystem::path&)>
             retry) {
         const auto epoch =
@@ -3298,6 +3343,7 @@ namespace lfs::vis::project {
         pending_dataset_relocation_ =
             PendingDatasetRelocation{
                 .missing_path = std::move(missing_path),
+                .temporal_manifest = std::move(temporal_manifest),
                 .open_epoch = epoch,
                 .retry = std::move(retry),
             };
@@ -3328,8 +3374,12 @@ namespace lfs::vis::project {
         if (rebase_from.empty()) {
             rebase_from = missing_path;
         }
+        const auto* scene_manager = viewer_.getSceneManager();
+        std::optional<std::filesystem::path> manifest;
+        if (scene_manager && scene_manager->hasTemporalCapture())
+            manifest = lfs::core::has_extension(rebase_from, ".json") ? rebase_from.filename() : std::filesystem::path{};
         beginPendingDatasetRelocation(
-            std::move(missing_path),
+            std::move(missing_path), std::move(manifest),
             [this, epoch,
              output_path = std::move(output_path),
              old_root = std::move(rebase_from)](
@@ -3383,7 +3433,7 @@ namespace lfs::vis::project {
         const auto epoch =
             epoch_.load(std::memory_order_acquire);
         beginPendingDatasetRelocation(
-            std::move(missing_path),
+            std::move(missing_path), ckpt_params.temporal_training ? std::optional(ckpt_params.dataset.data_path.filename()) : std::nullopt,
             [this, epoch, checkpoint_uuid, ckpt_params,
              expected_iteration](
                 const std::filesystem::path& new_root) {
@@ -4541,6 +4591,8 @@ namespace lfs::vis::project {
                 "Dataset embedding requires a titled project",
                 "project.dataset_embed"));
         }
+        if (auto supported = document_->validate_dataset_embedding(viewer_.getTrainer() && viewer_.getTrainer()->isTemporalTraining()); !supported)
+            return reportDatasetEmbedStartFailure(std::move(supported));
         if (isTrainingWriteWindowOpen()) {
             return reportDatasetEmbedStartFailure(fail<void>(
                 lfs::ErrorCode::FailedPrecondition,
@@ -5113,8 +5165,10 @@ namespace lfs::vis::project {
                     create_error.message(),
                     "project.project_location");
             }
-            const auto stem = sanitizedProjectFileStem(
-                lfs::core::path_to_utf8(dataset.data_path.filename()));
+            const auto dataset_name = trainer->getParams().temporal_training
+                                          ? dataset.data_path.parent_path().filename()
+                                          : dataset.data_path.filename();
+            const auto stem = sanitizedProjectFileStem(lfs::core::path_to_utf8(dataset_name));
             lfs::Error last_error = lifecycleError(
                 lfs::ErrorCode::Unavailable,
                 "The training project could not be created.",
@@ -7088,6 +7142,11 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::prepareForEditModeTransition() {
+        if (const auto* scene = viewer_.getSceneManager(); scene && !scene->canDetachTrainingMotion()) {
+            return fail<void>(lfs::ErrorCode::FailedPrecondition, LOC("training_panel.temporal_edit_unavailable"),
+                              "Edit Mode cannot preserve temporal motion when detaching the trainer",
+                              "project.temporal_training");
+        }
         auto* const trainer = viewer_.getTrainer();
         if (!trainer) {
             return {};
@@ -7794,6 +7853,8 @@ namespace lfs::vis::project {
                     std::move(snapshot).error());
             }
             auto dataset_path = loadedDatasetPath();
+            if (const auto* trainer = viewer_.getTrainer(); trainer && trainer->getParams().temporal_training)
+                dataset_path = trainer->getParams().dataset.data_path;
             lfs::training::absolutize_dataset_path_for_snapshot(
                 dataset_path);
             if (!dataset_path.empty()) {
@@ -7811,10 +7872,7 @@ namespace lfs::vis::project {
                     existing = **current;
                 }
                 const auto dataset_ref_path =
-                    lfs::core::native_fs::is_regular_file(dataset_path) &&
-                            lfs::io::Loader::isDatasetPath(dataset_path)
-                        ? lfs::io::resolve_dataset_root(dataset_path)
-                        : dataset_path;
+                    projectDatasetReferencePath(dataset_path, viewer_.getSceneManager());
                 auto minted =
                     lfs::io::project::
                         upsert_path_reference(
@@ -10672,10 +10730,7 @@ namespace lfs::vis::project {
             }
         }
         auto dataset_root =
-            lfs::core::native_fs::is_regular_file(dataset_path) &&
-                    lfs::io::Loader::isDatasetPath(dataset_path)
-                ? lfs::io::resolve_dataset_root(dataset_path)
-                : dataset_path;
+            projectDatasetReferencePath(dataset_path, viewer_.getSceneManager());
         return ProjectTrainingSource{
             .parameters = std::move(*snapshot),
             .dataset_root = std::move(dataset_root),
@@ -10844,6 +10899,7 @@ namespace lfs::vis::project {
             .dataset_external_available =
                 resolveExternalDatasetRoot(*document_).has_value() ||
                 live_dataset_available,
+            .dataset_embedding_supported = document_->supports_dataset_embedding(viewer_.getTrainer() && viewer_.getTrainer()->isTemporalTraining()),
             .embedded_dataset_complete = [&] {
                 auto embedded = document_->parameters().embedded_dataset();
                 return embedded && *embedded && (*embedded)->complete; }(),

@@ -289,6 +289,9 @@ namespace lfs::io::project {
         // Keep the source reader for lazy payloads, but report no user path.
         void forget_source_path() noexcept;
         [[nodiscard]] const ProjectReader* source_reader() const noexcept;
+        [[nodiscard]] static bool supports_dataset_embedding(const ProjectReader& reader) noexcept;
+        [[nodiscard]] bool supports_dataset_embedding(bool live_temporal_capture = false) const noexcept;
+        [[nodiscard]] lfs::Status validate_dataset_embedding(bool live_temporal_capture = false) const;
         [[nodiscard]] std::optional<lfs::core::Uuid>
         source_commit_uuid() const noexcept;
         [[nodiscard]] std::span<const ProjectDocumentDegradedState>

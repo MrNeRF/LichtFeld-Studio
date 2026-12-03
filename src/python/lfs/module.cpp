@@ -1835,7 +1835,7 @@ NB_MODULE(lichtfeld, m) {
             }
             auto info = viewer->projectGetInfo();
             return info && info->path.has_value() &&
-                   info->dataset_external_available &&
+                   info->dataset_external_available && info->dataset_embedding_supported &&
                    !info->embedded_dataset_complete;
         },
         "Return whether the active project can embed its external dataset");
@@ -2070,6 +2070,10 @@ NB_MODULE(lichtfeld, m) {
             lfs::python::unwrap(lfs::python::clear_application_scene());
         },
         "Remove all nodes from the scene");
+    m.def("_can_detach_training_motion", []() {
+        const auto* scene = lfs::python::get_scene_manager();
+        return !scene || scene->canDetachTrainingMotion();
+    });
     m.def(
         "switch_to_edit_mode", []() {
             nb::gil_scoped_release release;

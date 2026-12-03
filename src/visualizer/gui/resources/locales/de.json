@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Die Verbindung zu Ihrer OpenXR-Laufzeitumgebung ist verloren. Starten Sie LichtFeld Studio neu, um sie wiederherzustellen.",
   "vr.status_unavailable": "VR nicht verfügbar: {}",
   "vr.enter_blocked": "VR konnte nicht gestartet werden. Dafür ist eine Gaussian-Szene im Bearbeitungsmodus nötig, ohne laufendes Training, modales Werkzeug oder Export.",
+  "project.temporal_capture_external": "Zeitliche Aufnahmedatensätze müssen extern bleiben.",
   "scene.remove_temporal_camera_group": "Entfernen Sie die Kameragruppe, um ihre zeitlichen Beobachtungen zu entfernen.",
   "vr.enter_failed": "VR konnte nicht gestartet werden. {}",
   "vr.stopped": "VR wurde beendet. {}",
@@ -565,6 +566,8 @@
     "status.showing_projects.other": "{count} Projekte angezeigt"
   },
   "training": {
+    "frame": "Einzelbild",
+    "parameters_rejected": "Die Trainingseinstellungen wurden nicht übernommen.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -1519,6 +1522,7 @@
     "stop": "Training stoppen",
     "reset": "Training zurücksetzen",
     "clear": "Löschen",
+    "temporal_edit_unavailable": "Der Bearbeitungsmodus kann die Bewegung dieses trainierten Modells nicht erhalten.",
     "switch_edit_mode": "Bearbeitungsmodus",
     "save_project": "Projekt speichern",
     "project_saved": "Projekt gespeichert!",
