@@ -1743,6 +1743,43 @@ namespace lfs::vis::project {
         selectedNodeUuids(VisualizerImpl& viewer);
 
         [[nodiscard]] lfs::Result<
+            lfs::io::project::EmbeddedPayloadProvenance>
+        payloadProvenance(
+            const SceneManager& manager,
+            const lfs::core::SceneNode& node,
+            const std::string& fourcc);
+
+        [[nodiscard]] bool hasMatchingEmbeddedDecision(
+            const lfs::io::project::ProjectChapter& project,
+            const lfs::core::Uuid& node_uuid,
+            const std::string_view fourcc) {
+            const auto decisions = project.embed_decisions();
+            if (!decisions) {
+                return false;
+            }
+            return std::ranges::any_of(*decisions, [&](const auto& decision) {
+                return decision.node_uuid == node_uuid &&
+                       decision.payload_fourcc == fourcc &&
+                       decision.decision == "embedded" &&
+                       !decision.reference_uuid;
+            });
+        }
+
+        [[nodiscard]] bool hasMatchingEmbeddedProvenance(
+            const lfs::io::project::ProjectChapter& project,
+            const lfs::core::Uuid& node_uuid,
+            const std::string_view fourcc) {
+            const auto provenance = project.embedded_payload_provenance();
+            if (!provenance) {
+                return false;
+            }
+            return std::ranges::any_of(*provenance, [&](const auto& record) {
+                return record.node_uuid == node_uuid &&
+                       record.fourcc == fourcc;
+            });
+        }
+
+        [[nodiscard]] lfs::Result<
             lfs::training::
                 ProjectSnapshotDocumentContext>
         captureTrainingDocumentContext(
@@ -1860,6 +1897,226 @@ namespace lfs::vis::project {
                     return std::move(shared).error();
                 mask_sources.emplace_back(asset, std::make_shared<const lfs::io::project::LazyChunkValue>(std::move(*shared)));
             }
+            auto existing_nodes = document.scene_graph().nodes();
+            if (!existing_nodes) {
+                return std::move(existing_nodes).error();
+            }
+            const auto& scene = viewer.getScene();
+            const auto training_uuid = scene.getTrainingModelNodeUuid();
+            const auto* const scene_manager = viewer.getSceneManager();
+            lfs::io::project::ScenePayloadBindings payload_bindings;
+            for (const auto& record : *existing_nodes) {
+                if (record.uuid != training_uuid && record.payload) {
+                    payload_bindings.emplace(record.uuid, *record.payload);
+                }
+            }
+            decltype(lfs::training::ProjectSnapshotDocumentContext::splat_payloads) splat_payloads;
+            decltype(lfs::training::ProjectSnapshotDocumentContext::point_cloud_payloads) point_cloud_payloads;
+            decltype(lfs::training::ProjectSnapshotDocumentContext::mesh_payloads) mesh_payloads;
+            const auto* const source_reader = document.source_reader();
+            const auto has_live_source_chunk = [&](const lfs::io::project::Fourcc fourcc,
+                                                   const lfs::core::Uuid& uuid) {
+                if (!document.source_path() || !source_reader) {
+                    return false;
+                }
+                const auto* row = source_reader->find(fourcc, uuid);
+                return row != nullptr && row->is_live();
+            };
+            const bool document_dirty = document.dirty();
+            for (const auto* node : scene.getNodes()) {
+                if (!node || node->transient || node->uuid == training_uuid) {
+                    continue;
+                }
+                const bool geometry =
+                    node->type == lfs::core::NodeType::SPLAT ||
+                    node->type == lfs::core::NodeType::POINTCLOUD ||
+                    node->type == lfs::core::NodeType::MESH;
+                if (!geometry) {
+                    continue;
+                }
+                auto binding = payload_bindings.find(node->uuid);
+                if (binding == payload_bindings.end()) {
+                    std::string fourcc;
+                    std::string source_kind;
+                    if (node->type == lfs::core::NodeType::SPLAT) {
+                        fourcc = "SPLT";
+                        source_kind = "generated";
+                    } else if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                        fourcc = "PCLD";
+                        source_kind = "pointcloud";
+                    } else {
+                        fourcc = "MESH";
+                        source_kind = "mesh";
+                    }
+                    binding = payload_bindings
+                                  .emplace(
+                                      node->uuid,
+                                      lfs::io::project::PayloadBinding{
+                                          .fourcc = std::move(fourcc),
+                                          .instance_uuid = node->uuid,
+                                          .reference_uuid = std::nullopt,
+                                          .source_kind = std::move(source_kind),
+                                      })
+                                  .first;
+                } else if (node->type == lfs::core::NodeType::SPLAT &&
+                           binding->second.fourcc == "DSRC" &&
+                           node->payload_hydration == lfs::core::PayloadHydrationState::Loaded &&
+                           node->payload_diverged) {
+                    binding->second = lfs::io::project::PayloadBinding{
+                        .fourcc = "SPLT",
+                        .instance_uuid = node->uuid,
+                        .reference_uuid = std::nullopt,
+                        .source_kind = "generated",
+                    };
+                }
+                const auto& fourcc = binding->second.fourcc;
+                if (fourcc == "DSRC") {
+                    if (!has_live_source_chunk(lfs::io::project::FOURCC_DSRC, node->uuid) &&
+                        mask_assets.insert(node->uuid).second) {
+                        const auto* source = document.find_dataset_source(node->uuid);
+                        if (!source) {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::DataLoss,
+                                "An embedded splat payload is missing.",
+                                std::format("Training snapshot splat {} has no DSRC payload",
+                                            node->uuid.to_string()),
+                                "DSRC");
+                        }
+                        auto shared = source->share();
+                        if (!shared) {
+                            return std::move(shared).error();
+                        }
+                        mask_sources.emplace_back(
+                            node->uuid,
+                            std::make_shared<const lfs::io::project::LazyChunkValue>(std::move(*shared)));
+                    }
+                    continue;
+                }
+                if (fourcc != "SPLT" && fourcc != "PCLD" && fourcc != "MESH") {
+                    continue;
+                }
+                const auto fourcc_tag = fourcc == "SPLT"   ? lfs::io::project::FOURCC_SPLT
+                                        : fourcc == "PCLD" ? lfs::io::project::FOURCC_PCLD
+                                                           : lfs::io::project::FOURCC_MESH;
+                const bool in_memory_on_document =
+                    (fourcc == "SPLT" && document.find_splat(node->uuid) != nullptr) ||
+                    (fourcc == "PCLD" && document.find_point_cloud(node->uuid) != nullptr) ||
+                    (fourcc == "MESH" && document.find_mesh(node->uuid) != nullptr);
+                const bool clean_on_disk =
+                    !node->payload_diverged &&
+                    has_live_source_chunk(fourcc_tag, node->uuid) &&
+                    (!in_memory_on_document || !document_dirty);
+                if (!clean_on_disk) {
+                    if (fourcc == "SPLT") {
+                        if (!node->payload_diverged && document.find_splat(node->uuid)) {
+                            splat_payloads.emplace_back(
+                                node->uuid,
+                                std::make_shared<const lfs::io::project::SplatChapterPayload>(
+                                    *document.find_splat(node->uuid)));
+                        } else if (node->payload_hydration == lfs::core::PayloadHydrationState::Loaded) {
+                            std::unique_ptr<lfs::core::SplatData> extracted_model;
+                            const lfs::core::SplatData* model = node->model.get();
+                            if (!model) {
+                                extracted_model = scene.extractConsolidatedNodeModel(node->uuid);
+                                model = extracted_model.get();
+                            }
+                            if (!model) {
+                                return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                    lfs::ErrorCode::DataLoss,
+                                    "A loaded splat node has no model.",
+                                    node->uuid.to_string(),
+                                    "SPLT");
+                            }
+                            auto captured = lfs::io::project::SplatChapterPayload::capture(
+                                *model, lfs::io::project::SplatSourceKind::Generated, false);
+                            if (!captured) {
+                                return std::move(captured).error();
+                            }
+                            splat_payloads.emplace_back(
+                                node->uuid,
+                                std::make_shared<const lfs::io::project::SplatChapterPayload>(
+                                    std::move(*captured)));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("SPLT node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    } else if (fourcc == "PCLD") {
+                        if (!node->payload_diverged && document.find_point_cloud(node->uuid)) {
+                            point_cloud_payloads.emplace_back(node->uuid, *document.find_point_cloud(node->uuid));
+                        } else if (node->payload_hydration == lfs::core::PayloadHydrationState::Loaded &&
+                                   node->point_cloud) {
+                            point_cloud_payloads.emplace_back(
+                                node->uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("PCLD node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    } else {
+                        if (!node->payload_diverged && document.find_mesh(node->uuid)) {
+                            mesh_payloads.emplace_back(node->uuid, *document.find_mesh(node->uuid));
+                        } else if (node->payload_hydration == lfs::core::PayloadHydrationState::Loaded &&
+                                   node->mesh) {
+                            mesh_payloads.emplace_back(
+                                node->uuid, lfs::io::project::MeshPayload(node->mesh));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("MESH node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    }
+                }
+                if (!hasMatchingEmbeddedDecision(project, node->uuid, fourcc)) {
+                    const std::string reason =
+                        node->type == lfs::core::NodeType::SPLAT &&
+                                node->name == lfs::core::kSkyboxBackgroundNodeName
+                            ? "generated skybox background shell"
+                            : "project-owned scene payload";
+                    if (auto decision = project.upsert_embed_decision({
+                            .uuid = node->uuid,
+                            .node_uuid = node->uuid,
+                            .payload_fourcc = fourcc,
+                            .decision = "embedded",
+                            .reference_uuid = std::nullopt,
+                            .reason = reason,
+                        });
+                        !decision) {
+                        return std::move(decision).error();
+                    }
+                }
+                if (!hasMatchingEmbeddedProvenance(project, node->uuid, fourcc)) {
+                    lfs::io::project::EmbeddedPayloadProvenance provenance{
+                        .uuid = node->uuid,
+                        .node_uuid = node->uuid,
+                        .fourcc = fourcc,
+                        .import_locator = {.preferred = std::format("generated:{}", node->uuid.to_string()),
+                                           .base = lfs::io::project::LocatorBase::Absolute,
+                                           .absolute_fallback = std::nullopt},
+                        .import_fingerprint = {},
+                        .content_xxh3_128 = {},
+                    };
+                    if (scene_manager) {
+                        auto resolved = payloadProvenance(*scene_manager, *node, fourcc);
+                        if (!resolved) {
+                            return std::move(resolved).error();
+                        }
+                        provenance = std::move(*resolved);
+                    }
+                    if (auto recorded = project.upsert_embedded_payload_provenance(provenance); !recorded) {
+                        return std::move(recorded).error();
+                    }
+                }
+            }
             return lfs::training::
                 ProjectSnapshotDocumentContext{
                     .project_uuid =
@@ -1896,6 +2153,10 @@ namespace lfs::vis::project {
                         std::move(
                             writer_lock_lease),
                     .camera_mask_sources = std::move(mask_sources),
+                    .payload_bindings = std::move(payload_bindings),
+                    .splat_payloads = std::move(splat_payloads),
+                    .point_cloud_payloads = std::move(point_cloud_payloads),
+                    .mesh_payloads = std::move(mesh_payloads),
                 };
         }
 

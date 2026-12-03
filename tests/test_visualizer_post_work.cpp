@@ -25,6 +25,7 @@
 #include "core/resource_messages.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/user_paths.hpp"
 #include "gui/gizmo_manager.hpp"
 #include "gui/gui_manager.hpp"
@@ -1863,6 +1864,106 @@ namespace lfs::vis {
         EXPECT_TRUE(std::ranges::any_of(*restored, [&](const auto& item) {
             return item.camera && item.camera->mask_asset_uuid == asset;
         }));
+    }
+
+    TEST_F(CameraMaskApplyTest, ExplicitSaveAfterSkyboxTrainingPersistsBackgroundNode) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = std::filesystem::path(PROJECT_ROOT_PATH) / "data/bicycle";
+        if (!std::filesystem::is_directory(dataset / "images_8"))
+            GTEST_SKIP() << "bicycle dataset unavailable";
+        const auto project = temporary_.path / "skybox-save.licht";
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+        auto& dataset_config = viewer.getParameterManager()->getDatasetConfig();
+        dataset_config.images = "images_8";
+        dataset_config.max_width = 64;
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 500;
+            params.max_cap = 512;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        ASSERT_TRUE(viewer.projectSaveAs(project, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+
+        // Match user-stopped training: training stops without auto-saving,
+        // handleTrainingCompleted inserts the Background SPLT node, and then the
+        // user triggers an explicit Save Project while the finished trainer flushes CKPT.
+        ASSERT_TRUE(viewer.startTraining());
+        ASSERT_TRUE(wait([&] {
+            auto* trainer = viewer.getTrainer();
+            return trainer && trainer->get_current_iteration() >= 2;
+        }));
+        viewer.getTrainerManager()->stopTraining();
+        ASSERT_TRUE(wait([&] {
+            return viewer.getTrainerManager()->isFinished() &&
+                   !viewer.getTrainerManager()->isCompletionPending();
+        }));
+        const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
+        ASSERT_NE(bg_node, nullptr);
+        const auto bg_uuid = bg_node->uuid;
+
+        {
+            auto before_save = io::project::ProjectDocument::open(project);
+            ASSERT_TRUE(before_save) << lfs::format_for_developer(before_save.error());
+            EXPECT_TRUE(before_save->checkpoint_uuids().empty());
+            EXPECT_EQ(before_save->find_splat(bg_uuid), nullptr);
+        }
+
+        const auto saved_req = viewer.projectSave(false);
+        ASSERT_TRUE(saved_req) << lfs::format_for_developer(saved_req.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+        ASSERT_TRUE(viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error.empty())
+            << viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error;
+
+        auto saved = io::project::ProjectDocument::open(project);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_FALSE(saved->checkpoint_uuids().empty());
+        const auto nodes = saved->scene_graph().nodes();
+        ASSERT_TRUE(nodes);
+        int bg_count = 0;
+        for (const auto& rec : *nodes) {
+            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+                ++bg_count;
+                EXPECT_EQ(rec.uuid, bg_uuid);
+                ASSERT_TRUE(rec.payload.has_value());
+                EXPECT_EQ(rec.payload->fourcc, "SPLT");
+                EXPECT_NE(saved->find_splat(rec.uuid), nullptr);
+            }
+        }
+        EXPECT_EQ(bg_count, 1);
     }
 
     TEST_F(CameraMaskApplyTest, DeletedCameraMaskIsPrunedButRetainedBySharedUndo) {
