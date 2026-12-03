@@ -1191,8 +1191,7 @@ The probe's cooperative timeout applies to collection.
 `dvtm_OQ102.proto` version `2.1.6` (Osmo 360 II). Select each `djmd` track
 independently. Osmo 360 II exposes sequence, camera timestamp, ISO, exposure
 and white balance where present. Osmo 360 also exposes camera attitude,
-acceleration and GPS status where recorded. Empty Osmo 360 attitude and
-acceleration records are omitted. The camera attitude and acceleration are
+acceleration and GPS status where recorded. Empty attitude and acceleration messages are omitted. The camera attitude and acceleration are
 reported without associating them with either lens.
 
 It returns one `DjiSample` per packet: sequence, camera timestamp in microseconds

@@ -17,8 +17,8 @@ namespace lfs::media {
         std::optional<std::array<float, 3>> accelerometer_xyz;
         std::optional<std::uint64_t> gps_status;
     };
-    // Interpret collected djmd packets declaring dvtm_ac203/204.proto 2.0.1.
-    // One sample per packet; optional values track the containing message.
+    // Interpret collected djmd packets with a supported DJI declaration (see media-source-metadata.md).
+    // One sample per packet. Empty attitude and acceleration messages produce absent values.
     [[nodiscard]] LFS_MEDIA_API Result<std::vector<DjiSample>> interpretDjiMetadata(
         const TimedMetadataObservation& observation);
     struct DjiFrameSample {

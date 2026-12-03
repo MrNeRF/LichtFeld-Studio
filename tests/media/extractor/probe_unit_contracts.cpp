@@ -443,10 +443,6 @@ namespace {
         // A camera message with empty attitude and acceleration submessages.
         auto empty_sensors = broken;
         empty_sensors.packets[1].bytes = {0x1a, 6, 0x12, 4, 0x4a, 0, 0x52, 0};
-        const auto action = interpretDjiMetadata(empty_sensors);
-        require(action && (*action)[1].quaternion_wxyz == std::array<float, 4>{} &&
-                    (*action)[1].accelerometer_xyz == std::array<float, 3>{},
-                "Action retains present zero-valued sensor messages");
         auto& declaration = empty_sensors.packets[0].bytes;
         std::ranges::copy(std::string_view("dvtm_oq101.proto"), declaration.begin() + 6);
         const auto mismatched = interpretDjiMetadata(empty_sensors);
@@ -460,8 +456,8 @@ namespace {
         declaration[6] = 0xff;
         const auto unprintable = interpretDjiMetadata(empty_sensors);
         require(!unprintable && unprintable.error().code() == lfs::ErrorCode::Unsupported &&
-                    unprintable.error().detail().find("\\xffvtm_oq101.proto") != std::string_view::npos,
-                "unsupported declarations escape nonprintable schema bytes");
+                    unprintable.error().detail().find("?vtm_oq101.proto") != std::string_view::npos,
+                "unsupported declarations replace nonprintable schema bytes");
 
         const auto reject = [&](const std::vector<std::uint8_t>& bytes, lfs::ErrorCode code, std::string_view detail) {
             broken.packets[1].bytes = bytes;
@@ -497,8 +493,8 @@ namespace {
         require(repeated && (*repeated)[1].camera_timestamp == 2, "last singular scalar wins");
         broken.packets[1].bytes = {0x1a, 4, 0x12, 2, 0x4a, 0, 0x7a, 3, 0xff, 0xff, 0xff};
         const auto unknown = interpretDjiMetadata(broken);
-        require(unknown && (*unknown)[1].quaternion_wxyz == std::array<float, 4>{} && !(*unknown)[1].iso,
-                "present messages use proto3 zero defaults while absent messages stay absent");
+        require(unknown && !(*unknown)[1].quaternion_wxyz && !(*unknown)[1].iso,
+                "empty attitude stays absent and unknown fields are ignored");
         auto timed = broken;
         timed.packets.resize(4);
         for (std::size_t i = 1; i < timed.packets.size(); ++i)

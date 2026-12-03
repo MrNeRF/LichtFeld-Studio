@@ -82,27 +82,16 @@ namespace lfs::media {
                                  (version->text("2.0.5") || version->text("2.0.7"));
             const bool osmo360ii = name && version && name->text("dvtm_OQ102.proto") && version->text("2.1.6");
             if (!action && !osmo360 && !osmo360ii) {
-                const auto declarationValue = [](const auto& field) -> std::string {
+                const auto observed = [](const auto& field) {
                     if (!field)
-                        return "<absent>";
-                    constexpr std::size_t limit = 32;
-                    constexpr std::string_view hex = "0123456789abcdef";
-                    std::string text = "\"";
-                    for (const auto byte : field->bytes.first(std::min(limit, field->bytes.size()))) {
-                        if (byte >= 0x20 && byte <= 0x7e && byte != '"' && byte != '\\')
-                            text += static_cast<char>(byte);
-                        else {
-                            text += "\\x";
-                            text += hex[byte >> 4];
-                            text += hex[byte & 0x0f];
-                        }
-                    }
-                    if (field->bytes.size() > limit)
-                        text += "...";
-                    return text + '"';
+                        return std::string("<absent>");
+                    const auto bytes = field->bytes.first(std::min<std::size_t>(field->bytes.size(), 32));
+                    std::string text(bytes.begin(), bytes.end());
+                    std::ranges::replace_if(text, [](unsigned char ch) { return ch < 0x20 || ch > 0x7e; }, '?');
+                    return '"' + text + '"';
                 };
                 throw Failure{ErrorCode::Unsupported, "Unsupported DJI declaration in the first packet (schema=" +
-                                                          declarationValue(name) + ", version=" + declarationValue(version) +
+                                                          observed(name) + ", version=" + observed(version) +
                                                           "); supported: dvtm_ac203.proto/dvtm_ac204.proto 2.0.1, dvtm_oq101.proto 2.0.5/2.0.7, dvtm_OQ102.proto 2.1.6"};
             }
             std::vector<DjiSample> result;
@@ -123,9 +112,9 @@ namespace lfs::media {
                     sample.white_balance_cct = uint(*value, 1);
                 // OQ102 reuses the camera field numbers for other data; its GPS path is unqualified.
                 if (action || osmo360) {
-                    if (const auto value = sub(packet.bytes, {3, 2, 9}); value && (action || !value->empty()))
+                    if (const auto value = sub(packet.bytes, {3, 2, 9}); value && !value->empty())
                         sample.quaternion_wxyz = std::array{real(*value, 1), real(*value, 2), real(*value, 3), real(*value, 4)};
-                    if (const auto value = sub(packet.bytes, {3, 2, 10}); value && (action || !value->empty()))
+                    if (const auto value = sub(packet.bytes, {3, 2, 10}); value && !value->empty())
                         sample.accelerometer_xyz = std::array{real(*value, 2), real(*value, 3), real(*value, 4)};
                     if (const auto value = sub(packet.bytes, {3, 4, 2}))
                         sample.gps_status = uint(*value, 3);
