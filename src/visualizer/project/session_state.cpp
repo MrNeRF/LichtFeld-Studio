@@ -1566,7 +1566,7 @@ namespace lfs::vis::project {
                 auto& directories = prepared.ply_sequence_directories;
                 directories.reserve(clips_json->size());
                 for (const auto& clip : *clips_json) {
-                    const auto hint = lfs::core::utf8_to_path(clip.value("directory_hint", std::string{}));
+                    const auto hint = lfs::core::utf8_to_path(scalar<std::string>(clip, "directory_hint").value_or(std::string{}));
                     std::optional<std::filesystem::path> directory;
                     if (const auto ref = clip.find("directory_reference_uuid"); ref != clip.end() && ref->is_string()) {
                         if (const auto uuid = lfs::core::Uuid::from_string(ref->get<std::string>()); uuid && !uuid->is_nil())
@@ -2999,9 +2999,7 @@ namespace lfs::vis::project {
                         *retained_clips,
                         [&](const Json& item) {
                             return item.is_object() &&
-                                   item.value(
-                                       "node_uuid",
-                                       std::string{}) ==
+                                   scalar<std::string>(item, "node_uuid") ==
                                        clip->node_uuid
                                            .to_string();
                         });
@@ -3148,7 +3146,7 @@ namespace lfs::vis::project {
                     continue;
                 const auto uuid = clip->node_uuid.to_string();
                 auto entry = std::ranges::find_if(*merged_clips, [&](const Json& item) {
-                    return item.is_object() && item.value("node_uuid", std::string{}) == uuid;
+                    return scalar<std::string>(item, "node_uuid") == uuid;
                 });
                 if (entry != merged_clips->end())
                     current_clips.push_back(std::move(*entry));
@@ -4245,12 +4243,19 @@ namespace lfs::vis::project {
                     const auto frames = find_required_array(item, "frames");
                     if (frames == item.end() || frames->empty())
                         continue;
+                    if (std::ranges::any_of(*frames, [](const Json& frame) {
+                            const auto locator = scalar<std::string>(frame, "locator");
+                            return !locator || !lfs::io::project::isPortablePlySequenceLocator(*locator);
+                        })) {
+                        shader_restore_warning(viewer, {"SEQR.ply_sequences.frames: skipped playback for a clip with a non-portable frame locator"});
+                        continue;
+                    }
                     const auto directory = index < resolved_directories.size() && resolved_directories[index]
                                                ? *resolved_directories[index]
-                                               : lfs::core::utf8_to_path(item.value("directory_hint", std::string{}));
+                                               : lfs::core::utf8_to_path(scalar<std::string>(item, "directory_hint").value_or(std::string{}));
                     const float fps = item.value("fps", DEFAULT_SEQUENCE_FPS);
-                    const auto name = item.value("node_name", std::string{});
-                    const auto uuid = lfs::core::Uuid::from_string(item.value("node_uuid", std::string{})).value_or(lfs::core::Uuid{});
+                    const auto name = scalar<std::string>(item, "node_name").value_or(std::string{});
+                    const auto uuid = lfs::core::Uuid::from_string(scalar<std::string>(item, "node_uuid").value_or(std::string{})).value_or(lfs::core::Uuid{});
                     std::vector<std::filesystem::path> paths;
                     std::vector<std::string> names;
                     std::vector<lfs::core::Uuid> uuids;

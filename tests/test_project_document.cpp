@@ -97,6 +97,17 @@ namespace {
         duplicate[0].erase("primary");
         EXPECT_FALSE(make_chapter(duplicate));
         EXPECT_TRUE(make_chapter(nlohmann::json::array({{{"fps", 18.0}}})));
+
+        auto frame_clips = clips;
+        frame_clips[0]["frames"] = {{{"locator", "frame:01.ply"}, {"node_name", "frame 1"}, {"node_uuid", "00000000-0000-4000-8000-000000000001"}}};
+        ASSERT_TRUE(make_chapter(frame_clips)); // Legacy embedded frames need not have portable names.
+        frame_clips[0]["frames"][0]["locator"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips[0]["frames"][0] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips = clips;
+        frame_clips[0]["directory_hint"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
     }
 
     TEST(ProjectDocumentTime, FileClockConversionPreservesUnixEpochAndSubseconds) {

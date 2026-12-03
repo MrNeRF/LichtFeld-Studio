@@ -11,6 +11,7 @@
 #include "gui/panels/python_console_panel.hpp"
 #include "io/capture_omit_filter.hpp"
 #include "io/project_operations.hpp"
+#include "io/session_chapters.hpp"
 #include "io/sfm_observation_chapter.hpp"
 #include "python/runner.hpp"
 
@@ -7237,7 +7238,8 @@ namespace lfs::vis::project {
                     continue;
                 for (const auto& frame : clip->frames) {
                     const auto* node = scene.getNodeByUuid(frame.node_uuid);
-                    if (node && node->parent_id == container->id && !node->payload_diverged)
+                    if (node && node->parent_id == container->id && !node->payload_diverged &&
+                        lfs::io::project::isPortablePlySequenceLocator(lfs::core::path_to_utf8(frame.path.filename())))
                         sequence_frame_owners.emplace(node->uuid, container->uuid);
                 }
             }
