@@ -358,6 +358,51 @@ namespace {
         EXPECT_FALSE(lfs::vis::gui::showGroupMergeAction(scene, group));
     }
 
+    TEST_F(SceneGraphRegression, TemporalSplatCopyPasteMirrorAndMergeSafety) {
+        auto& scene = manager_->getScene();
+        auto make_temporal = [&](const float offset) {
+            auto splat = make_cpu_splat(2, offset);
+            splat->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 3.0};
+            auto rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(2);
+            (*rows)[0][0] = 0.25;
+            (*rows)[1][0] = 1.75;
+            splat->temporal_rows = std::move(rows);
+            return splat;
+        };
+
+        const auto group = scene.addGroup("mixed_temporal");
+        const auto animated = scene.addSplat("animated", make_temporal(0.0f), group);
+        EXPECT_TRUE(lfs::vis::gui::showGroupMergeAction(scene, group));
+        const auto sibling = scene.addSplat("static_sibling", make_cpu_splat(2, 2.0f), group);
+        ASSERT_NE(sibling, lfs::core::NULL_NODE);
+        // Mixed temporal group hides merge action and rejects mergeGroupNode without throwing.
+        EXPECT_FALSE(lfs::vis::gui::showGroupMergeAction(scene, group));
+        EXPECT_NO_THROW({
+            const auto merged = manager_->mergeGroupNode("mixed_temporal");
+            EXPECT_TRUE(merged.empty());
+        });
+
+        // Mirror must reject animated splats cleanly without corrupting means.
+        manager_->selectNode("animated");
+        const auto before_mirror = scene.getNodeById(animated)->model->means_raw().cpu().to_vector();
+        EXPECT_FALSE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        EXPECT_EQ(scene.getNodeById(animated)->model->means_raw().cpu().to_vector(), before_mirror);
+
+        // Copy & paste of an animated splat must preserve temporal motion and range.
+        ASSERT_TRUE(manager_->copySelectedNodes());
+        const auto pasted = manager_->pasteNodes();
+        ASSERT_EQ(pasted.size(), 1u);
+        const auto* pasted_node = scene.getNode(pasted.front());
+        ASSERT_NE(pasted_node, nullptr);
+        ASSERT_NE(pasted_node->model, nullptr);
+        EXPECT_TRUE(pasted_node->model->has_temporal_motion());
+        ASSERT_TRUE(pasted_node->model->temporal_time_range.has_value());
+        EXPECT_DOUBLE_EQ(pasted_node->model->temporal_time_range->first_seconds, 0.0);
+        EXPECT_DOUBLE_EQ(pasted_node->model->temporal_time_range->last_seconds, 3.0);
+        EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[0][0], 0.25);
+        EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[1][0], 1.75);
+    }
+
     TEST_F(SceneGraphRegression, BakeTransformUndoRestoresMeans) {
         auto& scene = manager_->getScene();
         const NodeId node_id = scene.addSplat("bake", make_cpu_splat(2, 1.0f));

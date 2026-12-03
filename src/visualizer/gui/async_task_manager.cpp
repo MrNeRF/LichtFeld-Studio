@@ -1710,7 +1710,7 @@ namespace lfs::vis::gui {
                 }
             }
             if (error.empty() && viewer_->getWindow()) {
-                if (auto* rendering = viewer_->getRenderingManager()) {
+                if (viewer_->getRenderingManager()) {
                     const auto rendered = viewer_->getGuiManager()->pollImportRenderCheck(splat_load_state_.pending_render_node);
                     if (!rendered)
                         return;
@@ -2973,6 +2973,9 @@ namespace lfs::vis::gui {
                         case ExportFormat::GALLERY_SSOG:
                         case ExportFormat::GALLERY_SPZ:
                             error_msg = "Gallery preparation requires an owned scene snapshot.";
+                            break;
+                        case ExportFormat::COUNT:
+                            error_msg = "Unsupported export format.";
                             break;
                         }
                     }
