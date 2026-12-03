@@ -4,7 +4,7 @@
 
 import time
 import weakref
-from math import gcd
+from math import gcd, isfinite
 from html import escape
 from _lfs_path_io import Path
 from typing import Optional
@@ -197,6 +197,7 @@ class ImagePreviewPanel(Panel):
         self._pending_view_chrome = payload if isinstance(payload, dict) else None
         if self._pending_view_chrome:
             self._apply_view_chrome(self._pending_view_chrome)
+        self._dirty_filmstrip_size()
         self._mark_dirty()
 
     def _apply_view_chrome(self, payload):
@@ -222,8 +223,9 @@ class ImagePreviewPanel(Panel):
         if "show_filmstrip" in payload:
             self._show_filmstrip = bool(payload.get("show_filmstrip"))
         width = payload.get("filmstrip_width")
-        if isinstance(width, (int, float)) and not isinstance(width, bool):
+        if isinstance(width, (int, float)) and not isinstance(width, bool) and isfinite(width):
             self._filmstrip_width = clamp_filmstrip_width(width)
+            self._dirty_filmstrip_size()
         if "show_info" in payload:
             self._show_info = bool(payload.get("show_info"))
         if "show_overlay" in payload:
@@ -396,7 +398,11 @@ class ImagePreviewPanel(Panel):
             if controls_state != self._sam_controls_state:
                 self._sam_controls_state = controls_state
                 self._dirty = True
-        if (not self._color_picker_active and not self._fit_to_window and self._image_paths and self._hover_image
+        if self._filmstrip_resize is not None and not lf.ui.is_mouse_button_down(0):
+            # The button was released outside the window, so no mouseup reached the document.
+            self._filmstrip_resize = None
+        if (self._filmstrip_resize is None and not self._color_picker_active and not self._fit_to_window
+                and self._image_paths and self._hover_image
                 and (not self._mask_editor.enabled or self._mask_editor.tool == "pan")):
             lf.ui.set_mouse_cursor_hand()
 
@@ -459,6 +465,7 @@ class ImagePreviewPanel(Panel):
         self._handle = None
         self._doc = None
         self._filmstrip_range = None
+        self._filmstrip_resize = None
         self._reset_preview()
 
     def _subscribe_reactive_state(self):
@@ -1242,16 +1249,22 @@ class ImagePreviewPanel(Panel):
         if abs(width - self._filmstrip_width) < 0.5:
             return
         self._filmstrip_width = width
+        self._dirty_filmstrip_size()
+        self._mark_dirty()
+
+    def _dirty_filmstrip_size(self):
+        # The DOM size bindings and the virtual-scroll math must change together.
         if self._handle:
             for name in ("filmstrip_width", "thumb_row_height", "thumb_item_height"):
                 self._handle.dirty(name)
         # Keep the current frame in view while the rows change height.
         self._ensure_selection_visible = True
         self._layout_pending = True
-        self._mark_dirty()
 
     def _on_filmstrip_resize_start(self, event):
         try:
+            if int(event.get_parameter("button", "0")) != 0:
+                return
             start_x = float(event.get_parameter("mouse_x", "0"))
         except (TypeError, ValueError):
             return

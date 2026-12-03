@@ -731,3 +731,82 @@ def test_resize_handle_hides_with_the_filmstrip(panel_modules):
     panel._update_filmstrip(doc, True)
     assert handle.attributes["class"] == "hidden"
     panel._metadata.close()
+
+
+def _recording_handle(panel):
+    dirtied = []
+    records = []
+    panel._handle = SimpleNamespace(update_record_list=lambda _, rows: records.append(rows),
+                                    dirty=dirtied.append, dirty_all=lambda: None)
+    return dirtied, records
+
+
+def test_restoring_the_view_on_a_mounted_panel_updates_the_filmstrip_size(panel_modules):
+    module, _ = panel_modules
+    panel, _, _, _ = browsing_panel(module, count=3)
+    dirtied, _ = _recording_handle(panel)
+    panel.apply_chrome({"filmstrip_width": 200.0})
+    assert panel._filmstrip_width == 200
+    assert {"filmstrip_width", "thumb_row_height", "thumb_item_height"} <= set(dirtied)
+
+    dirtied.clear()
+    panel.apply_chrome({})  # back to the default width
+    assert panel._filmstrip_width == 96
+    assert {"filmstrip_width", "thumb_row_height", "thumb_item_height"} <= set(dirtied)
+    panel._metadata.close()
+
+
+@pytest.mark.parametrize("width", [float("nan"), float("inf"), float("-inf"), True, "200"])
+def test_restoring_an_invalid_filmstrip_width_keeps_the_default(panel_modules, width):
+    module, _ = panel_modules
+    panel = module.ImagePreviewPanel()
+    panel.apply_chrome({"filmstrip_width": width})
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+@pytest.mark.parametrize("button", [1, 2])
+def test_only_the_left_button_drags_the_filmstrip_edge(panel_modules, button):
+    module, _ = panel_modules
+    panel, film, _, _ = browsing_panel(module, count=3)
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=button))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100))
+    assert panel._filmstrip_resize is None
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+def test_releasing_outside_the_window_ends_the_drag_and_hand_cursor_waits(panel_modules, monkeypatch):
+    module, _ = panel_modules
+    held = {"left": True}
+    cursor = []
+    monkeypatch.setattr(module.lf.ui, "is_mouse_button_down", lambda _button=0: held["left"], raising=False)
+    monkeypatch.setattr(module.lf.ui, "set_mouse_cursor_hand", lambda: cursor.append("hand"), raising=False)
+    panel, film, doc, _ = browsing_panel(module, count=3)
+    panel._fit_to_window = False
+    panel._hover_image = True
+    for name in ("_service_sample", "_service_metadata", "_service_sam", "_update_filmstrip",
+                 "_get_training_params", "_refresh_ui"):
+        monkeypatch.setattr(panel, name, lambda *args: (0, 0, 0, False))
+
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=0))
+    panel.on_update(doc)
+    assert panel._filmstrip_resize is not None, "still dragging while the button is held"
+    assert not cursor, "no hand cursor while the filmstrip edge is dragged over the image"
+
+    held["left"] = False  # released outside the window: the document never sees mouseup
+    panel.on_update(doc)
+    assert panel._filmstrip_resize is None
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100))
+    assert panel._filmstrip_width == 96
+    assert cursor == ["hand"]
+    panel._metadata.close()
+
+
+def test_unmount_ends_a_filmstrip_drag(panel_modules):
+    module, _ = panel_modules
+    panel, film, doc, _ = browsing_panel(module, count=3)
+    doc.remove_data_model = lambda _name: None
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=0))
+    panel.on_unmount(doc)
+    assert panel._filmstrip_resize is None

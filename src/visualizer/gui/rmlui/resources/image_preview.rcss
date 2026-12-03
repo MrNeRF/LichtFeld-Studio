@@ -88,9 +88,10 @@
 
 #filmstrip-resize {
     width: 6dp;
-    margin-left: -3dp;
-    margin-right: -3dp;
+    margin-left: 0;
+    margin-right: -6dp;
     flex-shrink: 0;
+    position: relative;
     z-index: 2;
     cursor: resize-horizontal;
 }
