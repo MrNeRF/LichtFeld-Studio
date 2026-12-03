@@ -1271,15 +1271,11 @@ Calibration and alignment with video presentation timestamps are left to
 the caller.
 
 The same open input supplies the container headers and the trailer record.
-Trailer metadata selects the layout before decoding. A declared raw gyro
-uses the 20-byte layout seen on ONE R and ONE RS. The 56-byte layout is
-accepted for the ONE X2 model declaration when raw gyro is false or absent. It also reads the compact IMU record from
-the slot-indexed v3 layout observed on Antigravity A1. Slot ranges are checked
-against the trailer payload before reading the IMU and layout records. The
-probe applies its timeout and caps the sequential walk at 4,096 records,
-layout metadata at 1 MiB and retained IMU observations at 6 million samples.
-This covers a 90-minute segment at 1 kHz with headroom. JSON is serialized
-one sample at a time into the response string. Its memory use grows with the
-number of samples and is separate from the retained sample count. Before
-serialization, each scaled sample stores six doubles and a tick (56 bytes
-on the supported platforms), compared with 32 bytes for a compact sample.
+Trailer metadata selects the layout before decoding. When `is_raw_gyro` is
+true, the reader uses the compact 20-byte layout. Otherwise it uses the
+56-byte layout observed on ONE X2. Both layouts work with sequential and
+slot-indexed v3 trailers. Slot ranges are checked against the trailer payload
+before reading the IMU and layout records. The probe applies its timeout and
+caps the sequential walk at 4,096 records, layout metadata at 1 MiB and
+retained IMU observations at 6 million samples. JSON is serialized one
+sample at a time into the response string.

@@ -177,12 +177,6 @@ namespace lfs::media::detail {
             try {
                 const auto raw = wire.last(metadata, raw_gyro_field);
                 compact = raw && raw->uint();
-                if (!compact) {
-                    constexpr std::uint32_t camera_model_field = 2;
-                    const auto model = wire.last(metadata, camera_model_field);
-                    if (!model || !model->text("Insta360 ONE X2"))
-                        return trailerError(ErrorCode::Unsupported, "Insta360 metadata does not declare a supported IMU layout");
-                }
             } catch (const protobuf::WireFailure& error) {
                 return trailerError(error.code, "Insta360: " + std::string(error.detail));
             }
