@@ -352,7 +352,7 @@ namespace lfs::vis {
             void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
             bool startAsyncImport(const std::filesystem::path& path,
                                   const lfs::core::param::TrainingParameters& params,
-                                  bool replace_on_commit = false);
+                                  bool replace_on_commit = false, bool preserve_view = false);
             struct SplatLoadRequest {
                 std::filesystem::path path;
                 std::string name_hint;
@@ -497,6 +497,7 @@ namespace lfs::vis {
                 bool is_mesh{false};
                 bool replace_on_commit{false};
                 std::atomic<bool> apply_auto_crop{false};
+                bool preserve_view = false;
                 std::atomic<std::uint64_t> completion_generation{0};
                 std::chrono::steady_clock::time_point completion_time;
                 std::optional<lfs::io::LoadResult> load_result;

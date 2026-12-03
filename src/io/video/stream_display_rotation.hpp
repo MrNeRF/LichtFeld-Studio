@@ -9,6 +9,7 @@ extern "C" {
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace lfs::io::video {
     inline int normalizedDisplayRotation(int degrees) {
@@ -17,9 +18,11 @@ namespace lfs::io::video {
     }
 
     inline int matrixDisplayRotation(const uint8_t* data, size_t size) {
-        if (!data || size < 9 * sizeof(int32_t))
+        int32_t matrix[9];
+        if (!data || size < sizeof(matrix))
             return 0;
-        const double angle = av_display_rotation_get(reinterpret_cast<const int32_t*>(data));
+        std::memcpy(matrix, data, sizeof(matrix));
+        const double angle = av_display_rotation_get(matrix);
         return std::isfinite(angle) ? normalizedDisplayRotation(static_cast<int>(std::round(-angle))) : 0;
     }
 
@@ -32,6 +35,8 @@ namespace lfs::io::video {
     inline int streamDisplayRotation(const AVStream& stream) {
         if (const auto* tag = av_dict_get(stream.metadata, "rotate", nullptr, 0); tag && tag->value)
             return normalizedDisplayRotation(std::atoi(tag->value));
+        if (!stream.codecpar)
+            return 0;
         for (int i = 0; i < stream.codecpar->nb_coded_side_data; ++i) {
             const auto& side = stream.codecpar->coded_side_data[i];
             if (side.type == AV_PKT_DATA_DISPLAYMATRIX)

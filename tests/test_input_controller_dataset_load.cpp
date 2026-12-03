@@ -102,6 +102,17 @@ namespace lfs::vis {
             .error = std::nullopt,
             .num_images = 0,
             .num_points = 2,
+            .preserve_view = true}
+            .emit();
+        EXPECT_EQ(viewport.camera.t, glm::vec3(-3.0f, 4.0f, 12.0f));
+        EXPECT_EQ(viewport.camera.pivot, glm::vec3(1.0f));
+
+        core::events::state::DatasetLoadCompleted{
+            .path = {},
+            .success = true,
+            .error = std::nullopt,
+            .num_images = 0,
+            .num_points = 2,
         }
             .emit();
 

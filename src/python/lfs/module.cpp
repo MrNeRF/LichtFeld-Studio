@@ -2104,7 +2104,7 @@ NB_MODULE(lichtfeld, m) {
            bool stop_training,
            bool discard_changes,
            bool replace,
-           const std::string& images_folder, bool temporal_capture) {
+           const std::string& images_folder, bool temporal_capture, bool preserve_view) {
             nb::gil_scoped_release release;
             lfs::core::events::cmd::LoadFile command{
                 .path = python_utf8_path(path),
@@ -2119,7 +2119,8 @@ NB_MODULE(lichtfeld, m) {
                 .discard_changes = discard_changes,
                 .replace = replace,
                 .images_folder = images_folder,
-                .temporal_capture = temporal_capture};
+                .temporal_capture = temporal_capture,
+                .preserve_view = preserve_view};
             emit_project_cmd_marshaled(
                 "python.load_file",
                 [command = std::move(command)] { command.emit(); });
@@ -2133,8 +2134,9 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("stop_training") = false,
         nb::arg("discard_changes") = false,
         nb::arg("replace") = false,
-        nb::arg("images_folder") = "", nb::arg("temporal_capture") = false,
-        "Load a file (PLY, checkpoint) or dataset into the scene.");
+        nb::arg("images_folder") = "", nb::arg("temporal_capture") = false, nb::arg("preserve_view") = false,
+        "Load a file (PLY, checkpoint) or dataset into the scene. "
+        "preserve_view applies to dataset imports.");
 
     m.def(
         "load_files",

@@ -787,6 +787,21 @@ TEST(SlamColmapExport, DefaultAndHardPointCapIsFourMillion) {
     EXPECT_EQ(lfs::slam::kHardColmapExportMaxPoints, 4'000'000u);
 }
 
+TEST(SlamPreview, PlaybackKeepsTensorFormatsItCannotRotate) {
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+    for (const auto& frame : {Tensor::empty({2, 4, 3}, Device::CPU, DataType::Float32),
+                              Tensor::empty({2, 4, 4}, Device::CPU, DataType::UInt8)}) {
+        for (const int rotation : {0, 90, 180, 270}) {
+            const auto preview = lfs::slam::orientPlaybackPreview(frame, rotation);
+            ASSERT_TRUE(preview.is_valid());
+            EXPECT_EQ(preview.shape(), frame.shape());
+            EXPECT_EQ(preview.dtype(), frame.dtype());
+        }
+    }
+}
+
 TEST(SlamPreview, PortraitOverlaysRemainOnTheirSensorPixelsInBothPanes) {
     using namespace lfs::slam;
     const auto rgb = lfs::core::Tensor::zeros({270, 480, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);

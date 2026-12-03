@@ -78,8 +78,13 @@ namespace lfs::slam {
             }
         }
 
-        void blitScaled(uint8_t* dst, int dst_w, int dst_x0, int dst_y0, int pane_w, int pane_h,
+        void blitScaled(uint8_t* dst, int dst_w, int dst_h, int dst_x0, int dst_y0, int pane_w, int pane_h,
                         const core::Tensor& src_rgb, const DisplayOrientation& orientation, float dim_factor = 1.0f) {
+            if (pane_w <= 0 || pane_h <= 0 || dst_x0 < 0 || dst_y0 < 0 || dst_x0 >= dst_w || dst_y0 >= dst_h)
+                return;
+            const auto footprint = orientation.size(pane_w, pane_h);
+            if (footprint.x > dst_w - dst_x0 || footprint.y > dst_h - dst_y0)
+                return;
             if (!src_rgb.is_valid() || src_rgb.ndim() != 3 || src_rgb.shape()[2] != 3)
                 return;
             const auto cpu = src_rgb.device() == core::Device::CPU ? src_rgb.contiguous() : src_rgb.cpu().contiguous();
@@ -125,15 +130,15 @@ namespace lfs::slam {
     } // namespace
 
     core::Tensor orientPlaybackPreview(const core::Tensor& rgb, int rotation) {
-        if (!rgb.is_valid() || rgb.dtype() != core::DataType::UInt8 || rgb.ndim() != 3 || rgb.shape()[2] != 3)
+        if (!rgb.is_valid())
             return {};
-        if (rotation == 0)
+        if (rotation == 0 || rgb.dtype() != core::DataType::UInt8 || rgb.ndim() != 3 || rgb.shape()[2] != 3)
             return rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
         const int h = int(rgb.shape()[0]), w = int(rgb.shape()[1]);
         const DisplayOrientation orientation(rotation);
         const auto size = orientation.size(w, h);
         auto result = core::Tensor::empty({size_t(size.y), size_t(size.x), 3}, core::Device::CPU, core::DataType::UInt8);
-        blitScaled(result.ptr<uint8_t>(), size.x, 0, 0, w, h, rgb, orientation);
+        blitScaled(result.ptr<uint8_t>(), size.x, size.y, 0, 0, w, h, rgb, orientation);
         return result;
     }
 
@@ -143,13 +148,13 @@ namespace lfs::slam {
         constexpr int video_width = 640;
         const DisplayOrientation orientation(snapshot.display_rotation);
         const int source_width = int(rgb.shape()[1]), source_height = int(rgb.shape()[0]);
-        const int video_height = int(std::lround(double(source_height) * video_width / std::max(1, source_width)));
+        const int video_height = std::max(1, int(std::lround(double(source_height) * video_width / std::max(1, source_width))));
         const auto size = orientation.size(video_width, video_height);
         const int width = size.x, height = std::max(320, size.y), top = (height - size.y) / 2;
         auto result = core::Tensor::empty({size_t(height), size_t(width), 3}, core::Device::CPU, core::DataType::UInt8);
         auto* output = result.ptr<uint8_t>();
         std::fill(output, output + width * height * 3, uint8_t(22));
-        blitScaled(output, width, 0, top, video_width, video_height, rgb, orientation);
+        blitScaled(output, width, height, 0, top, video_width, video_height, rgb, orientation);
 
         const int ref_w = std::max(1, snapshot.image_width);
         const int ref_h = std::max(1, snapshot.image_height);
@@ -185,8 +190,8 @@ namespace lfs::slam {
         std::fill(out, out + total_w * total_h * 3, uint8_t(20));
 
         // Subtle dim (0.86x) so crisp emerald/cyan feature match lines read cleanly at a glance.
-        blitScaled(out, total_w, 0, 0, pane_w, pane_h, match_input.ref_rgb, orientation, 0.86f);
-        blitScaled(out, total_w, pane.x + gap_w, 0, pane_w, pane_h, curr_rgb, orientation, 0.90f);
+        blitScaled(out, total_w, total_h, 0, 0, pane_w, pane_h, match_input.ref_rgb, orientation, 0.86f);
+        blitScaled(out, total_w, total_h, pane.x + gap_w, 0, pane_w, pane_h, curr_rgb, orientation, 0.90f);
 
         // Clean center divider accent.
         for (int y = 0; y < total_h; ++y) {
