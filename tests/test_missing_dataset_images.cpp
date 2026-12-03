@@ -7,6 +7,7 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "io/filesystem_utils.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/formats/transforms.hpp"
 #include "io/loaders/blender_loader.hpp"
