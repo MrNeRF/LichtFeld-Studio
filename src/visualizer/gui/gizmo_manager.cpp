@@ -1099,15 +1099,18 @@ namespace lfs::vis::gui {
         switch (crop_tool_shape_) {
         case CropToolShape::Box:
             rm->setCropboxGizmoState(
-                true, crop_tool_box_min_, crop_tool_box_max_, crop_tool_visualizer_transform_, affects_render, parent_node_index);
+                true, crop_tool_box_min_, crop_tool_box_max_, crop_tool_visualizer_transform_, affects_render, parent_node_index,
+                crop_tool_volume_node_id_);
             break;
         case CropToolShape::Ellipsoid:
             rm->setEllipsoidGizmoState(
-                true, crop_tool_ellipsoid_radii_, crop_tool_visualizer_transform_, affects_render, parent_node_index);
+                true, crop_tool_ellipsoid_radii_, crop_tool_visualizer_transform_, affects_render, parent_node_index,
+                crop_tool_volume_node_id_);
             break;
         case CropToolShape::Polygon:
             rm->setCropPolygonGizmoState(true, crop_tool_polygon_vertices_, crop_tool_polygon_half_depth_,
-                                         crop_tool_visualizer_transform_, affects_render, parent_node_index);
+                                         crop_tool_visualizer_transform_, affects_render, parent_node_index,
+                                         crop_tool_volume_node_id_);
             break;
         }
         rm->markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
@@ -2648,7 +2651,7 @@ namespace lfs::vis::gui {
                         const int parent_node_index = scene.getVisibleNodeIndex(node->id);
                         render_manager->setCropboxGizmoState(
                             true, cropbox_node->cropbox->min, cropbox_node->cropbox->max, cropbox_world,
-                            cropbox_node->cropbox->enabled, parent_node_index);
+                            cropbox_node->cropbox->enabled, parent_node_index, cropbox_id);
                     }
                 }
 
@@ -2660,7 +2663,7 @@ namespace lfs::vis::gui {
                         const int parent_node_index = scene.getVisibleNodeIndex(node->id);
                         render_manager->setEllipsoidGizmoState(
                             true, ellipsoid_node->ellipsoid->radii, ellipsoid_world,
-                            ellipsoid_node->ellipsoid->enabled, parent_node_index);
+                            ellipsoid_node->ellipsoid->enabled, parent_node_index, ellipsoid_id);
                     }
                 }
             }
@@ -2873,7 +2876,8 @@ namespace lfs::vis::gui {
             }
             if (effectively_visible) {
                 render_manager->setCropboxGizmoState(
-                    true, crop_tool_box_min_, crop_tool_box_max_, crop_tool_visualizer_transform_, affects_render, parent_node_index);
+                    true, crop_tool_box_min_, crop_tool_box_max_, crop_tool_visualizer_transform_, affects_render, parent_node_index,
+                    crop_tool_volume_node_id_);
             } else {
                 render_manager->setCropboxGizmoActive(false);
             }
@@ -3209,7 +3213,7 @@ namespace lfs::vis::gui {
             render_manager->setCropboxGizmoState(
                 true, cropbox_node->cropbox->min, cropbox_node->cropbox->max,
                 scene_coords::nodeVisualizerWorldTransform(scene_manager->getScene(), cropbox_id),
-                cropbox_node->cropbox->enabled, parent_node_index);
+                cropbox_node->cropbox->enabled, parent_node_index, cropbox_id);
         } else {
             render_manager->setCropboxGizmoActive(false);
         }
@@ -3429,10 +3433,11 @@ namespace lfs::vis::gui {
             } else if (polygon) {
                 render_manager->setCropPolygonGizmoState(true, crop_tool_polygon_vertices_, crop_tool_polygon_half_depth_,
                                                          crop_tool_visualizer_transform_, affects_render,
-                                                         parent_node_index);
+                                                         parent_node_index, crop_tool_volume_node_id_);
             } else {
                 render_manager->setEllipsoidGizmoState(
-                    true, crop_tool_ellipsoid_radii_, crop_tool_visualizer_transform_, affects_render, parent_node_index);
+                    true, crop_tool_ellipsoid_radii_, crop_tool_visualizer_transform_, affects_render, parent_node_index,
+                    crop_tool_volume_node_id_);
             }
         }
 
@@ -3770,7 +3775,7 @@ namespace lfs::vis::gui {
             render_manager->setEllipsoidGizmoState(true, ellipsoid_node->ellipsoid->radii,
                                                    current_world_transform,
                                                    ellipsoid_node->ellipsoid->enabled,
-                                                   parent_node_index);
+                                                   parent_node_index, ellipsoid_id);
         } else {
             render_manager->setEllipsoidGizmoActive(false);
         }

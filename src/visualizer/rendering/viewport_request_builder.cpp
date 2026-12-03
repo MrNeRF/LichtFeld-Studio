@@ -350,11 +350,11 @@ namespace lfs::vis {
         }
 
         // The crop tool previews its pending bounds with the inverse of the edited volume, read from the scene
-        // state so Invert and undo show at once. Only the gizmo owner's volumes count: the selected one, else its
-        // only enabled one on a visible node. An ambiguous owner is not inverted, so another owner's inverse is
-        // never borrowed.
+        // state so Invert and undo show at once. Only the gizmo owner's volumes count: the previewed one, else
+        // its only enabled one on a visible node. An ambiguous owner is not inverted, so another owner's inverse
+        // is never borrowed.
         template <typename Volume>
-        bool editedCropInverse(const std::vector<Volume>& volumes, const core::NodeId selected, const int parent,
+        bool editedCropInverse(const std::vector<Volume>& volumes, const core::NodeId previewed, const int parent,
                                const core::Scene* point_cloud_scene = nullptr) {
             const Volume* candidate = nullptr;
             int enabled = 0;
@@ -362,7 +362,7 @@ namespace lfs::vis {
                 if (!volume.data || volume.parent_node_index != parent ||
                     (point_cloud_scene && !isPointCloudCropFilter(volume, point_cloud_scene)))
                     continue;
-                if (selected != core::NULL_NODE && volume.node_id == selected)
+                if (previewed != core::NULL_NODE && volume.node_id == previewed)
                     return volume.data->inverse;
                 // Hidden nodes share the point clouds' owner index -1.
                 if (volume.data->enabled && volume.parent_effectively_visible) {
@@ -380,6 +380,24 @@ namespace lfs::vis {
             const auto& scene = ctx.scene_manager->getScene();
             const auto* node = scene.getNodeById(id);
             return node && isTrainingRoi(scene, *node);
+        }
+
+        // The volume a live preview edits, as its publisher named it. The selection need not be that volume, so
+        // it only stands in for a preview published without one.
+        core::NodeId previewedCropBox(const FrameContext& ctx) {
+            if (ctx.gizmo.cropbox_node_id != core::NULL_NODE || !ctx.scene_manager)
+                return ctx.gizmo.cropbox_node_id;
+            return ctx.scene_manager->getSelectedNodeCropBoxId();
+        }
+        core::NodeId previewedEllipsoid(const FrameContext& ctx) {
+            if (ctx.gizmo.ellipsoid_node_id != core::NULL_NODE || !ctx.scene_manager)
+                return ctx.gizmo.ellipsoid_node_id;
+            return ctx.scene_manager->getSelectedNodeEllipsoidId();
+        }
+        core::NodeId previewedCropPolygon(const FrameContext& ctx) {
+            if (ctx.gizmo.crop_polygon_node_id != core::NULL_NODE || !ctx.scene_manager)
+                return ctx.gizmo.crop_polygon_node_id;
+            return ctx.scene_manager->getSelectedNodeCropPolygonId();
         }
 
         void applyGaussianCropBox(lfs::rendering::GaussianFilterState& filters, const FrameContext& ctx) {
@@ -400,7 +418,7 @@ namespace lfs::vis {
 
             if (ctx.gizmo.cropbox_active && ctx.gizmo.cropbox_affects_render &&
                 ctx.gizmo.cropbox_parent_node_index >= 0 &&
-                !isTrainingRoiVolume(ctx, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE)) {
+                !isTrainingRoiVolume(ctx, previewedCropBox(ctx))) {
                 upsertScopedCropBox(filters.crop_regions,
                                     lfs::rendering::GaussianScopedBoxFilter{
                                         .bounds =
@@ -409,7 +427,7 @@ namespace lfs::vis {
                                              .transform = glm::inverse(ctx.gizmo.cropbox_transform)},
                                         .inverse = editedCropInverse(
                                             ctx.scene_state.cropboxes,
-                                            ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE,
+                                            previewedCropBox(ctx),
                                             ctx.gizmo.cropbox_parent_node_index),
                                         .desaturate = ctx.settings.desaturate_cropping,
                                         .parent_node_index = ctx.gizmo.cropbox_parent_node_index});
@@ -420,17 +438,17 @@ namespace lfs::vis {
             }
         }
         // The crop tool previews its pending edit on a point cloud only for a volume that filters it:
-        // an ROI, the selected one or the edited owner's, bounds training and never hides points. With no
-        // selected volume, one on a hidden node does not count as the owner's.
+        // an ROI, the previewed one or the edited owner's, bounds training and never hides points. With no
+        // previewed volume, one on a hidden node does not count as the owner's.
         template <typename Volume>
-        bool liveCropPreviewEnabled(const std::vector<Volume>& volumes, core::NodeId selected, int parent,
+        bool liveCropPreviewEnabled(const std::vector<Volume>& volumes, core::NodeId previewed, int parent,
                                     const core::Scene* scene) {
             bool excluded = false;
             for (const auto& volume : volumes) {
-                if (selected >= 0 ? volume.node_id == selected : volume.parent_node_index == parent) {
-                    if (isPointCloudCropFilter(volume, scene) && (selected >= 0 || volume.parent_effectively_visible))
+                if (previewed >= 0 ? volume.node_id == previewed : volume.parent_node_index == parent) {
+                    if (isPointCloudCropFilter(volume, scene) && (previewed >= 0 || volume.parent_effectively_visible))
                         return true;
-                    if (selected >= 0)
+                    if (previewed >= 0)
                         return false;
                     excluded = true;
                 }
@@ -441,7 +459,7 @@ namespace lfs::vis {
                                        const core::Scene* override_scene = nullptr) {
             const auto* scene = pointCloudCropScene(ctx, override_scene);
             if (ctx.gizmo.cropbox_active && ctx.gizmo.cropbox_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.cropboxes, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE, ctx.gizmo.cropbox_parent_node_index, scene)) {
+                liveCropPreviewEnabled(ctx.scene_state.cropboxes, previewedCropBox(ctx), ctx.gizmo.cropbox_parent_node_index, scene)) {
                 filters.crop_box = lfs::rendering::BoundingBox{
                     .min = ctx.gizmo.cropbox_min,
                     .max = ctx.gizmo.cropbox_max,
@@ -450,14 +468,14 @@ namespace lfs::vis {
                 filters.crop_polygon.reset();
                 filters.crop_inverse = editedCropInverse(
                     ctx.scene_state.cropboxes,
-                    ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE,
+                    previewedCropBox(ctx),
                     ctx.gizmo.cropbox_parent_node_index, scene);
                 filters.crop_desaturate = ctx.settings.desaturate_cropping;
                 return;
             }
 
             if (ctx.gizmo.ellipsoid_active && ctx.gizmo.ellipsoid_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.ellipsoids, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE, ctx.gizmo.ellipsoid_parent_node_index, scene)) {
+                liveCropPreviewEnabled(ctx.scene_state.ellipsoids, previewedEllipsoid(ctx), ctx.gizmo.ellipsoid_parent_node_index, scene)) {
                 filters.crop_ellipsoid = lfs::rendering::Ellipsoid{
                     .radii = ctx.gizmo.ellipsoid_radii,
                     .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)};
@@ -465,7 +483,7 @@ namespace lfs::vis {
                 filters.crop_polygon.reset();
                 filters.crop_inverse = editedCropInverse(
                     ctx.scene_state.ellipsoids,
-                    ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE,
+                    previewedEllipsoid(ctx),
                     ctx.gizmo.ellipsoid_parent_node_index, scene);
                 filters.crop_desaturate = ctx.settings.desaturate_cropping;
                 return;
@@ -474,7 +492,7 @@ namespace lfs::vis {
             const auto* const polygon = activePointCloudCropPolygonFilter(ctx, scene);
             // The crop tool previews its pending transform; the polygon keeps its own inverse, as for splats.
             if (ctx.gizmo.crop_polygon_active && ctx.gizmo.crop_polygon_affects_render &&
-                liveCropPreviewEnabled(ctx.scene_state.crop_polygons, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE, ctx.gizmo.crop_polygon_parent_node_index, scene) &&
+                liveCropPreviewEnabled(ctx.scene_state.crop_polygons, previewedCropPolygon(ctx), ctx.gizmo.crop_polygon_parent_node_index, scene) &&
                 !ctx.gizmo.crop_polygon_vertices.empty()) {
                 filters.crop_polygon = lfs::rendering::CropPolygon{
                     .vertices = ctx.gizmo.crop_polygon_vertices,
@@ -482,7 +500,9 @@ namespace lfs::vis {
                     .transform = glm::inverse(ctx.gizmo.crop_polygon_transform)};
                 filters.crop_box.reset();
                 filters.crop_ellipsoid.reset();
-                filters.crop_inverse = polygon && polygon->data->inverse;
+                filters.crop_inverse = editedCropInverse(
+                    ctx.scene_state.crop_polygons, previewedCropPolygon(ctx), ctx.gizmo.crop_polygon_parent_node_index,
+                    scene);
                 filters.crop_desaturate = ctx.settings.desaturate_cropping;
                 return;
             }
@@ -560,7 +580,7 @@ namespace lfs::vis {
                                                .transform = glm::inverse(ctx.gizmo.ellipsoid_transform)},
                                           .inverse = editedCropInverse(
                                               ctx.scene_state.ellipsoids,
-                                              ctx.scene_manager ? ctx.scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE,
+                                              previewedEllipsoid(ctx),
                                               ctx.gizmo.ellipsoid_parent_node_index),
                                           .desaturate = ctx.settings.desaturate_cropping,
                                           .parent_node_index = ctx.gizmo.ellipsoid_parent_node_index});
@@ -596,7 +616,7 @@ namespace lfs::vis {
             // The crop tool previews its pending transform during a drag.
             if (ctx.gizmo.crop_polygon_active && ctx.gizmo.crop_polygon_affects_render &&
                 ctx.gizmo.crop_polygon_parent_node_index >= 0 && !ctx.gizmo.crop_polygon_vertices.empty() &&
-                !isTrainingRoiVolume(ctx, ctx.scene_manager ? ctx.scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE)) {
+                !isTrainingRoiVolume(ctx, previewedCropPolygon(ctx))) {
                 auto live = filter_for(ctx.gizmo.crop_polygon_vertices, ctx.gizmo.crop_polygon_half_depth,
                                        ctx.gizmo.crop_polygon_transform, false,
                                        ctx.gizmo.crop_polygon_parent_node_index);
@@ -931,16 +951,16 @@ namespace lfs::vis {
         std::erase_if(scoped.scene_state.crop_polygons, [&](const auto& polygon) {
             return polygon.parent_splat_id != node.id;
         });
-        const auto is_selected_crop = [&](const core::NodeId id) {
+        const auto is_previewed_crop = [&](const core::NodeId id) {
             const auto* volume = scene.getNodeById(id);
             return volume && volume->parent_id == node.id && !isRoiVolume(scene, id);
         };
-        scoped.gizmo.cropbox_active = ctx.gizmo.cropbox_active && ctx.scene_manager &&
-                                      is_selected_crop(ctx.scene_manager->getSelectedNodeCropBoxId());
-        scoped.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_active && ctx.scene_manager &&
-                                        is_selected_crop(ctx.scene_manager->getSelectedNodeEllipsoidId());
-        scoped.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_active && ctx.scene_manager &&
-                                           is_selected_crop(ctx.scene_manager->getSelectedNodeCropPolygonId());
+        scoped.gizmo.cropbox_active = ctx.gizmo.cropbox_active &&
+                                      is_previewed_crop(previewedCropBox(ctx));
+        scoped.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_active &&
+                                        is_previewed_crop(previewedEllipsoid(ctx));
+        scoped.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_active &&
+                                           is_previewed_crop(previewedCropPolygon(ctx));
         // Selection is suppressed in scoped requests, but role resolution still needs the scene owner.
         auto request = buildPointCloudRenderRequestWithScene(scoped, render_size, transforms, &scene);
         // Preview tensors use the visible combined-model order. Keep only the

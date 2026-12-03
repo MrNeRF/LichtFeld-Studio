@@ -45,17 +45,21 @@ namespace lfs::vis {
         glm::mat4 cropbox_transform{1};
         bool cropbox_affects_render = true;
         int cropbox_parent_node_index = -1;
+        // The volume being previewed. NULL_NODE when the preview has no scene volume.
+        core::NodeId cropbox_node_id = core::NULL_NODE;
         bool ellipsoid_active = false;
         glm::vec3 ellipsoid_radii{1};
         glm::mat4 ellipsoid_transform{1};
         bool ellipsoid_affects_render = true;
         int ellipsoid_parent_node_index = -1;
+        core::NodeId ellipsoid_node_id = core::NULL_NODE;
         bool crop_polygon_active = false;
         std::vector<glm::vec2> crop_polygon_vertices;
         float crop_polygon_half_depth = 1.0f;
         glm::mat4 crop_polygon_transform{1};
         bool crop_polygon_affects_render = true;
         int crop_polygon_parent_node_index = -1;
+        core::NodeId crop_polygon_node_id = core::NULL_NODE;
         // Outline being drawn, in visualizer world space; the cursor point
         // lies on the drawing plane and trails the last placed vertex.
         std::vector<glm::vec3> crop_polygon_draft;
