@@ -430,7 +430,6 @@ namespace lfs::io::project {
                                commit->required_writer_capabilities.contains(bit);
                     };
                     if ((header->axial_quartic && !declared(TEMPORAL_AXIAL_QUARTIC_V1)) ||
-                        (header->embedded_audio && !declared(TEMPORAL_EMBEDDED_AUDIO_V1)) ||
                         (header->fractional_boundaries && !declared(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1)))
                         return splat_error(lfs::ErrorCode::DataLoss, "A temporal splat feature capability is missing.",
                                            "Temporal SPLT feature flags are not declared in the commit");
@@ -1207,7 +1206,7 @@ namespace lfs::io::project {
                     if (auto read = read_exact_stream(stream, bytes, "temporal SPLT playback timeline"); !read)
                         return std::move(read).error();
                     auto timeline = decode_playback_timeline(bytes, rows->size(), temporal->time_range,
-                                                             temporal->embedded_audio, temporal->fractional_boundaries);
+                                                             temporal->fractional_boundaries);
                     if (!timeline)
                         return std::move(timeline).error();
                     (*splat)->playback_timeline = std::move(*timeline);

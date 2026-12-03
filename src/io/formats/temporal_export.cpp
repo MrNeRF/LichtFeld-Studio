@@ -7,7 +7,7 @@
 #include "asog_motion_conversion.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/splat_data.hpp"
-#include "training/components/temporal_motion_state.hpp"
+#include "core/temporal_motion.hpp"
 #include <atomic>
 #include <format>
 #include <tbb/blocked_range.h>
@@ -78,8 +78,6 @@ namespace lfs::io {
     }
 
     std::string trigsbin_clip_rejection(const TemporalPlaybackTimeline& timeline) {
-        if (timeline.audio)
-            return export_message("io.trigsbin_audio", "TRiGS cannot preserve the embedded soundtrack.");
         if (timeline.requires_extended_clip_boundaries())
             return export_message("io.trigsbin_clip_bounds", "TRiGS cannot preserve clip boundaries between frames or outside the capture.");
         return {};
@@ -120,7 +118,7 @@ namespace lfs::io {
     }
 
     bool temporal_ply_can_omit_cutoff(const TemporalPlaybackTimeline& timeline, double tolerance) {
-        return !timeline.audio && timeline.opacity_cutoff <= tolerance &&
+        return timeline.opacity_cutoff <= tolerance &&
                std::ranges::all_of(timeline.groups, [&](const auto& group) {
                    if (group.clip < 0)
                        return true;
@@ -164,7 +162,7 @@ namespace lfs::io {
         // errors and still enforce them for GUI and scripting callers.
         if (timeline && ((format == core::ExportFormat::PLY && timeline->requires_clip_playback() && !flatten_cutoff) ||
                          (format == core::ExportFormat::TRIGSBIN &&
-                          (timeline->audio || timeline->requires_extended_clip_boundaries()))))
+                          timeline->requires_extended_clip_boundaries())))
             return precision;
         const auto omit_cutoff = [&] {
             if (!flatten_cutoff)
@@ -206,7 +204,7 @@ namespace lfs::io {
                         if (!needs_conversion(original[row_index]) || (mask && mask[row_index]))
                             continue;
                         const auto& row = original[row_index];
-                        const auto from = training::decode_temporal_motion_row(row);
+                        const auto from = core::decode_temporal_motion_row(row);
                         const auto duration = std::exp(row[1]);
                         const auto radius = radius_factor * std::max(1e-6, duration);
                         const double begin = std::max(first, row[0] - radius);
@@ -223,14 +221,14 @@ namespace lfs::io {
                             }
                             if (!valid_playback_motion_row(wire, to_asog))
                                 return INFINITY;
-                            const auto to = training::decode_temporal_motion_row(wire);
+                            const auto to = core::decode_temporal_motion_row(wire);
                             double maximum = 0;
                             if (begin <= end_time) {
                                 constexpr size_t intervals = 128;
                                 for (size_t sample = 0; sample <= intervals; ++sample) {
                                     const double time = std::lerp(begin, end_time, static_cast<double>(sample) / intervals);
-                                    const auto a = training::evaluate_temporal_motion(position, identity, from, time);
-                                    const auto b = training::evaluate_temporal_motion(position, identity, to, time);
+                                    const auto a = core::evaluate_temporal_motion(position, identity, from, time);
+                                    const auto b = core::evaluate_temporal_motion(position, identity, to, time);
                                     const double error = glm::length(a.mean - b.mean);
                                     if (!std::isfinite(error))
                                         return INFINITY;

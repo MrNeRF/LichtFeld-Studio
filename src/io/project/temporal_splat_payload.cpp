@@ -34,13 +34,13 @@ namespace lfs::io::project {
     namespace {
         constexpr size_t timeline_header = 40, clip_bytes = 64, group_bytes = 16;
         constexpr size_t max_timeline_bytes = 64 * 1024 * 1024;
-        constexpr uint64_t quartic_flag = 1, audio_flag = 2, subframe_flag = 4;
-        constexpr uint64_t supported_flags = quartic_flag | audio_flag | subframe_flag;
+        constexpr uint64_t quartic_flag = 1, subframe_flag = 2;
+        constexpr uint64_t supported_flags = quartic_flag | subframe_flag;
     } // namespace
 
     lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
     decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range,
-                             bool embedded_audio, bool fractional_boundaries) {
+                             bool fractional_boundaries) {
         using namespace chapter_binary;
         if (bytes.size() < timeline_header || bytes.size() > max_timeline_bytes)
             return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback timeline length");
@@ -74,20 +74,6 @@ namespace lfs::io::project {
             if (clip < -1 || clip > INT32_MAX)
                 return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT playback row group");
             result->groups.push_back({static_cast<size_t>(count), static_cast<int>(clip)});
-        }
-        if (embedded_audio) {
-            if (bytes.size() - offset < 8)
-                return temporal_error(lfs::ErrorCode::DataLoss, "Missing SPLT audio metadata");
-            const auto mime_size = next();
-            if (!mime_size || mime_size > 255 || mime_size >= bytes.size() - offset ||
-                bytes.size() - offset - mime_size > core::TemporalPlaybackAudio::max_bytes)
-                return temporal_error(lfs::ErrorCode::DataLoss, "Invalid SPLT audio extent");
-            auto audio = std::make_shared<core::TemporalPlaybackAudio>();
-            audio->mime.assign(reinterpret_cast<const char*>(bytes.data() + offset), mime_size);
-            offset += mime_size;
-            audio->bytes.assign(bytes.begin() + offset, bytes.end());
-            offset = bytes.size();
-            result->audio = std::move(audio);
         }
         if (offset != bytes.size() || !result->valid(rows, range.first_seconds, range.last_seconds) ||
             (!fractional_boundaries && result->requires_extended_clip_boundaries()))
@@ -135,7 +121,6 @@ namespace lfs::io::project {
             tail,
             envelope_bytes,
             (flags & quartic_flag) != 0,
-            (flags & audio_flag) != 0,
             (flags & subframe_flag) != 0};
     }
 
@@ -150,8 +135,7 @@ namespace lfs::io::project {
         view.axial_quartic_ = header->axial_quartic;
         if (header->timeline_bytes) {
             auto timeline = decode_playback_timeline(bytes.last(header->timeline_bytes), header->row_count,
-                                                     header->time_range, header->embedded_audio,
-                                                     header->fractional_boundaries);
+                                                     header->time_range, header->fractional_boundaries);
             if (!timeline)
                 return std::move(timeline).error();
             view.timeline_ = std::move(*timeline);
@@ -190,9 +174,8 @@ namespace lfs::io::project {
         const bool quartic = std::ranges::any_of(playback.rows, [](const auto& row) {
             return row[2] == core::axial_quartic_motion_tag;
         });
-        const bool audio = playback.timeline && playback.timeline->audio;
         const bool subframe = playback.timeline && playback.timeline->requires_extended_clip_boundaries();
-        const auto flags = (quartic ? quartic_flag : 0) | (audio ? audio_flag : 0) | (subframe ? subframe_flag : 0);
+        const auto flags = (quartic ? quartic_flag : 0) | (subframe ? subframe_flag : 0);
         const auto envelope_bytes = flags ? temporal_splat_extended_header_bytes : header_bytes;
         size_t payload_bytes = 0;
         size_t total_bytes = 0;
@@ -212,8 +195,6 @@ namespace lfs::io::project {
             if (!checked_mul(t->clips.size(), clip_bytes, clips) || !checked_mul(t->groups.size(), group_bytes, groups) ||
                 !checked_add(total_bytes, timeline_header, total_bytes) || !checked_add(total_bytes, clips, total_bytes) ||
                 !checked_add(total_bytes, groups, total_bytes) ||
-                (t->audio && (!checked_add(total_bytes, 8 + t->audio->mime.size(), total_bytes) ||
-                              !checked_add(total_bytes, t->audio->bytes.size(), total_bytes))) ||
                 total_bytes - timeline_start > max_timeline_bytes)
                 return temporal_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal splat timeline length");
         }
@@ -254,11 +235,6 @@ namespace lfs::io::project {
             for (const auto& g : t->groups) {
                 put(g.rows);
                 put(static_cast<uint64_t>(g.clip));
-            }
-            if (t->audio) {
-                put(t->audio->mime.size());
-                std::memcpy(bytes.data() + offset, t->audio->mime.data(), t->audio->mime.size());
-                std::memcpy(bytes.data() + offset + t->audio->mime.size(), t->audio->bytes.data(), t->audio->bytes.size());
             }
         }
         return bytes;

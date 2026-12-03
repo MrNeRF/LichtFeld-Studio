@@ -4,7 +4,6 @@
 #include "asog.hpp"
 #include "asog_motion.hpp"
 #include "asog_stream.hpp"
-#include "core/event_bridge/localization_manager.hpp"
 #include "core/splat_data.hpp"
 #include "io/cache_image_loader.hpp"
 #include "sog_quantization.hpp"
@@ -119,9 +118,7 @@ namespace lfs::io::asog {
                 if (render->value("fadeCurve", "smoothstep") != std::string_view("smoothstep") ||
                     render->value("blendMode", "weighted_opacity") != std::string_view("weighted_opacity") ||
                     (transition != "opacity_fade" && transition != "hard_cut"))
-                    throw std::runtime_error(lfs::event::LocalizationManager::getInstance().hasKey("io.asog_unsupported_transition")
-                                                 ? LOC("io.asog_unsupported_transition")
-                                                 : "Unsupported ASOG clip transition");
+                    throw std::runtime_error("Unsupported ASOG clip transition");
             }
             if (!result.valid(frames))
                 throw std::runtime_error("Invalid ASOG clip interval");
@@ -157,25 +154,8 @@ namespace lfs::io::asog {
         uint64_t shared_extent = file.header.payload_bytes;
         if (segmented)
             shared_extent = blocks.front().offset;
-        std::shared_ptr<core::TemporalPlaybackAudio> audio;
-        size_t audio_bytes = 0;
-        if (const auto descriptor = m.find("audio"); descriptor != m.end()) {
-            const auto& offset = descriptor->at("byteOffset");
-            const auto& length = descriptor->at("byteLength");
-            if (!offset.is_number_unsigned() || !length.is_number_unsigned() || length == 0 ||
-                length.get<uint64_t>() > core::TemporalPlaybackAudio::max_bytes ||
-                !animated::fits(offset.get<uint64_t>(), length.get<uint64_t>(), shared_extent))
-                throw std::runtime_error("Invalid ASOG audio extent");
-            shared_extent = offset.get<uint64_t>();
-            if (!segmented)
-                blocks.front().length = shared_extent;
-            audio = std::make_shared<core::TemporalPlaybackAudio>();
-            audio_bytes = length.get<size_t>();
-            audio->mime = descriptor->at("mime").get<std::string>();
-            audio->bytes.resize(1);
-            if (!audio->valid())
-                throw std::runtime_error("Invalid ASOG audio MIME type");
-        }
+        if (m.contains("audio"))
+            throw std::runtime_error("Animated SOG embedded audio is not supported");
         const auto scale_table = codebook(m.at("scales"));
         const auto dc_table = codebook(m.at("sh0"));
         const auto minima = m.at("means").at("mins").get<std::array<float, 3>>();
@@ -280,14 +260,9 @@ namespace lfs::io::asog {
         const auto model_bytes = static_cast<uint64_t>(rows) *
                                  (sizeof(core::TemporalSplatRow) + (14 + coefficients * 3) * sizeof(float));
         const auto available = get_available_physical_memory();
-        if (available && model_bytes + peak_scratch + audio_bytes > available)
+        if (available && model_bytes + peak_scratch > available)
             throw std::runtime_error("Decoded ASOG model and scratch space exceed available host memory");
         throw_if_load_cancel_requested(options);
-        if (audio) {
-            audio->bytes.resize(audio_bytes);
-            file.read(input, shared_extent, audio->bytes);
-            timeline->audio = std::move(audio);
-        }
         const auto cpu = core::Device::CPU;
         auto means = Tensor::empty({rows, 3}, cpu);
         auto scales = Tensor::empty({rows, 3}, cpu);

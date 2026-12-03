@@ -550,8 +550,6 @@ namespace lfs::app {
             }
 
             if (params.sequence_fps) {
-                if (splat->playback_timeline && splat->playback_timeline->audio)
-                    std::println(stderr, "  Warning: a sampled PLY sequence contains only splats; the source soundtrack stays in the source file.");
                 return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
             }
 

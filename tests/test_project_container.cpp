@@ -332,7 +332,7 @@ namespace {
         for (std::uint8_t bit = 0; bit < 128; ++bit) {
             const bool supported = bit < 10 || bit == COLLISION_VOLUMES_V1 || bit == USER_SHADERS_V1 || bit == CAMERA_MASK_ASSETS_V1 ||
                                    bit == TEMPORAL_SPLATS_V1 || bit == TEMPORAL_CAPTURE_V1 || bit == TEMPORAL_PLAYBACK_TIMELINE_V1 || bit == TEMPORAL_AXIAL_QUARTIC_V1 ||
-                                   bit == TEMPORAL_EMBEDDED_AUDIO_V1 || bit == TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1;
+                                   bit == TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1;
             EXPECT_EQ(reader.contains(bit), supported) << "reader bit " << int(bit);
             EXPECT_EQ(writer.contains(bit), supported) << "writer bit " << int(bit);
         }

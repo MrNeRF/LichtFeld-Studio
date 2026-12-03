@@ -64,8 +64,6 @@ namespace lfs::io::project {
                         require(TEMPORAL_PLAYBACK_TIMELINE_V1);
                     if (header->axial_quartic)
                         require(TEMPORAL_AXIAL_QUARTIC_V1);
-                    if (header->embedded_audio)
-                        require(TEMPORAL_EMBEDDED_AUDIO_V1);
                     if (header->fractional_boundaries)
                         require(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1);
                 }

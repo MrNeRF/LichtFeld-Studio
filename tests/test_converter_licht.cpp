@@ -419,10 +419,6 @@ namespace {
         timeline->opacity_cutoff = 0.05;
         timeline->clips = {{0, 3, 0, 3}, {1, 3, 2, 3, 1, 1, 0}};
         timeline->groups = {{1, 0}, {1, 1}};
-        const auto soundtrack = std::make_shared<TemporalPlaybackAudio>();
-        soundtrack->mime = "audio/wav; codecs=1";
-        soundtrack->bytes = {std::byte{'R'}, std::byte{'I'}, std::byte{'F'}, std::byte{'F'}};
-        timeline->audio = soundtrack;
         model->playback_timeline = timeline;
         const auto asset = temp_dir / "motion.asog";
         const auto encoded = save_asog(*model, asset, 2.0);
@@ -516,8 +512,7 @@ namespace {
         const auto subframe = load_project_splats(subframe_project, false, {}, ProjectSplatMotion::Preserve);
         ASSERT_TRUE(subframe);
         const auto schedule = subframe->splats->playback_timeline;
-        ASSERT_TRUE(schedule && schedule->audio);
-        EXPECT_EQ(schedule->audio->bytes, soundtrack->bytes);
+        ASSERT_TRUE(schedule);
         EXPECT_DOUBLE_EQ(schedule->clips[0].active_start, -0.25);
         EXPECT_DOUBLE_EQ(schedule->clips[0].active_end, 3.5);
         EXPECT_DOUBLE_EQ(schedule->clips[1].active_start, 1.25);
@@ -535,9 +530,7 @@ namespace {
         ASSERT_TRUE(reopened);
         const auto& splat = *reopened->splats;
         ASSERT_TRUE(splat.has_temporal_motion());
-        ASSERT_TRUE(splat.playback_timeline && splat.playback_timeline->audio);
-        EXPECT_EQ(splat.playback_timeline->audio->mime, soundtrack->mime);
-        EXPECT_EQ(splat.playback_timeline->audio->bytes, soundtrack->bytes);
+        ASSERT_TRUE(splat.playback_timeline);
         ASSERT_EQ(splat.size(), 2u);
         EXPECT_DOUBLE_EQ(splat.temporal_rows->at(0)[2], 1);
         const auto& decoded = splat.temporal_rows->at(1);
@@ -546,6 +539,15 @@ namespace {
         EXPECT_NEAR(decoded[9], 0.3, 0.01);
         EXPECT_FALSE(save_trigsbin(splat, temp_dir / "unsupported.trigsbin"));
         EXPECT_FALSE(fs::exists(temp_dir / "unsupported.trigsbin"));
+
+        // ASOG files declaring embedded audio are cleanly rejected.
+        {
+            auto audio_manifest = container.manifest;
+            audio_manifest["audio"] = {{"mime", "audio/wav"}, {"byteOffset", 0u}, {"byteLength", 4u}};
+            const auto audio_res = load_time_manifest(audio_manifest);
+            ASSERT_FALSE(audio_res);
+            EXPECT_NE(audio_res.error().message.find("embedded audio is not supported"), std::string::npos);
+        }
 
         model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
         model->deleted().ptr<bool>()[0] = true;
@@ -556,15 +558,12 @@ namespace {
         ASSERT_TRUE(loaded);
         const auto& trimmed_timeline = std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline;
         ASSERT_TRUE(trimmed_timeline);
-        ASSERT_TRUE(trimmed_timeline->audio);
-        EXPECT_EQ(trimmed_timeline->audio->bytes, soundtrack->bytes);
         ASSERT_EQ(trimmed_timeline->clips.size(), 1u);
         EXPECT_EQ(trimmed_timeline->frames, 3);
         EXPECT_EQ(trimmed_timeline->clips.front().active_start, 1);
         ASSERT_EQ(trimmed_timeline->groups.size(), 1u);
         EXPECT_EQ(trimmed_timeline->groups.front().clip, 0);
 
-        timeline->audio.reset();
         const auto quartic_target = temp_dir / "quartic-without-audio.trigsbin";
         const auto quartic_export = save_trigsbin(*model, quartic_target);
         ASSERT_FALSE(quartic_export);

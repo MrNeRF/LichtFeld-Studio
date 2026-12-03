@@ -158,7 +158,7 @@ PLY sequence or preserve the source in a `.licht` project.
 
 ### Sample a temporal model as numbered PLY files
 
-`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. A PLY sequence contains no soundtrack. When the input includes audio, conversion reports that it stays in the source file. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
+`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
 
 In the GUI, a **temporal PLY** is one animated splat. A **PLY sequence** is a collection of separate static splats played in order. The sequence import choices, playback FPS, and supported operations differ. See [Temporal datasets and animated splats](features/temporal-4dgs.md).
 

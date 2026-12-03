@@ -92,11 +92,7 @@ Envelope version 3 adds a little-endian u64 feature mask after the fixed
 - Mask 1 requires `TEMPORAL_AXIAL_QUARTIC_V1` (capability bit 17). Motion-row
   tag 2 stores three angular control points in the angular residual slots
   and five axial coefficients at row offsets 9, 10, 11, 15 and 16.
-- Mask 2 requires `TEMPORAL_EMBEDDED_AUDIO_V1` (capability bit 18). After the
-  timeline groups, a u64 length precedes the MIME string and original
-  soundtrack. The MIME string is at most 255 bytes and the audio is at most
-  60 MiB.
-- Mask 4 requires `TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1` (capability bit 19).
+- Mask 2 requires `TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1` (capability bit 18).
   The first four clip fields are IEEE 754 doubles in frame units to retain
   fractional boundaries and clips that extend beyond the capture interval.
 

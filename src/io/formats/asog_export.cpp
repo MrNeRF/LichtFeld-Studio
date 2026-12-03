@@ -7,6 +7,7 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_motion.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "cuda/emeans.hpp"
 #include "io/atomic_output.hpp"
@@ -169,11 +170,15 @@ namespace lfs::io {
             const auto sh = model.shN_canonical_cpu();
             const AttributeTable scale_table(scales), dc_table(dc);
             Vec minimum{INFINITY, INFINITY, INFINITY}, maximum{-INFINITY, -INFINITY, -INFINITY};
+            Vec linear_min{INFINITY, INFINITY, INFINITY}, linear_max{-INFINITY, -INFINITY, -INFINITY};
             const auto logged = [](double x) { return std::copysign(std::log1p(std::abs(x)), x); };
             double duration_min = INFINITY, duration_max = -INFINITY;
             for (const auto i : rows) {
                 for (size_t axis = 0; axis < 3; ++axis) {
-                    const auto value = logged(means.ptr<float>()[i * 3 + axis]);
+                    const double linear = means.ptr<float>()[i * 3 + axis];
+                    linear_min[axis] = std::min(linear_min[axis], linear);
+                    linear_max[axis] = std::max(linear_max[axis], linear);
+                    const auto value = logged(linear);
                     minimum[axis] = std::min(minimum[axis], value);
                     maximum[axis] = std::max(maximum[axis], value);
                 }
@@ -184,10 +189,18 @@ namespace lfs::io {
             }
             if (duration_min == INFINITY)
                 duration_min = duration_max = 0;
-            constexpr double position_step = 0.002, anchor_step = 0.008, support_scale = 2.45, min_radius = 0.02;
+            const double scene_diag = std::hypot(
+                linear_max[0] - linear_min[0],
+                linear_max[1] - linear_min[1],
+                linear_max[2] - linear_min[2]);
+            const double scale_ref = std::clamp(scene_diag / 10.0, 1e-4, 1e4);
+            const double position_step = 0.002 * scale_ref;
+            const double anchor_step = 0.008 * scale_ref;
+            const double min_radius = 0.02 * scale_ref;
+            constexpr double support_scale = 2.45;
             constexpr size_t reference_samples = 9;
             const bool segmented = clips.size() > 1;
-            json manifest{{"format", "asog"}, {"version", segmented ? 2 : 1}, {"count", rows.size()}, {"clips", json::array()}, {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate}}}, {"means", {{"mins", minimum}, {"maxs", maximum}}}, {"scales", {{"codebook", scale_table.values}}}, {"sh0", {{"codebook", dc_table.values}}}, {"mu", {{"scale", 2048}}}, {"logsigma", {{"min", duration_min}, {"max", duration_max}, {"bits", 16}}}, {"motion", {{"qp", 2}, {"qa", 8}, {"sm", support_scale}, {"midO", 1}, {"midG", 1}, {"mref_samples", reference_samples}, {"r_min", min_radius}}}, {"streams", json::array()}};
+            json manifest{{"format", "asog"}, {"version", segmented ? 2 : 1}, {"count", rows.size()}, {"clips", json::array()}, {"timeline", {{"frameRate", rate}, {"totalFrames", frames}, {"durationSeconds", frames / rate}}}, {"means", {{"mins", minimum}, {"maxs", maximum}}}, {"scales", {{"codebook", scale_table.values}}}, {"sh0", {{"codebook", dc_table.values}}}, {"mu", {{"scale", 2048}}}, {"logsigma", {{"min", duration_min}, {"max", duration_max}, {"bits", 16}}}, {"motion", {{"qp", position_step * 1000.0}, {"qa", anchor_step * 1000.0}, {"sm", support_scale}, {"midO", 1}, {"midG", 1}, {"mref_samples", reference_samples}, {"r_min", min_radius}}}, {"streams", json::array()}};
             for (const auto& clip : clips)
                 manifest["clips"].push_back(clip_json(clip, rate));
             std::vector<asog::EncodedStream> streams;
@@ -290,13 +303,23 @@ namespace lfs::io {
                 }
                 if (needs_clustering) {
                     update(40, "Clustering Animated SOG SH palette");
-                    const auto n = static_cast<size_t>(model.size());
+                    const auto active_n = rows.size();
                     const auto coeffs = static_cast<uint32_t>(width / 3);
-                    const auto canonical = sh.cuda();
-                    auto swizzled = core::Tensor::zeros({core::sh_swizzled_float_count(n, coeffs)}, core::Device::CUDA);
+                    core::Tensor active_sh_cpu;
+                    if (active_n == static_cast<size_t>(model.size())) {
+                        active_sh_cpu = sh;
+                    } else {
+                        active_sh_cpu = core::Tensor::empty({active_n, coeffs, 3}, core::Device::CPU, core::DataType::Float32);
+                        const auto* src_sh = sh.ptr<float>();
+                        auto* dst_sh = active_sh_cpu.ptr<float>();
+                        for (size_t i = 0; i < active_n; ++i)
+                            std::copy_n(src_sh + rows[i] * width, width, dst_sh + i * width);
+                    }
+                    const auto canonical = active_sh_cpu.cuda();
+                    auto swizzled = core::Tensor::zeros({core::sh_swizzled_float_count(active_n, coeffs)}, core::Device::CUDA);
                     const auto stream = core::prepare_inputs_for_stream({&canonical}, swizzled.stream());
-                    core::reorder_sh_to_swizzled(canonical.ptr<float>(), swizzled.ptr<float>(), n, coeffs, coeffs, stream);
-                    auto [centroids, assignment] = emeans_sh_swizzled(swizzled, static_cast<int>(n), static_cast<int>(coeffs), 4096);
+                    core::reorder_sh_to_swizzled(canonical.ptr<float>(), swizzled.ptr<float>(), active_n, coeffs, coeffs, stream);
+                    auto [centroids, assignment] = emeans_sh_swizzled(swizzled, static_cast<int>(active_n), static_cast<int>(coeffs), 4096);
                     if (!centroids.is_valid() || !assignment.is_valid() || !centroids.numel())
                         throw std::runtime_error("Cannot cluster the Animated SOG spherical harmonic palette");
                     centroids = centroids.cpu().contiguous();
@@ -305,8 +328,8 @@ namespace lfs::io {
                     palette.resize(centroids.numel());
                     for (size_t k = 0; k < palette.size(); ++k)
                         palette[k] = table.index(centroids.ptr<float>()[k]);
-                    for (size_t i = 0; i < rows.size(); ++i)
-                        labels[i] = assignment.ptr<int32_t>()[rows[i]];
+                    for (size_t i = 0; i < active_n; ++i)
+                        labels[i] = assignment.ptr<int32_t>()[i];
                 }
                 const auto palette_count = palette.size() / width;
                 push_stream("shlabels", 1, labels);
@@ -328,16 +351,23 @@ namespace lfs::io {
                     for (size_t k = 0; k < 3; ++k)
                         values[k] = quantize(motion[3 + k] / anchor_step);
             });
+            const auto quant = asog::MotionQuantization::parse(manifest);
+            double max_quant_position_error = 0.0;
             std::vector<int64_t> translation(rows.size() * 5);
             add("omega", 9, [&](size_t i, size_t row, auto values) {
                 const auto& r = motion_rows.at(row);
                 if (r[2] == 1)
                     return;
-                const double life = support_scale * std::exp(std::lerp(duration_min, duration_max, qduration(r[1]) / 65535.0));
-                Vec relative;
+                const int64_t qdur = qduration(r[1]);
+                const double life = support_scale * std::exp(std::lerp(duration_min, duration_max, qdur / 65535.0));
+                Vec quantized_xyz{};
+                Vec relative{};
+                std::array<int64_t, 3> qanchor{};
                 for (size_t k = 0; k < 3; ++k) {
                     const auto log = std::lerp(minimum[k], maximum[k], qmean(means.ptr<float>()[row * 3 + k], k) / 65535.0);
-                    relative[k] = std::copysign(std::expm1(std::abs(log)), log) - quantize(r[3 + k] / anchor_step) * anchor_step;
+                    quantized_xyz[k] = std::copysign(std::expm1(std::abs(log)), log);
+                    qanchor[k] = quantize(r[3 + k] / anchor_step);
+                    relative[k] = quantized_xyz[k] - qanchor[k] * anchor_step;
                 }
                 const auto step = position_step / std::max(std::sqrt(dot(relative, relative)), min_radius);
                 std::array<Vec, 3> scaled{};
@@ -361,9 +391,46 @@ namespace lfs::io {
                     reference = std::min(reference, std::sqrt(dot(w, w)));
                 }
                 const auto qstep = std::max(reference, 1e-9) * position_step / life / life;
-                for (size_t k = 0; k < core::axial_quartic_slots.size(); ++k)
+                asog::QuantizedMotion encoded{};
+                encoded.center = quantize((r[0] - range.first_seconds - clips[flags[i] / 2].local_origin / rate) * 2048);
+                encoded.duration = qdur;
+                encoded.anchor = qanchor;
+                for (size_t k = 0; k < 9; ++k)
+                    encoded.rotation[k] = values[k];
+                for (size_t k = 0; k < core::axial_quartic_slots.size(); ++k) {
                     translation[i * 5 + k] = quantize(r[core::axial_quartic_slots[k]] / qstep);
+                    encoded.translation[k] = translation[i * 5 + k];
+                }
+                const auto decoded = asog::decode_motion(quant, encoded, quantized_xyz);
+                core::TemporalSplatRow decoded_row{};
+                decoded_row[0] = decoded.center + range.first_seconds + clips[flags[i] / 2].local_origin / rate;
+                decoded_row[1] = decoded.log_duration;
+                decoded_row[2] = core::axial_quartic_motion_tag;
+                for (size_t k = 0; k < 3; ++k)
+                    decoded_row[3 + k] = decoded.anchor[k];
+                for (size_t k = 0; k < 3; ++k)
+                    for (size_t axis = 0; axis < 3; ++axis)
+                        decoded_row[12 + 6 * k + axis] = decoded.rotation[3 * k + axis];
+                for (size_t k = 0; k < core::axial_quartic_slots.size(); ++k)
+                    decoded_row[core::axial_quartic_slots[k]] = decoded.axial_dot[k];
+                const auto src_motion = core::decode_temporal_motion_row(r);
+                const auto dst_motion = core::decode_temporal_motion_row(decoded_row);
+                const glm::dvec3 orig_xyz(means.ptr<float>()[row * 3], means.ptr<float>()[row * 3 + 1], means.ptr<float>()[row * 3 + 2]);
+                const glm::dvec3 quant_xyz(quantized_xyz[0], quantized_xyz[1], quantized_xyz[2]);
+                const glm::dquat identity(1.0, 0.0, 0.0, 0.0);
+                const double t0 = std::clamp(r[0] - life, range.first_seconds, range.last_seconds);
+                const double t1 = std::clamp(r[0], range.first_seconds, range.last_seconds);
+                const double t2 = std::clamp(r[0] + life, range.first_seconds, range.last_seconds);
+                for (const double sample_t : {t0, t1, t2}) {
+                    const auto a = core::evaluate_temporal_motion(orig_xyz, identity, src_motion, sample_t);
+                    const auto b = core::evaluate_temporal_motion(quant_xyz, identity, dst_motion, sample_t);
+                    const double err = glm::length(a.mean - b.mean);
+                    if (std::isfinite(err))
+                        max_quant_position_error = std::max(max_quant_position_error, err);
+                }
             });
+            LOG_INFO("Animated SOG export post-quantization max position error: {:.6g} (position_step={:.6g}, scene_diag={:.6g})",
+                     max_quant_position_error, position_step, scene_diag);
             push_stream("g", 5, translation);
             push_stream("flags", 1, flags);
             uint64_t payload_size = 0;
@@ -375,12 +442,6 @@ namespace lfs::io {
                 }
             };
             describe_streams(streams, manifest["streams"]);
-            const auto audio = timeline ? timeline->audio : nullptr;
-            const size_t shared_streams = streams.size();
-            if (audio) {
-                manifest["audio"] = {{"mime", audio->mime}, {"byteOffset", payload_size}, {"byteLength", audio->bytes.size()}};
-                payload_size += audio->bytes.size();
-            }
             if (segmented) {
                 manifest["segments"] = json::array();
                 std::vector<size_t> order(segments.size());
@@ -422,12 +483,8 @@ namespace lfs::io {
                     bytes = bytes.subspan(chunk.size());
                 }
             };
-            for (size_t i = 0; i <= streams.size(); ++i) {
-                if (audio && i == shared_streams)
-                    write_payload(audio->bytes);
-                if (i < streams.size())
-                    write_payload(streams[i].bytes);
-            }
+            for (const auto& stream : streams)
+                write_payload(stream.bytes);
             out.close();
             update(100, "Writing Animated SOG");
             return staged.commit();

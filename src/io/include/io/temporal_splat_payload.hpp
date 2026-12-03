@@ -28,7 +28,6 @@ namespace lfs::io::project {
         size_t timeline_bytes{};
         size_t envelope_bytes{};
         bool axial_quartic{};
-        bool embedded_audio{};
         bool fractional_boundaries{};
     };
 
@@ -44,7 +43,7 @@ namespace lfs::io::project {
 
     [[nodiscard]] LFS_IO_API lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
     decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range,
-                             bool embedded_audio, bool fractional_boundaries);
+                             bool fractional_boundaries);
 
     class LFS_IO_API TemporalSplatPayloadView;
 

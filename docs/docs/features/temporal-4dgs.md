@@ -28,7 +28,7 @@ Import a temporal PLY like another PLY splat. LichtFeld detects the motion prope
 
 A temporal PLY stores the animated Gaussian data in one file. It is not a set of independently editable static frames. A sequence of static PLYs is described below. Temporal PLY conversion, project export limits, and the reader capability are covered in the [CLI guide](../cli.md#preserve-a-temporal-splat-in-a-project).
 
-Import or drop an Animated SOG (`.asog`) file to play it as one animated scene object. Save the scene as `.licht` to retain its motion, clip intervals, and embedded soundtrack. To export a compatible animated splat with a recorded frame rate, select it and choose **ASOG (.asog)** in the export panel. See the [CLI guide](../cli.md#convert-animated-sog-assets) for supported profiles and conversion limits.
+Import or drop an Animated SOG (`.asog`) file to play it as one animated scene object. Save the scene as `.licht` to retain its motion and clip intervals. To export a compatible animated splat with a recorded frame rate, select it and choose **ASOG (.asog)** in the export panel. See the [CLI guide](../cli.md#convert-animated-sog-assets) for supported profiles and conversion limits.
 
 ## Operations with temporal splats
 
