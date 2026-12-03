@@ -3341,7 +3341,7 @@ namespace lfs::vis::gui {
     bool AsyncTaskManager::canCancelDatasetImport() const {
         const auto active = jobs_.active(JobType::Import);
         return import_state_.replace_on_commit && import_state_.thread && active &&
-               active->handle == import_state_.job && !active->cancel_requested;
+               active->handle == import_state_.job;
     }
 
     bool AsyncTaskManager::requestDatasetImportCancel() {

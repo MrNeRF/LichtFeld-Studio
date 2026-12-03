@@ -3137,8 +3137,10 @@ namespace lfs::app {
                             return std::unexpected("Cannot load a dataset while training is active or stopping. Stop training and wait for completion first.");
                         }
                         using DatasetLoad = mcp::SharedSceneToolBackend::DatasetLoad;
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (gui && gui->asyncTasks().canCancelDatasetImport())
+                            return std::unexpected("A synchronized dataset import is already pending.");
                         if (training::is_synchronized_colmap_capture_manifest(path)) {
-                            auto* gui = viewer_impl->getGuiManager();
                             if (!gui || !gui->asyncTasks().queueSynchronizedColmapImport(path, params))
                                 return std::unexpected("Could not start synchronized dataset import.");
                             return DatasetLoad::Queued;
