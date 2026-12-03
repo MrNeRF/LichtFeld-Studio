@@ -205,8 +205,10 @@ namespace lfs::vis {
         [[nodiscard]] bool isStopped() const { return state_ == PlaybackState::STOPPED; }
         [[nodiscard]] bool hasPlayableContent() const;
 
-        [[nodiscard]] float clipDuration() const { return timeline_.clipDuration(); }
+        [[nodiscard]] float clipDuration() const { return source_playback_duration_.value_or(timeline_.clipDuration()); }
         void setClipDuration(float duration);
+        [[nodiscard]] static bool supportsSourcePlaybackDuration(double duration);
+        bool setSourcePlaybackDuration(double duration);
         void setTemporalCaptureActive(bool active) { temporal_capture_active_ = active; }
         void editClipDuration(float duration);
         using ClipDurationCommitCallback = std::function<void(float, float)>;
@@ -243,6 +245,7 @@ namespace lfs::vis {
         LoopMode loop_mode_ = LoopMode::ONCE;
 
         float playhead_ = 0.0f;
+        std::optional<float> source_playback_duration_;
         bool temporal_capture_active_ = false;
         float playback_speed_ = 1.0f;
         bool reverse_direction_ = false;

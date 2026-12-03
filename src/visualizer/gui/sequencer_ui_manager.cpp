@@ -65,6 +65,11 @@
 namespace lfs::vis::gui {
 
     namespace {
+        std::optional<size_t> temporalPreviewFrameCount(const double duration, const float fps) {
+            if (!SequencerController::supportsSourcePlaybackDuration(duration))
+                return std::nullopt;
+            return static_cast<size_t>(std::ceil(duration * fps)) + 1;
+        }
 
         // Compare digit runs without converting them to bounded integers.
         [[nodiscard]] std::strong_ordering compareNumberedFilenames(std::string_view a, std::string_view b) {
@@ -1804,9 +1809,11 @@ namespace lfs::vis::gui {
             scene.setTemporalCameraFrame(std::nullopt);
 
         const auto& timeline = controller_.timeline();
+        const float capture_duration = duration(range);
         if (timeline.empty() && !timeline.hasAnimationClip() && !timeline.revealClip() &&
-            !controller_.hasPlySequence() && controller_.clipDuration() == prior_duration) {
-            controller_.setClipDuration(duration(range));
+            !controller_.hasPlySequence() && controller_.clipDuration() == prior_duration &&
+            SequencerController::supportsSourcePlaybackDuration(capture_duration)) {
+            controller_.setClipDuration(capture_duration);
         }
         if (changed_target && target && range && !controller_.isPlaying() &&
             controller_.state() != PlaybackState::SCRUBBING) {
@@ -1939,19 +1946,22 @@ namespace lfs::vis::gui {
     void SequencerUIManager::yieldSourceToTimeline(const core::Uuid& uuid) {
         if (auto preview = source_previews_.find(uuid);
             preview != source_previews_.end() && preview->second.owns_playhead) {
+            if (preview->second.clock.isPlaying())
+                ++source_transport_revision_;
             preview->second.clock.pause();
             preview->second.owns_playhead = false;
-            ++source_transport_revision_;
         }
     }
 
     void SequencerUIManager::synchronizeTimelinePlayback() {
         const float playhead = controller_.playhead();
-        if (controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING ||
-            (last_timeline_playhead_ && *last_timeline_playhead_ != playhead)) {
-            if (temporal_target_)
-                yieldSourceToTimeline(*temporal_target_);
-            if (const auto* sequence = controller_.plySequence())
+        const bool timeline_moved = controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING ||
+                                    (last_timeline_playhead_ && *last_timeline_playhead_ != playhead);
+        if (timeline_moved && temporal_target_)
+            yieldSourceToTimeline(*temporal_target_);
+        if (const auto* sequence = controller_.plySequence()) {
+            const auto preview = source_previews_.find(sequence->node_uuid);
+            if (timeline_moved || (preview != source_previews_.end() && preview->second.fps != sequence->fps))
                 yieldSourceToTimeline(sequence->node_uuid);
         }
         last_timeline_playhead_ = playhead;
@@ -1995,6 +2005,8 @@ namespace lfs::vis::gui {
             (controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING))
             return std::nullopt;
         if (numbered) {
+            if (!SequencerController::supportsSourcePlaybackDuration(sequence->duration()))
+                return std::nullopt;
             return PlySourceTransport{
                 .uuid = uuid,
                 .requested_frame = requestedPlySequenceFrame().value_or(0),
@@ -2002,7 +2014,8 @@ namespace lfs::vis::gui {
                 .fps = sequence->fps,
                 .playing = active && preview->clock.isPlaying(),
                 .loop = preview ? preview->clock.loopMode() : controller_.loopMode(),
-                .reverse = preview && preview->reverse};
+                .reverse = preview && preview->reverse,
+                .numbered_sequence = true};
         }
         if (!node->model || !node->model->has_temporal_motion())
             return std::nullopt;
@@ -2015,16 +2028,16 @@ namespace lfs::vis::gui {
                                                                     : 0.0;
         const float fps = preview ? preview->fps : DEFAULT_SEQUENCE_FPS;
         const double duration = range.last_seconds - range.first_seconds;
-        const double intervals = std::ceil(duration * fps);
-        if (intervals > std::numeric_limits<int>::max() - 1.0)
+        const auto count = temporalPreviewFrameCount(duration, fps);
+        if (!count)
             return std::nullopt;
-        const auto last = static_cast<size_t>(intervals);
+        const auto last = *count - 1;
         const bool at_end = active ? preview->clock.playhead() == preview->clock.clipDuration() : seconds >= duration;
-        const auto current = at_end ? last : static_cast<size_t>(std::clamp(std::floor(seconds * fps), 0.0, intervals));
+        const auto current = at_end ? last : static_cast<size_t>(std::clamp(std::floor(seconds * fps), 0.0, static_cast<double>(last)));
         return PlySourceTransport{
             .uuid = uuid,
             .requested_frame = current,
-            .frame_count = last + 1,
+            .frame_count = *count,
             .fps = fps,
             .playing = active && preview->clock.isPlaying(),
             .loop = preview ? preview->clock.loopMode() : LoopMode::ONCE,
@@ -2036,6 +2049,8 @@ namespace lfs::vis::gui {
         const auto before = plySourceTransport(uuid);
         if (!before || (command.fps && (!std::isfinite(*command.fps) || *command.fps < MIN_SEQUENCE_FPS || *command.fps > MAX_SEQUENCE_FPS)))
             return std::nullopt;
+        if (!command.frame && !command.fps && !command.loop && !command.reverse && !command.toggle)
+            return before;
         auto& scene = viewer_->getSceneManager()->getScene();
         const auto* node = scene.getNodeByUuid(uuid);
         const auto* sequence = controller_.plySequence();
@@ -2046,14 +2061,16 @@ namespace lfs::vis::gui {
         size_t count = before->frame_count;
         if (numbered) {
             duration = static_cast<double>(count) / fps;
+            if (!SequencerController::supportsSourcePlaybackDuration(duration))
+                return std::nullopt;
             position = controller_.playhead();
         } else {
             const auto& range = *node->model->temporal_time_range;
             duration = range.last_seconds - range.first_seconds;
-            const auto intervals = std::ceil(duration * fps);
-            if (intervals > std::numeric_limits<int>::max() - 1.0)
+            const auto frame_count = temporalPreviewFrameCount(duration, fps);
+            if (!frame_count)
                 return std::nullopt;
-            count = static_cast<size_t>(intervals) + 1;
+            count = *frame_count;
             const auto saved = temporal_positions_.find(uuid);
             position = saved != temporal_positions_.end() ? saved->second - range.first_seconds : 0.0;
         }
@@ -2063,16 +2080,15 @@ namespace lfs::vis::gui {
         auto [entry, inserted] = source_previews_.try_emplace(uuid);
         auto& preview = entry->second;
         auto& clock = preview.clock;
-        if (inserted) {
-            clock.setTemporalCaptureActive(true);
+        if (inserted)
             clock.setLoopMode(before->loop);
-        }
-        if (numbered && command.fps) {
+        const bool numbered_fps_changed = numbered && fps != before->fps;
+        if (numbered_fps_changed) {
             controller_.setPlySequenceFps(fps);
             ui_state_.sequence_fps = controller_.plySequenceFps();
             last_timeline_playhead_ = controller_.playhead();
         }
-        clock.setClipDuration(static_cast<float>(duration));
+        clock.setSourcePlaybackDuration(duration);
         if (!preview.owns_playhead) {
             clock.seek(static_cast<float>(position));
             clock.setPlaybackReverse(preview.reverse);
@@ -2089,10 +2105,13 @@ namespace lfs::vis::gui {
         }
         if (command.frame) {
             clock.pause();
-            const auto time = static_cast<float>(*command.frame) / fps;
-            // Land inside the requested frame interval even if division rounds below its start.
-            clock.seek(std::nextafter(time, std::numeric_limits<float>::infinity()));
             clock.setPlaybackReverse(preview.reverse);
+        }
+        if (command.frame || numbered_fps_changed) {
+            const auto frame = command.frame.value_or(before->requested_frame);
+            const auto time = static_cast<float>(frame) / fps;
+            // Land inside the requested frame interval even if division rounds below its start.
+            clock.seek(frame == 0 ? 0.0f : std::nextafter(time, std::numeric_limits<float>::infinity()));
         }
         if (command.toggle) {
             if (clock.isPlaying()) {
@@ -2107,7 +2126,8 @@ namespace lfs::vis::gui {
                 clock.setPlaybackReverse(reverse);
             }
         }
-        ++source_transport_revision_;
+        if (before->playing != clock.isPlaying())
+            ++source_transport_revision_;
         if (numbered)
             applyPlySequenceFrame();
         applyTemporalCaptureFrame();
@@ -2127,10 +2147,10 @@ namespace lfs::vis::gui {
             if (!preview.clock.isPlaying())
                 continue;
             const auto* node = scene.getNodeByUuid(uuid);
-            if (node && scene.isNodeEffectivelyVisible(node->id))
-                preview.clock.update(delta);
-            else
+            if (!node || !scene.isNodeEffectivelyVisible(node->id))
                 preview.clock.pause();
+            else if (delta > 0.0f)
+                preview.clock.update(delta);
             if (preview.clock.isPlaying())
                 object_tick_ = now;
             else

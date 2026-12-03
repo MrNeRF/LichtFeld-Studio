@@ -52,6 +52,7 @@ namespace lfs::vis {
     class SequencerFrameIntegrityTest;
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
     class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
+    class SequencerFrameDemandTest_NumberedPlyDropsUseTheSharedSequenceImporter_Test;
     class SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
     class SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
@@ -121,6 +122,7 @@ namespace lfs::vis {
             friend class lfs::vis::SequencerFrameIntegrityTest;
             friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
             friend class lfs::vis::SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
+            friend class lfs::vis::SequencerFrameDemandTest_NumberedPlyDropsUseTheSharedSequenceImporter_Test;
             friend class lfs::vis::SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
             friend class lfs::vis::SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;

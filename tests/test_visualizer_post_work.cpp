@@ -2469,6 +2469,7 @@ namespace lfs::vis {
         const auto initial = sequencer.plySourceTransport(first);
         ASSERT_TRUE(initial);
         ASSERT_GT(initial->frame_count, 1u);
+        const auto initial_revision = sequencer.sourceTransportRevision();
 
         const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
         ASSERT_TRUE(last);
@@ -2485,6 +2486,7 @@ namespace lfs::vis {
         EXPECT_EQ(resampled->requested_frame, 36u);
         EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.fps = std::numeric_limits<float>::quiet_NaN()}));
         EXPECT_EQ(sequencer.plySourceTransport(first), resampled);
+        EXPECT_EQ(sequencer.sourceTransportRevision(), initial_revision);
 
         const auto playing = sequencer.applyPlySourceTransport(second, {.loop = LoopMode::LOOP, .toggle = true});
         ASSERT_TRUE(playing);
@@ -2537,6 +2539,24 @@ namespace lfs::vis {
         scene.removeNodeById(scene.getNodeByUuid(second)->id);
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_FALSE(sequencer.source_previews_.contains(second));
+    }
+
+    TEST_F(SequencerFrameDemandTest, SourceClockUsesExactDurationAndRejectsUnsupportedBounds) {
+        SequencerController clock;
+        const auto timeline_duration = clock.clipDuration();
+        ASSERT_TRUE(clock.setSourcePlaybackDuration(0.01));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        EXPECT_FLOAT_EQ(clock.timeline().clipDuration(), timeline_duration);
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(0.0));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(std::numeric_limits<double>::infinity()));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(sequencer::MAX_SEQUENCER_TIME_SECONDS + 1.0));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        clock.play();
+        clock.update(0.006f);
+        EXPECT_TRUE(clock.isPlaying());
+        clock.update(0.006f);
+        EXPECT_FALSE(clock.isPlaying());
+        EXPECT_FLOAT_EQ(clock.playhead(), 0.01f);
     }
 
     TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
@@ -2633,13 +2653,42 @@ namespace lfs::vis {
                 EXPECT_EQ(clip->frames[1].path, second);
             if (index == 0) {
                 auto& transport = gui->sequencerUI();
-                const auto preview = transport.applyPlySourceTransport(clip->node_uuid, {.frame = clip->frames.size() - 1, .reverse = true, .toggle = true});
+                const auto uuid = clip->node_uuid;
+                const auto preview = transport.applyPlySourceTransport(uuid, {.frame = 0, .reverse = true, .toggle = true});
                 ASSERT_TRUE(preview && preview->playing && preview->reverse);
                 EXPECT_EQ(preview->requested_frame, clip->frames.size() - 1);
                 EXPECT_FALSE(gui->sequencer().isPlaying());
                 EXPECT_FALSE(gui->sequencer().playbackReverse());
+                transport.object_tick_.reset();
+                transport.tickPlaybackBeforeSceneRender();
+                ASSERT_TRUE(transport.plySourceTransport(uuid)->playing);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, clip->frames.size() - 1);
                 (void)transport.scrubToTime(0.0f, false);
-                EXPECT_EQ(transport.plySourceTransport(clip->node_uuid)->requested_frame, 0u);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 0u);
+
+                gui->sequencer().seek(1.0f / clip->fps);
+                const auto edited = transport.applyPlySourceTransport(uuid, {.fps = 6.0f});
+                ASSERT_TRUE(edited && edited->numbered_sequence);
+                EXPECT_EQ(edited->requested_frame, 1u);
+
+                const auto playing = transport.applyPlySourceTransport(uuid, {.reverse = false, .toggle = true});
+                ASSERT_TRUE(playing && playing->playing);
+                const auto retimed = transport.applyPlySourceTransport(uuid, {.fps = 12.0f});
+                ASSERT_TRUE(retimed && retimed->playing);
+                EXPECT_EQ(retimed->requested_frame, 1u);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.last_ply_sequence_frame_ == 1u;
+                }));
+                transport.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(125);
+                transport.tickPlaybackBeforeSceneRender();
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 2u);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.last_ply_sequence_frame_ == 2u;
+                }));
             }
         }
     }

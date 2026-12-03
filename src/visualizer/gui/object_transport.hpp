@@ -16,6 +16,7 @@ namespace lfs::vis {
         bool playing = false;
         LoopMode loop = LoopMode::ONCE;
         bool reverse = false;
+        bool numbered_sequence = false;
         bool operator==(const PlySourceTransport&) const = default;
     };
 
