@@ -14,7 +14,7 @@ namespace lfs::core::param {
     struct OptimizationParameters;
     struct TemporalCalibrationProperty {
         std::string_view id;
-        bool OptimizationParameters::* field;
+        bool OptimizationParameters::*field;
     };
     LFS_CORE_API std::span<const TemporalCalibrationProperty> temporal_calibration_properties();
 
