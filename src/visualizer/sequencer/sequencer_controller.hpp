@@ -123,6 +123,8 @@ namespace lfs::vis {
         void pause();
         void stop();
         void togglePlayPause();
+        [[nodiscard]] bool playbackReverse() const { return reverse_direction_; }
+        void setPlaybackReverse(bool reverse) { reverse_direction_ = reverse; }
 
         void seek(float time);
         void seekToFirstKeyframe();

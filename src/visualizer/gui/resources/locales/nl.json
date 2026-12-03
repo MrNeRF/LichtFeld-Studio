@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "Populariteitsgegevens niet beschikbaar."
   },
   "sequencer": {
+    "source_sampling_fps": "Bemonsteringsfrequentie van het voorbeeld (FPS)",
+    "source_frame_number": "Ga naar frame (vanaf 1)",
+    "source_first": "Eerste frame",
+    "source_previous": "Vorig frame",
+    "source_reverse": "Afspeelrichting omkeren",
+    "source_next": "Volgend frame",
+    "source_last": "Laatste frame",
+    "source_once": "Herhalen: eenmaal",
+    "source_loop": "Herhalen: lus",
+    "source_pingpong": "Herhalen: heen en terug",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Verspreiden",
     "reveal_effect_unroll": "Uitrollen",

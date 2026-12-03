@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "无法获取人气数据。"
   },
   "sequencer": {
+    "source_sampling_fps": "预览采样率（FPS）",
+    "source_frame_number": "跳转到帧（从 1 开始）",
+    "source_first": "第一帧",
+    "source_previous": "上一帧",
+    "source_reverse": "切换播放方向",
+    "source_next": "下一帧",
+    "source_last": "最后一帧",
+    "source_once": "重复模式：单次",
+    "source_loop": "重复模式：循环",
+    "source_pingpong": "重复模式：往返",
     "reveal_effect_magic": "魔法",
     "reveal_effect_spread": "扩散",
     "reveal_effect_unroll": "展开",

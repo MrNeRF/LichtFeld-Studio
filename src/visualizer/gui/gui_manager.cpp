@@ -8334,6 +8334,7 @@ namespace lfs::vis::gui {
             }
         }
         rml_viewport_overlay_.setSplitDividerOverlay(split_divider_state);
+        rml_viewport_overlay_.setSourceTransport(sequencer_ui_, sequencer_ui_.selectedPlySourceTransport());
         RmlViewportOverlay::LodStatsOverlayState lod_stats_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             lod_stats_state = makeLodStatsOverlayState(rendering->getLodStats());

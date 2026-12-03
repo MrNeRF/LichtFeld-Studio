@@ -6,6 +6,7 @@
 
 #include "core/export.hpp"
 
+#include "gui/object_transport.hpp"
 #include "gui/rmlui/rml_tooltip.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "gui/vram_hud_overlay.hpp"
@@ -34,6 +35,7 @@ namespace lfs::vis {
 } // namespace lfs::vis
 namespace lfs::vis::gui {
 
+    class SequencerUIManager;
     struct PanelInputState;
 
     class LFS_VIS_API RmlViewportOverlay {
@@ -101,6 +103,7 @@ namespace lfs::vis::gui {
         void setViewportBounds(glm::vec2 pos, glm::vec2 size, glm::vec2 screen_origin);
         void setViewportContentOffset(float x);
         // Python may request the next sync from inside a sync; that request survives it.
+        void setSourceTransport(SequencerUIManager& manager, std::optional<PlySourceTransport> state);
         void requestDocumentSync() { document_sync_requested_ = true; }
         void setToolbarPanels(float primary_x, float primary_width, float inset,
                               bool show_secondary = false,
@@ -133,6 +136,15 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool blocksPointer(double screen_x, double screen_y) const;
 
     private:
+        struct SourceTransportListener final : Rml::EventListener {
+            RmlViewportOverlay* owner = nullptr;
+            void ProcessEvent(Rml::Event& event) override;
+        } source_transport_listener_;
+        SequencerUIManager* source_transport_manager_ = nullptr;
+        std::optional<PlySourceTransport> source_transport_;
+        bool syncing_source_transport_ = false;
+        void updateSourceTransport();
+
         void syncGamepadIndicator();
         friend class ViewportDepthLayoutTestAccess;
         friend class VramHudHeaderClickTest;

@@ -177,6 +177,7 @@ namespace lfs::vis::gui {
             Rml::Element* content = nullptr;
             Rml::Element* selection_checkbox = nullptr;
             Rml::Element* vis_icon = nullptr;
+            Rml::Element* transport_icon = nullptr;
             Rml::Element* delete_icon = nullptr;
             Rml::Element* training_toggle_icon = nullptr;
             Rml::Element* training_mixed_mark = nullptr;
@@ -342,6 +343,8 @@ namespace lfs::vis::gui {
         uint64_t last_scene_generation_ = 0;
         uint64_t state_revision_ = 1;
         uint64_t last_bound_revision_ = 0;
+        uint64_t transport_revision_ = 0;
+        bool sequence_playing_ = false;
         uint32_t last_selection_generation_ = std::numeric_limits<uint32_t>::max();
         size_t last_training_model_gaussian_count_ = std::numeric_limits<size_t>::max();
         const void* last_loss_color_trainer_ = nullptr;

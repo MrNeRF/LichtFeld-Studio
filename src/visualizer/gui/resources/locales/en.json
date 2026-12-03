@@ -2856,6 +2856,16 @@
     "popularity_unavailable": "Popularity data unavailable."
   },
   "sequencer": {
+    "source_sampling_fps": "Preview sampling rate (FPS)",
+    "source_frame_number": "Go to frame (1-based)",
+    "source_first": "First frame",
+    "source_previous": "Previous frame",
+    "source_reverse": "Reverse playback direction",
+    "source_next": "Next frame",
+    "source_last": "Last frame",
+    "source_once": "Repeat mode: once",
+    "source_loop": "Repeat mode: loop",
+    "source_pingpong": "Repeat mode: ping-pong",
     "reveal_effect_magic": "Magic",
     "reveal_effect_spread": "Spread",
     "reveal_effect_unroll": "Unroll",

@@ -2453,6 +2453,37 @@ namespace lfs::vis {
 
     using SequencerPanelClockTest = SequencerFrameDemandTest;
 
+    TEST_F(SequencerFrameDemandTest, ObjectTransportKeepsTemporalSourcesIndependent) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        const auto add_source = [&](const char* name, const double start) {
+            auto model = lfs::test::licht::make_splat(1);
+            model->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+            model->temporal_time_range = core::TemporalSplatTimeRange{start, start + 1.01};
+            return scene.getNodeById(scene.addSplat(name, std::move(model)))->uuid;
+        };
+        const auto first = add_source("First", 2.0);
+        const auto second = add_source("Second", 10.0);
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto initial = sequencer.plySourceTransport(first);
+        ASSERT_TRUE(initial);
+        ASSERT_GT(initial->frame_count, 1u);
+
+        const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
+        ASSERT_TRUE(last);
+        EXPECT_EQ(last->requested_frame, last->frame_count - 1);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.frame = last->frame_count}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), last);
+
+        const auto playing = sequencer.applyPlySourceTransport(second, {.loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(playing);
+        EXPECT_TRUE(playing->playing);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_FALSE(sequencer.controller().isPlaying());
+    }
+
     TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
         VisualizerImpl viewer(projectOptions());
         auto& manager = *viewer.getSceneManager();

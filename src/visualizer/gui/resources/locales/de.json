@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "Beliebtheitsdaten nicht verfügbar."
   },
   "sequencer": {
+    "source_sampling_fps": "Abtastrate der Vorschau (FPS)",
+    "source_frame_number": "Zu Frame springen (ab 1)",
+    "source_first": "Erstes Bild",
+    "source_previous": "Vorheriges Bild",
+    "source_reverse": "Wiedergaberichtung umkehren",
+    "source_next": "Nächstes Bild",
+    "source_last": "Letztes Bild",
+    "source_once": "Wiederholung: einmal",
+    "source_loop": "Wiederholung: Schleife",
+    "source_pingpong": "Wiederholung: hin und zurück",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Ausbreitung",
     "reveal_effect_unroll": "Abrollen",

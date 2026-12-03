@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "人気データを利用できません。"
   },
   "sequencer": {
+    "source_sampling_fps": "プレビューのサンプリングレート (FPS)",
+    "source_frame_number": "フレームに移動 (1 から)",
+    "source_first": "最初のフレーム",
+    "source_previous": "前のフレーム",
+    "source_reverse": "再生方向を切り替え",
+    "source_next": "次のフレーム",
+    "source_last": "最後のフレーム",
+    "source_once": "繰り返し：一度だけ",
+    "source_loop": "繰り返し：ループ",
+    "source_pingpong": "繰り返し：往復",
     "reveal_effect_magic": "魔法",
     "reveal_effect_spread": "拡散",
     "reveal_effect_unroll": "展開",

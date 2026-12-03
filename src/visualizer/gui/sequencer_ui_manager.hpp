@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+
 #include "core/scene.hpp"
 #include "core/uuid.hpp"
+#include "gui/object_transport.hpp"
 #include <unordered_map>
 
 #include "gui/film_strip_renderer.hpp"
@@ -103,6 +105,10 @@ namespace lfs::vis {
             [[nodiscard]] float preferredFloatingHeight() const;
             // Serialized status of the active PLY sequence (empty when inactive).
             // Used by MCP tooling to verify playback/scrub behaviour.
+            [[nodiscard]] std::optional<PlySourceTransport> selectedPlySourceTransport() const;
+            [[nodiscard]] std::optional<PlySourceTransport> plySourceTransport(const core::Uuid& uuid) const;
+            [[nodiscard]] std::optional<PlySourceTransport> applyPlySourceTransport(const core::Uuid& uuid, const PlySourceTransportCommand& command);
+            [[nodiscard]] uint64_t sourceTransportRevision() const { return source_transport_revision_; }
             [[nodiscard]] std::string plyPlayerStatusJson() const;
             [[nodiscard]] float timelineZoom() const;
             [[nodiscard]] float timelinePan() const;
@@ -215,6 +221,15 @@ namespace lfs::vis {
             std::optional<std::pair<double, double>> temporal_playback_range_;
             std::optional<core::Uuid> temporal_target_;
             std::unordered_map<core::Uuid, double> temporal_positions_;
+            struct TemporalPreview {
+                SequencerController clock;
+                float fps = DEFAULT_SEQUENCE_FPS;
+            };
+            std::unordered_map<core::Uuid, TemporalPreview> temporal_previews_;
+            std::optional<std::chrono::steady_clock::time_point> object_tick_;
+            uint64_t source_transport_revision_ = 0;
+            void tickObjectPlayback();
+            [[nodiscard]] bool objectTransportLocked() const;
             bool has_visible_temporal_splats_ = false;
             std::vector<double> temporal_frame_seconds_;
             core::NodeId temporal_fallback_camera_group_ = core::NULL_NODE;

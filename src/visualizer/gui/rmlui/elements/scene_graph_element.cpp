@@ -583,6 +583,16 @@ namespace lfs::vis::gui {
     void SceneGraphElement::OnResize() { dom_dirty_ = true; }
 
     void SceneGraphElement::OnUpdate() {
+        if (const auto* gui = services().guiOrNull()) {
+            const auto& transport = gui->sequencerUI();
+            const auto revision = transport.sourceTransportRevision();
+            const bool playing = transport.controller().isPlaying();
+            if (transport_revision_ != revision || sequence_playing_ != playing) {
+                transport_revision_ = revision;
+                sequence_playing_ = playing;
+                markStateDirty();
+            }
+        }
         external_context_ = nullptr;
         if (auto* window = services().windowOrNull()) {
             external_context_ = &window->nativeFileDragContext();
@@ -1048,6 +1058,11 @@ namespace lfs::vis::gui {
             auto mixed_mark = doc->CreateElement("span");
             mixed_mark->SetClass("training-mixed-mark", true);
             slot.training_mixed_mark = training_slot_el->AppendChild(std::move(mixed_mark));
+
+            auto transport_icon = doc->CreateElement("img");
+            transport_icon->SetClass("row-icon", true);
+            transport_icon->SetAttribute("data-action", "toggle-source-playback");
+            slot.transport_icon = actions_el->AppendChild(std::move(transport_icon));
 
             auto visibility_slot = doc->CreateElement("span");
             visibility_slot->SetClass("row-action-slot", true);
@@ -1760,6 +1775,19 @@ namespace lfs::vis::gui {
                        std::ranges::find(drag_node_ids_, row.id) != drag_node_ids_.end());
         setCachedClass(slot.root, "just-moved", just_moved_ids_.contains(row.id));
 
+        std::optional<PlySourceTransport> transport;
+        const auto* gui = services().guiOrNull();
+        if (gui && (snapshot.type == core::NodeType::PLY_SEQUENCE || snapshot.type == core::NodeType::SPLAT)) {
+            const auto* manager = services().sceneOrNull();
+            if (const auto* node = manager ? manager->getScene().getNodeById(row.id) : nullptr)
+                transport = gui->sequencerUI().plySourceTransport(node->uuid);
+        }
+        setCachedProperty(slot.transport_icon, "display", transport ? "inline" : "none");
+        if (transport) {
+            setCachedAttribute(slot.transport_icon, "data-node-id", row.node_id_text);
+            setCachedAttribute(slot.transport_icon, "src", transport->playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+            setCachedAttribute(slot.transport_icon, "data-tooltip", transport->playing ? "tooltip.seq_pause" : "tooltip.seq_play");
+        }
         setCachedAttribute(slot.vis_icon, "data-node-id", row.node_id_text);
         setCachedProperty(slot.vis_icon, "display", snapshot.temporal_observation ? "none" : "inline");
         setCachedAttribute(slot.vis_icon, "sprite", row.visible ? "icon-visible" : "icon-hidden");
@@ -2118,7 +2146,10 @@ namespace lfs::vis::gui {
         if (!node)
             return;
 
-        if (action == "toggle-select") {
+        if (action == "toggle-source-playback") {
+            if (auto* gui = services().guiOrNull())
+                (void)gui->sequencerUI().applyPlySourceTransport(node->uuid, {.toggle = true});
+        } else if (action == "toggle-select") {
             toggleCheckboxSelection(node_id);
         } else if (action == "toggle-vis") {
             if (const auto snapshot_it = node_snapshots_.find(node_id);
