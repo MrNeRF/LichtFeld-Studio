@@ -9,7 +9,7 @@
 namespace lfs::core::param {
     struct StepCountField {
         const char* name;
-        size_t OptimizationParameters::* member;
+        size_t OptimizationParameters::*member;
         size_t minimum;
     };
     inline constexpr StepCountField step_counts[] = {
@@ -26,7 +26,7 @@ namespace lfs::core::param {
 
     struct StepListField {
         const char* name;
-        std::vector<size_t> OptimizationParameters::* member;
+        std::vector<size_t> OptimizationParameters::*member;
     };
     inline constexpr StepListField step_lists[] = {
         {"eval_steps", &OptimizationParameters::eval_steps},
