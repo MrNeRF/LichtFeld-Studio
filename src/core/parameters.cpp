@@ -42,6 +42,12 @@ namespace lfs::core {
             using prop::PropertyRegistry;
             using prop::PropType;
 
+            std::string validate_strategy_backend(const OptimizationParameters& optimization) {
+                if (optimization.gut && canonical_strategy_name(optimization.strategy) == kStrategyIGSPlus)
+                    return "GUT and igs+ strategy cannot be used together";
+                return {};
+            }
+
             [[nodiscard]] float mrnf_shs_lr_for_capacity(const int max_cap) {
                 constexpr double kReferenceCapacity = 1'000'000.0;
                 const double cap = std::max(static_cast<double>(max_cap), kReferenceCapacity);
@@ -1158,8 +1164,8 @@ namespace lfs::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (gut && canonical_strategy_name(strategy) == kStrategyIGSPlus)
-                return "GUT and igs+ strategy cannot be used together";
+            if (auto error = validate_strategy_backend(*this); !error.empty())
+                return error;
             if (gut && pose_opt)
                 return "pose_opt needs the standard rasterizer and cannot be combined with GUT "
                        "(train distorted cameras with --undistort instead)";
@@ -1209,8 +1215,10 @@ namespace lfs::core {
 
         std::string TrainingParameters::validate_temporal_options() const {
             const auto strategy = canonical_strategy_name(optimization.strategy);
-            if ((strategy != kStrategyMRNF && strategy != kStrategyMCMC && strategy != kStrategyIGSPlus) || optimization.gut)
-                return "Temporal training requires FastGS with MRNF, MCMC or IGS+";
+            if (strategy != kStrategyMRNF && strategy != kStrategyMCMC && strategy != kStrategyIGSPlus)
+                return "Temporal training requires MRNF, MCMC or IGS+";
+            if (auto error = validate_strategy_backend(optimization); !error.empty())
+                return error;
             if (dataset_project || init_path || cropbox || optimization.random || !add_splat_paths.empty())
                 return "Temporal training requires observed seed points from the capture manifest without custom initialization or cropbox";
             if (optimization.enable_eval || optimization.enable_sparsity ||

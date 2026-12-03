@@ -117,7 +117,8 @@ namespace lfs::training {
         bool mip_filter,
         GsplatRenderMode render_mode,
         bool use_gut,
-        const core::Tensor& bg_image) {
+        const core::Tensor& bg_image,
+        const GsplatTemporalSample* temporal) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -193,6 +194,15 @@ namespace lfs::training {
             const cudaStream_t fwd_stream = core::getCurrentCUDAStream()
                                                 ? core::getCurrentCUDAStream()
                                                 : means.stream();
+
+            TemporalRasterTensors canonical;
+            if (temporal) {
+                canonical = {means, quats, opacities};
+                auto pose = temporal_forward_pose(means, quats, opacities, *temporal, fwd_stream);
+                means = std::move(pose.means);
+                quats = std::move(pose.rotations);
+                opacities = std::move(pose.logits);
+            }
 
             const std::array<float, 9> K_host = {
                 k00, 0.0f, k02,
@@ -633,6 +643,10 @@ namespace lfs::training {
 
             // Save input tensors for backward (these are references, not copies)
             ctx.means = means;
+            if (temporal) {
+                ctx.temporal = *temporal;
+                ctx.canonical = std::move(canonical);
+            }
             ctx.quats = quats;
             ctx.scales = scales;
             ctx.opacities = opacities;
@@ -713,7 +727,8 @@ namespace lfs::training {
         core::Tensor edge_score_out,
         const core::Tensor& grad_depth,
         const core::Tensor& grad_normal,
-        float flatten_weight) {
+        float flatten_weight,
+        TemporalRasterTensors* temporal_gradient_scratch) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -776,12 +791,18 @@ namespace lfs::training {
             size_t v_render_colors_size = have_color_grad ? 0 : align(H * W * channels * sizeof(float));
             size_t v_render_alphas_size = have_alpha_grad ? 0 : align(H * W * sizeof(float));
             // Gaussian gradients add straight into the optimizer's gradients.
-            // Means are staged only when the densification norm needs this
-            // frame's gradient alone.
-            const bool stage_means = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
-            size_t v_means_size = stage_means ? align(N * 3 * sizeof(float)) : 0;
+            // Stage posed gradients for the temporal chain rule, or means alone for densification.
+            const bool stage_densification = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
+            const bool stage_temporal = ctx.temporal.has_value() && N != 0;
+            const bool stage_means = stage_temporal || stage_densification;
+            const size_t v_means_size = stage_means ? align(N * 3 * sizeof(float)) : 0;
+            const size_t v_quats_size = stage_temporal ? align(N * 4 * sizeof(float)) : 0;
+            const size_t v_opacities_size = stage_temporal ? align(N * sizeof(float)) : 0;
+            if (stage_temporal && !ctx.temporal->gradient.is_valid())
+                throw std::invalid_argument("Temporal backward requires a motion gradient buffer");
 
-            size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size;
+            size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size +
+                                    v_quats_size + v_opacities_size;
 
             char* bwd_blob = total_bwd_size > 0 ? arena_allocator(total_bwd_size) : nullptr;
             if (total_bwd_size > 0 && bwd_blob == nullptr) {
@@ -818,9 +839,9 @@ namespace lfs::training {
                 grad->set_stream(stream);
             }
             float* const v_means_ptr = stage_means ? reinterpret_cast<float*>(bwd_ptr) : means_grad.ptr<float>();
-            float* const v_quats_ptr = rotation_grad.ptr<float>();
+            float* const v_quats_ptr = stage_temporal ? reinterpret_cast<float*>(bwd_ptr + v_means_size) : rotation_grad.ptr<float>();
             float* const v_scales_ptr = scaling_grad.ptr<float>();
-            float* const v_opacities_ptr = opacity_grad.ptr<float>(); // [N, 1] is [N] in memory
+            float* const v_opacities_ptr = stage_temporal ? reinterpret_cast<float*>(bwd_ptr + v_means_size + v_quats_size) : opacity_grad.ptr<float>();
 
             if (total_bwd_size > 0) {
                 LFS_CUDA_CHECK_MSG(
@@ -964,10 +985,37 @@ namespace lfs::training {
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
-            optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
+            if (!stage_temporal)
+                optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
-            if (stage_means) {
+            if (stage_temporal) {
+                if (temporal_gradient_scratch) {
+                    auto& scratch = *temporal_gradient_scratch;
+                    if (!scratch.means.is_valid() ||
+                        scratch.means.shape() != ctx.means.shape() ||
+                        scratch.rotations.shape() != ctx.quats.shape() ||
+                        scratch.logits.shape() != ctx.opacities.shape()) {
+                        const core::CUDAStreamGuard guard(stream);
+                        scratch = {core::Tensor::zeros_like(ctx.means),
+                                   core::Tensor::zeros_like(ctx.quats),
+                                   core::Tensor::zeros_like(ctx.opacities)};
+                    }
+                    for (auto* tensor : {&scratch.means, &scratch.rotations, &scratch.logits})
+                        tensor->sync_to_stream(stream);
+                    kernels::launch_grad_accumulate(scratch.means.ptr<float>(), v_means_ptr, N * 3, stream);
+                    kernels::launch_grad_accumulate(scratch.rotations.ptr<float>(), v_quats_ptr, N * 4, stream);
+                    kernels::launch_grad_accumulate(scratch.logits.ptr<float>(), v_opacities_ptr, N, stream);
+                    for (auto* tensor : {&scratch.means, &scratch.rotations, &scratch.logits})
+                        tensor->set_stream(stream);
+                } else {
+                    accumulate_temporal_gradients(ctx.canonical, *ctx.temporal,
+                                                  {v_means_ptr, v_quats_ptr, v_opacities_ptr},
+                                                  means_grad, rotation_grad, opacity_grad, stream);
+                }
+            } else if (stage_means) {
                 kernels::launch_grad_accumulate(means_grad.ptr<float>(), v_means_ptr, N * 3, stream);
+            }
+            if (stage_densification) {
                 gaussian_model._densification_info.set_stream(stream);
                 kernels::launch_grad_norm_accumulate(
                     densification_rows.weight,

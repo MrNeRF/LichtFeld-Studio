@@ -1056,20 +1056,10 @@ namespace lfs::training {
             auto& means_grad = optimizer.get_grad(ParamType::Means);
             auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
             auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);
-            auto& motion_grad = ctx.temporal->gradient;
-            for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
-                tensor->sync_to_stream(backward_stream);
-            ctx.temporal->motion.sync_to_stream(backward_stream);
-            backward_temporal_rows({ctx.canonical.means.ptr<float>(), ctx.canonical.rotations.ptr<float>(),
-                                    ctx.canonical.logits.ptr<float>()},
-                                   reinterpret_cast<const TemporalMotion*>(ctx.temporal->motion.ptr<std::int32_t>()),
-                                   n_primitives, ctx.temporal->seconds,
-                                   {deformed_grad.means.ptr<float>(), deformed_grad.rotations.ptr<float>(),
-                                    deformed_grad.logits.ptr<float>()},
-                                   {means_grad.ptr<float>(), rotation_grad.ptr<float>(), opacity_grad.ptr<float>()},
-                                   reinterpret_cast<TemporalMotion*>(motion_grad.ptr<std::int32_t>()), backward_stream);
-            for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
-                tensor->set_stream(backward_stream);
+            accumulate_temporal_gradients(ctx.canonical, *ctx.temporal,
+                                          {deformed_grad.means.ptr<float>(), deformed_grad.rotations.ptr<float>(),
+                                           deformed_grad.logits.ptr<float>()},
+                                          means_grad, rotation_grad, opacity_grad, backward_stream);
         }
         if (fused_adam.enabled && !deferred) {
             optimizer.commit_fastgs_fused_adam(iteration);

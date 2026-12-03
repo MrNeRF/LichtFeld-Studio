@@ -60,11 +60,11 @@ namespace {
         GlobalArenaManager::instance().get_arena().end_frame(ctx.frame_id, ctx.stream);
     }
 
-    Camera make_camera(int w, int h) {
+    Camera make_camera(int w, int h, float offset_x = 0.f) {
         // Qualify CameraModelType: gsplat Common.h also defines a global enum
         // of the same name (Cameras.cuh compat), which shadows lfs::core's.
         std::vector<float> R_data = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        std::vector<float> T_data = {0, 0, 3};
+        std::vector<float> T_data = {offset_x, 0, 3};
         auto R = Tensor::from_blob(R_data.data(), {3, 3}, Device::CPU, DataType::Float32).to(Device::CUDA);
         auto T = Tensor::from_blob(T_data.data(), {3}, Device::CPU, DataType::Float32).to(Device::CUDA);
         return Camera(
@@ -1806,6 +1806,140 @@ TEST(FastGSInference, PreservesTrainingStateAndScaleRefinement) {
     ASSERT_TRUE(training.has_value());
     training->second.release_forward_context();
     EXPECT_GT(model->_max_screen_share.max().item<float>(), 0.01f);
+}
+
+TEST_F(GsplatRasterizerTest, TemporalDurationGradientMatchesRenderedLoss) {
+    constexpr int n = 1;
+    auto camera = make_camera(96, 64);
+    auto model = make_single_splat({0.f, 0.f, 0.f}, {-4.f, -4.f, -4.f}, {1.f, 0.f, 0.f, 0.f});
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    AdamConfig config;
+    config.initial_capacity = n;
+    AdamOptimizer optimizer(model, config);
+    optimizer.allocate_gradients(n);
+    const auto evaluate = [&](double log_duration, double* derivative) {
+        std::vector<TemporalMotion> rows(n);
+        for (auto& row : rows)
+            row.log_duration = log_duration;
+        TemporalMotionState state(rows);
+        auto sample = state.sample(0.8);
+        auto result = gsplat_rasterize_forward(camera, model, bg, 0, 0, 0, 0, 1.f, false,
+                                               GsplatRenderMode::RGB, true, {}, &sample);
+        EXPECT_TRUE(result.has_value());
+        if (!result)
+            return 0.0;
+        const auto image = result->first.image.cpu().contiguous();
+        double loss = 0;
+        for (size_t i = 0; i < image.numel(); ++i)
+            loss += image.ptr<float>()[i];
+        if (derivative) {
+            gsplat_rasterize_backward(result->second, Tensor::ones_like(result->first.image), Tensor{},
+                                      model, optimizer);
+            const auto grad = sample.gradient.cpu();
+            const auto* motion = reinterpret_cast<const TemporalMotion*>(grad.ptr<std::int32_t>());
+            for (int i = 0; i < n; ++i)
+                *derivative += motion[i].log_duration;
+        } else {
+            release_ctx_arena(result->second);
+        }
+        return loss;
+    };
+    constexpr double epsilon = 0.002;
+    double analytic = 0;
+    evaluate(0, &analytic);
+    const double numeric = (evaluate(epsilon, nullptr) - evaluate(-epsilon, nullptr)) / (2 * epsilon);
+    EXPECT_GT(numeric, 0.01);
+    EXPECT_NEAR(analytic, numeric, 0.02 * std::abs(numeric));
+}
+
+TEST_F(GsplatRasterizerTest, TemporalMotionAndGeometryGradientsAccumulateAcrossViews) {
+    constexpr int w = 96, h = 64, n = 2;
+    auto first = make_camera(w, h);
+    auto second = make_camera(w, h, -.01f);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    // Sample the interior of each projection so the finite differences do not cross an alpha cutoff.
+    constexpr size_t left = 33 * w + 39, right = 36 * w + 61;
+    std::vector<float> weights(3 * w * h);
+    weights[left] = weights[right] = 0.5f;
+    const auto pixel_grad = Tensor::from_vector(weights, {3, h, w}, Device::CUDA);
+
+    // In order: first mean x, second raw quaternion z, first linear velocity x, second angular velocity z.
+    using Parameters = std::array<float, 4>;
+    const auto evaluate = [&](const Parameters& offset, Parameters* derivative) {
+        SplatData model(0, Tensor::from_vector({-.07f + offset[0], 0.f, 0.f, .07f, 0.f, 0.f}, {n, 3}, Device::CUDA),
+                        Tensor::full({n, 1, 3}, .5f, Device::CUDA), Tensor::zeros({n, 0, 3}, Device::CUDA),
+                        Tensor::from_vector({-3.5f, -4.2f, -4.f, -3.4f, -4.4f, -4.f}, {n, 3}, Device::CUDA),
+                        Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, .1f + offset[1]}, {n, 4}, Device::CUDA),
+                        Tensor::zeros({n}, Device::CUDA), 1.f);
+        std::array<TemporalMotion, n> rows{};
+        rows[0].base.linear.x = .012 + offset[2];
+        rows[1].anchor.x = .07;
+        rows[1].base.angular.z = .35 + offset[3];
+        TemporalMotionState state(rows);
+        auto sample = state.sample(.8);
+        TemporalRasterTensors shared_pose;
+        sample.batch_pose = &shared_pose;
+        AdamConfig config;
+        config.initial_capacity = n;
+        AdamOptimizer opt(model, config);
+        if (derivative) {
+            opt.allocate_gradients(n);
+            model._densification_info = Tensor::zeros({2, n}, Device::CUDA);
+        }
+        double loss = 0;
+        std::array<float, 3 * n> previous{};
+        std::array<double, n> norm_sum{};
+        for (auto* camera : {&first, &second}) {
+            auto result = gsplat_rasterize_forward(*camera, model, bg, 0, 0, 0, 0, 1.f, false,
+                                                   GsplatRenderMode::RGB, true, {}, &sample);
+            EXPECT_TRUE(result.has_value());
+            if (!result)
+                return 0.0;
+            const auto image = result->first.image.cpu().contiguous();
+            loss += .5 * (image.ptr<float>()[left] + image.ptr<float>()[right]);
+            if (!derivative) {
+                release_ctx_arena(result->second);
+                continue;
+            }
+            gsplat_rasterize_backward(result->second, pixel_grad, Tensor{}, model, opt);
+            const auto means = opt.get_grad(ParamType::Means).cpu();
+            const auto density = model._densification_info.cpu();
+            for (int row = 0; row < n; ++row) {
+                // The rigid pose preserves the norm of each view's mean gradient.
+                double squared = 0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const int i = row * 3 + axis;
+                    const float value = means.ptr<float>()[i];
+                    const float delta = value - previous[i];
+                    squared += delta * delta;
+                    previous[i] = value;
+                }
+                EXPECT_GT(squared, 1e-8);
+                norm_sum[row] += std::sqrt(squared);
+                EXPECT_NEAR(density.ptr<float>()[row], norm_sum[row], 1e-5 * norm_sum[row]);
+            }
+        }
+        if (derivative) {
+            const auto motion = sample.gradient.cpu();
+            const auto* grad = reinterpret_cast<const TemporalMotion*>(motion.ptr<std::int32_t>());
+            *derivative = {previous[0], opt.get_grad(ParamType::Rotation).cpu().ptr<float>()[7],
+                           static_cast<float>(grad[0].base.linear.x), static_cast<float>(grad[1].base.angular.z)};
+        }
+        return loss;
+    };
+    Parameters analytic{};
+    evaluate({}, &analytic);
+    constexpr Parameters epsilon{.0001f, .001f, .0001f, .001f};
+    for (size_t i = 0; i < analytic.size(); ++i) {
+        SCOPED_TRACE(i);
+        Parameters offset{};
+        offset[i] = epsilon[i];
+        const double plus = evaluate(offset, nullptr);
+        offset[i] = -epsilon[i];
+        const double numeric = (plus - evaluate(offset, nullptr)) / (2 * epsilon[i]);
+        EXPECT_GT(std::abs(numeric), .001);
+        EXPECT_NEAR(analytic[i], numeric, .02 * std::abs(numeric));
+    }
 }
 
 // Regression for issue #2189. Run with and without the existing pair-budget
