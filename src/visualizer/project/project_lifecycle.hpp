@@ -254,10 +254,12 @@ namespace lfs::vis::project {
         void cancelCleanup();
         [[nodiscard]] lfs::Result<void> clean(
             const std::filesystem::path& destination, const lfs::core::Uuid& expected_commit);
+        enum class NewProjectPurpose { NewDocument,
+                                       ReplaceLoad };
         [[nodiscard]] lfs::Result<void>
         newProject(
-            ProjectSwitchDisposition disposition =
-                ProjectSwitchDisposition::RequireClean);
+            ProjectSwitchDisposition disposition = ProjectSwitchDisposition::RequireClean,
+            NewProjectPurpose purpose = NewProjectPurpose::NewDocument);
         [[nodiscard]] lfs::Result<void>
         createProjectAt(
             const std::filesystem::path& path,

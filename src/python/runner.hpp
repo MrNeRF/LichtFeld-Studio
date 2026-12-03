@@ -253,6 +253,8 @@ namespace lfs::python {
      */
     LFS_PYTHON_RUNTIME_API std::vector<CapabilityInfo> list_capabilities();
 
+    LFS_PYTHON_RUNTIME_API void reset_slam_project();
+
     /**
      * @brief Open the Camera Tracking panel with a local capture loaded.
      * @param path Capture file or directory (.mp4, .insv, .osv, .mcap, or folder).

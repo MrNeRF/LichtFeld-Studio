@@ -8,6 +8,7 @@ import math
 import os
 from _lfs_path_io import Path
 import tempfile
+from weakref import ref
 from time import monotonic, monotonic_ns
 
 import lichtfeld as lf
@@ -25,6 +26,7 @@ def _tr(key, fallback):
 
 
 _instance = None
+_panel_ref = None
 _pending_video = ""
 _pending_auto_start = False
 _pending_output_path = ""
@@ -63,6 +65,14 @@ def start_tracking():
     if _instance is None:
         raise RuntimeError("Open the camera tracking panel first")
     _instance._start()
+
+
+def reset_project():
+    global _pending_video, _pending_auto_start, _pending_output_path
+    _pending_video, _pending_auto_start, _pending_output_path = "", False, ""
+    panel = _panel_ref() if _panel_ref else None
+    if panel is not None:
+        panel._reset_project()
 
 
 def stop_active_session():
@@ -242,8 +252,15 @@ def _world_point(point, transform):
 @panel_class("slam")
 class SlamPanel(Panel):
     def __init__(self):
-        global _instance, _pending_video, _pending_auto_start, _pending_output_path
+        global _instance, _panel_ref
         _instance = self
+        _panel_ref = ref(self)
+        self._handle = None
+        self._is_floating = False
+        self._initialize_capture()
+
+    def _initialize_capture(self):
+        global _pending_video, _pending_auto_start, _pending_output_path
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
         self._texture = None
@@ -252,7 +269,6 @@ class SlamPanel(Panel):
         self._playback_revision = -1
         self._playback_sources = ["", ""]
         self._preview_mode = False
-        self._handle = None
         self._video = _pending_video
         self._auto_start_pending = _pending_auto_start
         self._cli_output_path = _pending_output_path
@@ -321,7 +337,6 @@ class SlamPanel(Panel):
         self._export_dataset_dir = None
         self._settings_expanded = False
         self._visuals_expanded = False
-        self._is_floating = False
         self._state = {}
         self._published = {}
         self._revision = -1
@@ -518,6 +533,31 @@ class SlamPanel(Panel):
 
     def on_unmount(self, doc):
         global _instance
+        self._handle = None
+        self._release_capture()
+        self._publisher.publish(self._session)
+        for name in ("slam-preview", "slam-preview-right"):
+            preview = doc.get_element_by_id(name)
+            if preview:
+                preview.remove_property("decorator")
+        if _instance is self:
+            _instance = None
+        if any(self._viewport_overlay_flags):
+            self._viewport_overlay_flags = (False, False)
+            _sync_viewport_overlay()
+
+    def _reset_project(self):
+        export = self._export_future
+        self._release_capture()
+        self._initialize_capture()
+        # An export already writing files must finish before another can start.
+        # Its destination belongs to the old project and must not be loaded.
+        self._export_future = export
+        self._clear_preview_decorators = True
+        self._dirty()
+        _sync_viewport_overlay()
+
+    def _release_capture(self):
         self._request_session_stop()
         if self._stop_executor:
             self._stop_executor.shutdown(wait=False)
@@ -532,11 +572,6 @@ class SlamPanel(Panel):
             self._bounds_executor = None
         self._bounds_future = None
         self._playback.close()
-        self._publisher.publish(self._session)
-        for name in ("slam-preview", "slam-preview-right"):
-            preview = doc.get_element_by_id(name)
-            if preview:
-                preview.remove_property("decorator")
         if self._texture:
             self._texture.destroy()
             self._texture = None
@@ -546,16 +581,10 @@ class SlamPanel(Panel):
                 self._playback_textures[index] = None
         self._source = ""
         self._playback_sources = ["", ""]
-        self._handle = None
         self._metadata_pending = None
         if self._metadata_executor:
             self._metadata_executor.shutdown(wait=False, cancel_futures=True)
             self._metadata_executor = None
-        if _instance is self:
-            _instance = None
-        if any(self._viewport_overlay_flags):
-            self._viewport_overlay_flags = (False, False)
-            _sync_viewport_overlay()
 
     def on_update(self, doc):
         self._poll_export_3dgs()
@@ -1284,6 +1313,10 @@ class SlamPanel(Panel):
                     discard_changes=True,
                 )
         except Exception as error:
+            if dataset_dir is None:
+                lf.log.error(f"Camera Tracking export from the previous project failed: {error}")
+                self._dirty()
+                return
             self._error = str(error)
         self._dirty()
 

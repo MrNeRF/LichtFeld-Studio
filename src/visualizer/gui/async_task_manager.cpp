@@ -4339,6 +4339,13 @@ namespace lfs::vis::gui {
         return true;
     }
 
+    void AsyncTaskManager::runAfterPendingSceneReplacement(std::move_only_function<void()> action) {
+        collision_replacement_ = [replacement = std::move(collision_replacement_), action = std::move(action)]() mutable {
+            replacement();
+            action();
+        };
+    }
+
     void AsyncTaskManager::cancelCollision() {
         // Look the label up only for a live job: shutdown also runs from the
         // destructor, after the localization tables are gone.
