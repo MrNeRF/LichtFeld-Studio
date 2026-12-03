@@ -1562,37 +1562,19 @@ namespace lfs::vis::project {
             const auto clips_json =
                 prepared.chapters.sequencer.dom()
                     .get_json("ply_sequences");
-            if (clips_json && clips_json->is_array() &&
-                !clips_json->empty() &&
-                (*clips_json)[0].is_object()) {
-                const auto& clip = (*clips_json)[0];
-                const auto ref = clip.find(
-                    "directory_reference_uuid");
-                const auto hint =
-                    clip.value("directory_hint",
-                               std::string{});
-                if (ref != clip.end() &&
-                    ref->is_string()) {
-                    if (const auto uuid =
-                            lfs::core::Uuid::
-                                from_string(
-                                    ref->get<
-                                        std::string>());
-                        uuid && !uuid->is_nil()) {
-                        prepared
-                            .ply_sequence_directory =
-                            lfs::io::project::
-                                resolve_path_reference(
-                                    *references,
-                                    project_root,
-                                    *uuid,
-                                    lfs::core::
-                                        utf8_to_path(
-                                            hint));
+            if (clips_json && clips_json->is_array()) {
+                auto& directories = prepared.ply_sequence_directories;
+                directories.reserve(clips_json->size());
+                for (const auto& clip : *clips_json) {
+                    const auto hint = lfs::core::utf8_to_path(scalar<std::string>(clip, "directory_hint").value_or(std::string{}));
+                    std::optional<std::filesystem::path> directory;
+                    if (const auto ref = clip.find("directory_reference_uuid"); ref != clip.end() && ref->is_string()) {
+                        if (const auto uuid = lfs::core::Uuid::from_string(ref->get<std::string>()); uuid && !uuid->is_nil())
+                            directory = lfs::io::project::resolve_path_reference(*references, project_root, *uuid);
                     }
-                } else if (!hint.empty()) {
-                    prepared.ply_sequence_directory =
-                        lfs::core::utf8_to_path(hint);
+                    if (!directory && !hint.empty())
+                        directory = hint.is_relative() && !project_root.empty() ? project_root / hint : hint;
+                    directories.push_back(std::move(directory));
                 }
             }
         }
@@ -2973,10 +2955,10 @@ namespace lfs::vis::project {
         Json timeline = Json::parse(
             controller.saveToJson().dump());
         Json clips = Json::array();
-        if (const auto* clip =
-                controller.plySequence();
-            clip &&
-            !omit_filter.omits(clip->node_uuid)) {
+        const auto numbered_sequences = gui_manager->sequencerUI().numberedPlyClips();
+        for (const auto* clip : numbered_sequences) {
+            if (omit_filter.omits(clip->node_uuid))
+                continue;
             const auto retained_clips =
                 result.sequencer.dom()
                     .get_json("ply_sequences");
@@ -2995,6 +2977,7 @@ namespace lfs::vis::project {
                 });
             }
             Json saved_clip{
+                {"primary", clip == controller.plySequence()},
                 {"node_name", clip->node_name},
                 {"node_uuid",
                  clip->node_uuid.to_string()},
@@ -3016,9 +2999,7 @@ namespace lfs::vis::project {
                         *retained_clips,
                         [&](const Json& item) {
                             return item.is_object() &&
-                                   item.value(
-                                       "node_uuid",
-                                       std::string{}) ==
+                                   scalar<std::string>(item, "node_uuid") ==
                                        clip->node_uuid
                                            .to_string();
                         });
@@ -3160,23 +3141,15 @@ namespace lfs::vis::project {
             merged_clips &&
             merged_clips->is_array()) {
             Json current_clips = Json::array();
-            if (const auto* clip =
-                    controller.plySequence();
-                clip &&
-                !omit_filter.omits(clip->node_uuid)) {
-                const auto clip_uuid =
-                    clip->node_uuid.to_string();
-                for (auto& entry :
-                     *merged_clips) {
-                    if (entry.is_object() &&
-                        entry.value(
-                            "node_uuid",
-                            std::string{}) ==
-                            clip_uuid) {
-                        current_clips.push_back(
-                            std::move(entry));
-                    }
-                }
+            for (const auto* clip : numbered_sequences) {
+                if (omit_filter.omits(clip->node_uuid))
+                    continue;
+                const auto uuid = clip->node_uuid.to_string();
+                auto entry = std::ranges::find_if(*merged_clips, [&](const Json& item) {
+                    return scalar<std::string>(item, "node_uuid") == uuid;
+                });
+                if (entry != merged_clips->end())
+                    current_clips.push_back(std::move(*entry));
             }
             if (auto set =
                     result.sequencer.dom()
@@ -4241,9 +4214,7 @@ namespace lfs::vis::project {
         void apply_sequencer(
             VisualizerImpl& viewer,
             const Json& root,
-            const std::optional<
-                std::filesystem::path>&
-                resolved_directory) {
+            const std::vector<std::optional<std::filesystem::path>>& resolved_directories) {
             auto* gui_manager =
                 viewer.getGuiManager();
             if (!gui_manager)
@@ -4252,6 +4223,7 @@ namespace lfs::vis::project {
                 gui_manager->sequencer();
             controller.stop();
             controller.clearPlySequence();
+            gui_manager->sequencerUI().resetNumberedPlyStreams();
 
             if (const auto timeline =
                     find_required_object(
@@ -4264,94 +4236,48 @@ namespace lfs::vis::project {
                     shader_restore_warning(viewer, {"SEQR.timeline: timeline could not be restored"});
             }
 
-            if (const auto clips =
-                    find_required_array(
-                        root, "ply_sequences");
-                clips != root.end() &&
-                !clips->empty()) {
-                const auto& clip =
-                    clips->front();
-                const auto frames =
-                    find_required_array(
-                        clip, "frames");
-                if (frames != clip.end()) {
-                    std::vector<
-                        std::filesystem::path>
-                        paths;
-                    std::vector<std::string>
-                        names;
-                    std::vector<lfs::core::Uuid>
-                        uuids;
+            if (const auto clips = find_required_array(root, "ply_sequences"); clips != root.end()) {
+                auto& manager = gui_manager->sequencerUI();
+                for (size_t index = 0; index < clips->size(); ++index) {
+                    const auto& item = (*clips)[index];
+                    const auto frames = find_required_array(item, "frames");
+                    if (frames == item.end() || frames->empty())
+                        continue;
+                    if (std::ranges::any_of(*frames, [](const Json& frame) {
+                            const auto locator = scalar<std::string>(frame, "locator");
+                            return !locator || !lfs::io::project::isPortablePlySequenceLocator(*locator);
+                        })) {
+                        shader_restore_warning(viewer, {"SEQR.ply_sequences.frames: skipped playback for a clip with a non-portable frame locator"});
+                        continue;
+                    }
+                    const auto directory = index < resolved_directories.size() && resolved_directories[index]
+                                               ? *resolved_directories[index]
+                                               : lfs::core::utf8_to_path(scalar<std::string>(item, "directory_hint").value_or(std::string{}));
+                    const float fps = item.value("fps", DEFAULT_SEQUENCE_FPS);
+                    const auto name = scalar<std::string>(item, "node_name").value_or(std::string{});
+                    const auto uuid = lfs::core::Uuid::from_string(scalar<std::string>(item, "node_uuid").value_or(std::string{})).value_or(lfs::core::Uuid{});
+                    std::vector<std::filesystem::path> paths;
+                    std::vector<std::string> names;
+                    std::vector<lfs::core::Uuid> uuids;
                     paths.reserve(frames->size());
                     names.reserve(frames->size());
                     uuids.reserve(frames->size());
-                    const auto directory_hint =
-                        scalar<std::string>(
-                            clip,
-                            "directory_hint")
-                            .value_or(
-                                std::string{});
-                    const auto directory =
-                        resolved_directory &&
-                                !resolved_directory
-                                     ->empty()
-                            ? *resolved_directory
-                            : lfs::core::utf8_to_path(
-                                  directory_hint);
-                    for (const auto& frame :
-                         *frames) {
-                        const auto locator =
-                            scalar<std::string>(
-                                frame,
-                                "locator")
-                                .value_or(
-                                    std::string{});
-                        paths.push_back(
-                            directory /
-                            lfs::core::utf8_to_path(
-                                locator));
-                        names.push_back(
-                            scalar<std::string>(
-                                frame,
-                                "node_name")
-                                .value_or(
-                                    std::string{}));
-                        const auto uuid_text =
-                            scalar<std::string>(
-                                frame,
-                                "node_uuid")
-                                .value_or(
-                                    std::string{});
-                        uuids.push_back(
-                            lfs::core::Uuid::
-                                from_string(
-                                    uuid_text)
-                                    .value_or(
-                                        lfs::core::
-                                            Uuid{}));
+                    for (const auto& frame : *frames) {
+                        paths.push_back(directory / lfs::core::utf8_to_path(frame.value("locator", std::string{})));
+                        names.push_back(frame.value("node_name", std::string{}));
+                        uuids.push_back(lfs::core::Uuid::from_string(frame.value("node_uuid", std::string{})).value_or(lfs::core::Uuid{}));
                     }
-                    const auto clip_uuid_text =
-                        scalar<std::string>(
-                            clip, "node_uuid")
-                            .value_or(
-                                std::string{});
-                    controller.setPlySequence(
-                        directory,
-                        scalar<std::string>(
-                            clip, "node_name")
-                            .value_or(
-                                std::string{}),
-                        std::move(paths),
-                        std::move(names),
-                        scalar<float>(
-                            clip, "fps")
-                            .value_or(
-                                DEFAULT_SEQUENCE_FPS),
-                        lfs::core::Uuid::from_string(
-                            clip_uuid_text)
-                            .value_or(
-                                lfs::core::Uuid{}),
-                        std::move(uuids));
+                    if (item.value("primary", index == 0)) {
+                        controller.setPlySequence(directory, name, std::move(paths), std::move(names), fps, uuid, std::move(uuids));
+                        manager.restorePrimaryPlyStream();
+                    } else {
+                        PlySequenceClip clip{.directory = directory, .node_name = name, .node_uuid = uuid, .fps = fps};
+                        clip.frames.reserve(paths.size());
+                        for (size_t frame = 0; frame < paths.size(); ++frame)
+                            clip.frames.push_back({std::move(paths[frame]), std::move(names[frame]), uuids[frame]});
+                        if (!manager.restoreAppendedPlyClip(std::move(clip)))
+                            shader_restore_warning(viewer, {"SEQR.ply_sequences: appended PLY sequence could not be restored"});
+                    }
                 }
             }
 
@@ -4557,7 +4483,7 @@ namespace lfs::vis::project {
         }
         apply_sequencer(
             viewer, *sequencer,
-            prepared.ply_sequence_directory);
+            prepared.ply_sequence_directories);
         apply_editor(viewer, *editor);
         if (auto* service = viewer.getShaderService()) {
             auto restored = service->captureProject(prepared.chapters.shaders);

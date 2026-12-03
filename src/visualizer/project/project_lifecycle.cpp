@@ -11,6 +11,7 @@
 #include "gui/panels/python_console_panel.hpp"
 #include "io/capture_omit_filter.hpp"
 #include "io/project_operations.hpp"
+#include "io/session_chapters.hpp"
 #include "io/sfm_observation_chapter.hpp"
 #include "python/runner.hpp"
 
@@ -7229,6 +7230,21 @@ namespace lfs::vis::project {
             }
         }
 
+        std::unordered_map<lfs::core::Uuid, lfs::core::Uuid> sequence_frame_owners;
+        if (const auto* gui = viewer_.getGuiManager()) {
+            for (const auto* clip : gui->sequencerUI().numberedPlyClips()) {
+                const auto* container = scene.getNodeByUuid(clip->node_uuid);
+                if (!container || omit_filter.omits(container->uuid))
+                    continue;
+                for (const auto& frame : clip->frames) {
+                    const auto* node = scene.getNodeByUuid(frame.node_uuid);
+                    if (node && node->parent_id == container->id && !node->payload_diverged &&
+                        lfs::io::project::isPortablePlySequenceLocator(lfs::core::path_to_utf8(frame.path.filename())))
+                        sequence_frame_owners.emplace(node->uuid, container->uuid);
+                }
+            }
+        }
+
         const auto training_uuid =
             scene.getTrainingModelNodeUuid();
         std::vector<lfs::core::Uuid>
@@ -7255,9 +7271,25 @@ namespace lfs::vis::project {
             if (!geometry) {
                 continue;
             }
-            const auto existing =
-                bindings.find(node->uuid);
+            const auto existing = bindings.find(node->uuid);
+            const auto frame_owner = sequence_frame_owners.find(node->uuid);
+            if (node->type == lfs::core::NodeType::SPLAT && node->uuid != training_uuid &&
+                frame_owner != sequence_frame_owners.end() &&
+                (existing == bindings.end() || existing->second.fourcc == "SEQR")) {
+                bindings.insert_or_assign(node->uuid, PayloadBinding{
+                                                          .fourcc = "SEQR",
+                                                          .instance_uuid = frame_owner->second,
+                                                          .source_kind = "ply_sequence_frame"});
+                continue;
+            }
             if (existing != bindings.end()) {
+                if (existing->second.fourcc == "SEQR" && !viewer_.isProjectSessionRestorePending()) {
+                    existing->second = PayloadBinding{
+                        .fourcc = "SPLT",
+                        .instance_uuid = node->uuid,
+                        .source_kind = "generated"};
+                    continue;
+                }
                 // Keep the original encoding for view-only saves. Geometry edits
                 // must capture the current resident splats instead of reusing the
                 // uploaded DSRC bytes and silently losing those edits on reopen.

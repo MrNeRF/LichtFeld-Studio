@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "Beliebtheitsdaten nicht verfügbar."
   },
   "sequencer": {
+    "source_sampling_fps": "Abtastrate der Vorschau (FPS)",
+    "source_frame_number": "Zu Frame springen (ab 1)",
+    "source_first": "Erstes Bild",
+    "source_previous": "Vorheriges Bild",
+    "source_reverse": "Wiedergaberichtung umkehren",
+    "source_next": "Nächstes Bild",
+    "source_last": "Letztes Bild",
+    "source_once": "Wiederholung: einmal",
+    "source_loop": "Wiederholung: Schleife",
+    "source_pingpong": "Wiederholung: hin und zurück",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Ausbreitung",
     "reveal_effect_unroll": "Abrollen",
@@ -2933,6 +2943,9 @@
     "import_group_frames": "{} ({} Frames)",
     "import_duplicate_frames": "Doppelte Framenummern",
     "import_missing_frames": "Fehlende Framenummern",
+    "add_ply_sequence": "PLY-Sequenz hinzufügen…",
+    "ply_sequence_nonportable_frame": "Benenne das PLY-Einzelbild ohne Doppelpunkte oder Rückwärtsschrägstriche: {}",
+    "video_hide_added_ply_sequences": "Blende die hinzugefügten PLY-Sequenzen vor dem Videoexport aus.",
     "load_ply_sequence": "PLY-Sequenz laden…"
   },
   "file_association": {

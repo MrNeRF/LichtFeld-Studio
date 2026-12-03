@@ -3893,6 +3893,17 @@ namespace lfs::vis::gui {
         const auto& timeline = gui_manager->sequencer().timeline();
         const auto reveal_clip = timeline.revealClip();
         const auto* sequence = gui_manager->sequencer().plySequence();
+        const auto& scene = scene_manager->getScene();
+        const auto numbered_clips = gui_manager->sequencerUI().numberedPlyClips();
+        if (std::ranges::any_of(numbered_clips, [&](const auto* clip) {
+                if (clip == sequence)
+                    return false;
+                const auto* node = scene.getNodeByUuid(clip->node_uuid);
+                return node && scene.isNodeEffectivelyVisible(node->id);
+            })) {
+            fail_start(LOC("sequencer.video_hide_added_ply_sequences"));
+            return;
+        }
         const auto sequence_uuid = sequence ? std::optional(sequence->node_uuid) : std::nullopt;
         std::vector<size_t> sequence_frames;
         if (timeline.empty() && !reveal_clip) {

@@ -70,6 +70,46 @@
 #endif
 
 namespace {
+    TEST(ProjectDocumentFormat, SequencerAllowsMultipleNumberedClipsWithOnePrimary) {
+        using lfs::io::project::SequencerSessionChapter;
+        const auto make_chapter = [](nlohmann::json clips) {
+            return SequencerSessionChapter::parse(nlohmann::json{
+                {"version", 1},
+                {"timeline", nlohmann::json::object()},
+                {"ply_sequences", std::move(clips)},
+                {"playhead", 0.0},
+                {"loop_mode", "once"},
+                {"playback_speed", 1.0},
+                {"preferences", nlohmann::json::object()}}
+                                                      .dump());
+        };
+        const nlohmann::json clips = {{{"fps", 18.0}, {"primary", true}},
+                                      {{"fps", 24.0}, {"primary", false}}};
+        const auto chapter = make_chapter(clips);
+        ASSERT_TRUE(chapter);
+        const auto restored = SequencerSessionChapter::from_bytes(chapter->to_bytes());
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->dom().get_json("ply_sequences")->dump(), clips.dump());
+
+        auto duplicate = clips;
+        duplicate[1]["primary"] = true;
+        EXPECT_FALSE(make_chapter(duplicate));
+        duplicate[0].erase("primary");
+        EXPECT_FALSE(make_chapter(duplicate));
+        EXPECT_TRUE(make_chapter(nlohmann::json::array({{{"fps", 18.0}}})));
+
+        auto frame_clips = clips;
+        frame_clips[0]["frames"] = {{{"locator", "frame:01.ply"}, {"node_name", "frame 1"}, {"node_uuid", "00000000-0000-4000-8000-000000000001"}}};
+        ASSERT_TRUE(make_chapter(frame_clips)); // Legacy embedded frames need not have portable names.
+        frame_clips[0]["frames"][0]["locator"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips[0]["frames"][0] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips = clips;
+        frame_clips[0]["directory_hint"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+    }
+
     TEST(ProjectDocumentTime, FileClockConversionPreservesUnixEpochAndSubseconds) {
         for (const auto seconds : {-1LL, 0LL, 1'700'000'000LL}) {
             const auto expected = std::chrono::sys_seconds{std::chrono::seconds{seconds}} +

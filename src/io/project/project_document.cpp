@@ -1416,6 +1416,7 @@ namespace lfs::io::project {
             }
 
             bool missing_ply_owner = false;
+            std::unordered_map<lfs::core::Uuid, lfs::core::Uuid> sequence_frame_owners;
             if (const auto clips =
                     sequencer.dom().get_json("ply_sequences");
                 clips && clips->is_array()) {
@@ -1435,6 +1436,23 @@ namespace lfs::io::project {
                     }
                     if (!nodes_by_uuid.contains(*uuid)) {
                         missing_ply_owner = true;
+                        continue;
+                    }
+                    if (const auto frames = clip.find("frames"); frames != clip.end() && frames->is_array()) {
+                        for (const auto& frame : *frames) {
+                            if (!frame.is_object())
+                                continue;
+                            const auto id = frame.find("node_uuid");
+                            if (id == frame.end() || !id->is_string())
+                                continue;
+                            const auto frame_uuid = lfs::core::Uuid::from_string(id->get<std::string>());
+                            const auto locator = frame.value("locator", std::string{});
+                            if (!frame_uuid || frame_uuid->is_nil() || !isPortablePlySequenceLocator(locator))
+                                continue;
+                            if (!sequence_frame_owners.emplace(*frame_uuid, *uuid).second)
+                                return fail<void>(lfs::ErrorCode::DataLoss, "A PLY frame belongs to more than one sequence entry.",
+                                                  frame_uuid->to_string(), "SEQR.ply_sequences.frames");
+                        }
                     }
                 }
             }
@@ -1620,6 +1638,16 @@ namespace lfs::io::project {
                     continue;
                 }
 
+                if (binding.fourcc == "SEQR") {
+                    const auto frame = sequence_frame_owners.find(node.uuid);
+                    if (node.type != "splat" || node.payload_diverged || binding.source_kind != "ply_sequence_frame" ||
+                        binding.reference_uuid || frame == sequence_frame_owners.end() ||
+                        node.parent_uuid != frame->second || binding.instance_uuid != frame->second) {
+                        return fail<void>(lfs::ErrorCode::DataLoss, "A streamed PLY frame has no matching sequence.",
+                                          node.uuid.to_string(), "SCNG.nodes.payload");
+                    }
+                    continue;
+                }
                 if (node.type == "splat" && binding.fourcc == "DSRC" &&
                     (binding.source_kind == "ply" || binding.source_kind == "sog" ||
                      binding.source_kind == "ssog" || binding.source_kind == "spz") &&

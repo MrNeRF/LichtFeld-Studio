@@ -42,6 +42,27 @@
         </div>
     </div>
 
+    <div id="ply-source-transport" class="hidden">
+        <button id="ply-source-first" class="transport-btn" data-tooltip="sequencer.source_first"><img class="transport-icon" src="../icon/sequencer/skip-back.png" /></button>
+        <button id="ply-source-previous" class="transport-btn" data-tooltip="sequencer.source_previous"><img class="transport-icon" src="../icon/sequencer/step-back.png" /></button>
+        <button id="ply-source-play" class="transport-btn" data-tooltip="tooltip.seq_play">
+            <img id="ply-source-play-icon" class="transport-icon" src="../icon/sequencer/play.png" />
+        </button>
+        <button id="ply-source-next" class="transport-btn" data-tooltip="sequencer.source_next"><img class="transport-icon" src="../icon/sequencer/step-forward.png" /></button>
+        <button id="ply-source-last" class="transport-btn" data-tooltip="sequencer.source_last"><img class="transport-icon" src="../icon/sequencer/skip-forward.png" /></button>
+        <input id="ply-source-frame" type="range" min="0" max="1" step="1" value="0" />
+        <div class="ply-transport-field">
+            <input id="ply-source-frame-number" type="text" data-tooltip="sequencer.source_frame_number" />
+            <span id="ply-source-frame-total" />
+        </div>
+        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/sequencer/rotate-ccw.png" /></button>
+        <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
+        <div class="ply-transport-field">
+            <input id="ply-source-fps" type="text" data-tooltip="sequencer.source_sampling_fps" />
+            <span>@tr:status.fps</span>
+        </div>
+    </div>
+
     <div id="primary-toolbar-root" class="panel-toolbar-root">
         <div id="primary-utility-toolbar" class="toolbar-container toolbar-vertical" data-class-hidden="show_model_alignment_toolbar">
             <div id="primary-utility-toolbar-handle" class="toolbar-drag-handle"

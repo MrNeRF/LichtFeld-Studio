@@ -257,6 +257,13 @@ namespace lfs::io::project {
                     "Payload binding has a null UUID, invalid fourcc, or empty source kind",
                     node.uuid);
             }
+            if (binding.fourcc == "SEQR" &&
+                (training_model || node.type != lfs::core::NodeType::SPLAT ||
+                 node.payload_diverged || binding.source_kind != "ply_sequence_frame" || binding.reference_uuid)) {
+                return fail<void>(lfs::ErrorCode::FailedPrecondition,
+                                  "A streamed PLY frame has an invalid sequence binding.",
+                                  "Only unedited PLY sequence splats can use an SEQR binding", node.uuid);
+            }
             if (binding.source_kind == "rad") {
                 if (binding.fourcc != "REFS" || !binding.reference_uuid ||
                     *binding.reference_uuid != binding.instance_uuid) {
@@ -749,6 +756,7 @@ namespace lfs::io::project {
                 if (payload_units_only && !keep.contains(record.uuid)) {
                     continue;
                 }
+                const bool streamed_frame = record.payload && record.payload->fourcc == "SEQR";
                 lfs::core::Scene::RestoreNodeDesc desc{
                     .uuid = record.uuid,
                     .type = *type,
@@ -763,7 +771,7 @@ namespace lfs::io::project {
                     .point_cloud_source = record.point_cloud_source,
                     .payload_hydration =
                         is_geometry
-                            ? (defer_geometry_payloads
+                            ? (defer_geometry_payloads || streamed_frame
                                    ? lfs::core::PayloadHydrationState::Unloaded
                                    : lfs::core::PayloadHydrationState::Loaded)
                             : lfs::core::PayloadHydrationState::NotApplicable,
@@ -877,7 +885,7 @@ namespace lfs::io::project {
                         desc.camera->set_mask_path(std::move(path->path), record.camera->mask_asset_uuid, std::move(path->owner));
                     }
                 }
-                if (defer_geometry_payloads && is_geometry) {
+                if ((defer_geometry_payloads && is_geometry) || streamed_frame) {
                     staged.push_back(StagedNode{record, std::move(desc)});
                     continue;
                 }

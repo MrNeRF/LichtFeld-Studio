@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "Dane popularności niedostępne."
   },
   "sequencer": {
+    "source_sampling_fps": "Częstotliwość próbkowania podglądu (FPS)",
+    "source_frame_number": "Przejdź do klatki (od 1)",
+    "source_first": "Pierwsza klatka",
+    "source_previous": "Poprzednia klatka",
+    "source_reverse": "Odwróć kierunek odtwarzania",
+    "source_next": "Następna klatka",
+    "source_last": "Ostatnia klatka",
+    "source_once": "Powtarzanie: raz",
+    "source_loop": "Powtarzanie: pętla",
+    "source_pingpong": "Powtarzanie: tam i z powrotem",
     "reveal_effect_magic": "Magia",
     "reveal_effect_spread": "Rozprzestrzenianie",
     "reveal_effect_unroll": "Rozwijanie",
@@ -2933,6 +2943,9 @@
     "import_group_frames": "{} (liczba klatek: {})",
     "import_duplicate_frames": "Powtórzone numery klatek",
     "import_missing_frames": "Brakujące numery klatek",
+    "add_ply_sequence": "Dodaj sekwencję PLY…",
+    "ply_sequence_nonportable_frame": "Zmień nazwę klatki PLY tak, aby nie zawierała dwukropków ani ukośników odwrotnych: {}",
+    "video_hide_added_ply_sequences": "Ukryj dodane sekwencje PLY przed wyeksportowaniem filmu.",
     "load_ply_sequence": "Wczytaj sekwencję PLY…"
   },
   "file_association": {

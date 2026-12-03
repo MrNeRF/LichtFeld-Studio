@@ -2453,6 +2453,122 @@ namespace lfs::vis {
 
     using SequencerPanelClockTest = SequencerFrameDemandTest;
 
+    TEST_F(SequencerFrameDemandTest, ObjectTransportKeepsTemporalSourcesIndependent) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        const auto add_source = [&](const char* name, const double start) {
+            auto model = lfs::test::licht::make_splat(1);
+            model->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+            model->temporal_time_range = core::TemporalSplatTimeRange{start, start + 1.01};
+            return scene.getNodeById(scene.addSplat(name, std::move(model)))->uuid;
+        };
+        const auto first = add_source("First", 2.0);
+        const auto second = add_source("Second", 10.0);
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto initial = sequencer.plySourceTransport(first);
+        ASSERT_TRUE(initial);
+        ASSERT_GT(initial->frame_count, 1u);
+        sequencer.controller().seek(0.4f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("Second");
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FLOAT_EQ(sequencer.controller().playhead(), 0.4f);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
+        sequencer.controller().seek(0.0f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("First");
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto initial_revision = sequencer.sourceTransportRevision();
+
+        const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
+        ASSERT_TRUE(last);
+        EXPECT_EQ(last->requested_frame, last->frame_count - 1);
+        const auto* renderer = viewer.getRenderingManager();
+        ASSERT_NE(renderer, nullptr);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 3.01);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(second), 10.0);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.frame = last->frame_count}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), last);
+        const auto resampled = sequencer.applyPlySourceTransport(first, {.frame = 36, .fps = 48.0f});
+        ASSERT_TRUE(resampled);
+        EXPECT_EQ(resampled->requested_frame, 36u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.fps = std::numeric_limits<float>::quiet_NaN()}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), resampled);
+        EXPECT_EQ(sequencer.sourceTransportRevision(), initial_revision);
+
+        const auto playing = sequencer.applyPlySourceTransport(second, {.loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(playing);
+        EXPECT_TRUE(playing->playing);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_FALSE(sequencer.controller().isPlaying());
+
+        const auto reverse = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::PING_PONG, .reverse = true, .toggle = true});
+        ASSERT_TRUE(reverse && reverse->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->reverse);
+        EXPECT_FALSE(sequencer.source_previews_.at(first).clock.playbackReverse());
+        EXPECT_GT(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_GT(renderer->temporal_preview_times_.at(second), 10.0);
+
+        const auto second_time = renderer->temporal_preview_times_.at(second);
+        scene.setNodeVisibility(scene.getNodeByUuid(second)->id, false);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(second).clock.isPlaying());
+        EXPECT_DOUBLE_EQ(sequencer.temporal_positions_.at(second), second_time);
+
+        sequencer.controller().seek(0.5f);
+        sequencer.controller().play();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(first).owns_playhead);
+        EXPECT_NEAR(renderer->temporal_preview_times_.at(first), 2.0 + sequencer.controller().playhead(), 1e-6);
+        sequencer.controller().pause();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto once = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::ONCE, .reverse = true, .toggle = true});
+        ASSERT_TRUE(once && once->playing);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(sequencer.plySourceTransport(first)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto loop = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(loop && loop->playing && loop->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_GT(sequencer.plySourceTransport(first)->requested_frame, 1u);
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->playing);
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(first, {.toggle = true}));
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        scene.removeNodeById(scene.getNodeByUuid(second)->id);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.contains(second));
+    }
+
+    TEST_F(SequencerFrameDemandTest, SourceClockUsesExactDurationAndRejectsUnsupportedBounds) {
+        SequencerController clock;
+        const auto timeline_duration = clock.clipDuration();
+        ASSERT_TRUE(clock.setSourcePlaybackDuration(0.01));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        EXPECT_FLOAT_EQ(clock.timeline().clipDuration(), timeline_duration);
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(0.0));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(std::numeric_limits<double>::infinity()));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(sequencer::MAX_SEQUENCER_TIME_SECONDS + 1.0));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        clock.play();
+        clock.update(0.006f);
+        EXPECT_TRUE(clock.isPlaying());
+        clock.update(0.006f);
+        EXPECT_FALSE(clock.isPlaying());
+        EXPECT_FLOAT_EQ(clock.playhead(), 0.01f);
+    }
+
     TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
         VisualizerImpl viewer(projectOptions());
         auto& manager = *viewer.getSceneManager();
@@ -2545,7 +2661,154 @@ namespace lfs::vis {
                 EXPECT_FLOAT_EQ(clip->fps, 18.0f);
             if (index != 2)
                 EXPECT_EQ(clip->frames[1].path, second);
+            if (index == 0) {
+                auto& transport = gui->sequencerUI();
+                const auto uuid = clip->node_uuid;
+                const auto preview = transport.applyPlySourceTransport(uuid, {.frame = 0, .reverse = true, .toggle = true});
+                ASSERT_TRUE(preview && preview->playing && preview->reverse);
+                EXPECT_EQ(preview->requested_frame, clip->frames.size() - 1);
+                EXPECT_FALSE(gui->sequencer().isPlaying());
+                EXPECT_FALSE(gui->sequencer().playbackReverse());
+                transport.object_tick_.reset();
+                transport.tickPlaybackBeforeSceneRender();
+                ASSERT_TRUE(transport.plySourceTransport(uuid)->playing);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, clip->frames.size() - 1);
+                (void)transport.scrubToTime(0.0f, false);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 0u);
+
+                const float timeline_fps = clip->fps;
+                gui->sequencer().seek(1.0f / timeline_fps);
+                const auto edited = transport.applyPlySourceTransport(uuid, {.fps = 6.0f});
+                ASSERT_TRUE(edited && edited->numbered_sequence);
+                EXPECT_EQ(edited->requested_frame, 1u);
+
+                const auto playing = transport.applyPlySourceTransport(uuid, {.reverse = false, .toggle = true});
+                ASSERT_TRUE(playing && playing->playing);
+                const auto retimed = transport.applyPlySourceTransport(uuid, {.fps = 12.0f});
+                ASSERT_TRUE(retimed && retimed->playing);
+                EXPECT_EQ(retimed->requested_frame, 1u);
+                EXPECT_FLOAT_EQ(clip->fps, timeline_fps);
+                EXPECT_FLOAT_EQ(gui->sequencer().playhead(), 1.0f / timeline_fps);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.ply_player_.displayedFrame() == 1u;
+                }));
+                transport.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(125);
+                transport.tickPlaybackBeforeSceneRender();
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 2u);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.ply_player_.displayedFrame() == 2u;
+                }));
+            }
         }
+    }
+
+    TEST_F(SequencerFrameDemandTest, AppendedNumberedSourcesPlayIndependentlyAndRestore) {
+        const auto first = temporary_.path / "first";
+        const auto second = temporary_.path / "second";
+        const auto model = lfs::test::licht::make_splat(1);
+        for (const auto& directory : {first, second}) {
+            ASSERT_TRUE(std::filesystem::create_directory(directory));
+            for (size_t frame = 0; frame < 3; ++frame) {
+                const auto path = directory / std::format("frame_{}.ply", frame);
+                ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+            }
+        }
+
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.input_controller_ = std::make_unique<InputController>(nullptr, viewer.getViewport());
+        auto& gui = *viewer.getGuiManager();
+        auto& manager = gui.sequencerUI();
+        EXPECT_FALSE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(first, 18.0f, true));
+        const auto first_uuid = gui.sequencer().plySequence()->node_uuid;
+        EXPECT_FALSE(manager.loadPlySequenceFrames(second, {second / "frame:01.ply"}, 12.0f, true));
+        EXPECT_EQ(gui.sequencer().plySequence()->node_uuid, first_uuid);
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        const auto clips = manager.numberedPlyClips();
+        ASSERT_EQ(clips.size(), 2u);
+        EXPECT_EQ(clips[0]->node_uuid, first_uuid);
+        const auto second_uuid = clips[1]->node_uuid;
+        ASSERT_NE(first_uuid, second_uuid);
+        auto video_error = std::make_shared<std::string>();
+        core::events::state::VideoExportFailed::when([video_error](const auto& event) {
+            *video_error = event.error;
+        });
+        const auto rejected_video = temporary_.path / "unsupported-numbered-sources.mp4";
+        core::events::cmd::SequencerExportVideo{
+            .width = 1280,
+            .height = 720,
+            .framerate = 24,
+            .crf = 18,
+            .path = core::path_to_utf8(rejected_video)}
+            .emit();
+        EXPECT_EQ(*video_error, LOC("sequencer.video_hide_added_ply_sequences"));
+        EXPECT_FALSE(std::filesystem::exists(rejected_video));
+        ASSERT_TRUE(manager.applyPlySourceTransport(first_uuid, {.frame = 1u}));
+        ASSERT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 2u, .fps = 24.0f}));
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 2;
+        }));
+
+        using namespace lfs::vis::project;
+        using namespace lfs::io::project;
+        using lfs::test::licht::require_result;
+        const auto saved = require_result(captureGuiSession(viewer, ProjectSessionChapters{}, {}));
+        const auto entries = saved.sequencer.dom().get_json("ply_sequences");
+        ASSERT_TRUE(entries && entries->size() == 2);
+        EXPECT_TRUE((*entries)[0]["primary"].get<bool>());
+        EXPECT_FALSE((*entries)[1]["primary"].get<bool>());
+        EXPECT_FLOAT_EQ((*entries)[1]["fps"].get<float>(), 12.0f);
+
+        const auto project_file = temporary_.path / "numbered-sources.licht";
+        ASSERT_NE(viewer.project_lifecycle_, nullptr);
+        const auto stored = viewer.project_lifecycle_->saveAs(project_file, false);
+        ASSERT_TRUE(stored) << lfs::format_for_developer(stored.error());
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            viewer.project_lifecycle_->updateMaintenance();
+            return !viewer.jobs().anyRunning(JobType::ProjectWrite);
+        }));
+        const auto document = ProjectDocument::open(project_file);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        EXPECT_TRUE(document->splat_uuids().empty());
+        const auto graph = require_result(document->scene_graph().nodes());
+        EXPECT_EQ(std::ranges::count_if(graph, [](const auto& node) {
+                      return node.payload && node.payload->fourcc == "SEQR";
+                  }),
+                  6);
+
+        std::vector<CameraBookmarkProjectState> bookmarks;
+        auto prepared = require_result(prepareGuiSessionRestore(saved));
+        prepared.ply_sequence_directories = {first, second};
+        applyGuiSession(viewer, std::move(prepared), bookmarks);
+        const auto restored = manager.numberedPlyClips();
+        ASSERT_EQ(restored.size(), 2u);
+        EXPECT_EQ(restored[0]->node_uuid, first_uuid);
+        EXPECT_EQ(restored[1]->node_uuid, second_uuid);
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["sources"][0]["displayed_frame"] == 2 && status["resident"] == 3;
+        }));
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto second_id = scene.getNodeIdByUuid(second_uuid);
+        const auto* primary_frame = scene.getNodeByUuid(restored[0]->frames.front().node_uuid);
+        ASSERT_NE(primary_frame, nullptr);
+        const auto primary_frame_name = primary_frame->name;
+        ASSERT_TRUE(viewer.getSceneManager()->removeNodesByIdsWithResult({second_id}, false));
+        (void)scene.swapNodeModel(primary_frame_name, lfs::test::licht::make_splat(2));
+        manager.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(manager.numberedPlyClips().size(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        manager.tickPlaybackBeforeSceneRender();
+        ASSERT_EQ(manager.numberedPlyClips().size(), 2u);
+        EXPECT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 0u}));
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
@@ -2687,21 +2950,23 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        using State = gui::SequencerUIManager::PlyStreamFrameState;
-        sequencer.ply_stream_states_.assign(2, State::Resident);
-        sequencer.last_ply_sequence_frame_ = 1;
+        using State = PlySequencePlayer::PlyStreamFrameState;
+        sequencer.ply_player_.frame_states_.assign(2, State::Resident);
+        sequencer.ply_player_.displayed_frame_ = 1;
         const auto status = [&] { return nlohmann::json::parse(sequencer.plyPlayerStatusJson()); };
-        const auto generation = sequencer.ply_stream_generation_.load();
-        sequencer.ply_stream_completed_.push_back(
+        const auto generation = sequencer.ply_player_.generation_.load();
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
         EXPECT_FALSE(status()["on_target"].get<bool>());
         EXPECT_EQ(status()["displayed_frame"], 1);
+        sequencer.applyPlySequenceFrame();
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Failed);
         sequencer.requestPlySequenceFrame(0, true);
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Queued);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Queued);
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_states_[0] = State::Loading;
+        sequencer.ply_player_.frame_states_[0] = State::Loading;
         EXPECT_TRUE(status().value("requested_frame_failed", false));
 
         controller.seek(1.0f);
@@ -2709,19 +2974,19 @@ namespace lfs::vis {
         EXPECT_TRUE(status()["on_target"].get<bool>());
         controller.seek(0.0f);
         // Cancellation and stale completions cannot hide a known failure.
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .cancelled = true});
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation + 1, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_FALSE(status().value("requested_frame_failed", true));
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Resident);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Resident);
 
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
@@ -2740,10 +3005,10 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        sequencer.ply_stream_states_ = {gui::SequencerUIManager::PlyStreamFrameState::Resident,
-                                        gui::SequencerUIManager::PlyStreamFrameState::Loading};
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_ = {PlySequencePlayer::PlyStreamFrameState::Resident,
+                                               PlySequencePlayer::PlyStreamFrameState::Loading};
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         controller.seek(0.25f);
         const auto pending = sequencer.preparePlySequenceExportFrame(1);
@@ -2751,8 +3016,8 @@ namespace lfs::vis {
         EXPECT_FALSE(*pending);
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Resident;
-        sequencer.loaded_ply_sequence_frames_.push_back(1);
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Resident;
+        sequencer.ply_player_.resident_frames_.push_back(1);
         const auto ready = sequencer.preparePlySequenceExportFrame(1);
         ASSERT_TRUE(ready);
         EXPECT_TRUE(*ready);
@@ -2760,16 +3025,16 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(second));
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 1u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 1u);
         sequencer.finishPlySequenceExport();
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 0u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 0u);
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(first));
         EXPECT_FALSE(scene.isNodeEffectivelyVisible(second));
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
         controller.pause();
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Failed;
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Failed;
         EXPECT_FALSE(sequencer.preparePlySequenceExportFrame(1));
         sequencer.finishPlySequenceExport();
         EXPECT_FALSE(controller.isPlaying());
@@ -2907,8 +3172,8 @@ namespace lfs::vis {
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
         ASSERT_EQ(controller.timeline().realKeyframeCount(), 0);
-        sequencer.ply_stream_states_.assign(2, gui::SequencerUIManager::PlyStreamFrameState::Resident);
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_.assign(2, PlySequencePlayer::PlyStreamFrameState::Resident);
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         expect_demand(true);
         const auto first_frame = controller.plySequenceFrameIndex(controller.playhead());
@@ -2922,22 +3187,22 @@ namespace lfs::vis {
         }
         EXPECT_GT(controller.playhead(), 0.0f);
         EXPECT_EQ(controller.plySequenceFrameIndex(controller.playhead()), first_frame);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, first_frame);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, first_frame);
         expect_demand(true);
         controller.pause();
         expect_demand(false);
 
         // Stage worker handoff states deterministically, without filesystem timing.
-        sequencer.ply_stream_inflight_ = true;
+        sequencer.ply_player_.inflight_ = true;
         expect_demand(true);
-        sequencer.ply_stream_inflight_ = false;
-        sequencer.ply_stream_completed_.push_back({.generation = sequencer.ply_stream_generation_.load() + 1});
+        sequencer.ply_player_.inflight_ = false;
+        sequencer.ply_player_.completions_.push_back({.generation = sequencer.ply_player_.generation_.load() + 1});
         expect_demand(true);
         sequencer.drainPlySequenceStream();
         expect_demand(false);
-        sequencer.ply_stream_requests_.push_back(0);
+        sequencer.ply_player_.requests_.push_back(0);
         expect_demand(true);
-        sequencer.ply_stream_requests_.clear();
+        sequencer.ply_player_.requests_.clear();
         expect_demand(false);
 
         // Remove unrelated pending panel localization while probing PiP alone.

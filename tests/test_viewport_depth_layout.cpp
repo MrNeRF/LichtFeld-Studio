@@ -4,13 +4,17 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "gui/gui_focus_state.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/panel_input_utils.hpp"
 #include "gui/rml_viewport_overlay.hpp"
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/viewport_gizmo_geometry.hpp"
 #include "input/frame_input_buffer.hpp"
+#include "licht_test_support.hpp"
+#include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/ElementText.h>
@@ -398,6 +402,58 @@ namespace {
         if (!original_theme.empty()) {
             EXPECT_TRUE(lfs::vis::setThemeByName(original_theme));
         }
+    }
+
+    TEST_F(ViewportDepthLayoutTest, TemporalSourceScrubsWhileDraggingTheViewportSlider) {
+        lfs::vis::ViewerOptions options;
+        options.show_startup_overlay = false;
+        options.safe_mode = true;
+        lfs::vis::VisualizerImpl viewer(options);
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        auto model = lfs::test::licht::make_splat(1);
+        model->temporal_rows = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(1);
+        model->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto id = scene.addSplat("temporal source", std::move(model));
+        ASSERT_NE(id, lfs::core::NULL_NODE);
+        const auto uuid = scene.getNodeById(id)->uuid;
+
+        const auto path = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+        real_context_ = Rml::CreateContext("viewport_depth_layout_real", {920, 840}, &renderer_);
+        ASSERT_NE(real_context_, nullptr);
+        std::ifstream input(path);
+        ASSERT_TRUE(input);
+        const std::string markup((std::istreambuf_iterator<char>(input)), {});
+        auto* const doc = real_context_->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+        ASSERT_NE(doc, nullptr);
+        lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, doc);
+        doc->Show();
+        overlay_.setSourceTransport(sequencer, sequencer.plySourceTransport(uuid));
+        real_context_->Update();
+
+        auto* const slider = doc->GetElementById("ply-source-frame");
+        ASSERT_TRUE(slider && slider->IsVisible(true));
+        Rml::Element* thumb = nullptr;
+        for (int child = 0; child < slider->GetNumChildren(true); ++child) {
+            auto* element = slider->GetChild(child);
+            if (element->GetTagName() == "sliderbar") {
+                thumb = element;
+                break;
+            }
+        }
+        ASSERT_NE(thumb, nullptr);
+        const auto left = thumb->GetAbsoluteOffset(Rml::BoxArea::Border) + thumb->GetBox().GetSize(Rml::BoxArea::Border) * 0.5f;
+        const auto travel = slider->GetBox().GetSize(Rml::BoxArea::Border).x * 0.7f;
+        ASSERT_GT(travel, 10.0f);
+        real_context_->ProcessMouseMove(int(left.x), int(left.y), 0);
+        real_context_->ProcessMouseButtonDown(0, 0);
+        real_context_->ProcessMouseMove(int(left.x + 5), int(left.y), 0);
+        real_context_->ProcessMouseMove(int(left.x + travel), int(left.y), 0);
+        const auto during_drag = sequencer.plySourceTransport(uuid);
+        ASSERT_TRUE(during_drag);
+        EXPECT_GT(during_drag->requested_frame, 0u);
+        real_context_->ProcessMouseButtonUp(0, 0);
+        EXPECT_EQ(sequencer.plySourceTransport(uuid), during_drag);
     }
 
     TEST_F(ViewportDepthLayoutTest, SideDockHandlesRemainReachableWhenNarrowAndScaled) {

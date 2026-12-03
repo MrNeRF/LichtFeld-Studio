@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "人気データを利用できません。"
   },
   "sequencer": {
+    "source_sampling_fps": "プレビューのサンプリングレート (FPS)",
+    "source_frame_number": "フレームに移動 (1 から)",
+    "source_first": "最初のフレーム",
+    "source_previous": "前のフレーム",
+    "source_reverse": "再生方向を切り替え",
+    "source_next": "次のフレーム",
+    "source_last": "最後のフレーム",
+    "source_once": "繰り返し：一度だけ",
+    "source_loop": "繰り返し：ループ",
+    "source_pingpong": "繰り返し：往復",
     "reveal_effect_magic": "魔法",
     "reveal_effect_spread": "拡散",
     "reveal_effect_unroll": "展開",
@@ -2933,6 +2943,9 @@
     "import_group_frames": "{}（{} フレーム）",
     "import_duplicate_frames": "重複するフレーム番号",
     "import_missing_frames": "欠けているフレーム番号",
+    "add_ply_sequence": "PLY シーケンスを追加…",
+    "ply_sequence_nonportable_frame": "PLY フレームの名前からコロンとバックスラッシュを削除してください: {}",
+    "video_hide_added_ply_sequences": "動画を書き出す前に、追加した PLY シーケンスを非表示にしてください。",
     "load_ply_sequence": "PLYシーケンスを読み込む…"
   },
   "file_association": {

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 
 namespace lfs::vis {
@@ -62,11 +63,15 @@ namespace lfs::vis {
     } // namespace
 
     bool SequencerController::hasPlayableContent() const {
-        return hasTimelineCameraContent(timeline_) || timeline_.revealClip().has_value() || hasPlySequence() || temporal_capture_active_;
+        return hasTimelineCameraContent(timeline_) || timeline_.revealClip().has_value() || hasPlySequence() ||
+               temporal_capture_active_ || source_playback_duration_.has_value();
     }
 
     float SequencerController::playbackStartTime() const {
-        return (hasPlySequence() || temporal_capture_active_ || timeline_.hasAnimationClip() || timeline_.revealClip()) ? 0.0f : timeline_.startTime();
+        return (hasPlySequence() || temporal_capture_active_ || source_playback_duration_ ||
+                timeline_.hasAnimationClip() || timeline_.revealClip())
+                   ? 0.0f
+                   : timeline_.startTime();
     }
 
     SequencerController::~SequencerController() { setShaderService(nullptr); }
@@ -176,7 +181,7 @@ namespace lfs::vis {
     void SequencerController::play() {
         if (!hasPlayableContent())
             return;
-        const float end = timeline_.clipDuration();
+        const float end = clipDuration();
         if (state_ == PlaybackState::PAUSED && loop_mode_ == LoopMode::ONCE &&
             end > 0.0f && playhead_ >= end - KEYFRAME_SEEK_EPS) {
             playhead_ = playbackStartTime();
@@ -206,7 +211,20 @@ namespace lfs::vis {
     }
 
     void SequencerController::seek(const float time) {
-        playhead_ = std::clamp(time, 0.0f, timeline_.clipDuration());
+        playhead_ = std::clamp(time, 0.0f, clipDuration());
+    }
+
+    bool SequencerController::supportsSourcePlaybackDuration(const double duration) {
+        return duration >= std::numeric_limits<float>::min() &&
+               duration <= sequencer::MAX_SEQUENCER_TIME_SECONDS;
+    }
+
+    bool SequencerController::setSourcePlaybackDuration(const double duration) {
+        if (!supportsSourcePlaybackDuration(duration))
+            return false;
+        source_playback_duration_ = static_cast<float>(duration);
+        seek(playhead_);
+        return true;
     }
 
     void SequencerController::seekToFirstKeyframe() {
@@ -405,7 +423,7 @@ namespace lfs::vis {
         // Playback runs across the full clip [0, clipDuration]. interpolateSpline clamps to
         // the keyframe range, so non-loop modes naturally hold the last pose past the final
         // real keyframe until the clip end.
-        const float end = timeline_.clipDuration();
+        const float end = clipDuration();
         if (end <= 0.0f) {
             state_ = PlaybackState::STOPPED;
             playhead_ = 0.0f;
@@ -753,14 +771,20 @@ namespace lfs::vis {
         markTimelineChanged();
     }
 
-    std::optional<size_t> SequencerController::plySequenceFrameIndex(const float time) const {
+    std::optional<size_t> SequencerController::plySequenceFrameIndex(const float time, const std::optional<float> preview_fps) const {
         const auto* const sequence = plySequence();
         if (!sequence)
             return std::nullopt;
 
-        const float frame_time = std::max(time, 0.0f) * sequence->fps;
+        return sequence->frameIndex(time, preview_fps.value_or(sequence->fps));
+    }
+
+    std::optional<size_t> PlySequenceClip::frameIndex(const float time, const float playback_fps) const {
+        if (frames.empty())
+            return std::nullopt;
+        const float frame_time = std::max(time, 0.0f) * playback_fps;
         const auto frame = static_cast<size_t>(std::floor(frame_time + 1e-4f));
-        return std::min(frame, sequence->frames.size() - 1);
+        return std::min(frame, frames.size() - 1);
     }
 
     bool SequencerController::selectKeyframe(const size_t index) {

@@ -66,6 +66,7 @@ namespace lfs::vis {
     };
 
     struct PlySequenceClip {
+        [[nodiscard]] std::optional<size_t> frameIndex(float time, float playback_fps) const;
         std::filesystem::path directory;
         std::string node_name;
         core::Uuid node_uuid;
@@ -123,6 +124,8 @@ namespace lfs::vis {
         void pause();
         void stop();
         void togglePlayPause();
+        [[nodiscard]] bool playbackReverse() const { return reverse_direction_; }
+        void setPlaybackReverse(bool reverse) { reverse_direction_ = reverse; }
 
         void seek(float time);
         void seekToFirstKeyframe();
@@ -187,7 +190,7 @@ namespace lfs::vis {
         [[nodiscard]] const PlySequenceClip* plySequence() const { return hasPlySequence() ? &*ply_sequence_ : nullptr; }
         [[nodiscard]] float plySequenceFps() const { return ply_sequence_ ? ply_sequence_->fps : DEFAULT_SEQUENCE_FPS; }
         void setPlySequenceFps(float fps);
-        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time) const;
+        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time, std::optional<float> preview_fps = std::nullopt) const;
         [[nodiscard]] std::optional<size_t> currentPlySequenceFrameIndex() const { return plySequenceFrameIndex(playhead_); }
 
         bool selectKeyframe(size_t index);
@@ -203,8 +206,10 @@ namespace lfs::vis {
         [[nodiscard]] bool isStopped() const { return state_ == PlaybackState::STOPPED; }
         [[nodiscard]] bool hasPlayableContent() const;
 
-        [[nodiscard]] float clipDuration() const { return timeline_.clipDuration(); }
+        [[nodiscard]] float clipDuration() const { return source_playback_duration_.value_or(timeline_.clipDuration()); }
         void setClipDuration(float duration);
+        [[nodiscard]] static bool supportsSourcePlaybackDuration(double duration);
+        bool setSourcePlaybackDuration(double duration);
         void setTemporalCaptureActive(bool active) { temporal_capture_active_ = active; }
         void editClipDuration(float duration);
         using ClipDurationCommitCallback = std::function<void(float, float)>;
@@ -241,6 +246,7 @@ namespace lfs::vis {
         LoopMode loop_mode_ = LoopMode::ONCE;
 
         float playhead_ = 0.0f;
+        std::optional<float> source_playback_duration_;
         bool temporal_capture_active_ = false;
         float playback_speed_ = 1.0f;
         bool reverse_direction_ = false;

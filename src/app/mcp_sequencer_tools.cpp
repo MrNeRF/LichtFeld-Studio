@@ -684,6 +684,7 @@ namespace lfs::app {
                     .properties = json{
                         {"directory", json{{"type", "string"}, {"description", "Directory containing ordered .ply frames"}}},
                         {"fps", json{{"type", "number"}, {"minimum", 1}, {"maximum", 240}, {"description", "Playback frame rate (1-240, default 24)"}}},
+                        {"append", json{{"type", "boolean"}, {"description", "Add an independent source to the existing primary PLY sequence (default: false)"}}},
                         {"numbered_order", json{{"type", "boolean"}, {"description", "Compare ASCII digit runs in filenames by value, breaking ties by filename order (default: true)"}}},
                         {"show_sequencer", json{{"type", "boolean"}, {"description", "Show the sequencer panel (default: true)"}}}},
                     .required = {"directory"}}},
@@ -694,7 +695,8 @@ namespace lfs::app {
 
                 const bool numbered_order = args.value("numbered_order", true);
 
-                return post_and_wait(viewer, [backend, directory, fps, show_sequencer, numbered_order]() -> json {
+                const bool append = args.value("append", false);
+                return post_and_wait(viewer, [backend, directory, fps, show_sequencer, numbered_order, append]() -> json {
                     auto controller = ensure_ready_controller(backend);
                     if (!controller)
                         return json{{"error", controller.error()}};
@@ -703,12 +705,57 @@ namespace lfs::app {
                         backend.set_visible(true);
                     if (!backend.load_ply_sequence)
                         return json{{"error", "load_ply_sequence backend unavailable"}};
-                    if (const auto loaded = backend.load_ply_sequence(directory, fps, numbered_order); !loaded)
+                    if (const auto loaded = backend.load_ply_sequence(directory, fps, numbered_order, append); !loaded)
                         return json{{"error", loaded.error().user_message()}};
 
                     json result = sequencer_state_json(backend, **controller);
                     result["directory"] = directory;
                     return result;
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "sequencer.set_ply_source_playback",
+                .description = "Seek or pause/resume an individual PLY source by scene UUID",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"uuid", json{{"type", "string"}}},
+                        {"frame", json{{"type", "integer"}, {"minimum", 0}}},
+                        {"playing", json{{"type", "boolean"}}}},
+                    .required = {"uuid"}}},
+            [viewer, backend](const json& args) -> json {
+                if (!args.is_object() || !args.contains("uuid") || !args["uuid"].is_string() ||
+                    args["uuid"].get_ref<const std::string&>().empty())
+                    return json{{"error", "uuid must be a non-empty string"}};
+                const auto uuid = args["uuid"].get<std::string>();
+                std::optional<size_t> frame;
+                if (const auto it = args.find("frame"); it != args.end() && !it->is_null()) {
+                    if (it->is_number_unsigned()) {
+                        frame = it->get<size_t>();
+                    } else if (it->is_number_integer()) {
+                        const auto signed_frame = it->get<int64_t>();
+                        if (signed_frame < 0)
+                            return json{{"error", "frame must be a non-negative integer"}};
+                        frame = static_cast<size_t>(signed_frame);
+                    } else {
+                        return json{{"error", "frame must be a non-negative integer"}};
+                    }
+                }
+                std::optional<bool> playing;
+                if (const auto it = args.find("playing"); it != args.end() && !it->is_null()) {
+                    if (!it->is_boolean())
+                        return json{{"error", "playing must be a boolean"}};
+                    playing = it->get<bool>();
+                }
+                return post_and_wait(viewer, [backend, uuid, frame, playing]() -> json {
+                    auto controller = ensure_ready_controller(backend);
+                    if (!controller)
+                        return json{{"error", controller.error()}};
+                    if (!backend.set_ply_source_playback || !backend.set_ply_source_playback(uuid, frame, playing))
+                        return json{{"error", "PLY source unavailable or frame out of range"}};
+                    return sequencer_state_json(backend, **controller);
                 });
             });
 

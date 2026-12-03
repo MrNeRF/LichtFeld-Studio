@@ -16,6 +16,7 @@
 #include "gui/rmlui/rmlui_system_interface.hpp"
 #include "gui/rmlui/rmlui_vk_backend.hpp"
 #include "gui/rmlui/sdl_rml_key_mapping.hpp"
+#include "gui/sequencer_ui_manager.hpp"
 #include "gui/viewport_gizmo_geometry.hpp"
 #include "input/input_controller.hpp"
 #include "internal/resource_paths.hpp"
@@ -26,11 +27,13 @@
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <RmlUi/Core/Input.h>
 #include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -186,6 +189,7 @@ namespace lfs::vis::gui {
             applyProjectDragOverlay();
             applySideDocks();
             attachToolbarDragListeners();
+            updateSourceTransport();
             if (vram_hud_)
                 vram_hud_->onDocumentLoaded(document_);
         } catch (const std::exception& e) {
@@ -277,6 +281,7 @@ namespace lfs::vis::gui {
             applyProjectDragOverlay();
             applySideDocks();
             attachToolbarDragListeners();
+            updateSourceTransport();
             if (vram_hud_)
                 vram_hud_->onDocumentLoaded(document_);
             updateToolbarRoots();
@@ -391,6 +396,172 @@ namespace lfs::vis::gui {
             vram_hud_->setViewportGeometry(
                 viewport_content_offset_, 0.0f,
                 vp_size_.x - viewport_content_offset_, vp_size_.y);
+    }
+
+    void RmlViewportOverlay::setSourceTransport(SequencerUIManager& manager,
+                                                std::optional<PlySourceTransport> state) {
+        source_transport_manager_ = &manager;
+        if (source_transport_ == state)
+            return;
+        if (document_ && source_transport_ &&
+            (!state || source_transport_->uuid != state->uuid)) {
+            syncing_source_transport_ = true;
+            for (const char* id : {"ply-source-frame-number", "ply-source-fps"}) {
+                if (auto* field = document_->GetElementById(id); field && field->IsPseudoClassSet("focus"))
+                    field->Blur();
+            }
+            syncing_source_transport_ = false;
+        }
+        source_transport_ = std::move(state);
+        updateSourceTransport();
+        markRenderNeeded(RenderReason::DocumentSync);
+    }
+
+    void RmlViewportOverlay::SourceTransportListener::ProcessEvent(Rml::Event& event) {
+        auto* el = event.GetCurrentElement();
+        if (!owner || !el || !owner->source_transport_manager_)
+            return;
+        const auto& id = el->GetId();
+        if (!owner->source_transport_ || owner->syncing_source_transport_)
+            return;
+        const auto& source = *owner->source_transport_;
+        if (source.frame_count == 0)
+            return;
+        PlySourceTransportCommand command;
+        if (id == "ply-source-play")
+            command.toggle = true;
+        else if (id == "ply-source-reverse")
+            command.reverse = !source.reverse;
+        else if (id == "ply-source-first")
+            command.frame = 0;
+        else if (id == "ply-source-previous")
+            command.frame = source.requested_frame > 0 ? source.requested_frame - 1 : 0;
+        else if (id == "ply-source-next")
+            command.frame = std::min(source.requested_frame + 1, source.frame_count - 1);
+        else if (id == "ply-source-last")
+            command.frame = source.frame_count - 1;
+        else if (id == "ply-source-repeat")
+            command.loop = source.loop == LoopMode::ONCE   ? LoopMode::LOOP
+                           : source.loop == LoopMode::LOOP ? LoopMode::PING_PONG
+                                                           : LoopMode::ONCE;
+        else if (auto* input = dynamic_cast<Rml::ElementFormControlInput*>(el)) {
+            const bool scrub = id == "ply-source-frame";
+            if (!scrub && event.GetId() == Rml::EventId::Change &&
+                !event.GetParameter<bool>("linebreak", false))
+                return;
+            const auto value = input->GetValue();
+            if (id == "ply-source-fps") {
+                const auto fps = parsePlySequenceFps(value);
+                if (fps && *fps != source.fps)
+                    command.fps = *fps;
+            } else if (scrub) {
+                const float frame = std::round(event.GetParameter<float>("value", -1.0f));
+                if (std::isfinite(frame) && frame >= 0.0f && static_cast<double>(frame) < static_cast<double>(source.frame_count))
+                    command.frame = static_cast<size_t>(frame);
+            } else {
+                size_t frame = 0;
+                const auto end = value.data() + value.size();
+                const auto converted = std::from_chars(value.data(), end, frame);
+                if (converted.ec == std::errc{} && converted.ptr == end && frame > 0 &&
+                    frame <= source.frame_count && frame - 1 != source.requested_frame)
+                    command.frame = frame - 1;
+            }
+            if (!scrub) {
+                owner->syncing_source_transport_ = true;
+                if (id == "ply-source-fps")
+                    input->SetValue(std::format("{:g}", command.fps.value_or(source.fps)));
+                else
+                    input->SetValue(std::format("{}", command.frame.value_or(source.requested_frame) + 1));
+                if (event.GetId() == Rml::EventId::Change)
+                    input->Blur();
+                owner->syncing_source_transport_ = false;
+            }
+        }
+        if (command.toggle || command.frame || command.fps || command.loop || command.reverse) {
+            if (auto state = owner->source_transport_manager_->applyPlySourceTransport(source.uuid, command)) {
+                owner->setSourceTransport(*owner->source_transport_manager_, std::move(state));
+            } else if (id == "ply-source-frame-number" || id == "ply-source-fps") {
+                auto* input = static_cast<Rml::ElementFormControlInput*>(el);
+                owner->syncing_source_transport_ = true;
+                input->SetValue(id == "ply-source-fps" ? std::format("{:g}", source.fps)
+                                                       : std::format("{}", source.requested_frame + 1));
+                owner->syncing_source_transport_ = false;
+            }
+        }
+        event.StopPropagation();
+    }
+
+    void RmlViewportOverlay::updateSourceTransport() {
+        if (!document_)
+            return;
+        auto* group = document_->GetElementById("ply-source-transport");
+        if (!group)
+            return;
+        if (!group->HasAttribute("data-transport-ready")) {
+            group->SetAttribute("data-transport-ready", true);
+            source_transport_listener_.owner = this;
+            for (const char* id : {"ply-source-first", "ply-source-previous", "ply-source-reverse", "ply-source-play",
+                                   "ply-source-next", "ply-source-last", "ply-source-repeat"}) {
+                if (auto* button = document_->GetElementById(id))
+                    button->AddEventListener(Rml::EventId::Click, &source_transport_listener_);
+            }
+            if (auto* frame = document_->GetElementById("ply-source-frame"))
+                frame->AddEventListener(Rml::EventId::Change, &source_transport_listener_);
+            for (const char* id : {"ply-source-frame-number", "ply-source-fps"}) {
+                if (auto* field = document_->GetElementById(id)) {
+                    field->AddEventListener(Rml::EventId::Change, &source_transport_listener_);
+                    field->AddEventListener(Rml::EventId::Blur, &source_transport_listener_);
+                }
+            }
+        }
+        group->SetClass("hidden", !source_transport_);
+        if (!source_transport_)
+            return;
+
+        const auto& state = *source_transport_;
+        auto* play = document_->GetElementById("ply-source-play");
+        auto* icon = document_->GetElementById("ply-source-play-icon");
+        auto* reverse = document_->GetElementById("ply-source-reverse");
+        auto* repeat = document_->GetElementById("ply-source-repeat");
+        auto* range = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById("ply-source-frame"));
+        if (!play || !icon || !reverse || !repeat || !range)
+            return;
+        const auto set_attribute = [](Rml::Element& element, const char* name, const char* value) {
+            if (element.GetAttribute<Rml::String>(name, "") != value)
+                element.SetAttribute(name, value);
+        };
+        set_attribute(*play, "data-tooltip", state.playing ? "tooltip.seq_pause" : "tooltip.seq_play");
+        set_attribute(*icon, "src", state.playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+        reverse->SetClass("active", state.reverse);
+        set_attribute(*reverse, "aria-pressed", state.reverse ? "true" : "false");
+        repeat->SetClass("active", state.loop != LoopMode::ONCE);
+        repeat->SetClass("ping-pong", state.loop == LoopMode::PING_PONG);
+        set_attribute(*repeat, "aria-pressed", state.loop != LoopMode::ONCE ? "true" : "false");
+        const auto* loop_tooltip = state.loop == LoopMode::ONCE   ? "sequencer.source_once"
+                                   : state.loop == LoopMode::LOOP ? "sequencer.source_loop"
+                                                                  : "sequencer.source_pingpong";
+        set_attribute(*repeat, "data-tooltip", loop_tooltip);
+        syncing_source_transport_ = true;
+        const auto max_frame = std::format("{}", state.frame_count > 1 ? state.frame_count - 1 : 1);
+        if (range->GetAttribute<Rml::String>("max", "") != max_frame)
+            range->SetAttribute("max", max_frame);
+        if (range->IsDisabled() != (state.frame_count < 2))
+            range->SetDisabled(state.frame_count < 2);
+        const auto frame_value = std::format("{}", state.requested_frame);
+        if (range->GetValue() != frame_value)
+            range->SetValue(frame_value);
+        auto update_field = [&](const char* id, const std::string& value) {
+            auto* field = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById(id));
+            if (field && !field->IsPseudoClassSet("focus") && field->GetValue() != value)
+                field->SetValue(value);
+        };
+        update_field("ply-source-frame-number", std::format("{}", state.requested_frame + 1));
+        update_field("ply-source-fps", std::format("{:g}", state.fps));
+        syncing_source_transport_ = false;
+        auto* total = document_->GetElementById("ply-source-frame-total");
+        const auto count = std::format("/ {}", state.frame_count);
+        if (total && total->GetInnerRML() != count)
+            total->SetInnerRML(count);
     }
 
     void RmlViewportOverlay::SideDockListener::ProcessEvent(Rml::Event& event) {
@@ -671,6 +842,7 @@ namespace lfs::vis::gui {
         apply_left_toolbar_offset("primary-utility-toolbar", toolbar_inset_);
         apply_left_toolbar_offset("secondary-utility-toolbar", toolbar_inset_);
         attachToolbarDragListeners();
+        updateSourceTransport();
         applyToolbarPosition();
         applied_primary_toolbar_x_ = primary_toolbar_x_;
         applied_primary_toolbar_width_ = primary_toolbar_width_;
@@ -1497,6 +1669,7 @@ namespace lfs::vis::gui {
         applyProjectDragOverlay();
         applySideDocks();
         attachToolbarDragListeners();
+        updateSourceTransport();
         if (vram_hud_)
             vram_hud_->onDocumentLoaded(document_);
     }

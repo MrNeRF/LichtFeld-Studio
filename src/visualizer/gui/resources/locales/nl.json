@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "Populariteitsgegevens niet beschikbaar."
   },
   "sequencer": {
+    "source_sampling_fps": "Bemonsteringsfrequentie van het voorbeeld (FPS)",
+    "source_frame_number": "Ga naar frame (vanaf 1)",
+    "source_first": "Eerste frame",
+    "source_previous": "Vorig frame",
+    "source_reverse": "Afspeelrichting omkeren",
+    "source_next": "Volgend frame",
+    "source_last": "Laatste frame",
+    "source_once": "Herhalen: eenmaal",
+    "source_loop": "Herhalen: lus",
+    "source_pingpong": "Herhalen: heen en terug",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Verspreiden",
     "reveal_effect_unroll": "Uitrollen",
@@ -2933,6 +2943,9 @@
     "import_group_frames": "{} ({} frames)",
     "import_duplicate_frames": "Dubbele framenummers",
     "import_missing_frames": "Ontbrekende framenummers",
+    "add_ply_sequence": "PLY-reeks toevoegen…",
+    "ply_sequence_nonportable_frame": "Geef het PLY-frame een naam zonder dubbele punten of backslashes: {}",
+    "video_hide_added_ply_sequences": "Verberg de toegevoegde PLY-reeksen voordat je de video exporteert.",
     "load_ply_sequence": "PLY-reeks laden…"
   },
   "file_association": {

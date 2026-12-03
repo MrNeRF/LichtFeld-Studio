@@ -970,6 +970,8 @@ namespace lfs::io::project {
                     "SEQR is missing inline timeline, clips, controller state, or preferences",
                     "SEQR");
             }
+            bool primary_seen = false;
+            size_t clip_index = 0;
             for (const auto& clip :
                  root["ply_sequences"]) {
                 if (!clip.is_object() ||
@@ -981,6 +983,42 @@ namespace lfs::io::project {
                         "SEQR clip FPS is canonical; the UI mirror must not be serialized",
                         "SEQR.ply_sequences.fps");
                 }
+                for (const auto* key : {"directory_hint", "node_name", "node_uuid", "directory_reference_uuid"}) {
+                    const auto value = clip.find(key);
+                    if (value != clip.end() && !value->is_null() && !value->is_string()) {
+                        return fail<void>(lfs::ErrorCode::DataLoss,
+                                          std::format("SEQR PLY clip field '{}' must be a string or null", key),
+                                          std::format("SEQR.ply_sequences.{}", key));
+                    }
+                }
+                if (const auto frames = clip.find("frames"); frames != clip.end()) {
+                    if (!frames->is_array())
+                        return fail<void>(lfs::ErrorCode::DataLoss, "SEQR PLY frames must be an array",
+                                          "SEQR.ply_sequences.frames");
+                    for (const auto& frame : *frames) {
+                        if (!frame.is_object() || !frame.contains("locator") || !frame["locator"].is_string() ||
+                            !frame.contains("node_name") || !frame["node_name"].is_string() ||
+                            !frame.contains("node_uuid") || !frame["node_uuid"].is_string()) {
+                            return fail<void>(lfs::ErrorCode::DataLoss,
+                                              "SEQR PLY frames require string locator, node name and UUID fields",
+                                              "SEQR.ply_sequences.frames");
+                        }
+                    }
+                }
+                const auto primary = clip.find("primary");
+                if (primary != clip.end() && !primary->is_boolean()) {
+                    return fail<void>(lfs::ErrorCode::DataLoss,
+                                      "SEQR PLY clip primary flag must be boolean",
+                                      "SEQR.ply_sequences.primary");
+                }
+                if (clip.value("primary", clip_index == 0)) {
+                    if (primary_seen)
+                        return fail<void>(lfs::ErrorCode::DataLoss,
+                                          "SEQR contains more than one primary PLY sequence",
+                                          "SEQR.ply_sequences.primary");
+                    primary_seen = true;
+                }
+                ++clip_index;
             }
             return {};
         }

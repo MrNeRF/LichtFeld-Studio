@@ -2845,6 +2845,16 @@
     "popularity_unavailable": "인기도 데이터를 사용할 수 없습니다."
   },
   "sequencer": {
+    "source_sampling_fps": "미리 보기 샘플링 속도 (FPS)",
+    "source_frame_number": "프레임으로 이동 (1부터)",
+    "source_first": "첫 프레임",
+    "source_previous": "이전 프레임",
+    "source_reverse": "재생 방향 전환",
+    "source_next": "다음 프레임",
+    "source_last": "마지막 프레임",
+    "source_once": "반복: 한 번",
+    "source_loop": "반복: 루프",
+    "source_pingpong": "반복: 왕복",
     "reveal_effect_magic": "마법",
     "reveal_effect_spread": "확산",
     "reveal_effect_unroll": "펼치기",
@@ -2933,6 +2943,9 @@
     "import_group_frames": "{} ({}프레임)",
     "import_duplicate_frames": "중복 프레임 번호",
     "import_missing_frames": "누락된 프레임 번호",
+    "add_ply_sequence": "PLY 시퀀스 추가…",
+    "ply_sequence_nonportable_frame": "PLY 프레임 이름에서 콜론과 역슬래시를 제거하세요: {}",
+    "video_hide_added_ply_sequences": "비디오를 내보내기 전에 추가한 PLY 시퀀스를 숨기세요.",
     "load_ply_sequence": "PLY 시퀀스 불러오기…"
   },
   "file_association": {
