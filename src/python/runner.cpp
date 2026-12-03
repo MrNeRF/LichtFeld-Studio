@@ -2484,6 +2484,21 @@ def _lfs_format_code(code, comment_preamble):
         return result;
     }
 
+    void reset_slam_project() {
+        if (!Py_IsInitialized())
+            return;
+        const GilAcquire gil;
+        auto* module = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.slam_panel");
+        if (!module)
+            return;
+        auto* result = PyObject_CallMethod(module, "reset_project", nullptr);
+        if (!result) {
+            PyErr_Print();
+            LOG_ERROR("Failed to reset Camera Tracking for the new project");
+        }
+        Py_XDECREF(result);
+    }
+
     bool open_slam_capture(const std::filesystem::path& path,
                            const bool auto_start,
                            const std::filesystem::path& output_path) {

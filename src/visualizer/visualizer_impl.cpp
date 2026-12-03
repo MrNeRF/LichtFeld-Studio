@@ -3847,7 +3847,7 @@ namespace lfs::vis {
             loader_params = data_loader_->getParameters();
         }
         if (auto created = project_lifecycle_->newProject(
-                ProjectSwitchDisposition::DiscardChanges);
+                ProjectSwitchDisposition::DiscardChanges, project::ProjectLifecycle::NewProjectPurpose::ReplaceLoad);
             !created) {
             LOG_ERROR(
                 "Replace-load session reset failed: {}",

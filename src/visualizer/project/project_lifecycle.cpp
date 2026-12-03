@@ -12,6 +12,7 @@
 #include "io/capture_omit_filter.hpp"
 #include "io/project_operations.hpp"
 #include "io/sfm_observation_chapter.hpp"
+#include "python/runner.hpp"
 
 #include "core/assert.hpp"
 #include "core/checkpoint_format.hpp"
@@ -9809,7 +9810,7 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::newProject(
-        const ProjectSwitchDisposition disposition) {
+        const ProjectSwitchDisposition disposition, const NewProjectPurpose purpose) {
         if (auto preflight =
                 preflightSwitch(disposition);
             !preflight) {
@@ -9833,7 +9834,7 @@ namespace lfs::vis::project {
             return lfs::Status::failure(
                 std::move(created).error());
         }
-        if (deferCollisionSwitch([this, disposition] { return newProject(disposition); }))
+        if (deferCollisionSwitch([this, disposition, purpose] { return newProject(disposition, purpose); }))
             return {};
         if (!viewer_.getDataLoader() ||
             !viewer_.getDataLoader()->clearScene()) {
@@ -9843,6 +9844,8 @@ namespace lfs::vis::project {
                 "The scene clear request was rejected before switching projects",
                 "project.new");
         }
+        if (purpose == NewProjectPurpose::NewDocument)
+            lfs::python::reset_slam_project();
         stopHydrationThreads();
         cached_project_info_.reset();
         cached_bound_checkpoint_iteration_.reset();
