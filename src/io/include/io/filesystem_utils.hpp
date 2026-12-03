@@ -252,8 +252,15 @@ namespace lfs::io {
             std::error_code ec;
             size_t scanned_entries = 0;
             const auto traversal_root = lfs::core::native_fs::traversal_path(root_path);
+            std::unordered_set<std::string> visited_dirs;
+            if (const auto canonical_root = lfs::core::native_fs::weakly_canonical(root_path, ec); !ec) {
+                visited_dirs.insert(lfs::core::path_to_utf8(canonical_root));
+            }
+            ec.clear();
+            constexpr auto kDirOpts = std::filesystem::directory_options::skip_permission_denied |
+                                      std::filesystem::directory_options::follow_directory_symlink;
             for (std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(traversal_root),
-                                                                  std::filesystem::directory_options::skip_permission_denied,
+                                                                  kDirOpts,
                                                                   ec),
                  end;
                  !ec && it != end;
@@ -267,10 +274,17 @@ namespace lfs::io {
                 const auto& entry = *it;
                 std::error_code file_ec;
                 if (!entry.is_regular_file(file_ec) || file_ec) {
-                    if (on_dir && entry.is_directory(file_ec) && !file_ec) {
-                        const std::filesystem::path rel = entry.path().lexically_relative(traversal_root);
-                        if (!rel.empty())
-                            on_dir(root_path / rel);
+                    if (entry.is_directory(file_ec) && !file_ec) {
+                        std::error_code canon_ec;
+                        const auto canonical_dir = lfs::core::native_fs::weakly_canonical(entry.path(), canon_ec);
+                        if (it.depth() >= 32 ||
+                            (!canon_ec && !visited_dirs.insert(lfs::core::path_to_utf8(canonical_dir)).second)) {
+                            it.disable_recursion_pending();
+                        } else if (on_dir) {
+                            const std::filesystem::path rel = entry.path().lexically_relative(traversal_root);
+                            if (!rel.empty())
+                                on_dir(root_path / rel);
+                        }
                     }
                     continue;
                 }
@@ -931,15 +945,31 @@ namespace lfs::io {
         std::error_code ec;
 
         if (recursive) {
+            std::unordered_set<std::string> visited_dirs;
+            if (const auto canonical_root = lfs::core::native_fs::weakly_canonical(root_path, ec); !ec) {
+                visited_dirs.insert(lfs::core::path_to_utf8(canonical_root));
+            }
+            ec.clear();
+            constexpr auto kDirOpts = std::filesystem::directory_options::skip_permission_denied |
+                                      std::filesystem::directory_options::follow_directory_symlink;
             for (std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(root_path),
-                                                                  std::filesystem::directory_options::skip_permission_denied,
+                                                                  kDirOpts,
                                                                   ec),
                  end;
                  !ec && it != end;
                  it.increment(ec)) {
                 std::error_code file_ec;
-                if (!it->is_regular_file(file_ec) || file_ec)
+                if (!it->is_regular_file(file_ec) || file_ec) {
+                    if (it->is_directory(file_ec) && !file_ec) {
+                        std::error_code canon_ec;
+                        const auto canonical_dir = lfs::core::native_fs::weakly_canonical(it->path(), canon_ec);
+                        if (it.depth() >= 32 ||
+                            (!canon_ec && !visited_dirs.insert(lfs::core::path_to_utf8(canonical_dir)).second)) {
+                            it.disable_recursion_pending();
+                        }
+                    }
                     continue;
+                }
                 if (is_image_file(it->path())) {
                     ++count;
                 }

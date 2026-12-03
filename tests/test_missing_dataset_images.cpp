@@ -534,6 +534,73 @@ TEST_F(MissingDatasetImagesTest, TemporalCaptureLoadsObservationsAtTheirSourceTi
     EXPECT_FALSE(incomplete);
 }
 
+TEST_F(MissingDatasetImagesTest, SynchronizedColmapFollowsSymlinkedCamerasAndValidatesLayout) {
+    const fs::path root = temp_dir_ / "sync_colmap";
+    const fs::path sparse = root / "sparse" / "0";
+    write_text_file(sparse / "cameras.txt", "1 PINHOLE 1 1 1 1 0.5 0.5\n");
+    write_text_file(sparse / "images.txt",
+                    "1 1 0 0 0 0 0 0 1 cam01.png\n\n"
+                    "2 1 0 0 0 1 0 0 1 cam02.png\n\n");
+    write_text_file(sparse / "points3D.txt", "1 0 0 1 255 255 255 0\n");
+
+    const fs::path external_cam01 = temp_dir_ / "external_cam01";
+    write_png(external_cam01 / "0000.png");
+    write_png(external_cam01 / "0001.png");
+    fs::create_directories(root / "images");
+#ifndef _WIN32
+    fs::create_directory_symlink(external_cam01, root / "images" / "cam01");
+#else
+    write_png(root / "images" / "cam01" / "0000.png");
+    write_png(root / "images" / "cam01" / "0001.png");
+#endif
+    write_png(root / "images" / "cam02" / "0000.png");
+    write_png(root / "images" / "cam02" / "0001.png");
+
+    // Verify symlink loops do not hang RecursiveFileCache.
+#ifndef _WIN32
+    fs::create_directory_symlink(root / "images", root / "images" / "loop_dir");
+#endif
+
+    const fs::path timestamps = root / "frame_timestamps.json";
+    write_text_file(timestamps, R"([{"frame":0,"timestamp_ns":0},{"frame":1,"timestamp_ns":100000000}])");
+
+    const auto parsed = lfs::training::read_temporal_capture(timestamps, root);
+    ASSERT_TRUE(parsed) << parsed.error().user_message();
+    ASSERT_EQ(parsed->size(), 2u);
+    EXPECT_TRUE(parsed->front().colmap);
+
+    // Symlink loop directory inside images/ is not a camera; remove it before full sync COLMAP load.
+#ifndef _WIN32
+    {
+        lfs::io::RecursiveFileCache cache(root / "images");
+        EXPECT_TRUE(cache.lookup("cam01/0000.png").found());
+        EXPECT_TRUE(cache.lookup("cam02/0001.png").found());
+    }
+    fs::remove(root / "images" / "loop_dir");
+#endif
+
+    lfs::core::param::TrainingParameters params;
+    params.dataset.data_path = timestamps;
+    params.temporal_training = true;
+    const auto loaded = lfs::training::loadTemporalTrainingCapture(params, *parsed);
+    ASSERT_TRUE(loaded) << loaded.error().user_message();
+    ASSERT_EQ(loaded->size(), 2u);
+    EXPECT_EQ(loaded->at(0).capture.cameras.size(), 2u);
+    EXPECT_EQ(loaded->at(1).capture.cameras.size(), 2u);
+
+    // Frame count mismatch across cameras is rejected cleanly.
+    write_png(root / "images" / "cam02" / "0002.png");
+    const auto mismatched = lfs::training::loadTemporalTrainingCapture(params, *parsed);
+    EXPECT_FALSE(mismatched);
+    fs::remove(root / "images" / "cam02" / "0002.png");
+
+    // Non-numeric frame filenames are rejected cleanly.
+    write_png(root / "images" / "cam02" / "badname.png");
+    const auto non_numeric = lfs::training::loadTemporalTrainingCapture(params, *parsed);
+    EXPECT_FALSE(non_numeric);
+    fs::remove(root / "images" / "cam02" / "badname.png");
+}
+
 TEST_F(MissingDatasetImagesTest, TransformsImagePathResolvesUppercasePngWithoutExtension) {
     const fs::path dataset_dir = temp_dir_ / "uppercase_png";
     write_text_file(dataset_dir / "images_8/frame-one.PNG", "image");

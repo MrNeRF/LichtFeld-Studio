@@ -25,6 +25,7 @@
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "dataset.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
@@ -1049,7 +1050,7 @@ namespace lfs::training {
                     .emit(); },
             .allow_random_seed = allow_random_seed,
             .load_seed_points = load_seed_points,
-            .colmap_timed_observations = colmap_observations};
+            .colmap_timed_observations = {colmap_observations.begin(), colmap_observations.end()}};
         if (stop.stop_possible())
             load_options.cancel_requested = [stop] { return stop.stop_requested(); };
 
@@ -1194,6 +1195,10 @@ namespace lfs::training {
         if (!load_seed_points)
             return result;
 
+        const auto available_ram = lfs::io::get_available_physical_memory();
+        const uint64_t seed_ram_budget =
+            available_ram ? std::max<uint64_t>(available_ram / 4, uint64_t{512} << 20) : 0;
+        uint64_t loaded_seed_bytes = 0;
         for (const auto& [index, seed] : timed_seeds) {
             if (stop.stop_requested())
                 return cancelled();
@@ -1204,6 +1209,20 @@ namespace lfs::training {
             if (!points)
                 return invalid(std::format("Cannot load synchronized COLMAP seed '{}': {}",
                                            core::path_to_utf8(seed), points.error()));
+            const uint64_t cloud_bytes =
+                (points->means.is_valid() ? points->means.bytes() : 0) +
+                (points->colors.is_valid() ? points->colors.bytes() : 0);
+            if (seed_ram_budget && cloud_bytes > seed_ram_budget - loaded_seed_bytes) {
+                return std::unexpected(lfs::make_error({
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = std::format(
+                        "Synchronized COLMAP timed seeds exceed the host memory budget ({:.1f} MiB limit)",
+                        static_cast<double>(seed_ram_budget) / (1024.0 * 1024.0)),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            loaded_seed_bytes += cloud_bytes;
             result[index].capture.point_cloud = std::make_shared<core::PointCloud>(std::move(*points));
         }
         if (timed_seeds.empty())

@@ -100,7 +100,7 @@ namespace lfs::io {
         // external seed. Synthetic fallback points do not belong to a capture.
         bool allow_random_seed = true;
         bool load_seed_points = true;
-        std::span<const ColmapTimedObservation> colmap_timed_observations = {};
+        std::vector<ColmapTimedObservation> colmap_timed_observations = {};
     };
 
     class LoadCancelledError : public std::runtime_error {
