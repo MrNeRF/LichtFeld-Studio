@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lfs::core {
@@ -61,6 +62,12 @@ namespace lfs::core {
         Camera(const Camera&) = delete;
         Camera& operator=(const Camera&) = delete;
         Camera(Camera&& other) noexcept;
+        // Re-identifies an imported observation before it is inserted into a scene.
+        Camera(Camera&& other, int observation_uid) noexcept
+            : Camera(std::move(other)) {
+            _uid = observation_uid;
+            _photograph_uid.reset();
+        }
         Camera& operator=(Camera&& other) noexcept;
 
         // Initialize GPU tensors on demand
@@ -278,6 +285,8 @@ namespace lfs::core {
         }
         int uid() const noexcept { return _uid; }
         int camera_id() const noexcept { return _camera_id; }
+        std::optional<double> capture_seconds() const noexcept { return _capture_seconds; }
+        void set_capture_seconds(std::optional<double> seconds) noexcept { _capture_seconds = seconds; }
         // The scene camera a pinhole view is cut from; any other camera is its own photograph.
         int photograph_uid() const noexcept { return _photograph_uid.value_or(_uid); }
 
@@ -318,6 +327,7 @@ namespace lfs::core {
         int _uid = -1;
         int _camera_id = 0;
         std::optional<int> _photograph_uid;
+        std::optional<double> _capture_seconds;
         float _focal_x = 0.f;
         float _focal_y = 0.f;
         float _center_x = 0.f;

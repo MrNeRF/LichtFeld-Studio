@@ -36,7 +36,7 @@ namespace lfs::training {
     // Robust per-camera affine fit of each depth prior against the point cloud.
     // The GPU projection runs serially on the calling thread; the CPU RANSAC
     // fits drain on a worker pool and overlap the next camera's depth decode.
-    // Keyed by camera image_name; returns raw pre-aggregation anchors (both the
+    // Keyed by depthAnchorCameraKey; returns raw pre-aggregation anchors (both the
     // disparity and depth candidates), so the caller resolves the dataset prior.
     // The optional progress callback fires once per depth camera as it is
     // projected, with (done, total_depth_cameras).
@@ -48,6 +48,7 @@ namespace lfs::training {
         const lfs::core::Camera& cam, int tile_x, int tile_y);
 
     using DepthAnchorProgress = std::function<void(std::size_t done, std::size_t total)>;
+    [[nodiscard]] std::string depthAnchorCameraKey(const lfs::core::Camera& camera);
     [[nodiscard]] RawDepthAnchorMap computeRawDepthAnchors(
         const lfs::core::Tensor& means,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,

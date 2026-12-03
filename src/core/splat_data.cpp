@@ -2840,6 +2840,26 @@ namespace lfs::core {
         const PointCloud& pcd,
         int capacity,
         SplatTensorAllocator tensor_allocator) {
+        auto result = init_model_from_pointcloud(params, std::move(scene_center), pcd, capacity,
+                                                 std::move(tensor_allocator), {});
+        if (!result)
+            return std::unexpected(std::string(result.error().user_message()));
+        return std::move(*result);
+    }
+
+    std::expected<SplatData, lfs::Error> init_model_from_pointcloud(
+        const param::TrainingParameters& params,
+        Tensor scene_center,
+        const PointCloud& pcd,
+        int capacity,
+        SplatTensorAllocator tensor_allocator,
+        std::span<const std::size_t> cohort_ends) {
+        const auto failure = [](lfs::ErrorCode code, std::string message, lfs::core::SourceSite site) {
+            return std::unexpected(lfs::make_error({.code = code,
+                                                    .domain = lfs::ErrorDomain::Core,
+                                                    .user_message = std::move(message),
+                                                    .detection = site}));
+        };
 
         try {
             LOG_DEBUG("=== init_model_from_pointcloud starting ===");
@@ -2886,7 +2906,7 @@ namespace lfs::core {
                 if (!pcd.means.is_valid() || !pcd.colors.is_valid()) {
                     LOG_ERROR("Point cloud has invalid means or colors: means.is_valid()={}, colors.is_valid()={}",
                               pcd.means.is_valid(), pcd.colors.is_valid());
-                    return std::unexpected("Point cloud has invalid means or colors");
+                    return failure(lfs::ErrorCode::InvalidArgument, "Point cloud has invalid means or colors", LFS_SOURCE_SITE_CURRENT());
                 }
 
                 LOG_DEBUG("  Converting pcd.means to CUDA...");
@@ -2947,6 +2967,26 @@ namespace lfs::core {
             };
 
             const size_t num_points = positions.size(0);
+            if (!cohort_ends.empty() &&
+                (cohort_ends.front() == 0 || cohort_ends.back() != num_points ||
+                 std::adjacent_find(cohort_ends.begin(), cohort_ends.end(), std::greater_equal{}) != cohort_ends.end() ||
+                 params.optimization.random))
+                return failure(lfs::ErrorCode::InvalidArgument, "Invalid point cloud seed cohorts", LFS_SOURCE_SITE_CURRENT());
+            // Temporal seed scales are computed within each capture cohort.
+            const bool use_mrnf_seed_scaling =
+                cohort_ends.empty() && param::is_mrnf_strategy(params.optimization.strategy);
+            const auto initial_neighbor_distances = [&](const Tensor& rows) {
+                if (cohort_ends.empty())
+                    return compute_mean_neighbor_distances(rows);
+                std::vector<Tensor> local_distances;
+                local_distances.reserve(cohort_ends.size());
+                std::size_t first = 0;
+                for (const auto end : cohort_ends) {
+                    local_distances.push_back(compute_mean_neighbor_distances(rows.slice(0, first, end)));
+                    first = end;
+                }
+                return Tensor::cat(local_distances, 0);
+            };
             const int64_t feature_shape = static_cast<int64_t>(
                 std::pow(params.optimization.sh_degree + 1, 2));
 
@@ -3032,13 +3072,13 @@ namespace lfs::core {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
 
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (use_mrnf_seed_scaling) {
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_, scaling_);
                     else
                         scaling_.zero_();
                 } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_).clamp_min(1e-7f);
+                    auto nn_dist = initial_neighbor_distances(means_).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
                     scaling_.copy_from(nn_dist
                                            .mul(params.optimization.init_scaling)
@@ -3070,12 +3110,12 @@ namespace lfs::core {
                 }
 
                 Tensor scaling_temp;
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (use_mrnf_seed_scaling) {
                     scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
                 } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_temp).clamp_min(1e-7f);
+                    auto nn_dist = initial_neighbor_distances(means_temp).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
                     scaling_temp = nn_dist
                                        .mul(params.optimization.init_scaling)
@@ -3134,8 +3174,12 @@ namespace lfs::core {
             return result;
 
         } catch (const std::exception& e) {
-            return std::unexpected(
-                std::format("Failed to initialize SplatData: {}", e.what()));
+            return std::unexpected(lfs::make_error({
+                .code = lfs::ErrorCode::Internal,
+                .domain = lfs::ErrorDomain::Core,
+                .user_message = std::format("Failed to initialize SplatData: {}", e.what()),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
         }
     }
 

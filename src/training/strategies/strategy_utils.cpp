@@ -405,7 +405,8 @@ namespace lfs::training {
 
     size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                              const AdamOptimizer* optimizer,
-                             const size_t transient_bytes_per_gaussian) {
+                             const size_t transient_bytes_per_gaussian,
+                             const size_t additional_state_bytes_per_gaussian) {
         // Blocks the pool caches without using would otherwise look taken.
         lfs::core::Tensor::trim_device_memory_pool();
         size_t free_bytes = 0;
@@ -435,6 +436,7 @@ namespace lfs::training {
         const double per_gaussian =
             static_cast<double>(ledger.total_bytes) / static_cast<double>(n) +
             static_cast<double>(kStrategyBytesPerGaussian) +
+            static_cast<double>(additional_state_bytes_per_gaussian) +
             kArenaViewVariance * static_cast<double>(arena_bytes) / static_cast<double>(n);
 
         // The arena's growth headroom is needed while it commits in forward;
@@ -540,11 +542,13 @@ namespace lfs::training {
     size_t clamp_growth_to_vram(const size_t requested,
                                 const lfs::core::SplatData& splat_data,
                                 const AdamOptimizer* optimizer,
-                                const size_t transient_bytes_per_gaussian) {
+                                const size_t transient_bytes_per_gaussian,
+                                const size_t additional_state_bytes_per_gaussian) {
         if (requested == 0) {
             return 0;
         }
-        const size_t limit = vram_growth_limit(splat_data, optimizer, transient_bytes_per_gaussian);
+        const size_t limit = vram_growth_limit(splat_data, optimizer, transient_bytes_per_gaussian,
+                                               additional_state_bytes_per_gaussian);
         if (limit >= requested) {
             return requested;
         }

@@ -4,16 +4,31 @@
 #include "core/camera.hpp"
 #include "core/error_envelope.hpp"
 #include "core/error_latch.hpp"
+#include "core/image_io.hpp"
+#include "core/native_fs.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "io/project_document.hpp"
+#include "licht_test_support.hpp"
+#include "training/components/temporal_motion_state.hpp"
+#include "training/strategies/mcmc.hpp"
+#include "training/strategies/mrnf.hpp"
 #include "training/trainer.hpp"
+#include "training/training_setup.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <string_view>
 
 namespace lfs::training {
@@ -23,7 +38,8 @@ namespace lfs::training {
             trainer.params_.optimization.headless = headless;
             trainer.params_.optimization.gut = gut;
             trainer.params_.optimization.undistort = undistort;
-            return trainer.train_step(1, &camera, {});
+            Trainer::CameraBatch batch;
+            return trainer.train_step(1, &camera, {}, batch, {});
         }
 
         static core::Tensor random_background(Trainer& trainer, int width, int height, int iteration) {
@@ -123,5 +139,116 @@ namespace {
         using Access = lfs::training::TrainerCameraErrorTestAccess;
         EXPECT_EQ(Access::random_background(trainer, 8, 6, 1).shape(), TensorShape({3, 6, 8}));
         EXPECT_EQ(Access::random_background(trainer, 6, 8, 2).shape(), TensorShape({3, 8, 6}));
+    }
+
+    TEST_F(TrainingCameraErrors, MrnfTemporalExportExcludesDeletedRowsAndTheirMotion) {
+        using namespace lfs::training;
+        const lfs::test::licht::TemporaryDirectory directory("mrnf-temporal-export");
+        SplatData model(
+            0, Tensor::from_vector(std::vector<float>{1.f, 0.f, 2.f, 2.f, 0.f, 2.f, 3.f, 0.f, 2.f}, {3, 3}, Device::CUDA),
+            Tensor::full({3, 1, 3}, 0.2f, Device::CUDA),
+            Tensor{}, Tensor::full({3, 3}, -2.f, Device::CUDA),
+            Tensor::from_vector(std::vector<float>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f},
+                                {3, 4}, Device::CUDA),
+            Tensor::zeros({3, 1}, Device::CUDA), 1.f);
+        auto strategy = std::make_unique<MRNF>(model);
+        auto options = param::OptimizationParameters::mrnf_defaults();
+        options.max_cap = 3;
+        options.gut = false;
+        strategy->initialize(options);
+        const std::array motion{
+            TemporalMotion{.center_seconds = 0.25},
+            TemporalMotion{.center_seconds = 0.50},
+            TemporalMotion{.center_seconds = 0.75},
+        };
+        strategy->initialize_temporal_motion(motion);
+        param::TrainingParameters params;
+        params.temporal_training = true;
+        params.apply_temporal_defaults();
+        params.optimization.max_cap = 3;
+        params.optimization.sh_degree = 0;
+        params.dataset.output_path = directory.path;
+        params.dataset.output_name = "temporal";
+        params.export_formats = {param::OutputFormat::PLY};
+        std::stringstream checkpoint;
+        const auto written = serialize_checkpoint(checkpoint, 1, *strategy, params, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(written) << lfs::format_for_developer(written.error());
+
+        const auto image = directory.path / "view.png";
+        lfs::test::licht::write_file_bytes(image, lfs::test::licht::one_pixel_png());
+        const auto group = scene.addGroup("Cameras");
+        for (int i = 0; i < 4; ++i) {
+            auto camera = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                32.f, 32.f, 16.f, 16.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                std::to_string(i), image, std::filesystem::path{}, 32, 32, i);
+            camera->set_capture_seconds(i * 0.25);
+            const auto id = scene.addCamera(std::to_string(i), group, camera);
+            scene.setCameraTrainingEnabled(id, i == 1 || i == 2);
+        }
+        scene.setTrainingModelNode(scene.addSplat("Model", std::make_unique<SplatData>(model.clone())));
+        Trainer trainer(scene);
+        auto active = scene.getActiveCameras();
+        ASSERT_EQ(active.size(), 2u);
+        const auto checkpoint_path = directory.path / "temporal.resume";
+        lfs::test::licht::write_file_bytes(checkpoint_path, std::as_bytes(std::span(checkpoint.view())));
+        auto initialized = trainer.initialize(params, active);
+        ASSERT_TRUE(initialized) << initialized.error();
+        const auto saved_time = active.front()->capture_seconds();
+        active.front()->set_capture_seconds(std::nullopt);
+        EXPECT_FALSE(trainer.load_checkpoint(checkpoint, written->bytes));
+        EXPECT_FALSE(trainer.temporal_observation_range());
+        active.front()->set_capture_seconds(saved_time);
+        params.resume_checkpoint = checkpoint_path;
+        auto restored = trainer.initialize(params);
+        ASSERT_TRUE(restored) << restored.error();
+        auto static_params = params;
+        static_params.temporal_training = false;
+        EXPECT_FALSE(trainer.initialize(static_params, active, Trainer::TemporalInitialization{motion}));
+        EXPECT_EQ(trainer.get_current_iteration(), 1);
+        ASSERT_TRUE(trainer.temporal_observation_range());
+        EXPECT_DOUBLE_EQ(trainer.temporal_observation_range()->first_seconds, 0.25);
+        EXPECT_DOUBLE_EQ(trainer.temporal_observation_range()->last_seconds, 0.5);
+        ASSERT_EQ(trainer.get_strategy().get_model().size(), 3u);
+        auto& restored_model = trainer.get_strategy_mutable().get_model();
+        restored_model.deleted() = Tensor::from_vector(std::vector<int>{0, 1, 0}, {3}, Device::CUDA).to(DataType::Bool);
+        const auto saved = export_final_splats(trainer, params);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_EQ(restored_model.size(), 3u);
+        const auto output = directory.path / "temporal.ply";
+
+        std::ifstream ply(output, std::ios::binary);
+        ASSERT_TRUE(ply.is_open());
+        std::vector<std::string> properties;
+        bool selected_time_range = false;
+        bool two_vertices = false;
+        for (std::string line; std::getline(ply, line) && line != "end_header";) {
+            selected_time_range |= line == "comment lichtfeld_time_range 0.25 0.5";
+            two_vertices |= line == "element vertex 2";
+            if (line.starts_with("property float "))
+                properties.push_back(line.substr(15));
+        }
+        EXPECT_TRUE(selected_time_range);
+        ASSERT_TRUE(two_vertices);
+        const auto x = std::ranges::find(properties, "x");
+        const auto time = std::ranges::find(properties, "time_seconds");
+        ASSERT_NE(x, properties.end());
+        ASSERT_NE(time, properties.end());
+        std::vector<float> row(properties.size());
+        for (const size_t source : {0, 2}) {
+            ASSERT_TRUE(ply.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float)));
+            EXPECT_FLOAT_EQ(row[x - properties.begin()], static_cast<float>(source + 1));
+            EXPECT_FLOAT_EQ(row[time - properties.begin()], static_cast<float>(motion[source].center_seconds));
+        }
+        EXPECT_EQ(ply.peek(), std::char_traits<char>::eof());
+
+        auto invalid_motion = motion;
+        invalid_motion.front().center_seconds = std::numeric_limits<double>::max();
+        dynamic_cast<MRNF&>(trainer.get_strategy_mutable()).restore_temporal_motion(std::make_unique<TemporalMotionState>(invalid_motion));
+        params.dataset.output_name = "invalid-motion";
+        const auto failed = export_final_splats(trainer, params);
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error().code(), lfs::ErrorCode::InvalidArgument);
+        EXPECT_FALSE(native_fs::exists(directory.path / "invalid-motion.ply"));
     }
 } // namespace

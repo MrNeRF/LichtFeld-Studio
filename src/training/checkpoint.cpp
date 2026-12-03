@@ -8,6 +8,7 @@
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -584,6 +585,18 @@ namespace lfs::training {
             // calibration correction field adds no flag (it follows the JSON).
             header.version = save_popspa ? lfs::core::CHECKPOINT_VERSION_HAS_POPSPA
                                          : lfs::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
+            const auto* temporal = dynamic_cast<const ITemporalTrainingStrategy*>(&strategy);
+            const auto* motion = temporal ? temporal->temporal_motion() : nullptr;
+            if (motion) {
+                if (header.flags != CheckpointFlags::NONE || calibration_correction) {
+                    return checkpoint_stream_error(
+                        lfs::ErrorCode::InvalidArgument,
+                        "Temporal checkpoint has incompatible training state",
+                        LFS_SOURCE_SITE_CURRENT());
+                }
+                header.flags = CheckpointFlags::HAS_TEMPORAL_MOTION;
+                header.version = core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS;
+            }
             if (header_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
                     lfs::ErrorCode::FailedPrecondition,
@@ -614,6 +627,8 @@ namespace lfs::training {
 
             model.serialize(destination);
             strategy.serialize(destination);
+            if (motion)
+                motion->serialize(destination);
 
             if (bilateral_grid) {
                 bilateral_grid->serialize(destination);
@@ -762,6 +777,15 @@ namespace lfs::training {
         }
     }
 
+    std::string validate_checkpoint_training_mode(
+        const core::CheckpointHeader& header, const IStrategy& strategy, const bool temporal_training) {
+        const auto* target = dynamic_cast<const ITemporalTrainingStrategy*>(&strategy);
+        if (!core::has_flag(header.flags, core::CheckpointFlags::HAS_TEMPORAL_MOTION) &&
+            (temporal_training || (target && target->temporal_motion())))
+            return "A static checkpoint cannot resume temporal training";
+        return {};
+    }
+
     std::expected<int, std::string> load_checkpoint(
         const std::filesystem::path& path,
         IStrategy& strategy,
@@ -826,6 +850,9 @@ namespace lfs::training {
                 return std::unexpected("Invalid checkpoint: truncated header");
             if (auto validation = lfs::core::validate_checkpoint_header(header, file_size); !validation)
                 return std::unexpected(validation.error());
+
+            if (auto error = validate_checkpoint_training_mode(header, strategy, params.temporal_training); !error.empty())
+                return std::unexpected(std::move(error));
 
             // Verify strategy compatibility
             uint32_t type_len = 0;
@@ -1011,6 +1038,15 @@ namespace lfs::training {
                 loaded_strategy->set_optimization_params(strategy_params);
             const auto strategy_initialized_at = std::chrono::steady_clock::now();
             loaded_strategy->deserialize(file);
+            if (has_flag(header.flags, CheckpointFlags::HAS_TEMPORAL_MOTION)) {
+                loaded_params.temporal_training = true;
+                if (auto error = loaded_params.validate_temporal_options(); !error.empty())
+                    throw std::runtime_error(std::move(error));
+                auto* temporal = dynamic_cast<ITemporalTrainingStrategy*>(loaded_strategy.get());
+                if (!temporal)
+                    throw std::runtime_error("Temporal checkpoint has an incompatible strategy");
+                temporal->restore_temporal_motion(TemporalMotionState::deserialize(file, loaded_model.size(), header.version));
+            }
             const auto strategy_deserialized_at = std::chrono::steady_clock::now();
             if (!checkpoint_adopter || !checkpoint_adopter->can_adopt_checkpoint_state(*loaded_strategy)) {
                 throw std::runtime_error(

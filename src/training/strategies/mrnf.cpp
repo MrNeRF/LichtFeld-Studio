@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "mrnf.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/camera.hpp"
@@ -33,6 +34,7 @@
 #include <cuda_runtime.h>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -505,6 +507,21 @@ namespace lfs::training {
     }
 
     MRNF::MRNF(lfs::core::SplatData& splat_data) : _splat_data(&splat_data) {}
+    MRNF::~MRNF() = default;
+
+    void MRNF::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
+        _temporal_motion = std::move(motion);
+        sync_ray_depth();
+    }
+
+    void MRNF::initialize_temporal_motion(const std::span<const TemporalMotion> motion) {
+        if (motion.empty() || motion.size() != _splat_data->size())
+            throw std::invalid_argument("Temporal motion must have one row per Gaussian");
+        _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+        sync_ray_depth();
+        // Blob seeding has no timestamp or parent motion for the new rows.
+        cancel_blob_seeding();
+    }
 
     void MRNF::initialize(const lfs::core::param::OptimizationParameters& optimParams) {
         using namespace lfs::core;
@@ -634,7 +651,8 @@ namespace lfs::training {
 
         cancel_blob_seeding();
         // A point cloud that already fills the capacity leaves no room for seeds, so skip capturing views for them.
-        if (n > 0 && (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap}))
+        if (!_temporal_motion && n > 0 &&
+            (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap}))
             _blob_seeder = std::make_unique<BlobSeeder>(_splat_data->means());
     }
 
@@ -1205,6 +1223,8 @@ namespace lfs::training {
                            &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
         }
+        if (_temporal_motion)
+            _temporal_motion->for_each_row_tensor(visit);
     }
 
     bool MRNF::is_refining(int iter) const {
@@ -1465,6 +1485,8 @@ namespace lfs::training {
         if (!indices.is_valid() || indices.numel() == 0) {
             return;
         }
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(indices);
         mark_as_free(indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, indices, true);
 
@@ -1680,7 +1702,8 @@ namespace lfs::training {
         // Free slots are reused in place; only rows appended past N need VRAM.
         const size_t vram_budget = std::min<size_t>(
             INT_MAX, (n - current_active) +
-                         vram_growth_limit(*_splat_data, _optimizer.get()));
+                         vram_growth_limit(*_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                           _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0));
         const int cap_budget = (_params->max_cap > 0)
                                    ? std::max(0, _params->max_cap - static_cast<int>(current_active))
                                    : INT_MAX;
@@ -1888,6 +1911,8 @@ namespace lfs::training {
                              _splat_data->shN().is_valid() &&
                              _splat_data->shN().numel() > 0;
 
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, split_indices, layout_rest);
@@ -1901,7 +1926,8 @@ namespace lfs::training {
         // A q16 SH block touched by several chunks is re-encoded once per chunk,
         // so its values may differ from a single pass by one quantization step.
         constexpr std::size_t CHILD_CHUNK_BYTES = 16ull << 20;
-        const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float);
+        const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float) +
+                                            (_temporal_motion ? 2 * sizeof(TemporalMotion) : 0);
         // One rule per refine: refills and growth alike split at the cap. Retirees freed by
         // this refine count as present: their slots are refilled now.
         const bool split_at_cap = at_cap(current_active + _last_retired);
@@ -1986,6 +2012,12 @@ namespace lfs::training {
                     *_splat_data, chunk_indices, child_shN);
             }
 
+            Tensor inherited_motion;
+            Tensor reset_motion;
+            if (_temporal_motion) {
+                inherited_motion = _temporal_motion->gather_motion(chunk_indices);
+                reset_motion = TemporalMotionState::zero_rows(count);
+            }
             size_t append_start = 0;
             Tensor filled;
             lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
@@ -2003,6 +2035,10 @@ namespace lfs::training {
                 filled = std::move(filled_indices);
             }
 
+            if (_temporal_motion && append_start > 0) {
+                _temporal_motion->replace_rows(filled, inherited_motion.slice(0, 0, append_start),
+                                               reset_motion.slice(0, 0, append_start));
+            }
             const size_t rows_before_append = static_cast<size_t>(_splat_data->size());
             const size_t appended = append_child_rows(
                 child_means,
@@ -2014,6 +2050,8 @@ namespace lfs::training {
                 append_start,
                 count,
                 &shn_batch);
+            if (_temporal_motion && appended > 0)
+                _temporal_motion->append_copies(inherited_motion.slice(0, append_start, append_start + appended));
             n_append += appended;
             if (_ray_depth_state.is_valid() && append_start + appended > 0) {
                 const Tensor child_rows = split_child_rows(filled, rows_before_append, appended);
@@ -2078,6 +2116,10 @@ namespace lfs::training {
         const size_t old_size = static_cast<size_t>(_splat_data->size());
         Tensor valid_indices = keep_mask.nonzero().squeeze(-1);
         const size_t new_size = valid_indices.numel();
+        // Stage allocations before changing the model's row layout.
+        std::optional<TemporalMotionState> compacted_motion;
+        if (_temporal_motion)
+            compacted_motion.emplace(_temporal_motion->select_rows(valid_indices));
         const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
 
         // Gather kept rows into one max-capacity destination so compaction keeps
@@ -2302,6 +2344,8 @@ namespace lfs::training {
         }
         if (_refine_weight_max.is_valid() && _refine_weight_max.numel() > new_size)
             compact(_refine_weight_max);
+        if (compacted_motion)
+            *_temporal_motion = std::move(*compacted_motion);
         if (_ray_depth_state.is_valid() && _ray_depth_state.shape()[0] == old_size)
             compact(_ray_depth_state);
         else
@@ -2668,6 +2712,8 @@ namespace lfs::training {
         // Grow bookkeeping first, then params (size()), then the deleted mask
         // — never leave deleted.numel() != size() mid-grow (the viewer packer
         // rejects stale masks and freezes the viewport).
+        if (_temporal_motion)
+            _temporal_motion->reserve_for_append(n_append);
         ensure_auxiliary_capacity_for_growth(old_size + n_append);
 
         auto append_means = child_means.slice(0, append_start, K);
@@ -2781,7 +2827,8 @@ namespace lfs::training {
                                   ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
                                              static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
                                   : seeds.size();
-        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get());
+        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                                  _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
         if (count == 0) {
             return;
         }
@@ -2917,7 +2964,9 @@ namespace lfs::training {
     void MRNF::sync_ray_depth() {
         if (!_optimizer || !_splat_data)
             return;
-        const bool on = _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
+        // Ray-depth moves canonical means along a single camera's ray, which is
+        // ill-posed for synchronized multi-view temporal batches.
+        const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
@@ -2976,12 +3025,18 @@ namespace lfs::training {
 
     void MRNF::step(int iter) {
         LOG_TIMER("MRNF::step");
-        if (iter < _params->iterations) {
+        if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
             if (_params->gut) {
                 publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
                                          screen_share_shrink_active(iter) ? 1.f : 0.f);
             }
             _optimizer->step(iter);
+            if (_temporal_motion) {
+                _temporal_motion->step(
+                    {.step = static_cast<std::uint64_t>(iter),
+                     .scene_extent = _splat_data->get_scene_scale()},
+                    lfs::core::getCurrentCUDAStream());
+            }
             _optimizer->zero_grad(iter);
 
             _mean_lr_unscaled *= _mean_lr_gamma;
@@ -3307,12 +3362,14 @@ namespace lfs::training {
 
     bool MRNF::can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept {
         const auto* source = dynamic_cast<const MRNF*>(&loaded);
-        return source && static_cast<bool>(_optimizer) == static_cast<bool>(source->_optimizer) &&
+        return source &&
+               static_cast<bool>(_optimizer) == static_cast<bool>(source->_optimizer) &&
                static_cast<bool>(_scheduler) == static_cast<bool>(source->_scheduler);
     }
 
     void MRNF::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<MRNF>(loaded);
+        _temporal_motion.swap(source._temporal_motion);
         cancel_blob_seeding();
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);

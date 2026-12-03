@@ -11,14 +11,19 @@
 #include "io/formats/transforms.hpp"
 #include "io/loaders/blender_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/dataset.hpp"
+#include "training/training_setup.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -407,6 +412,126 @@ TEST_F(MissingDatasetImagesTest, TransformsLoadsWhenOneImageIsMissing) {
     auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
     ASSERT_NE(scene, nullptr);
     ASSERT_NO_FATAL_FAILURE(expect_partial_missing(scene->cameras, result->warnings, "missing.png", "present.png"));
+}
+
+TEST_F(MissingDatasetImagesTest, TemporalCaptureLoadsObservationsAtTheirSourceTimes) {
+    if (!has_cuda_device())
+        GTEST_SKIP() << "CUDA device required";
+
+    const auto first = temp_dir_ / "frames" / "000000" / "dataset";
+    const auto second = temp_dir_ / "frames" / "000001" / "dataset";
+    for (const auto& dataset : {first, second}) {
+        write_transforms(dataset, {"view_a.png", "view_b.png"});
+        write_valid_png(dataset / "view_a.png");
+        write_valid_png(dataset / "view_b.png");
+    }
+    write_text_file(first / "pointcloud.ply", "ply\nformat ascii 1.0\nelement vertex 1\n"
+                                              "property float x\nproperty float y\nproperty float z\n"
+                                              "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                                              "end_header\n1 2 3 128 128 128\n");
+    nlohmann::json moved_views;
+    {
+        std::ifstream transforms(second / "transforms.json");
+        transforms >> moved_views;
+    }
+    for (auto& view : moved_views["frames"])
+        view["transform_matrix"][0][3] = 0.25;
+    write_text_file(second / "transforms.json", moved_views.dump());
+    const std::array frames{lfs::training::TemporalCaptureFrame{-2, 0.0, first},
+                            lfs::training::TemporalCaptureFrame{0, 1.0 / 12.0, second}};
+    lfs::core::param::TrainingParameters params;
+    const auto loaded = lfs::training::loadTemporalTrainingCapture(params, frames);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().user_message();
+    ASSERT_EQ(loaded->size(), 2u);
+    EXPECT_EQ(loaded->front().frame, -2);
+    EXPECT_DOUBLE_EQ(loaded->back().seconds, 1.0 / 12.0);
+    ASSERT_EQ(loaded->front().capture.cameras.size(), 2u);
+    ASSERT_EQ(loaded->back().capture.cameras.size(), 2u);
+    ASSERT_NE(loaded->front().capture.point_cloud, nullptr);
+    ASSERT_EQ(loaded->front().capture.point_cloud->size(), 1);
+    const auto seed = loaded->front().capture.point_cloud->means.cpu();
+    EXPECT_FLOAT_EQ(seed.ptr<float>()[0], 1.0f);
+    EXPECT_FLOAT_EQ(seed.ptr<float>()[1], -2.0f);
+    EXPECT_FLOAT_EQ(seed.ptr<float>()[2], -3.0f);
+    EXPECT_EQ(loaded->back().capture.point_cloud, nullptr);
+    EXPECT_EQ(loaded->front().capture.cameras.front()->image_name(), loaded->back().capture.cameras.front()->image_name());
+    EXPECT_FLOAT_EQ(loaded->front().capture.cameras.front()->cam_position().cpu().ptr<float>()[0], 0.0f);
+    EXPECT_FLOAT_EQ(loaded->back().capture.cameras.front()->cam_position().cpu().ptr<float>()[0], 0.25f);
+
+    write_text_file(second / "pointcloud.ply", "ply\nformat ascii 1.0\nelement vertex 3\n"
+                                               "property float x\nproperty float y\nproperty float z\n"
+                                               "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                                               "end_header\n4 2 3 128 128 128\n5 2 3 128 128 128\n6 2 3 128 128 128\n");
+    auto seeded = lfs::training::loadTemporalTrainingCapture(params, frames);
+    ASSERT_TRUE(seeded) << seeded.error().user_message();
+    params.optimization.strategy = "mcmc";
+    params.optimization.max_cap = 3;
+    const auto prepared = lfs::training::prepareTemporalTrainingInput(params, std::move(*seeded));
+    ASSERT_TRUE(prepared) << prepared.error().user_message();
+    ASSERT_EQ(prepared->motion.size(), 3u);
+    const auto means = prepared->scene->getTrainingModel()->means().cpu();
+    for (size_t row = 0; row < prepared->motion.size(); ++row) {
+        const auto& motion = prepared->motion[row];
+        EXPECT_DOUBLE_EQ(motion.anchor.x, means.ptr<float>()[3 * row]);
+        EXPECT_DOUBLE_EQ(motion.anchor.y, -2.0);
+        EXPECT_DOUBLE_EQ(motion.anchor.z, -3.0);
+        EXPECT_DOUBLE_EQ(motion.center_seconds, motion.anchor.x == 1.0 ? 0.0 : 1.0 / 12.0);
+        EXPECT_NEAR(std::exp(motion.log_duration), 1.0 / 12.0, 1e-12);
+    }
+    std::set<int> observation_ids;
+    for (const auto& camera : prepared->scene->getActiveCameras()) {
+        observation_ids.insert(camera->uid());
+        ASSERT_TRUE(camera->capture_seconds());
+        EXPECT_DOUBLE_EQ(*camera->capture_seconds(),
+                         camera->image_path().parent_path() == first ? 0.0 : 1.0 / 12.0);
+    }
+    EXPECT_EQ(observation_ids.size(), 4u);
+
+    params.temporal_training = true;
+    params.dataset.data_path = temp_dir_ / "sequence.json";
+    write_text_file(params.dataset.data_path, R"({"frames":[
+        {"frame":-2,"seconds":0,"dataset":"frames/000000/dataset"},
+        {"frame":0,"seconds":0.08333333333333333,"dataset":"frames/000001/dataset"}]})");
+    auto selected = prepared->scene->getActiveCameras();
+    std::erase_if(selected, [&](const auto& camera) {
+        return camera->image_name() != loaded->front().capture.cameras.front()->image_name();
+    });
+    ASSERT_EQ(selected.size(), 2u);
+    selected.front()->rebase_asset_paths(temp_dir_, temp_dir_ / ".");
+    auto subset = lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false);
+    ASSERT_TRUE(subset) << subset.error().user_message();
+    ASSERT_EQ(subset->size(), 2u);
+    for (const auto& frame : *subset) {
+        ASSERT_EQ(frame.capture.cameras.size(), 1u);
+        EXPECT_EQ(frame.capture.cameras.front()->image_name(), selected.front()->image_name());
+    }
+    selected.push_back(selected.front());
+    EXPECT_FALSE(lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false));
+    selected.pop_back();
+    const auto saved_time = selected.back()->capture_seconds();
+    selected.back()->set_capture_seconds(2.0);
+    auto missing_time = lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false);
+    ASSERT_FALSE(missing_time);
+    EXPECT_NE(missing_time.error().user_message().find("absent from the manifest"), std::string_view::npos);
+    selected.back()->set_capture_seconds(saved_time);
+    selected.back()->rebase_asset_paths(temp_dir_, temp_dir_ / "moved");
+    auto missing_image = lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false);
+    ASSERT_FALSE(missing_image);
+    EXPECT_NE(missing_image.error().user_message().find("absent from capture frame"), std::string_view::npos);
+    selected.back()->set_capture_seconds(std::nullopt);
+    EXPECT_FALSE(lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false));
+    lfs::io::LoadResult invalid;
+    invalid.data = lfs::io::LoadedScene{selected, nullptr};
+    lfs::core::Scene unchanged;
+    const auto nodes = unchanged.getNodeCount();
+    auto applied = lfs::training::applyLoadResultToScene(params, unchanged, std::move(invalid));
+    ASSERT_FALSE(applied);
+    EXPECT_NE(applied.error().find(lfs::core::path_to_utf8(selected.back()->image_path().filename())), std::string::npos);
+    EXPECT_EQ(unchanged.getNodeCount(), nodes);
+
+    ASSERT_TRUE(lfs::core::native_fs::remove(second / "view_b.png"));
+    const auto incomplete = lfs::training::loadTemporalTrainingCapture(params, frames);
+    EXPECT_FALSE(incomplete);
 }
 
 TEST_F(MissingDatasetImagesTest, TransformsImagePathResolvesUppercasePngWithoutExtension) {

@@ -51,12 +51,20 @@ namespace lfs::io::project {
 
     namespace {
 
-        void set_camera_mask_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
-            if (auto nodes = scene.nodes(); nodes && std::ranges::any_of(*nodes, [](const auto& node) {
-                                                return node.camera && node.camera->mask_asset_uuid;
-                                            })) {
-                commit.extra_reader_capabilities.set(CAMERA_MASK_ASSETS_V1);
-                commit.extra_writer_capabilities.set(CAMERA_MASK_ASSETS_V1);
+        void set_camera_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
+            if (auto nodes = scene.nodes()) {
+                for (const auto& node : *nodes) {
+                    if (!node.camera)
+                        continue;
+                    if (node.camera->mask_asset_uuid) {
+                        commit.extra_reader_capabilities.set(CAMERA_MASK_ASSETS_V1);
+                        commit.extra_writer_capabilities.set(CAMERA_MASK_ASSETS_V1);
+                    }
+                    if (node.camera->capture_seconds) {
+                        commit.extra_reader_capabilities.set(TEMPORAL_CAPTURE_V1);
+                        commit.extra_writer_capabilities.set(TEMPORAL_CAPTURE_V1);
+                    }
+                }
             }
         }
 
@@ -2421,6 +2429,15 @@ namespace lfs::io::project {
                     return std::move(chapter).error();
                 }
                 impl->scene_graph = std::move(*chapter);
+                if (auto nodes = impl->scene_graph.nodes(); nodes &&
+                                                            std::ranges::any_of(*nodes, [](const auto& node) {
+                                                                return node.camera && node.camera->capture_seconds.has_value();
+                                                            }) &&
+                                                            (!shared_reader->commit().required_reader_capabilities.contains(TEMPORAL_CAPTURE_V1) || !shared_reader->commit().required_writer_capabilities.contains(TEMPORAL_CAPTURE_V1))) {
+                    return fail<ProjectDocument>(
+                        lfs::ErrorCode::DataLoss, "A temporal capture capability is missing.",
+                        "SCNG camera capture_seconds requires TEMPORAL_CAPTURE_V1", "SCNG");
+                }
                 if (has_unknown_json_root(
                         FOURCC_SCNG, impl->scene_graph.dom()) &&
                     !shared_reader->commit()
@@ -3280,7 +3297,7 @@ namespace lfs::io::project {
         }
         auto writer = std::move(*writer_result);
         CommitOptions commit = options.commit;
-        set_camera_mask_capabilities(impl_->scene_graph, commit);
+        set_camera_capabilities(impl_->scene_graph, commit);
         if (auto scene_nodes = impl_->scene_graph.nodes(); scene_nodes && std::ranges::any_of(*scene_nodes, [](const auto& node) {
                                                                return node.payload && node.payload->fourcc == "DSRC";
                                                            })) {
@@ -4404,7 +4421,7 @@ namespace lfs::io::project {
 
         CommitOptions commit = options.commit;
         const bool has_shaders = !impl_->shaders.dom().get_json("assets")->empty() || !impl_->shaders.dom().get_json("bindings")->empty();
-        set_camera_mask_capabilities(impl_->scene_graph, commit);
+        set_camera_capabilities(impl_->scene_graph, commit);
         const bool custom_reveal = impl_->sequencer.dom().get<int>("timeline.reveal_clip.effect") == 12;
         commit.recompute_shader_capabilities = true;
         commit.extra_reader_capabilities.set(USER_SHADERS_V1, custom_reveal);
@@ -6149,10 +6166,11 @@ namespace lfs::io::project {
         lfs::core::Scene& destination,
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
-        std::function<void(std::size_t, std::size_t)> payload_progress) const {
+        std::function<void(std::size_t, std::size_t)> payload_progress,
+        const lfs::core::CheckpointModelUse use) const {
         return stage_hydration_filtered(
             destination, external_payloads, std::move(splat_allocator),
-            std::move(payload_progress), std::nullopt);
+            std::move(payload_progress), std::nullopt, use);
     }
 
     lfs::Result<ProjectHydrationPlan>
@@ -6172,7 +6190,8 @@ namespace lfs::io::project {
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
         std::function<void(std::size_t, std::size_t)> payload_progress,
-        std::optional<std::span<const lfs::core::Uuid>> node_uuids) const {
+        std::optional<std::span<const lfs::core::Uuid>> node_uuids,
+        const lfs::core::CheckpointModelUse use) const {
         const auto hydration_started =
             std::chrono::steady_clock::now();
         double splat_read_ms = 0.0;
@@ -6425,8 +6444,7 @@ namespace lfs::io::project {
                             std::chrono::steady_clock::now();
                         auto model =
                             lfs::core::load_checkpoint_splat_data(
-                                stream, bytes,
-                                splat_allocator);
+                                stream, bytes, splat_allocator, use);
                         ckpt_deserialize_ms = milliseconds(
                             deserialize_started,
                             std::chrono::steady_clock::now());
@@ -6876,10 +6894,10 @@ namespace lfs::io::project {
     ProjectDocument::hydrate(
         lfs::core::Scene& scene,
         const ScenePayloadResolver& external_payloads,
-        lfs::core::SplatTensorAllocator splat_allocator) const {
-        auto staged = stage_hydration(
-            scene, external_payloads,
-            std::move(splat_allocator));
+        lfs::core::SplatTensorAllocator splat_allocator,
+        const lfs::core::CheckpointModelUse use) const {
+        auto staged = stage_hydration_filtered(
+            scene, external_payloads, std::move(splat_allocator), {}, std::nullopt, use);
         if (!staged) {
             return std::move(staged).error();
         }

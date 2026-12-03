@@ -242,6 +242,7 @@ namespace lfs::io::project {
             result.split =
                 camera.split() == lfs::core::CameraSplit::Train ? "train" : "eval";
             result.sfm_observation_count = camera.sfm_observation_count();
+            result.capture_seconds = camera.capture_seconds();
             return result;
         }
 
@@ -491,6 +492,7 @@ namespace lfs::io::project {
             camera->set_image_dimensions(value.image_width, value.image_height);
             camera->set_has_alpha(value.has_alpha);
             camera->set_has_image(value.has_image);
+            camera->set_capture_seconds(value.capture_seconds);
             camera->set_split(value.split == "train" ? lfs::core::CameraSplit::Train
                                                      : lfs::core::CameraSplit::Eval);
             if (value.sfm_observation_count > 0) {

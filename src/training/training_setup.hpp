@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "components/temporal_capture.hpp"
+#include "components/temporal_motion.hpp"
 #include "core/error.hpp"
 #include "core/parameters.hpp"
 #include "core/point_cloud.hpp"
@@ -17,11 +19,14 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
 namespace lfs::io::project {
     class ProjectDocument;
+    struct ReferenceRecord;
 }
 
 namespace lfs::training {
@@ -32,6 +37,20 @@ namespace lfs::training {
         std::string name;
         bool visible = true;
         bool locked = false;
+    };
+
+    struct TemporalTrainingFrame {
+        std::int64_t frame;
+        double seconds;
+        lfs::io::LoadedScene capture;
+        bool images_have_alpha;
+    };
+
+    [[nodiscard]] std::expected<double, lfs::Error> temporalObservationTime(const core::Camera* camera);
+
+    struct TemporalTrainingInput {
+        std::unique_ptr<core::Scene> scene;
+        std::vector<TemporalMotion> motion;
     };
 
     /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
@@ -129,6 +148,26 @@ namespace lfs::training {
     /// Parse training data without changing the active scene or trainer.
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
         const lfs::core::param::TrainingParameters& params);
+
+    // Keep each camera in the shared capture world and retain its observation time.
+    [[nodiscard]] std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalTrainingCapture(
+        const lfs::core::param::TrainingParameters& params,
+        std::span<const TemporalCaptureFrame> frames,
+        std::stop_token stop = {});
+
+    [[nodiscard]] std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSelectedTemporalTrainingCapture(
+        const core::param::TrainingParameters& params,
+        const std::vector<std::shared_ptr<core::Camera>>& active,
+        bool load_seed_points,
+        std::stop_token stop = {});
+
+    [[nodiscard]] std::expected<TemporalTrainingInput, lfs::Error> prepareTemporalTrainingInput(
+        const core::param::TrainingParameters& params,
+        std::vector<TemporalTrainingFrame>&& captures,
+        std::stop_token stop = {});
+
+    [[nodiscard]] lfs::Status exportTemporalTrainingModel(
+        const Trainer& trainer, const std::filesystem::path& path);
 
     /**
      * @brief Load training data into Scene

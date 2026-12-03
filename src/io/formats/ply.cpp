@@ -19,6 +19,7 @@
 #include "io/atomic_output_path.hpp"
 #include "io/error.hpp"
 #include "io/ply_export_internal.hpp"
+#include "io/temporal_ply.hpp"
 #include "ply_property_order.hpp"
 #include "tinyply.hpp"
 #include <algorithm>
@@ -630,6 +631,7 @@ namespace lfs::io {
         bool has_vertex_element = false;
         bool parsing_vertex = false;
         std::unordered_set<std::string> vertex_property_names;
+        lfs::io::TemporalPlySignature temporal_signature;
         size_t lines_parsed = 0;
         constexpr size_t MAX_HEADER_LINES = 10000;
 
@@ -779,6 +781,7 @@ namespace lfs::io {
                         std::format("Duplicate PLY vertex property '{}'", prop_name),
                         lfs::SmallFields{}.add("property_name", std::string(prop_name)));
                 }
+                temporal_signature.observe(prop_name);
                 ++layout.vertex_property_count;
 
                 size_t property_size = 0;
@@ -875,6 +878,8 @@ namespace lfs::io {
                 }
                 layout.vertex_stride += property_size;
             } else if (line == "end_header") {
+                if (temporal_signature.is_temporal())
+                    throw_ply_error(lfs::ErrorCode::Unsupported, "Temporal PLY playback requires a temporal splat reader");
                 if (!has_format || !is_binary || !has_vertex_element) {
                     throw_ply_error(lfs::ErrorCode::Unsupported,
                                     "Only binary PLY with vertex element supported");
@@ -3260,7 +3265,8 @@ namespace lfs::io {
                                       bool binary = true,
                                       std::span<const PlyAttributeBlock> extra_attributes = {},
                                       ExportProgressCallback progress_callback = nullptr,
-                                      const std::optional<core::ProvenanceStamp>& provenance = {}) {
+                                      const std::optional<core::ProvenanceStamp>& provenance = {},
+                                      const std::optional<core::TemporalSplatTimeRange>& temporal_time_range = {}) {
             // Write using tinyply
             tinyply::PlyFile ply;
             const size_t N = pc.means.size(0);
@@ -3370,6 +3376,15 @@ namespace lfs::io {
                 return std::unexpected(result.error());
             }
 
+            if (temporal_time_range && !std::ranges::all_of(temporal_ply_property_names, [&](const auto name) {
+                    return std::ranges::any_of(extra_attributes, [&](const auto& block) {
+                        return std::ranges::find(block.names, name) != block.names.end();
+                    });
+                })) {
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  "Temporal PLY capture range requires all motion properties", output_path);
+            }
+
             size_t estimated_write_bytes = 4096;
 
             if (colors_u8.is_valid()) {
@@ -3460,6 +3475,10 @@ namespace lfs::io {
                     header += "comment lichtfeld_provenance ";
                     header += core::provenance_to_json(*provenance);
                     header += '\n';
+                }
+                if (temporal_time_range) {
+                    header += std::format("comment {} {} {}\n", temporal_ply_range_comment,
+                                          temporal_time_range->first_seconds, temporal_time_range->last_seconds);
                 }
                 header += std::format("element vertex {}\n", N);
                 if (has_colors) {
@@ -4074,6 +4093,12 @@ namespace lfs::io {
             options.provenance = core::make_minimal_provenance_stamp();
         }
 
+        if (options.temporal_time_range && (!options.binary || !options.temporal_time_range->valid())) {
+            return make_error(ErrorCode::INVALID_DATASET,
+                              "Temporal PLY export requires a valid capture time range and binary encoding",
+                              options.output_path);
+        }
+
         // Validation canonicalizes every attribute to one contiguous CPU tensor. Keep this
         // prepared copy alive through packing so direct GPU PointCloud exports do not download
         // the same attributes a second time in the writer.
@@ -4166,7 +4191,7 @@ namespace lfs::io {
                     auto write_progress_callback = scale_export_progress(opts.progress_callback, 0.5f, 1.0f);
                     if (const auto result = write_ply_binary(
                             pc, opts.output_path, opts.binary, opts.extra_attributes,
-                            write_progress_callback, opts.provenance);
+                            write_progress_callback, opts.provenance, opts.temporal_time_range);
                         !result) {
                         LOG_ERROR("PLY save failed: {}", result.error().format());
                     }
@@ -4180,7 +4205,7 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("PLY export: write total");
                 if (const auto result = write_ply_binary(
                         prepared_point_cloud, options.output_path, options.binary, options.extra_attributes,
-                        write_progress_callback, options.provenance);
+                        write_progress_callback, options.provenance, options.temporal_time_range);
                     !result) {
                     return std::unexpected(result.error());
                 }

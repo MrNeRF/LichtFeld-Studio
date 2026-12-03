@@ -9351,7 +9351,8 @@ namespace lfs::vis::project {
                                         0.20F + 0.55F * static_cast<float>(completed) /
                                                     static_cast<float>(total));
                                 }
-                            });
+                            },
+                            lfs::core::CheckpointModelUse::RestoreTraining);
                     if (!staged) {
                         const auto detail =
                             developerError(staged.error());

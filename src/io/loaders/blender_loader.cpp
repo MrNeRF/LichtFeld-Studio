@@ -204,81 +204,84 @@ namespace lfs::io {
 
             const bool images_have_alpha = detect_camera_alpha(cameras, options.cancel_requested);
 
-            if (options.progress) {
-                options.progress(60.0f, "Loading point cloud...");
-            }
-
-            throw_if_load_cancel_requested(options, "Blender/NeRF point cloud load cancelled");
-
-            // Check ply_file_path in transforms.json (nerfstudio format), fallback to pointcloud.ply
-            std::filesystem::path pointcloud_path;
-            std::filesystem::path normalized_candidate;
-            if (std::ifstream file; lfs::core::open_file_for_read(transforms_file, std::ios::in | std::ios::binary, file)) {
-                try {
-                    if (const auto json = nlohmann::json::parse(file, nullptr, true, true);
-                        json.contains("ply_file_path")) {
-                        auto ply_path = json["ply_file_path"].get<std::string>();
-                        pointcloud_path = base_path / lfs::core::utf8_to_path(ply_path);
-                        // Keep existing native filenames; retry Windows separators on other platforms.
-                        if (ply_path.find('\\') != std::string::npos && !lfs::core::native_fs::exists(pointcloud_path)) {
-                            std::replace(ply_path.begin(), ply_path.end(), '\\', '/');
-                            normalized_candidate = base_path / lfs::core::utf8_to_path(ply_path);
-                        }
-                    }
-                } catch (...) {
-                    // Ignore parse errors - will fallback to default pointcloud.ply
-                }
-            }
-            if (pointcloud_path.empty() || !lfs::core::native_fs::exists(pointcloud_path)) {
-                pointcloud_path = base_path / "pointcloud.ply";
-            }
-
-            std::shared_ptr<PointCloud> point_cloud;
             if (!missing_images.empty()) {
                 warnings.push_back(format_missing_dataset_images_warning(missing_images));
             }
             if (!unreadable_images.empty()) {
                 warnings.push_back(format_unreadable_dataset_images_warning(unreadable_images));
             }
-            std::optional<PointCloud> loaded_point_cloud;
-            if (!normalized_candidate.empty()) {
-                std::error_code ec;
-                if (lfs::core::native_fs::is_regular_file(normalized_candidate, ec)) {
+
+            std::shared_ptr<PointCloud> point_cloud;
+            if (options.load_seed_points) {
+                if (options.progress) {
+                    options.progress(60.0f, "Loading point cloud...");
+                }
+
+                throw_if_load_cancel_requested(options, "Blender/NeRF point cloud load cancelled");
+
+                // Check ply_file_path in transforms.json (nerfstudio format), fallback to pointcloud.ply
+                std::filesystem::path pointcloud_path;
+                std::filesystem::path normalized_candidate;
+                if (std::ifstream file; lfs::core::open_file_for_read(transforms_file, std::ios::in | std::ios::binary, file)) {
                     try {
-                        loaded_point_cloud = load_simple_ply_point_cloud(normalized_candidate, options);
-                        pointcloud_path = normalized_candidate;
-                    } catch (const std::runtime_error& e) {
-                        throw_if_load_cancel_requested(options, "Blender/NeRF point cloud load cancelled");
-                        // This optional spelling must not displace a working default or random seed.
-                        LOG_DEBUG("Ignoring unusable normalized seed path: {}", e.what());
+                        if (const auto json = nlohmann::json::parse(file, nullptr, true, true);
+                            json.contains("ply_file_path")) {
+                            auto ply_path = json["ply_file_path"].get<std::string>();
+                            pointcloud_path = base_path / lfs::core::utf8_to_path(ply_path);
+                            // Keep existing native filenames; retry Windows separators on other platforms.
+                            if (ply_path.find('\\') != std::string::npos && !lfs::core::native_fs::exists(pointcloud_path)) {
+                                std::replace(ply_path.begin(), ply_path.end(), '\\', '/');
+                                normalized_candidate = base_path / lfs::core::utf8_to_path(ply_path);
+                            }
+                        }
+                    } catch (...) {
+                        // Ignore parse errors - will fallback to default pointcloud.ply
                     }
                 }
-            }
-            if (loaded_point_cloud || lfs::core::native_fs::exists(pointcloud_path)) {
-                if (!loaded_point_cloud) {
-                    loaded_point_cloud = load_simple_ply_point_cloud(pointcloud_path, options);
+                if (pointcloud_path.empty() || !lfs::core::native_fs::exists(pointcloud_path)) {
+                    pointcloud_path = base_path / "pointcloud.ply";
                 }
-                if (loaded_point_cloud->size() > 0) {
-                    point_cloud = std::make_shared<PointCloud>(
-                        convert_transforms_point_cloud_to_colmap_world(std::move(*loaded_point_cloud)));
-                    LOG_INFO("Loaded {} points from {}", point_cloud->size(),
-                             lfs::core::path_to_utf8(pointcloud_path.filename()));
-                } else {
-                    const auto& localization = lfs::event::LocalizationManager::getInstance();
-                    // Standalone/headless loaders can run before locale resources are initialized.
-                    warnings.emplace_back(localization.hasKey("io.no_finite_seed_points")
-                                              ? LOC("io.no_finite_seed_points")
-                                              : "The point cloud contains no finite seed points. Using random initialization.");
-                    LOG_WARN("{}", warnings.back());
-                }
-            } else {
-                point_cloud = std::make_shared<PointCloud>(generate_random_point_cloud());
-                LOG_WARN("No PLY found, using {} random points", point_cloud->size());
-                warnings.emplace_back("No point cloud file found, using random initialization");
-            }
 
-            if (!point_cloud) {
-                point_cloud = std::make_shared<PointCloud>(generate_random_point_cloud());
+                std::optional<PointCloud> loaded_point_cloud;
+                if (!normalized_candidate.empty()) {
+                    std::error_code ec;
+                    if (lfs::core::native_fs::is_regular_file(normalized_candidate, ec)) {
+                        try {
+                            loaded_point_cloud = load_simple_ply_point_cloud(normalized_candidate, options);
+                            pointcloud_path = normalized_candidate;
+                        } catch (const std::runtime_error& e) {
+                            throw_if_load_cancel_requested(options, "Blender/NeRF point cloud load cancelled");
+                            // This optional spelling must not displace a working default or random seed.
+                            LOG_DEBUG("Ignoring unusable normalized seed path: {}", e.what());
+                        }
+                    }
+                }
+                if (loaded_point_cloud || lfs::core::native_fs::exists(pointcloud_path)) {
+                    if (!loaded_point_cloud) {
+                        loaded_point_cloud = load_simple_ply_point_cloud(pointcloud_path, options);
+                    }
+                    if (loaded_point_cloud->size() > 0) {
+                        point_cloud = std::make_shared<PointCloud>(
+                            convert_transforms_point_cloud_to_colmap_world(std::move(*loaded_point_cloud)));
+                        LOG_INFO("Loaded {} points from {}", point_cloud->size(),
+                                 lfs::core::path_to_utf8(pointcloud_path.filename()));
+                    } else if (options.allow_random_seed) {
+                        const auto& localization = lfs::event::LocalizationManager::getInstance();
+                        // Standalone/headless loaders can run before locale resources are initialized.
+                        warnings.emplace_back(localization.hasKey("io.no_finite_seed_points")
+                                                  ? LOC("io.no_finite_seed_points")
+                                                  : "The point cloud contains no finite seed points. Using random initialization.");
+                        LOG_WARN("{}", warnings.back());
+                    }
+                } else if (options.allow_random_seed) {
+                    point_cloud = std::make_shared<PointCloud>(generate_random_point_cloud());
+                    LOG_WARN("No PLY found, using {} random points", point_cloud->size());
+                    warnings.emplace_back("No point cloud file found, using random initialization");
+                }
+
+                if (!point_cloud && options.allow_random_seed) {
+                    point_cloud = std::make_shared<PointCloud>(generate_random_point_cloud());
+                }
             }
 
             // Centralize scene

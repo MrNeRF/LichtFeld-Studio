@@ -83,6 +83,9 @@ namespace lfs::training {
     [[nodiscard]] std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
         std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
 
+    [[nodiscard]] std::string validate_checkpoint_training_mode(
+        const core::CheckpointHeader& header, const IStrategy& strategy, bool temporal_training);
+
     /// Import a standalone legacy checkpoint.
     std::expected<int, std::string> load_checkpoint(
         const std::filesystem::path& path,

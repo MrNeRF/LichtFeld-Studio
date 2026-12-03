@@ -459,7 +459,8 @@ namespace lfs::io::project {
             lfs::core::Scene& destination,
             const ScenePayloadResolver& external_payloads = {},
             lfs::core::SplatTensorAllocator splat_allocator = {},
-            std::function<void(std::size_t, std::size_t)> payload_progress = {}) const;
+            std::function<void(std::size_t, std::size_t)> payload_progress = {},
+            lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
 
         // Stage only these saved nodes for a partial payload commit after Undo.
         [[nodiscard]] lfs::Result<ProjectHydrationPlan>
@@ -488,7 +489,8 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<ProjectDocumentHydrationReport>
         hydrate(lfs::core::Scene& scene,
                 const ScenePayloadResolver& external_payloads = {},
-                lfs::core::SplatTensorAllocator splat_allocator = {}) const;
+                lfs::core::SplatTensorAllocator splat_allocator = {},
+                lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
 
         [[nodiscard]] lfs::Result<ReverseReferenceIndex>
         reverse_reference_index(
@@ -501,7 +503,8 @@ namespace lfs::io::project {
             const ScenePayloadResolver& external_payloads,
             lfs::core::SplatTensorAllocator splat_allocator,
             std::function<void(std::size_t, std::size_t)> payload_progress,
-            std::optional<std::span<const lfs::core::Uuid>> node_uuids) const;
+            std::optional<std::span<const lfs::core::Uuid>> node_uuids,
+            lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
         [[nodiscard]] lfs::Result<ProjectDocumentSaveReport>
         save_impl(
             const std::filesystem::path& path,

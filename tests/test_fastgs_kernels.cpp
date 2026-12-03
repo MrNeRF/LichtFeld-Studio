@@ -15,6 +15,7 @@
 #include "rasterization/fastgs/rasterization/include/backward.h"
 #include "rasterization/fastgs/rasterization/include/forward.h"
 #include "rasterization/fastgs/utils/utils.h"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/kernels/normal_consistency_loss.hpp"
 #include "training/kernels/normal_loss.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
@@ -3490,4 +3491,147 @@ TEST(FastGSTouchedGating, OccludedRowsKeepStatisticsRegularizersAndOptimizerHist
             EXPECT_EQ(std::memcmp(reference[i].data_ptr(), candidate[i].data_ptr(), reference[i].bytes()), 0);
         }
     }
+}
+
+TEST(FastGSTemporalBackward, MatchesFiniteDifferencesAcrossBatchedViews) {
+    constexpr int w = 64, h = 48, n = 2;
+    auto make_cam = [&](const float tx, const int uid) {
+        return Camera(Tensor::eye(3, Device::CUDA),
+                      Tensor::from_vector(std::vector<float>{tx, 0.f, 3.f}, {3}, Device::CUDA),
+                      48.f, 48.f, w * 0.5f, h * 0.5f, {}, {}, CameraModelType::PINHOLE,
+                      "fastgs_temporal_" + std::to_string(uid), "", {}, w, h, uid);
+    };
+    auto first = make_cam(0.f, 0);
+    auto second = make_cam(-0.02f, 1);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    // Parameters: [0]=mean0.x, [1]=quat1.z, [2]=center0, [3]=log_dur0,
+    // [4]=anchor1.x, [5]=base_lin0.x, [6]=base_ang1.z, [7]=res1_lin0.x
+    using Params = std::array<double, 8>;
+    const auto evaluate = [&](const Params& offset, Params* derivative, const bool batched_scratch) {
+        SplatData model(0,
+                        Tensor::from_vector({-0.08f + static_cast<float>(offset[0]), 0.01f, 0.f,
+                                             0.08f, -0.01f, 0.f},
+                                            {n, 3}, Device::CUDA),
+                        Tensor::full({n, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({n, 0, 3}, Device::CUDA),
+                        Tensor::from_vector({-3.0f, -3.5f, -3.5f, -3.0f, -3.6f, -3.5f}, {n, 3}, Device::CUDA),
+                        Tensor::from_vector({1.f, 0.f, 0.f, 0.f,
+                                             1.f, 0.f, 0.f, 0.12f + static_cast<float>(offset[1])},
+                                            {n, 4}, Device::CUDA),
+                        Tensor::zeros({n}, Device::CUDA), 1.f);
+        std::array<TemporalMotion, n> rows{};
+        rows[0].center_seconds = 0.25 + offset[2];
+        rows[0].log_duration = 0.1 + offset[3];
+        rows[0].base.linear.x = 0.015 + offset[5];
+        rows[0].residuals[1].linear.x = 0.008 + offset[7];
+        rows[1].anchor.x = 0.04 + offset[4];
+        rows[1].base.angular.z = 0.4 + offset[6];
+        rows[1].base.linear.z = 0.02;
+
+        TemporalMotionState state(rows);
+        auto sample = state.sample(0.85);
+        TemporalRasterTensors shared_pose;
+        sample.batch_pose = &shared_pose;
+        TemporalRasterTensors grad_scratch;
+
+        AdamConfig config;
+        config.initial_capacity = n;
+        AdamOptimizer opt(model, config);
+        if (derivative) {
+            opt.allocate_gradients(n);
+            opt.zero_grad(1);
+        }
+
+        double loss = 0.0;
+        for (auto* cam : {&first, &second}) {
+            auto fwd = fast_rasterize_forward(*cam, model, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, false, &sample);
+            EXPECT_TRUE(fwd.has_value());
+            if (!fwd)
+                return 0.0;
+            const auto img = fwd->first.image.cpu().contiguous();
+            const auto* px = img.ptr<float>();
+            for (size_t i = 0; i < img.numel(); ++i)
+                loss += px[i];
+            if (!derivative)
+                continue;
+            fast_rasterize_backward(fwd->second, Tensor::ones_like(fwd->first.image), model, opt,
+                                    {}, {}, DensificationType::None, 1, {}, {}, {}, true, {},
+                                    batched_scratch ? &grad_scratch : nullptr);
+        }
+        if (derivative) {
+            if (batched_scratch && grad_scratch.means.is_valid()) {
+                const cudaStream_t stream = grad_scratch.means.stream();
+                accumulate_temporal_gradients(
+                    {model.means_raw(), model.rotation_raw(), model.opacity_raw()}, sample,
+                    {grad_scratch.means.ptr<float>(), grad_scratch.rotations.ptr<float>(),
+                     grad_scratch.logits.ptr<float>()},
+                    opt.get_grad(ParamType::Means), opt.get_grad(ParamType::Rotation),
+                    opt.get_grad(ParamType::Opacity), stream);
+            }
+            const auto means_g = opt.get_grad(ParamType::Means).cpu();
+            const auto rot_g = opt.get_grad(ParamType::Rotation).cpu();
+            const auto motion_g = sample.gradient.cpu();
+            const auto* mg = reinterpret_cast<const TemporalMotion*>(motion_g.ptr<std::int32_t>());
+            *derivative = {
+                means_g.ptr<float>()[0],
+                rot_g.ptr<float>()[7],
+                mg[0].center_seconds,
+                mg[0].log_duration,
+                mg[1].anchor.x,
+                mg[0].base.linear.x,
+                mg[1].base.angular.z,
+                mg[0].residuals[1].linear.x,
+            };
+        }
+        return loss;
+    };
+
+    Params immediate{};
+    Params batched{};
+    evaluate({}, &immediate, false);
+    evaluate({}, &batched, true);
+    constexpr Params eps{1e-4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-4, 1e-3, 1e-4};
+    for (size_t i = 0; i < immediate.size(); ++i) {
+        SCOPED_TRACE(i);
+        Params offset{};
+        offset[i] = eps[i];
+        const double plus = evaluate(offset, nullptr, false);
+        offset[i] = -eps[i];
+        const double numeric = (plus - evaluate(offset, nullptr, false)) / (2.0 * eps[i]);
+        EXPECT_GT(std::abs(numeric), 1e-3);
+        EXPECT_NEAR(immediate[i], numeric, 0.03 * std::abs(numeric));
+        EXPECT_NEAR(batched[i], immediate[i], std::max(1e-6, 1e-5 * std::abs(immediate[i])));
+    }
+}
+
+TEST(FastGSTemporalBackward, SubnormalVisibilityProducesFiniteGradients) {
+    SplatData model(0,
+                    Tensor::from_vector({0.f, 0.f, 0.f}, {1, 3}, Device::CUDA),
+                    Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                    Tensor::zeros({1, 0, 3}, Device::CUDA),
+                    Tensor::full({1, 3}, -3.f, Device::CUDA),
+                    Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA),
+                    Tensor::zeros({1}, Device::CUDA), 1.f);
+    std::array<TemporalMotion, 1> rows{};
+    rows[0].center_seconds = 0.0;
+    rows[0].log_duration = 0.0;
+    TemporalMotionState state(rows);
+    // exp(-0.5 * 38.2^2) ~= 1e-317 (subnormal double, strictly > 0.0)
+    auto sample = state.sample(38.2);
+    auto means_grad = Tensor::zeros({1, 3}, Device::CUDA);
+    auto rot_grad = Tensor::zeros({1, 4}, Device::CUDA);
+    auto op_grad = Tensor::zeros({1}, Device::CUDA);
+    auto posed_means_g = Tensor::zeros({1, 3}, Device::CUDA);
+    auto posed_rot_g = Tensor::zeros({1, 4}, Device::CUDA);
+    auto posed_op_g = Tensor::full({1}, 1.0f, Device::CUDA);
+    accumulate_temporal_gradients(
+        {model.means_raw(), model.rotation_raw(), model.opacity_raw()}, sample,
+        {posed_means_g.ptr<float>(), posed_rot_g.ptr<float>(), posed_op_g.ptr<float>()},
+        means_grad, rot_grad, op_grad, nullptr);
+    const auto motion_g = sample.gradient.cpu();
+    const auto* mg = reinterpret_cast<const TemporalMotion*>(motion_g.ptr<std::int32_t>());
+    EXPECT_TRUE(std::isfinite(mg[0].center_seconds));
+    EXPECT_TRUE(std::isfinite(mg[0].log_duration));
+    EXPECT_TRUE(std::isfinite(op_grad.cpu().ptr<float>()[0]));
 }

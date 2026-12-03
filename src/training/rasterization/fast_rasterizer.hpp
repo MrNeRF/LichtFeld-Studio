@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
@@ -11,6 +12,7 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
 #include <expected>
+#include <optional>
 #include <rasterization_api.h>
 #include <string>
 #include <utility>
@@ -50,6 +52,8 @@ namespace lfs::training {
         lfs::core::Tensor raw_rotations;
         lfs::core::Tensor raw_opacities;
         lfs::core::Tensor shN;
+        std::optional<GsplatTemporalSample> temporal;
+        TemporalRasterTensors canonical;
 
         const float* w2c_ptr = nullptr;
         const float* cam_position_ptr = nullptr;
@@ -111,6 +115,8 @@ namespace lfs::training {
             raw_rotations = std::move(other.raw_rotations);
             raw_opacities = std::move(other.raw_opacities);
             shN = std::move(other.shN);
+            temporal = std::move(other.temporal);
+            canonical = std::move(other.canonical);
             w2c_ptr = std::exchange(other.w2c_ptr, nullptr);
             cam_position_ptr = std::exchange(other.cam_position_ptr, nullptr);
             forward_ctx = std::exchange(other.forward_ctx, {});
@@ -223,7 +229,8 @@ namespace lfs::training {
         bool render_normal = false,
         bool render_depth = true,
         float dilation_scale = 1.0f,
-        bool update_screen_share = true);
+        bool update_screen_share = true,
+        const GsplatTemporalSample* temporal = nullptr);
 
     // Backward pass with optional extra alpha gradient for masked training
     void fast_rasterize_backward(
@@ -239,7 +246,8 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_depth = {},
         const lfs::core::Tensor& grad_normal = {},
         bool defer_optimizer_step = false,
-        const FastGSColorVarianceLoss& color_variance = {});
+        const FastGSColorVarianceLoss& color_variance = {},
+        TemporalRasterTensors* temporal_gradient_scratch = nullptr);
 
     // Flush deferred closed-form lazy Adam updates for all pending rows up to `iteration`.
     // No-op when the sparse lazy step buffer has not been initialized.

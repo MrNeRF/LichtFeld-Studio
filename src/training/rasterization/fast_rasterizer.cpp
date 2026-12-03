@@ -436,7 +436,8 @@ namespace lfs::training {
         bool render_normal,
         bool render_depth,
         float dilation_scale,
-        bool update_screen_share) {
+        bool update_screen_share,
+        const GsplatTemporalSample* temporal) {
         // Get camera parameters
         const int full_width = viewpoint_camera.image_width();
         const int full_height = viewpoint_camera.image_height();
@@ -453,10 +454,10 @@ namespace lfs::training {
         const float cy_adjusted = cy - static_cast<float>(tile_y_offset);
 
         // Get Gaussian parameters
-        auto& means = gaussian_model.means();
-        auto& raw_opacities = gaussian_model.opacity_raw();
-        auto& raw_scales = gaussian_model.scaling_raw();
-        auto& raw_rotations = gaussian_model.rotation_raw();
+        const auto& canonical_means = gaussian_model.means();
+        const auto& canonical_opacities = gaussian_model.opacity_raw();
+        const auto& raw_scales = gaussian_model.scaling_raw();
+        const auto& canonical_rotations = gaussian_model.rotation_raw();
         auto& sh0 = gaussian_model.sh0();
         auto& shN = gaussian_model.shN();
 
@@ -472,7 +473,7 @@ namespace lfs::training {
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
 
-        const int n_primitives = checked_dim_to_int(means.shape()[0], "n_primitives");
+        const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
             return std::unexpected(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::InvalidArgument,
@@ -509,7 +510,14 @@ namespace lfs::training {
         // during the previous Trainer's shutdown.
         const cudaStream_t raster_stream = lfs::core::getCurrentCUDAStream()
                                                ? lfs::core::getCurrentCUDAStream()
-                                               : means.stream();
+                                               : canonical_means.stream();
+        const auto deformed = temporal
+                                  ? temporal_forward_pose(canonical_means, canonical_rotations, canonical_opacities,
+                                                          *temporal, raster_stream)
+                                  : TemporalRasterTensors{};
+        const auto& means = temporal ? deformed.means : canonical_means;
+        const auto& raw_rotations = temporal ? deformed.rotations : canonical_rotations;
+        const auto& raw_opacities = temporal ? deformed.logits : canonical_opacities;
 
         // Reallocate when either the shape or owning stream changes. Calling
         // Tensor::set_stream on a cache backed by a destroyed stream would try
@@ -727,6 +735,10 @@ namespace lfs::training {
         ctx.raw_rotations = raw_rotations;
         ctx.raw_opacities = raw_opacities;
         ctx.shN = shN;
+        if (temporal) {
+            ctx.temporal = *temporal;
+            ctx.canonical = {canonical_means, canonical_rotations, canonical_opacities};
+        }
 
         // Store camera pointers directly (tensors are managed by camera, already contiguous)
         ctx.w2c_ptr = w2c_ptr;
@@ -765,7 +777,8 @@ namespace lfs::training {
         const core::Tensor& grad_depth,
         const core::Tensor& grad_normal,
         const bool defer_optimizer_step,
-        const FastGSColorVarianceLoss& color_variance) {
+        const FastGSColorVarianceLoss& color_variance,
+        TemporalRasterTensors* temporal_gradient_scratch) {
 
         if (grad_image.ndim() != 3 || grad_image.shape()[0] != 3) {
             throw std::runtime_error("FastGS backward expects a [3, H, W] image gradient");
@@ -898,7 +911,12 @@ namespace lfs::training {
         std::array<core::Tensor*, 6> captured_gradients{};
         size_t captured_count = 0;
         const cudaStream_t backward_stream = ctx.forward_ctx.stream;
-        if (defer_optimizer_step && optimizer.geom_last_step_mutable().is_valid()) {
+        const bool deferred = defer_optimizer_step || ctx.temporal.has_value();
+        if (ctx.temporal && !ctx.temporal->gradient.is_valid())
+            throw std::invalid_argument("FastGS temporal backward requires a motion gradient");
+        TemporalRasterTensors local_deformed_grad;
+        auto& deformed_grad = ctx.temporal && temporal_gradient_scratch ? *temporal_gradient_scratch : local_deformed_grad;
+        if (deferred && optimizer.geom_last_step_mutable().is_valid()) {
             // The deferred dense step updates every row; settle lazy rotation/sh0
             // coast first and restart tracking from the next fused step.
             fast_rasterize_flush_lazy_adam(gaussian_model, optimizer, iteration - 1,
@@ -906,11 +924,10 @@ namespace lfs::training {
                                            fused_extra_gradients.sh_rest_reg_weight, stream);
             optimizer.geom_last_step_mutable() = {};
         }
-        const auto optimizer_fused = defer_optimizer_step ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
+        const auto optimizer_fused = deferred ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
         auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, fused_extra_gradients);
-        if (defer_optimizer_step) {
-            auto capture = [&](auto& param, ParamType type, const core::Tensor& value, int attributes) {
-                auto& grad = optimizer.get_grad(type);
+        if (deferred) {
+            auto capture = [&](auto& param, const core::Tensor& value, int attributes, core::Tensor& grad) {
                 captured_gradients[captured_count++] = &grad;
                 param.gradient_out = grad.ptr<float>();
                 param.param = const_cast<float*>(value.ptr<float>());
@@ -918,11 +935,30 @@ namespace lfs::training {
                 param.n_elements = static_cast<int>(grad.numel());
                 param.n_attributes = attributes;
             };
-            capture(fused_adam.means, ParamType::Means, ctx.means, 3);
-            capture(fused_adam.scaling, ParamType::Scaling, ctx.raw_scales, 3);
-            capture(fused_adam.rotation, ParamType::Rotation, ctx.raw_rotations, 4);
-            capture(fused_adam.opacity, ParamType::Opacity, ctx.raw_opacities, 1);
-            capture(fused_adam.sh0, ParamType::Sh0, gaussian_model.sh0(), 3);
+            if (ctx.temporal) {
+                const bool shape_matches =
+                    deformed_grad.means.is_valid() &&
+                    deformed_grad.means.shape() == ctx.means.shape() &&
+                    deformed_grad.rotations.shape() == ctx.raw_rotations.shape() &&
+                    deformed_grad.logits.shape() == ctx.raw_opacities.shape();
+                if (!temporal_gradient_scratch || !shape_matches) {
+                    // Standalone callers get fresh per-call staging buffers; synchronized
+                    // batch callers accumulate posed gradients across all views/tiles and
+                    // apply the FP64 temporal chain rule once at batch commit.
+                    const core::CUDAStreamGuard guard(backward_stream);
+                    deformed_grad = {core::Tensor::zeros_like(ctx.means),
+                                     core::Tensor::zeros_like(ctx.raw_rotations),
+                                     core::Tensor::zeros_like(ctx.raw_opacities)};
+                }
+            }
+            capture(fused_adam.means, ctx.means, 3,
+                    ctx.temporal ? deformed_grad.means : optimizer.get_grad(ParamType::Means));
+            capture(fused_adam.scaling, ctx.raw_scales, 3, optimizer.get_grad(ParamType::Scaling));
+            capture(fused_adam.rotation, ctx.raw_rotations, 4,
+                    ctx.temporal ? deformed_grad.rotations : optimizer.get_grad(ParamType::Rotation));
+            capture(fused_adam.opacity, ctx.raw_opacities, 1,
+                    ctx.temporal ? deformed_grad.logits : optimizer.get_grad(ParamType::Opacity));
+            capture(fused_adam.sh0, gaussian_model.sh0(), 3, optimizer.get_grad(ParamType::Sh0));
             if (ctx.active_sh_bases > 1) {
                 // SH values may be packed; capture uses only the swizzled Float32 gradient.
                 auto& grad = optimizer.get_grad(ParamType::ShN);
@@ -938,7 +974,7 @@ namespace lfs::training {
             throw std::runtime_error("FastGS fused Adam state is not available");
         }
         fused_adam.ray_depth_far_limit = ctx.far_plane;
-        if (defer_optimizer_step)
+        if (deferred && !ctx.temporal)
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
         fast_lfs::rasterization::DepthCoherenceLoss depth_coherence;
@@ -956,8 +992,15 @@ namespace lfs::training {
         }
 
         const auto shN = backward_shN_bind(gaussian_model, ctx);
+        // MRNF accumulates coverage over the synchronized views, but its entropy
+        // gradient must see only the footprint of the view being differentiated.
+        core::Tensor view_coverage;
+        if (ctx.temporal && densification_rows.weight && fused_extra_gradients.vis_opacity_entropy_reg_weight > 0.0f) {
+            const core::CUDAStreamGuard guard(backward_stream);
+            view_coverage = core::Tensor::zeros({static_cast<size_t>(n_primitives)}, core::Device::CUDA);
+        }
         auto backward_result = fast_lfs::rasterization::backward_raw(
-            densification_rows.weight,
+            view_coverage.is_valid() ? view_coverage.ptr<float>() : densification_rows.weight,
             densification_rows.error,
             use_pixel_error_densification ? error_map_2d.ptr<float>() : nullptr,
             grad_image.ptr<float>(),
@@ -1005,7 +1048,30 @@ namespace lfs::training {
         if (!backward_result.success) {
             throw std::runtime_error(std::string("Backward failed: ") + backward_result.error_message);
         }
-        if (fused_adam.enabled && !defer_optimizer_step) {
+        if (view_coverage.is_valid()) {
+            const core::CUDAStreamGuard guard(backward_stream);
+            gaussian_model._densification_info.slice(0, 0, 1).squeeze(0).slice(0, 0, n_primitives).add_(view_coverage);
+        }
+        if (ctx.temporal && !temporal_gradient_scratch) {
+            auto& means_grad = optimizer.get_grad(ParamType::Means);
+            auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
+            auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);
+            auto& motion_grad = ctx.temporal->gradient;
+            for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
+                tensor->sync_to_stream(backward_stream);
+            ctx.temporal->motion.sync_to_stream(backward_stream);
+            backward_temporal_rows({ctx.canonical.means.ptr<float>(), ctx.canonical.rotations.ptr<float>(),
+                                    ctx.canonical.logits.ptr<float>()},
+                                   reinterpret_cast<const TemporalMotion*>(ctx.temporal->motion.ptr<std::int32_t>()),
+                                   n_primitives, ctx.temporal->seconds,
+                                   {deformed_grad.means.ptr<float>(), deformed_grad.rotations.ptr<float>(),
+                                    deformed_grad.logits.ptr<float>()},
+                                   {means_grad.ptr<float>(), rotation_grad.ptr<float>(), opacity_grad.ptr<float>()},
+                                   reinterpret_cast<TemporalMotion*>(motion_grad.ptr<std::int32_t>()), backward_stream);
+            for (auto* tensor : {&means_grad, &rotation_grad, &opacity_grad, &motion_grad})
+                tensor->set_stream(backward_stream);
+        }
+        if (fused_adam.enabled && !deferred) {
             optimizer.commit_fastgs_fused_adam(iteration);
         }
     }

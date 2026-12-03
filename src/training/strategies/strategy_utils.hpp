@@ -76,7 +76,8 @@ namespace lfs::training {
     // planned for. SIZE_MAX when the device cannot be queried.
     [[nodiscard]] size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                                            const AdamOptimizer* optimizer,
-                                           size_t transient_bytes_per_gaussian = 0);
+                                           size_t transient_bytes_per_gaussian = 0,
+                                           size_t additional_state_bytes_per_gaussian = 0);
 
     // Brackets one refine (prune, relocate, grow, split) so later growth plans
     // for what refines really take. The tensor pool's peak reservation during
@@ -135,7 +136,8 @@ namespace lfs::training {
     [[nodiscard]] size_t clamp_growth_to_vram(size_t requested,
                                               const lfs::core::SplatData& splat_data,
                                               const AdamOptimizer* optimizer,
-                                              size_t transient_bytes_per_gaussian = 0);
+                                              size_t transient_bytes_per_gaussian = 0,
+                                              size_t additional_state_bytes_per_gaussian = 0);
 
     // Build the row mask for splats loaded via --add-splat ... --freeze.
     // Invalid/empty means no frozen rows for the requested size.

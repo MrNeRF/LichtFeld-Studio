@@ -33,6 +33,7 @@
 #include "slam/session.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/session_colors.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
@@ -65,6 +66,7 @@
 #include <format>
 #include <future>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <print>
 #include <rasterization_api.h>
 #include <string>
@@ -376,6 +378,11 @@ namespace lfs::app {
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
 
+            if (checkpoint_params.temporal_training) {
+                checkpoint_params.export_formats = params.export_formats;
+                if (auto error = checkpoint_params.validate_temporal_options(); !error.empty())
+                    return std::unexpected(error);
+            }
             if (checkpoint_params.dataset.data_path.empty()) {
                 return std::unexpected("Checkpoint has no dataset path and none provided via --data-path");
             }
@@ -399,7 +406,7 @@ namespace lfs::app {
                 }
             }
 
-            auto splat_result = core::load_checkpoint_splat_data(*params.resume_checkpoint);
+            auto splat_result = core::load_checkpoint_splat_data(*params.resume_checkpoint, {}, core::CheckpointModelUse::RestoreTraining);
             if (!splat_result) {
                 return std::unexpected(std::format("Failed to load checkpoint splat data: {}", splat_result.error()));
             }
@@ -583,8 +590,8 @@ namespace lfs::app {
             std::error_code dataset_error;
             const bool same_dataset = cli_params.dataset.data_path.empty() ||
                                       lfs::core::native_fs::equivalent(
-                                          io::resolve_dataset_root(cli_params.dataset.data_path),
-                                          checkpoint_dataset_root, dataset_error);
+                                          checkpoint_params.temporal_training ? cli_params.dataset.data_path : io::resolve_dataset_root(cli_params.dataset.data_path),
+                                          checkpoint_params.temporal_training ? checkpoint_dataset_path : checkpoint_dataset_root, dataset_error);
             const auto snapshot_source_path = same_dataset
                                                   ? recovery_document.document().source_path()
                                                   : std::nullopt;
@@ -592,22 +599,26 @@ namespace lfs::app {
                 checkpoint_params.dataset.data_path = cli_params.dataset.data_path;
             } else {
                 std::optional<std::filesystem::path> resolved_dataset;
+                const auto is_dataset_source = [&](const std::filesystem::path& candidate) {
+                    return checkpoint_params.temporal_training ? core::native_fs::is_regular_file(candidate)
+                                                               : core::native_fs::is_directory(candidate);
+                };
                 if (const auto dataset_ref =
                         recovery_document.document().project().dataset_reference();
                     dataset_ref && *dataset_ref) {
                     auto external = io::project::resolve_path_reference(
                         recovery_document.document().references(), path.parent_path(), **dataset_ref);
-                    if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                    if (!checkpoint_params.temporal_training && external && lfs::core::native_fs::is_regular_file(*external) &&
                         io::Loader::isDatasetPath(*external)) {
                         external = io::resolve_dataset_root(*external);
                     }
-                    if (external && lfs::core::native_fs::is_directory(*external)) {
+                    if (external && is_dataset_source(*external)) {
                         resolved_dataset = std::move(*external);
                     }
                 }
-                if (!resolved_dataset && !checkpoint_dataset_root.empty() &&
-                    lfs::core::native_fs::is_directory(checkpoint_dataset_root)) {
-                    resolved_dataset = checkpoint_dataset_root;
+                const auto& source = checkpoint_params.temporal_training ? checkpoint_dataset_path : checkpoint_dataset_root;
+                if (!resolved_dataset && !source.empty() && is_dataset_source(source)) {
+                    resolved_dataset = source;
                 }
                 if (!resolved_dataset) {
                     const auto manifest = recovery_document.document().parameters().embedded_dataset();
@@ -685,9 +696,15 @@ namespace lfs::app {
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
 
+            if (checkpoint_params.temporal_training) {
+                checkpoint_params.export_formats = cli_params.export_formats;
+                if (auto error = checkpoint_params.validate_temporal_options(); !error.empty())
+                    return training_project_error(lfs::ErrorCode::InvalidArgument, error, LFS_SOURCE_SITE_CURRENT());
+            }
+
             auto hydration =
                 recovery_document.document()
-                    .hydrate(scene);
+                    .hydrate(scene, {}, {}, core::CheckpointModelUse::RestoreTraining);
             if (!hydration) {
                 return std::move(hydration)
                     .error()
@@ -739,7 +756,8 @@ namespace lfs::app {
                         LFS_SOURCE_SITE_CURRENT(), std::move(fields));
                 }
             }
-            if (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
+            // The temporal capture loader resolves sidecars inside each frame dataset.
+            if (!checkpoint_params.temporal_training && checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
                 auto mask_source = io::Loader::create()->load(
                     checkpoint_params.dataset.data_path,
                     io::LoadOptions{
@@ -1098,6 +1116,66 @@ namespace lfs::app {
             return 0;
         }
 
+        int runHeadlessTemporal(core::param::TrainingParameters& params, HeadlessRunCoordinator& coordinator) {
+            const auto requested_stem = params.dataset.output_stem();
+            const auto stem = requested_stem.empty() ? "temporal" : requested_stem;
+            const auto output = params.dataset.output_path / core::utf8_to_path(stem + ".ply");
+            const auto partial_output = params.dataset.output_path / core::utf8_to_path(stem + "-partial.ply");
+            const auto project = params.dataset.project_file();
+            for (const auto* path : {&output, &partial_output, &project}) {
+                if (core::native_fs::exists(*path)) {
+                    LOG_ERROR("Temporal output already exists: {}", core::path_to_utf8(*path));
+                    return 1;
+                }
+            }
+            const auto frames = training::read_temporal_capture(params.dataset.data_path, params.dataset.data_path.parent_path());
+            if (!frames) {
+                LOG_ERROR("{}", lfs::format_for_developer(frames.error()));
+                return 1;
+            }
+            auto captures = training::loadTemporalTrainingCapture(params, *frames, coordinator.stop_token());
+            if (!captures) {
+                LOG_ERROR("{}", lfs::format_for_developer(captures.error()));
+                return coordinator.interrupted() ? coordinator.interrupted_exit_code() : 1;
+            }
+            auto prepared = training::prepareTemporalTrainingInput(params, std::move(*captures), coordinator.stop_token());
+            if (!prepared) {
+                LOG_ERROR("{}", lfs::format_for_developer(prepared.error()));
+                return coordinator.interrupted() ? coordinator.interrupted_exit_code() : 1;
+            }
+            captures->clear();
+            auto trainer = std::make_unique<training::Trainer>(*prepared->scene);
+            if (const auto initialized = trainer->initialize(
+                    params, prepared->scene->getActiveCameras(),
+                    training::Trainer::TemporalInitialization{prepared->motion});
+                !initialized) {
+                LOG_ERROR("Failed to initialize temporal trainer: {}", initialized.error());
+                return 1;
+            }
+            prepared->motion.clear();
+            training::grant_headless_project_saves(*trainer, params);
+            if (const auto trained = trainer->train(coordinator.stop_token()); !trained) {
+                LOG_ERROR("{}", lfs::format_for_developer(trained.error()));
+                return 1;
+            }
+            const auto updates = trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
+            const bool interrupted = updates < trainer->get_total_iterations() && coordinator.interrupted();
+            const int exit_code = interrupted ? coordinator.interrupted_exit_code() : 0;
+            const auto& destination = interrupted ? partial_output : output;
+            if (interrupted && updates == 0)
+                return exit_code;
+            if (core::native_fs::exists(destination)) {
+                LOG_ERROR("Temporal output already exists: {}", core::path_to_utf8(destination));
+                return interrupted ? exit_code : 1;
+            }
+            if (const auto saved = training::exportTemporalTrainingModel(*trainer, destination); !saved) {
+                LOG_ERROR("{}", lfs::format_for_developer(saved.error()));
+                return 1;
+            }
+            LOG_INFO("Saved temporal PLY to {}", core::path_to_utf8(destination));
+            return exit_code;
+        }
+
         int runHeadless(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
             if (params->slam_capture_path) {
                 return runHeadlessSlam(*params);
@@ -1112,6 +1190,13 @@ namespace lfs::app {
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
             HeadlessPluginSignalGuard plugin_signals;
+            if (params->temporal_training) {
+                const auto result = runHeadlessTemporal(*params, coordinator);
+                core::teardown_gpu_before_exit();
+                if (result == 0)
+                    core::mark_clean_exit();
+                return result;
+            }
             const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
                                                             const core::param::TrainingParameters& export_params,
                                                             core::Scene& scene) {

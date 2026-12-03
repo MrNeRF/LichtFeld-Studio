@@ -10,6 +10,18 @@ It replaces the old scattered files (`checkpoint.resume`, `.ppisp` sidecars, `la
 runtime-only state) and is the **only** project format the app writes. Exports like `.ply`,
 `.rad`, `.spz`, `.sog`, `.usdz`, and `.html` are separate one-way bakes, never project state.
 
+## Temporal training checkpoints
+
+Temporal cameras store `capture_seconds` in the scene graph. These projects require
+`TEMPORAL_CAPTURE_V1` (bit 15) for reading and writing. A temporal checkpoint uses
+version 6 and sets `HAS_TEMPORAL_MOTION`. After the Gaussian and strategy state it stores
+three arrays in order: motion, first Adam moment and second Adam moment. Each has one
+row per Gaussian with 30 little-endian IEEE 754 doubles in temporal PLY property order,
+including the static flag (0 or 1). The reader also accepts the version 5 tensor layout
+used by earlier temporal builds. The trainer restores per-splat motion and
+optimizer state together with the canonical Gaussian parameters. To resume training,
+keep the project checkpoint and its source captures.
+
 ## The shape of the file
 
 ```
