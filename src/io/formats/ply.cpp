@@ -4249,10 +4249,18 @@ namespace lfs::io {
         // Fast memory-mapped + parallel TBB reader for binary_little_endian PLY point clouds.
         // Returns std::nullopt when the file uses ASCII, big-endian, list properties, or an
         // unsupported/exotic header layout so the caller falls back to tinyply.
-        [[nodiscard]] std::optional<std::expected<lfs::core::PointCloud, std::string>>
+        [[nodiscard]] std::optional<lfs::Result<lfs::core::PointCloud>>
         try_load_binary_ply_point_cloud_fast(const std::filesystem::path& filepath,
                                              const LoadOptions& options) {
             constexpr uint8_t DEFAULT_COLOR = 255;
+            const auto failure = [](const lfs::ErrorCode code, std::string message) -> lfs::Result<lfs::core::PointCloud> {
+                return lfs::make_error({
+                    .code = code,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = std::move(message),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            };
 
             MMappedFile mapped;
             if (!mapped.map(filepath)) {
@@ -4448,16 +4456,16 @@ namespace lfs::io {
 
             const size_t N = vertex_count;
             if (N == 0) {
-                return std::unexpected(std::format(
-                    "PLY point cloud must contain at least one vertex (vertex_count={})", N));
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY point cloud must contain at least one vertex (vertex_count={})", N));
             }
 
             const size_t remaining_bytes = file_size >= data_offset ? (file_size - data_offset) : 0;
             if (vertex_stride == 0 || N > remaining_bytes / vertex_stride) {
                 const size_t available_rows = vertex_stride > 0 ? remaining_bytes / vertex_stride : 0;
-                return std::unexpected(std::format(
-                    "PLY binary vertex payload is truncated: file holds {} of {} rows",
-                    available_rows, N));
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY binary vertex payload is truncated: file holds {} of {} rows",
+                                                             available_rows, N));
             }
 
             throw_if_load_cancel_requested(options, "PLY read cancelled");
@@ -4604,28 +4612,28 @@ namespace lfs::io {
                 });
 
             if (cancelled.load(std::memory_order_relaxed) || is_load_cancel_requested(options)) {
-                return std::unexpected(std::string("PLY read cancelled"));
+                return failure(lfs::ErrorCode::Cancelled, "PLY read cancelled");
             }
             if (const size_t idx = bad_pos_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
-                return std::unexpected(std::format(
-                    "PLY point positions must be finite (flat_index={}, value={}, shape={})",
-                    idx, bad_pos_val, positions.shape().str()));
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY point positions must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_pos_val, positions.shape().str()));
             }
             if (const size_t idx = bad_col_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
-                return std::unexpected(std::format(
-                    "PLY Float32 colors must be finite (flat_index={}, value={}, shape={})",
-                    idx, bad_col_val, color_tensor.shape().str()));
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY Float32 colors must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_col_val, color_tensor.shape().str()));
             }
             if (const size_t idx = bad_nrm_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
-                return std::unexpected(std::format(
-                    "PLY normals must be finite (flat_index={}, value={}, shape={})",
-                    idx, bad_nrm_val, normal_tensor.shape().str()));
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY normals must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_nrm_val, normal_tensor.shape().str()));
             }
 
             PointCloud point_cloud(std::move(positions), std::move(color_tensor));
             point_cloud.normals = std::move(normal_tensor);
             point_cloud.render_cache_revision = 1;
-            return point_cloud;
+            return lfs::Result<lfs::core::PointCloud>{std::move(point_cloud)};
         }
     } // namespace
 
@@ -4646,7 +4654,10 @@ namespace lfs::io {
                 return std::unexpected("PLY header is missing, malformed, or exceeds the 1 MiB byte budget");
 
             if (auto fast = try_load_binary_ply_point_cloud_fast(filepath, options)) {
-                return std::move(*fast);
+                auto& result = fast.value();
+                if (!result)
+                    return std::unexpected(std::string(result.error().user_message()));
+                return std::move(result).value();
             }
 
             std::ifstream file;

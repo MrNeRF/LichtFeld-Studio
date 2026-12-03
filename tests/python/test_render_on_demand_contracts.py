@@ -64,9 +64,13 @@ def test_infinite_css_animations_have_active_state_selectors() -> None:
 
 def test_viewport_wait_uses_a_runtime_deadline() -> None:
     source = (ROOT / "src/visualizer/window/window_manager.cpp").read_text()
-    assert "SDL_WaitEventTimeout(&event, timeout_ms)" in source
-    assert re.search(r"timeout_seconds\s*\?\s*static_cast<int>\(std::ceil\(\*timeout_seconds\s*\*\s*1000\.0\)\)\s*:\s*-1", source)
-    assert not re.search(r"SDL_WaitEventTimeout\([^,]+,\s*\d+\s*\)", source)
+    wait_events = source.split("void WindowManager::waitEvents(", 1)[1]
+    deadline, wait_function, arguments = wait_events.partition("SDL_WaitEventTimeout")
+    assert wait_function
+    assert re.search(r"\*timeout_seconds\s*\*\s*1000(?:\.0+)?\b", deadline)
+    assert re.search(r"std::max(?:\s*<[^>]+>)?\s*\(\s*0[lL]?\s*,", deadline)
+    assert re.search(r":\s*-1\s*;", deadline)
+    assert re.search(r"\(\s*&event\s*,\s*timeout_ms\s*\)", arguments)
 
 
 def test_builtin_plugins_do_not_redraw_from_a_loop() -> None:

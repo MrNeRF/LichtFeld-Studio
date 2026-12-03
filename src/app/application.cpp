@@ -1630,15 +1630,19 @@ namespace lfs::app {
 
     void analyzeCudaContextDistribution() {
         auto& p = lfs::diagnostics::VramProfiler::instance();
+        const auto report_limit_status = [](const cudaError_t status, const char* operation) {
+            if (status != cudaSuccess)
+                LOG_WARN("CUDA startup {} failed: {}", operation, cudaGetErrorString(status));
+        };
 
         // Phase 1: primary context creation. cudaFree(nullptr) forces the primary
         // context to exist on device 0.
-        cudaFree(nullptr);
+        report_limit_status(cudaFree(nullptr), "context initialization");
 
         // Shrink the per-thread stack reserve from the 1 KiB default. Our kernels do not
         // recurse and have small frames; 256 B is comfortable and avoids ~144-192 MiB of
         // unused driver stack reservation on high-SM GPUs.
-        cudaDeviceSetLimit(cudaLimitStackSize, 256);
+        report_limit_status(cudaDeviceSetLimit(cudaLimitStackSize, 256), "stack limit update");
 
         // Phase 2: default cudaMallocAsync pool. Query its initial backing reservation.
         std::size_t pool_reserved = 0;
@@ -1661,9 +1665,9 @@ namespace lfs::app {
         std::size_t printf_fifo = 0;
         std::size_t per_thread_stack = 0;
         std::size_t malloc_heap = 0;
-        cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize);
-        cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize);
-        cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize);
+        report_limit_status(cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize), "printf FIFO query");
+        report_limit_status(cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize), "stack limit query");
+        report_limit_status(cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize), "heap limit query");
 
         // Stack is per-thread; total reservation = stack * max_threads_per_sm * num_sms.
         cudaDeviceProp prop{};
