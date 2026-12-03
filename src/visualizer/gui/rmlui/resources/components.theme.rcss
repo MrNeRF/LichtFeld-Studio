@@ -28,6 +28,7 @@ button:focus-visible,
 .asset-filter-row:focus-visible,
 .asset-sidebar-title:focus-visible {
     border-color: @{primary};
+    box-shadow: 0 0 0 1dp @{alpha(primary,0.63)};
 }
 
 .scrub-field {
@@ -138,6 +139,7 @@ body.floating-panel {
 
 #close-btn:hover {
     color: @{error};
+    background-color: @{alpha(text,0.07)};
 }
 
 .panel-title,
@@ -192,6 +194,10 @@ input[type="range"] slidertrack {
 input[type="range"] sliderprogress,
 input[type="range"] sliderbar {
     background-color: @{primary};
+}
+
+input[type="range"] sliderbar:hover {
+    background-color: @{lighten(primary,0.2)};
 }
 
 input[type="text"] {
@@ -347,6 +353,12 @@ progress fill {
     color: @{text};
 }
 
+.section-header .section-arrow.text-accent,
+.section-header:hover .section-arrow.text-accent,
+.section-header.is-expanded .section-arrow.text-accent {
+    color: @{primary};
+}
+
 .separator,
 .context-menu-separator {
     background-color: @{border};
@@ -384,6 +396,7 @@ progress fill {
 
 .context-menu-item:hover {
     background-color: @{primary};
+    color: #ffffff;
 }
 
 .btn {
@@ -507,6 +520,10 @@ progress fill {
     background-color: @{primary};
 }
 
+.icon-btn.selected:hover {
+    background-color: @{lighten(primary,0.2)};
+}
+
 .icon-btn img {
     image-color: @{components.text_hi};
 }
@@ -519,6 +536,11 @@ progress fill {
 .icon-btn.is-disabled img,
 .icon-btn:disabled img {
     image-color: @{text_dim};
+}
+
+.viewport-transform-action.is-disabled img,
+.viewport-transform-action:disabled img {
+    image-color: @{alpha(text,0.43)};
 }
 
 .status-success {
