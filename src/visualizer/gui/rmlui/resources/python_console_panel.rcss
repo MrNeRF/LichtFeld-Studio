@@ -163,8 +163,9 @@ button {
     width: 22dp;
 }
 
+/* Sized to the label: "Run" in Python mode, "Compile and Apply" in shader mode. */
 .btn-run {
-    width: 22dp;
+    min-width: 22dp;
 }
 
 .btn-stop {
@@ -265,8 +266,10 @@ button.disabled {
     flex-shrink: 0;
 }
 
+/* Sized to the status text. A long shader status ends in an ellipsis. */
 #run-status {
-    width: 44dp;
+    min-width: 44dp;
+    max-width: 320dp;
 }
 
 #syntax-status {
