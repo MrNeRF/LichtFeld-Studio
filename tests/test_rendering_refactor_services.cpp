@@ -4044,6 +4044,85 @@ namespace lfs::vis {
         }
     }
 
+    // A hidden node shares the owner index -1 with every point cloud. With nothing selected it must
+    // not count as the edited owner's volume.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewIgnoresHiddenOwnersForInverse) {
+        for (const bool ellipsoid : {false, true}) {
+            SCOPED_TRACE(ellipsoid ? "ellipsoid" : "box");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto visible = scene.addPointCloud("Visible", makeTestPointCloud());
+            const auto hidden = scene.addPointCloud("Hidden", makeTestPointCloud());
+            const auto add_volume = [&](const core::NodeId owner) {
+                return ellipsoid ? cap::ensureEllipsoid(manager, nullptr, owner)
+                                 : cap::ensureCropBox(manager, nullptr, owner);
+            };
+            const auto edited = add_volume(visible);
+            ASSERT_TRUE(edited) << edited.error();
+            const auto other = add_volume(hidden);
+            ASSERT_TRUE(other) << other.error();
+            if (ellipsoid)
+                scene.getNodeById(*edited)->ellipsoid->inverse = true;
+            else
+                scene.getNodeById(*edited)->cropbox->inverse = true;
+            scene.setNodeVisibility(hidden, false);
+            manager.clearSelection();
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            // The hidden node's volume is still part of the render state.
+            ASSERT_EQ(ellipsoid ? ctx.scene_state.ellipsoids.size() : ctx.scene_state.cropboxes.size(), 2u);
+            if (ellipsoid) {
+                ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                ctx.gizmo.ellipsoid_parent_node_index = -1;
+            } else {
+                ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                ctx.gizmo.cropbox_parent_node_index = -1;
+            }
+            const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+            EXPECT_TRUE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+        }
+    }
+
+    // While the dataset ROI is edited, a hidden node's box must not let the ROI bounds hide points.
+    TEST_F(SceneManagerRenderStateTest, HiddenOwnersDoNotLetAnEditedRoiFilterPoints) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Dataset Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+        ASSERT_NE(cloud, core::NULL_NODE);
+        const auto roi = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Primary);
+        ASSERT_TRUE(roi) << roi.error();
+        const auto hidden = scene.addPointCloud("Hidden", makeTestPointCloud());
+        const auto hidden_box = cap::ensureCropBox(manager, nullptr, hidden);
+        ASSERT_TRUE(hidden_box) << hidden_box.error();
+        scene.setNodeVisibility(hidden, false);
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ASSERT_EQ(ctx.scene_state.cropboxes.size(), 2u);
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = -1;
+        const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+        EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_box);
+    }
+
     TEST(VksplatOverlayParamsTest, CropPolygonSlotsPackDenselyAfterTheEllipsoids) {
         namespace ov = vksplat_overlay;
         static_assert(ov::CropPolygonBase == ov::EllipsoidExtraBase + ov::EllipsoidParamStride * ov::EllipsoidExtraCount);
