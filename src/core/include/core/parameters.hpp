@@ -732,7 +732,8 @@ namespace lfs::core {
                                   USDC,
                                   RAD,
                                   SSOG,
-                                  GLB };
+                                  GLB,
+                                  LICHT };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -743,6 +744,7 @@ namespace lfs::core {
             case OutputFormat::SSOG: return ".ssog";
             case OutputFormat::SPZ: return ".spz";
             case OutputFormat::GLB: return ".glb";
+            case OutputFormat::LICHT: return ".licht";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";

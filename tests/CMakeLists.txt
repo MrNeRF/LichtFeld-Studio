@@ -503,6 +503,7 @@ set(LICHT_FORMAT_WINDOWS_FILES
     test_json_chapter_dom.cpp
     test_project_chapters.cpp
     test_project_container.cpp
+    test_temporal_splat_payload.cpp
     licht_format_test_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/core/collision_volume.cpp
     ${CMAKE_SOURCE_DIR}/src/core/error.cpp
@@ -518,6 +519,7 @@ set(LICHT_FORMAT_WINDOWS_FILES
     ${CMAKE_SOURCE_DIR}/src/io/project/project_container.cpp
     ${CMAKE_SOURCE_DIR}/src/io/project/project_writer.cpp
     ${CMAKE_SOURCE_DIR}/src/io/project/project_recovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/io/project/temporal_splat_payload.cpp
 )
 
 set(LICHT_FORMAT_NON_WINDOWS_FILES

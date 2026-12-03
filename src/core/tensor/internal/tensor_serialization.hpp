@@ -34,6 +34,8 @@ namespace lfs::core {
         LFS_CORE_API void require_remaining_bytes(std::istream& is,
                                                   uint64_t required,
                                                   std::string_view field);
+        // Leaves the cursor at the checked payload for a caller decoding rows in place.
+        LFS_CORE_API void expect_serialized_tensor(std::istream& is, const TensorShape& shape, DataType dtype);
         // Consume one serialized tensor without allocating host or device storage.
         // Uses a seek over the payload so framed .licht streams do not decompress it.
         LFS_CORE_API void skip_serialized_tensor(std::istream& is);

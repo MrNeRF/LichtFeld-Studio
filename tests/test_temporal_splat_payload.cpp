@@ -1,0 +1,69 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "io/temporal_splat_payload.hpp"
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <ranges>
+
+namespace {
+    using namespace lfs::io::project;
+    constexpr std::array canonical{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}};
+
+    TEST(TemporalSplatPayload, PreservesPlaybackRangeAndEveryCoefficient) {
+        TemporalSplatPlayback input{.first_seconds = 0.125, .last_seconds = 3.75};
+        input.rows.resize(2);
+        for (size_t i = 0; i < input.rows[0].size(); ++i) {
+            input.rows[0][i] = static_cast<double>(i) / 7.0;
+            input.rows[1][i] = -input.rows[0][i];
+        }
+        input.rows[0][2] = 0.0;
+        input.rows[1][2] = 1.0;
+        auto encoded = encode_temporal_splat_payload(canonical, input);
+        ASSERT_TRUE(encoded);
+        auto view = parse_temporal_splat_payload(*encoded);
+        ASSERT_TRUE(view);
+        EXPECT_TRUE(std::ranges::equal(view->canonical_splat(), canonical));
+        EXPECT_EQ(view->row_count(), 2u);
+        const auto decoded = view->playback();
+        EXPECT_EQ(decoded.first_seconds, input.first_seconds);
+        EXPECT_EQ(decoded.last_seconds, input.last_seconds);
+        EXPECT_EQ(decoded.rows, input.rows);
+        EXPECT_FALSE(has_temporal_splat_prefix(canonical));
+    }
+
+    TEST(TemporalSplatPayload, RejectsInvalidSizesTimesAndVersions) {
+        TemporalSplatPlayback playback{.first_seconds = 0.0, .last_seconds = 1.0, .rows = {TemporalSplatRow{}}};
+        auto encoded = encode_temporal_splat_payload(canonical, playback);
+        ASSERT_TRUE(encoded);
+        const auto truncated = std::span<const std::byte>(*encoded).first(encoded->size() - 1);
+        EXPECT_FALSE(parse_temporal_splat_payload(truncated));
+        auto future = *encoded;
+        future[6] = std::byte{2};
+        const auto unsupported = parse_temporal_splat_payload(future);
+        ASSERT_FALSE(unsupported);
+        EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::Unsupported);
+
+        auto invalid_count = *encoded;
+        invalid_count[23] = std::byte{0xff};
+        EXPECT_FALSE(parse_temporal_splat_payload(invalid_count));
+        auto invalid_canonical_length = *encoded;
+        invalid_canonical_length[15] = std::byte{0xff};
+        const auto bad_length = parse_temporal_splat_payload(invalid_canonical_length);
+        ASSERT_FALSE(bad_length);
+        EXPECT_EQ(bad_length.error().code(), lfs::ErrorCode::DataLoss);
+        auto nonfinite = *encoded;
+        for (size_t i = 0; i < sizeof(double); ++i)
+            nonfinite[40 + canonical.size() + i] = std::byte{0xff};
+        EXPECT_FALSE(parse_temporal_splat_payload(nonfinite));
+
+        playback.rows[0][2] = 0.5;
+        EXPECT_FALSE(encode_temporal_splat_payload(canonical, playback));
+        playback.rows[0][2] = 0.0;
+        playback.last_seconds = std::numeric_limits<double>::infinity();
+        EXPECT_FALSE(encode_temporal_splat_payload(canonical, playback));
+    }
+} // namespace

@@ -673,6 +673,31 @@ namespace {
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
                         temp_dir, 4, **source, params, nullptr, nullptr, nullptr)
                         .has_value());
+        std::ostringstream indexed(std::ios::binary);
+        const lfs::core::TemporalSplatTimeRange interval{.first_seconds = .25, .last_seconds = 2.5};
+        const auto written = lfs::training::serialize_checkpoint(indexed, 4, **source, params,
+                                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, interval);
+        ASSERT_TRUE(written);
+        const auto extract = [&](const std::string& bytes) {
+            std::istringstream in(bytes, std::ios::binary);
+            std::vector<lfs::core::TemporalSplatRow> playback;
+            std::optional<lfs::core::TemporalSplatTimeRange> range;
+            auto model = lfs::core::load_checkpoint_splat_data(in, bytes.size(), {},
+                                                               lfs::core::CheckpointModelUse::StaticAsset, &playback, &range);
+            if (model) {
+                EXPECT_EQ(playback.size(), model->size());
+                EXPECT_TRUE(std::ranges::equal(playback, std::span(expected).first(model->size())));
+                EXPECT_TRUE(range && range->first_seconds == interval.first_seconds && range->last_seconds == interval.last_seconds);
+            }
+            return model.has_value();
+        };
+        auto indexed_wire = indexed.str();
+        EXPECT_TRUE(extract(indexed_wire));
+        const auto offset = indexed_wire.find("\"motion_offset\":", written->header.params_json_offset);
+        ASSERT_NE(offset, std::string::npos);
+        auto& digit = indexed_wire[offset + std::string_view("\"motion_offset\":").size()];
+        digit = digit == '1' ? '2' : '1';
+        EXPECT_FALSE(extract(indexed_wire));
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
         const auto saved_params = lfs::core::load_checkpoint_params(checkpoint);
         ASSERT_TRUE(saved_params.has_value());
@@ -719,6 +744,12 @@ namespace {
             if (tensor_index++ != 1) // v5 wrote the three native tensors, excluding the gradient.
                 legacy << tensor;
         });
+        std::ostringstream wrong_envelope(std::ios::binary);
+        wrong_envelope << lfs::core::Tensor::zeros({rows.size(), 59}, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+        std::istringstream invalid_legacy(wrong_envelope.str(), std::ios::binary);
+        EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(invalid_legacy, rows.size(),
+                                                                           lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION),
+                     std::runtime_error);
         std::istringstream old_checkpoint(legacy.str(), std::ios::binary);
         const auto restored = lfs::training::TemporalMotionState::deserialize(
             old_checkpoint, rows.size(), lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION);

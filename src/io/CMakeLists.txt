@@ -361,6 +361,7 @@ add_library(lfs_io STATIC
         project/project_inspector.cpp
         project/project_operations.cpp
         project/splat_chapter.cpp
+        project/temporal_splat_payload.cpp
         project/scene_chapter_adapter.cpp
         project/geometry_payload.cpp
         project/selection_chapter.cpp

@@ -2356,7 +2356,7 @@ namespace lfs::training {
                     request.bilateral_grid, request.ppisp,
                     request.ppisp_controller_pool,
                     request.popspa_controller, request.popspa_optimizer,
-                    request.calibration_correction, request.skybox);
+                    request.calibration_correction, request.skybox, request.capture_range);
                 if (!serialized) {
                     return lfs::Status::failure(
                         std::move(serialized)
@@ -2440,7 +2440,7 @@ namespace lfs::training {
                 request.bilateral_grid, request.ppisp,
                 request.ppisp_controller_pool,
                 request.popspa_controller, request.popspa_optimizer,
-                request.calibration_correction, request.skybox);
+                request.calibration_correction, request.skybox, request.capture_range);
             if (!serialized) {
                 return std::move(serialized)
                     .error()
@@ -2743,7 +2743,7 @@ namespace lfs::training {
                         request.popspa_controller,
                         request.popspa_optimizer,
                         request.calibration_correction,
-                        request.skybox);
+                        request.skybox, request.capture_range);
                 if (!serialized) {
                     const auto& error =
                         serialized.error();

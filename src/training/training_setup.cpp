@@ -1335,35 +1335,9 @@ namespace lfs::training {
         const auto& strategy = trainer.get_strategy();
         const auto n = motion->size(0);
         using namespace lfs::io::project;
-        constexpr size_t columns = std::tuple_size_v<core::TemporalSplatRow>;
-        std::vector<float> values(n * columns);
         const auto* source = motion->ptr<std::int32_t>();
-        for (size_t i = 0; i < n; ++i) {
-            const auto row = encode_temporal_motion_row(source, i);
-            for (size_t column = 0; column < columns; ++column) {
-                const double value = row[column];
-                if (!(std::abs(value) <= std::numeric_limits<float>::max()))
-                    return lfs::Status::failure(lfs::make_error({
-                        .code = lfs::ErrorCode::InvalidArgument,
-                        .domain = lfs::ErrorDomain::Training,
-                        .user_message = std::format("Motion field '{}' in row {} cannot be exported as a finite PLY float",
-                                                    io::temporal_ply_property_names[column], i),
-                        .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
-                values[i * columns + column] = static_cast<float>(value);
-            }
-        }
-        std::vector<std::string> names(lfs::io::temporal_ply_property_names.begin(),
-                                       lfs::io::temporal_ply_property_names.end());
-        const lfs::io::PlySaveOptions options{
-            .output_path = path,
-            .extra_attributes = {{core::Tensor::from_vector(values, {n, columns}, core::Device::CPU), std::move(names)}},
-            .temporal_time_range = range,
-        };
-        auto result = lfs::io::save_ply(strategy.get_model(), options);
-        if (!result)
-            return lfs::Status::failure(lfs::io::to_lfs_error(result.error(), LFS_SOURCE_SITE_CURRENT()));
-        return {};
+        return io::save_temporal_ply(strategy.get_model(), path, *range, n,
+                                     [source](size_t i) { return encode_temporal_motion_row(source, i); });
     }
 
     std::expected<void, std::string> loadTrainingDataIntoScene(
@@ -2213,6 +2187,8 @@ namespace lfs::training {
             case OutputFormat::USDA: return ".usda";
             case OutputFormat::USDC: return ".usdc";
             case OutputFormat::RAD: return ".rad";
+            case OutputFormat::LICHT: return ".licht";
+            default: return ".ply";
             }
             return ".ply";
         }
@@ -2258,8 +2234,13 @@ namespace lfs::training {
                 return lfs::io::save_usd(splat, {.output_path = output, .provenance = provenance});
             case OutputFormat::RAD:
                 return lfs::io::save_rad(splat, {.output_path = output, .provenance = provenance});
+            case OutputFormat::LICHT:
+            default:
+                return std::unexpected(lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Unsupported final training splat export format",
+                    output));
             }
-            return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
         }
     } // namespace
 

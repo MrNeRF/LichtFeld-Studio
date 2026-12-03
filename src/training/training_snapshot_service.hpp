@@ -7,6 +7,7 @@
 
 #include "core/error.hpp"
 #include "core/parameters.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/uuid.hpp"
 
 #include <cuda_runtime_api.h>
@@ -182,6 +183,7 @@ namespace lfs::training {
         const AdamOptimizer* popspa_optimizer = nullptr;
         const CalibrationCorrection* calibration_correction = nullptr;
         const BackgroundSH* skybox = nullptr;
+        std::optional<core::TemporalSplatTimeRange> capture_range;
         std::span<const cudaStream_t> mutating_streams;
         // Runs inside the measured safe-point clock after all mutation streams
         // are quiescent. The callback may only copy detached value state and

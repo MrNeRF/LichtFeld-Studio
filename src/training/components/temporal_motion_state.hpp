@@ -187,37 +187,12 @@ namespace lfs::training {
                 serialization_detail::require_remaining_bytes(stream, uint64_t{3} * count * sizeof(TemporalSplatRow), "temporal checkpoint rows");
             for (auto* tensor : {&state->motion_, &state->first_, &state->second_}) {
                 auto host = Tensor::empty({count, row_words}, Device::CPU, DataType::Int32);
-                // The v5 Windows/Linux draft stored 29 doubles followed by a one-byte
-                // flag and seven padding bytes inside the ordinary tensor envelope.
-                Tensor legacy;
-                if (version == CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION) {
-                    stream >> legacy;
-                    if (!legacy.is_valid() || legacy.shape() != TensorShape{count, 60} ||
-                        legacy.dtype() != DataType::Int32)
-                        throw std::runtime_error("Invalid v5 temporal checkpoint tensor");
-                    legacy = legacy.cpu();
-                }
-                for (size_t start = 0; start < count; start += block_rows) {
-                    std::array<TemporalSplatRow, block_rows> block;
-                    const size_t n = std::min(block_rows, count - start);
-                    if (legacy.is_valid()) {
-                        for (size_t i = 0; i < n; ++i) {
-                            const auto* raw = reinterpret_cast<const unsigned char*>(legacy.ptr<int32_t>() + (start + i) * 60);
-                            auto& row = block[i];
-                            std::memcpy(row.data() + 3, raw, 27 * sizeof(double));
-                            std::memcpy(row.data(), raw + 27 * sizeof(double), 2 * sizeof(double));
-                            row[2] = raw[29 * sizeof(double)];
-                        }
-                    } else {
-                        serialization_detail::read_exact(stream, block.data(), n * sizeof(block.front()), "temporal checkpoint rows");
-                    }
-                    for (size_t i = 0; i < n; ++i) {
-                        if (!valid_temporal_splat_row(block[i]))
-                            throw std::runtime_error("Invalid temporal checkpoint row " + std::to_string(start + i));
-                        const auto value = decode_temporal_motion_row(block[i]);
+                read_temporal_checkpoint_block(stream, count, version, [&](size_t start, std::span<const TemporalSplatRow> rows) {
+                    for (size_t i = 0; i < rows.size(); ++i) {
+                        const auto value = decode_temporal_motion_row(rows[i]);
                         std::memcpy(host.ptr<int32_t>() + (start + i) * row_words, &value, sizeof(value));
                     }
-                }
+                });
                 *tensor = host.cuda();
             }
             state->gradient_ = Tensor::zeros_like(state->motion_);

@@ -6,10 +6,13 @@
 #include "core/export.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_splat_row.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -88,11 +91,18 @@ namespace lfs::core {
     using CheckpointSplatDataLoadResult =
         decltype(load_checkpoint_splat_data(std::filesystem::path{}));
 
+    // Reads one motion or Adam block at the current cursor, validating its wire
+    // format before handing bounded batches of canonical rows to the consumer.
+    LFS_CORE_API void read_temporal_checkpoint_block(std::istream& stream, size_t count, uint32_t version,
+                                                     const std::function<void(size_t, std::span<const TemporalSplatRow>)>& consume);
+
     LFS_CORE_API CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
         uint64_t file_size,
         SplatTensorAllocator tensor_allocator = {},
-        CheckpointModelUse use = CheckpointModelUse::StaticAsset);
+        CheckpointModelUse use = CheckpointModelUse::StaticAsset,
+        std::vector<TemporalSplatRow>* playback_rows = nullptr,
+        std::optional<TemporalSplatTimeRange>* playback_range = nullptr);
 
     LFS_CORE_API std::expected<param::TrainingParameters, std::string> load_checkpoint_params(
         const std::filesystem::path& path);

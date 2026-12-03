@@ -5,6 +5,11 @@
 #pragma once
 
 #include "core/temporal_splat_row.hpp"
+#include "io/exporter.hpp"
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <limits>
 #include <string_view>
 
 namespace lfs::io {
@@ -56,4 +61,52 @@ namespace lfs::io {
             "zeta_c2_t_y",
             "zeta_c2_t_z",
         };
+
+    template <typename GetRow>
+    lfs::Status save_temporal_ply(const core::SplatData& model, const std::filesystem::path& path,
+                                  core::TemporalSplatTimeRange range, size_t n, GetRow row_at,
+                                  std::optional<core::ProvenanceStamp> provenance = {}, ExportProgressCallback progress = {}) {
+        constexpr size_t columns = std::tuple_size_v<core::TemporalSplatRow>;
+        auto attributes = core::Tensor::empty({n, columns}, core::Device::CPU, core::DataType::Float32);
+        auto* values = attributes.ptr<float>();
+        for (size_t i = 0; i < n; ++i) {
+            const auto row = row_at(i);
+            for (size_t column = 0; column < columns; ++column) {
+                const double value = row[column];
+                if (!(std::abs(value) <= std::numeric_limits<float>::max()))
+                    return lfs::Status::failure(lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Training,
+                        .user_message = std::format("Motion field '{}' in row {} cannot be exported as a finite PLY float",
+                                                    io::temporal_ply_property_names[column], i),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                const float quantized = static_cast<float>(value);
+                if (column == 0 && std::abs(value - static_cast<double>(quantized)) > 1e-4)
+                    return lfs::Status::failure(lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Training,
+                        .user_message = std::format(
+                            "Motion field '{}' in row {} ({}) loses more than 0.1 ms precision as a 32-bit PLY float; "
+                            "normalize capture timestamps near zero or export to .licht",
+                            io::temporal_ply_property_names[column], i, value),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                values[i * columns + column] = quantized;
+            }
+        }
+        std::vector<std::string> names(lfs::io::temporal_ply_property_names.begin(),
+                                       lfs::io::temporal_ply_property_names.end());
+        const lfs::io::PlySaveOptions options{
+            .output_path = path,
+            .progress_callback = progress,
+            .extra_attributes = {{std::move(attributes), std::move(names)}},
+            .temporal_time_range = range,
+            .provenance = provenance,
+        };
+        auto result = lfs::io::save_ply(model, options);
+        if (!result)
+            return lfs::Status::failure(lfs::io::to_lfs_error(result.error(), LFS_SOURCE_SITE_CURRENT()));
+        return {};
+    }
 } // namespace lfs::io

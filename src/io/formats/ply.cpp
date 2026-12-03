@@ -20,6 +20,7 @@
 #include "io/error.hpp"
 #include "io/ply_export_internal.hpp"
 #include "io/temporal_ply.hpp"
+#include "io/temporal_splat_payload.hpp"
 #include "ply_property_order.hpp"
 #include "tinyply.hpp"
 #include <algorithm>
@@ -431,6 +432,8 @@ namespace lfs::io {
     }
 
     struct FastPropertyLayout {
+        std::optional<core::TemporalSplatTimeRange> temporal_time_range;
+        std::array<size_t, temporal_ply_property_names.size()> temporal_offsets;
         size_t vertex_count = 0;
         size_t vertex_stride = 0;
         size_t vertex_property_count = 0;
@@ -445,6 +448,7 @@ namespace lfs::io {
         int dc_count = 0, rest_count = 0;
 
         FastPropertyLayout() {
+            temporal_offsets.fill(SIZE_MAX);
             std::fill(std::begin(dc_offsets), std::end(dc_offsets), SIZE_MAX);
             std::fill(std::begin(rest_offsets), std::end(rest_offsets), SIZE_MAX);
         }
@@ -597,7 +601,7 @@ namespace lfs::io {
     };
 
     [[nodiscard]] std::expected<std::pair<size_t, FastPropertyLayout>, std::string>
-    parse_header(const char* data, size_t file_size) {
+    parse_header(const char* data, size_t file_size, bool read_playback = false) {
         LOG_TIMER_TRACE("PLY header parsing");
 
         LFS_ASSERT_MSG(data != nullptr,
@@ -661,8 +665,28 @@ namespace lfs::io {
             // Skip empty lines and comments (# and spec PLY "comment" lines)
             if (line_len == 0 || line_start[0] == '#')
                 continue;
-            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0)
+            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0) {
+                const auto comment = trim_ascii_whitespace(std::string_view(line_start + 7, line_len - 7));
+                const auto comment_end = comment.find_first_of(" \t");
+                if (comment.substr(0, comment_end) == temporal_ply_range_comment) {
+                    const auto values = trim_ascii_whitespace(comment.substr(temporal_ply_range_comment.size()));
+                    const auto separator = values.find_first_of(" \t");
+                    if (layout.temporal_time_range || separator == std::string_view::npos)
+                        throw_ply_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal PLY capture time range");
+
+                    core::TemporalSplatTimeRange range{};
+                    const auto start = values.substr(0, separator);
+                    const auto finish = trim_ascii_whitespace(values.substr(separator));
+                    const auto first = std::from_chars(start.data(), start.data() + start.size(), range.first_seconds);
+                    const auto last = std::from_chars(finish.data(), finish.data() + finish.size(), range.last_seconds);
+                    if (first.ec != std::errc{} || last.ec != std::errc{} ||
+                        first.ptr != start.data() + start.size() || last.ptr != finish.data() + finish.size() || !range.valid()) {
+                        throw_ply_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal PLY capture time range");
+                    }
+                    layout.temporal_time_range = range;
+                }
                 continue;
+            }
 
             if (lines_parsed % 1000 == 0) {
                 LOG_TRACE("Parsed {} header lines...", lines_parsed);
@@ -792,6 +816,11 @@ namespace lfs::io {
                         lfs::SmallFields{}.add("property_type", std::string(type)));
                 }
 
+                if (read_playback) {
+                    auto property = std::ranges::find(temporal_ply_property_names, prop_name);
+                    if (property != temporal_ply_property_names.end() && is_float32_ply_type(type))
+                        layout.temporal_offsets[property - temporal_ply_property_names.begin()] = layout.vertex_stride;
+                }
                 const bool gaussian_float_property =
                     prop_name == ply_constants::POS_X ||
                     prop_name == ply_constants::POS_Y ||
@@ -878,7 +907,10 @@ namespace lfs::io {
                 }
                 layout.vertex_stride += property_size;
             } else if (line == "end_header") {
-                if (temporal_signature.is_temporal())
+                if (read_playback && (temporal_signature.is_temporal() || layout.temporal_time_range) &&
+                    (!layout.temporal_time_range || std::ranges::find(layout.temporal_offsets, SIZE_MAX) != layout.temporal_offsets.end()))
+                    throw_ply_error(lfs::ErrorCode::DataLoss, "Temporal PLY requires a time range and all motion properties");
+                if (!read_playback && (temporal_signature.is_temporal() || layout.temporal_time_range))
                     throw_ply_error(lfs::ErrorCode::Unsupported, "Temporal PLY playback requires a temporal splat reader");
                 if (!has_format || !is_binary || !has_vertex_element) {
                     throw_ply_error(lfs::ErrorCode::Unsupported,
@@ -1635,7 +1667,7 @@ namespace lfs::io {
         const FastPropertyLayout& layout,
         const LoadOptions& options,
         const std::uint32_t layout_coeffs_rest,
-        PlyHostStaging& host) {
+        PlyHostStaging& host, std::span<core::TemporalSplatRow> motion) {
         LOG_TIMER_TRACE("PLY fused payload decode");
 
         const size_t stride = layout.vertex_stride;
@@ -1771,6 +1803,12 @@ namespace lfs::io {
                             host.shN_swizzled.ptr[destination] = value;
                         }
 
+                        if (!motion.empty()) {
+                            auto& values = motion[row_index];
+                            for (size_t i = 0; i < values.size(); ++i)
+                                values[i] = read_unaligned_float32(row + layout.temporal_offsets[i]);
+                            invalid |= !core::valid_temporal_splat_row(values);
+                        }
                         if (invalid) {
                             ++local_invalid_rows;
                         }
@@ -1913,7 +1951,7 @@ namespace lfs::io {
 
     // Main function - returns SplatData
     [[nodiscard]] lfs::Result<LoadOutcome<SplatData>>
-    load_ply(const std::filesystem::path& filepath, const LoadOptions& options) {
+    load_ply(const std::filesystem::path& filepath, const LoadOptions& options, project::TemporalSplatPlayback* playback) {
         try {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
@@ -1936,7 +1974,7 @@ namespace lfs::io {
             const size_t file_size = mapped_file.size;
 
             // Ultra-fast header parsing
-            auto parse_result = parse_header(data, file_size);
+            auto parse_result = parse_header(data, file_size, playback != nullptr);
             auto [data_offset, layout] = parse_result.value();
             const char* vertex_data = data + data_offset;
 
@@ -2060,8 +2098,11 @@ namespace lfs::io {
                         "gaussian_count", static_cast<std::int64_t>(N)));
             }
 
+            std::vector<core::TemporalSplatRow> motion(layout.temporal_time_range ? layout.vertex_count : 0);
             PlyImportValidation validation = extract_and_validate_ply_payload(
-                vertex_data, layout, options, layout_rest, host);
+                vertex_data, layout, options, layout_rest, host, motion);
+            if (!motion.empty() && validation.invalid_count)
+                throw_ply_error(lfs::ErrorCode::DataLoss, "Invalid temporal PLY geometry or motion row");
 
             // Clean PLYs take the fused one-pass path above. Invalid rows are rare;
             // preserve their established compaction semantics with the slower indexed
@@ -2301,6 +2342,14 @@ namespace lfs::io {
                      file_size / (1024 * 1024), splat_data.size(), sh_degree, duration.count(),
                      validation.invalid_count);
 
+            if (playback) {
+                *playback = {};
+                if (layout.temporal_time_range) {
+                    playback->first_seconds = layout.temporal_time_range->first_seconds;
+                    playback->last_seconds = layout.temporal_time_range->last_seconds;
+                    playback->rows = std::move(motion);
+                }
+            }
             return LoadOutcome<SplatData>{std::move(splat_data), std::move(warnings)};
 
         } catch (const LoadCancelledError& e) {
