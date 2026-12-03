@@ -2527,6 +2527,71 @@ namespace lfs::training {
                     "stage skybox background provenance", LFS_SOURCE_SITE_CURRENT()));
             return {};
         }
+
+        struct StagedTrainingExtraSplat {
+            lfs::core::Uuid uuid;
+            std::shared_ptr<const lfs::io::project::SplatChapterPayload> payload;
+            bool is_skybox_background = false;
+        };
+
+        struct StagedTrainingExtraGeometry {
+            lfs::io::project::ScenePayloadBindings bindings;
+            std::vector<StagedTrainingExtraSplat> splats;
+            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::PointCloudPayload>> point_clouds;
+            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::MeshPayload>> meshes;
+            std::optional<lfs::Error> capture_error;
+        };
+
+        lfs::Status stage_embedded_geometry_metadata(lfs::io::project::ProjectDocument& document,
+                                                     const lfs::core::Uuid& node_uuid,
+                                                     const std::string_view fourcc,
+                                                     const std::string_view reason) {
+            auto& project = document.edit_project();
+            bool has_decision = false;
+            if (const auto decisions = project.embed_decisions()) {
+                has_decision = std::ranges::any_of(*decisions, [&](const auto& d) {
+                    return d.node_uuid == node_uuid && d.payload_fourcc == fourcc &&
+                           d.decision == "embedded" && !d.reference_uuid;
+                });
+            }
+            if (!has_decision) {
+                if (auto s = project.upsert_embed_decision({
+                        .uuid = node_uuid,
+                        .node_uuid = node_uuid,
+                        .payload_fourcc = std::string(fourcc),
+                        .decision = "embedded",
+                        .reference_uuid = std::nullopt,
+                        .reason = std::string(reason),
+                    });
+                    !s) {
+                    return lfs::Status::failure(std::move(s).error().with_context(
+                        "stage extra geometry embed decision", LFS_SOURCE_SITE_CURRENT()));
+                }
+            }
+            bool has_provenance = false;
+            if (const auto provenance = project.embedded_payload_provenance()) {
+                has_provenance = std::ranges::any_of(*provenance, [&](const auto& p) {
+                    return p.node_uuid == node_uuid && p.fourcc == fourcc;
+                });
+            }
+            if (!has_provenance) {
+                if (auto s = project.upsert_embedded_payload_provenance({
+                        .uuid = node_uuid,
+                        .node_uuid = node_uuid,
+                        .fourcc = std::string(fourcc),
+                        .import_locator = {.preferred = std::format("generated:{}", node_uuid.to_string()),
+                                           .base = lfs::io::project::LocatorBase::Absolute,
+                                           .absolute_fallback = std::nullopt},
+                        .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                        .content_xxh3_128 = {},
+                    });
+                    !s) {
+                    return lfs::Status::failure(std::move(s).error().with_context(
+                        "stage extra geometry provenance", LFS_SOURCE_SITE_CURRENT()));
+                }
+            }
+            return {};
+        }
     } // namespace
 
     const CornerWedges* Trainer::corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo) {
@@ -5726,6 +5791,8 @@ namespace lfs::training {
         }
         auto cpu_state =
             std::make_shared<ProjectSnapshotCpuState>();
+        auto extra_geometry =
+            std::make_shared<StagedTrainingExtraGeometry>();
         const auto cpu_write_kind =
             prepared_project_write_kind_;
         TrainingSnapshotCaptureRequest request{
@@ -5749,7 +5816,7 @@ namespace lfs::training {
             .skybox = skybox_.get(),
             .mutating_streams = mutating_streams,
             .capture_additional_cpu_state =
-                [this, cpu_state, chapters,
+                [this, cpu_state, extra_geometry, chapters,
                  cpu_write_kind, iteration,
                  &checkpoint_params](
                     const lfs::core::Uuid&
@@ -5763,6 +5830,9 @@ namespace lfs::training {
                         "Snapshot scene disappeared",
                         LFS_SOURCE_SITE_CURRENT());
                 }
+                if (extra_geometry->capture_error) {
+                    return *extra_geometry->capture_error;
+                }
                 if (chapters->document_context) {
                     const auto& context =
                         *chapters->document_context;
@@ -5775,7 +5845,8 @@ namespace lfs::training {
                         *scene_, parameters,
                         captured_uuid, iteration,
                         *cpu_state,
-                        context.selected_node_uuids);
+                        context.selected_node_uuids,
+                        extra_geometry->bindings);
                 }
                 if (cpu_write_kind ==
                     ProjectSnapshotWriteKind::Autosave) {
@@ -5788,7 +5859,7 @@ namespace lfs::training {
                     *scene_, checkpoint_params,
                     captured_uuid, iteration,
                     *cpu_state, {},
-                    project_snapshot_payload_bindings_);
+                    extra_geometry->bindings);
             },
         };
 
@@ -5803,6 +5874,103 @@ namespace lfs::training {
         // The saved cameras are the ones the splats are fitted to.
         if (pose_refinement_)
             pose_refinement_->commit();
+        {
+            std::lock_guard lock(project_snapshot_mutex_);
+            extra_geometry->bindings =
+                chapters->document_context ? chapters->document_context->payload_bindings
+                                           : project_snapshot_payload_bindings_;
+        }
+        if (scene_) {
+            const auto training_uuid = scene_->getTrainingModelNodeUuid();
+            for (const auto* node : scene_->getNodes()) {
+                if (!node || node->transient || node->uuid == training_uuid) {
+                    continue;
+                }
+                const bool geometry =
+                    node->type == lfs::core::NodeType::SPLAT ||
+                    node->type == lfs::core::NodeType::POINTCLOUD ||
+                    node->type == lfs::core::NodeType::MESH;
+                if (!geometry || extra_geometry->bindings.contains(node->uuid)) {
+                    continue;
+                }
+                if (node->type == lfs::core::NodeType::SPLAT) {
+                    std::unique_ptr<lfs::core::SplatData> extracted_model;
+                    const lfs::core::SplatData* model = node->model.get();
+                    if (!model) {
+                        extracted_model = scene_->extractConsolidatedNodeModel(node->uuid);
+                        model = extracted_model.get();
+                    }
+                    if (!model) {
+                        extra_geometry->capture_error = project_snapshot_error(
+                            lfs::ErrorCode::DataLoss,
+                            std::format("Splat node '{}' ({}) has no resident model for snapshot capture",
+                                        node->name, node->uuid.to_string()),
+                            LFS_SOURCE_SITE_CURRENT());
+                        break;
+                    }
+                    auto captured = lfs::io::project::SplatChapterPayload::capture(
+                        *model, lfs::io::project::SplatSourceKind::Generated, false);
+                    if (!captured) {
+                        extra_geometry->capture_error = std::move(captured).error().with_context(
+                            "capture extra scene splat for training snapshot",
+                            LFS_SOURCE_SITE_CURRENT());
+                        break;
+                    }
+                    extra_geometry->bindings.emplace(
+                        node->uuid,
+                        lfs::io::project::PayloadBinding{
+                            .fourcc = "SPLT",
+                            .instance_uuid = node->uuid,
+                            .reference_uuid = std::nullopt,
+                            .source_kind = "generated",
+                        });
+                    extra_geometry->splats.push_back({
+                        .uuid = node->uuid,
+                        .payload = std::make_shared<const lfs::io::project::SplatChapterPayload>(
+                            std::move(*captured)),
+                        .is_skybox_background = node->name == lfs::core::kSkyboxBackgroundNodeName,
+                    });
+                } else if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                    if (!node->point_cloud) {
+                        extra_geometry->capture_error = project_snapshot_error(
+                            lfs::ErrorCode::DataLoss,
+                            std::format("Point cloud node '{}' ({}) has no resident payload for snapshot capture",
+                                        node->name, node->uuid.to_string()),
+                            LFS_SOURCE_SITE_CURRENT());
+                        break;
+                    }
+                    extra_geometry->bindings.emplace(
+                        node->uuid,
+                        lfs::io::project::PayloadBinding{
+                            .fourcc = "PCLD",
+                            .instance_uuid = node->uuid,
+                            .reference_uuid = std::nullopt,
+                            .source_kind = "pointcloud",
+                        });
+                    extra_geometry->point_clouds.emplace_back(
+                        node->uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                } else {
+                    if (!node->mesh) {
+                        extra_geometry->capture_error = project_snapshot_error(
+                            lfs::ErrorCode::DataLoss,
+                            std::format("Mesh node '{}' ({}) has no resident payload for snapshot capture",
+                                        node->name, node->uuid.to_string()),
+                            LFS_SOURCE_SITE_CURRENT());
+                        break;
+                    }
+                    extra_geometry->bindings.emplace(
+                        node->uuid,
+                        lfs::io::project::PayloadBinding{
+                            .fourcc = "MESH",
+                            .instance_uuid = node->uuid,
+                            .reference_uuid = std::nullopt,
+                            .source_kind = "mesh",
+                        });
+                    extra_geometry->meshes.emplace_back(
+                        node->uuid, lfs::io::project::MeshPayload(node->mesh));
+                }
+            }
+        }
         const bool headless_default_skybox_view =
             checkpoint_params.optimization.bg_mode ==
                 lfs::core::param::BackgroundMode::Skybox &&
@@ -5972,6 +6140,7 @@ namespace lfs::training {
                  keep_all_checkpoints = checkpoint_params.optimization.keep_all_checkpoints,
                  headless_default_skybox_view,
                  skybox_shell_payload,
+                 extra_geometry,
                  recovery_session =
                      recovery_session_,
                  preview_png =
@@ -6378,6 +6547,53 @@ namespace lfs::training {
                                     std::move(
                                         chapters
                                             ->selection);
+                            }
+                            if (document_context) {
+                                for (const auto& [uuid, payload] : document_context->splat_payloads) {
+                                    if (payload) {
+                                        if (auto stored = document->set_splat(uuid, *payload); !stored)
+                                            return stored;
+                                    }
+                                }
+                                for (const auto& [uuid, payload] : document_context->point_cloud_payloads) {
+                                    if (auto stored = document->set_point_cloud(uuid, payload); !stored)
+                                        return stored;
+                                }
+                                for (const auto& [uuid, payload] : document_context->mesh_payloads) {
+                                    if (auto stored = document->set_mesh(uuid, payload); !stored)
+                                        return stored;
+                                }
+                            }
+                            if (extra_geometry) {
+                                for (const auto& entry : extra_geometry->splats) {
+                                    if (entry.payload) {
+                                        if (auto stored = document->set_splat(entry.uuid, *entry.payload); !stored)
+                                            return stored;
+                                        if (auto meta = stage_embedded_geometry_metadata(
+                                                *document, entry.uuid, "SPLT",
+                                                entry.is_skybox_background
+                                                    ? "generated skybox background shell"
+                                                    : "project-owned scene payload");
+                                            !meta)
+                                            return meta;
+                                    }
+                                }
+                                for (const auto& [uuid, payload] : extra_geometry->point_clouds) {
+                                    if (auto stored = document->set_point_cloud(uuid, payload); !stored)
+                                        return stored;
+                                    if (auto meta = stage_embedded_geometry_metadata(
+                                            *document, uuid, "PCLD", "project-owned scene payload");
+                                        !meta)
+                                        return meta;
+                                }
+                                for (const auto& [uuid, payload] : extra_geometry->meshes) {
+                                    if (auto stored = document->set_mesh(uuid, payload); !stored)
+                                        return stored;
+                                    if (auto meta = stage_embedded_geometry_metadata(
+                                            *document, uuid, "MESH", "project-owned scene payload");
+                                        !meta)
+                                        return meta;
+                                }
                             }
                             if (skybox_shell_payload) {
                                 if (auto s = stage_skybox_background_node(*document, *skybox_shell_payload); !s)
@@ -9920,9 +10136,6 @@ namespace lfs::training {
                                     params_.optimization.dc_reg, params_.optimization.sh_rest_reg);
                             }
                             finish_project_writer();
-                            static_cast<void>(
-                                request_project_save(
-                                    *step_project_path));
                             if (need_exclusive) {
                                 if (combined_model_lock.owns_lock()) {
                                     combined_model_lock.unlock();
@@ -9931,6 +10144,9 @@ namespace lfs::training {
                             } else {
                                 model_write_lock.unlock();
                             }
+                            static_cast<void>(
+                                request_project_save(
+                                    *step_project_path));
                             consume_requested_project_snapshot(iter);
                             if (need_exclusive) {
                                 lock.lock();

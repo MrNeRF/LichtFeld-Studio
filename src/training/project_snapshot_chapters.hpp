@@ -8,12 +8,14 @@
 #include "core/error.hpp"
 #include "core/parameters.hpp"
 #include "core/uuid.hpp"
+#include "io/geometry_payload.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_container.hpp"
 #include "io/scene_chapter_adapter.hpp"
 #include "io/selection_chapter.hpp"
 #include "io/session_chapters.hpp"
 #include "io/sfm_observation_chapter.hpp"
+#include "io/splat_chapter.hpp"
 #include "training_snapshot_service.hpp"
 
 #include <filesystem>
@@ -71,6 +73,16 @@ namespace lfs::training {
         // Retain unsaved mask bytes independently of the mutable GUI document.
         std::vector<std::pair<lfs::core::Uuid, std::shared_ptr<const lfs::io::project::LazyChunkValue>>>
             camera_mask_sources{};
+        // Non-training scene geometry bindings and any unsaved/new embedded
+        // payloads (such as the generated Background skybox shell or extra
+        // splat/pointcloud/mesh nodes) needed to persist SCNG cleanly.
+        lfs::io::project::ScenePayloadBindings payload_bindings{};
+        std::vector<std::pair<lfs::core::Uuid, std::shared_ptr<const lfs::io::project::SplatChapterPayload>>>
+            splat_payloads{};
+        std::vector<std::pair<lfs::core::Uuid, lfs::io::project::PointCloudPayload>>
+            point_cloud_payloads{};
+        std::vector<std::pair<lfs::core::Uuid, lfs::io::project::MeshPayload>>
+            mesh_payloads{};
     };
 
     struct ProjectSnapshotChapters {

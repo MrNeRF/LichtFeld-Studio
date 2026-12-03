@@ -43,6 +43,7 @@
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
@@ -2748,6 +2749,136 @@ namespace {
             EXPECT_EQ(count_background_nodes(*doc), 1);
         }
 
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall,
+           GuiContextSnapshotWithUpsertedBackgroundNodeSavesAndReplacesCleanly) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_gui_skybox_save_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto project_path = output / "project.licht";
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+
+        const auto snap = trainer.skybox_snapshot();
+        ASSERT_NE(snap, nullptr);
+        ASSERT_TRUE(lfs::core::skybox_snapshot_is_non_black(*snap));
+
+        // Replicate VisualizerImpl::handleTrainingCompleted upserting Background into the live scene.
+        const auto bg1_id = lfs::core::upsert_skybox_background_node(scene, *snap);
+        ASSERT_NE(bg1_id, lfs::core::NULL_NODE);
+        const auto* bg1_node = scene.getNodeById(bg1_id);
+        ASSERT_NE(bg1_node, nullptr);
+        const auto bg1_uuid = bg1_node->uuid;
+
+        // Transient splat nodes in the live scene must be omitted rather than failing binding validation.
+        auto transient_shell = lfs::core::build_skybox_shell_splat_data(*snap, &trainer.get_strategy().get_model());
+        ASSERT_NE(transient_shell, nullptr);
+        const auto transient_id = scene.addSplat("TransientPreview", std::move(transient_shell));
+        ASSERT_NE(transient_id, lfs::core::NULL_NODE);
+        scene.getMutableNode("TransientPreview")->transient = true;
+
+        auto make_gui_context = [&](const std::optional<std::filesystem::path>& source_path,
+                                    const lfs::io::project::ProjectChapter& proj_chapter) {
+            lfs::training::ProjectSnapshotDocumentContext ctx;
+            ctx.project_uuid = lfs::core::generate_uuid_v4();
+            if (auto id = proj_chapter.project_uuid(); id && !id->is_nil()) {
+                ctx.project_uuid = *id;
+            }
+            ctx.source_path = source_path;
+            ctx.project = proj_chapter;
+            ctx.parameters.dataset = params.dataset;
+            ctx.parameters.active_strategy = std::string(lfs::core::param::kStrategyMCMC);
+            ctx.parameters.mcmc_session = params.optimization;
+            ctx.parameters.mcmc_current = params.optimization;
+            ctx.parameters.mrnf_session = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            ctx.parameters.mrnf_current = ctx.parameters.mrnf_session;
+            ctx.parameters.igs_session = lfs::core::param::OptimizationParameters::igs_plus_defaults();
+            ctx.parameters.igs_current = ctx.parameters.igs_session;
+            return ctx;
+        };
+
+        auto fresh_doc = lfs::io::project::ProjectDocument::create(lfs::core::generate_uuid_v4(), 1);
+        ASSERT_TRUE(fresh_doc) << lfs::format_for_developer(fresh_doc.error());
+        auto saved1 = trainer.save_project_to(project_path, 2, make_gui_context(std::nullopt, fresh_doc->project()));
+        ASSERT_TRUE(saved1) << saved1.error();
+
+        lfs::io::project::ProjectChapter saved1_project;
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            saved1_project = opened->project();
+            const auto nodes = opened->scene_graph().nodes();
+            ASSERT_TRUE(nodes);
+            int bg_count = 0;
+            bool saw_transient = false;
+            for (const auto& rec : *nodes) {
+                if (rec.name == "TransientPreview")
+                    saw_transient = true;
+                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName) {
+                    ++bg_count;
+                    EXPECT_EQ(rec.uuid, bg1_uuid);
+                    ASSERT_TRUE(rec.payload.has_value());
+                    EXPECT_EQ(rec.payload->fourcc, "SPLT");
+                    EXPECT_NE(opened->find_splat(rec.uuid), nullptr);
+                }
+            }
+            EXPECT_EQ(bg_count, 1);
+            EXPECT_FALSE(saw_transient);
+        }
+
+        // Replacing Background (new UUID) and saving again with GUI document context replaces cleanly.
+        const auto bg2_id = lfs::core::upsert_skybox_background_node(scene, *snap);
+        ASSERT_NE(bg2_id, lfs::core::NULL_NODE);
+        const auto bg2_uuid = scene.getNodeById(bg2_id)->uuid;
+        ASSERT_NE(bg2_uuid, bg1_uuid);
+
+        auto saved2 = trainer.save_project_to(project_path, 2, make_gui_context(project_path, saved1_project));
+        ASSERT_TRUE(saved2) << saved2.error();
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            const auto nodes = opened->scene_graph().nodes();
+            ASSERT_TRUE(nodes);
+            int bg_count = 0;
+            for (const auto& rec : *nodes) {
+                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName) {
+                    ++bg_count;
+                    EXPECT_EQ(rec.uuid, bg2_uuid);
+                    ASSERT_TRUE(rec.payload.has_value());
+                    EXPECT_EQ(rec.payload->fourcc, "SPLT");
+                    EXPECT_NE(opened->find_splat(rec.uuid), nullptr);
+                }
+            }
+            EXPECT_EQ(bg_count, 1);
+            EXPECT_EQ(opened->find_splat(bg1_uuid), nullptr);
+        }
+
+        trainer.shutdown();
         std::error_code ignored;
         std::filesystem::remove_all(output, ignored);
     }
