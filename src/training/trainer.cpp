@@ -9835,7 +9835,8 @@ namespace lfs::training {
                                                           edge_weight_scoring_active_ ? edge_weight_map : lfs::core::Tensor{},
                                                           edge_weight_scoring_active_ ? edge_score_scratch : lfs::core::Tensor{},
                                                           tile_grad_depth, tile_grad_normal,
-                                                          normal_supervision_started ? step_params.normal_flatten_weight * view_weight : 0.f);
+                                                          normal_supervision_started ? step_params.normal_flatten_weight * view_weight : 0.f,
+                                                          temporal_sample ? &batch.fastgs_temporal_gradients : nullptr);
                                 if (edge_weight_scoring_active_) {
                                     strategy_->on_edge_score_accumulated(iter);
                                 }

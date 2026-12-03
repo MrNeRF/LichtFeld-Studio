@@ -727,7 +727,8 @@ namespace lfs::training {
         core::Tensor edge_score_out,
         const core::Tensor& grad_depth,
         const core::Tensor& grad_normal,
-        float flatten_weight) {
+        float flatten_weight,
+        TemporalRasterTensors* temporal_gradient_scratch) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -984,12 +985,33 @@ namespace lfs::training {
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
-            optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
+            if (!stage_temporal)
+                optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
             if (stage_temporal) {
-                accumulate_temporal_gradients(ctx.canonical, *ctx.temporal,
-                                              {v_means_ptr, v_quats_ptr, v_opacities_ptr},
-                                              means_grad, rotation_grad, opacity_grad, stream);
+                if (temporal_gradient_scratch) {
+                    auto& scratch = *temporal_gradient_scratch;
+                    if (!scratch.means.is_valid() ||
+                        scratch.means.shape() != ctx.means.shape() ||
+                        scratch.rotations.shape() != ctx.quats.shape() ||
+                        scratch.logits.shape() != ctx.opacities.shape()) {
+                        const core::CUDAStreamGuard guard(stream);
+                        scratch = {core::Tensor::zeros_like(ctx.means),
+                                   core::Tensor::zeros_like(ctx.quats),
+                                   core::Tensor::zeros_like(ctx.opacities)};
+                    }
+                    for (auto* tensor : {&scratch.means, &scratch.rotations, &scratch.logits})
+                        tensor->sync_to_stream(stream);
+                    kernels::launch_grad_accumulate(scratch.means.ptr<float>(), v_means_ptr, N * 3, stream);
+                    kernels::launch_grad_accumulate(scratch.rotations.ptr<float>(), v_quats_ptr, N * 4, stream);
+                    kernels::launch_grad_accumulate(scratch.logits.ptr<float>(), v_opacities_ptr, N, stream);
+                    for (auto* tensor : {&scratch.means, &scratch.rotations, &scratch.logits})
+                        tensor->set_stream(stream);
+                } else {
+                    accumulate_temporal_gradients(ctx.canonical, *ctx.temporal,
+                                                  {v_means_ptr, v_quats_ptr, v_opacities_ptr},
+                                                  means_grad, rotation_grad, opacity_grad, stream);
+                }
             } else if (stage_means) {
                 kernels::launch_grad_accumulate(means_grad.ptr<float>(), v_means_ptr, N * 3, stream);
             }
