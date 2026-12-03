@@ -9,9 +9,8 @@
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/export.hpp"
-#include "core/tensor.hpp"
 #include "core/temporal_playback.hpp"
-#include <tuple>
+#include "core/tensor.hpp"
 #include "core/uuid.hpp"
 #include "dirty_flags.hpp"
 #include "frame_demand.hpp"

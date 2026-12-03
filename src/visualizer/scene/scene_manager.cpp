@@ -190,6 +190,7 @@ namespace lfs::vis {
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
             return result;
         }
 
@@ -210,6 +211,7 @@ namespace lfs::vis {
                 src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
             return result;
         }
 

@@ -638,7 +638,9 @@ namespace lfs::io::project {
                                "Temporal splat requires a capture time range and one motion row per Gaussian");
 
         const auto range = *model.temporal_time_range;
-        TemporalSplatPlayback playback{.first_seconds = range.first_seconds, .last_seconds = range.last_seconds};
+        TemporalSplatPlayback playback;
+        playback.first_seconds = range.first_seconds;
+        playback.last_seconds = range.last_seconds;
         playback.rows = *model.temporal_rows;
         playback.timeline = model.playback_timeline;
         return capture_temporal(model, playback);
