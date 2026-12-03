@@ -128,6 +128,21 @@
     pointer-events: none;
 }
 
+.thumb-mask-icon {
+    z-index: 1;
+    position: absolute;
+    top: 2dp;
+    right: 2dp;
+    width: 12dp;
+    height: 12dp;
+    padding: 1dp;
+    pointer-events: none;
+}
+
+.thumb-mask-icon.mask-inverted {
+    transform: rotate(180deg);
+}
+
 .thumb-index {
     z-index: 1;
     display: block;

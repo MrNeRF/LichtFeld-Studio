@@ -47,6 +47,12 @@
     padding: 1dp 3dp;
 }
 
+.thumb-mask-icon {
+    image-color: @{alpha(success,0.78)};
+    background-color: @{alpha(background,0.85)};
+    border-radius: 2dp;
+}
+
 .thumb-item:focus-visible, .nav-arrow:focus-visible, .btn-copy:focus-visible {
     border-color: @{primary};
 }

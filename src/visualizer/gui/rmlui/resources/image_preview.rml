@@ -73,6 +73,9 @@
                 data-style-decorator="thumb.decorator">
           <span class="thumb-mask" data-style-decorator="thumb.mask_decorator"></span>
           <span class="thumb-index">{{ thumb.label }}</span>
+          <img class="thumb-mask-icon" sprite="icon-mask"
+               data-if="thumb.has_mask"
+               data-class-mask-inverted="thumb.mask_inverted"/>
         </button>
       </div>
       <div class="filmstrip-virtual-spacer" data-style-height="filmstrip_bottom_spacer_height"></div>
