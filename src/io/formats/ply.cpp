@@ -4654,9 +4654,10 @@ namespace lfs::io {
                 return std::unexpected("PLY header is missing, malformed, or exceeds the 1 MiB byte budget");
 
             if (auto fast = try_load_binary_ply_point_cloud_fast(filepath, options)) {
-                if (!*fast)
-                    return std::unexpected(std::string(fast->error().user_message()));
-                return std::move(**fast);
+                auto& result = fast.value();
+                if (!result)
+                    return std::unexpected(std::string(result.error().user_message()));
+                return std::move(result).value();
             }
 
             std::ifstream file;
