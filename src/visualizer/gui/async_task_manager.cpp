@@ -4330,8 +4330,9 @@ namespace lfs::vis::gui {
         dropSceneReplacement();
         collision_replacement_ = [this, epoch = viewer_->project_lifecycle_->documentEpoch(),
                                   scene_epoch = splat_simplify_scene_epoch_, replacement = std::move(replacement)]() mutable {
-            if (viewer_->project_lifecycle_->isApplicationClosePending() ||
-                viewer_->project_lifecycle_->documentEpoch() != epoch || splat_simplify_scene_epoch_ != scene_epoch) {
+            if (viewer_->project_lifecycle_->isApplicationClosePending())
+                return false;
+            if (viewer_->project_lifecycle_->documentEpoch() != epoch || splat_simplify_scene_epoch_ != scene_epoch) {
                 LOG_WARN("Discarding stale collision scene replacement");
                 return false;
             }
