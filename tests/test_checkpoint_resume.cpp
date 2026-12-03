@@ -64,6 +64,7 @@
 #include "training/components/temporal_motion_state.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
+#include "training/strategies/improved_gs_plus.hpp"
 #include "training/strategies/mcmc.hpp"
 #include "training/strategies/mrnf.hpp"
 #include "training/strategies/strategy_factory.hpp"
@@ -614,30 +615,39 @@ namespace {
         std::filesystem::remove_all(temp_dir, ec);
     }
 
-    TEST(CheckpointVersionTest, TemporalCheckpointRestoresMotionAndOptimizerMoments) {
-        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_temporal_motion";
+    class TemporalStrategyCheckpointTest : public ::testing::TestWithParam<std::string> {};
+
+    INSTANTIATE_TEST_SUITE_P(FastGS, TemporalStrategyCheckpointTest,
+                             ::testing::Values("mrnf", "mcmc", "igs+"));
+
+    TEST_P(TemporalStrategyCheckpointTest, RestoresMotionAndOptimizerMoments) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / ("lfs_checkpoint_temporal_motion_" + GetParam());
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
         std::filesystem::create_directories(temp_dir / "checkpoints");
 
         lfs::core::param::TrainingParameters params;
+        params.optimization = lfs::core::param::OptimizationParameters::defaults_for_strategy(GetParam());
         params.temporal_training = true;
         params.apply_temporal_defaults();
         params.dataset.output_path = temp_dir;
-        params.optimization.strategy = "mrnf";
         params.optimization.iterations = 20;
         params.optimization.sh_degree = 0;
         params.optimization.max_cap = 16;
-        auto source_model = make_checkpoint_test_splat(3);
-        lfs::training::MRNF source(*source_model);
+        auto source_model = make_checkpoint_test_splat(3, lfs::core::Device::CUDA);
+        auto source = lfs::training::StrategyFactory::instance().create(GetParam(), *source_model);
+        ASSERT_TRUE(source) << source.error();
+        if (GetParam() != "mrnf") // Keep coverage of the cold MRNF checkpoint.
+            (*source)->initialize(params.optimization);
+        auto& source_motion = dynamic_cast<lfs::training::ITemporalTrainingStrategy&>(**source);
         std::array<lfs::training::TemporalMotion, 3> rows{};
         rows[1].center_seconds = 1.5;
-        source.initialize_temporal_motion(rows);
+        source_motion.initialize_temporal_motion(rows);
 
         // The scratch gradient is not persisted. Use distinct nonzero values in
         // both Adam moments, including bits that would be lost through float32.
         size_t index = 0;
-        source.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+        source_motion.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
             if (index >= 2) {
                 auto moment = rows;
                 moment[0].anchor.x = 1.0 + std::ldexp(1.0, -40) * index;
@@ -655,9 +665,13 @@ namespace {
             });
             return result;
         };
-        const auto expected = values_of(*source.temporal_motion());
+        if (GetParam() == "igs+") {
+            const auto prune = lfs::core::Tensor::from_vector(std::vector<int>{0, 0, 1}, {3}, lfs::core::Device::CUDA);
+            (*source)->remove_gaussians(prune.to(lfs::core::DataType::Bool));
+        }
+        const auto expected = values_of(*source_motion.temporal_motion());
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 4, source, params, nullptr, nullptr, nullptr)
+                        temp_dir, 4, **source, params, nullptr, nullptr, nullptr)
                         .has_value());
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
         const auto saved_params = lfs::core::load_checkpoint_params(checkpoint);
@@ -669,16 +683,22 @@ namespace {
         EXPECT_TRUE(lfs::core::load_checkpoint_splat_data(
             checkpoint, {}, lfs::core::CheckpointModelUse::RestoreTraining));
 
-        auto target_model = make_checkpoint_test_splat(1);
-        lfs::training::MRNF target(*target_model);
+        auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA);
+        auto target = lfs::training::StrategyFactory::instance().create(GetParam(), *target_model);
+        ASSERT_TRUE(target) << target.error();
+        if (GetParam() != "mrnf") // Keep coverage of the cold MRNF checkpoint.
+            (*target)->initialize(params.optimization);
+        auto& target_motion = dynamic_cast<lfs::training::ITemporalTrainingStrategy&>(**target);
         const auto loaded = lfs::training::load_checkpoint(
-            checkpoint, target, params, nullptr, nullptr, nullptr);
+            checkpoint, **target, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(loaded.has_value()) << loaded.error();
         EXPECT_EQ(*loaded, 4);
-        ASSERT_NE(target.temporal_motion(), nullptr);
-        EXPECT_EQ(values_of(*target.temporal_motion()), expected);
+        if (GetParam() == "igs+")
+            EXPECT_EQ(dynamic_cast<lfs::training::ImprovedGSPlus&>(**target).free_count(), 1u);
+        ASSERT_NE(target_motion.temporal_motion(), nullptr);
+        EXPECT_EQ(values_of(*target_motion.temporal_motion()), expected);
         std::ostringstream stream(std::ios::binary);
-        source.temporal_motion()->serialize(stream);
+        source_motion.temporal_motion()->serialize(stream);
         const auto wire = stream.str();
         ASSERT_EQ(wire.size(), 3 * rows.size() * sizeof(lfs::core::TemporalSplatRow));
         for (const auto invalid : {2.0, std::numeric_limits<double>::quiet_NaN()}) {
@@ -695,7 +715,7 @@ namespace {
                      std::runtime_error);
         std::ostringstream legacy(std::ios::binary);
         size_t tensor_index = 0;
-        source.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+        source_motion.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
             if (tensor_index++ != 1) // v5 wrote the three native tensors, excluding the gradient.
                 legacy << tensor;
         });
@@ -704,9 +724,9 @@ namespace {
             old_checkpoint, rows.size(), lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION);
         EXPECT_EQ(values_of(*restored), expected);
         rows[0].base.angular.x = std::numeric_limits<double>::quiet_NaN();
-        source.initialize_temporal_motion(rows);
+        source_motion.initialize_temporal_motion(rows);
         const auto invalid_write = lfs::test::write_checkpoint_fixture(
-            temp_dir / "invalid", 5, source, params, nullptr, nullptr, nullptr);
+            temp_dir / "invalid", 5, **source, params, nullptr, nullptr, nullptr);
         ASSERT_FALSE(invalid_write);
         EXPECT_NE(invalid_write.error().find("Invalid temporal checkpoint row"), std::string::npos);
         std::filesystem::remove_all(temp_dir, ec);

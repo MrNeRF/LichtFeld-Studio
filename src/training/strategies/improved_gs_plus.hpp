@@ -23,11 +23,15 @@ class MRNFStrategyTest_FreeSlotCountIsExactPastFloat32Precision_Test;
 
 namespace lfs::training {
 
-    class ImprovedGSPlus : public IStrategy, public ICheckpointStateAdopter {
+    class ImprovedGSPlus : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         ImprovedGSPlus() = delete;
 
         explicit ImprovedGSPlus(lfs::core::SplatData& splat_data);
+        ~ImprovedGSPlus() override;
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         // Preventing Move & copy operators
         ImprovedGSPlus(const ImprovedGSPlus&) = delete;
@@ -91,10 +95,11 @@ namespace lfs::training {
 
         // Test hook for densification with quantization.
         void densify_for_test(const lfs::core::Tensor& scores, const int64_t allocation_budget) {
-            LAS_densify(scores, allocation_budget);
+            LAS_densify(scores, allocation_budget, free_count());
         }
 
     private:
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
         friend class ::CropDampingStrategyTest_IgsPlusRejectedRowsAreNeverSampledAtZeroScale_Test;
         friend class ::MRNFStrategyTest_FreeSlotCountIsExactPastFloat32Precision_Test;
 
@@ -107,7 +112,7 @@ namespace lfs::training {
             const lfs::core::Tensor& scores) const;
         // Consumes both score buffers: they are normalized and combined in place.
         void densify_with_score(lfs::core::Tensor& edge_scores, lfs::core::Tensor& error_scores, const int64_t budget);
-        void LAS_densify(const lfs::core::Tensor& scores, const int64_t allocation_budget);
+        void LAS_densify(const lfs::core::Tensor& scores, const int64_t allocation_budget, size_t free_slots);
 
         void reset_opacity();
         void opacity_prune(const int iter);
