@@ -3003,3 +3003,29 @@ def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch
     controller._sync_scale_distance()
     assert model.bound_funcs["scale_distance_can_apply"]() is False
     assert model.bound_funcs["scale_distance_can_reset"]() is False
+
+
+@pytest.mark.parametrize(("applied", "expect_closed"), [(True, True), (False, False)])
+def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, applied, expect_closed):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    apply_calls = []
+    clear_calls = []
+
+    def apply_scale_distance(target):
+        apply_calls.append(target)
+        return applied
+
+    monkeypatch.setattr(lf_stub.ui, "apply_scale_distance", apply_scale_distance, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: "builtin.scale_distance", raising=False)
+    monkeypatch.setattr(module, "_native_store_value", lambda _key, default: default)
+    monkeypatch.setattr(module.ToolRegistry, "clear_active", lambda: clear_calls.append(True))
+
+    controller = module._ViewportToolbarController()
+    controller._scale_distance_points = 2
+    controller._scale_distance_target_str = "2.5"
+
+    controller._apply_scale_distance()
+
+    assert apply_calls == [2.5]
+    assert bool(clear_calls) is expect_closed

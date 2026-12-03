@@ -2002,6 +2002,9 @@ class _ViewportToolbarController:
                     if self._handle:
                         self._handle.dirty("scale_distance_target_str")
                         self._handle.dirty("scale_distance_measured_str")
+                    # The scale is done: leave the tool so later viewport
+                    # clicks don't silently start picking new points.
+                    self._gizmo.clear_active_horizontal_tool()
 
     def _reset_scale_distance(self):
         import lichtfeld as lf
