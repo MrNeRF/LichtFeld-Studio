@@ -36,6 +36,7 @@
 #include "visualizer/rendering/stale_frame_guard.hpp"
 #include "visualizer/rendering/viewport_artifact_service.hpp"
 #include "visualizer/rendering/viewport_frame_lifecycle_service.hpp"
+#include "visualizer/rendering/viewport_overlay_service.hpp"
 #include "visualizer/rendering/viewport_request_builder.hpp"
 #include "visualizer/rendering/vksplat_overlay_params.hpp"
 #include "visualizer/scene/scene_manager.hpp"
@@ -4121,6 +4122,199 @@ namespace lfs::vis {
         ctx.gizmo.cropbox_parent_node_index = -1;
         const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
         EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_box);
+    }
+
+    // The crop tool names the volume it previews, so the selection does not have to.
+    TEST_F(SceneManagerRenderStateTest, EditedTrainingRoiIsNotPreviewedWithoutItsSelection) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto model = scene.addSplat("Training model", makeTestSplat(0.0f));
+        scene.setTrainingModelNode(model);
+        const auto roi = scene.addCropBox("Training ROI", model);
+        ASSERT_NE(roi, core::NULL_NODE);
+        scene.getCropBoxData(roi)->enabled = true;
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = scene.getVisibleNodeIndex(model);
+        ctx.gizmo.cropbox_node_id = roi;
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}).filters.crop_regions.empty());
+    }
+
+    TEST_F(SceneManagerRenderStateTest, EditedDatasetRoiNeverHidesPointsBesideADisabledCrop) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Dataset Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+        ASSERT_NE(cloud, core::NULL_NODE);
+        const auto roi = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Primary);
+        ASSERT_TRUE(roi) << roi.error();
+        const auto crop = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Secondary);
+        ASSERT_TRUE(crop) << crop.error();
+        scene.getNodeById(*crop)->cropbox->enabled = false;
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = -1;
+        ctx.gizmo.cropbox_node_id = *roi;
+        const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+        EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_box);
+        EXPECT_FALSE(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(cloud), {640, 480}, transforms)
+                         .filters.crop_box);
+    }
+
+    // Two visible point clouds share the owner index -1; the edited volume's own inverse applies.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewTakesTheEditedVolumeAmongPointClouds) {
+        for (const bool ellipsoid : {false, true}) {
+            SCOPED_TRACE(ellipsoid ? "ellipsoid" : "box");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto first = scene.addPointCloud("First", makeTestPointCloud());
+            const auto second = scene.addPointCloud("Second", makeTestPointCloud());
+            const auto add_volume = [&](const core::NodeId owner) {
+                return ellipsoid ? cap::ensureEllipsoid(manager, nullptr, owner)
+                                 : cap::ensureCropBox(manager, nullptr, owner);
+            };
+            const auto edited = add_volume(first);
+            ASSERT_TRUE(edited) << edited.error();
+            const auto other = add_volume(second);
+            ASSERT_TRUE(other) << other.error();
+            if (ellipsoid)
+                scene.getNodeById(*edited)->ellipsoid->inverse = true;
+            else
+                scene.getNodeById(*edited)->cropbox->inverse = true;
+            // The selection names the other cloud's volume; the preview is still the edited one's.
+            manager.selectNode(*other);
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            if (ellipsoid) {
+                ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                ctx.gizmo.ellipsoid_parent_node_index = -1;
+                ctx.gizmo.ellipsoid_node_id = *edited;
+            } else {
+                ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                ctx.gizmo.cropbox_parent_node_index = -1;
+                ctx.gizmo.cropbox_node_id = *edited;
+            }
+            const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+            EXPECT_TRUE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+            EXPECT_TRUE(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(first), {640, 480}, transforms)
+                            .filters.crop_inverse);
+        }
+    }
+
+    TEST_F(SceneManagerRenderStateTest, LiveCropPolygonPreviewTakesTheEditedPolygonsInverse) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        core::CropPolygonData data;
+        data.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        data.half_depth = 1.f;
+        data.enabled = true;
+        data.inverse = true;
+        const auto first = scene.addPointCloud("First", makeTestPointCloud());
+        const auto edited = scene.addCropPolygon("First polygon", first, data);
+        ASSERT_NE(edited, core::NULL_NODE);
+        data.inverse = false;
+        const auto second = scene.addPointCloud("Second", makeTestPointCloud());
+        const auto other = scene.addCropPolygon("Second polygon", second, data);
+        ASSERT_NE(other, core::NULL_NODE);
+        manager.selectNode(other);
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_affects_render = true;
+        ctx.gizmo.crop_polygon_vertices = data.vertices;
+        ctx.gizmo.crop_polygon_parent_node_index = -1;
+        ctx.gizmo.crop_polygon_node_id = edited;
+        const auto request = buildPointCloudRenderRequest(ctx, {640, 480}, ctx.scene_state.model_transforms);
+        ASSERT_TRUE(request.filters.crop_polygon);
+        EXPECT_TRUE(request.filters.crop_inverse);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, EditedTrainingRoiPolygonIsNotPreviewedWithoutItsSelection) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto model = scene.addSplat("Training model", makeTestSplat(0.0f));
+        scene.setTrainingModelNode(model);
+        core::CropPolygonData data;
+        data.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        data.half_depth = 1.f;
+        data.enabled = true;
+        const auto roi = scene.addCropPolygon("Training ROI polygon", model, data);
+        ASSERT_NE(roi, core::NULL_NODE);
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_affects_render = true;
+        ctx.gizmo.crop_polygon_vertices = data.vertices;
+        ctx.gizmo.crop_polygon_parent_node_index = scene.getVisibleNodeIndex(model);
+        ctx.gizmo.crop_polygon_node_id = roi;
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}).filters.crop_polygon_regions.empty());
+    }
+
+    // A cleared preview must not keep naming a volume when it is re-armed.
+    TEST(ViewportOverlayServiceTest, ClearingAVolumePreviewForgetsItsNode) {
+        ViewportOverlayService overlay;
+        overlay.setCropbox(true, glm::vec3(-1.0f), glm::vec3(1.0f), glm::mat4(1.0f), true, 0, 7);
+        overlay.setEllipsoid(true, glm::vec3(1.0f), glm::mat4(1.0f), true, 0, 8);
+        overlay.setCropPolygon(true, {}, 1.0f, glm::mat4(1.0f), true, 0, 9);
+        auto state = overlay.makeFrameGizmoState();
+        EXPECT_EQ(state.cropbox_node_id, 7);
+        EXPECT_EQ(state.ellipsoid_node_id, 8);
+        EXPECT_EQ(state.crop_polygon_node_id, 9);
+
+        overlay.setCropboxActive(false);
+        overlay.setEllipsoidActive(false);
+        overlay.setCropPolygonActive(false);
+        overlay.setCropboxActive(true);
+        overlay.setEllipsoidActive(true);
+        overlay.setCropPolygonActive(true);
+        state = overlay.makeFrameGizmoState();
+        EXPECT_EQ(state.cropbox_node_id, core::NULL_NODE);
+        EXPECT_EQ(state.ellipsoid_node_id, core::NULL_NODE);
+        EXPECT_EQ(state.crop_polygon_node_id, core::NULL_NODE);
     }
 
     TEST(VksplatOverlayParamsTest, CropPolygonSlotsPackDenselyAfterTheEllipsoids) {
