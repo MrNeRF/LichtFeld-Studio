@@ -1279,372 +1279,105 @@ namespace lfs::python {
                     return false;
                 },
                 "Whether the temporal iteration schedule was set manually")
-            .def(
-                "auto_scale_steps",
-                [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) {
+            .def("auto_scale_steps", [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) {
                     if (auto* pm = get_parameter_manager())
-                        pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual);
-                },
-                nb::arg("image_count"),
-                nb::arg("resume_manual") = false,
-                "Auto-scale schedules using active capture times for temporal training or image count for static training")
-            .def_prop_rw(
-                "gut",
-                [](PyOptimizationParams& self) { return self.params().gut; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.gut = v; }); },
-                "Enable Gaussian Unscented Transform")
-            .def_prop_rw(
-                "use_exposure_correction",
-                [](PyOptimizationParams& self) { return self.params().use_exposure_correction; },
-                [](PyOptimizationParams& self, bool v) { self.set("use_exposure_correction", nb::cast(v)); },
-                "Enable combined per-photo exposure correction")
-            .def_prop_rw(
-                "exposure_correction_grid_start_iter",
-                [](PyOptimizationParams& self) { return self.params().exposure_correction_grid_start_iter; },
-                [](PyOptimizationParams& self, int v) { self.set("exposure_correction_grid_start_iter", nb::cast(v)); },
-                "Iteration at which the local residual grid starts training")
-            .def_prop_rw(
-                "use_bilateral_grid",
-                [](PyOptimizationParams& self) { return self.params().use_bilateral_grid; },
-                [](PyOptimizationParams& self, bool v) { self.set("use_bilateral_grid", nb::cast(v)); },
-                "Enable bilateral grid color correction")
-            .def_prop_rw(
-                "enable_sparsity",
-                [](PyOptimizationParams& self) { return self.params().enable_sparsity; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.enable_sparsity = v; }); },
-                "Run POPSpa sparsification after training")
-            .def_prop_rw(
-                "popspa_target_count",
-                [](PyOptimizationParams& self) { return self.params().popspa_target_count; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_target_count = v; }); })
-            .def_prop_rw(
-                "popspa_first_prune_count",
-                [](PyOptimizationParams& self) { return self.params().popspa_first_prune_count; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_first_prune_count = v; }); })
-            .def_prop_rw(
-                "popspa_sparsify_steps",
-                [](PyOptimizationParams& self) { return self.params().popspa_sparsify_steps; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_sparsify_steps = v; }); })
-            .def_prop_rw(
-                "popspa_refine_steps",
-                [](PyOptimizationParams& self) { return self.params().popspa_refine_steps; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_refine_steps = v; }); })
-            .def_prop_rw(
-                "popspa_projection_interval",
-                [](PyOptimizationParams& self) { return self.params().popspa_projection_interval; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_projection_interval = v; }); })
-            .def_prop_rw(
-                "popspa_seed",
-                [](PyOptimizationParams& self) { return self.params().popspa_seed; },
-                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_seed = v; }); })
-            .def_prop_rw(
-                "popspa_rho",
-                [](PyOptimizationParams& self) { return self.params().popspa_rho; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_rho = v; }); })
-            .def_prop_rw(
-                "popspa_erank_weight",
-                [](PyOptimizationParams& self) { return self.params().popspa_erank_weight; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_weight = v; }); })
-            .def_prop_rw(
-                "popspa_thin_scale_weight",
-                [](PyOptimizationParams& self) { return self.params().popspa_thin_scale_weight; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_thin_scale_weight = v; }); })
-            .def_prop_rw(
-                "popspa_erank_epsilon",
-                [](PyOptimizationParams& self) { return self.params().popspa_erank_epsilon; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_epsilon = v; }); })
-            .def_prop_rw(
-                "popspa_means_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_means_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_means_lr = v; }); })
-            .def_prop_rw(
-                "popspa_scales_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_scales_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_scales_lr = v; }); })
-            .def_prop_rw(
-                "popspa_opacities_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_opacities_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_opacities_lr = v; }); })
-            .def_prop_rw(
-                "popspa_quaternions_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_quaternions_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_quaternions_lr = v; }); })
-            .def_prop_rw(
-                "popspa_sh0_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_sh0_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_sh0_lr = v; }); })
-            .def_prop_rw(
-                "popspa_shn_lr",
-                [](PyOptimizationParams& self) { return self.params().popspa_shn_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_shn_lr = v; }); })
-            .def_prop_rw(
-                "popspa_ssim_weight",
-                [](PyOptimizationParams& self) { return self.params().popspa_ssim_weight; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_ssim_weight = v; }); })
-            .def_prop_rw(
-                "mip_filter",
-                [](PyOptimizationParams& self) { return self.params().mip_filter; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.mip_filter = v; }); },
-                "Enable mip filtering (anti-aliasing)")
-            .def_prop_rw(
-                "pose_opt",
-                [](PyOptimizationParams& self) { return self.params().pose_opt; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.pose_opt = v; }); },
-                "Refine the training camera poses during training; the refined poses replace the cameras' own")
-            .def_prop_rw(
-                "calibration_correction",
-                [](PyOptimizationParams& self) { return self.params().calibration_correction; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.calibration_correction = v; }); },
-                "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
-                "(rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that "
-                "disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step "
-                "count; evaluation scores each held-out view as rendered and, in addition, after aligning the render "
-                "to the photo.")
-            .def_prop_rw(
-                "ppisp",
-                [](PyOptimizationParams& self) { return self.params().use_ppisp; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_ppisp = v; }); },
-                "Enable per-pixel image signal processing")
-            .def_prop_rw(
-                "ppisp_exposure_from_exif",
-                [](PyOptimizationParams& self) { return self.params().ppisp_exposure_from_exif; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_exposure_from_exif = v; }); },
-                "Seed per-frame PPISP exposure from image EXIF")
-            .def_prop_rw(
-                "ppisp_use_controller",
-                [](PyOptimizationParams& self) { return self.params().ppisp_use_controller; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_use_controller = v; }); },
-                "Enable PPISP controller for novel view synthesis")
-            .def_prop_rw(
-                "ppisp_freeze_from_sidecar",
-                [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); },
-                "Freeze PPISP learning and reuse a PPISP sidecar during training")
-            .def_prop_rw(
-                "ppisp_sidecar_path",
-                [](PyOptimizationParams& self) {
-                    return lfs::core::path_to_utf8(self.params().ppisp_sidecar_path);
-                },
-                [](PyOptimizationParams& self, const std::string& v) {
-                    self.params().ppisp_sidecar_path = lfs::core::utf8_to_path(v);
-                },
-                "Path to a PPISP sidecar used for frozen PPISP training")
-            .def_prop_rw(
-                "ppisp_controller_activation_step",
-                [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; },
-                [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); },
-                "Iteration to start controller distillation (negative = default schedule)")
-            .def_prop_rw(
-                "ppisp_controller_lr",
-                [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; },
-                [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); },
-                "Learning rate for PPISP controller")
-            .def_prop_rw(
-                "ppisp_freeze_gaussians",
-                [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); },
-                "Freeze Gaussians during controller distillation")
-            .def_prop_rw(
-                "bg_mode",
-                [](PyOptimizationParams& self) { return self.params().bg_mode; },
-                [](PyOptimizationParams&, BackgroundMode v) { modify_params([v](auto& p) { p.bg_mode = v; }); },
-                "Background rendering mode")
-            .def_prop_rw(
-                "bg_color",
-                [](PyOptimizationParams& self) {
+                        pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual); }, nb::arg("image_count"), nb::arg("resume_manual") = false, "Auto-scale schedules using active capture times for temporal training or image count for static training")
+            .def_prop_rw("gut", [](PyOptimizationParams& self) { return self.params().gut; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.gut = v; }); }, "Enable Gaussian Unscented Transform")
+            .def_prop_rw("use_exposure_correction", [](PyOptimizationParams& self) { return self.params().use_exposure_correction; }, [](PyOptimizationParams& self, bool v) { self.set("use_exposure_correction", nb::cast(v)); }, "Enable combined per-photo exposure correction")
+            .def_prop_rw("exposure_correction_grid_start_iter", [](PyOptimizationParams& self) { return self.params().exposure_correction_grid_start_iter; }, [](PyOptimizationParams& self, int v) { self.set("exposure_correction_grid_start_iter", nb::cast(v)); }, "Iteration at which the local residual grid starts training")
+            .def_prop_rw("use_bilateral_grid", [](PyOptimizationParams& self) { return self.params().use_bilateral_grid; }, [](PyOptimizationParams& self, bool v) { self.set("use_bilateral_grid", nb::cast(v)); }, "Enable bilateral grid color correction")
+            .def_prop_rw("enable_sparsity", [](PyOptimizationParams& self) { return self.params().enable_sparsity; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.enable_sparsity = v; }); }, "Run POPSpa sparsification after training")
+            .def_prop_rw("popspa_target_count", [](PyOptimizationParams& self) { return self.params().popspa_target_count; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_target_count = v; }); })
+            .def_prop_rw("popspa_first_prune_count", [](PyOptimizationParams& self) { return self.params().popspa_first_prune_count; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_first_prune_count = v; }); })
+            .def_prop_rw("popspa_sparsify_steps", [](PyOptimizationParams& self) { return self.params().popspa_sparsify_steps; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_sparsify_steps = v; }); })
+            .def_prop_rw("popspa_refine_steps", [](PyOptimizationParams& self) { return self.params().popspa_refine_steps; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_refine_steps = v; }); })
+            .def_prop_rw("popspa_projection_interval", [](PyOptimizationParams& self) { return self.params().popspa_projection_interval; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_projection_interval = v; }); })
+            .def_prop_rw("popspa_seed", [](PyOptimizationParams& self) { return self.params().popspa_seed; }, [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_seed = v; }); })
+            .def_prop_rw("popspa_rho", [](PyOptimizationParams& self) { return self.params().popspa_rho; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_rho = v; }); })
+            .def_prop_rw("popspa_erank_weight", [](PyOptimizationParams& self) { return self.params().popspa_erank_weight; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_weight = v; }); })
+            .def_prop_rw("popspa_thin_scale_weight", [](PyOptimizationParams& self) { return self.params().popspa_thin_scale_weight; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_thin_scale_weight = v; }); })
+            .def_prop_rw("popspa_erank_epsilon", [](PyOptimizationParams& self) { return self.params().popspa_erank_epsilon; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_epsilon = v; }); })
+            .def_prop_rw("popspa_means_lr", [](PyOptimizationParams& self) { return self.params().popspa_means_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_means_lr = v; }); })
+            .def_prop_rw("popspa_scales_lr", [](PyOptimizationParams& self) { return self.params().popspa_scales_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_scales_lr = v; }); })
+            .def_prop_rw("popspa_opacities_lr", [](PyOptimizationParams& self) { return self.params().popspa_opacities_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_opacities_lr = v; }); })
+            .def_prop_rw("popspa_quaternions_lr", [](PyOptimizationParams& self) { return self.params().popspa_quaternions_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_quaternions_lr = v; }); })
+            .def_prop_rw("popspa_sh0_lr", [](PyOptimizationParams& self) { return self.params().popspa_sh0_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_sh0_lr = v; }); })
+            .def_prop_rw("popspa_shn_lr", [](PyOptimizationParams& self) { return self.params().popspa_shn_lr; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_shn_lr = v; }); })
+            .def_prop_rw("popspa_ssim_weight", [](PyOptimizationParams& self) { return self.params().popspa_ssim_weight; }, [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_ssim_weight = v; }); })
+            .def_prop_rw("mip_filter", [](PyOptimizationParams& self) { return self.params().mip_filter; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.mip_filter = v; }); }, "Enable mip filtering (anti-aliasing)")
+            .def_prop_rw("pose_opt", [](PyOptimizationParams& self) { return self.params().pose_opt; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.pose_opt = v; }); }, "Refine the training camera poses during training; the refined poses replace the cameras' own")
+            .def_prop_rw("calibration_correction", [](PyOptimizationParams& self) { return self.params().calibration_correction; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.calibration_correction = v; }); }, "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
+                                                                                                                                                                                                                                          "(rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that "
+                                                                                                                                                                                                                                          "disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step "
+                                                                                                                                                                                                                                          "count; evaluation scores each held-out view as rendered and, in addition, after aligning the render "
+                                                                                                                                                                                                                                          "to the photo.")
+            .def_prop_rw("ppisp", [](PyOptimizationParams& self) { return self.params().use_ppisp; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_ppisp = v; }); }, "Enable per-pixel image signal processing")
+            .def_prop_rw("ppisp_exposure_from_exif", [](PyOptimizationParams& self) { return self.params().ppisp_exposure_from_exif; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_exposure_from_exif = v; }); }, "Seed per-frame PPISP exposure from image EXIF")
+            .def_prop_rw("ppisp_use_controller", [](PyOptimizationParams& self) { return self.params().ppisp_use_controller; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_use_controller = v; }); }, "Enable PPISP controller for novel view synthesis")
+            .def_prop_rw("ppisp_freeze_from_sidecar", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); }, "Freeze PPISP learning and reuse a PPISP sidecar during training")
+            .def_prop_rw("ppisp_sidecar_path", [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().ppisp_sidecar_path); }, [](PyOptimizationParams& self, const std::string& v) { self.params().ppisp_sidecar_path = lfs::core::utf8_to_path(v); }, "Path to a PPISP sidecar used for frozen PPISP training")
+            .def_prop_rw("ppisp_controller_activation_step", [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; }, [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); }, "Iteration to start controller distillation (negative = default schedule)")
+            .def_prop_rw("ppisp_controller_lr", [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; }, [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); }, "Learning rate for PPISP controller")
+            .def_prop_rw("ppisp_freeze_gaussians", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); }, "Freeze Gaussians during controller distillation")
+            .def_prop_rw("bg_mode", [](PyOptimizationParams& self) { return self.params().bg_mode; }, [](PyOptimizationParams&, BackgroundMode v) { modify_params([v](auto& p) { p.bg_mode = v; }); }, "Background rendering mode")
+            .def_prop_rw("bg_color", [](PyOptimizationParams& self) {
                     auto& c = self.params().bg_color;
-                    return std::make_tuple(c[0], c[1], c[2]);
-                },
-                [](PyOptimizationParams&, std::tuple<float, float, float> v) {
-                    modify_params([v](auto& p) { p.bg_color = {std::get<0>(v), std::get<1>(v), std::get<2>(v)}; });
-                },
-                "Background color as (r, g, b) tuple")
-            .def_prop_rw(
-                "bg_image_path",
-                [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().bg_image_path); },
-                [](PyOptimizationParams&, const std::string& v) {
-                    modify_params([&v](auto& p) { p.bg_image_path = lfs::core::utf8_to_path(v); });
-                },
-                "Path to background image")
-            .def_prop_rw(
-                "random",
-                [](PyOptimizationParams& self) { return self.params().random; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.random = v; }); },
-                "Use random initialization instead of SfM")
-            .def_prop_rw(
-                "mask_mode",
-                [](PyOptimizationParams& self) { return self.params().mask_mode; },
-                [](PyOptimizationParams&, MaskMode v) { modify_params([v](auto& p) { p.mask_mode = v; }); },
-                "Attention mask behavior during training")
-            .def_prop_rw(
-                "invert_masks",
-                [](PyOptimizationParams& self) { return self.params().invert_masks; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.invert_masks = v; }); },
-                "Swap object and background in masks")
-            .def_prop_rw(
-                "use_alpha_as_mask",
-                [](PyOptimizationParams& self) { return self.params().use_alpha_as_mask; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_alpha_as_mask = v; }); },
-                "Use alpha channel from RGBA images as mask source")
-            .def_prop_rw(
-                "use_depth_loss",
-                [](PyOptimizationParams& self) { return self.params().use_depth_loss; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_depth_loss = v; }); },
-                "Load depth maps and use depth-map supervision during training")
-            .def_prop_rw(
-                "depth_loss_weight",
-                [](PyOptimizationParams& self) { return self.params().depth_loss_weight; },
-                [](PyOptimizationParams& self, float v) { self.set("depth_loss_weight", nb::cast(v)); },
-                "Weight for depth-map supervision")
-            .def_prop_rw(
-                "depth_loss_mode",
-                [](PyOptimizationParams& self) { return self.params().depth_loss_mode; },
-                [](PyOptimizationParams&, const std::string& v) { modify_params([v](auto& p) { p.depth_loss_mode = v; }); },
-                "Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', or 'ssi-depth'")
-            .def_prop_rw(
-                "depth_auto_generate",
-                [](PyOptimizationParams& self) { return self.params().depth_auto_generate; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.depth_auto_generate = v; }); },
-                "Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder")
-            .def_prop_rw(
-                "use_normal_loss",
-                [](PyOptimizationParams& self) { return self.params().use_normal_loss; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_normal_loss = v; }); },
-                "Load normal maps and use normal-map supervision during training")
-            .def_prop_rw(
-                "normal_auto_generate",
-                [](PyOptimizationParams& self) { return self.params().normal_auto_generate; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.normal_auto_generate = v; }); },
-                "Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution")
-            .def_prop_rw(
-                "normal_loss_weight",
-                [](PyOptimizationParams& self) { return self.params().normal_loss_weight; },
-                [](PyOptimizationParams& self, float v) { self.set("normal_loss_weight", nb::cast(v)); },
-                "Weight for prior normal supervision")
-            .def_prop_rw(
-                "normal_consistency_weight",
-                [](PyOptimizationParams& self) { return self.params().normal_consistency_weight; },
-                [](PyOptimizationParams& self, float v) { self.set("normal_consistency_weight", nb::cast(v)); },
-                "Weight for depth-normal consistency supervision")
-            .def_prop_rw(
-                "normal_flatten_weight",
-                [](PyOptimizationParams& self) { return self.params().normal_flatten_weight; },
-                [](PyOptimizationParams& self, float v) { self.set("normal_flatten_weight", nb::cast(v)); },
-                "Min-axis scale flattening weight while normal supervision is active")
-            .def_prop_rw(
-                "normal_start_fraction",
-                [](PyOptimizationParams& self) { return self.params().normal_start_fraction; },
-                [](PyOptimizationParams& self, float v) { self.set("normal_start_fraction", nb::cast(v)); },
-                "Fraction of total iterations at which normal supervision starts")
-            .def_prop_rw(
-                "normal_end_fraction",
-                [](PyOptimizationParams& self) { return self.params().normal_end_fraction; },
-                [](PyOptimizationParams& self, float v) { self.set("normal_end_fraction", nb::cast(v)); },
-                "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end")
-            .def_prop_rw(
-                "normal_loss_space",
-                [](PyOptimizationParams& self) { return std::string(normal_loss_space_name(self.params().normal_loss_space)); },
-                [](PyOptimizationParams&, const std::string& v) {
+                    return std::make_tuple(c[0], c[1], c[2]); }, [](PyOptimizationParams&, std::tuple<float, float, float> v) { modify_params([v](auto& p) { p.bg_color = {std::get<0>(v), std::get<1>(v), std::get<2>(v)}; }); }, "Background color as (r, g, b) tuple")
+            .def_prop_rw("bg_image_path", [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().bg_image_path); }, [](PyOptimizationParams&, const std::string& v) { modify_params([&v](auto& p) { p.bg_image_path = lfs::core::utf8_to_path(v); }); }, "Path to background image")
+            .def_prop_rw("random", [](PyOptimizationParams& self) { return self.params().random; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.random = v; }); }, "Use random initialization instead of SfM")
+            .def_prop_rw("mask_mode", [](PyOptimizationParams& self) { return self.params().mask_mode; }, [](PyOptimizationParams&, MaskMode v) { modify_params([v](auto& p) { p.mask_mode = v; }); }, "Attention mask behavior during training")
+            .def_prop_rw("invert_masks", [](PyOptimizationParams& self) { return self.params().invert_masks; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.invert_masks = v; }); }, "Swap object and background in masks")
+            .def_prop_rw("use_alpha_as_mask", [](PyOptimizationParams& self) { return self.params().use_alpha_as_mask; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_alpha_as_mask = v; }); }, "Use alpha channel from RGBA images as mask source")
+            .def_prop_rw("use_depth_loss", [](PyOptimizationParams& self) { return self.params().use_depth_loss; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_depth_loss = v; }); }, "Load depth maps and use depth-map supervision during training")
+            .def_prop_rw("depth_loss_weight", [](PyOptimizationParams& self) { return self.params().depth_loss_weight; }, [](PyOptimizationParams& self, float v) { self.set("depth_loss_weight", nb::cast(v)); }, "Weight for depth-map supervision")
+            .def_prop_rw("depth_loss_mode", [](PyOptimizationParams& self) { return self.params().depth_loss_mode; }, [](PyOptimizationParams&, const std::string& v) { modify_params([v](auto& p) { p.depth_loss_mode = v; }); }, "Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', or 'ssi-depth'")
+            .def_prop_rw("depth_auto_generate", [](PyOptimizationParams& self) { return self.params().depth_auto_generate; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.depth_auto_generate = v; }); }, "Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder")
+            .def_prop_rw("use_normal_loss", [](PyOptimizationParams& self) { return self.params().use_normal_loss; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_normal_loss = v; }); }, "Load normal maps and use normal-map supervision during training")
+            .def_prop_rw("normal_auto_generate", [](PyOptimizationParams& self) { return self.params().normal_auto_generate; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.normal_auto_generate = v; }); }, "Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution")
+            .def_prop_rw("normal_loss_weight", [](PyOptimizationParams& self) { return self.params().normal_loss_weight; }, [](PyOptimizationParams& self, float v) { self.set("normal_loss_weight", nb::cast(v)); }, "Weight for prior normal supervision")
+            .def_prop_rw("normal_consistency_weight", [](PyOptimizationParams& self) { return self.params().normal_consistency_weight; }, [](PyOptimizationParams& self, float v) { self.set("normal_consistency_weight", nb::cast(v)); }, "Weight for depth-normal consistency supervision")
+            .def_prop_rw("normal_flatten_weight", [](PyOptimizationParams& self) { return self.params().normal_flatten_weight; }, [](PyOptimizationParams& self, float v) { self.set("normal_flatten_weight", nb::cast(v)); }, "Min-axis scale flattening weight while normal supervision is active")
+            .def_prop_rw("normal_start_fraction", [](PyOptimizationParams& self) { return self.params().normal_start_fraction; }, [](PyOptimizationParams& self, float v) { self.set("normal_start_fraction", nb::cast(v)); }, "Fraction of total iterations at which normal supervision starts")
+            .def_prop_rw("normal_end_fraction", [](PyOptimizationParams& self) { return self.params().normal_end_fraction; }, [](PyOptimizationParams& self, float v) { self.set("normal_end_fraction", nb::cast(v)); }, "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end")
+            .def_prop_rw("normal_loss_space", [](PyOptimizationParams& self) { return std::string(normal_loss_space_name(self.params().normal_loss_space)); }, [](PyOptimizationParams&, const std::string& v) {
                     const auto parsed = normal_loss_space_from_string(v);
                     if (!parsed) {
                         throw std::invalid_argument(
                             "normal_loss_space must be 'auto', 'camera-opencv', 'camera-opengl', or 'world'");
                     }
-                    modify_params([value = *parsed](auto& p) { p.normal_loss_space = value; });
-                },
-                "Normal prior coordinate space: 'auto', 'camera-opencv', 'camera-opengl', or 'world'")
-            .def_prop_rw(
-                "undistort",
-                [](PyOptimizationParams& self) { return self.params().undistort; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.undistort = v; }); },
-                "Remove lens distortion before training: each image and its mask, depth and "
-                "normal map are resampled once from full resolution into a distortion-free "
-                "pinhole camera, which training then uses. Alternative to --gut for distorted "
-                "or non-pinhole cameras")
-            .def_prop_rw(
-                "eval_space",
-                [](PyOptimizationParams& self) { return self.params().eval_space; },
-                [](PyOptimizationParams&, EvalSpace v) { modify_params([v](auto& p) { p.eval_space = v; }); },
-                "Reference images for evaluation with --undistort: distorted = the original "
-                "images, with the render warped into the original lens; undistorted = the "
-                "undistorted training images")
-            .def_prop_rw(
-                "eval_bit_depth",
-                [](PyOptimizationParams& self) { return self.params().eval_bit_depth; },
-                [](PyOptimizationParams&, EvalBitDepth v) { modify_params([v](auto& p) { p.eval_bit_depth = v; }); },
-                "Grid the render is quantized to before evaluation metrics: auto = each reference "
-                "image's own encoding (8-bit, 16-bit or float)")
-            .def_prop_ro(
-                "save_steps",
-                [](PyOptimizationParams& self) -> std::vector<size_t> {
-                    return self.params().save_steps;
-                },
-                "List of iterations at which to save the project (project.licht)")
-            .def_prop_rw(
-                "keep_all_checkpoints",
-                [](PyOptimizationParams& self) { return self.params().keep_all_checkpoints; },
-                [](PyOptimizationParams&, bool value) { modify_params([value](auto& p) { p.keep_all_checkpoints = value; }); },
-                "Keep every training checkpoint; otherwise replace the superseded checkpoint and preserve existing history")
-            .def(
-                "add_save_step",
-                [](PyOptimizationParams&, size_t step) {
-                    modify_params([step](auto& p) {
-                        if (std::find(p.save_steps.begin(), p.save_steps.end(), step) == p.save_steps.end()) {
-                            p.save_steps.push_back(step);
-                            std::sort(p.save_steps.begin(), p.save_steps.end());
-                        }
-                    });
-                },
-                nb::arg("step"),
-                "Add a save step (ignored if duplicate)")
-            .def(
-                "remove_save_step",
-                [](PyOptimizationParams&, size_t step) {
-                    modify_params([step](auto& p) {
-                        p.save_steps.erase(std::remove(p.save_steps.begin(), p.save_steps.end(), step), p.save_steps.end());
-                    });
-                },
-                nb::arg("step"),
-                "Remove a save step")
-            .def(
-                "clear_save_steps",
-                [](PyOptimizationParams&) {
-                    modify_params([](auto& p) { p.save_steps.clear(); });
-                },
-                "Clear all save steps")
-            .def_prop_ro(
-                "eval_steps",
-                [](PyOptimizationParams& self) -> std::vector<size_t> {
-                    return self.params().eval_steps;
-                },
-                "List of iterations at which to run evaluation")
-            .def(
-                "add_eval_step",
-                [](PyOptimizationParams&, size_t step) {
-                    modify_params([step](auto& p) {
-                        if (std::find(p.eval_steps.begin(), p.eval_steps.end(), step) == p.eval_steps.end()) {
-                            p.eval_steps.push_back(step);
-                            std::sort(p.eval_steps.begin(), p.eval_steps.end());
-                        }
-                    });
-                },
-                nb::arg("step"),
-                "Add an eval step (ignored if duplicate)")
-            .def(
-                "remove_eval_step",
-                [](PyOptimizationParams&, size_t step) {
-                    modify_params([step](auto& p) {
-                        p.eval_steps.erase(std::remove(p.eval_steps.begin(), p.eval_steps.end(), step), p.eval_steps.end());
-                    });
-                },
-                nb::arg("step"),
-                "Remove an eval step")
-            .def(
-                "clear_eval_steps",
-                [](PyOptimizationParams&) {
-                    modify_params([](auto& p) { p.eval_steps.clear(); });
-                },
-                "Clear all eval steps");
+                    modify_params([value = *parsed](auto& p) { p.normal_loss_space = value; }); }, "Normal prior coordinate space: 'auto', 'camera-opencv', 'camera-opengl', or 'world'")
+            .def_prop_rw("undistort", [](PyOptimizationParams& self) { return self.params().undistort; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.undistort = v; }); }, "Remove lens distortion before training: each image and its mask, depth and "
+                                                                                                                                                                                                   "normal map are resampled once from full resolution into a distortion-free "
+                                                                                                                                                                                                   "pinhole camera, which training then uses. Alternative to --gut for distorted "
+                                                                                                                                                                                                   "or non-pinhole cameras")
+            .def_prop_rw("eval_space", [](PyOptimizationParams& self) { return self.params().eval_space; }, [](PyOptimizationParams&, EvalSpace v) { modify_params([v](auto& p) { p.eval_space = v; }); }, "Reference images for evaluation with --undistort: distorted = the original "
+                                                                                                                                                                                                           "images, with the render warped into the original lens; undistorted = the "
+                                                                                                                                                                                                           "undistorted training images")
+            .def_prop_rw("eval_bit_depth", [](PyOptimizationParams& self) { return self.params().eval_bit_depth; }, [](PyOptimizationParams&, EvalBitDepth v) { modify_params([v](auto& p) { p.eval_bit_depth = v; }); }, "Grid the render is quantized to before evaluation metrics: auto = each reference "
+                                                                                                                                                                                                                          "image's own encoding (8-bit, 16-bit or float)")
+            .def_prop_ro("save_steps", [](PyOptimizationParams& self) -> std::vector<size_t> { return self.params().save_steps; }, "List of iterations at which to save the project (project.licht)")
+            .def_prop_rw("keep_all_checkpoints", [](PyOptimizationParams& self) { return self.params().keep_all_checkpoints; }, [](PyOptimizationParams&, bool value) { modify_params([value](auto& p) { p.keep_all_checkpoints = value; }); }, "Keep every training checkpoint; otherwise replace the superseded checkpoint and preserve existing history")
+            .def("add_save_step", [](PyOptimizationParams&, size_t step) { modify_params([step](auto& p) {
+                                                                               if (std::find(p.save_steps.begin(), p.save_steps.end(), step) == p.save_steps.end()) {
+                                                                                   p.save_steps.push_back(step);
+                                                                                   std::sort(p.save_steps.begin(), p.save_steps.end());
+                                                                               }
+                                                                           }); }, nb::arg("step"), "Add a save step (ignored if duplicate)")
+            .def("remove_save_step", [](PyOptimizationParams&, size_t step) { modify_params([step](auto& p) {
+                                                                                  p.save_steps.erase(std::remove(p.save_steps.begin(), p.save_steps.end(), step), p.save_steps.end());
+                                                                              }); }, nb::arg("step"), "Remove a save step")
+            .def("clear_save_steps", [](PyOptimizationParams&) { modify_params([](auto& p) { p.save_steps.clear(); }); }, "Clear all save steps")
+            .def_prop_ro("eval_steps", [](PyOptimizationParams& self) -> std::vector<size_t> { return self.params().eval_steps; }, "List of iterations at which to run evaluation")
+            .def("add_eval_step", [](PyOptimizationParams&, size_t step) { modify_params([step](auto& p) {
+                                                                               if (std::find(p.eval_steps.begin(), p.eval_steps.end(), step) == p.eval_steps.end()) {
+                                                                                   p.eval_steps.push_back(step);
+                                                                                   std::sort(p.eval_steps.begin(), p.eval_steps.end());
+                                                                               }
+                                                                           }); }, nb::arg("step"), "Add an eval step (ignored if duplicate)")
+            .def("remove_eval_step", [](PyOptimizationParams&, size_t step) { modify_params([step](auto& p) {
+                                                                                  p.eval_steps.erase(std::remove(p.eval_steps.begin(), p.eval_steps.end(), step), p.eval_steps.end());
+                                                                              }); }, nb::arg("step"), "Remove an eval step")
+            .def("clear_eval_steps", [](PyOptimizationParams&) { modify_params([](auto& p) { p.eval_steps.clear(); }); }, "Clear all eval steps");
 
         m.def(
             "optimization_params", []() { return PyOptimizationParams{}; },

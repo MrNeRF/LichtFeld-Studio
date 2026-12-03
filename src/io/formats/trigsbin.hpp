@@ -41,7 +41,8 @@ namespace lfs::io::trigsbin {
         if (!shape.is_array() || shape.size() != expected_shape.size())
             throw std::runtime_error("Invalid TRiGS tensor rank");
         const auto& dtype = descriptor.at("dtype");
-        const size_t width = dtype == "float32" ? 4 : dtype == "float16" ? 2 : 0;
+        const size_t width = dtype == "float32" ? 4 : dtype == "float16" ? 2
+                                                                         : 0;
         if (!width || descriptor.value("layout", std::string("C")) != "C" ||
             descriptor.value("storage", std::string("raw")) != "raw" || descriptor.value("buffer", 0) != 0)
             throw std::runtime_error("Unsupported TRiGS tensor encoding");

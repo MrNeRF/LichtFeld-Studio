@@ -401,7 +401,6 @@ namespace lfs::vis::gui {
             return {even(width), even(height)};
         }
 
-
     } // namespace
 
     SequencerUIManager::SequencerUIManager(VisualizerImpl* viewer, panels::SequencerUIState& ui_state,

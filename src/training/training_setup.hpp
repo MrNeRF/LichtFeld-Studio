@@ -28,7 +28,7 @@
 namespace lfs::io::project {
     class ProjectDocument;
     struct ReferenceRecord;
-}
+} // namespace lfs::io::project
 
 namespace lfs::training {
     class Trainer;
