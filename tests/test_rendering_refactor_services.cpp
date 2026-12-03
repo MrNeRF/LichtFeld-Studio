@@ -3910,6 +3910,140 @@ namespace lfs::vis {
                         .filters.crop_polygon_regions.empty());
     }
 
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewKeepsTheEditedVolumesInverse) {
+        for (const bool point_cloud : {false, true}) {
+            for (const bool ellipsoid : {false, true}) {
+                SCOPED_TRACE(std::string(point_cloud ? "point cloud " : "splat ") + (ellipsoid ? "ellipsoid" : "box"));
+                SceneManager manager;
+                auto& scene = manager.getScene();
+                const auto parent = point_cloud ? scene.addPointCloud("Model", makeTestPointCloud())
+                                                : scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+                const auto volume = ellipsoid ? cap::ensureEllipsoid(manager, nullptr, parent)
+                                              : cap::ensureCropBox(manager, nullptr, parent);
+                ASSERT_TRUE(volume) << volume.error();
+                manager.selectNode(*volume);
+
+                const auto set_inverse = [&](const bool inverse) {
+                    if (ellipsoid) {
+                        cap::EllipsoidUpdate update;
+                        update.has_inverse = true;
+                        update.inverse = inverse;
+                        ASSERT_TRUE(cap::updateEllipsoid(manager, nullptr, *volume, update));
+                    } else {
+                        cap::CropBoxUpdate update;
+                        update.has_inverse = true;
+                        update.inverse = inverse;
+                        ASSERT_TRUE(cap::updateCropBox(manager, nullptr, *volume, update));
+                    }
+                };
+
+                Viewport viewport(640, 480);
+                RenderSettings settings;
+                for (const bool inverse : {true, false}) {
+                    SCOPED_TRACE(inverse ? "inverted" : "not inverted");
+                    set_inverse(inverse);
+                    FrameContext ctx{
+                        .viewport = viewport,
+                        .scene_manager = &manager,
+                        .scene_state = manager.buildRenderState(),
+                        .settings = settings,
+                        .render_size = {640, 480},
+                    };
+                    // The crop tool's live preview of the selected volume, as GizmoManager publishes it.
+                    int parent_index = -1;
+                    if (ellipsoid) {
+                        ASSERT_EQ(ctx.scene_state.ellipsoids.size(), 1u);
+                        const auto& renderable = ctx.scene_state.ellipsoids.front();
+                        parent_index = renderable.parent_node_index;
+                        ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                        ctx.gizmo.ellipsoid_radii = renderable.data->radii;
+                        ctx.gizmo.ellipsoid_transform = renderable.world_transform;
+                        ctx.gizmo.ellipsoid_parent_node_index = parent_index;
+                    } else {
+                        ASSERT_EQ(ctx.scene_state.cropboxes.size(), 1u);
+                        const auto& renderable = ctx.scene_state.cropboxes.front();
+                        parent_index = renderable.parent_node_index;
+                        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                        ctx.gizmo.cropbox_min = renderable.data->min;
+                        ctx.gizmo.cropbox_max = renderable.data->max;
+                        ctx.gizmo.cropbox_transform = renderable.world_transform;
+                        ctx.gizmo.cropbox_parent_node_index = parent_index;
+                    }
+                    const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+
+                    if (point_cloud) {
+                        EXPECT_EQ(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse,
+                                  inverse);
+                        const auto* const node = scene.getNodeById(parent);
+                        EXPECT_EQ(buildPointCloudNodeRenderRequest(ctx, scene, *node, {640, 480}, transforms)
+                                      .filters.crop_inverse,
+                                  inverse);
+                        continue;
+                    }
+                    ASSERT_GE(parent_index, 0);
+                    const auto request = buildViewportRenderRequest(ctx, {640, 480});
+                    if (ellipsoid) {
+                        ASSERT_EQ(request.filters.ellipsoid_regions.size(), 1u);
+                        EXPECT_EQ(request.filters.ellipsoid_regions.front().inverse, inverse);
+                    } else {
+                        ASSERT_EQ(request.filters.crop_regions.size(), 1u);
+                        EXPECT_EQ(request.filters.crop_regions.front().inverse, inverse);
+                    }
+                }
+            }
+        }
+    }
+
+    // A multi-node drag selects one owner's box while the gizmo previews another's, and point clouds
+    // share the owner index -1: the preview must never take another owner's inverse.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewNeverTakesAnotherOwnersInverse) {
+        for (const bool point_cloud : {false, true}) {
+            SCOPED_TRACE(point_cloud ? "point cloud" : "splat");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto add_owner = [&](const std::string& name) {
+                return point_cloud ? scene.addPointCloud(name, makeTestPointCloud())
+                                   : scene.addSplat(name, makeTwoPointTestSplat(0.0f, 2.0f));
+            };
+            const auto first = add_owner("First");
+            const auto second = add_owner("Second");
+            const auto first_box = cap::ensureCropBox(manager, nullptr, first);
+            ASSERT_TRUE(first_box) << first_box.error();
+            const auto second_box = cap::ensureCropBox(manager, nullptr, second);
+            ASSERT_TRUE(second_box) << second_box.error();
+            scene.getNodeById(*first_box)->cropbox->inverse = true;
+            if (point_cloud)
+                manager.clearSelection();
+            else
+                manager.selectNode(*first_box);
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            const int second_index = scene.getVisibleNodeIndex(second);
+            ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+            ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+            ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+            ctx.gizmo.cropbox_parent_node_index = second_index;
+
+            if (point_cloud) {
+                const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+                EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+                continue;
+            }
+            const auto request = buildViewportRenderRequest(ctx, {640, 480});
+            ASSERT_EQ(request.filters.crop_regions.size(), 2u);
+            for (const auto& region : request.filters.crop_regions)
+                EXPECT_EQ(region.inverse, region.parent_node_index != second_index);
+        }
+    }
+
     TEST(VksplatOverlayParamsTest, CropPolygonSlotsPackDenselyAfterTheEllipsoids) {
         namespace ov = vksplat_overlay;
         static_assert(ov::CropPolygonBase == ov::EllipsoidExtraBase + ov::EllipsoidParamStride * ov::EllipsoidExtraCount);
