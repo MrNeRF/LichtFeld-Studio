@@ -353,6 +353,12 @@ progress fill {
     color: @{text};
 }
 
+.section-header .section-arrow.text-accent,
+.section-header:hover .section-arrow.text-accent,
+.section-header.is-expanded .section-arrow.text-accent {
+    color: @{primary};
+}
+
 .separator,
 .context-menu-separator {
     background-color: @{border};
@@ -390,7 +396,7 @@ progress fill {
 
 .context-menu-item:hover {
     background-color: @{primary};
-    color: @{text};
+    color: #ffffff;
 }
 
 .btn {
