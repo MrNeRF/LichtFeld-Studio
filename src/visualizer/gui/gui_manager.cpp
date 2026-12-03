@@ -9642,9 +9642,11 @@ namespace lfs::vis::gui {
         });
 
         cmd::ChooseVideoDropAction::when([this](const auto& e) {
-            auto event = e;
-            if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
-                return;
+            if (asyncTasks().sceneReplacementPending()) {
+                auto event = e;
+                if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
+                    return;
+            }
             const std::string extract = LOC("video_extractor.title");
             const std::string track = LOC("slam.panel_title");
             core::ModalRequest request;
@@ -9675,9 +9677,11 @@ namespace lfs::vis::gui {
         });
 
         cmd::OpenSlamCapture::when([this](const auto& e) {
-            auto event = e;
-            if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
-                return;
+            if (asyncTasks().sceneReplacementPending()) {
+                auto event = e;
+                if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
+                    return;
+            }
             if (!lfs::python::open_slam_capture(e.path, e.auto_start)) {
                 LOG_WARN("Failed to open dropped capture in Camera Tracking: {}",
                          lfs::core::path_to_utf8(e.path));
