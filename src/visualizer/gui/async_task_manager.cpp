@@ -3738,21 +3738,24 @@ namespace lfs::vis::gui {
         }
 
         const auto committing_job = import_state_.job;
-        const auto result = [&]() -> std::expected<void, std::string> {
+        auto replacement_error = [&]() -> std::optional<std::string> {
             if (import_state_.replace_on_commit) {
                 if (sceneReplacementRequired())
-                    return std::unexpected(LOC("runtime.import_scene_busy"));
+                    return LOC("runtime.import_scene_busy");
                 if (const auto* trainer = viewer_->getTrainerManager();
                     trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
-                    return std::unexpected(LOC("file_drop.blocked_during_training"));
+                    return LOC("file_drop.blocked_during_training");
                 }
                 if (!viewer_->resetUntitledSessionForReplaceLoad(/*cancel_pending_import=*/false))
-                    return std::unexpected(LOC("runtime.import_project_reset_failed"));
+                    return LOC("runtime.import_project_reset_failed");
                 if (auto* manager = viewer_->getParameterManager())
                     manager->setSessionDefaults(params);
             }
-            return scene_manager->applyLoadedDataset(path, params, std::move(*load_result));
+            return std::nullopt;
         }();
+        const auto result = replacement_error
+                                ? std::unexpected(std::move(*replacement_error))
+                                : scene_manager->applyLoadedDataset(path, params, std::move(*load_result));
         // Scene callbacks may explicitly replace or cancel the committing job.
         const auto active = jobs_.active(JobType::Import);
         if (!committing_job || import_state_.job != committing_job || !active || active->handle != committing_job)
