@@ -122,6 +122,7 @@
   "vr.enter_blocked": "VR konnte nicht gestartet werden. Dafür ist eine Gaussian-Szene im Bearbeitungsmodus nötig, ohne laufendes Training, modales Werkzeug oder Export.",
   "project.temporal_capture_external": "Zeitliche Aufnahmedatensätze müssen extern bleiben.",
   "scene.remove_temporal_camera_group": "Entfernen Sie die Kameragruppe, um ihre zeitlichen Beobachtungen zu entfernen.",
+  "scene.temporal_operation_unavailable": "Dieser Vorgang ist für zeitabhängige Splats nicht verfügbar.",
   "vr.enter_failed": "VR konnte nicht gestartet werden. {}",
   "vr.stopped": "VR wurde beendet. {}",
   "preferences.gamepad_controls": "Gerät und Steuerung",

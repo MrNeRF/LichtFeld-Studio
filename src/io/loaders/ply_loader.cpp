@@ -10,6 +10,7 @@
 #include "core/splat_data.hpp"
 #include "formats/ply.hpp"
 #include "io/error.hpp"
+#include "io/temporal_splat_payload.hpp"
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -138,8 +139,9 @@ namespace lfs::io {
                 ply_constants::SCENE_SCALE_FACTOR);
         };
 
+        project::TemporalSplatPlayback playback;
         lfs::Result<LoadOutcome<SplatData>> splat_result = is_gaussian
-                                                               ? load_ply(path, options)
+                                                               ? load_ply(path, options, &playback)
                                                                : lfs::from_legacy_expected<SplatData>(
                                                                      point_cloud_to_splat(),
                                                                      lfs::LegacyErrorContext{
@@ -172,6 +174,10 @@ namespace lfs::io {
             end_time - start_time);
 
         LoadOutcome<SplatData> outcome = std::move(splat_result).value();
+        if (!playback.rows.empty()) {
+            outcome.value.temporal_time_range = core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
+            outcome.value.temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(std::move(playback.rows));
+        }
 
         std::vector<std::string> warnings;
         warnings.reserve(outcome.warnings.size());

@@ -1777,6 +1777,11 @@ namespace lfs::core {
         pollCombinedModelBuild();
         if (preserve_source_models_)
             return 0;
+        // Consolidation releases the per-node models and their motion rows.
+        if (std::ranges::any_of(nodes_, [](const auto& node) {
+                return node->model && node->model->has_temporal_motion();
+            }))
+            return 0;
         const size_t loaded_splat_count = std::count_if(
             nodes_.begin(), nodes_.end(),
             [](const std::unique_ptr<SceneNode>& node) {
@@ -2735,7 +2740,9 @@ namespace lfs::core {
         return visible;
     }
 
-    std::vector<Scene::VisibleSplatNodeSlot> Scene::getCombinedSplatNodeSlots() const {
+    std::vector<Scene::VisibleSplatNodeSlot> Scene::getCombinedSplatNodeSlots(const SplatData* expected_model) const {
+        if (expected_model && expected_model != (single_node_model_ ? single_node_model_ : cached_combined_.get()))
+            return {};
         if (consolidated_ && !consolidated_node_slots_.empty()) {
             std::vector<VisibleSplatNodeSlot> slots;
             slots.reserve(consolidated_node_slots_.size());
@@ -2757,7 +2764,7 @@ namespace lfs::core {
             }
             return slots;
         }
-        return getVisibleSplatNodeSlots();
+        return expected_model ? std::vector<VisibleSplatNodeSlot>{} : getVisibleSplatNodeSlots();
     }
 
     std::shared_ptr<SplatData> Scene::SplatSnapshot::materialize() const {
@@ -5668,6 +5675,28 @@ namespace lfs::core {
             }
             return result;
         };
+
+        if (std::ranges::any_of(splats, [](const auto& entry) { return entry.first->has_temporal_motion(); })) {
+            if (splats.size() != 1)
+                throw std::invalid_argument("Merging temporal splats is unsupported; export the selected asset separately");
+            const auto& [source, world] = splats.front();
+            if (source->has_deleted_mask() && source->visible_count() == 0)
+                return nullptr;
+            if (storage_mode == MergeStorageMode::BorrowSingleIdentity && world == glm::mat4(1.0f) &&
+                !source->has_deleted_mask()) {
+                auto result = std::make_unique<SplatData>(
+                    source->render_pose(source->means_raw(), source->rotation_raw(), source->opacity_raw()));
+                result->temporal_rows = source->temporal_rows;
+                result->temporal_time_range = source->temporal_time_range;
+                return limit_degree(std::move(result));
+            }
+            auto result = std::make_unique<SplatData>(source->clone());
+            if (result->has_deleted_mask() && result->visible_count() < result->size() && result->apply_deleted() == 0)
+                throw std::runtime_error("Could not compact deleted rows in the temporal splat");
+            if (world != glm::mat4(1.0f))
+                transform(*result, world);
+            return limit_degree(std::move(result));
+        }
 
         int max_sh = 0;
         int max_active_sh = 0;

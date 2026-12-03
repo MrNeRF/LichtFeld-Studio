@@ -85,7 +85,7 @@ namespace lfs::io::project {
             return lfsp_version_;
         }
         [[nodiscard]] lfs::Result<std::unique_ptr<lfs::core::SplatData>>
-        hydrate(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
+        hydrate(lfs::core::SplatTensorAllocator tensor_allocator = {}, bool enable_playback = false) const;
 
         // Parse and hydrate an LFSP v2 raw splat from a seekable logical-payload
         // stream without materializing the full payload. The returned hash is
@@ -94,12 +94,16 @@ namespace lfs::io::project {
         hydrate_lfsp_stream(
             std::istream& stream, std::uint64_t size,
             lfs::core::SplatTensorAllocator allocator = {},
-            std::function<void(std::size_t, std::size_t)> progress = {});
+            std::function<void(std::size_t, std::size_t)> progress = {},
+            bool enable_playback = false);
 
         [[nodiscard]] static bool must_reference_external(
             SplatSourceKind source_kind) noexcept;
 
     private:
+        [[nodiscard]] static lfs::Result<SplatChapterPayload>
+        capture_canonical(const lfs::core::SplatData& model, SplatSourceKind source_kind, bool is_training_model);
+
         std::vector<std::byte> bytes_;
         std::uint32_t lfsp_version_ = 0;
     };

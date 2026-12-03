@@ -276,6 +276,8 @@ namespace lfs::io {
     } // anonymous namespace
 
     Result<void> export_html(const SplatData& splat_data, const HtmlExportOptions& options_in) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         HtmlExportOptions options = options_in;
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();

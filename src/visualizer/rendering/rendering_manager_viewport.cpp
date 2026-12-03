@@ -506,6 +506,7 @@ namespace lfs::vis {
         }
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, render_state);
         const auto* const model = render_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return {};
@@ -625,6 +626,7 @@ namespace lfs::vis {
         }
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, render_state);
         const auto* const model = render_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return result;
@@ -714,6 +716,7 @@ namespace lfs::vis {
         ortho_scale_override = exportOrthoScale(ortho_scale_override, height, reference_height);
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, render_state);
         const auto* const model = render_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return {};
@@ -768,6 +771,7 @@ namespace lfs::vis {
         }
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, state);
         const auto* model = state.combined_model;
         if (!hasRenderableGaussians(model))
             return {};
@@ -821,6 +825,7 @@ namespace lfs::vis {
         ortho_scale_override = exportOrthoScale(ortho_scale_override, height, reference_height);
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, render_state);
         const auto* const model = render_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return {};
@@ -1408,6 +1413,7 @@ namespace lfs::vis {
 
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager->buildRenderState({.current_geometry = true});
+        applyTemporalPoseToSceneState(scene_manager, render_state);
         const auto settings = getSettings();
         const float rasterization_scale = exportRasterizationScale(height, request.reference_height);
         const auto ortho_scale = exportOrthoScale(request.ortho_scale_override, height, request.reference_height);
@@ -1535,6 +1541,7 @@ namespace lfs::vis {
         if (!context.waitForSubmittedFrames())
             return unavailable("Could not retire the desktop VR mirror.");
         auto snapshot = scene.buildRenderState({.current_geometry = true});
+        applyTemporalPoseToSceneState(&scene, snapshot);
         if (!hasRenderableGaussians(snapshot.combined_model))
             return unavailable("VR requires a visible Gaussian model in edit mode.");
         // LoD files hold hierarchy nodes besides the renderable leaves.
@@ -2064,6 +2071,7 @@ namespace lfs::vis {
             }
         } else {
             scene_state = request.scene_manager->buildRenderState();
+            applyTemporalPoseToSceneState(request.scene_manager, scene_state);
             attachCustomEffect(scene_state, *request.scene_manager, scene_time_);
             model = scene_state.combined_model;
         }

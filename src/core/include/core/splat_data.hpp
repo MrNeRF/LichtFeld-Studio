@@ -8,6 +8,7 @@
 #include "core/export.hpp"
 #include "core/mapped_file.hpp"
 #include "core/point_cloud.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 
 #include <atomic>
@@ -18,6 +19,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -229,6 +231,7 @@ namespace lfs::core {
         // Deep-copies scalars and tensors, including q16 bounds. Skips allocator,
         // capacity hook, LOD tree, frozen ranges, and layout generation.
         [[nodiscard]] SplatData clone() const;
+        [[nodiscard]] SplatData render_pose(Tensor means, Tensor rotations, Tensor logits) const;
 
         // Deep-copy tensor state onto an already-created CUDA stream. Device
         // copies remain ordered on `stream`; callers synchronize before using
@@ -521,8 +524,14 @@ namespace lfs::core {
 
         // Optional LOD tree (populated by RAD loader, null for training/non-RAD scenes)
         std::unique_ptr<SplatLodTree> lod_tree;
+        std::shared_ptr<const std::vector<TemporalSplatRow>> temporal_rows;
+        std::optional<TemporalSplatTimeRange> temporal_time_range;
+        [[nodiscard]] bool has_temporal_motion() const noexcept {
+            return temporal_time_range && temporal_rows && temporal_rows->size() == size();
+        }
 
     private:
+        void copy_temporal_rows_from(const SplatData& source, std::span<const int> indices);
         template <typename CopyTensor>
         [[nodiscard]] SplatData copy_with(const CopyTensor& copy_tensor) const;
 

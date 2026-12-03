@@ -35,6 +35,8 @@
 #include <stdexcept>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -941,7 +943,27 @@ namespace lfs::core {
             copy._shN.capacity() < copy._shN.shape()[0]) {
             copy._shN.reserve(copy._shN.shape()[0]);
         }
+        copy.temporal_rows = temporal_rows;
+        copy.temporal_time_range = temporal_time_range;
         return copy;
+    }
+
+    SplatData SplatData::render_pose(Tensor means, Tensor rotations, Tensor logits) const {
+        SplatData view;
+        view._active_sh_degree = _active_sh_degree;
+        view._max_sh_degree = _max_sh_degree;
+        view._scene_scale = _scene_scale;
+        view._means = std::move(means);
+        view._rotation = std::move(rotations);
+        view._opacity = std::move(logits);
+        view._scaling = _scaling;
+        view._sh0 = _sh0;
+        view._shN = _shN;
+        view._shN_value_bounds = _shN_value_bounds;
+        view._deleted = _deleted;
+        view._deleted_count.store(_deleted_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        view._deleted_mask_version.store(_deleted_mask_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return view;
     }
 
     SplatData SplatData::clone() const {
@@ -995,6 +1017,8 @@ namespace lfs::core {
             _deleted_mask_version.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
         copy._frozen_ranges = _frozen_ranges;
+        copy.temporal_rows = temporal_rows;
+        copy.temporal_time_range = temporal_time_range;
         return copy;
     }
 
@@ -1020,6 +1044,8 @@ namespace lfs::core {
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
           lod_tree(std::move(other.lod_tree)),
+          temporal_rows(std::move(other.temporal_rows)),
+          temporal_time_range(std::exchange(other.temporal_time_range, std::nullopt)),
           _frozen_ranges(std::move(other._frozen_ranges)) {
         // Reset the moved-from object
         other._active_sh_degree = 0;
@@ -1052,6 +1078,8 @@ namespace lfs::core {
 
             // Move LOD tree
             lod_tree = std::move(other.lod_tree);
+            temporal_rows = std::move(other.temporal_rows);
+            temporal_time_range = std::exchange(other.temporal_time_range, std::nullopt);
             _deleted_count.store(other._deleted_count.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
             _deleted_mask_version.store(other._deleted_mask_version.load(std::memory_order_relaxed),
@@ -2012,6 +2040,22 @@ namespace lfs::core {
         refresh_deleted_count();
     }
 
+    void SplatData::copy_temporal_rows_from(const SplatData& source, const std::span<const int> indices) {
+        const auto gather = [&](const auto& rows) {
+            using Rows = std::remove_const_t<typename std::decay_t<decltype(rows)>::element_type>;
+            if (!rows)
+                return std::shared_ptr<Rows>{};
+            auto kept = std::make_shared<Rows>();
+            kept->reserve(indices.size());
+            for (const int index : indices)
+                kept->push_back(rows->at(static_cast<size_t>(index)));
+            return kept;
+        };
+        auto gathered = gather(source.temporal_rows);
+        temporal_time_range = source.temporal_time_range;
+        temporal_rows = std::move(gathered);
+    }
+
     size_t SplatData::apply_deleted() {
         if (!_deleted.is_valid() || !_means.is_valid()) {
             return 0;
@@ -2066,7 +2110,7 @@ namespace lfs::core {
         if (kept_indices.ndim() > 1)
             kept_indices = kept_indices.reshape({kept_numel});
         kept_indices = kept_indices.to(DataType::Int32);
-        const auto kept_indices_host = _frozen_ranges.empty()
+        const auto kept_indices_host = _frozen_ranges.empty() && !has_temporal_motion()
                                            ? std::vector<int>{}
                                            : kept_indices.to_vector_int();
 
@@ -2097,6 +2141,9 @@ namespace lfs::core {
         };
 
         try {
+            SplatData kept_motion;
+            if (has_temporal_motion())
+                kept_motion.copy_temporal_rows_from(*this, kept_indices_host);
             // Gather params and shN into pooled tensors first. Homing is the first
             // overwrite of exportable regions; a throw during gather restores by
             // handles alone.
@@ -2175,6 +2222,7 @@ namespace lfs::core {
                 remap_frozen_ranges_after_keep(old_size, kept_indices_host);
             }
             clear_deleted();
+            temporal_rows = std::move(kept_motion.temporal_rows);
 
             const size_t removed = old_size - new_size;
             LOG_INFO("apply_deleted: removed {} gaussians ({} -> {})", removed, old_size, new_size);

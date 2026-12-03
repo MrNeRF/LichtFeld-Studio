@@ -63,9 +63,7 @@ namespace lfs::io {
         };
 
     template <typename GetRow>
-    lfs::Status save_temporal_ply(const core::SplatData& model, const std::filesystem::path& path,
-                                  core::TemporalSplatTimeRange range, size_t n, GetRow row_at,
-                                  std::optional<core::ProvenanceStamp> provenance = {}, ExportProgressCallback progress = {}) {
+    lfs::Result<PlyAttributeBlock> temporal_ply_attributes(size_t n, GetRow row_at) {
         constexpr size_t columns = std::tuple_size_v<core::TemporalSplatRow>;
         auto attributes = core::Tensor::empty({n, columns}, core::Device::CPU, core::DataType::Float32);
         auto* values = attributes.ptr<float>();
@@ -74,16 +72,16 @@ namespace lfs::io {
             for (size_t column = 0; column < columns; ++column) {
                 const double value = row[column];
                 if (!(std::abs(value) <= std::numeric_limits<float>::max()))
-                    return lfs::Status::failure(lfs::make_error({
+                    return lfs::make_error({
                         .code = lfs::ErrorCode::InvalidArgument,
                         .domain = lfs::ErrorDomain::Training,
                         .user_message = std::format("Motion field '{}' in row {} cannot be exported as a finite PLY float",
                                                     io::temporal_ply_property_names[column], i),
                         .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
+                    });
                 const float quantized = static_cast<float>(value);
                 if (column == 0 && std::abs(value - static_cast<double>(quantized)) > 1e-4)
-                    return lfs::Status::failure(lfs::make_error({
+                    return lfs::make_error({
                         .code = lfs::ErrorCode::InvalidArgument,
                         .domain = lfs::ErrorDomain::Training,
                         .user_message = std::format(
@@ -91,16 +89,26 @@ namespace lfs::io {
                             "normalize capture timestamps near zero or export to .licht",
                             io::temporal_ply_property_names[column], i, value),
                         .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
+                    });
                 values[i * columns + column] = quantized;
             }
         }
         std::vector<std::string> names(lfs::io::temporal_ply_property_names.begin(),
                                        lfs::io::temporal_ply_property_names.end());
+        return PlyAttributeBlock{std::move(attributes), std::move(names)};
+    }
+
+    template <typename GetRow>
+    lfs::Status save_temporal_ply(const core::SplatData& model, const std::filesystem::path& path,
+                                  core::TemporalSplatTimeRange range, size_t n, GetRow row_at,
+                                  std::optional<core::ProvenanceStamp> provenance = {}, ExportProgressCallback progress = {}) {
+        auto block = temporal_ply_attributes(n, row_at);
+        if (!block)
+            return lfs::Status::failure(std::move(block.error()));
         const lfs::io::PlySaveOptions options{
             .output_path = path,
             .progress_callback = progress,
-            .extra_attributes = {{std::move(attributes), std::move(names)}},
+            .extra_attributes = {std::move(*block)},
             .temporal_time_range = range,
             .provenance = provenance,
         };

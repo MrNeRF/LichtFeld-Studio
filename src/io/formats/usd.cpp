@@ -500,6 +500,8 @@ namespace lfs::io {
     }
 
     Result<void> save_usd(const SplatData& splat_data, const UsdSaveOptions& options_in) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         UsdSaveOptions options = options_in;
         if (!options.provenance)
             options.provenance = core::make_minimal_provenance_stamp();

@@ -3750,7 +3750,7 @@ namespace lfs::vis {
 
     bool SceneManager::canDetachTrainingMotion() const {
         if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
-            return !manager->getTrainer()->isTemporalTraining();
+            return !manager->getTrainer()->isTemporalTraining() || (manager->getTrainer()->isInitialized() && scene_.getTrainingModel());
         return !scene_.getTrainingModel() || !hasTemporalCapture();
     }
 
@@ -3809,6 +3809,18 @@ namespace lfs::vis {
             return;
         }
 
+        std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion;
+        std::optional<core::TemporalSplatTimeRange> range;
+        if (trainer && trainer->isTemporalTraining()) {
+            range = trainer->temporal_observation_range();
+            auto rows = training::captureTemporalSplatRows(*trainer);
+            if (!range || !rows || rows->size() != model_node->model->size()) {
+                LOG_ERROR("Cannot detach temporal training without its motion and capture range");
+                return;
+            }
+            motion = std::make_shared<const std::vector<core::TemporalSplatRow>>(std::move(*rows));
+        }
+
         if (trainer && !prepareSplatDataForEditMode(*model_node->model)) {
             return;
         }
@@ -3865,6 +3877,10 @@ namespace lfs::vis {
             if (auto* node = scene_.getMutableNode(extra.name)) {
                 extra.model = std::move(node->model);
             }
+        }
+        if (motion) {
+            splat_data->temporal_rows = std::move(motion);
+            splat_data->temporal_time_range = range;
         }
         // Edit mode has no training left to guide: the noise infill ends here, as in every export.
         try {
@@ -3973,7 +3989,9 @@ namespace lfs::vis {
         size_t splat_node_count = 0;
         for (const auto* node : scene_.getNodes()) {
             if (node && node->type == core::NodeType::SPLAT && node->model && node->model->size() > 0) {
-                if (++splat_node_count > 1) {
+                if (++splat_node_count > 1 ||
+                    (node->model->has_temporal_motion() && !scene_.getTrainingModel() &&
+                     scene_.isNodeEffectivelyVisible(node->id))) {
                     return true;
                 }
             }

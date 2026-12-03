@@ -324,6 +324,7 @@ namespace lfs::training {
             std::lock_guard lock(params_mutex_);
             return params_.temporal_training;
         }
+        double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
         TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
         // A paused step has not run yet. Report the model's completed step,
@@ -361,7 +362,7 @@ namespace lfs::training {
         // on reader_stream: beginModelRead orders the reads after the last
         // consistent parameter state; endModelRead records the reads so the next
         // optimizer step waits for them (GPU-side, no CPU blocking).
-        void beginModelRead(cudaStream_t reader_stream);
+        std::uint64_t beginModelRead(cudaStream_t reader_stream);
         void endModelRead(cudaStream_t reader_stream);
 
         cudaStream_t trainingStream() const { return training_stream_; }
@@ -1265,6 +1266,7 @@ namespace lfs::training {
         std::atomic<bool> shutdown_complete_{false};
 
         // Current training state
+        std::atomic<double> active_temporal_seconds_{-1.0};
         std::atomic<TemporalFrameProgress> active_temporal_frame_{TemporalFrameProgress{0, 0}};
         std::atomic<int> current_iteration_{0};
         std::atomic<float> current_loss_{0.0f};
@@ -1300,6 +1302,7 @@ namespace lfs::training {
         static constexpr size_t READER_DONE_RING = 4;
         cudaEvent_t params_ready_event_ = nullptr;
         bool params_ready_recorded_ = false;
+        std::uint64_t params_ready_revision_ = 0;
         std::array<cudaEvent_t, READER_DONE_RING> reader_done_events_{};
         uint32_t reader_done_head_ = 0;
         uint32_t reader_done_pending_ = 0;

@@ -37,6 +37,7 @@
 #include "sequencer/timeline_view_math.hpp"
 #include "theme/theme.hpp"
 #include "visualizer_impl.hpp"
+#include <unordered_set>
 
 #include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
@@ -813,9 +814,16 @@ namespace lfs::vis::gui {
         // File → New Project (and any dataset swap) emits SceneCleared. Drop the camera path
         // and film-strip thumbs by wiping the timeline; the keyframes belong to the old scene.
         state::SceneCleared::when([this](const auto&) {
-            const bool temporal_preview = !temporal_frame_seconds_.empty();
+            const bool temporal_preview = temporal_playback_range_.has_value();
             temporal_frame_seconds_.clear();
             temporal_camera_generation_.reset();
+            temporal_scene_generation_.reset();
+            temporal_playback_range_.reset();
+            temporal_target_.reset();
+            temporal_positions_.clear();
+            has_visible_temporal_splats_ = false;
+            if (auto* rendering = viewer_->getRenderingManager())
+                rendering->setTemporalSplatTime(std::nullopt);
             last_temporal_camera_ = -1;
             controller_.setTemporalCaptureActive(false);
             if (!temporal_preview && controller_.timeline().realKeyframeCount() == 0 &&
@@ -832,6 +840,8 @@ namespace lfs::vis::gui {
         });
 
         ui::NodeSelected::when([this](const auto& e) {
+            temporal_scene_generation_.reset();
+            synchronizeTemporalCapturePreview();
             applyTemporalCaptureFrame();
             if (e.type != "KEYFRAME") {
                 viewport_edit_mode_ = SequencerViewportEditMode::None;
@@ -1577,11 +1587,18 @@ namespace lfs::vis::gui {
         if (!manager)
             return;
         auto& scene = manager->getScene();
-        const auto generation = scene.cameraListGeneration();
-        if (temporal_camera_generation_ == generation)
+        const auto camera_generation = scene.cameraListGeneration();
+        const auto scene_generation = scene.renderGeneration();
+        if (temporal_camera_generation_ == camera_generation && temporal_scene_generation_ == scene_generation)
             return;
-        temporal_camera_generation_ = generation;
+        temporal_camera_generation_ = camera_generation;
+        temporal_scene_generation_ = scene_generation;
         std::vector<double> seconds;
+        std::optional<std::pair<double, double>> range;
+        bool has_visible_temporal_splats = false;
+        const auto* selected = scene.getNode(manager->getSelectedNodeName());
+        std::optional<core::Uuid> target;
+        std::unordered_set<core::Uuid> present;
         core::NodeId fallback_camera_group = core::NULL_NODE;
         std::unordered_map<core::NodeId, std::unordered_map<double, int>> group_frame_cameras;
         for (const auto* node : scene.getNodes()) {
@@ -1598,39 +1615,71 @@ namespace lfs::vis::gui {
                     }
                 }
             }
+            if (node->model && node->model->has_temporal_motion()) {
+                present.insert(node->uuid);
+                const auto& bounds = *node->model->temporal_time_range;
+                temporal_positions_.try_emplace(node->uuid, bounds.first_seconds);
+                if (scene.isNodeEffectivelyVisible(node->id)) {
+                    has_visible_temporal_splats = true;
+                    if (!target || node == selected || (node->uuid == temporal_target_ && (!selected || *target != selected->uuid))) {
+                        target = node->uuid;
+                        range = {bounds.first_seconds, bounds.last_seconds};
+                    }
+                }
+            }
         }
         temporal_fallback_camera_group_ = fallback_camera_group;
         temporal_group_frame_cameras_ = std::move(group_frame_cameras);
+        std::erase_if(temporal_positions_, [&](const auto& item) { return !present.contains(item.first); });
         std::ranges::sort(seconds);
         const auto duplicates = std::ranges::unique(seconds);
         seconds.erase(duplicates.begin(), duplicates.end());
         if (seconds.size() < 2)
             seconds.clear();
-        if (seconds == temporal_frame_seconds_)
+        // A capture is the authoritative clock when displayed with its splat.
+        if (!seconds.empty())
+            range = {seconds.front(), seconds.back()};
+        const bool changed_target = target != temporal_target_;
+        if (!changed_target && seconds == temporal_frame_seconds_ && range == temporal_playback_range_ &&
+            has_visible_temporal_splats == has_visible_temporal_splats_)
             return;
 
         last_temporal_camera_ = -1;
-        const bool was_active = !temporal_frame_seconds_.empty();
-        const float prior_duration = was_active
-                                         ? static_cast<float>(temporal_frame_seconds_.back() - temporal_frame_seconds_.front())
-                                         : sequencer::DEFAULT_CLIP_DURATION_SECONDS;
+        const auto duration = [](const auto& bounds) {
+            return bounds ? static_cast<float>(bounds->second - bounds->first)
+                          : sequencer::DEFAULT_CLIP_DURATION_SECONDS;
+        };
+        const float prior_duration = duration(temporal_playback_range_);
+        temporal_target_ = target;
         temporal_frame_seconds_ = std::move(seconds);
-        const bool active = !temporal_frame_seconds_.empty();
-        controller_.setTemporalCaptureActive(active);
-        if (!active) {
+        temporal_playback_range_ = range;
+        has_visible_temporal_splats_ = has_visible_temporal_splats;
+        controller_.setTemporalCaptureActive(range.has_value());
+        if (temporal_frame_seconds_.empty())
             scene.setTemporalCameraFrame(std::nullopt);
-            return;
-        }
 
         const auto& timeline = controller_.timeline();
         if (timeline.empty() && !timeline.hasAnimationClip() && !timeline.revealClip() &&
             !controller_.hasPlySequence() && controller_.clipDuration() == prior_duration) {
-            controller_.setClipDuration(static_cast<float>(temporal_frame_seconds_.back() - temporal_frame_seconds_.front()));
+            controller_.setClipDuration(duration(range));
+        }
+        if (changed_target && target && range) {
+            controller_.seek(static_cast<float>(temporal_positions_.at(*target) - range->first));
         }
         applyTemporalCaptureFrame();
     }
 
     void SequencerUIManager::applyTemporalCaptureFrame() {
+        if (auto* rendering = viewer_->getRenderingManager()) {
+            if (temporal_target_ && temporal_playback_range_) {
+                const double time = std::clamp(temporal_playback_range_->first + controller_.playhead(),
+                                               temporal_playback_range_->first, temporal_playback_range_->second);
+                temporal_positions_[*temporal_target_] = time;
+                rendering->setTemporalSplatTime(time, temporal_positions_);
+            } else {
+                rendering->setTemporalSplatTime(std::nullopt);
+            }
+        }
         auto* const manager = viewer_->getSceneManager();
         if (!manager || temporal_frame_seconds_.empty())
             return;
@@ -2161,7 +2210,7 @@ namespace lfs::vis::gui {
                 if (ui_state_.equirectangular)
                     break;
                 constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                for (const auto [w, h] : ratios)
+                for (const auto& [w, h] : ratios)
                     items.push_back({std::format("{}:{}", w, h), std::format("aspect_{}_{}", w, h), false, false, false,
                                      static_cast<int64_t>(ui_state_.camera_width) * h == static_cast<int64_t>(ui_state_.camera_height) * w});
                 items.push_back({LOC("ui.custom"), "custom_aspect"});
@@ -2265,7 +2314,7 @@ namespace lfs::vis::gui {
                                        break;
                                    }
                                    constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                                   for (const auto [w, h] : ratios) {
+                                   for (const auto& [w, h] : ratios) {
                                        if (action == std::format("aspect_{}_{}", w, h)) {
                                            setCameraAspect(w, h);
                                            break;
@@ -3334,7 +3383,7 @@ namespace lfs::vis::gui {
     bool SequencerUIManager::wantsKeyframePreview() const {
         const auto& timeline = controller_.timeline();
         return ui_state_.show_pip_preview &&
-               (temporal_frame_seconds_.empty() || timeline.realKeyframeCount() > 0 ||
+               (!temporal_playback_range_ || timeline.realKeyframeCount() > 0 ||
                 timeline.hasAnimationClip());
     }
 

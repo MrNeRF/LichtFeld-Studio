@@ -736,6 +736,8 @@ namespace lfs::io {
     }
 
     Result<void> save_spz(const SplatData& splat_data, const SpzSaveOptions& options_in) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         SpzSaveOptions options = options_in;
         if (options.glb) {
             options.version = 3; // KHR_gaussian_splatting_compression_spz_2 readers expect gzip SPZ

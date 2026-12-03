@@ -118,6 +118,7 @@ namespace lfs::vis::gui {
             std::vector<core::NodeId> children;
             core::NodeType type = core::NodeType::GROUP;
             bool temporal_dataset = false;
+            bool temporal_splat = false;
             std::string name;
             bool temporal_observation = false;
             bool temporal_camera_group = false;
@@ -146,6 +147,7 @@ namespace lfs::vis::gui {
             core::NodeId id = core::NULL_NODE;
             core::NodeType type = core::NodeType::GROUP;
             bool temporal_dataset = false;
+            bool temporal_splat = false;
             int depth = 0;
             bool visible = true;
             bool has_children = false;

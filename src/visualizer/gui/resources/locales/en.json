@@ -122,6 +122,7 @@
   "vr.enter_blocked": "Could not enter VR. It needs a Gaussian scene in edit mode, with no training, modal tool or export running.",
   "project.temporal_capture_external": "Temporal capture datasets must remain external.",
   "scene.remove_temporal_camera_group": "Remove the camera group to remove its temporal observations.",
+  "scene.temporal_operation_unavailable": "This operation is unavailable for temporal splats.",
   "vr.enter_failed": "Could not enter VR. {}",
   "vr.stopped": "VR stopped. {}",
   "preferences.gamepad_controls": "Device and controls",

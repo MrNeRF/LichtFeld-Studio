@@ -2136,6 +2136,11 @@ namespace lfs::vis {
             // Keep the completion handoff metadata-only. Rendering consumes the
             // dirty bit on the next frame; no viewport teardown/re-setup occurs here.
             sync_viewer_mip_filter_with_training();
+            if (gui_manager_ && getTrainer() && getTrainer()->isTemporalTraining()) {
+                auto& sequencer = gui_manager_->sequencerUI();
+                sequencer.controller().pause();
+                gui_manager_->panelLayout().setShowSequencer(false);
+            }
 
             ui::PointCloudModeChanged{
                 .enabled = false,
@@ -2715,7 +2720,7 @@ namespace lfs::vis {
         return gui_animation_frame_interval_;
     }
 
-    void VisualizerImpl::waitForNextEvent(const bool is_training, const bool continuous_animation) {
+    void VisualizerImpl::waitForNextEvent(const bool /*is_training*/, const bool continuous_animation) {
         if (!window_manager_)
             return;
         if (vr_active_ && vr_->running()) {

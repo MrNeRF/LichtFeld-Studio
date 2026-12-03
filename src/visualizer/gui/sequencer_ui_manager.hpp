@@ -4,6 +4,7 @@
 
 #pragma once
 #include "core/scene.hpp"
+#include "core/uuid.hpp"
 #include <unordered_map>
 
 #include "gui/film_strip_renderer.hpp"
@@ -203,6 +204,11 @@ namespace lfs::vis {
             std::chrono::steady_clock::time_point last_panel_frame_time_ = std::chrono::steady_clock::now();
             std::optional<std::chrono::steady_clock::time_point> last_playback_tick_time_;
             std::optional<std::uint64_t> temporal_camera_generation_;
+            std::optional<std::uint64_t> temporal_scene_generation_;
+            std::optional<std::pair<double, double>> temporal_playback_range_;
+            std::optional<core::Uuid> temporal_target_;
+            std::unordered_map<core::Uuid, double> temporal_positions_;
+            bool has_visible_temporal_splats_ = false;
             std::vector<double> temporal_frame_seconds_;
             core::NodeId temporal_fallback_camera_group_ = core::NULL_NODE;
             std::unordered_map<core::NodeId, std::unordered_map<double, int>> temporal_group_frame_cameras_;

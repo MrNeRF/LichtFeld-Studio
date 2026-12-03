@@ -13,10 +13,18 @@
 #include <vector>
 
 namespace lfs::io::project {
-    // v1 rows use seconds and canonical splat-local coordinates. The order is
-    // center, log(duration in seconds), static flag, anchor, then angular and
-    // linear components of the base twist and each of the three residuals.
-    using core::TemporalSplatRow;
+    using lfs::core::TemporalSplatRow;
+
+    inline constexpr size_t temporal_splat_header_bytes = 40;
+
+    struct TemporalSplatPayloadHeader {
+        size_t canonical_bytes;
+        size_t row_count;
+        core::TemporalSplatTimeRange time_range;
+    };
+
+    [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadHeader>
+    parse_temporal_splat_header(std::span<const std::byte> header, size_t payload_bytes);
 
     struct TemporalSplatPlayback {
         double first_seconds = 0.0;

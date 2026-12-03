@@ -122,6 +122,7 @@
   "vr.enter_blocked": "Kan VR niet openen. Er is een Gaussiaanse scène in bewerkmodus nodig, zonder lopende training, modaal gereedschap of export.",
   "project.temporal_capture_external": "Tijdgebonden opnamedatasets moeten extern blijven.",
   "scene.remove_temporal_camera_group": "Verwijder de cameragroep om de bijbehorende waarnemingen in de tijd te verwijderen.",
+  "scene.temporal_operation_unavailable": "Deze bewerking is niet beschikbaar voor temporele splats.",
   "vr.enter_failed": "Kan VR niet openen. {}",
   "vr.stopped": "VR is gestopt. {}",
   "preferences.gamepad_controls": "Apparaat en bediening",

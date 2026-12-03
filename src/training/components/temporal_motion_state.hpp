@@ -74,10 +74,16 @@ namespace lfs::training {
         TemporalRasterTensors* batch_pose = nullptr;
     };
 
+    struct TemporalRasterRange {
+        std::size_t count;
+        double seconds;
+    };
+
     inline TemporalRasterTensors deform_temporal_tensors(
         const lfs::core::Tensor& means, const lfs::core::Tensor& rotations,
         const lfs::core::Tensor& logits, const GsplatTemporalSample& sample, cudaStream_t stream,
-        const lfs::core::SplatTensorAllocator& allocate = {}) {
+        const lfs::core::SplatTensorAllocator& allocate = {},
+        std::span<const TemporalRasterRange> ranges = {}) {
         using namespace lfs::core;
         const auto count = means.size(0);
         const auto valid_buffer = [count](const Tensor& buffer) {
@@ -90,6 +96,15 @@ namespace lfs::training {
             (sample.gradient.is_valid() && !valid_buffer(sample.gradient)))
             throw std::invalid_argument("Invalid temporal rasterizer sample");
 
+        size_t covered = 0;
+        for (const auto& range : ranges) {
+            if (range.count > count - covered || !std::isfinite(range.seconds))
+                throw std::invalid_argument("Invalid temporal rasterizer range");
+            covered += range.count;
+        }
+        if (!ranges.empty() && covered != count)
+            throw std::invalid_argument("Temporal rasterizer ranges do not cover all rows");
+
         const auto output = [&](const Tensor& source, const std::string_view name) {
             return allocate ? allocate(source.shape(), count, DataType::Float32, name)
                             : Tensor::empty(source.shape(), Device::CUDA);
@@ -101,11 +116,26 @@ namespace lfs::training {
             tensor->sync_to_stream(stream);
         for (auto* tensor : {&result.means, &result.rotations, &result.logits})
             tensor->set_stream(stream);
-        deform_temporal_rows({means.ptr<float>(), rotations.ptr<float>(), logits.ptr<float>()},
-                             reinterpret_cast<const TemporalMotion*>(sample.motion.ptr<std::int32_t>()),
-                             count, sample.seconds,
-                             {result.means.ptr<float>(), result.rotations.ptr<float>(), result.logits.ptr<float>()},
-                             stream);
+        const auto* motion = reinterpret_cast<const TemporalMotion*>(sample.motion.ptr<std::int32_t>());
+        const auto deform = [&](const size_t first, const size_t size, const double seconds) {
+            deform_temporal_rows({means.ptr<float>() + first * 3, rotations.ptr<float>() + first * 4,
+                                  logits.ptr<float>() + first},
+                                 motion + first, size, seconds,
+                                 {result.means.ptr<float>() + first * 3, result.rotations.ptr<float>() + first * 4,
+                                  result.logits.ptr<float>() + first},
+                                 stream);
+        };
+        if (ranges.empty()) {
+            if (count > 0)
+                deform(0, count, sample.seconds);
+        } else {
+            size_t first = 0;
+            for (const auto& range : ranges) {
+                if (range.count > 0)
+                    deform(first, range.count, range.seconds);
+                first += range.count;
+            }
+        }
         return result;
     }
 

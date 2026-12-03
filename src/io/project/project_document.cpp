@@ -6318,7 +6318,7 @@ namespace lfs::io::project {
                 const auto materialize_started =
                     std::chrono::steady_clock::now();
                 auto materialized =
-                    payload.hydrate(splat_allocator);
+                    payload.hydrate(splat_allocator, true);
                 splat_materialize_ms += milliseconds(
                     materialize_started,
                     std::chrono::steady_clock::now());
@@ -6365,7 +6365,7 @@ namespace lfs::io::project {
                     std::chrono::steady_clock::now();
                 auto hydrated = SplatChapterPayload::hydrate_lfsp_stream(
                     bounded->stream(), bounded->size(), splat_allocator,
-                    payload_progress);
+                    payload_progress, true);
                 splat_materialize_ms += milliseconds(
                     materialize_started,
                     std::chrono::steady_clock::now());
