@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "Paneeltabbladen omlaag scrollen"
   },
   "runtime": {
+    "import_scene_busy": "Wacht tot de huidige scènebewerking klaar is en probeer het importeren opnieuw.",
+    "import_project_reset_failed": "Het project kon niet worden teruggezet voor het importeren van de dataset.",
     "apriltag_scan": "AprilTag-scan",
     "apriltag_worker_required": "Voer de AprilTag-scan uit in een editorscript op de achtergrond of via de MCP-taak",
     "apriltag_scanning": "AprilTags zoeken",

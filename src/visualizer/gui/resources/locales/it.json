@@ -3242,6 +3242,8 @@
     "scroll_panel_tabs_down": "Scorri le schede dei pannelli verso il basso"
   },
   "runtime": {
+    "import_scene_busy": "Attendi che l’operazione sulla scena termini, poi riprova a importare.",
+    "import_project_reset_failed": "Impossibile reimpostare il progetto per importare il dataset.",
     "apriltag_scan": "Scansione AprilTag",
     "apriltag_worker_required": "La scansione AprilTag deve essere eseguita in uno script dell’editor in background o tramite il processo MCP",
     "apriltag_scanning": "Ricerca degli AprilTags",

@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "Faire défiler les onglets vers le bas"
   },
   "runtime": {
+    "import_scene_busy": "Attendez la fin de l’opération sur la scène, puis réessayez l’importation.",
+    "import_project_reset_failed": "Impossible de réinitialiser le projet pour importer le jeu de données.",
     "apriltag_scan": "Recherche AprilTag",
     "apriltag_worker_required": "La recherche AprilTag doit être exécutée dans un script de l’éditeur en arrière-plan ou via la tâche MCP",
     "apriltag_scanning": "Recherche des AprilTags",

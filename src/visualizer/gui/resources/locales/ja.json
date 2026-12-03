@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "パネルタブを下にスクロール"
   },
   "runtime": {
+    "import_scene_busy": "シーンの処理が完了してから、もう一度インポートしてください。",
+    "import_project_reset_failed": "データセットのインポートに必要なプロジェクトのリセットに失敗しました。",
     "apriltag_scan": "AprilTagスキャン",
     "apriltag_worker_required": "AprilTagのスキャンはバックグラウンドのエディタスクリプトまたはMCPジョブで実行してください",
     "apriltag_scanning": "AprilTagを検出中",

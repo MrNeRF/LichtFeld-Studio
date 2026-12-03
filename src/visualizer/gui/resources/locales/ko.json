@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "패널 탭 아래로 스크롤"
   },
   "runtime": {
+    "import_scene_busy": "현재 장면 작업이 끝난 후 가져오기를 다시 시도하세요.",
+    "import_project_reset_failed": "데이터 세트를 가져오기 위해 프로젝트를 초기화하지 못했습니다.",
     "apriltag_scan": "AprilTag 스캔",
     "apriltag_worker_required": "AprilTag 스캔은 백그라운드 편집기 스크립트 또는 MCP 작업으로 실행해야 합니다",
     "apriltag_scanning": "AprilTag 검색 중",

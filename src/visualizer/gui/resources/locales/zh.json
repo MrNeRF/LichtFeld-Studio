@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "向下滚动面板标签"
   },
   "runtime": {
+    "import_scene_busy": "请等待当前场景操作完成，然后重新导入。",
+    "import_project_reset_failed": "无法重置项目以导入数据集。",
     "apriltag_scan": "AprilTag 扫描",
     "apriltag_worker_required": "AprilTag 扫描必须在后台编辑器脚本中或通过 MCP 运行时任务执行",
     "apriltag_scanning": "正在扫描 AprilTag",

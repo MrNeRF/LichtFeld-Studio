@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "Przewiń karty paneli w dół"
   },
   "runtime": {
+    "import_scene_busy": "Poczekaj na zakończenie operacji na scenie i ponów import.",
+    "import_project_reset_failed": "Nie udało się zresetować projektu na potrzeby importu zbioru danych.",
     "apriltag_scan": "Skanowanie AprilTag",
     "apriltag_worker_required": "Skanowanie AprilTag musi działać w skrypcie edytora w tle lub jako zadanie MCP",
     "apriltag_scanning": "Wyszukiwanie AprilTags",

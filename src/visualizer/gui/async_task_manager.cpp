@@ -3741,13 +3741,13 @@ namespace lfs::vis::gui {
         const auto result = [&]() -> std::expected<void, std::string> {
             if (import_state_.replace_on_commit) {
                 if (sceneReplacementRequired())
-                    return std::unexpected("Cannot replace the dataset while another scene operation is active.");
+                    return std::unexpected(LOC("runtime.import_scene_busy"));
                 if (const auto* trainer = viewer_->getTrainerManager();
                     trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
-                    return std::unexpected("Cannot replace the dataset while training is active or stopping.");
+                    return std::unexpected(LOC("file_drop.blocked_during_training"));
                 }
                 if (!viewer_->resetUntitledSessionForReplaceLoad(/*cancel_pending_import=*/false))
-                    return std::unexpected("Failed to reset the project for dataset replacement.");
+                    return std::unexpected(LOC("runtime.import_project_reset_failed"));
                 if (auto* manager = viewer_->getParameterManager())
                     manager->setSessionDefaults(params);
             }

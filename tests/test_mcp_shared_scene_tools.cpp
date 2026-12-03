@@ -164,6 +164,22 @@ TEST(McpSharedSceneToolsTest, LoadDatasetHonorsExplicitOutputPathAndCanonicalStr
     EXPECT_EQ(result["strategy"].get<std::string>(), std::string(lfs::core::param::kStrategyIGSPlus));
 }
 
+TEST(McpSharedSceneToolsTest, QueuedDatasetLoadReturnsJobInsteadOfPreviousSceneCount) {
+    ScopedSharedSceneToolRegistration cleanup;
+    FakeSharedSceneBackend stub;
+    auto backend = stub.backend();
+    backend.load_dataset = [](const auto&, const auto&) {
+        return lfs::mcp::SharedSceneToolBackend::DatasetLoad::Queued;
+    };
+    lfs::mcp::register_shared_scene_tools(backend);
+    const auto result = lfs::mcp::ToolRegistry::instance().call_tool(
+        "scene.load_dataset", json{{"path", "frame_timestamps.json"}});
+    EXPECT_EQ(result.at("success"), true);
+    EXPECT_EQ(result.at("pending"), true);
+    EXPECT_EQ(result.at("job_id"), "import.dataset");
+    EXPECT_FALSE(result.contains("num_gaussians"));
+}
+
 TEST(McpSharedSceneToolsTest, LoadDatasetTreatsEmptyOutputPathAsDefault) {
     ScopedSharedSceneToolRegistration cleanup;
     FakeSharedSceneBackend backend;
