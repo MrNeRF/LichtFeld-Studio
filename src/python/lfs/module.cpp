@@ -3922,7 +3922,7 @@ NB_MODULE(lichtfeld, m) {
         "Open a dataset or file in the application");
 
     m.def("sample_training_preview_pose", []() {
-        auto* trainer = g_current_trainer;
+        auto* trainer = g_active_hook_snapshot.has_value() ? g_current_trainer : nullptr;
         const auto frame = trainer ? trainer->currentTemporalSample() : std::nullopt;
         if (!frame)
             throw std::runtime_error("A temporal training hook is required to sample the preview pose");
