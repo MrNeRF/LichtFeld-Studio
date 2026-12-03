@@ -520,18 +520,27 @@ namespace lfs::vis::gui {
 
         const auto& state = *source_transport_;
         auto* play = document_->GetElementById("ply-source-play");
-        play->SetAttribute("data-tooltip", state.playing ? "tooltip.seq_pause" : "tooltip.seq_play");
-        document_->GetElementById("ply-source-play-icon")->SetAttribute("src", state.playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+        auto* icon = document_->GetElementById("ply-source-play-icon");
         auto* reverse = document_->GetElementById("ply-source-reverse");
-        reverse->SetClass("active", state.reverse);
-        reverse->SetAttribute("aria-pressed", state.reverse ? "true" : "false");
         auto* repeat = document_->GetElementById("ply-source-repeat");
+        auto* range = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById("ply-source-frame"));
+        if (!play || !icon || !reverse || !repeat || !range)
+            return;
+        const auto set_attribute = [](Rml::Element& element, const char* name, const char* value) {
+            if (element.GetAttribute<Rml::String>(name, "") != value)
+                element.SetAttribute(name, value);
+        };
+        set_attribute(*play, "data-tooltip", state.playing ? "tooltip.seq_pause" : "tooltip.seq_play");
+        set_attribute(*icon, "src", state.playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+        reverse->SetClass("active", state.reverse);
+        set_attribute(*reverse, "aria-pressed", state.reverse ? "true" : "false");
         repeat->SetClass("active", state.loop != LoopMode::ONCE);
         repeat->SetClass("ping-pong", state.loop == LoopMode::PING_PONG);
-        repeat->SetAttribute("aria-pressed", state.loop != LoopMode::ONCE ? "true" : "false");
-        repeat->SetAttribute("data-tooltip", state.loop == LoopMode::ONCE ? "sequencer.source_once" : state.loop == LoopMode::LOOP ? "sequencer.source_loop"
-                                                                                                                                   : "sequencer.source_pingpong");
-        auto* range = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById("ply-source-frame"));
+        set_attribute(*repeat, "aria-pressed", state.loop != LoopMode::ONCE ? "true" : "false");
+        const auto* loop_tooltip = state.loop == LoopMode::ONCE   ? "sequencer.source_once"
+                                   : state.loop == LoopMode::LOOP ? "sequencer.source_loop"
+                                                                  : "sequencer.source_pingpong";
+        set_attribute(*repeat, "data-tooltip", loop_tooltip);
         syncing_source_transport_ = true;
         const auto max_frame = std::format("{}", state.frame_count > 1 ? state.frame_count - 1 : 1);
         if (range->GetAttribute<Rml::String>("max", "") != max_frame)
@@ -542,7 +551,7 @@ namespace lfs::vis::gui {
             range->SetValue(std::format("{}", state.requested_frame));
         auto update_field = [&](const char* id, const std::string& value) {
             auto* field = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById(id));
-            if (!field->IsPseudoClassSet("focus") && field->GetValue() != value)
+            if (field && !field->IsPseudoClassSet("focus") && field->GetValue() != value)
                 field->SetValue(value);
         };
         update_field("ply-source-frame-number", std::format("{}", state.requested_frame + 1));
@@ -550,7 +559,7 @@ namespace lfs::vis::gui {
         syncing_source_transport_ = false;
         auto* total = document_->GetElementById("ply-source-frame-total");
         const auto count = std::format("/ {}", state.frame_count);
-        if (total->GetInnerRML() != count)
+        if (total && total->GetInnerRML() != count)
             total->SetInnerRML(count);
     }
 

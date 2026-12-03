@@ -302,7 +302,7 @@ namespace lfs::vis {
 
     bool PlySequencePlayer::hasWork() const {
         if (std::any_of(sources_.begin(), sources_.end(), [](const auto& source) {
-                return source.second.stream->hasWork();
+                return !source.second.detached && source.second.stream->hasWork();
             }))
             return true;
         std::lock_guard lock(mutex_);
@@ -492,14 +492,14 @@ namespace lfs::vis {
         return center_frame - frame_index <= behind;
     }
 
-    void PlySequencePlayer::requestFrame(const size_t frame_index, const bool priority, const bool exporting) {
+    void PlySequencePlayer::requestFrame(const size_t frame_index, const bool priority, const bool exporting, const bool retry_failed) {
         std::lock_guard lock(mutex_);
         if (frame_index >= frame_states_.size())
             return;
 
         auto& state = frame_states_[frame_index];
         if (state == PlyStreamFrameState::Resident || state == PlyStreamFrameState::Loading ||
-            (exporting && state == PlyStreamFrameState::Failed))
+            ((exporting || !retry_failed) && state == PlyStreamFrameState::Failed))
             return;
 
         if (state == PlyStreamFrameState::Queued) {
@@ -546,12 +546,12 @@ namespace lfs::vis {
         target_loop_.store(loop, std::memory_order_release);
         target_playing_.store(playing, std::memory_order_release);
         pruneRequests(frame_index, count, loop);
-        requestFrame(frame_index, true, exporting);
+        requestFrame(frame_index, true, exporting, false);
 
         const size_t limit = residentFrameLimit();
         if (count <= limit) {
             for (size_t frame = 0; frame < count; ++frame)
-                requestFrame(frame, frame == frame_index, exporting);
+                requestFrame(frame, frame == frame_index, exporting, false);
             return;
         }
 
@@ -563,14 +563,14 @@ namespace lfs::vis {
             const size_t next = loop ? (target + offset) % count : target + offset;
             if (next >= count)
                 break;
-            requestFrame(oriented(next), false, exporting);
+            requestFrame(oriented(next), false, exporting, false);
         }
 
         for (size_t offset = 1; offset <= behind && offset < count; ++offset) {
             if (loop) {
-                requestFrame(oriented((target + count - offset) % count), false, exporting);
+                requestFrame(oriented((target + count - offset) % count), false, exporting, false);
             } else if (offset <= target) {
-                requestFrame(oriented(target - offset), false, exporting);
+                requestFrame(oriented(target - offset), false, exporting, false);
             } else {
                 break;
             }
@@ -938,7 +938,8 @@ namespace lfs::vis {
     }
 
     void PlySequencePlayer::updateBudgetShares() {
-        const auto share = total_resident_budget_ / (sources_.size() + 1);
+        const auto active = std::ranges::count_if(sources_, [](const auto& entry) { return !entry.second.detached; });
+        const auto share = total_resident_budget_ / (static_cast<size_t>(active) + 1);
         resident_byte_budget_.store(share, std::memory_order_relaxed);
         for (auto& [uuid, source] : sources_)
             source.stream->resident_byte_budget_.store(share, std::memory_order_relaxed);
@@ -1000,14 +1001,34 @@ namespace lfs::vis {
         return it == sources_.end() ? 0 : it->second.stream->target_frame_.load(std::memory_order_acquire);
     }
 
+    void PlySequencePlayer::retryFailedFrame(const core::Uuid& uuid, const size_t frame) {
+        const auto it = sources_.find(uuid);
+        auto& stream = it == sources_.end() ? *this : *it->second.stream;
+        if (stream.isFailed(frame))
+            stream.requestFrame(frame, true, false);
+    }
+
     void PlySequencePlayer::tickSources(SceneManager& scene, RenderingManager* rendering, const bool hydration_pending,
                                         const std::function<SourceRequest(const PlySequenceClip&)>& request) {
-        const auto removed = std::erase_if(sources_, [&](const auto& entry) {
-            return scene.getScene().getNodeIdByUuid(entry.first) == core::NULL_NODE;
-        });
-        if (removed)
+        bool budget_changed = false;
+        for (auto& [uuid, source] : sources_) {
+            const bool missing = scene.getScene().getNodeIdByUuid(uuid) == core::NULL_NODE;
+            if (source.detached != missing) {
+                source.detached = missing;
+                budget_changed = true;
+                if (missing) {
+                    source.stream->stopStream();
+                    source.deferred_allocator.reset();
+                } else {
+                    source.deferred_allocator.emplace(scene.makeExternalSplatAllocator());
+                }
+            }
+        }
+        if (budget_changed)
             updateBudgetShares();
         for (auto& [uuid, source] : sources_) {
+            if (source.detached)
+                continue;
             if (source.deferred_allocator) {
                 if (hydration_pending)
                     continue;

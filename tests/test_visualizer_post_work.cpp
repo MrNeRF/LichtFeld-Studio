@@ -2474,6 +2474,7 @@ namespace lfs::vis {
         viewer.getSceneManager()->selectNode("Second");
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_FLOAT_EQ(sequencer.controller().playhead(), 0.4f);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
         sequencer.controller().seek(0.0f);
         sequencer.tickPlaybackBeforeSceneRender();
         viewer.getSceneManager()->selectNode("First");
@@ -2725,12 +2726,28 @@ namespace lfs::vis {
         EXPECT_FALSE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
         ASSERT_TRUE(manager.loadPlySequenceFromDirectory(first, 18.0f, true));
         const auto first_uuid = gui.sequencer().plySequence()->node_uuid;
+        EXPECT_FALSE(manager.loadPlySequenceFrames(second, {second / "frame:01.ply"}, 12.0f, true));
+        EXPECT_EQ(gui.sequencer().plySequence()->node_uuid, first_uuid);
         ASSERT_TRUE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
         const auto clips = manager.numberedPlyClips();
         ASSERT_EQ(clips.size(), 2u);
         EXPECT_EQ(clips[0]->node_uuid, first_uuid);
         const auto second_uuid = clips[1]->node_uuid;
         ASSERT_NE(first_uuid, second_uuid);
+        auto video_error = std::make_shared<std::string>();
+        core::events::state::VideoExportFailed::when([video_error](const auto& event) {
+            *video_error = event.error;
+        });
+        const auto rejected_video = temporary_.path / "unsupported-numbered-sources.mp4";
+        core::events::cmd::SequencerExportVideo{
+            .width = 1280,
+            .height = 720,
+            .framerate = 24,
+            .crf = 18,
+            .path = core::path_to_utf8(rejected_video)}
+            .emit();
+        EXPECT_EQ(*video_error, LOC("sequencer.video_hide_added_ply_sequences"));
+        EXPECT_FALSE(std::filesystem::exists(rejected_video));
         ASSERT_TRUE(manager.applyPlySourceTransport(first_uuid, {.frame = 1u}));
         ASSERT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 2u, .fps = 24.0f}));
         ASSERT_TRUE(waitUntil([&] {
@@ -2777,8 +2794,21 @@ namespace lfs::vis {
         ASSERT_TRUE(waitUntil([&] {
             manager.tickPlaybackBeforeSceneRender();
             const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
-            return status["sources"][0]["displayed_frame"] == 2;
+            return status["sources"][0]["displayed_frame"] == 2 && status["resident"] == 3;
         }));
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto second_id = scene.getNodeIdByUuid(second_uuid);
+        const auto* primary_frame = scene.getNodeByUuid(restored[0]->frames.front().node_uuid);
+        ASSERT_NE(primary_frame, nullptr);
+        const auto primary_frame_name = primary_frame->name;
+        ASSERT_TRUE(viewer.getSceneManager()->removeNodesByIdsWithResult({second_id}, false));
+        (void)scene.swapNodeModel(primary_frame_name, lfs::test::licht::make_splat(2));
+        manager.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(manager.numberedPlyClips().size(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        manager.tickPlaybackBeforeSceneRender();
+        ASSERT_EQ(manager.numberedPlyClips().size(), 2u);
+        EXPECT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 0u}));
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
@@ -2931,6 +2961,8 @@ namespace lfs::vis {
         EXPECT_TRUE(status().value("requested_frame_failed", false));
         EXPECT_FALSE(status()["on_target"].get<bool>());
         EXPECT_EQ(status()["displayed_frame"], 1);
+        sequencer.applyPlySequenceFrame();
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Failed);
         sequencer.requestPlySequenceFrame(0, true);
         EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Queued);
         EXPECT_TRUE(status().value("requested_frame_failed", false));

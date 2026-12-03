@@ -1570,10 +1570,10 @@ namespace lfs::vis::project {
                     std::optional<std::filesystem::path> directory;
                     if (const auto ref = clip.find("directory_reference_uuid"); ref != clip.end() && ref->is_string()) {
                         if (const auto uuid = lfs::core::Uuid::from_string(ref->get<std::string>()); uuid && !uuid->is_nil())
-                            directory = lfs::io::project::resolve_path_reference(*references, project_root, *uuid, hint);
-                    } else if (!hint.empty()) {
-                        directory = hint;
+                            directory = lfs::io::project::resolve_path_reference(*references, project_root, *uuid);
                     }
+                    if (!directory && !hint.empty())
+                        directory = hint.is_relative() && !project_root.empty() ? project_root / hint : hint;
                     directories.push_back(std::move(directory));
                 }
             }

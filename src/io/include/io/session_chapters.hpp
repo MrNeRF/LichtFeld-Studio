@@ -20,6 +20,10 @@
 #include <vector>
 
 namespace lfs::io::project {
+    [[nodiscard]] inline bool isPortablePlySequenceLocator(const std::string_view locator) {
+        return !locator.empty() && locator != "." && locator != ".." &&
+               locator.find_first_of("/\\:") == std::string_view::npos;
+    }
 
     // User-global GUI fields that must never persist in project GUIL chapters.
     // Shared by sanitize/validate (session_chapters) and runtime capture checks

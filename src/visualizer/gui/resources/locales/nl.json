@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "Dubbele framenummers",
     "import_missing_frames": "Ontbrekende framenummers",
     "add_ply_sequence": "PLY-reeks toevoegen…",
+    "ply_sequence_nonportable_frame": "Geef het PLY-frame een naam zonder dubbele punten of backslashes: {}",
+    "video_hide_added_ply_sequences": "Verberg de toegevoegde PLY-reeksen voordat je de video exporteert.",
     "load_ply_sequence": "PLY-reeks laden…"
   },
   "file_association": {

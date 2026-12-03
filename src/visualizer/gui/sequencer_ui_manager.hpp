@@ -234,6 +234,7 @@ namespace lfs::vis {
             };
             std::unordered_map<core::Uuid, SourcePreview> source_previews_;
             std::optional<float> last_timeline_playhead_;
+            bool temporal_selection_holds_frame_ = false;
             std::optional<std::chrono::steady_clock::time_point> object_tick_;
             uint64_t source_transport_revision_ = 0;
             void tickObjectPlayback();

@@ -1447,8 +1447,7 @@ namespace lfs::io::project {
                                 continue;
                             const auto frame_uuid = lfs::core::Uuid::from_string(id->get<std::string>());
                             const auto locator = frame.value("locator", std::string{});
-                            if (!frame_uuid || frame_uuid->is_nil() || locator.empty() ||
-                                locator == "." || locator == ".." || locator.find_first_of("/\\:") != std::string::npos)
+                            if (!frame_uuid || frame_uuid->is_nil() || !isPortablePlySequenceLocator(locator))
                                 continue;
                             if (!sequence_frame_owners.emplace(*frame_uuid, *uuid).second)
                                 return fail<void>(lfs::ErrorCode::DataLoss, "A PLY frame belongs to more than one sequence entry.",

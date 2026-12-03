@@ -2957,6 +2957,8 @@
     "import_duplicate_frames": "Numeri di fotogramma duplicati",
     "import_missing_frames": "Numeri di fotogramma mancanti",
     "add_ply_sequence": "Aggiungi sequenza PLY…",
+    "ply_sequence_nonportable_frame": "Rinomina il fotogramma PLY senza due punti o barre rovesciate: {}",
+    "video_hide_added_ply_sequences": "Nascondi le sequenze PLY aggiunte prima di esportare il video.",
     "load_ply_sequence": "Carica sequenza PLY…"
   },
   "file_association": {

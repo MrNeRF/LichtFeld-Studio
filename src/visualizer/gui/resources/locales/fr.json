@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "Numéros d’image en double",
     "import_missing_frames": "Numéros d’image manquants",
     "add_ply_sequence": "Ajouter une séquence PLY…",
+    "ply_sequence_nonportable_frame": "Renommez l’image PLY sans deux-points ni barres obliques inverses : {}",
+    "video_hide_added_ply_sequences": "Masquez les séquences PLY ajoutées avant d’exporter la vidéo.",
     "load_ply_sequence": "Charger une séquence PLY…"
   },
   "file_association": {

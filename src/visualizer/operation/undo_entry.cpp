@@ -1935,7 +1935,8 @@ namespace lfs::vis::op {
 
         [[nodiscard]] SceneTopologyProof captureTopologyProof(
             const lfs::core::Scene& scene,
-            const SceneGraphStateSnapshot* scope = nullptr) {
+            const SceneGraphStateSnapshot* scope = nullptr,
+            const bool ignore_stream_residency = false) {
             SceneTopologyProof proof;
             proof.scoped = scope && scope->scoped_topology;
             proof.training_model_uuid =
@@ -1983,15 +1984,17 @@ namespace lfs::vis::op {
                     .secondary_extent = 0,
                     .children = {},
                 };
-                if (const auto* parent =
-                        scene.getNodeById(
-                            node->parent_id)) {
-                    item.parent_uuid =
-                        parent->uuid;
-                }
+                const auto* parent = scene.getNodeById(node->parent_id);
+                if (parent)
+                    item.parent_uuid = parent->uuid;
 
                 switch (node->type) {
                 case lfs::core::NodeType::SPLAT:
+                    // Frame residency can change between a graph operation and its undo.
+                    // A geometry edit still changes the proof via payload_diverged.
+                    if ((proof.scoped || ignore_stream_residency) && parent && parent->type == lfs::core::NodeType::PLY_SEQUENCE &&
+                        !node->payload_diverged)
+                        break;
                     item.primary_extent =
                         node->model
                             ? static_cast<std::size_t>(
@@ -2088,7 +2091,7 @@ namespace lfs::vis::op {
             const TopologyProofDepth depth = TopologyProofDepth::Payload,
             const std::unordered_map<lfs::core::Uuid, PendingHydratedPayload>* hydrated_nodes = nullptr) {
             SceneTopologyProof current =
-                captureTopologyProof(scene);
+                captureTopologyProof(scene, nullptr, recorded.scoped);
             if (hydrated_nodes) {
                 for (auto& actual : current.nodes) {
                     const auto pending = hydrated_nodes->find(actual.uuid);

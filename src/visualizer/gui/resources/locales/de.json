@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "Doppelte Framenummern",
     "import_missing_frames": "Fehlende Framenummern",
     "add_ply_sequence": "PLY-Sequenz hinzufügen…",
+    "ply_sequence_nonportable_frame": "Benenne das PLY-Einzelbild ohne Doppelpunkte oder Rückwärtsschrägstriche: {}",
+    "video_hide_added_ply_sequences": "Blende die hinzugefügten PLY-Sequenzen vor dem Videoexport aus.",
     "load_ply_sequence": "PLY-Sequenz laden…"
   },
   "file_association": {

@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "중복 프레임 번호",
     "import_missing_frames": "누락된 프레임 번호",
     "add_ply_sequence": "PLY 시퀀스 추가…",
+    "ply_sequence_nonportable_frame": "PLY 프레임 이름에서 콜론과 역슬래시를 제거하세요: {}",
+    "video_hide_added_ply_sequences": "비디오를 내보내기 전에 추가한 PLY 시퀀스를 숨기세요.",
     "load_ply_sequence": "PLY 시퀀스 불러오기…"
   },
   "file_association": {

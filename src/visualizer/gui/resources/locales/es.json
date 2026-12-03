@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "Números de fotograma duplicados",
     "import_missing_frames": "Números de fotograma ausentes",
     "add_ply_sequence": "Añadir secuencia PLY…",
+    "ply_sequence_nonportable_frame": "Cambia el nombre del fotograma PLY para quitar los dos puntos o las barras invertidas: {}",
+    "video_hide_added_ply_sequences": "Oculta las secuencias PLY añadidas antes de exportar el vídeo.",
     "load_ply_sequence": "Cargar secuencia PLY…"
   },
   "file_association": {

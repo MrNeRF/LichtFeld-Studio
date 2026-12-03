@@ -2944,6 +2944,8 @@
     "import_duplicate_frames": "重複するフレーム番号",
     "import_missing_frames": "欠けているフレーム番号",
     "add_ply_sequence": "PLY シーケンスを追加…",
+    "ply_sequence_nonportable_frame": "PLY フレームの名前からコロンとバックスラッシュを削除してください: {}",
+    "video_hide_added_ply_sequences": "動画を書き出す前に、追加した PLY シーケンスを非表示にしてください。",
     "load_ply_sequence": "PLYシーケンスを読み込む…"
   },
   "file_association": {

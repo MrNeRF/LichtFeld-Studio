@@ -22,6 +22,7 @@
 #include "gui/translation_gizmo.hpp"
 #include "gui/utils/native_file_dialog.hpp"
 #include "io/loader.hpp"
+#include "io/session_chapters.hpp"
 #include "io/video/video_export_options.hpp"
 #include "ipc/view_context.hpp"
 #include "operation/undo_history.hpp"
@@ -761,6 +762,7 @@ namespace lfs::vis::gui {
             temporal_positions_.clear();
             source_previews_.clear();
             last_timeline_playhead_.reset();
+            temporal_selection_holds_frame_ = false;
             object_tick_.reset();
             ++source_transport_revision_;
             has_visible_temporal_splats_ = false;
@@ -1085,6 +1087,9 @@ namespace lfs::vis::gui {
                           : sequencer::DEFAULT_CLIP_DURATION_SECONDS;
         };
         const float prior_duration = duration(temporal_playback_range_);
+        if (changed_target)
+            temporal_selection_holds_frame_ = switching_selection && !controller_.isPlaying() &&
+                                              controller_.state() != PlaybackState::SCRUBBING;
         temporal_target_ = target;
         temporal_frame_seconds_ = std::move(seconds);
         temporal_playback_range_ = range;
@@ -1114,7 +1119,8 @@ namespace lfs::vis::gui {
                 const double time = std::clamp(temporal_playback_range_->first + controller_.playhead(),
                                                temporal_playback_range_->first, temporal_playback_range_->second);
                 const auto target_preview = source_previews_.find(*temporal_target_);
-                if (target_preview == source_previews_.end() || !target_preview->second.owns_playhead)
+                if (!temporal_selection_holds_frame_ &&
+                    (target_preview == source_previews_.end() || !target_preview->second.owns_playhead))
                     temporal_positions_[*temporal_target_] = time;
                 const auto& scene = viewer_->getSceneManager()->getScene();
                 for (const auto& [uuid, preview] : source_previews_) {
@@ -1169,10 +1175,14 @@ namespace lfs::vis::gui {
 
     bool SequencerUIManager::scrubToTime(const float time, const bool update_camera) {
         controller_.seek(time);
+        temporal_selection_holds_frame_ = false;
         if (temporal_target_)
             yieldSourceToTimeline(*temporal_target_);
-        if (const auto* sequence = controller_.plySequence())
+        if (const auto* sequence = controller_.plySequence()) {
             yieldSourceToTimeline(sequence->node_uuid);
+            if (const auto frame = requestedPlySequenceFrame())
+                ply_player_.retryFailedFrame(sequence->node_uuid, *frame);
+        }
         last_timeline_playhead_ = controller_.playhead();
         applyTemporalCaptureFrame();
         return update_camera && applyCurrentTimelineCamera();
@@ -1246,8 +1256,10 @@ namespace lfs::vis::gui {
         const float playhead = controller_.playhead();
         const bool timeline_moved = controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING ||
                                     (last_timeline_playhead_ && *last_timeline_playhead_ != playhead);
-        if (timeline_moved && temporal_target_)
+        if (timeline_moved && temporal_target_) {
+            temporal_selection_holds_frame_ = false;
             yieldSourceToTimeline(*temporal_target_);
+        }
         if (const auto* sequence = controller_.plySequence(); timeline_moved && sequence)
             yieldSourceToTimeline(sequence->node_uuid);
         last_timeline_playhead_ = playhead;
@@ -1416,6 +1428,8 @@ namespace lfs::vis::gui {
                 clock.setPlaybackReverse(reverse);
             }
         }
+        if (numbered && command.frame)
+            ply_player_.retryFailedFrame(uuid, *command.frame);
         if (before->playing != clock.isPlaying())
             ++source_transport_revision_;
         if (primary)
@@ -1455,6 +1469,12 @@ namespace lfs::vis::gui {
         auto clips = ply_player_.appendedClips();
         if (const auto* primary = controller_.plySequence())
             clips.insert(clips.begin(), primary);
+        if (const auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr) {
+            const auto& scene = manager->getScene();
+            std::erase_if(clips, [&](const auto* clip) {
+                return !resolvePlySequenceNode(scene, clip->node_uuid, clip->node_name);
+            });
+        }
         return clips;
     }
 
@@ -1501,7 +1521,9 @@ namespace lfs::vis::gui {
     std::string SequencerUIManager::plyPlayerStatusJson() const {
         const auto* const sequence = controller_.plySequence();
         auto sources = nlohmann::json::array();
-        for (const auto* clip : ply_player_.appendedClips()) {
+        for (const auto* clip : numberedPlyClips()) {
+            if (clip == sequence)
+                continue;
             const auto view = plySourceTransport(clip->node_uuid);
             const auto displayed = ply_player_.appendedDisplayedFrame(clip->node_uuid);
             sources.push_back({{"uuid", clip->node_uuid.to_string()},
@@ -2837,6 +2859,12 @@ namespace lfs::vis::gui {
         if (paths.empty()) {
             LOG_WARN("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory));
             return fail(lfs::ErrorCode::InvalidArgument, std::format("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory)));
+        }
+
+        for (const auto& path : paths) {
+            const auto locator = core::path_to_utf8(path.filename());
+            if (!io::project::isPortablePlySequenceLocator(locator))
+                return fail(lfs::ErrorCode::InvalidArgument, LOCF("sequencer.ply_sequence_nonportable_frame", locator));
         }
 
         const float sequence_fps = std::clamp(

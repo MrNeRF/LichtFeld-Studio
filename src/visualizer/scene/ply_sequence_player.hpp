@@ -48,6 +48,7 @@ namespace lfs::vis {
         [[nodiscard]] const PlySequenceClip* appendedClip(const core::Uuid& uuid) const;
         [[nodiscard]] std::optional<size_t> appendedDisplayedFrame(const core::Uuid& uuid) const;
         [[nodiscard]] size_t appendedRequestedFrame(const core::Uuid& uuid) const;
+        void retryFailedFrame(const core::Uuid& uuid, size_t frame);
         struct SourceRequest {
             std::optional<size_t> frame;
             bool playing = false;
@@ -110,7 +111,7 @@ namespace lfs::vis {
 
         static constexpr size_t MAX_STREAM_RESIDENT_FRAMES = 64;
 
-        void requestFrame(size_t frame_index, bool priority, bool exporting);
+        void requestFrame(size_t frame_index, bool priority, bool exporting, bool retry_failed = true);
         [[nodiscard]] bool isFailed(size_t frame) const;
         [[nodiscard]] Stats stats(std::optional<size_t> requested) const;
         [[nodiscard]] std::optional<size_t> selectDisplayFrame(size_t requested, size_t frame_count,
@@ -167,6 +168,7 @@ namespace lfs::vis {
             PlySequenceClip clip;
             std::unique_ptr<PlySequencePlayer> stream;
             std::optional<lfs::io::SplatTensorAllocator> deferred_allocator;
+            bool detached = false;
         };
         void startAppendedSource(Source& source, lfs::io::SplatTensorAllocator allocator,
                                  const core::Scene* restored_scene);
