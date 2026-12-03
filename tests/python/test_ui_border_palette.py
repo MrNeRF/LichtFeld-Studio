@@ -147,7 +147,7 @@ class BorderPaletteTest(unittest.TestCase):
                 ".sam-box-handle": "@{white}",
             },
             "sequencer.theme.rcss": {
-                "#ply-sequence-clip.selected": "rgba(240, 245, 255, 255)",
+                "#ply-sequence-clip.selected": "@{text}",
                 ".keyframe.selected": "@{text}",
                 ".easing-indicator.secondary.ease-in": "@{secondary}",
                 ".easing-indicator.secondary.ease-out": "@{secondary}",

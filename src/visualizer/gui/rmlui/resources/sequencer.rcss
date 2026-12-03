@@ -44,7 +44,6 @@ body {
 #floating-title {
     font-size: 12dp;
     font-weight: 600;
-    color: #cdd6f4;
 }
 
 #floating-actions {
@@ -81,7 +80,7 @@ body {
 }
 #playback-controls { flex-shrink: 1; }
 #output-controls { margin-left: auto; }
-.menu-chevron { width: 10dp; height: 10dp; image-color: #cdd6f4; }
+.menu-chevron { width: 10dp; height: 10dp; }
 .menu-button { gap: 3dp; }
 #btn-snap-options, #btn-preview-options { padding: 0 2dp; min-width: 14dp; }
 #sequence-fps-field.hidden { display: none; }
@@ -105,18 +104,6 @@ body {
     position: relative;
 }
 
-.transport-btn:hover {
-    background-color: rgba(255, 255, 255, 30);
-}
-
-.transport-btn:active {
-    background-color: rgba(255, 255, 255, 50);
-}
-
-.transport-btn.active {
-    background-color: rgba(100, 160, 255, 80);
-}
-
 .transport-btn.toggle {
 }
 
@@ -130,18 +117,6 @@ body {
     min-width: 40dp;
 }
 
-.transport-btn.primary {
-    background-color: rgba(100, 160, 255, 40);
-}
-
-.transport-btn.primary:hover {
-    background-color: rgba(100, 160, 255, 70);
-}
-
-.transport-btn.error:hover {
-    background-color: rgba(255, 100, 100, 40);
-}
-
 .transport-btn.disabled {
     opacity: 0.35;
     pointer-events: none;
@@ -150,7 +125,6 @@ body {
 .transport-icon {
     width: 20dp;
     height: 20dp;
-    image-color: #cdd6f4;
 }
 
 .transport-icon.small {
@@ -177,7 +151,6 @@ body {
     width: 1dp;
     height: 20dp;
     flex-shrink: 0;
-    background-color: rgba(160, 160, 180, 60);
 }
 
 #btn-equirect {
@@ -230,13 +203,6 @@ body {
     transition: border-color 0.12s quadratic-out, background-color 0.12s quadratic-out;
 }
 
-.sequence-fps-field:hover,
-.sequence-fps-field.active,
-.sequence-fps-field.is-editing {
-
-    background-color: #313244;
-}
-
 .sequence-fps-field.is-editing {
     cursor: text;
 }
@@ -247,7 +213,6 @@ body {
     min-width: 0;
     text-align: right;
     font-size: 12dp;
-    color: #cdd6f4;
 }
 
 #sequence-fps-display {
@@ -330,18 +295,15 @@ body {
     position: absolute;
     top: 0;
     width: 1dp;
-    background-color: rgba(160, 160, 180, 120);
 }
 
 .ruler-tick.major {
     height: 8dp;
-    background-color: rgba(160, 160, 180, 180);
 }
 
 .ruler-tick.minor {
     height: 4dp;
     top: 4dp;
-    background-color: rgba(160, 160, 180, 80);
 }
 
 .ruler-label {
@@ -349,7 +311,6 @@ body {
     position: absolute;
     top: 0;
     font-size: 12dp;
-    color: rgba(200, 210, 230, 220);
     white-space: nowrap;
     transform: translateX(-50%);
 }
@@ -405,7 +366,7 @@ body {
 #reveal-settings { position: absolute; left: 20dp; top: 102dp; display: flex; align-items: center; gap: 4dp; }
 #reveal-settings.hidden { display: none; }
 #reveal-settings input { width: 42dp; height: 20dp; font-size: 11dp; }
-.reveal-clip { pointer-events: auto; background-color: rgba(150, 90, 190, 180);  }
+.reveal-clip { pointer-events: auto; }
 
 .sequence-clip {
     display: block;
@@ -415,8 +376,6 @@ body {
     min-width: 2dp;
     box-sizing: border-box;
     border-width: 1dp;
-
-    background-color: rgba(70, 120, 190, 95);
 }
 
 .sequence-clip-label {
@@ -428,7 +387,6 @@ body {
     height: 14dp;
     font-size: 11dp;
     line-height: 14dp;
-    color: rgba(230, 238, 255, 230);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -440,7 +398,6 @@ body {
     top: 0;
     bottom: 0;
     width: 1dp;
-    background-color: rgba(230, 238, 255, 95);
 }
 
 #keyframes {
@@ -491,7 +448,6 @@ body {
     left: -7dp;
     width: 14dp;
     height: 14dp;
-    background-color: #ff6688;
 
     pointer-events: none;
     transform-origin: 50% 50%;
@@ -500,7 +456,6 @@ body {
 
 #playhead-handle.hot {
     transform: scale(1.2);
-    background-color: #ff99aa;
 }
 
 #timeline-scrollbar {
@@ -511,7 +466,6 @@ body {
     width: 100%;
     height: 6dp;
 
-    background-color: rgba(160, 160, 180, 40);
     overflow: hidden;
 }
 
@@ -524,12 +478,6 @@ body {
     position: absolute;
     top: 0;
     height: 100%;
-
-    background-color: rgba(200, 210, 230, 120);
-}
-
-#timeline-scrollbar.hot #timeline-scrollbar-thumb {
-    background-color: rgba(230, 238, 255, 200);
 }
 
 #time-display {
@@ -558,12 +506,6 @@ body {
     transition: border-color 0.12s quadratic-out, background-color 0.12s quadratic-out;
 }
 
-#duration-field:hover,
-#duration-field.is-editing {
-
-    background-color: #313244;
-}
-
 #duration-field.is-editing {
     cursor: text;
 }
@@ -571,7 +513,6 @@ body {
 #duration,
 #duration-input {
     font-size: 12dp;
-    color: #cdd6f4;
 }
 
 #duration {
