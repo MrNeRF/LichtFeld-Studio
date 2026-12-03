@@ -113,7 +113,8 @@ namespace {
         const auto start = Clock::now();
         int changes = 0;
         int last_seen = publishedIteration();
-        while (Clock::now() - start < milliseconds(550)) {
+        const auto window = 5 * TrainingProgressPublisher::kInterval + milliseconds(50);
+        while (Clock::now() - start < window) {
             publisher.flushDue(Clock::now());
             (void)store.store().drain_dirty_into_frame();
             const int seen = publishedIteration();

@@ -250,7 +250,8 @@ namespace lfs::training {
         [[nodiscard]] TemporalRasterTensors preview_pose(const core::SplatData& model, double seconds, cudaStream_t stream,
                                                          const core::SplatTensorAllocator& allocate = {}) const {
             return deform_temporal_tensors(model.means_raw(), model.rotation_raw(), model.opacity_raw(),
-                                           {.motion = motion_, .seconds = seconds}, stream, allocate);
+                                           {.motion = motion_, .gradient = {}, .seconds = seconds, .batch_pose = nullptr},
+                                           stream, allocate);
         }
 
         void step(const TemporalAdamStep& options, cudaStream_t stream) {
