@@ -2195,6 +2195,7 @@
     "disabled": "Wyłączony"
   },
   "image_preview": {
+    "resize_thumbnails": "Przeciągnij, aby zmienić rozmiar miniatur, kliknij dwukrotnie, aby przywrócić",
     "sam_title": "Maska · SAM2.1",
     "sam_positive": "Pierwszy plan +",
     "sam_negative": "Tło −",

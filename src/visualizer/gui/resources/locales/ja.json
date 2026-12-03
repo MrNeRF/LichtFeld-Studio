@@ -2195,6 +2195,7 @@
     "disabled": "無効"
   },
   "image_preview": {
+    "resize_thumbnails": "ドラッグでサムネイルのサイズを変更、ダブルクリックでリセット",
     "sam_title": "マスク · SAM2.1",
     "sam_positive": "前景 +",
     "sam_negative": "背景 −",

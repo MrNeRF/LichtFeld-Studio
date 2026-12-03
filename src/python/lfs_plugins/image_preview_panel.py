@@ -15,7 +15,8 @@ from . import rml_widgets as w
 from .types import Panel
 from .panels import panel_class
 from .utils import refresh_scene_sidecars
-from .preview_geometry import THUMB_ROW_DP, visible_thumbnail_range, view_to_source, source_to_view
+from .preview_geometry import (FILMSTRIP_WIDTH_DP, clamp_filmstrip_width, thumbnail_row_dp,
+                               visible_thumbnail_range, view_to_source, source_to_view)
 from .preview_metadata import PreviewMetadata, SourceChangedError
 from .preview_masking import FrameMaskEditor, MaskApply
 from .bert_tokenizer import BertTokenizer
@@ -83,6 +84,8 @@ class ImagePreviewPanel(Panel):
         self._fit_to_window = True
         self._show_info = True
         self._show_filmstrip = True
+        self._filmstrip_width = FILMSTRIP_WIDTH_DP
+        self._filmstrip_resize = None
         self._show_overlay = False
         self._show_help = False
         self._show_semantic_options = False
@@ -175,6 +178,7 @@ class ImagePreviewPanel(Panel):
             "pan_y": float(self._pan_y),
             "rotation_quadrants": int(self._rotation_quadrants),
             "show_filmstrip": bool(self._show_filmstrip),
+            "filmstrip_width": float(self._filmstrip_width),
             "show_info": bool(self._show_info),
             "show_overlay": bool(self._show_overlay),
         }
@@ -187,6 +191,7 @@ class ImagePreviewPanel(Panel):
         self._pan_y = 0.0
         self._rotation_quadrants = 0
         self._show_filmstrip = True
+        self._filmstrip_width = FILMSTRIP_WIDTH_DP
         self._show_info = True
         self._show_overlay = False
         self._pending_view_chrome = payload if isinstance(payload, dict) else None
@@ -216,6 +221,9 @@ class ImagePreviewPanel(Panel):
             self._rotation_quadrants = int(rotation) % 4
         if "show_filmstrip" in payload:
             self._show_filmstrip = bool(payload.get("show_filmstrip"))
+        width = payload.get("filmstrip_width")
+        if isinstance(width, (int, float)) and not isinstance(width, bool):
+            self._filmstrip_width = clamp_filmstrip_width(width)
         if "show_info" in payload:
             self._show_info = bool(payload.get("show_info"))
         if "show_overlay" in payload:
@@ -242,6 +250,9 @@ class ImagePreviewPanel(Panel):
         model.bind_event("remove_semantic_category", lambda _h, _e, args: self._sam_remove_category(args[0]) if args else None)
         model.bind_func("filmstrip_top_spacer_height", lambda: f"{self._filmstrip_top_spacer:.1f}dp")
         model.bind_func("filmstrip_bottom_spacer_height", lambda: f"{self._filmstrip_bottom_spacer:.1f}dp")
+        model.bind_func("filmstrip_width", lambda: f"{self._filmstrip_width:.1f}dp")
+        model.bind_func("thumb_row_height", lambda: f"{self._thumb_row_dp():.1f}dp")
+        model.bind_func("thumb_item_height", lambda: f"{self._thumb_row_dp() - 10.0:.1f}dp")
         self._handle = model.get_handle()
         self._filmstrip_range = None
 
@@ -338,6 +349,13 @@ class ImagePreviewPanel(Panel):
             filmstrip.add_event_listener("mousescroll", self._on_precise_scroll)
             filmstrip.add_event_listener("scroll", self._on_filmstrip_scroll)
             filmstrip.add_event_listener("mousedown", self._on_filmstrip_interaction)
+
+        resize_handle = doc.get_element_by_id("filmstrip-resize")
+        if resize_handle:
+            resize_handle.add_event_listener("mousedown", self._on_filmstrip_resize_start)
+            resize_handle.add_event_listener("dblclick", self._on_filmstrip_resize_reset)
+        doc.add_event_listener("mousemove", self._on_filmstrip_resize_move)
+        doc.add_event_listener("mouseup", self._on_filmstrip_resize_end)
 
         for element_id in ("sidebar", "sam-controls", "metadata-info", "sam-status"):
             scrollable = doc.get_element_by_id(element_id)
@@ -1210,11 +1228,62 @@ class ImagePreviewPanel(Panel):
         self._ensure_selection_visible = False
         self._filmstrip_follow_selection = False
 
+    def _thumb_row_dp(self):
+        return thumbnail_row_dp(self._filmstrip_width)
+
+    def _thumb_px(self, ratio):
+        # Decode wider thumbnails at a larger size so they stay sharp, in two
+        # steps so dragging the filmstrip does not reload them on every pixel.
+        needed = (self._filmstrip_width - 12.0) * ratio
+        return THUMB_MAX_PX if needed <= THUMB_MAX_PX else THUMB_MAX_PX * 2
+
+    def _set_filmstrip_width(self, width):
+        width = clamp_filmstrip_width(width)
+        if abs(width - self._filmstrip_width) < 0.5:
+            return
+        self._filmstrip_width = width
+        if self._handle:
+            for name in ("filmstrip_width", "thumb_row_height", "thumb_item_height"):
+                self._handle.dirty(name)
+        # Keep the current frame in view while the rows change height.
+        self._ensure_selection_visible = True
+        self._layout_pending = True
+        self._mark_dirty()
+
+    def _on_filmstrip_resize_start(self, event):
+        try:
+            start_x = float(event.get_parameter("mouse_x", "0"))
+        except (TypeError, ValueError):
+            return
+        self._filmstrip_resize = (start_x, self._filmstrip_width, max(1.0, lf.ui.get_ui_scale()))
+        event.stop_propagation()
+
+    def _on_filmstrip_resize_move(self, event):
+        if self._filmstrip_resize is None:
+            return
+        try:
+            mouse_x = float(event.get_parameter("mouse_x", "0"))
+        except (TypeError, ValueError):
+            return
+        start_x, start_width, ratio = self._filmstrip_resize
+        self._set_filmstrip_width(start_width + (mouse_x - start_x) / ratio)
+
+    def _on_filmstrip_resize_end(self, _event):
+        self._filmstrip_resize = None
+
+    def _on_filmstrip_resize_reset(self, event):
+        self._filmstrip_resize = None
+        self._set_filmstrip_width(FILMSTRIP_WIDTH_DP)
+        event.stop_propagation()
+
     def _update_filmstrip(self, doc, has_images: bool):
         filmstrip = doc.get_element_by_id("filmstrip")
         if not filmstrip or not self._handle:
             return
         filmstrip.set_attribute("class", "" if self._show_filmstrip else "hidden")
+        resize_handle = doc.get_element_by_id("filmstrip-resize")
+        if resize_handle:
+            resize_handle.set_attribute("class", "" if self._show_filmstrip else "hidden")
         if not self._show_filmstrip:
             self._sam_release_thumbnails()
             self._filmstrip_range = None
@@ -1232,15 +1301,17 @@ class ImagePreviewPanel(Panel):
         self._filmstrip_viewport_height = height
         top = max(0.0, float(filmstrip.scroll_top))
         actual_top = top
-        item_top = self._current_index * THUMB_ROW_DP * ratio
-        item_bottom = item_top + THUMB_ROW_DP * ratio
+        row_dp = self._thumb_row_dp()
+        thumb_px = self._thumb_px(ratio)
+        item_top = self._current_index * row_dp * ratio
+        item_bottom = item_top + row_dp * ratio
         if self._ensure_selection_visible and count:
             if item_top < top:
                 top = item_top
             elif item_bottom > top + height:
                 top = item_bottom - height
-        lo, hi = visible_thumbnail_range(count, top, height, ratio)
-        key = (lo, hi, self._current_index,
+        lo, hi = visible_thumbnail_range(count, top, height, ratio, row_dp)
+        key = (lo, hi, self._current_index, row_dp, thumb_px,
                tuple((self._path_revision_cache.get(str(self._image_paths[i]), "missing"),
                       self._image_info_cache.get(str(self._image_paths[i]))) for i in range(lo, hi)),
                tuple(i < len(self._mask_paths) and self._mask_paths[i] is not None for i in range(lo, hi)),
@@ -1262,8 +1333,8 @@ class ImagePreviewPanel(Panel):
                     self._request_model_update()
             return
         self._filmstrip_range = key
-        self._filmstrip_top_spacer = lo * THUMB_ROW_DP
-        self._filmstrip_bottom_spacer = max(0, count - hi) * THUMB_ROW_DP
+        self._filmstrip_top_spacer = lo * row_dp
+        self._filmstrip_bottom_spacer = max(0, count - hi) * row_dp
         records = []
         mask_sources = set()
         for i in range(lo, hi):
@@ -1275,7 +1346,7 @@ class ImagePreviewPanel(Panel):
             if self._sam_sequence and self._mask_editor.enabled and self._mask_editor.show_proposal and frame.get("revision"):
                 width, height, _ = self._image_info_cache.get(str(path), (0, 0, 0))
                 source = (f"preview://memory=sam:{self._sam_sequence['run']}:{i}:{frame['revision']}"
-                          f"&thumb={THUMB_MAX_PX}&w={width}&h={height}&mode=mask")
+                          f"&thumb={thumb_px}&w={width}&h={height}&mode=mask")
                 mask_sources.add(source)
                 mask_decorator = f"image({source} contain)"
             badge = " ✓" if frame.get("approved") else " !" if frame.get("revision") and not frame.get("reliable") and frame.get("matched_objects") != 0 else " ●" if frame.get("revision") else ""
@@ -1284,7 +1355,7 @@ class ImagePreviewPanel(Panel):
                             "mask_decorator": mask_decorator,
                             "has_mask": i < len(self._mask_paths) and self._mask_paths[i] is not None,
                             "mask_inverted": self._mask_inverted,
-                            "decorator": f"image({self._make_preview_url(path, uid, THUMB_MAX_PX)} contain)"})
+                            "decorator": f"image({self._make_preview_url(path, uid, thumb_px)} contain)"})
         self._handle.update_record_list("thumbs", records)
         self._sam_release_thumbnails(mask_sources)
         self._handle.dirty("filmstrip_top_spacer_height")

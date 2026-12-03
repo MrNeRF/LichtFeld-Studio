@@ -2208,6 +2208,7 @@
     "disabled": "Disabilitato"
   },
   "image_preview": {
+    "resize_thumbnails": "Trascina per ridimensionare le miniature, doppio clic per ripristinare",
     "sam_title": "Maschera · SAM2.1",
     "sam_positive": "Primo piano +",
     "sam_negative": "Sfondo −",

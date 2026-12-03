@@ -651,3 +651,83 @@ def test_fit_percentage_follows_the_final_viewport_after_chrome_reflows(panel_mo
     panel._update_filmstrip = lambda *args: None
     assert panel.on_update(doc)
     assert expected in zoom.text
+
+
+def test_thumbnail_rows_keep_their_size_by_default_and_grow_with_the_filmstrip():
+    from lfs_plugins.preview_geometry import (FILMSTRIP_MAX_WIDTH_DP, FILMSTRIP_WIDTH_DP, THUMB_ROW_DP,
+                                              clamp_filmstrip_width, thumbnail_row_dp)
+    assert thumbnail_row_dp(FILMSTRIP_WIDTH_DP) == THUMB_ROW_DP
+    assert thumbnail_row_dp(FILMSTRIP_WIDTH_DP + 83) == 2 * THUMB_ROW_DP - 10
+    assert clamp_filmstrip_width(10) == FILMSTRIP_WIDTH_DP, "the default width is the minimum"
+    assert clamp_filmstrip_width(10000) == FILMSTRIP_MAX_WIDTH_DP
+    assert thumbnail_row_dp(10) == THUMB_ROW_DP
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+def test_dragging_the_filmstrip_edge_resizes_rows_and_keeps_selection_visible(panel_modules, monkeypatch, scale):
+    module, _ = panel_modules
+    monkeypatch.setattr(module.lf.ui, "get_ui_scale", lambda: scale)
+    panel, film, doc, records = browsing_panel(module)
+    panel._current_index = 5000
+    panel._update_filmstrip(doc, True)
+    panel._update_filmstrip(doc, True)
+    assert film.scroll_top <= 5000 * 64 * scale < film.scroll_top + film.client_height
+
+    panel._on_filmstrip_resize_start(event(film, mouse_x=100))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100 + 83 * scale))
+    panel._on_filmstrip_resize_end(event(film))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=900))  # released: no more resizing
+    assert panel._filmstrip_width == 96 + 83
+    row = panel._thumb_row_dp()
+    assert row == 118
+    panel._update_filmstrip(doc, True)
+    panel._update_filmstrip(doc, True)
+    assert 5000 in [r["index"] for r in records[-1]]
+    assert film.scroll_top <= 5000 * row * scale < film.scroll_top + film.client_height
+    assert panel._filmstrip_bottom_spacer == (10000 - (records[-1][-1]["index"] + 1)) * row
+    panel._metadata.close()
+
+
+def test_filmstrip_width_is_clamped_reset_by_double_click_and_restored_with_the_view(panel_modules):
+    module, _ = panel_modules
+    panel, film, doc, records = browsing_panel(module, count=3)
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=-500))
+    assert panel._filmstrip_width == 96
+    panel._on_filmstrip_resize_move(event(film, mouse_x=5000))
+    assert panel._filmstrip_width == 320
+    panel._on_filmstrip_resize_end(event(film))
+
+    saved = panel.capture_chrome()
+    assert saved["filmstrip_width"] == 320
+    panel._on_filmstrip_resize_reset(event(film))
+    assert panel._filmstrip_width == 96
+    panel.apply_chrome(saved)
+    assert panel._filmstrip_width == 320
+    panel.apply_chrome({})
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+def test_wide_thumbnails_are_decoded_larger(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=2)
+    panel._update_filmstrip(doc, True)
+    assert "thumb=256&" in records[-1][0]["decorator"]
+    panel._set_filmstrip_width(320)
+    panel._update_filmstrip(doc, True)
+    assert "thumb=512&" in records[-1][0]["decorator"]
+    panel._metadata.close()
+
+
+def test_resize_handle_hides_with_the_filmstrip(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, _ = browsing_panel(module, count=2)
+    handle = Element()
+    doc._elements["filmstrip-resize"] = handle
+    panel._update_filmstrip(doc, True)
+    assert handle.attributes["class"] == ""
+    panel._show_filmstrip = False
+    panel._update_filmstrip(doc, True)
+    assert handle.attributes["class"] == "hidden"
+    panel._metadata.close()

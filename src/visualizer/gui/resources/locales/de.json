@@ -2195,6 +2195,7 @@
     "disabled": "Deaktiviert"
   },
   "image_preview": {
+    "resize_thumbnails": "Ziehen, um die Miniaturansichten zu skalieren, Doppelklick zum Zurücksetzen",
     "sam_title": "Maske · SAM2.1",
     "sam_positive": "Vordergrund +",
     "sam_negative": "Hintergrund −",

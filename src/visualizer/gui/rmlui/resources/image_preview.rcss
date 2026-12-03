@@ -86,8 +86,21 @@
     display: none;
 }
 
+#filmstrip-resize {
+    width: 6dp;
+    margin-left: -3dp;
+    margin-right: -3dp;
+    flex-shrink: 0;
+    z-index: 2;
+    cursor: resize-horizontal;
+}
+
+#filmstrip-resize.hidden {
+    display: none;
+}
+
 .filmstrip-virtual-spacer {
-    width: 80dp;
+    width: 100%;
     flex-shrink: 0;
 }
 
