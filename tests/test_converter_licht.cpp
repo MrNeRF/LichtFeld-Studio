@@ -948,7 +948,7 @@ namespace {
         };
         const auto manifest_str = bomb_manifest.dump();
         const uint64_t payload_offset = (64 + manifest_str.size() + 63) & ~uint64_t{63};
-        const animated::Header hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 0, 64, manifest_str.size(), payload_offset, payload_bytes, 0, 0};
+        const animated::Header hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 64, 64, manifest_str.size(), payload_offset, payload_bytes, 64, 0};
         const auto bomb_path = temp_dir / "alias_bomb.trigsbin";
         {
             std::ofstream out(bomb_path, std::ios::binary);
@@ -983,7 +983,7 @@ namespace {
         };
         const auto nan_str = nan_manifest.dump();
         const uint64_t nan_payload_offset = (64 + nan_str.size() + 63) & ~uint64_t{63};
-        const animated::Header nan_hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 0, 64, nan_str.size(), nan_payload_offset, 16, 0, 0};
+        const animated::Header nan_hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 64, 64, nan_str.size(), nan_payload_offset, 16, 64, 0};
         const auto nan_path = temp_dir / "fp16_nan.trigsbin";
         {
             std::ofstream out(nan_path, std::ios::binary);
