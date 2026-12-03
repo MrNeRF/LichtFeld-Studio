@@ -1582,10 +1582,25 @@ namespace lfs::vis::gui {
             return;
         temporal_camera_generation_ = generation;
         std::vector<double> seconds;
+        core::NodeId fallback_camera_group = core::NULL_NODE;
+        std::unordered_map<core::NodeId, std::unordered_map<double, int>> group_frame_cameras;
         for (const auto* node : scene.getNodes()) {
-            if (node->camera && node->camera->capture_seconds())
-                seconds.push_back(*node->camera->capture_seconds());
+            if (node->camera && node->camera->capture_seconds()) {
+                const double t = *node->camera->capture_seconds();
+                seconds.push_back(t);
+                if (scene.isNodeEffectivelyVisible(node->id)) {
+                    const auto* parent = scene.getNodeById(node->parent_id);
+                    if (parent && parent->type == core::NodeType::CAMERA_GROUP &&
+                        scene.isNodeEffectivelyVisible(parent->id)) {
+                        if (fallback_camera_group == core::NULL_NODE)
+                            fallback_camera_group = parent->id;
+                        group_frame_cameras[parent->id].try_emplace(t, node->camera_uid);
+                    }
+                }
+            }
         }
+        temporal_fallback_camera_group_ = fallback_camera_group;
+        temporal_group_frame_cameras_ = std::move(group_frame_cameras);
         std::ranges::sort(seconds);
         const auto duplicates = std::ranges::unique(seconds);
         seconds.erase(duplicates.begin(), duplicates.end());
@@ -1636,33 +1651,17 @@ namespace lfs::vis::gui {
         if (group && group->camera)
             group = scene.getNodeById(group->parent_id);
 
-        const auto contains_temporal_cameras = [&](const core::SceneNode& node) {
-            return node.type == core::NodeType::CAMERA_GROUP && scene.isNodeEffectivelyVisible(node.id) &&
-                   std::ranges::any_of(node.children, [&](const auto id) {
-                       const auto* child = scene.getNodeById(id);
-                       return child && child->camera && child->camera->capture_seconds();
-                   });
-        };
-        if (!group || !contains_temporal_cameras(*group)) {
-            const auto nodes = scene.getNodes();
-            const auto first = std::ranges::find_if(nodes, [&](const auto* node) {
-                return contains_temporal_cameras(*node);
-            });
-            if (first == nodes.end())
-                return;
-            group = *first;
-        }
-
-        for (const auto id : group->children) {
-            const auto* node = scene.getNodeById(id);
-            if (node && node->camera && node->camera->capture_seconds() == *frame &&
-                scene.isNodeEffectivelyVisible(id)) {
-                if (node->camera_uid != last_temporal_camera_) {
-                    last_temporal_camera_ = node->camera_uid;
-                    lfs::core::events::cmd::OpenCameraPreview{.cam_id = node->camera_uid}.emit();
-                }
-                break;
-            }
+        const core::NodeId group_id =
+            (group && temporal_group_frame_cameras_.contains(group->id))
+                ? group->id
+                : temporal_fallback_camera_group_;
+        const auto group_it = temporal_group_frame_cameras_.find(group_id);
+        if (group_it == temporal_group_frame_cameras_.end())
+            return;
+        const auto cam_it = group_it->second.find(*frame);
+        if (cam_it != group_it->second.end() && cam_it->second != last_temporal_camera_) {
+            last_temporal_camera_ = cam_it->second;
+            lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_it->second}.emit();
         }
     }
 

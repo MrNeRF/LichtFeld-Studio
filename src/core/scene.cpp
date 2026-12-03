@@ -496,6 +496,8 @@ namespace lfs::core {
     void Scene::removeNodeById(const NodeId id, const bool keep_children) {
         if (id != NULL_NODE && hasExternalPreview(id))
             return;
+        if (cameraRemovalError(id))
+            return;
         if (!getNodeById(id)) {
             return;
         }
