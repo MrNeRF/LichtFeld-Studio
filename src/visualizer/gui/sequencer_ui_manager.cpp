@@ -14,6 +14,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "gui/gui_focus_state.hpp"
 #include "gui/panel_input_utils.hpp"
+#include "gui/panel_registry.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/rotation_gizmo.hpp"
 #include "gui/sequencer_export_settings.hpp"
@@ -46,6 +47,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -811,7 +813,12 @@ namespace lfs::vis::gui {
         // File → New Project (and any dataset swap) emits SceneCleared. Drop the camera path
         // and film-strip thumbs by wiping the timeline; the keyframes belong to the old scene.
         state::SceneCleared::when([this](const auto&) {
-            if (controller_.timeline().realKeyframeCount() == 0 &&
+            const bool temporal_preview = !temporal_frame_seconds_.empty();
+            temporal_frame_seconds_.clear();
+            temporal_camera_generation_.reset();
+            last_temporal_camera_ = -1;
+            controller_.setTemporalCaptureActive(false);
+            if (!temporal_preview && controller_.timeline().realKeyframeCount() == 0 &&
                 !controller_.timeline().hasAnimationClip() &&
                 !controller_.timeline().revealClip() &&
                 !controller_.hasPlySequence())
@@ -825,6 +832,7 @@ namespace lfs::vis::gui {
         });
 
         ui::NodeSelected::when([this](const auto& e) {
+            applyTemporalCaptureFrame();
             if (e.type != "KEYFRAME") {
                 viewport_edit_mode_ = SequencerViewportEditMode::None;
                 keyframe_gizmo_active_ = false;
@@ -934,7 +942,7 @@ namespace lfs::vis::gui {
         return (panel_ && panel_->needsLocalizationFrame()) ||
                keyframe_gizmo_active_ ||
                viewport_keyframe_edit_snapshot_.has_value() ||
-               (ui_state_.show_pip_preview &&
+               (wantsKeyframePreview() &&
                 (pip_needs_update_ || !pip_last_key_ || currentPipPreviewKey() != *pip_last_key_)) ||
                (overlay_ && (overlay_->wantsInput() ||
                              overlay_->isContextMenuOpen() ||
@@ -1564,8 +1572,102 @@ namespace lfs::vis::gui {
         return true;
     }
 
+    void SequencerUIManager::synchronizeTemporalCapturePreview() {
+        auto* const manager = viewer_->getSceneManager();
+        if (!manager)
+            return;
+        auto& scene = manager->getScene();
+        const auto generation = scene.cameraListGeneration();
+        if (temporal_camera_generation_ == generation)
+            return;
+        temporal_camera_generation_ = generation;
+        std::vector<double> seconds;
+        core::NodeId fallback_camera_group = core::NULL_NODE;
+        std::unordered_map<core::NodeId, std::unordered_map<double, int>> group_frame_cameras;
+        for (const auto* node : scene.getNodes()) {
+            if (node->camera && node->camera->capture_seconds()) {
+                const double t = *node->camera->capture_seconds();
+                seconds.push_back(t);
+                if (scene.isNodeEffectivelyVisible(node->id)) {
+                    const auto* parent = scene.getNodeById(node->parent_id);
+                    if (parent && parent->type == core::NodeType::CAMERA_GROUP &&
+                        scene.isNodeEffectivelyVisible(parent->id)) {
+                        if (fallback_camera_group == core::NULL_NODE)
+                            fallback_camera_group = parent->id;
+                        group_frame_cameras[parent->id].try_emplace(t, node->camera_uid);
+                    }
+                }
+            }
+        }
+        temporal_fallback_camera_group_ = fallback_camera_group;
+        temporal_group_frame_cameras_ = std::move(group_frame_cameras);
+        std::ranges::sort(seconds);
+        const auto duplicates = std::ranges::unique(seconds);
+        seconds.erase(duplicates.begin(), duplicates.end());
+        if (seconds.size() < 2)
+            seconds.clear();
+        if (seconds == temporal_frame_seconds_)
+            return;
+
+        last_temporal_camera_ = -1;
+        const bool was_active = !temporal_frame_seconds_.empty();
+        const float prior_duration = was_active
+                                         ? static_cast<float>(temporal_frame_seconds_.back() - temporal_frame_seconds_.front())
+                                         : sequencer::DEFAULT_CLIP_DURATION_SECONDS;
+        temporal_frame_seconds_ = std::move(seconds);
+        const bool active = !temporal_frame_seconds_.empty();
+        controller_.setTemporalCaptureActive(active);
+        if (!active) {
+            scene.setTemporalCameraFrame(std::nullopt);
+            return;
+        }
+
+        const auto& timeline = controller_.timeline();
+        if (timeline.empty() && !timeline.hasAnimationClip() && !timeline.revealClip() &&
+            !controller_.hasPlySequence() && controller_.clipDuration() == prior_duration) {
+            controller_.setClipDuration(static_cast<float>(temporal_frame_seconds_.back() - temporal_frame_seconds_.front()));
+        }
+        applyTemporalCaptureFrame();
+    }
+
+    void SequencerUIManager::applyTemporalCaptureFrame() {
+        auto* const manager = viewer_->getSceneManager();
+        if (!manager || temporal_frame_seconds_.empty())
+            return;
+        auto& scene = manager->getScene();
+        const double target = temporal_frame_seconds_.front() + controller_.playhead();
+        auto frame = std::ranges::lower_bound(temporal_frame_seconds_, target);
+        if (frame != temporal_frame_seconds_.begin() &&
+            (frame == temporal_frame_seconds_.end() || target - *std::prev(frame) <= *frame - target))
+            --frame;
+        if (frame == temporal_frame_seconds_.end())
+            return;
+        scene.setTemporalCameraFrame(*frame);
+        if (!PanelRegistry::instance().is_panel_enabled("lfs.image_preview")) {
+            last_temporal_camera_ = -1;
+            return;
+        }
+        const auto* group = scene.getNode(manager->getSelectedNodeName());
+        if (group && group->camera)
+            group = scene.getNodeById(group->parent_id);
+
+        const core::NodeId group_id =
+            (group && temporal_group_frame_cameras_.contains(group->id))
+                ? group->id
+                : temporal_fallback_camera_group_;
+        const auto group_it = temporal_group_frame_cameras_.find(group_id);
+        if (group_it == temporal_group_frame_cameras_.end())
+            return;
+        const auto cam_it = group_it->second.find(*frame);
+        if (cam_it != group_it->second.end() && cam_it->second != last_temporal_camera_) {
+            last_temporal_camera_ = cam_it->second;
+            lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_it->second}.emit();
+        }
+    }
+
     bool SequencerUIManager::scrubToTime(const float time, const bool update_camera) {
         controller_.seek(time);
+        applyTemporalCaptureFrame();
         return update_camera && applyCurrentTimelineCamera();
     }
 
@@ -1573,9 +1675,11 @@ namespace lfs::vis::gui {
         controller_.update(playbackDelta(delta_time));
         applyPlaybackCameraFollow();
         applyPlySequenceFrame();
+        applyTemporalCaptureFrame();
     }
 
     void SequencerUIManager::tickPlaybackBeforeSceneRender() {
+        synchronizeTemporalCapturePreview();
         const auto update_reveal = [this] {
             auto* const rm = viewer_->getRenderingManager();
             auto* const sm = viewer_->getSceneManager();
@@ -1597,6 +1701,7 @@ namespace lfs::vis::gui {
             last_playback_tick_time_ = std::nullopt;
             drainPlySequenceStream();
             applyPlySequenceFrame();
+            applyTemporalCaptureFrame();
             update_reveal();
             return;
         }
@@ -3226,8 +3331,15 @@ namespace lfs::vis::gui {
         pip_initialized_ = true;
     }
 
+    bool SequencerUIManager::wantsKeyframePreview() const {
+        const auto& timeline = controller_.timeline();
+        return ui_state_.show_pip_preview &&
+               (temporal_frame_seconds_.empty() || timeline.realKeyframeCount() > 0 ||
+                timeline.hasAnimationClip());
+    }
+
     void SequencerUIManager::renderKeyframePreview(const UIContext& ctx) {
-        if (!ui_state_.show_pip_preview)
+        if (!wantsKeyframePreview())
             return;
 
         auto* const rm = ctx.viewer->getRenderingManager();
@@ -3290,7 +3402,7 @@ namespace lfs::vis::gui {
         if (!overlay_)
             return;
 
-        if (!ui_state_.show_pip_preview) {
+        if (!wantsKeyframePreview()) {
             overlay_->hidePreviewWindow();
             return;
         }

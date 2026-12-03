@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "OpenXR ランタイムとの接続が失われました。再接続するには LichtFeld Studio を再起動してください。",
   "vr.status_unavailable": "VR を使用できません: {}",
   "vr.enter_blocked": "VR に入れませんでした。編集モードの Gaussian シーンが必要で、トレーニング、モーダルツール、エクスポートが実行中でないことが条件です。",
+  "scene.remove_temporal_camera_group": "時系列の観測データを削除するには、カメラグループを削除してください。",
   "vr.enter_failed": "VR に入れませんでした。{}",
   "vr.stopped": "VR を終了しました。{}",
   "preferences.gamepad_controls": "デバイスと操作",
@@ -1780,6 +1781,9 @@
     "load_without_saving": "保存せずに読み込む"
   },
   "new_project": {
+    "browse_sequence": "シーケンス…",
+    "temporal_dataset": "時系列データセット",
+    "temporal_summary": "{frames} 時点 · {seconds} 秒",
     "title": "新規プロジェクト",
     "name": "プロジェクト名",
     "source": "ソース",

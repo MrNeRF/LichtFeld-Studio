@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Se perdió tu entorno de ejecución OpenXR. Reinicia LichtFeld Studio para volver a conectar.",
   "vr.status_unavailable": "RV no disponible: {}",
   "vr.enter_blocked": "No se pudo entrar en RV. Necesita una escena gaussiana en modo de edición, sin entrenamiento, herramienta modal ni exportación en curso.",
+  "scene.remove_temporal_camera_group": "Elimina el grupo de cámaras para quitar sus observaciones temporales.",
   "vr.enter_failed": "No se pudo entrar en RV. {}",
   "vr.stopped": "La RV se detuvo. {}",
   "preferences.gamepad_controls": "Dispositivo y controles",
@@ -1780,6 +1781,9 @@
     "load_without_saving": "Cargar sin guardar"
   },
   "new_project": {
+    "browse_sequence": "Secuencia…",
+    "temporal_dataset": "Conjunto de datos temporal",
+    "temporal_summary": "{frames} instantes · {seconds} s",
     "title": "Nuevo proyecto",
     "name": "Nombre del proyecto",
     "source": "Origen",

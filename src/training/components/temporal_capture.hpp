@@ -5,8 +5,10 @@
 #pragma once
 
 #include "core/error.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include <optional>
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +21,15 @@
 #include <vector>
 
 namespace lfs::training {
+    [[nodiscard]] inline std::optional<std::filesystem::path>
+    temporal_capture_manifest_in_directory(const std::filesystem::path& directory) {
+        auto manifest = directory / "sequence.json";
+        std::error_code error;
+        if (!core::native_fs::is_regular_file(manifest, error))
+            return std::nullopt;
+        return manifest;
+    }
+
     struct TemporalCaptureFrame {
         std::int64_t frame;
         double seconds;

@@ -45,6 +45,7 @@
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/panel_registry.hpp"
@@ -3506,7 +3507,8 @@ namespace lfs::vis {
             } else if (lfs::core::native_fs::is_directory(filepath)) {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::io::Loader::isDatasetPath(filepath) ||
+                    lfs::training::temporal_capture_manifest_in_directory(filepath)) {
                     if (!dataset_path) {
                         dataset_path = filepath;
                     }

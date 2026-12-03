@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Je OpenXR-runtime is verloren gegaan. Start LichtFeld Studio opnieuw om opnieuw te verbinden.",
   "vr.status_unavailable": "VR niet beschikbaar: {}",
   "vr.enter_blocked": "Kan VR niet openen. Er is een Gaussiaanse scène in bewerkmodus nodig, zonder lopende training, modaal gereedschap of export.",
+  "scene.remove_temporal_camera_group": "Verwijder de cameragroep om de bijbehorende waarnemingen in de tijd te verwijderen.",
   "vr.enter_failed": "Kan VR niet openen. {}",
   "vr.stopped": "VR is gestopt. {}",
   "preferences.gamepad_controls": "Apparaat en bediening",
@@ -1780,6 +1781,9 @@
     "load_without_saving": "Laden zonder opslaan"
   },
   "new_project": {
+    "browse_sequence": "Sequentie…",
+    "temporal_dataset": "Temporele dataset",
+    "temporal_summary": "{frames} tijdstippen · {seconds} s",
     "title": "Nieuw project",
     "name": "Projectnaam",
     "source": "Bron",

@@ -8453,6 +8453,32 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
 
     // Catches the viewer sizing its shared training storage before --add-splat is appended: training
     // failed to start once the added splats outgrew the headroom of the initial model.
+    TEST_F(VisualizerImplResetTest, TemporalDatasetPreviewRejectsTrainingWithoutChangingScene) {
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        const auto manifest = temporary_.path / "sequence.json";
+        write_minimal_transforms_dataset(temporary_.path / "first");
+        write_minimal_transforms_dataset(temporary_.path / "second");
+        std::ofstream(manifest) << R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":1,"dataset":"second"}]})";
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        core::events::cmd::LoadFile{
+            .path = manifest,
+            .is_dataset = true,
+            .discard_changes = true,
+            .temporal_capture = true}
+            .emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        auto* const manager = viewer.getSceneManager();
+        auto& scene = manager->getScene();
+        ASSERT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_EQ(viewer.getTrainer(), nullptr);
+        manager->prepareTrainingFromScene();
+        EXPECT_EQ(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainerManager()->startTraining());
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
+    }
+
     TEST_F(VisualizerImplResetTest, TrainingStartFitsAddedSplatsInSharedStorage) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";

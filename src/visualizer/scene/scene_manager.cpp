@@ -1696,6 +1696,9 @@ namespace lfs::vis {
             return {};
         }
 
+        if (scene_.cameraRemovalError(id))
+            return std::unexpected(std::string(LOC("scene.remove_temporal_camera_group")));
+
         if (const auto* locked = firstLockedNode(scene_, id)) {
             return std::unexpected(
                 std::format("Cannot delete '{}': node is locked", locked->name));
@@ -3242,7 +3245,7 @@ namespace lfs::vis {
                 return std::unexpected(apply_result.error());
             }
 
-            if (scene_.hasTrainingData()) {
+            if (scene_.hasTrainingData(false)) {
                 auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
                 trainer->setParams(dataset_params);
 
@@ -3256,7 +3259,8 @@ namespace lfs::vis {
             const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
             const size_t num_points = visiblePointCloudPointCount(scene_);
 
-            finalizeDatasetSceneLoad(path, path, state::SceneLoaded::Type::Dataset, num_gaussians);
+            finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
+                                     path, state::SceneLoaded::Type::Dataset, num_gaussians);
 
             if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
                 ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
@@ -3467,7 +3471,7 @@ namespace lfs::vis {
     }
 
     void SceneManager::prepareTrainingFromScene() {
-        if (!scene_.hasTrainingData()) {
+        if (!scene_.hasTrainingData(false)) {
             LOG_ERROR("Cannot prepare training: scene has no cameras");
             return;
         }
@@ -3536,7 +3540,9 @@ namespace lfs::vis {
             return 0;
         }
 
-        const auto cameras = scene_.getAllCameras();
+        auto cameras = scene_.getAllCameras();
+        // Synchronized captures carry explicit mask paths in the manifest.
+        std::erase_if(cameras, [](const auto& camera) { return camera && camera->capture_seconds().has_value(); });
         if (cameras.empty()) {
             return 0;
         }
@@ -3966,6 +3972,7 @@ namespace lfs::vis {
         const bool use_combined_model =
             content_type_ == ContentType::SplatFiles ||
             (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+        const auto temporal_camera_frame = scene_.temporalCameraFrame();
         const auto* current_model = options.metadata_only
                                         ? nullptr
                                         : (!use_combined_model
@@ -4311,6 +4318,7 @@ namespace lfs::vis {
             cached_render_selection_generation_ == selection_generation &&
             cached_render_gaussian_selection_generation_ == gaussian_selection_generation &&
             cached_render_scene_generation_local_ == local_scene_generation &&
+            cached_render_temporal_camera_frame_ == temporal_camera_frame &&
             cached_render_model_ == current_model &&
             cached_render_content_type_ == content_type_ &&
             cached_render_metadata_only_ == options.metadata_only &&
@@ -4505,6 +4513,7 @@ namespace lfs::vis {
         cached_render_selection_generation_ = selection_generation;
         cached_render_gaussian_selection_generation_ = gaussian_selection_generation;
         cached_render_scene_generation_local_ = local_scene_generation;
+        cached_render_temporal_camera_frame_ = temporal_camera_frame;
         cached_render_model_ = current_model;
         cached_render_content_type_ = content_type_;
         cached_render_metadata_only_ = options.metadata_only;

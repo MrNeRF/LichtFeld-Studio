@@ -173,6 +173,7 @@ namespace lfs::vis {
 
         [[nodiscard]] float clipDuration() const { return timeline_.clipDuration(); }
         void setClipDuration(float duration);
+        void setTemporalCaptureActive(bool active) { temporal_capture_active_ = active; }
         void editClipDuration(float duration);
         using ClipDurationCommitCallback = std::function<void(float, float)>;
         void setClipDurationCommitCallback(ClipDurationCommitCallback callback) {
@@ -208,6 +209,7 @@ namespace lfs::vis {
         LoopMode loop_mode_ = LoopMode::ONCE;
 
         float playhead_ = 0.0f;
+        bool temporal_capture_active_ = false;
         float playback_speed_ = 1.0f;
         bool reverse_direction_ = false;
 

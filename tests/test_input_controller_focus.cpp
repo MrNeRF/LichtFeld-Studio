@@ -6,6 +6,7 @@
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/path_utils.hpp"
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "core/user_paths.hpp"
@@ -168,6 +169,37 @@ namespace lfs::vis {
                 1.0f);
         }
     } // namespace
+
+    TEST_F(InputControllerFocusTest, DroppedTemporalFolderOpensDatasetImport) {
+        lfs::test::licht::TemporaryDirectory directory;
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        std::optional<std::filesystem::path> opened;
+        std::optional<std::filesystem::path> config;
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::cmd::ShowNewProjectDialog>([&](const auto& event) { opened = event.source_path; });
+        handlers.subscribe<core::events::cmd::LoadConfigFile>([&](const auto& event) { config = event.path; });
+
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_FALSE(opened);
+
+        const auto invalid_source = directory.path / "folder-marker";
+        ASSERT_TRUE(std::filesystem::create_directories(invalid_source / "sequence.json"));
+        controller.handleFileDrop({core::path_to_utf8(invalid_source)});
+        EXPECT_FALSE(opened);
+
+        std::ofstream(directory.path / "sequence.json") << "{}";
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_EQ(opened, directory.path);
+        EXPECT_FALSE(config);
+
+        opened.reset();
+        const auto config_path = directory.path / "training-config.json";
+        std::ofstream(config_path) << "{}";
+        controller.handleFileDrop({core::path_to_utf8(config_path)});
+        EXPECT_EQ(opened, config_path);
+        EXPECT_FALSE(config);
+    }
 
     TEST_F(InputControllerFocusTest, WalkRejectionDoesNotEscapeNativeDispatch) {
         SceneManager manager;

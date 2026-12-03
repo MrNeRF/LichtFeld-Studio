@@ -120,6 +120,7 @@
   "vr.status_runtime_lost": "Die Verbindung zu Ihrer OpenXR-Laufzeitumgebung ist verloren. Starten Sie LichtFeld Studio neu, um sie wiederherzustellen.",
   "vr.status_unavailable": "VR nicht verfügbar: {}",
   "vr.enter_blocked": "VR konnte nicht gestartet werden. Dafür ist eine Gaussian-Szene im Bearbeitungsmodus nötig, ohne laufendes Training, modales Werkzeug oder Export.",
+  "scene.remove_temporal_camera_group": "Entfernen Sie die Kameragruppe, um ihre zeitlichen Beobachtungen zu entfernen.",
   "vr.enter_failed": "VR konnte nicht gestartet werden. {}",
   "vr.stopped": "VR wurde beendet. {}",
   "preferences.gamepad_controls": "Gerät und Steuerung",
@@ -1780,6 +1781,9 @@
     "load_without_saving": "Laden ohne Speichern"
   },
   "new_project": {
+    "browse_sequence": "Sequenz…",
+    "temporal_dataset": "Zeitlicher Datensatz",
+    "temporal_summary": "{frames} Zeitpunkte · {seconds} s",
     "title": "Neues Projekt",
     "name": "Projektname",
     "source": "Quelle",

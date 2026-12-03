@@ -1367,7 +1367,7 @@ namespace lfs::vis {
             return reject_start(std::move(error), lfs::ErrorCode::InvalidArgument);
         }
 
-        if (scene_ && !scene_->hasTrainingData()) {
+        if (scene_ && !scene_->hasTrainingData(trainer_->getParams().temporal_training)) {
             return reject_start("Scene has no cameras", lfs::ErrorCode::FailedPrecondition);
         }
 

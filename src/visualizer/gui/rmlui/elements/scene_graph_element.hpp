@@ -117,7 +117,10 @@ namespace lfs::vis::gui {
             core::NodeId parent_id = core::NULL_NODE;
             std::vector<core::NodeId> children;
             core::NodeType type = core::NodeType::GROUP;
+            bool temporal_dataset = false;
             std::string name;
+            bool temporal_observation = false;
+            bool temporal_camera_group = false;
             bool visible = true;
             bool camera_frustum_container = false;
             bool has_children = false;
@@ -142,6 +145,7 @@ namespace lfs::vis::gui {
         struct FlatRow {
             core::NodeId id = core::NULL_NODE;
             core::NodeType type = core::NodeType::GROUP;
+            bool temporal_dataset = false;
             int depth = 0;
             bool visible = true;
             bool has_children = false;
