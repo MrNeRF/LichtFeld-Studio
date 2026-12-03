@@ -1243,6 +1243,8 @@ class ImagePreviewPanel(Panel):
         key = (lo, hi, self._current_index,
                tuple((self._path_revision_cache.get(str(self._image_paths[i]), "missing"),
                       self._image_info_cache.get(str(self._image_paths[i]))) for i in range(lo, hi)),
+               tuple(i < len(self._mask_paths) and self._mask_paths[i] is not None for i in range(lo, hi)),
+               self._mask_inverted,
                self._refresh_revision, self._sam_sequence_revision if self._sam_sequence else None,
                self._mask_editor.enabled, self._mask_editor.show_proposal)
         if key == self._filmstrip_range:
@@ -1280,6 +1282,8 @@ class ImagePreviewPanel(Panel):
             records.append({"index": i, "label": f"{i + 1:,}" + badge, "name": name,
                             "selected": i == self._current_index,
                             "mask_decorator": mask_decorator,
+                            "has_mask": i < len(self._mask_paths) and self._mask_paths[i] is not None,
+                            "mask_inverted": self._mask_inverted,
                             "decorator": f"image({self._make_preview_url(path, uid, THUMB_MAX_PX)} contain)"})
         self._handle.update_record_list("thumbs", records)
         self._sam_release_thumbnails(mask_sources)

@@ -131,6 +131,33 @@ def test_remount_populates_the_new_filmstrip_model_without_navigation(panel_modu
     panel._metadata.close()
 
 
+def test_thumbnails_mark_frames_that_have_a_mask(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=3)
+    panel._mask_paths = [module.Path("mask_0.png"), None, module.Path("mask_2.png")]
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [True, False, True]
+    assert not any(row["mask_inverted"] for row in records[-1])
+
+    panel._mask_paths[1] = module.Path("mask_1.png")  # e.g. a mask applied from the editor
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [True, True, True]
+
+    panel._mask_inverted = True
+    panel._update_filmstrip(doc, True)
+    assert all(row["mask_inverted"] for row in records[-1])
+    panel._metadata.close()
+
+
+def test_thumbnails_without_mask_paths_show_no_mask(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=2)
+    panel._mask_paths = []
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [False, False]
+    panel._metadata.close()
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.5, 2.0])
 def test_navigation_retries_clamped_scroll_after_layout(panel_modules, monkeypatch, scale):
     module, _ = panel_modules
