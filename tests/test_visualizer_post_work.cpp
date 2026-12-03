@@ -2469,6 +2469,15 @@ namespace lfs::vis {
         const auto initial = sequencer.plySourceTransport(first);
         ASSERT_TRUE(initial);
         ASSERT_GT(initial->frame_count, 1u);
+        sequencer.controller().seek(0.4f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("Second");
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FLOAT_EQ(sequencer.controller().playhead(), 0.4f);
+        sequencer.controller().seek(0.0f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("First");
+        sequencer.tickPlaybackBeforeSceneRender();
         const auto initial_revision = sequencer.sourceTransportRevision();
 
         const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
@@ -2666,7 +2675,8 @@ namespace lfs::vis {
                 (void)transport.scrubToTime(0.0f, false);
                 EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 0u);
 
-                gui->sequencer().seek(1.0f / clip->fps);
+                const float timeline_fps = clip->fps;
+                gui->sequencer().seek(1.0f / timeline_fps);
                 const auto edited = transport.applyPlySourceTransport(uuid, {.fps = 6.0f});
                 ASSERT_TRUE(edited && edited->numbered_sequence);
                 EXPECT_EQ(edited->requested_frame, 1u);
@@ -2676,6 +2686,8 @@ namespace lfs::vis {
                 const auto retimed = transport.applyPlySourceTransport(uuid, {.fps = 12.0f});
                 ASSERT_TRUE(retimed && retimed->playing);
                 EXPECT_EQ(retimed->requested_frame, 1u);
+                EXPECT_FLOAT_EQ(clip->fps, timeline_fps);
+                EXPECT_FLOAT_EQ(gui->sequencer().playhead(), 1.0f / timeline_fps);
                 ASSERT_TRUE(waitUntil([&] {
                     transport.drainPlySequenceStream();
                     transport.applyPlySequenceFrame();

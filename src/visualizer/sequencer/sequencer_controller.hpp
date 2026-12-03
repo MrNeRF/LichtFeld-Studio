@@ -189,7 +189,7 @@ namespace lfs::vis {
         [[nodiscard]] const PlySequenceClip* plySequence() const { return hasPlySequence() ? &*ply_sequence_ : nullptr; }
         [[nodiscard]] float plySequenceFps() const { return ply_sequence_ ? ply_sequence_->fps : DEFAULT_SEQUENCE_FPS; }
         void setPlySequenceFps(float fps);
-        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time) const;
+        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time, std::optional<float> preview_fps = std::nullopt) const;
         [[nodiscard]] std::optional<size_t> currentPlySequenceFrameIndex() const { return plySequenceFrameIndex(playhead_); }
 
         bool selectKeyframe(size_t index);

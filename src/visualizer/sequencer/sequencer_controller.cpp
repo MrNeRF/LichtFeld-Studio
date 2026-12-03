@@ -771,12 +771,12 @@ namespace lfs::vis {
         markTimelineChanged();
     }
 
-    std::optional<size_t> SequencerController::plySequenceFrameIndex(const float time) const {
+    std::optional<size_t> SequencerController::plySequenceFrameIndex(const float time, const std::optional<float> preview_fps) const {
         const auto* const sequence = plySequence();
         if (!sequence)
             return std::nullopt;
 
-        const float frame_time = std::max(time, 0.0f) * sequence->fps;
+        const float frame_time = std::max(time, 0.0f) * preview_fps.value_or(sequence->fps);
         const auto frame = static_cast<size_t>(std::floor(frame_time + 1e-4f));
         return std::min(frame, sequence->frames.size() - 1);
     }

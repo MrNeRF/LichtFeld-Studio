@@ -547,10 +547,6 @@ namespace lfs::vis::gui {
         };
         update_field("ply-source-frame-number", std::format("{}", state.requested_frame + 1));
         update_field("ply-source-fps", std::format("{:g}", state.fps));
-        auto* fps_field = document_->GetElementById("ply-source-fps");
-        const Rml::String fps_tooltip = state.numbered_sequence ? "tooltip.seq_sequence_fps" : "sequencer.source_sampling_fps";
-        if (fps_field->GetAttribute<Rml::String>("data-tooltip", "") != fps_tooltip)
-            fps_field->SetAttribute("data-tooltip", fps_tooltip);
         syncing_source_transport_ = false;
         auto* total = document_->GetElementById("ply-source-frame-total");
         const auto count = std::format("/ {}", state.frame_count);

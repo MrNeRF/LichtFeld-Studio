@@ -145,7 +145,12 @@ namespace lfs::vis {
             void synchronizeTemporalCapturePreview();
             void applyTemporalCaptureFrame();
             [[nodiscard]] std::optional<size_t> requestedPlySequenceFrame() const {
-                return export_ply_frame_ ? export_ply_frame_ : controller_.plySequenceFrameIndex(plyPlaybackClock().playhead());
+                if (export_ply_frame_)
+                    return export_ply_frame_;
+                const auto& clock = plyPlaybackClock();
+                if (&clock == &controller_)
+                    return controller_.currentPlySequenceFrameIndex();
+                return controller_.plySequenceFrameIndex(clock.playhead(), source_previews_.at(controller_.plySequence()->node_uuid).fps);
             }
             [[nodiscard]] const SequencerController& plyPlaybackClock() const;
             std::optional<size_t> export_ply_frame_;
