@@ -30,6 +30,8 @@ namespace lfs::slam {
         std::vector<DisplayMatchPair> matches;
     };
 
+    core::Tensor orientPlaybackPreview(const core::Tensor& rgb, int rotation);
+
     core::Tensor renderPreview(const core::Tensor& rgb, const std::vector<DisplayPoint>& features,
                                const std::vector<glm::dvec3>& points, const Snapshot& snapshot);
 

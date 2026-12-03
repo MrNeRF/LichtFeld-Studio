@@ -2114,7 +2114,7 @@ namespace lfs::vis::gui {
             }
             data_loader->setParameters(params);
             import_state_.apply_auto_crop.store(cmd.apply_auto_crop);
-            startAsyncImport(cmd.path, params);
+            startAsyncImport(cmd.path, params, false, cmd.preserve_view);
         });
 
         state::DatasetLoadStarted::when([this](const auto& e) {
@@ -3468,7 +3468,7 @@ namespace lfs::vis::gui {
 
     bool AsyncTaskManager::startAsyncImport(const std::filesystem::path& path,
                                             const lfs::core::param::TrainingParameters& params,
-                                            const bool replace_on_commit) {
+                                            const bool replace_on_commit, const bool preserve_view) {
         if (isImporting()) {
             LOG_WARN("Import already in progress");
             return false;
@@ -3495,6 +3495,7 @@ namespace lfs::vis::gui {
                 import_state_.apply_auto_crop.store(false);
             import_state_.load_result.reset();
             import_state_.params = params;
+            import_state_.preserve_view = preserve_view;
             import_state_.dataset_type = replace_on_commit ? "COLMAP" : getDatasetTypeName(path);
         }
         publishImportOverlayState();
@@ -3720,8 +3721,10 @@ namespace lfs::vis::gui {
         std::optional<lfs::io::LoadResult> load_result;
         lfs::core::param::TrainingParameters params;
         std::filesystem::path path;
+        bool preserve_view;
         {
             const std::lock_guard lock(import_state_.mutex);
+            preserve_view = import_state_.preserve_view;
             load_result = std::move(import_state_.load_result);
             params = import_state_.params;
             path = import_state_.path;
@@ -3807,7 +3810,8 @@ namespace lfs::vis::gui {
             .success = success_val,
             .error = success_val ? std::nullopt : std::optional<std::string>(error_val),
             .num_images = num_images_val,
-            .num_points = num_points_val}
+            .num_points = num_points_val,
+            .preserve_view = preserve_view}
             .emit();
     }
 

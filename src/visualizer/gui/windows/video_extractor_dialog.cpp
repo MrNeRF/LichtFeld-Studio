@@ -853,8 +853,6 @@ namespace lfs::gui {
         player_->setHdrToSdr(hdr_to_sdr_);
         if (hdr_to_sdr_)
             player_->rerenderCurrentFrame();
-        if (rotation_value_el_)
-            rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
         syncHdrControls();
         texture_needs_update_ = true;
         preview_src_.clear();
@@ -1795,7 +1793,7 @@ namespace lfs::gui {
     }
 
     void VideoExtractorDialog::syncVideoPreview() {
-        bool changed = false;
+        bool changed = setCachedText(rotation_value_el_, std::format("{}°", rotation_deg_));
         if (player_->isOpen()) {
             if (player_->update(0.0))
                 texture_needs_update_ = true;
@@ -2447,8 +2445,6 @@ namespace lfs::gui {
         } else if (id == "btn-rotation-cw") {
             rotation_deg_ = (rotation_deg_ + 90) % 360;
             player_->setPreviewRotation(rotation_deg_);
-            if (rotation_value_el_)
-                rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
             if (player_->isOpen() && player_->currentFrameHasGpuRotation()) {
                 LOG_INFO("HDR preview: re-rendering current frame with libplacebo GPU rotation {} deg", rotation_deg_);
                 player_->rerenderCurrentFrame();
@@ -2458,8 +2454,6 @@ namespace lfs::gui {
         } else if (id == "btn-rotation-ccw") {
             rotation_deg_ = (rotation_deg_ + 270) % 360;
             player_->setPreviewRotation(rotation_deg_);
-            if (rotation_value_el_)
-                rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
             if (player_->isOpen() && player_->currentFrameHasGpuRotation()) {
                 LOG_INFO("HDR preview: re-rendering current frame with libplacebo GPU rotation {} deg", rotation_deg_);
                 player_->rerenderCurrentFrame();

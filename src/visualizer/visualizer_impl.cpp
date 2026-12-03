@@ -3911,7 +3911,7 @@ namespace lfs::vis {
             return false;
         }
         std::function<void(bool)> continue_load;
-        if (cmd.ply_sequence_fps > 0.0f) {
+        if (cmd.preserve_view || cmd.ply_sequence_fps > 0.0f) {
             continue_load = [cmd](bool stop_training) {
                 auto confirmed = cmd;
                 confirmed.discard_changes = true;

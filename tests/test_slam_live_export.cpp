@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
+#include "../src/slam/preview.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
 #include <Eigen/Geometry>
@@ -784,4 +785,44 @@ TEST(SlamRigDepthSchedule, ProvenancePickDoesNotOrphanPeriodicAndFillsWidestHole
 TEST(SlamColmapExport, DefaultAndHardPointCapIsFourMillion) {
     EXPECT_EQ(lfs::slam::kDefaultColmapExportMaxPoints, 4'000'000u);
     EXPECT_EQ(lfs::slam::kHardColmapExportMaxPoints, 4'000'000u);
+}
+
+TEST(SlamPreview, PlaybackKeepsTensorFormatsItCannotRotate) {
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+    for (const auto& frame : {Tensor::empty({2, 4, 3}, Device::CPU, DataType::Float32),
+                              Tensor::empty({2, 4, 4}, Device::CPU, DataType::UInt8)}) {
+        for (const int rotation : {0, 90, 180, 270}) {
+            const auto preview = lfs::slam::orientPlaybackPreview(frame, rotation);
+            ASSERT_TRUE(preview.is_valid());
+            EXPECT_EQ(preview.shape(), frame.shape());
+            EXPECT_EQ(preview.dtype(), frame.dtype());
+        }
+    }
+}
+
+TEST(SlamPreview, PortraitOverlaysRemainOnTheirSensorPixelsInBothPanes) {
+    using namespace lfs::slam;
+    const auto rgb = lfs::core::Tensor::zeros({270, 480, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    Snapshot state;
+    state.image_width = 480;
+    state.image_height = 270;
+    state.display_rotation = 90;
+    MatchPreviewInput pair;
+    pair.ref_rgb = rgb;
+    pair.ref_width = 480;
+    pair.ref_height = 270;
+    pair.matches.push_back({{40, 100}, {400, 180}});
+    const auto result = renderSideBySideMatchPreview(rgb, {{{320, 120}, true}}, pair, state);
+    ASSERT_EQ(result.shape()[0], 480u);
+    ASSERT_EQ(result.shape()[1], 544u);
+    const auto lit = [&](int x, int y) {
+        const auto* pixel = result.ptr<uint8_t>() + (y * 544 + x) * 3;
+        return std::max({pixel[0], pixel[1], pixel[2]}) > 50;
+    };
+    EXPECT_TRUE(lit(169, 40));
+    EXPECT_TRUE(lit(274 + 89, 400));
+    EXPECT_TRUE(lit(274 + 149, 320));
+    EXPECT_FALSE(lit(40, 100));
 }

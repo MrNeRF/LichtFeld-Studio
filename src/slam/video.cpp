@@ -3,6 +3,7 @@
 #include "video.hpp"
 #include "cuda/video_preprocess.cuh"
 #include "image_sequence.hpp"
+#include "io/video/stream_display_rotation.hpp"
 #include "motion.hpp"
 
 #include <core/image_io.hpp>
@@ -345,6 +346,7 @@ namespace lfs::slam {
         VideoOptions options;
         VideoDiagnostics diagnostics;
         int stream = -1, width = 0, height = 0;
+        int display_rotation = 0;
         int attitude_stream = -1;
         double time_base = 0, start = 0, duration = 0, fps = 30;
         int64_t decoded = 0;
@@ -624,6 +626,7 @@ namespace lfs::slam {
                                          ? "Requested video stream has no supported decoder"
                                          : "No supported video stream");
         auto* stream = d.format->streams[d.stream];
+        d.display_rotation = io::video::streamDisplayRotation(*stream);
         d.diagnostics.video_stream_index = d.stream;
 
         // A DJI ``djmd`` packet contains the fused attitude batch parsed by
@@ -909,6 +912,8 @@ namespace lfs::slam {
             const auto receive_started = std::chrono::steady_clock::now();
             const int received = avcodec_receive_frame(d.codec, d.frame);
             if (received == 0) {
+                if (d.decoded == 0 && d.display_rotation == 0)
+                    d.display_rotation = io::video::frameDisplayRotation(*d.frame);
                 const double time = d.frame->best_effort_timestamp == AV_NOPTS_VALUE
                                         ? d.decoded / d.fps
                                         : d.frame->best_effort_timestamp * d.time_base - d.start;
@@ -939,6 +944,7 @@ namespace lfs::slam {
                 }
                 if (d.frame->width != d.codec->width || d.frame->height != d.codec->height)
                     throw std::runtime_error("Video dimensions changed during tracking");
+                output.display_rotation = d.display_rotation;
                 output.timestamp = std::max(0.0, time);
                 output.source_pts = d.frame->pts;
                 output.source_best_effort_pts = d.frame->best_effort_timestamp;

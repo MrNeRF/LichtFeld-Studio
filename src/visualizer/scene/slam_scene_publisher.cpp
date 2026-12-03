@@ -619,6 +619,7 @@ namespace lfs::vis {
         core::Scene* scene_ = nullptr;
         core::Uuid root_, points_, cameras_, depth_, trajectory_;
         glm::dmat3 published_alignment_{1.0};
+        glm::vec3 display_down_camera_{0, 1, 0};
         TrajectoryPublication trajectory_publication_;
         core::Tensor trajectory_points_storage_;
         core::Tensor trajectory_colors_storage_;
@@ -1361,6 +1362,7 @@ namespace lfs::vis {
             using LiveUpdates = decltype(session->takeViewportPoses(latest->frames));
             const auto live_updates = session ? session->takeViewportPoses(latest->frames) : LiveUpdates{};
             bool geometry_changed = created;
+            display_down_camera_ = glm::vec3(slam::DisplayOrientation(s->display_rotation).displayDownInCamera());
             const auto alignment = s->outputAlignment();
             bool alignment_changed = false;
             if (alignment != published_alignment_) {
@@ -2178,7 +2180,7 @@ namespace lfs::vis {
         SlamViewportState result;
         result.center = to_array(center);
         result.forward = to_array(glm::normalize(glm::vec3(world[2])));
-        result.up = to_array(-glm::normalize(glm::vec3(world[1])));
+        result.up = to_array(-glm::normalize(glm::mat3(world) * impl_->display_down_camera_));
         result.camera_span = impl_->camera_span_ * static_cast<double>(world_scale);
         result.scene_scale_unit = std::max(0.15f, impl_->scene_h_cam_ * world_scale);
         result.ceiling_cutaway_active = impl_->ceiling_cut_active_;

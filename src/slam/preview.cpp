@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <slam/display_orientation.hpp>
 
 namespace lfs::slam {
     namespace {
@@ -78,7 +79,12 @@ namespace lfs::slam {
         }
 
         void blitScaled(uint8_t* dst, int dst_w, int dst_h, int dst_x0, int dst_y0, int pane_w, int pane_h,
-                        const core::Tensor& src_rgb, float dim_factor = 1.0f) {
+                        const core::Tensor& src_rgb, const DisplayOrientation& orientation, float dim_factor = 1.0f) {
+            if (pane_w <= 0 || pane_h <= 0 || dst_x0 < 0 || dst_y0 < 0 || dst_x0 >= dst_w || dst_y0 >= dst_h)
+                return;
+            const auto footprint = orientation.size(pane_w, pane_h);
+            if (footprint.x > dst_w - dst_x0 || footprint.y > dst_h - dst_y0)
+                return;
             if (!src_rgb.is_valid() || src_rgb.ndim() != 3 || src_rgb.shape()[2] != 3)
                 return;
             const auto cpu = src_rgb.device() == core::Device::CPU ? src_rgb.contiguous() : src_rgb.cpu().contiguous();
@@ -87,18 +93,16 @@ namespace lfs::slam {
             if (src_w <= 0 || src_h <= 0)
                 return;
             const uint8_t* src = cpu.ptr<uint8_t>();
+            const auto corner = glm::ivec2(dst_x0, dst_y0) + orientation.origin(pane_w, pane_h);
+            const int dx = orientation.x.y * dst_w + orientation.x.x;
+            const int dy = orientation.y.y * dst_w + orientation.y.x;
             for (int y = 0; y < pane_h; ++y) {
-                const int sy = std::min(src_h - 1, (y * src_h) / pane_h);
-                const int dy = dst_y0 + y;
-                if (dy < 0 || dy >= dst_h)
-                    continue;
+                const int sy = (y * src_h) / pane_h;
+                const int row = corner.y * dst_w + corner.x + y * dy;
                 for (int x = 0; x < pane_w; ++x) {
-                    const int sx = std::min(src_w - 1, (x * src_w) / pane_w);
-                    const int dx = dst_x0 + x;
-                    if (dx < 0 || dx >= dst_w)
-                        continue;
+                    const int sx = src_w == pane_w ? x : (x * src_w) / pane_w;
                     const uint8_t* s = src + (sy * src_w + sx) * 3;
-                    uint8_t* d = dst + (dy * dst_w + dx) * 3;
+                    uint8_t* d = dst + (row + x * dx) * 3;
                     if (dim_factor < 0.999f) {
                         d[0] = uint8_t(s[0] * dim_factor);
                         d[1] = uint8_t(s[1] * dim_factor);
@@ -125,23 +129,38 @@ namespace lfs::slam {
         }
     } // namespace
 
+    core::Tensor orientPlaybackPreview(const core::Tensor& rgb, int rotation) {
+        if (!rgb.is_valid())
+            return {};
+        if (rotation == 0 || rgb.dtype() != core::DataType::UInt8 || rgb.ndim() != 3 || rgb.shape()[2] != 3)
+            return rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
+        const int h = int(rgb.shape()[0]), w = int(rgb.shape()[1]);
+        const DisplayOrientation orientation(rotation);
+        const auto size = orientation.size(w, h);
+        auto result = core::Tensor::empty({size_t(size.y), size_t(size.x), 3}, core::Device::CPU, core::DataType::UInt8);
+        blitScaled(result.ptr<uint8_t>(), size.x, size.y, 0, 0, w, h, rgb, orientation);
+        return result;
+    }
+
     core::Tensor renderPreview(const core::Tensor& rgb, const std::vector<DisplayPoint>& features,
                                const std::vector<glm::dvec3>& points, const Snapshot& snapshot) {
         (void)points;
-        constexpr int video_width = 640, width = video_width;
+        constexpr int video_width = 640;
+        const DisplayOrientation orientation(snapshot.display_rotation);
         const int source_width = int(rgb.shape()[1]), source_height = int(rgb.shape()[0]);
-        const int video_height = int(std::lround(double(source_height) * video_width / std::max(1, source_width)));
-        const int height = std::max(320, video_height), top = (height - video_height) / 2;
+        const int video_height = std::max(1, int(std::lround(double(source_height) * video_width / std::max(1, source_width))));
+        const auto size = orientation.size(video_width, video_height);
+        const int width = size.x, height = std::max(320, size.y), top = (height - size.y) / 2;
         auto result = core::Tensor::empty({size_t(height), size_t(width), 3}, core::Device::CPU, core::DataType::UInt8);
         auto* output = result.ptr<uint8_t>();
         std::fill(output, output + width * height * 3, uint8_t(22));
-        blitScaled(output, width, height, 0, top, video_width, video_height, rgb, 1.0f);
+        blitScaled(output, width, height, 0, top, video_width, video_height, rgb, orientation);
 
         const int ref_w = std::max(1, snapshot.image_width);
         const int ref_h = std::max(1, snapshot.image_height);
         for (const auto& feature : features) {
-            const int x = int(feature.pixel.x * video_width / ref_w);
-            const int y = top + int(feature.pixel.y * video_height / ref_h);
+            const auto pixel = orientation.point(feature.pixel.x * video_width / ref_w, feature.pixel.y * video_height / ref_h, video_width, video_height);
+            const int x = int(pixel.x), y = top + int(pixel.y);
             drawDot(output, width, height, x, y, {12, 12, 14}, 2, 0.9f);
             drawDot(output, width, height, x, y, feature.mapped ? Color{76, 231, 160} : Color{246, 191, 70}, 1, 1.0f);
         }
@@ -159,23 +178,24 @@ namespace lfs::slam {
 
         constexpr int pane_w = 480;
         constexpr int gap_w = 4;
-        constexpr int total_w = pane_w * 2 + gap_w;
+        const DisplayOrientation orientation(snapshot.display_rotation);
         const int src_w = std::max(1, int(curr_rgb.shape()[1]));
         const int src_h = std::max(1, int(curr_rgb.shape()[0]));
         const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 200, 360);
-        const int total_h = pane_h;
+        const auto pane = orientation.size(pane_w, pane_h);
+        const int total_h = pane.y, total_w = pane.x * 2 + gap_w;
 
         auto result = core::Tensor::empty({size_t(total_h), size_t(total_w), 3}, core::Device::CPU, core::DataType::UInt8);
         uint8_t* out = result.ptr<uint8_t>();
         std::fill(out, out + total_w * total_h * 3, uint8_t(20));
 
         // Subtle dim (0.86x) so crisp emerald/cyan feature match lines read cleanly at a glance.
-        blitScaled(out, total_w, total_h, 0, 0, pane_w, pane_h, match_input.ref_rgb, 0.86f);
-        blitScaled(out, total_w, total_h, pane_w + gap_w, 0, pane_w, pane_h, curr_rgb, 0.90f);
+        blitScaled(out, total_w, total_h, 0, 0, pane_w, pane_h, match_input.ref_rgb, orientation, 0.86f);
+        blitScaled(out, total_w, total_h, pane.x + gap_w, 0, pane_w, pane_h, curr_rgb, orientation, 0.90f);
 
         // Clean center divider accent.
         for (int y = 0; y < total_h; ++y) {
-            for (int x = pane_w; x < pane_w + gap_w; ++x) {
+            for (int x = pane.x; x < pane.x + gap_w; ++x) {
                 uint8_t* p = out + (y * total_w + x) * 3;
                 p[0] = 44;
                 p[1] = 48;
@@ -190,8 +210,8 @@ namespace lfs::slam {
 
         // Draw crisp neon-emerald tracked landmark rings on the live right pane first.
         for (const auto& f : curr_features) {
-            const int x = pane_w + gap_w + int(f.pixel.x * pane_w / img_w);
-            const int y = int(f.pixel.y * pane_h / img_h);
+            const auto pixel = orientation.point(f.pixel.x * pane_w / img_w, f.pixel.y * pane_h / img_h, pane_w, pane_h);
+            const int x = pane.x + gap_w + int(pixel.x), y = int(pixel.y);
             if (f.mapped) {
                 drawRing(out, total_w, total_h, x, y, {38, 248, 162}, 4, 0.55f);
                 drawDot(out, total_w, total_h, x, y, {12, 16, 18}, 2, 0.80f);
@@ -222,10 +242,9 @@ namespace lfs::slam {
         }
 
         for (const auto* m : selected) {
-            const float x0 = m->ref_pixel.x * pane_w / ref_w;
-            const float y0 = m->ref_pixel.y * pane_h / ref_h;
-            const float x1 = float(pane_w + gap_w) + m->curr_pixel.x * pane_w / img_w;
-            const float y1 = m->curr_pixel.y * pane_h / img_h;
+            const auto ref = orientation.point(m->ref_pixel.x * pane_w / ref_w, m->ref_pixel.y * pane_h / ref_h, pane_w, pane_h);
+            const auto live = orientation.point(m->curr_pixel.x * pane_w / img_w, m->curr_pixel.y * pane_h / img_h, pane_w, pane_h);
+            const float x0 = ref.x, y0 = ref.y, x1 = pane.x + gap_w + live.x, y1 = live.y;
             const Color col = depthMatchColor(m->depth);
             drawLineAA(out, total_w, total_h, x0, y0, x1, y1, col, 0.62f);
             drawDot(out, total_w, total_h, int(std::lround(x0)), int(std::lround(y0)), {10, 12, 14}, 3, 0.85f);

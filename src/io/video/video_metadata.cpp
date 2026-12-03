@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "video_metadata.hpp"
+#include "stream_display_rotation.hpp"
 
 #include "core/include/core/logger.hpp"
 #include "core/path_utils.hpp"
@@ -11,7 +12,6 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
-#include <libavutil/display.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/error.h>
 #include <libavutil/pixdesc.h>
@@ -115,24 +115,7 @@ namespace lfs::io::video {
 
         const AVStream* const stream = context->streams[metadata.stream_index];
         const AVCodecParameters* const parameters = stream->codecpar;
-        if (AVDictionaryEntry* const tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
-            tag && tag->value) {
-            metadata.rotation = std::atoi(tag->value);
-        } else {
-            for (int i = 0; i < parameters->nb_coded_side_data; ++i) {
-                const AVPacketSideData& side_data = parameters->coded_side_data[i];
-                if (side_data.type != AV_PKT_DATA_DISPLAYMATRIX)
-                    continue;
-                const double angle = av_display_rotation_get(reinterpret_cast<int32_t*>(side_data.data));
-                metadata.rotation = static_cast<int>(std::round(-angle));
-                break;
-            }
-        }
-        metadata.rotation = ((metadata.rotation % 360) + 360) % 360;
-        if (metadata.rotation != 0 && metadata.rotation != 90 &&
-            metadata.rotation != 180 && metadata.rotation != 270) {
-            metadata.rotation = 0;
-        }
+        metadata.rotation = streamDisplayRotation(*stream);
 
         metadata.hdr_format = detectHdrFormat(
             parameters->color_trc, pixelFormatBitDepth(parameters),

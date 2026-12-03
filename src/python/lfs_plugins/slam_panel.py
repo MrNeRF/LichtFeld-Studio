@@ -1311,6 +1311,7 @@ class SlamPanel(Panel):
                     is_dataset=True,
                     min_track_length=0,
                     discard_changes=True,
+                    preserve_view=True,
                 )
         except Exception as error:
             if dataset_dir is None:

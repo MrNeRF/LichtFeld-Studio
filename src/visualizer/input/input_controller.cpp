@@ -493,7 +493,7 @@ namespace lfs::vis {
         });
 
         dataset_load_completed_handler_id_ = state::DatasetLoadCompleted::when([this](const auto& e) {
-            if (e.success) {
+            if (e.success && !e.preserve_view) {
                 resetViewportToHome(viewport_, viewport_);
                 publishCameraMove();
             }
