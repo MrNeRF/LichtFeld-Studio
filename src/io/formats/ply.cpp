@@ -2344,8 +2344,11 @@ namespace lfs::io {
 
             if (playback) {
                 *playback = {};
-                if (layout.temporal_time_range)
-                    *playback = {layout.temporal_time_range->first_seconds, layout.temporal_time_range->last_seconds, std::move(motion)};
+                if (layout.temporal_time_range) {
+                    playback->first_seconds = layout.temporal_time_range->first_seconds;
+                    playback->last_seconds = layout.temporal_time_range->last_seconds;
+                    playback->rows = std::move(motion);
+                }
             }
             return LoadOutcome<SplatData>{std::move(splat_data), std::move(warnings)};
 

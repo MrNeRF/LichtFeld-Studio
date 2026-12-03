@@ -81,7 +81,18 @@ namespace lfs::io {
                                                     io::temporal_ply_property_names[column], i),
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     }));
-                values[i * columns + column] = static_cast<float>(value);
+                const float quantized = static_cast<float>(value);
+                if (column == 0 && std::abs(value - static_cast<double>(quantized)) > 1e-4)
+                    return lfs::Status::failure(lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Training,
+                        .user_message = std::format(
+                            "Motion field '{}' in row {} ({}) loses more than 0.1 ms precision as a 32-bit PLY float; "
+                            "normalize capture timestamps near zero or export to .licht",
+                            io::temporal_ply_property_names[column], i, value),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                values[i * columns + column] = quantized;
             }
         }
         std::vector<std::string> names(lfs::io::temporal_ply_property_names.begin(),

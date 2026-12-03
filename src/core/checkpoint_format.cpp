@@ -248,7 +248,7 @@ namespace lfs::core {
                     if (model_end < 0 || header->params_json_offset > file_size || header->params_json_offset < 3 * block ||
                         header->params_json_offset - 3 * block < static_cast<uint64_t>(model_end))
                         return std::unexpected("Invalid checkpoint: truncated temporal motion block");
-                    const auto motion_offset = header->params_json_offset - 3 * block;
+                    uint64_t motion_offset = header->params_json_offset - 3 * block;
                     // v5 and original v6 files use the fixed trailer. New v6
                     // writers also record the actual cursor and training times.
                     stream.seekg(header->params_json_offset);
@@ -256,14 +256,19 @@ namespace lfs::core {
                     serialization_detail::read_exact(stream, json.data(), json.size(), "checkpoint parameters");
                     const auto params = json.empty() ? nlohmann::json::object() : nlohmann::json::parse(json);
                     if (const auto it = params.find("temporal_playback"); it != params.end()) {
-                        if (!it->at("motion_offset").is_number_unsigned() ||
-                            it->at("motion_offset").get<uint64_t>() != motion_offset)
+                        if (!it->at("motion_offset").is_number_unsigned())
                             return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
+                        const auto recorded_offset = it->at("motion_offset").get<uint64_t>();
+                        if (recorded_offset < static_cast<uint64_t>(model_end) ||
+                            recorded_offset > header->params_json_offset ||
+                            header->params_json_offset - recorded_offset < 3 * block)
+                            return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
+                        motion_offset = recorded_offset;
                         range = TemporalSplatTimeRange{it->at("first_seconds").get<double>(), it->at("last_seconds").get<double>()};
                         if (!range->valid())
                             return std::unexpected("Invalid checkpoint: invalid temporal capture range");
                     }
-                    stream.seekg(motion_offset);
+                    stream.seekg(static_cast<std::streamoff>(motion_offset));
                     rows.reserve(header->num_gaussians);
                     read_temporal_checkpoint_block(stream, header->num_gaussians, header->version,
                                                    [&](size_t, std::span<const TemporalSplatRow> batch) { rows.insert(rows.end(), batch.begin(), batch.end()); });

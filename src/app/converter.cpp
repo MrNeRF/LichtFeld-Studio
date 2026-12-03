@@ -160,6 +160,11 @@ namespace lfs::app {
                                                     .progress_callback = progress,
                                                     .provenance = provenance,
                                                 });
+            case param::OutputFormat::LICHT:
+                return std::unexpected(lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Project .licht conversion must use the project conversion path",
+                    output));
             }
             return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
         }

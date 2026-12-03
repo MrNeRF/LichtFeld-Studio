@@ -2187,6 +2187,8 @@ namespace lfs::training {
             case OutputFormat::USDA: return ".usda";
             case OutputFormat::USDC: return ".usdc";
             case OutputFormat::RAD: return ".rad";
+            case OutputFormat::LICHT: return ".licht";
+            default: return ".ply";
             }
             return ".ply";
         }
@@ -2232,8 +2234,13 @@ namespace lfs::training {
                 return lfs::io::save_usd(splat, {.output_path = output, .provenance = provenance});
             case OutputFormat::RAD:
                 return lfs::io::save_rad(splat, {.output_path = output, .provenance = provenance});
+            case OutputFormat::LICHT:
+            default:
+                return std::unexpected(lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Unsupported final training splat export format",
+                    output));
             }
-            return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
         }
     } // namespace
 

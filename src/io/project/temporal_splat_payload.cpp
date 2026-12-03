@@ -72,7 +72,9 @@ namespace lfs::io::project {
     }
 
     TemporalSplatPlayback TemporalSplatPayloadView::playback() const {
-        TemporalSplatPlayback result{.first_seconds = first_seconds_, .last_seconds = last_seconds_};
+        TemporalSplatPlayback result;
+        result.first_seconds = first_seconds_;
+        result.last_seconds = last_seconds_;
         result.rows.resize(row_count());
         std::memcpy(result.rows.data(), motion_rows_.data(), motion_rows_.size());
         return result;
