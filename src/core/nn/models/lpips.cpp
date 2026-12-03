@@ -557,14 +557,14 @@ namespace lfs::core::nn::models {
             for (std::size_t i = 1; i < kLayers.size(); ++i) {
                 const auto shape = shape_of({9, static_cast<std::size_t>(kLayers[i].cout), static_cast<std::size_t>(kLayers[i].cin)});
                 result.views[i] = cuda_backend
-                                   ? Tensor::from_blob(
-                                         static_cast<unsigned char*>(fast_weight_taps_.data_ptr()) + fast_weight_tap_offsets_[i],
-                                         shape, Device::GPU, DataType::Float16, stream)
-                                   : fast_weight_taps_.slice(
-                                                          0,
-                                                          fast_weight_tap_offsets_[i] / sizeof(uint16_t),
-                                                          fast_weight_tap_offsets_[i] / sizeof(uint16_t) + shape.elements())
-                                         .reshape(shape);
+                                      ? Tensor::from_blob(
+                                            static_cast<unsigned char*>(fast_weight_taps_.data_ptr()) + fast_weight_tap_offsets_[i],
+                                            shape, Device::GPU, DataType::Float16, stream)
+                                      : fast_weight_taps_.slice(
+                                                             0,
+                                                             fast_weight_tap_offsets_[i] / sizeof(uint16_t),
+                                                             fast_weight_tap_offsets_[i] / sizeof(uint16_t) + shape.elements())
+                                            .reshape(shape);
             }
         }
 

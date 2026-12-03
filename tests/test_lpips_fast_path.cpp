@@ -40,8 +40,7 @@ namespace {
             for (std::size_t c = 0; c < 3; ++c)
                 chw[c * plane + pixel] = static_cast<float>(data[pixel * 3 + c]) / 255.0f;
         lfs::core::free_image(data);
-        return Tensor::from_vector(chw, lfs::core::TensorShape({3, static_cast<std::size_t>(height),
-                                                                static_cast<std::size_t>(width)}),
+        return Tensor::from_vector(chw, lfs::core::TensorShape({3, static_cast<std::size_t>(height), static_cast<std::size_t>(width)}),
                                    Device::GPU);
     }
 

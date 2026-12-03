@@ -38,8 +38,7 @@ namespace {
                 values[pixels + i] = static_cast<float>((x * (3 + seed) + y) % (17 + seed)) / (16.0f + seed);
                 values[2 * pixels + i] = static_cast<float>(((5 + seed) * x + 3 * y) % 29) / 28.0f;
             }
-        return Tensor::from_vector(values, lfs::core::TensorShape({3, static_cast<std::size_t>(height),
-                                                                   static_cast<std::size_t>(width)}),
+        return Tensor::from_vector(values, lfs::core::TensorShape({3, static_cast<std::size_t>(height), static_cast<std::size_t>(width)}),
                                    Device::GPU);
     }
 

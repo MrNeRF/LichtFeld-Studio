@@ -159,20 +159,17 @@ namespace {
             auto floats = device_tensor({kCount}, DataType::Float32);
             LFS_LARGE_MODEL_OR_SKIP(floats);
             floats->fill_(0.5f);
-            expect_elements<float>(*floats, kCount, [](size_t) { return 0.5f; }, "fill_ of floats",
-                                   kFourGiB / sizeof(float) - kProbe / 2);
+            expect_elements<float>(*floats, kCount, [](size_t) { return 0.5f; }, "fill_ of floats", kFourGiB / sizeof(float) - kProbe / 2);
         }
         {
             constexpr size_t kCount = kFourGiB / sizeof(uint16_t) + kProbe;
             const Tensor halves = Tensor::full({kCount}, 0.5f, Device::GPU, DataType::Float16);
-            expect_elements<uint16_t>(halves, kCount, [](size_t) { return uint16_t{0x3800}; }, "Tensor::full of fp16",
-                                      kFourGiB / sizeof(uint16_t) - kProbe / 2);
+            expect_elements<uint16_t>(halves, kCount, [](size_t) { return uint16_t{0x3800}; }, "Tensor::full of fp16", kFourGiB / sizeof(uint16_t) - kProbe / 2);
         }
         {
             constexpr size_t kCount = kFourGiB / sizeof(int64_t) + kProbe;
             const Tensor longs = Tensor::full({kCount}, -3.0f, Device::GPU, DataType::Int64);
-            expect_elements<int64_t>(longs, kCount, [](size_t) { return int64_t{-3}; }, "Tensor::full of int64",
-                                     kFourGiB / sizeof(int64_t) - kProbe / 2);
+            expect_elements<int64_t>(longs, kCount, [](size_t) { return int64_t{-3}; }, "Tensor::full of int64", kFourGiB / sizeof(int64_t) - kProbe / 2);
         }
         {
             constexpr size_t kRows = kFourGiB / (2 * sizeof(float)) + kProbe;
