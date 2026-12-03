@@ -925,7 +925,7 @@ namespace lfs::vis::gui {
         });
 
         cmd::SequencerLoadPlySequence::when([this](const auto& event) {
-            (void)loadPlySequenceFromDirectory(lfs::core::utf8_to_path(event.directory), event.fps);
+            (void)loadPlySequenceFromDirectory(lfs::core::utf8_to_path(event.directory), event.fps, true);
         });
 
         state::KeyframeListChanged::when([this](const auto&) {
@@ -3156,6 +3156,17 @@ namespace lfs::vis::gui {
             }
             if (candidate.duplicate)
                 continue;
+            // Dropping a single training checkpoint export like splat_30000.ply next
+            // to splat_7000.ply has large iteration gaps and is not a frame sequence.
+            if (picked_stem && candidate.gap) {
+                std::string lowered_prefix = key.second;
+                std::ranges::transform(lowered_prefix, lowered_prefix.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowered_prefix == "splat_" || lowered_prefix == "splat-") {
+                    result.groups.pop_back();
+                    continue;
+                }
+            }
             if (directory) {
                 candidate.fps = plySequenceReferenceFps(folder_metadata, candidate.frames);
             } else {

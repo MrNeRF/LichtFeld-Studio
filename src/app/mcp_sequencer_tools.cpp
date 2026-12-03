@@ -684,7 +684,7 @@ namespace lfs::app {
                     .properties = json{
                         {"directory", json{{"type", "string"}, {"description", "Directory containing ordered .ply frames"}}},
                         {"fps", json{{"type", "number"}, {"minimum", 1}, {"maximum", 240}, {"description", "Playback frame rate (1-240, default 24)"}}},
-                        {"numbered_order", json{{"type", "boolean"}, {"description", "Compare ASCII digit runs in filenames by value, breaking ties by filename order (default: false)"}}},
+                        {"numbered_order", json{{"type", "boolean"}, {"description", "Compare ASCII digit runs in filenames by value, breaking ties by filename order (default: true)"}}},
                         {"show_sequencer", json{{"type", "boolean"}, {"description", "Show the sequencer panel (default: true)"}}}},
                     .required = {"directory"}}},
             [viewer, backend](const json& args) -> json {
@@ -692,7 +692,7 @@ namespace lfs::app {
                 const float fps = args.value("fps", 24.0f);
                 const bool show_sequencer = args.value("show_sequencer", true);
 
-                const bool numbered_order = args.value("numbered_order", false);
+                const bool numbered_order = args.value("numbered_order", true);
 
                 return post_and_wait(viewer, [backend, directory, fps, show_sequencer, numbered_order]() -> json {
                     auto controller = ensure_ready_controller(backend);

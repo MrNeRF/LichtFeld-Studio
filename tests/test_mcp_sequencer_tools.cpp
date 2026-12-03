@@ -742,11 +742,11 @@ TEST_F(McpSequencerToolsTest, SuccessfulPlySequenceLoadPreservesResponseContract
     };
     unregister_tools();
     lfs::app::register_gui_sequencer_tools(lfs::mcp::ToolRegistry::instance(), &viewer_, backend);
-    for (const bool numbered : {false, true}) {
+    for (const bool numbered : {true, false}) {
         const float fps = numbered ? 24.0f : 5.0f;
         json args{{"directory", "frames"}, {"fps", fps}, {"show_sequencer", false}};
-        if (numbered)
-            args["numbered_order"] = true;
+        if (!numbered)
+            args["numbered_order"] = false;
         const auto result = lfs::mcp::ToolRegistry::instance().call_tool("sequencer.load_ply_sequence", args);
         EXPECT_FALSE(result.contains("error"));
         EXPECT_TRUE(result.value("success", false));
@@ -756,7 +756,7 @@ TEST_F(McpSequencerToolsTest, SuccessfulPlySequenceLoadPreservesResponseContract
         EXPECT_EQ(result["ply_sequence_fps"], fps);
         EXPECT_EQ(result["ply_sequence_frame_count"], 2);
     }
-    EXPECT_EQ(requested_order, (std::vector<bool>{false, true}));
+    EXPECT_EQ(requested_order, (std::vector<bool>{true, false}));
     unregister_tools();
 }
 
