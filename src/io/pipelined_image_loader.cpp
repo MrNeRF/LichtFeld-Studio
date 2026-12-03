@@ -1585,6 +1585,8 @@ namespace lfs::io {
             return;
 
         try {
+            // The lossless cast runs on the encode stream too, like the encoders' staging.
+            const lfs::core::CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
             auto bytes = lossless
                              ? nvcodec.encode_to_jpeg2k(
                                    tensor.dtype() == lfs::core::DataType::UInt8
@@ -3671,6 +3673,9 @@ namespace lfs::io {
                     }
 
                     if (!used_gpu) {
+                        if (!item.params.cuda_stream && sidecar_stream) {
+                            item.params.cuda_stream = sidecar_stream;
+                        }
                         decoded = decode_file_on_cpu(item.path, item.params);
                     }
 

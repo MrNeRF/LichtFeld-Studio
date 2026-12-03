@@ -13,6 +13,7 @@
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "cuda/image_format_kernels.cuh"
 #include "cuda/masked_image_fill.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -1963,6 +1964,12 @@ namespace lfs::io {
         const int height = static_cast<int>(is_chw ? shape[1] : shape[0]);
         const int width = static_cast<int>(is_chw ? shape[2] : shape[1]);
 
+        // Stage on the stream the encoder reads from. The calling thread may have
+        // no current stream, and a non-blocking codec stream does not wait for
+        // work on the legacy one.
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const CUDAStreamGuard stream_guard(stream);
+
         Tensor hwc_uint8;
         if (is_chw) {
             auto permuted = image.permute({1, 2, 0}).contiguous();
@@ -1976,9 +1983,11 @@ namespace lfs::io {
         }
 
         if (hwc_uint8.device() != Device::CUDA) {
-            hwc_uint8 = hwc_uint8.to(Device::CUDA);
+            hwc_uint8 = hwc_uint8.to(Device::CUDA, stream);
         }
         hwc_uint8 = hwc_uint8.contiguous();
+        // Contiguous uint8 HWC input is encoded in place and may be pending elsewhere.
+        hwc_uint8.sync_to_stream(stream);
 
         nvimgcodecImageInfo_t image_info{};
         image_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
@@ -1994,7 +2003,7 @@ namespace lfs::io {
         image_info.plane_info[0].sample_type = NVIMGCODEC_SAMPLE_DATA_TYPE_UINT8;
         image_info.buffer_kind = NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_DEVICE;
         image_info.buffer = hwc_uint8.data_ptr();
-        image_info.cuda_stream = static_cast<cudaStream_t>(cuda_stream);
+        image_info.cuda_stream = stream;
 
         nvimgcodecImage_t nv_image = nullptr;
         auto status = nvimgcodecImageCreate(impl_->instance, &nv_image, &image_info);
@@ -2091,9 +2100,15 @@ namespace lfs::io {
         const uint32_t width = static_cast<uint32_t>(chw ? shape[2] : shape[1]);
         const uint32_t channels = 3;
 
-        // Permute only when the caller named CHW. Contiguous HWC shares its storage.
+        // Stage on the stream the encoder reads from (see encode_to_jpeg).
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const CUDAStreamGuard stream_guard(stream);
+
+        // Permute only when the caller named CHW. Contiguous HWC shares its storage
+        // and may be pending elsewhere, so order it before the conversion and encode.
         const Tensor hwc = chw ? image.permute({1, 2, 0}).contiguous()
                                : image.contiguous();
+        hwc.sync_to_stream(stream);
         Tensor hwc_samples = hwc;
         if (!uint16_samples) {
             hwc_samples = Tensor::empty(
@@ -2101,7 +2116,7 @@ namespace lfs::io {
             cuda::launch_float32_hwc_to_uint16_hwc(
                 hwc.ptr<float>(),
                 reinterpret_cast<uint16_t*>(hwc_samples.data_ptr()),
-                height, width, channels, static_cast<cudaStream_t>(cuda_stream));
+                height, width, channels, stream);
         }
 
         nvimgcodecImageInfo_t image_info{};
@@ -2118,7 +2133,7 @@ namespace lfs::io {
         image_info.plane_info[0].sample_type = NVIMGCODEC_SAMPLE_DATA_TYPE_UINT16;
         image_info.buffer_kind = NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_DEVICE;
         image_info.buffer = hwc_samples.data_ptr();
-        image_info.cuda_stream = static_cast<cudaStream_t>(cuda_stream);
+        image_info.cuda_stream = stream;
 
         nvimgcodecImage_t nv_image = nullptr;
         auto status = nvimgcodecImageCreate(impl_->instance, &nv_image, &image_info);
