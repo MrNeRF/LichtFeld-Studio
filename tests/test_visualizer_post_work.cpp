@@ -8827,10 +8827,27 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         ASSERT_TRUE(loaded) << loaded.error();
         ASSERT_EQ(manager->getScene().getActiveCameraCount(), 6u);
 
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        EXPECT_FALSE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(tasks.requestDatasetImportCancel());
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        EXPECT_EQ(tasks.getImportOutcome(), "cancelled");
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
         const auto second_camera = root / "images" / "cam1";
         std::filesystem::rename(second_camera / "000011.png", second_camera / "000013.png");
         EXPECT_FALSE(lfs::training::loadTemporalDatasetPreview(params));
         EXPECT_FALSE(manager->loadDataset(timing, direct_params));
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        EXPECT_EQ(tasks.getImportOutcome(), "failed");
         EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
     }
 

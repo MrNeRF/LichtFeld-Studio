@@ -157,7 +157,7 @@ namespace lfs::vis {
         [[nodiscard]] bool loadFileWouldReplaceScene(
             bool is_dataset,
             bool replace) const;
-        bool resetUntitledSessionForReplaceLoad();
+        bool resetUntitledSessionForReplaceLoad(bool cancel_pending_import = true);
         lfs::Result<ProjectOpenOutcome>
         projectOpen(
             const std::filesystem::path& path,

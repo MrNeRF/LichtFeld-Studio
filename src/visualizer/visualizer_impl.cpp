@@ -3833,7 +3833,7 @@ namespace lfs::vis {
                    SceneManager::ContentType::Dataset;
     }
 
-    bool VisualizerImpl::resetUntitledSessionForReplaceLoad() {
+    bool VisualizerImpl::resetUntitledSessionForReplaceLoad(const bool cancel_pending_import) {
         if (!project_lifecycle_) {
             return true;
         }
@@ -3843,7 +3843,7 @@ namespace lfs::vis {
         if (project_lifecycle_->isBlankUntitledSession()) {
             return true;
         }
-        if (gui_manager_) {
+        if (gui_manager_ && cancel_pending_import) {
             gui_manager_->asyncTasks().cancelImport();
         }
         std::optional<lfs::io::project::ParameterManagerSnapshot>

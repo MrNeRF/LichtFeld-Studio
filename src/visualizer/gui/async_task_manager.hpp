@@ -213,6 +213,10 @@ namespace lfs::vis {
             void cancelImport(bool wait_for_worker = true);
             [[nodiscard]] bool canCancelGalleryImport() const;
             bool requestGalleryImportCancel();
+            [[nodiscard]] bool canCancelDatasetImport() const;
+            bool requestDatasetImportCancel();
+            bool queueSynchronizedColmapImport(const std::filesystem::path& path,
+                                               lfs::core::param::TrainingParameters params);
 
             [[nodiscard]] bool startSplatLoad(
                 std::vector<std::filesystem::path> paths,
@@ -346,8 +350,9 @@ namespace lfs::vis {
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
             void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
-            void startAsyncImport(const std::filesystem::path& path,
-                                  const lfs::core::param::TrainingParameters& params);
+            bool startAsyncImport(const std::filesystem::path& path,
+                                  const lfs::core::param::TrainingParameters& params,
+                                  bool replace_on_commit = false);
             struct SplatLoadRequest {
                 std::filesystem::path path;
                 std::string name_hint;
@@ -490,6 +495,7 @@ namespace lfs::vis {
                 size_t num_points{0};
                 bool success{false};
                 bool is_mesh{false};
+                bool replace_on_commit{false};
                 std::atomic<bool> apply_auto_crop{false};
                 std::atomic<std::uint64_t> completion_generation{0};
                 std::chrono::steady_clock::time_point completion_time;

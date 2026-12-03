@@ -20,6 +20,8 @@ Create a project with **New Project** and select the dataset's `sequence.json` u
 
 Use **New Project** or drag the capture directory or its `frame_timestamps.json` into the viewport. For headless training, pass the timestamp file to `--data-path` with `--temporal`. For MCP dataset loading, pass the timestamp file as the path. A directory passed to the generic MCP loader selects ordinary COLMAP loading.
 
+In the GUI runtime, loading the timestamp file through `scene.load_dataset` returns `pending: true` and the job ID `import.dataset`. Use `runtime.job.wait` or `runtime.job.describe` to check completion. Use `runtime.job.control` with `action: "cancel"` to stop preparation before the scene is replaced.
+
 The directory needs a COLMAP sparse model under `sparse/` with one fixed pose per camera, and consecutively numbered images in `images/<camera>/`. The timing file uses Open4DGS `logical_origin_timestamp_ns` and `cameras.<camera>.timestamp_ns` fields. The same image numbers and strictly increasing timestamps must be present for every camera. Use the camera folder name as the calibration image stem or use one of the recorded numbered images under that camera folder in the COLMAP image record. Keep extra calibration images outside the numbered image folders.
 
 For training, supply point cloud PLYs in `pcds/` named after the frame images in the camera whose folder name sorts first (for example `pcds/000000.ply`). Use the same zero padding as that camera. Seed files can cover a subset of instants. If no timed seed is supplied, LFS uses the existing COLMAP sparse points at the first active instant. Captures without seed points can still be previewed. Open4DGS keyframe NPZ files need their colored points exported to PLY before training in LFS.

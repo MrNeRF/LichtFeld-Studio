@@ -128,6 +128,11 @@ namespace lfs::mcp {
                     {"min_track_length", params.dataset.min_track_length},
                     {"strategy", params.optimization.strategy},
                 };
+                if (*result == SharedSceneToolBackend::DatasetLoad::Queued) {
+                    response["pending"] = true;
+                    response["job_id"] = "import.dataset";
+                    return response;
+                }
                 if (backend.gaussian_count) {
                     if (const auto count = backend.gaussian_count(); count) {
                         response["num_gaussians"] = *count;

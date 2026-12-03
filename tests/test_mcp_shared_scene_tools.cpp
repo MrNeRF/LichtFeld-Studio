@@ -53,11 +53,11 @@ namespace {
                 .load_dataset =
                     [this](const std::filesystem::path& path,
                            const lfs::core::param::TrainingParameters& params)
-                    -> std::expected<void, std::string> {
+                    -> lfs::mcp::SharedSceneToolBackend::LoadDatasetHandler::result_type {
                     load_dataset_called = true;
                     loaded_path = path;
                     loaded_params = params;
-                    return {};
+                    return lfs::mcp::SharedSceneToolBackend::DatasetLoad::Completed;
                 },
                 .load_checkpoint =
                     [](const std::filesystem::path&) -> std::expected<void, std::string> {

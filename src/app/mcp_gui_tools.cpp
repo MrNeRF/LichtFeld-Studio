@@ -43,6 +43,7 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/render_constants.hpp"
 #include "sequencer/keyframe.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/noise_infill.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/apriltag_calibration.hpp"
@@ -3135,8 +3136,17 @@ namespace lfs::app {
                             trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
                             return std::unexpected("Cannot load a dataset while training is active or stopping. Stop training and wait for completion first.");
                         }
+                        using DatasetLoad = mcp::SharedSceneToolBackend::DatasetLoad;
+                        if (training::is_synchronized_colmap_capture_manifest(path)) {
+                            auto* gui = viewer_impl->getGuiManager();
+                            if (!gui || !gui->asyncTasks().queueSynchronizedColmapImport(path, params))
+                                return std::unexpected("Could not start synchronized dataset import.");
+                            return DatasetLoad::Queued;
+                        }
                         viewer->setParameters(params);
-                        return viewer->loadDataset(path);
+                        if (auto loaded = viewer->loadDataset(path); !loaded)
+                            return std::unexpected(std::move(loaded).error());
+                        return DatasetLoad::Completed;
                     });
                 },
             .load_checkpoint =
