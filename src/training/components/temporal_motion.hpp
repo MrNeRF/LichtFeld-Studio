@@ -149,7 +149,8 @@ namespace lfs::training {
     // gradients. The default TRiGS profile detaches the Bézier window.
     [[nodiscard]] LFS_TEMPORAL_INLINE TemporalMotionGradient backward_temporal_motion(
         const glm::dvec3& mean, const glm::dquat& rotation, const TemporalMotion& motion,
-        const detail::TemporalMotionSample& sample, const TemporalSplatPose& grad) {
+        const detail::TemporalMotionSample& sample, const TemporalSplatPose& grad,
+        const bool grad_is_log_visibility = false) {
         const auto normalize_backward = [](const glm::dquat& raw, const glm::dquat& unit, const glm::dquat& upstream) {
             return (upstream - glm::dot(unit, upstream) * unit) / glm::length(raw);
         };
@@ -229,7 +230,8 @@ namespace lfs::training {
 
         const double duration = std::max(1e-6, sample.duration);
         const double standardized_time = sample.elapsed / duration;
-        const double visibility_grad = grad.visibility * sample.pose.visibility;
+        const double visibility_grad =
+            grad_is_log_visibility ? grad.visibility : grad.visibility * sample.pose.visibility;
         if (visibility_grad != 0.0) {
             elapsed_grad -= visibility_grad * standardized_time / duration;
             if (sample.duration >= 1e-6)

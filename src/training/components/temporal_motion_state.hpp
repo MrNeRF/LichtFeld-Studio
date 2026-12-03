@@ -40,7 +40,7 @@ namespace lfs::training {
 
     inline core::TemporalSplatRow encode_temporal_motion_row(const std::int32_t* source, const size_t i) {
         TemporalMotion row;
-        std::memcpy(&row, source + i * (sizeof(row) / sizeof(std::int32_t)), sizeof(row));
+        std::memcpy(static_cast<void*>(&row), source + i * (sizeof(row) / sizeof(std::int32_t)), sizeof(row));
         core::TemporalSplatRow values;
         auto out = values.begin();
         *out++ = row.center_seconds;

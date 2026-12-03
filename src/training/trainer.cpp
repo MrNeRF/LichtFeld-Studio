@@ -9994,7 +9994,31 @@ namespace lfs::training {
                 }
 
                 if (temporal_sample) {
-                    // All views and tiles have enqueued their backward work.
+                    // All views and tiles have accumulated posed gradients into
+                    // batch.fastgs_temporal_gradients. Run the FP64 temporal chain
+                    // rule once per synchronized timestamp before releasing scratch.
+                    if (batch.fastgs_temporal_gradients.means.is_valid()) {
+                        auto& model = strategy_->get_model();
+                        auto& means_grad = gaussian_optimizer.get_grad(ParamType::Means);
+                        auto& rotation_grad = gaussian_optimizer.get_grad(ParamType::Rotation);
+                        auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
+                        const cudaStream_t grad_stream = batch.fastgs_temporal_gradients.means.stream();
+                        for (const auto* tensor : {&batch.fastgs_temporal_gradients.means,
+                                                   &batch.fastgs_temporal_gradients.rotations,
+                                                   &batch.fastgs_temporal_gradients.logits})
+                            tensor->sync_to_stream(grad_stream);
+                        accumulate_temporal_gradients(
+                            {model.means_raw(), model.rotation_raw(), model.opacity_raw()},
+                            *temporal_sample,
+                            {batch.fastgs_temporal_gradients.means.ptr<float>(),
+                             batch.fastgs_temporal_gradients.rotations.ptr<float>(),
+                             batch.fastgs_temporal_gradients.logits.ptr<float>()},
+                            means_grad, rotation_grad, opacity_grad, grad_stream);
+                        for (auto* tensor : {&batch.fastgs_temporal_gradients.means,
+                                             &batch.fastgs_temporal_gradients.rotations,
+                                             &batch.fastgs_temporal_gradients.logits})
+                            tensor->set_stream(grad_stream);
+                    }
                     // Release the batch scratch before refinement needs memory.
                     batch.temporal_pose = {};
                     batch.fastgs_temporal_gradients = {};

@@ -1218,6 +1218,8 @@ namespace lfs::core {
                 return "Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled";
             if (optimization.bg_mode == BackgroundMode::Skybox)
                 return "Temporal training does not support a learned skybox background";
+            if (optimization.use_depth_loss)
+                return "Temporal training does not support depth supervision";
             if (optimization.session_colors || optimization.colors_only || dataset.capture_day)
                 return "Temporal training requires all capture times and joint geometry and appearance optimization";
             if (optimization.calibration_correction || optimization.pose_opt || optimization.undistort ||

@@ -936,18 +936,16 @@ namespace lfs::training {
                 param.n_attributes = attributes;
             };
             if (ctx.temporal) {
-                if (deformed_grad.means.is_valid() &&
+                const bool shape_matches =
+                    deformed_grad.means.is_valid() &&
                     deformed_grad.means.shape() == ctx.means.shape() &&
                     deformed_grad.rotations.shape() == ctx.raw_rotations.shape() &&
-                    deformed_grad.logits.shape() == ctx.raw_opacities.shape()) {
-                    // Each view still starts with zero gradients. Order the clear
-                    // after the preceding backward on the stream that will write them.
-                    for (auto* tensor : {&deformed_grad.means, &deformed_grad.rotations, &deformed_grad.logits}) {
-                        if (tensor->stream() != backward_stream)
-                            tensor->set_stream(backward_stream);
-                        tensor->zero_();
-                    }
-                } else {
+                    deformed_grad.logits.shape() == ctx.raw_opacities.shape();
+                if (!temporal_gradient_scratch || !shape_matches) {
+                    // Standalone callers get fresh per-call staging buffers; synchronized
+                    // batch callers accumulate posed gradients across all views/tiles and
+                    // apply the FP64 temporal chain rule once at batch commit.
+                    const core::CUDAStreamGuard guard(backward_stream);
                     deformed_grad = {core::Tensor::zeros_like(ctx.means),
                                      core::Tensor::zeros_like(ctx.raw_rotations),
                                      core::Tensor::zeros_like(ctx.raw_opacities)};
@@ -976,7 +974,7 @@ namespace lfs::training {
             throw std::runtime_error("FastGS fused Adam state is not available");
         }
         fused_adam.ray_depth_far_limit = ctx.far_plane;
-        if (deferred)
+        if (deferred && !ctx.temporal)
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
         fast_lfs::rasterization::DepthCoherenceLoss depth_coherence;
@@ -1054,7 +1052,7 @@ namespace lfs::training {
             const core::CUDAStreamGuard guard(backward_stream);
             gaussian_model._densification_info.slice(0, 0, 1).squeeze(0).slice(0, 0, n_primitives).add_(view_coverage);
         }
-        if (ctx.temporal) {
+        if (ctx.temporal && !temporal_gradient_scratch) {
             auto& means_grad = optimizer.get_grad(ParamType::Means);
             auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
             auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);

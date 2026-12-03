@@ -111,19 +111,22 @@ namespace lfs::training {
                 return;
             const auto sample = sample_temporal_motion(mean, q, motion[row], seconds);
             const double visibility = sample.pose.visibility;
-            double grad_visibility = 0.0;
+            double grad_log_visibility = 0.0;
             if (visibility > 0.0 && grad_logit != 0.0) {
                 const double log_base_alpha = log_opacity(canonical.logits[row]);
                 const double one_minus_base_alpha = -expm1(log_base_alpha);
                 const double one_minus_alpha = -expm1(log_base_alpha + log(visibility));
-                canonical_grad.logits[row] += static_cast<float>(
-                    visibility == 1.0 ? grad_logit : grad_logit * (one_minus_base_alpha / one_minus_alpha));
-                if (!motion[row].is_static && visibility < 1.0)
-                    grad_visibility = (grad_logit / one_minus_alpha) / visibility;
+                if (visibility == 1.0) {
+                    canonical_grad.logits[row] += static_cast<float>(grad_logit);
+                } else if (one_minus_alpha > 0.0) {
+                    canonical_grad.logits[row] += static_cast<float>(grad_logit * (one_minus_base_alpha / one_minus_alpha));
+                    if (!motion[row].is_static)
+                        grad_log_visibility = grad_logit / one_minus_alpha;
+                }
             }
             const auto gradient = backward_temporal_motion(
                 mean, q, motion[row], sample,
-                {grad_mean, grad_rotation, grad_visibility});
+                {grad_mean, grad_rotation, grad_log_visibility}, /*grad_is_log_visibility=*/true);
             for (int axis = 0; axis < 3; ++axis)
                 canonical_grad.means[row * 3 + axis] += static_cast<float>(gradient.mean[axis]);
             canonical_grad.rotations[row * 4] += static_cast<float>(gradient.rotation.w);

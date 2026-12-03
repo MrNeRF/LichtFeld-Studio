@@ -511,12 +511,14 @@ namespace lfs::training {
 
     void MRNF::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
         _temporal_motion = std::move(motion);
+        sync_ray_depth();
     }
 
     void MRNF::initialize_temporal_motion(const std::span<const TemporalMotion> motion) {
         if (motion.empty() || motion.size() != _splat_data->size())
             throw std::invalid_argument("Temporal motion must have one row per Gaussian");
         _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+        sync_ray_depth();
         // Blob seeding has no timestamp or parent motion for the new rows.
         cancel_blob_seeding();
     }
@@ -2962,7 +2964,9 @@ namespace lfs::training {
     void MRNF::sync_ray_depth() {
         if (!_optimizer || !_splat_data)
             return;
-        const bool on = _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
+        // Ray-depth moves canonical means along a single camera's ray, which is
+        // ill-posed for synchronized multi-view temporal batches.
+        const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
