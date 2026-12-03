@@ -449,16 +449,28 @@ namespace lfs::media::json_detail {
     // Append IMU samples one at a time so large observations never build a JSON tree of samples.
     inline std::string dumpProbeDescription(const json& description, const MediaDescription& media) {
         auto result = dump(description);
-        if (!media.insta360_imu)
+        if (!media.insta360_imu && !media.insta360_scaled_imu)
             return result;
         result.pop_back();
-        result += R"(,"insta360_imu":[)";
-        for (const auto& sample : *media.insta360_imu) {
-            if (result.back() != '[')
-                result += ',';
-            result += dump(json{{"device_tick", sample.device_tick}, {"acceleration_counts", sample.acceleration_counts}, {"angular_velocity_counts", sample.angular_velocity_counts}});
-        }
-        result += "]}";
+        const auto appendSamples = [&](const auto& samples, std::string_view key, const char* acceleration_key,
+                                       const char* velocity_key, auto acceleration, auto velocity) {
+            result += ",\"";
+            result += key;
+            result += "\":[";
+            for (const auto& sample : samples) {
+                if (result.back() != '[')
+                    result += ',';
+                result += dump(json{{"device_tick", sample.device_tick}, {acceleration_key, sample.*acceleration}, {velocity_key, sample.*velocity}});
+            }
+            result += ']';
+        };
+        if (media.insta360_imu)
+            appendSamples(*media.insta360_imu, "insta360_imu", "acceleration_counts", "angular_velocity_counts",
+                          &Insta360ImuSample::acceleration_counts, &Insta360ImuSample::angular_velocity_counts);
+        if (media.insta360_scaled_imu)
+            appendSamples(*media.insta360_scaled_imu, "insta360_scaled_imu", "acceleration_g", "angular_velocity_rad_s",
+                          &Insta360ScaledImuSample::acceleration_g, &Insta360ScaledImuSample::angular_velocity_rad_s);
+        result += '}';
         return result;
     }
 

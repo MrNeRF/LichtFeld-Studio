@@ -2135,7 +2135,7 @@ class IngestCLI(unittest.TestCase):
             (imu + compact, {"version": 2}, "Unsupported", "version=2, supported=3"),
             (imu + compact + record(0, bytes(10)), {}, "Unsupported", None),
             (imu, {}, "Unsupported", None),
-            (imu + record(0x101, b"\xf0\x03\x00"), {}, "Unsupported", None),
+            (imu + record(0x101, b"\xf0\x03\x00"), {}, "DataLoss", "record_bytes=40, sample_bytes=56"),
             (imu + record(0x101, b"\xf0\x03"), {}, "DataLoss", None),
             (record(0x300, first + b"partial") + compact, {}, "DataLoss", "record_bytes=27, sample_bytes=20"),
             (record(0x200, b"preview"), {}, "Unsupported", None),
@@ -2146,6 +2146,29 @@ class IngestCLI(unittest.TestCase):
                 self.assertEqual(result["error"]["code"], expected)
                 if detail:
                     self.assertIn(detail, result["error"]["message"])
+
+        # Five 56-byte samples also fit fourteen compact samples by byte count.
+        scaled_metadata = record(0x101, b"\x12\x0bInsta360 X2")
+        scaled = struct.pack("<Q6d", 17001, 1 / 3, -1.75, 0.0625, -0.5, 0.25, 1.5)
+        write(record(0x300, scaled * 5) + scaled_metadata)
+        result, _ = self.invoke("probe", path, "--insta360-imu")
+        self.assertNotIn("insta360_imu", result["media"])
+        self.assertEqual(result["media"]["insta360_scaled_imu"], [{
+            "device_tick": 17001, "acceleration_g": [1 / 3, -1.75, 0.0625],
+            "angular_velocity_rad_s": [-0.5, 0.25, 1.5],
+        }] * 5)
+
+        nonfinite = struct.pack("<Q6d", 17002, 0, 0, 0, 0, float("inf"), 0)
+        for payload, detail in (
+            (scaled + b"\x00", "record_bytes=57, sample_bytes=56"),
+            (scaled + nonfinite, "sample=1, axis=1, field=angular_velocity_rad_s"),
+        ):
+            with self.subTest(detail=detail):
+                write(record(0x300, payload) + scaled_metadata)
+                result, _ = self.invoke("probe", path, "--insta360-imu", code=3)
+                self.assertEqual(result["error"]["code"], "DataLoss")
+                self.assertIn(detail, result["error"]["message"])
+                self.assertNotIn("media", result)
 
         # A1 stores payloads in slots and uses offsets from the trailer start.
         data = b"padding" + first + insta360_fixture.SECOND + insta360_fixture.COMPACT

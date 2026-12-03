@@ -8,10 +8,13 @@ extern "C" {
 }
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace lfs::media::detail {
@@ -20,6 +23,7 @@ namespace lfs::media::detail {
         constexpr int footer_size = 72;
         constexpr int header_size = 6;
         constexpr int compact_size = 20;
+        constexpr int scaled_size = 56;
         constexpr int index_entry_size = 10;
         constexpr int index_slot_count = 256;
         constexpr std::size_t trailer_record_limit = 4096;
@@ -44,7 +48,7 @@ namespace lfs::media::detail {
         }
     } // namespace
 
-    Result<std::vector<Insta360ImuSample>> collectInsta360Imu(AVFormatContext* context) {
+    Result<Insta360Samples> collectInsta360Imu(AVFormatContext* context) {
         auto* input = context->pb;
         if (!input || !(input->seekable & AVIO_SEEKABLE_NORMAL))
             return trailerError(ErrorCode::Unsupported, "Insta360 IMU requires a seekable input");
@@ -159,9 +163,10 @@ namespace lfs::media::detail {
         if (imu_offset < 0)
             return trailerError(ErrorCode::Unsupported, "Insta360 trailer has no IMU record");
         if (metadata_offset < 0 || metadata_length == 0)
-            return trailerError(ErrorCode::Unsupported, "Insta360 compact IMU declaration is absent");
+            return trailerError(ErrorCode::Unsupported, "Insta360 IMU declaration is absent");
         if (metadata_length > layout_metadata_limit)
             return trailerError(ErrorCode::ResourceExhausted, "Insta360 metadata record budget exceeded (bytes=" + std::to_string(metadata_length) + ", limit=" + std::to_string(layout_metadata_limit) + ")");
+        bool compact = false;
         {
             std::vector<std::uint8_t> metadata(metadata_length);
             status = readAt(input, metadata_offset, metadata.data(), static_cast<int>(metadata_length));
@@ -171,40 +176,57 @@ namespace lfs::media::detail {
             constexpr std::uint32_t raw_gyro_field = 62;
             try {
                 const auto raw = wire.last(metadata, raw_gyro_field);
-                if (!raw || !raw->uint())
-                    return trailerError(ErrorCode::Unsupported, "Insta360 metadata does not declare compact IMU samples");
+                compact = raw && raw->uint();
             } catch (const protobuf::WireFailure& error) {
                 return trailerError(error.code, "Insta360: " + std::string(error.detail));
             }
         }
-        if (imu_length % compact_size != 0)
-            return trailerError(ErrorCode::DataLoss, "Incomplete Insta360 compact IMU sample (record_bytes=" + std::to_string(imu_length) + ", sample_bytes=" + std::to_string(compact_size) + ")");
-        const auto count = imu_length / compact_size;
-        if (count > sample_limit)
-            return trailerError(ErrorCode::ResourceExhausted, "Insta360 IMU sample budget exceeded (samples=" + std::to_string(count) + ", limit=" + std::to_string(sample_limit) + ")");
+        const auto decodeSamples = [&]<typename Sample>() -> Result<Insta360Samples> {
+            constexpr bool scaled = std::is_same_v<Sample, Insta360ScaledImuSample>;
+            constexpr int sample_size = scaled ? scaled_size : compact_size;
+            if (imu_length % sample_size != 0)
+                return trailerError(ErrorCode::DataLoss, "Incomplete Insta360 IMU sample (record_bytes=" + std::to_string(imu_length) + ", sample_bytes=" + std::to_string(sample_size) + ")");
+            const auto count = imu_length / sample_size;
+            if (count > sample_limit)
+                return trailerError(ErrorCode::ResourceExhausted, "Insta360 IMU sample budget exceeded (samples=" + std::to_string(count) + ", limit=" + std::to_string(sample_limit) + ")");
 
-        std::vector<Insta360ImuSample> samples;
-        samples.reserve(count);
-        std::array<std::uint8_t, compact_size * 256> buffer;
-        while (imu_length != 0) {
-            if (interrupted())
-                return probeFailure(AVERROR_EXIT, "Read Insta360 IMU samples", true);
-            const auto batch = std::min(imu_length, static_cast<std::uint32_t>(buffer.size()));
-            status = readAt(input, imu_offset, buffer.data(), static_cast<int>(batch));
-            if (status < 0)
-                return probeFailure(status, "Read Insta360 IMU samples", interrupted());
-            for (std::uint32_t offset = 0; offset < batch; offset += compact_size) {
-                const auto* data = buffer.data() + offset;
-                Insta360ImuSample sample{.device_tick = AV_RL64(data)};
-                for (std::size_t axis = 0; axis < sample.acceleration_counts.size(); ++axis) {
-                    sample.acceleration_counts[axis] = static_cast<int>(AV_RL16(data + 8 + axis * 2)) - 0x8000;
-                    sample.angular_velocity_counts[axis] = static_cast<int>(AV_RL16(data + 14 + axis * 2)) - 0x8000;
+            std::vector<Sample> samples;
+            samples.reserve(count);
+            std::array<std::uint8_t, sample_size * 256> buffer;
+            while (imu_length != 0) {
+                if (interrupted())
+                    return probeFailure(AVERROR_EXIT, "Read Insta360 IMU samples", true);
+                const auto batch = std::min(imu_length, static_cast<std::uint32_t>(buffer.size()));
+                status = readAt(input, imu_offset, buffer.data(), static_cast<int>(batch));
+                if (status < 0)
+                    return probeFailure(status, "Read Insta360 IMU samples", interrupted());
+                for (std::uint32_t offset = 0; offset < batch; offset += sample_size) {
+                    const auto* data = buffer.data() + offset;
+                    Sample sample{.device_tick = AV_RL64(data)};
+                    if constexpr (scaled) {
+                        for (std::size_t axis = 0; axis < sample.acceleration_g.size(); ++axis) {
+                            const double acceleration = std::bit_cast<double>(AV_RL64(data + 8 + axis * 8));
+                            const double velocity = std::bit_cast<double>(AV_RL64(data + 32 + axis * 8));
+                            if (!std::isfinite(acceleration) || !std::isfinite(velocity)) {
+                                const auto* field = !std::isfinite(acceleration) ? "acceleration_g" : "angular_velocity_rad_s";
+                                return trailerError(ErrorCode::DataLoss, "Nonfinite Insta360 IMU value (sample=" + std::to_string(samples.size()) + ", axis=" + std::to_string(axis) + ", field=" + field + ")");
+                            }
+                            sample.acceleration_g[axis] = acceleration;
+                            sample.angular_velocity_rad_s[axis] = velocity;
+                        }
+                    } else {
+                        for (std::size_t axis = 0; axis < sample.acceleration_counts.size(); ++axis) {
+                            sample.acceleration_counts[axis] = static_cast<int>(AV_RL16(data + 8 + axis * 2)) - 0x8000;
+                            sample.angular_velocity_counts[axis] = static_cast<int>(AV_RL16(data + 14 + axis * 2)) - 0x8000;
+                        }
+                    }
+                    samples.push_back(sample);
                 }
-                samples.push_back(sample);
+                imu_offset += batch;
+                imu_length -= batch;
             }
-            imu_offset += batch;
-            imu_length -= batch;
-        }
-        return samples;
+            return Insta360Samples{std::move(samples)};
+        };
+        return compact ? decodeSamples.operator()<Insta360ImuSample>() : decodeSamples.operator()<Insta360ScaledImuSample>();
     }
 } // namespace lfs::media::detail

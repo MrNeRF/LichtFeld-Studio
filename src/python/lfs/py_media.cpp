@@ -237,7 +237,7 @@ namespace lfs::python {
                 std::optional<Result<MediaDescription>> result;
                 { nb::gil_scoped_release release; result.emplace(MediaIngest::probe(path, options)); }
                 if (!*result) throw Exception(result->error());
-                return std::move(**result); }, nb::arg("path"), nb::arg("headers_only") = false, nb::arg("timeout_ms") = 10000, nb::arg("timed_metadata_stream") = nb::none(), nb::arg("timed_metadata_limits") = TimedMetadataLimits{}, nb::arg("insta360_imu") = false, "Inspect headers or stream information. Select a timed metadata stream to collect its packets, or enable insta360_imu to read compact IMU samples from the trailer in Headers mode.")
+                return std::move(**result); }, nb::arg("path"), nb::arg("headers_only") = false, nb::arg("timeout_ms") = 10000, nb::arg("timed_metadata_stream") = nb::none(), nb::arg("timed_metadata_limits") = TimedMetadataLimits{}, nb::arg("insta360_imu") = false, "Inspect headers or stream information. Select a timed metadata stream to collect its packets, or enable insta360_imu to read supported IMU samples from the trailer in Headers mode.")
             .def_static("extract_files", [](const IngestRequest& request, const FileExtraction& files, nb::object progress, nb::object cancelled) {
                 const auto callbacks = std::make_shared<Callbacks>(std::move(progress), std::move(cancelled));
                 const auto copy = withCallbacks(request, callbacks);

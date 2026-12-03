@@ -3,6 +3,7 @@
 #pragma once
 #include "media/media_probe.hpp"
 #include <cstddef>
+#include <variant>
 struct AVFormatContext;
 struct AVStream;
 struct AVRational;
@@ -17,7 +18,8 @@ namespace lfs::media::detail {
     [[nodiscard]] Result<TimedMetadataObservation> collectTimedMetadata(AVFormatContext*, int, const TimedMetadataLimits&);
 
     // Reads the trailer from the same input, after all other probe reads.
-    [[nodiscard]] Result<std::vector<Insta360ImuSample>> collectInsta360Imu(AVFormatContext*);
+    using Insta360Samples = std::variant<std::vector<Insta360ImuSample>, std::vector<Insta360ScaledImuSample>>;
+    [[nodiscard]] Result<Insta360Samples> collectInsta360Imu(AVFormatContext*);
 
     // Copies only demuxer-exposed static metadata, without reads or mutations.
     LFS_MEDIA_API void collectContextMetadata(const AVFormatContext*, MediaDescription&, const ContainerMetadataLimits& = {});

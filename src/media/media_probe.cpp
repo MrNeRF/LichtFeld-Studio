@@ -302,7 +302,10 @@ namespace lfs::media {
                 auto samples = detail::collectInsta360Imu(context.get());
                 if (!samples)
                     return samples.error();
-                description.insta360_imu = std::move(*samples);
+                if (auto* compact = std::get_if<std::vector<Insta360ImuSample>>(&*samples))
+                    description.insta360_imu = std::move(*compact);
+                else
+                    description.insta360_scaled_imu = std::get<std::vector<Insta360ScaledImuSample>>(std::move(*samples));
             }
             return description;
         } catch (const std::bad_alloc&) {
