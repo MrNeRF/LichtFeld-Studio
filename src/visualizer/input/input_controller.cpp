@@ -3430,9 +3430,7 @@ namespace lfs::vis {
                              lfs::core::path_to_utf8(dropped_path.filename()));
                     return;
                 }
-                cmd::ShowVideoExtractor{.video_path = dropped_path}.emit();
-                LOG_INFO("Opening video extractor via drag-and-drop: {}",
-                         lfs::core::path_to_utf8(dropped_path.filename()));
+                cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
         }

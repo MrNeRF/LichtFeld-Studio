@@ -1814,6 +1814,7 @@
     "cannot_open": "无法打开"
   },
   "file_drop": {
+    "open_video": "打开视频",
     "drop_video_project_separately": "请分别拖放视频和项目。列出的项目未被打开。",
     "supported_formats_detail": "支持的格式：.licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap，或数据集/采集目录",
     "blocked_during_training": "请先停止训练，再加载新场景。",

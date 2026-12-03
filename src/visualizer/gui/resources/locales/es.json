@@ -1814,6 +1814,7 @@
     "cannot_open": "No se puede abrir"
   },
   "file_drop": {
+    "open_video": "Abrir vídeo",
     "drop_video_project_separately": "Suelta los vídeos y proyectos por separado. Los elementos de la lista no se abrieron.",
     "supported_formats_detail": "Formatos compatibles: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap o directorios de datasets/capturas",
     "blocked_during_training": "Detén el entrenamiento antes de cargar una escena nueva.",

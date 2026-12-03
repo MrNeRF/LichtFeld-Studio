@@ -1814,6 +1814,7 @@
     "cannot_open": "열 수 없음"
   },
   "file_drop": {
+    "open_video": "동영상 열기",
     "drop_video_project_separately": "동영상과 프로젝트는 각각 따로 놓으세요. 목록의 항목은 열리지 않았습니다.",
     "supported_formats_detail": "지원 형식: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap 또는 데이터셋/캡처 디렉터리",
     "blocked_during_training": "새 장면을 불러오기 전에 학습을 중지하세요.",
