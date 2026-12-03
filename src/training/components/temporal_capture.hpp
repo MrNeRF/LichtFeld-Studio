@@ -10,30 +10,51 @@
 #include "core/path_utils.hpp"
 #include <optional>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace lfs::training {
+    inline constexpr auto COLMAP_CAPTURE_TIMESTAMPS = "frame_timestamps.json";
+
+    [[nodiscard]] inline bool is_synchronized_colmap_capture_manifest(const std::filesystem::path& path) {
+        std::error_code ec;
+        return path.filename() == COLMAP_CAPTURE_TIMESTAMPS &&
+               core::native_fs::is_regular_file(path, ec) &&
+               core::native_fs::is_directory(path.parent_path() / "sparse", ec);
+    }
+
     [[nodiscard]] inline std::optional<std::filesystem::path>
     temporal_capture_manifest_in_directory(const std::filesystem::path& directory) {
         auto manifest = directory / "sequence.json";
         std::error_code error;
-        if (!core::native_fs::is_regular_file(manifest, error))
-            return std::nullopt;
-        return manifest;
+        if (core::native_fs::is_regular_file(manifest, error))
+            return manifest;
+        const auto timing = directory / COLMAP_CAPTURE_TIMESTAMPS;
+        if (is_synchronized_colmap_capture_manifest(timing))
+            return timing;
+        return std::nullopt;
     }
+
+    struct SynchronizedColmapCapture {
+        std::vector<std::string> cameras;
+        std::size_t frame_count = 0;
+    };
 
     struct TemporalCaptureFrame {
         std::int64_t frame;
         double seconds;
         std::filesystem::path dataset;
+        std::shared_ptr<const SynchronizedColmapCapture> colmap;
     };
 
     // Exports identify the per-frame dataset directly. A capture plan instead
@@ -81,13 +102,77 @@ namespace lfs::training {
                 auto dataset = plan_directory / lfs::core::utf8_to_path(folder);
                 if (!exported_sequence)
                     dataset /= "dataset";
-                result.push_back({number, seconds, std::move(dataset)});
+                result.push_back({number, seconds, std::move(dataset), {}});
             }
             return result;
         } catch (const nlohmann::json::exception& e) {
             return invalid_capture(e.what(), LFS_SOURCE_SITE_CURRENT());
         }
     }
+    [[nodiscard]] inline lfs::Result<std::vector<TemporalCaptureFrame>>
+    parse_synchronized_colmap_capture(const nlohmann::json& timing, const std::filesystem::path& root) {
+        const auto invalid = [](std::string message) {
+            return lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                    .domain = lfs::ErrorDomain::Training,
+                                    .user_message = std::move(message),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+        };
+        const auto nanoseconds = [](const nlohmann::json& value) -> std::int64_t {
+            if (!value.is_number_integer() ||
+                (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+                return -1;
+            return value.get<std::int64_t>();
+        };
+        try {
+            const auto origin = nanoseconds(timing.at("logical_origin_timestamp_ns"));
+            const auto& cameras = timing.at("cameras");
+            if (origin < 0 || !cameras.is_object() || cameras.size() < 2)
+                return invalid("Synchronized COLMAP requires a nonnegative time origin and at least two cameras");
+
+            auto capture = std::make_shared<SynchronizedColmapCapture>();
+            capture->cameras.reserve(cameras.size());
+            const nlohmann::json* reference = nullptr;
+            for (const auto& [name, camera] : cameras.items()) {
+                if (name.empty() || name == "." || name == ".." ||
+                    name.find_first_of("/\\:") != std::string::npos || name.find('\0') != std::string::npos)
+                    return invalid("Invalid camera folder in synchronized COLMAP timestamps");
+                const auto& samples = camera.at("timestamp_ns");
+                if (!samples.is_array() || samples.size() < 2)
+                    return invalid(std::format("COLMAP camera '{}' requires at least two timestamps", name));
+                if (reference) {
+                    const auto same_stamp = [&](const auto& a, const auto& b) {
+                        return nanoseconds(a) >= origin && nanoseconds(a) == nanoseconds(b);
+                    };
+                    if (!std::ranges::equal(samples, *reference, same_stamp))
+                        return invalid(std::format("COLMAP camera '{}' does not share the synchronized timestamp sequence", name));
+                } else {
+                    reference = &samples;
+                }
+                capture->cameras.push_back(name);
+            }
+            std::vector<TemporalCaptureFrame> frames;
+            capture->frame_count = reference->size();
+            frames.reserve(capture->frame_count);
+            std::int64_t previous = -1;
+            for (const auto& sample : *reference) {
+                const auto time = nanoseconds(sample);
+                if (time < origin)
+                    return invalid("COLMAP timestamp must be an integer at or after the time origin");
+                if (time <= previous)
+                    return invalid("Synchronized COLMAP timestamps must be strictly increasing");
+                const double seconds = static_cast<double>(time - origin) / 1e9;
+                if (!frames.empty() && seconds <= frames.back().seconds)
+                    return invalid(std::format("COLMAP timestamps {} and {} ns cannot be distinguished relative to origin {} ns",
+                                               previous, time, origin));
+                frames.push_back({static_cast<std::int64_t>(frames.size()), seconds, root, capture});
+                previous = time;
+            }
+            return frames;
+        } catch (const nlohmann::json::exception& e) {
+            return invalid(e.what());
+        }
+    }
+
     // Resolve dataset references against the selected manifest location even
     // when file I/O uses a resolved path for provenance.
     [[nodiscard]] inline lfs::Result<std::vector<TemporalCaptureFrame>>
@@ -96,6 +181,8 @@ namespace lfs::training {
         auto manifest = core::param::read_config_json(manifest_path);
         if (!manifest)
             return std::move(manifest).error();
+        if (manifest_path.filename() == COLMAP_CAPTURE_TIMESTAMPS)
+            return parse_synchronized_colmap_capture(*manifest, dataset_base);
         auto frames = parse_temporal_capture(*manifest, dataset_base);
         if (!frames)
             return std::move(frames).error();

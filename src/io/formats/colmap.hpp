@@ -51,6 +51,9 @@ namespace lfs::io {
         std::vector<float> qvec = {1.0f, 0.0f, 0.0f, 0.0f};
         std::vector<float> tvec = {0.0f, 0.0f, 0.0f};
         std::vector<ImagePoint2D> points2D;
+        std::optional<double> capture_seconds = {};
+        std::string capture_camera_name = {};
+        int capture_camera_id = 0;
     };
 
     struct Point3DTrackElement {

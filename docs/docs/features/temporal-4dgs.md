@@ -16,6 +16,16 @@ LichtFeld Studio supports three related inputs. Their playback and training beha
 
 Create a project with **New Project** and select the dataset's `sequence.json` using **Browse sequence**. The project dialog reports the number of capture times and their duration. Keep the sequence manifest and the referenced per-frame dataset folders together when moving the project. The capture data remains external to the `.licht` project.
 
+### Open a synchronized COLMAP capture
+
+Use **New Project** or drag the capture directory or its `frame_timestamps.json` into the viewport. For headless training, pass the timestamp file to `--data-path` with `--temporal`. For MCP dataset loading, pass the timestamp file as the path. A directory passed to the generic MCP loader selects ordinary COLMAP loading.
+
+In the GUI runtime, loading the timestamp file through `scene.load_dataset` returns `pending: true` and the job ID `import.dataset`. Use `runtime.job.wait` or `runtime.job.describe` to check completion. Use `runtime.job.control` with `action: "cancel"` to stop preparation before the scene is replaced.
+
+The directory needs a COLMAP sparse model under `sparse/` with one fixed pose per camera, and consecutively numbered images in `images/<camera>/`. The timing file uses Open4DGS `logical_origin_timestamp_ns` and `cameras.<camera>.timestamp_ns` fields. The same image numbers and strictly increasing timestamps must be present for every camera. Use the camera folder name as the calibration image stem or use one of the recorded numbered images under that camera folder in the COLMAP image record. Keep extra calibration images outside the numbered image folders.
+
+For training, supply point cloud PLYs in `pcds/` named after the frame images in the camera whose folder name sorts first (for example `pcds/000000.ply`). Use the same zero padding as that camera. Seed files can cover a subset of instants. If no timed seed is supplied, LFS uses the existing COLMAP sparse points at the first active instant. Captures without seed points can still be previewed. Open4DGS keyframe NPZ files need their colored points exported to PLY before training in LFS.
+
 The Scene tree groups observations under their physical camera. Each observation carries its own capture time, so one camera group can contain views from many instants. Training switches apply to the camera group. Changing a child observation's training switch selects or deselects the whole group. The observations from different cameras that share a capture time form the synchronized multiview input to a training step.
 
 Open the **Training** panel and choose the desired strategy and renderer. In Auto mode, the proposed total is `max(6,000, 100 × active capture times)`. Views captured at the same time count once. For example, 24 active capture times propose 6,000 steps, while 74 propose 7,400. The GUI recalculates the proposal when the active camera selection changes.

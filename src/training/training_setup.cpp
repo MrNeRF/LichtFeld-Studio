@@ -25,6 +25,7 @@
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "dataset.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
@@ -39,6 +40,7 @@
 #include "trainer.hpp"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1020,7 +1022,8 @@ namespace lfs::training {
         const lfs::core::param::TrainingParameters& params,
         const std::stop_token stop,
         const bool allow_random_seed,
-        const bool load_seed_points = true) {
+        const bool load_seed_points = true,
+        const std::span<const lfs::io::ColmapTimedObservation> colmap_observations = {}) {
 
         auto data_loader = lfs::io::Loader::create();
 
@@ -1046,7 +1049,8 @@ namespace lfs::training {
                     .step = message}
                     .emit(); },
             .allow_random_seed = allow_random_seed,
-            .load_seed_points = load_seed_points};
+            .load_seed_points = load_seed_points,
+            .colmap_timed_observations = {colmap_observations.begin(), colmap_observations.end()}};
         if (stop.stop_possible())
             load_options.cancel_requested = [stop] { return stop.stop_requested(); };
 
@@ -1060,10 +1064,179 @@ namespace lfs::training {
         return loadTrainingDataWithSeedPolicy(params, {}, true);
     }
 
+    static std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSynchronizedColmapCapture(
+        const core::param::TrainingParameters& params,
+        const std::span<const TemporalCaptureFrame> frames,
+        const std::stop_token stop, const bool load_seed_points) {
+        const auto& capture = *frames.front().colmap;
+        const auto& root = frames.front().dataset;
+        const auto invalid = [](std::string message) {
+            return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                                    .domain = lfs::ErrorDomain::Training,
+                                                    .user_message = std::move(message),
+                                                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        const auto cancelled = [] {
+            return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::Cancelled,
+                                                    .domain = lfs::ErrorDomain::Training,
+                                                    .user_message = "Capture loading cancelled",
+                                                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        if (capture.cameras.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) / frames.size())
+            return invalid("Synchronized COLMAP observation count exceeds the supported range");
+
+        const auto relative_images = core::utf8_to_path(params.dataset.images);
+        const auto image_root = root / relative_images;
+        std::vector<lfs::io::ColmapTimedObservation> observations;
+        observations.reserve(capture.cameras.size() * frames.size());
+        std::vector<std::uint64_t> reference_numbers;
+        std::vector<std::filesystem::path> seed_stems;
+        for (const auto& camera : capture.cameras) {
+            if (stop.stop_requested())
+                return cancelled();
+            const auto directory = core::utf8_to_path(camera);
+            const auto folder = image_root / directory;
+            std::error_code ec;
+            auto entries = core::native_fs::directory_iterator(folder, ec);
+            if (ec)
+                return invalid(std::format("Cannot list COLMAP camera '{}' in '{}'", camera, core::path_to_utf8(folder)));
+            std::map<std::uint64_t, std::filesystem::path> images;
+            for (const auto end = std::filesystem::directory_iterator{}; entries != end; entries.increment(ec)) {
+                if (ec)
+                    break;
+                if (stop.stop_requested())
+                    return cancelled();
+                const auto& entry = *entries;
+                if (!lfs::io::is_image_file(entry.path()))
+                    continue;
+                if (!core::native_fs::entry_is_regular_file(folder, entry))
+                    return invalid(std::format("COLMAP observation '{}' is not a regular file", core::path_to_utf8(entry.path())));
+                const auto filename = entry.path().filename();
+                const auto stem = core::path_to_utf8(filename.stem());
+                std::uint64_t number = 0;
+                const auto [number_end, error] = std::from_chars(stem.data(), stem.data() + stem.size(), number);
+                if (error != std::errc{} || number_end != stem.data() + stem.size() ||
+                    !images.emplace(number, filename).second)
+                    return invalid(std::format("Invalid or duplicate numbered image '{}' for COLMAP camera '{}'",
+                                               core::path_to_utf8(filename), camera));
+            }
+            if (ec)
+                return invalid(std::format("Cannot list all images for COLMAP camera '{}': {}", camera, ec.message()));
+            if (images.size() != capture.frame_count)
+                return invalid(std::format("COLMAP camera '{}' has {} images for {} timestamps",
+                                           camera, images.size(), capture.frame_count));
+
+            const bool first_camera = reference_numbers.empty();
+            std::size_t index = 0;
+            auto active = frames.begin();
+            for (const auto& [number, filename] : images) {
+                if (first_camera) {
+                    if (!reference_numbers.empty() && number - reference_numbers.back() != 1)
+                        return invalid(std::format("COLMAP camera '{}' has a gap before image {}", camera, number));
+                    reference_numbers.push_back(number);
+                } else if (reference_numbers[index] != number) {
+                    return invalid(std::format("COLMAP camera '{}' has image {} where image {} is expected",
+                                               camera, number, reference_numbers[index]));
+                }
+                if (active != frames.end() && static_cast<std::size_t>(active->frame) == index) {
+                    const auto relative_image = (directory / filename).generic_u8string();
+                    observations.push_back({camera, {relative_image.begin(), relative_image.end()}, active->seconds});
+                    if (first_camera)
+                        seed_stems.push_back(filename.stem());
+                    ++active;
+                }
+                ++index;
+            }
+            if (active != frames.end())
+                return invalid(std::format("COLMAP camera '{}' could not resolve capture index {}", camera, active->frame));
+        }
+
+        std::vector<std::pair<std::size_t, std::filesystem::path>> timed_seeds;
+        if (load_seed_points) {
+            for (std::size_t i = 0; i < seed_stems.size(); ++i) {
+                if (stop.stop_requested())
+                    return cancelled();
+                auto seed = root / "pcds" / seed_stems[i];
+                seed += ".ply";
+                if (core::native_fs::is_regular_file(seed))
+                    timed_seeds.emplace_back(i, std::move(seed));
+            }
+        }
+
+        auto colmap_params = params;
+        colmap_params.dataset.data_path = root;
+        colmap_params.dataset.centralize_dataset = "off";
+        auto loaded = loadTrainingDataWithSeedPolicy(colmap_params, stop, false,
+                                                     load_seed_points && timed_seeds.empty(), observations);
+        if (!loaded)
+            return std::unexpected(lfs::io::to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT()));
+        auto* capture_scene = std::get_if<lfs::io::LoadedScene>(&loaded->data);
+        if (loaded->georeference)
+            return invalid("Synchronized COLMAP requires a local coordinate system shared by cameras and timed seeds");
+        if (!capture_scene || capture_scene->cameras.size() != observations.size())
+            return invalid("COLMAP calibration did not resolve every synchronized observation");
+        for (const auto& warning : loaded->warnings)
+            LOG_WARN("Synchronized COLMAP: {}", warning);
+
+        std::vector<TemporalTrainingFrame> result;
+        result.reserve(frames.size());
+        for (const auto& frame : frames)
+            result.push_back({frame.frame, frame.seconds, {}, loaded->images_have_alpha});
+        for (auto& camera : capture_scene->cameras) {
+            if (stop.stop_requested())
+                return cancelled();
+            if (!camera || !camera->has_image() || !camera->capture_seconds())
+                return invalid("A synchronized COLMAP observation has no image or capture time");
+            auto target = std::ranges::lower_bound(result, *camera->capture_seconds(), {}, &TemporalTrainingFrame::seconds);
+            if (target == result.end() || target->seconds != *camera->capture_seconds())
+                return invalid("A synchronized COLMAP observation has an unexpected capture time");
+            target->capture.cameras.push_back(std::move(camera));
+        }
+        if (!load_seed_points)
+            return result;
+
+        const auto available_ram = lfs::io::get_available_physical_memory();
+        const uint64_t seed_ram_budget =
+            available_ram ? std::max<uint64_t>(available_ram / 4, uint64_t{512} << 20) : 0;
+        uint64_t loaded_seed_bytes = 0;
+        for (const auto& [index, seed] : timed_seeds) {
+            if (stop.stop_requested())
+                return cancelled();
+            auto points = lfs::io::load_ply_point_cloud(seed, lfs::io::LoadOptions{
+                                                                  .cancel_requested = [stop] { return stop.stop_requested(); }});
+            if (stop.stop_requested())
+                return cancelled();
+            if (!points)
+                return invalid(std::format("Cannot load synchronized COLMAP seed '{}': {}",
+                                           core::path_to_utf8(seed), points.error()));
+            const uint64_t cloud_bytes =
+                (points->means.is_valid() ? points->means.bytes() : 0) +
+                (points->colors.is_valid() ? points->colors.bytes() : 0);
+            if (seed_ram_budget && cloud_bytes > seed_ram_budget - loaded_seed_bytes) {
+                return std::unexpected(lfs::make_error({
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = std::format(
+                        "Synchronized COLMAP timed seeds exceed the host memory budget ({:.1f} MiB limit)",
+                        static_cast<double>(seed_ram_budget) / (1024.0 * 1024.0)),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            loaded_seed_bytes += cloud_bytes;
+            result[index].capture.point_cloud = std::make_shared<core::PointCloud>(std::move(*points));
+        }
+        if (timed_seeds.empty())
+            result.front().capture.point_cloud = std::move(capture_scene->point_cloud);
+        return result;
+    }
+
     static std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalCapture(
         const lfs::core::param::TrainingParameters& params,
         const std::span<const TemporalCaptureFrame> frames,
         const std::stop_token stop, const bool load_seed_points = true) {
+        if (!frames.empty() && frames.front().colmap)
+            return loadSynchronizedColmapCapture(params, frames, stop, load_seed_points);
+
         auto frame_params = params;
         frame_params.dataset.centralize_dataset = "off";
         std::vector<TemporalTrainingFrame> result;

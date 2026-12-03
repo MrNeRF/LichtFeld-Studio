@@ -42,6 +42,7 @@
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller.hpp"
 #include "training/components/ppisp_file.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/noise_infill.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
@@ -3333,12 +3334,23 @@ namespace lfs::vis {
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
 
+            const bool explicit_colmap_capture = !dataset_params.temporal_training &&
+                                                 lfs::training::is_synchronized_colmap_capture_manifest(path);
+            dataset_params.temporal_training |= explicit_colmap_capture;
             if (dataset_params.temporal_training) {
                 auto loaded = lfs::training::loadTemporalDatasetPreview(dataset_params);
                 if (!loaded) {
                     const auto error = loaded.error().format();
                     state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
                     return std::unexpected(error);
+                }
+                auto* const gui = services().guiOrNull();
+                auto* const viewer = gui ? gui->getViewer() : nullptr;
+                // The synchronous caller must validate the capture before replacing the project.
+                if (explicit_colmap_capture && viewer && !viewer->resetUntitledSessionForReplaceLoad()) {
+                    std::string error = "Failed to reset the project for dataset replacement.";
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    return std::unexpected(std::move(error));
                 }
                 auto result = applyLoadedDataset(path, dataset_params, std::move(*loaded));
                 state::DatasetLoadCompleted{

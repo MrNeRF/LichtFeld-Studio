@@ -3450,15 +3450,17 @@ namespace lfs::io {
                     calibration.radial_distortion,
                     calibration.tangential_distortion,
                     calibration.camera_model_type,
-                    img.name,
+                    img.capture_seconds ? img.capture_camera_name : img.name,
                     image_path,
                     mask_path,
                     cam_data.width,
                     cam_data.height,
                     camera_indices[i],
-                    static_cast<int>(img.camera_id),
+                    img.capture_seconds ? img.capture_camera_id : static_cast<int>(img.camera_id),
                     depth_path,
                     normal_path);
+                if (img.capture_seconds)
+                    camera->set_capture_seconds(*img.capture_seconds);
                 // The probed prior sizes decide whether the priors travel at their own size, and size the loader's slots.
                 camera->set_prior_sizes({output.depth_sizes[0], output.depth_sizes[1]},
                                         {output.normal_sizes[0], output.normal_sizes[1]});
@@ -4767,6 +4769,54 @@ namespace lfs::io {
         }
     }
 
+    static Result<void> expand_colmap_timed_observations(
+        std::vector<ImageData>& images, const LoadOptions& options, const fs::path& base) {
+        if (options.colmap_timed_observations.empty())
+            return {};
+        std::unordered_map<std::string, const ImageData*> poses;
+        std::unordered_set<std::string> requested;
+        for (const auto& observation : options.colmap_timed_observations)
+            requested.insert(observation.camera_name);
+        for (const auto& image : images) {
+            const auto path = lfs::core::utf8_to_path(image.name);
+            const auto stem = lfs::core::path_to_utf8(path.stem());
+            const auto parent = lfs::core::path_to_utf8(path.parent_path().filename());
+            if (stem != parent && requested.contains(stem) && requested.contains(parent))
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("COLMAP calibration image '{}' matches two timed cameras", image.name), base);
+            const auto& key = requested.contains(stem) ? stem : parent;
+            if (requested.contains(key) && !poses.emplace(key, &image).second)
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("Multiple COLMAP calibration images for camera '{}'", key), base);
+        }
+        if (poses.size() != requested.size() || images.size() != poses.size())
+            return make_error(ErrorCode::INVALID_DATASET,
+                              std::format("Expected one COLMAP pose per timed camera ({} cameras, {} poses, {} matched)",
+                                          requested.size(), images.size(), poses.size()),
+                              base);
+
+        std::vector<ImageData> expanded;
+        expanded.reserve(options.colmap_timed_observations.size());
+        for (const auto& observation : options.colmap_timed_observations) {
+            throw_if_load_cancel_requested(options);
+            const auto& pose = *poses.at(observation.camera_name);
+            if (pose.image_id > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("COLMAP calibration image ID exceeds the camera range for '{}'", observation.camera_name),
+                                  base);
+            expanded.push_back({.image_id = static_cast<std::uint32_t>(expanded.size() + 1),
+                                .camera_id = pose.camera_id,
+                                .name = observation.relative_image,
+                                .qvec = pose.qvec,
+                                .tvec = pose.tvec,
+                                .capture_seconds = observation.seconds,
+                                .capture_camera_name = observation.camera_name,
+                                .capture_camera_id = static_cast<int>(pose.image_id)});
+        }
+        images = std::move(expanded);
+        return {};
+    }
+
     Result<LoadOutcome<std::tuple<std::vector<std::shared_ptr<Camera>>, Tensor>>>
     read_colmap_cameras_and_images(const std::filesystem::path& base,
                                    const std::string& images_folder,
@@ -4788,6 +4838,8 @@ namespace lfs::io {
             auto images = read_images_binary(images_file, options, &pose_tally, &point2d_tally);
             if (point_records)
                 record_views(images, cam_map, *point_records);
+            if (auto expanded = expand_colmap_timed_observations(images, options, base); !expanded)
+                return std::unexpected(expanded.error());
 
             auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cam_map, options);
             if (!validation) {
@@ -4914,6 +4966,8 @@ namespace lfs::io {
             auto images = read_images_text_camera_metadata_only(images_file, options, &pose_tally);
             if (point_records)
                 record_views(images, cam_map, *point_records);
+            if (auto expanded = expand_colmap_timed_observations(images, options, base); !expanded)
+                return std::unexpected(expanded.error());
 
             auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cam_map, options);
             if (!validation) {

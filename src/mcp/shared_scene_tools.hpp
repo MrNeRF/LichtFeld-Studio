@@ -17,9 +17,11 @@
 namespace lfs::mcp {
 
     struct SharedSceneToolBackend {
+        enum class DatasetLoad { Completed,
+                                 Queued };
         using LoadDatasetHandler =
-            std::function<std::expected<void, std::string>(const std::filesystem::path&,
-                                                           const core::param::TrainingParameters&)>;
+            std::function<std::expected<DatasetLoad, std::string>(const std::filesystem::path&,
+                                                                  const core::param::TrainingParameters&)>;
         using PathHandler =
             std::function<std::expected<void, std::string>(const std::filesystem::path&)>;
         using SavePlyHandler =

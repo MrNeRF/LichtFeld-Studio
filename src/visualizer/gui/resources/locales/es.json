@@ -3229,6 +3229,8 @@
     "scroll_panel_tabs_down": "Desplazar pestañas de panel hacia abajo"
   },
   "runtime": {
+    "import_scene_busy": "Espera a que termine la operación en la escena y vuelve a intentar la importación.",
+    "import_project_reset_failed": "No se pudo restablecer el proyecto para importar el conjunto de datos.",
     "apriltag_scan": "Escaneo de AprilTags",
     "apriltag_worker_required": "El escaneo de AprilTags debe ejecutarse en un script del editor en segundo plano o mediante la tarea MCP",
     "apriltag_scanning": "Buscando AprilTags",

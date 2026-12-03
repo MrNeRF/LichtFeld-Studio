@@ -201,6 +201,25 @@ namespace lfs::vis {
         EXPECT_FALSE(config);
     }
 
+    TEST_F(InputControllerFocusTest, DroppedSynchronizedColmapFolderAndTimingOpenDatasetImport) {
+        lfs::test::licht::TemporaryDirectory directory;
+        ASSERT_TRUE(std::filesystem::create_directories(directory.path / "sparse" / "0"));
+        const auto timing = directory.path / "frame_timestamps.json";
+        std::ofstream(timing) << R"({"logical_origin_timestamp_ns":0,"cameras":{"cam0":{"timestamp_ns":[0,1]},"cam1":{"timestamp_ns":[0,1]}}})";
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        std::optional<std::filesystem::path> opened;
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::cmd::ShowNewProjectDialog>([&](const auto& event) { opened = event.source_path; });
+
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_EQ(opened, directory.path);
+        opened.reset();
+
+        controller.handleFileDrop({core::path_to_utf8(timing)});
+        EXPECT_EQ(opened, timing);
+    }
+
     TEST_F(InputControllerFocusTest, WalkRejectionDoesNotEscapeNativeDispatch) {
         SceneManager manager;
         services().set(&manager);
