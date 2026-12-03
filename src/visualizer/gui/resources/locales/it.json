@@ -4134,6 +4134,7 @@
   "external_training.result_best": "Miglior valutato: passo {step} · {count} gaussiane · SH{degree}",
   "external_training.result_last": "Ultimo salvato: passo {step} · {count} gaussiane · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "Avvio del tracciamento della camera",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

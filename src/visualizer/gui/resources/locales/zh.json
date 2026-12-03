@@ -4134,6 +4134,7 @@
   "external_training.result_best": "最佳评估：步数 {step} · {count} 个高斯 · SH{degree}",
   "external_training.result_last": "最后保存：步数 {step} · {count} 个高斯 · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "正在启动相机跟踪",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

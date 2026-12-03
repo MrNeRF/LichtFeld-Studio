@@ -4134,6 +4134,7 @@
   "external_training.result_best": "Meilleure évaluation : étape {step} · {count} gaussiennes · SH{degree}",
   "external_training.result_last": "Dernier enregistrement : étape {step} · {count} gaussiennes · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "Démarrage du suivi de la caméra",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",
