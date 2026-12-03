@@ -21,6 +21,7 @@
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/animated_splat_container.hpp"
 #include "io/formats/ply.hpp"
 #include "io/loader.hpp"
 #include "io/project_document.hpp"
@@ -879,6 +880,123 @@ namespace {
         EXPECT_NE(stdout_text.find(lfs::core::path_to_utf8(output.filename())),
                   std::string::npos);
         EXPECT_NE(stdout_text.find("1 skipped"), std::string::npos);
+    }
+
+    TEST_F(ConverterLichtTest, TrigsbinRejectsAliasedOomBombAndCorruptInputs) {
+        auto model = make_splat(4);
+        model->temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(4);
+        for (auto& r : *rows)
+            r[2] = 1.0;
+        model->temporal_rows = rows;
+        const auto good = temp_dir / "good.trigsbin";
+        ASSERT_TRUE(save_trigsbin(*model, good, 2.0));
+
+        // 1. Bad magic rejected
+        const auto bad_magic = temp_dir / "bad_magic.trigsbin";
+        {
+            std::ofstream out(bad_magic, std::ios::binary);
+            const std::string garbage(128, 'X');
+            out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+        }
+        auto loader = Loader::create();
+        EXPECT_FALSE(loader->load(bad_magic));
+
+        // 2. Truncated file rejected
+        std::string raw;
+        {
+            std::ifstream in(good, std::ios::binary);
+            raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        ASSERT_GT(raw.size(), 64u);
+        const auto truncated = temp_dir / "truncated.trigsbin";
+        {
+            std::ofstream out(truncated, std::ios::binary);
+            out.write(raw.data(), static_cast<std::streamsize>(raw.size() - 4));
+        }
+        EXPECT_FALSE(loader->load(truncated));
+
+        // 3. Pathological aliasing bomb (>64 MiB logical expansion from tiny payload) rejected
+        const uint64_t payload_bytes = 64 * 1024; // 64 KiB payload
+        const size_t n = 4096;                    // 4096 * 4 * 4 = 64 KiB max per tensor
+        const auto desc = [&](std::vector<size_t> shape, size_t bytes) {
+            return nlohmann::json{{"dtype", "float32"}, {"shape", shape}, {"byteOffset", 0}, {"byteLength", bytes}};
+        };
+        nlohmann::json group{
+            {"count", n},
+            {"shCoeffCount", 0},
+            {"tensors", {{"means", desc({n, 3}, n * 12)}, {"scales", desc({n, 3}, n * 12)}, {"quats", desc({n, 4}, n * 16)}, {"opacities", desc({n}, n * 4)}, {"sh0", desc({n, 1, 3}, n * 12)}}},
+        };
+        // 400 clips aliasing the same 64 KiB payload -> ~91 MiB attribute expansion (> 64 MiB cap)
+        nlohmann::json clips = nlohmann::json::array();
+        for (int c = 0; c < 400; ++c) {
+            clips.push_back({
+                {"id", "c" + std::to_string(c)},
+                {"global", {{"frameStart", 0}, {"activeFrameStart", 0}, {"activeFrameEndExclusive", 2}, {"coreFrameStart", 0}, {"coreFrameEndExclusive", 2}}},
+                {"local", {{"frameStart", 0}}},
+                {"render", {{"fadeInFrames", 0}, {"fadeOutFrames", 0}}},
+                {"static", group},
+                {"dynamic", {{"count", 0}, {"shCoeffCount", 0}, {"tensors", nlohmann::json::object()}}},
+            });
+        }
+        nlohmann::json bomb_manifest{
+            {"format", "trigs.runtime"},
+            {"version", 1},
+            {"timeline", {{"frameRate", 2.0}, {"totalFrames", 2}}},
+            {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"}, {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"}}},
+            {"clips", std::move(clips)},
+        };
+        const auto manifest_str = bomb_manifest.dump();
+        const uint64_t payload_offset = (64 + manifest_str.size() + 63) & ~uint64_t{63};
+        const animated::Header hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 0, 64, manifest_str.size(), payload_offset, payload_bytes, 0, 0};
+        const auto bomb_path = temp_dir / "alias_bomb.trigsbin";
+        {
+            std::ofstream out(bomb_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(manifest_str.data(), static_cast<std::streamsize>(manifest_str.size()));
+            const std::string pad(payload_offset - sizeof(hdr) - manifest_str.size(), '\0');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            const std::vector<char> zeros(payload_bytes, 0);
+            out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        const auto bomb_res = loader->load(bomb_path);
+        ASSERT_FALSE(bomb_res);
+        EXPECT_NE(bomb_res.error().message.find("aliasing"), std::string::npos);
+
+        // 4. Non-finite float16 attribute rejected
+        const auto fp16_desc = [&](std::vector<size_t> shape, size_t bytes) {
+            return nlohmann::json{{"dtype", "float16"}, {"shape", shape}, {"byteOffset", 0}, {"byteLength", bytes}};
+        };
+        nlohmann::json nan_manifest{
+            {"format", "trigs.runtime"},
+            {"version", 1},
+            {"timeline", {{"frameRate", 2.0}, {"totalFrames", 2}}},
+            {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"}, {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"}}},
+            {"clips", nlohmann::json::array({{
+                          {"id", "c0"},
+                          {"global", {{"frameStart", 0}, {"activeFrameStart", 0}, {"activeFrameEndExclusive", 2}, {"coreFrameStart", 0}, {"coreFrameEndExclusive", 2}}},
+                          {"local", {{"frameStart", 0}}},
+                          {"render", {{"fadeInFrames", 0}, {"fadeOutFrames", 0}}},
+                          {"static", {{"count", 1}, {"shCoeffCount", 0}, {"tensors", {{"means", fp16_desc({1, 3}, 6)}, {"scales", fp16_desc({1, 3}, 6)}, {"quats", fp16_desc({1, 4}, 8)}, {"opacities", fp16_desc({1}, 2)}, {"sh0", fp16_desc({1, 1, 3}, 6)}}}}},
+                          {"dynamic", {{"count", 0}, {"shCoeffCount", 0}, {"tensors", nlohmann::json::object()}}},
+                      }})},
+        };
+        const auto nan_str = nan_manifest.dump();
+        const uint64_t nan_payload_offset = (64 + nan_str.size() + 63) & ~uint64_t{63};
+        const animated::Header nan_hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 0, 64, nan_str.size(), nan_payload_offset, 16, 0, 0};
+        const auto nan_path = temp_dir / "fp16_nan.trigsbin";
+        {
+            std::ofstream out(nan_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&nan_hdr), sizeof(nan_hdr));
+            out.write(nan_str.data(), static_cast<std::streamsize>(nan_str.size()));
+            const std::string pad(nan_payload_offset - sizeof(nan_hdr) - nan_str.size(), '\0');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            const std::array<uint16_t, 8> nan_payload{0x7e00, 0x7e00, 0x7e00, 0x7e00, 0, 0, 0, 0};
+            out.write(reinterpret_cast<const char*>(nan_payload.data()), sizeof(nan_payload));
+        }
+        const auto nan_res = loader->load(nan_path);
+        ASSERT_FALSE(nan_res);
+        EXPECT_NE(nan_res.error().message.find("Non-finite"), std::string::npos);
     }
 
 } // namespace

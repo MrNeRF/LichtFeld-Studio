@@ -6,10 +6,12 @@
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "io/atomic_output.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 
@@ -118,6 +120,14 @@ namespace lfs::io::trigsbin {
 
         std::vector<Group> groups;
         size_t rows = 0, rest = 0;
+        uint64_t total_attribute_bytes = 0;
+        // Multiple clips may share a static buffer, but unbounded aliasing of a tiny
+        // payload across many groups can amplify a small file into tens of gigabytes.
+        const uint64_t max_aliased_attribute_bytes =
+            std::max<uint64_t>(file.header.payload_bytes <= std::numeric_limits<uint64_t>::max() / 8
+                                   ? file.header.payload_bytes * 8
+                                   : std::numeric_limits<uint64_t>::max(),
+                               uint64_t{64} << 20);
         const auto add_group = [&](const json& group, bool dynamic, int clip) {
             const auto n = integer(group.at("count"));
             if (n < 0 || static_cast<size_t>(n) > INT32_MAX - rows)
@@ -131,6 +141,10 @@ namespace lfs::io::trigsbin {
                 if (field == 5 && value.sh_rest == 0 && !tensors.contains(names[field]))
                     continue;
                 value.attributes[field] = attribute(file, tensors.at(names[field]), shape(value.rows, value.sh_rest, field));
+                const uint64_t attr_bytes = static_cast<uint64_t>(value.attributes[field].count) * value.attributes[field].width;
+                if (attr_bytes > max_aliased_attribute_bytes - total_attribute_bytes)
+                    throw std::runtime_error("TRiGS tensor aliasing exceeds allowed payload expansion");
+                total_attribute_bytes += attr_bytes;
             }
             rows += value.rows;
             rest = std::max(rest, value.sh_rest);
@@ -160,6 +174,14 @@ namespace lfs::io::trigsbin {
             throw std::runtime_error("TRiGS asset contains no Gaussians");
         if (options.validate_only)
             return {};
+
+        const uint64_t bytes_per_row =
+            sizeof(core::TemporalSplatRow) + (14 + rest * 3) * sizeof(float);
+        if (rows > std::numeric_limits<uint64_t>::max() / bytes_per_row)
+            throw std::runtime_error("Decoded TRiGS model exceeds host memory limits");
+        const uint64_t model_bytes = static_cast<uint64_t>(rows) * bytes_per_row;
+        if (const auto available = get_available_physical_memory(); available && model_bytes > available)
+            throw std::runtime_error("Decoded TRiGS model exceeds available host memory");
 
         const auto cpu = core::Device::CPU;
         auto means = Tensor::empty({rows, 3}, cpu);
