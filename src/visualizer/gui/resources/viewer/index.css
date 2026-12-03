@@ -417,6 +417,7 @@ button {
 #settingsPanel > .settingsRow > .sensLabel {
   cursor: default;
   white-space: nowrap;
+  min-width: 48px;
 }
 #settingsPanel > .settingsRow > .sensSlider {
   flex-grow: 1;
@@ -427,10 +428,6 @@ button {
   min-width: 44px;
   text-align: center;
   white-space: nowrap;
-}
-#settingsPanel > .settingsRow > #sensReset {
-  flex-grow: 0;
-  padding: 10px 12px;
 }
 
 /* screenshotPanel */

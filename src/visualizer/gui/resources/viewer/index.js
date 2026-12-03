@@ -100581,6 +100581,7 @@ const initUI = (global) => {
         ['zoomsens', dom.zoomSlider, dom.zoomValue],
         ['movesens', dom.moveSlider, dom.moveValue]
     ];
+    let resettingSens = false;
     for (const [name, slider, label] of sensControls) {
         const updateSens = () => {
             slider.value = state[name];
@@ -100591,14 +100592,22 @@ const initUI = (global) => {
         });
         events.on(`${name}:changed`, (value) => {
             updateSens();
-            saveControlPref(name, value);
+            // do not persist the programmatic reset back into storage
+            if (!resettingSens) {
+                saveControlPref(name, value);
+            }
         });
         updateSens();
     }
     dom.sensReset.addEventListener('click', () => {
+        // clear the saved prefs and return to the export defaults (URL
+        // parameter or 1), like Reset FOV does for defaultFov
+        clearControlPrefs();
+        resettingSens = true;
         for (const [name] of sensControls) {
-            state[name] = 1;
+            state[name] = state.sensDefaults[name];
         }
+        resettingSens = false;
     });
     // update UI based on touch joystick updates
     events.on('touchJoystickUpdate', (base, stick) => {
@@ -102973,13 +102982,16 @@ const loadSkybox = (app, url) => {
     });
 };
 // Navigation sensitivity prefs (issue #4265): orbit/look, zoom and fly-move
-// speed multipliers. Defaults to 1 (current behavior), can be overridden per
-// export with URL parameters (rotsens/zoomsens/movesens, e.g. ?zoomsens=0.5)
-// and persist per user via localStorage once adjusted in the settings panel.
+// speed multipliers. Defaults to 1 (current behavior). Precedence: explicit
+// URL parameters (rotsens/zoomsens/movesens, e.g. ?zoomsens=0.5) win over
+// values persisted in localStorage, so an export with baked parameters keeps
+// working even though file:// exports all share one localStorage bucket.
 const controlPrefsKey = 'lichtfeld-viewer-control-prefs';
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const loadControlPrefs = () => {
     try {
-        return JSON.parse(localStorage.getItem(controlPrefsKey)) ?? {};
+        const prefs = JSON.parse(localStorage.getItem(controlPrefsKey));
+        return isPlainObject(prefs) ? prefs : {};
     } catch (err) {
         return {};
     }
@@ -102993,16 +103005,26 @@ const saveControlPref = (name, value) => {
         // storage unavailable (private mode, sandboxed iframe), ignore
     }
 };
+const clearControlPrefs = () => {
+    try {
+        localStorage.removeItem(controlPrefsKey);
+    } catch (err) {
+        // storage unavailable, nothing to clear
+    }
+};
+const clampSensitivity = (value) => math.clamp(value, 0.1, 3);
+const getSensitivityDefault = (urlValue) => {
+    return Number.isFinite(urlValue) ? clampSensitivity(urlValue) : 1;
+};
 const getSensitivity = (name, urlValue) => {
-    const prefs = loadControlPrefs();
-    let value = 1;
     if (Number.isFinite(urlValue)) {
-        value = urlValue;
+        return clampSensitivity(urlValue);
     }
+    const prefs = loadControlPrefs();
     if (Number.isFinite(prefs[name])) {
-        value = prefs[name];
+        return clampSensitivity(prefs[name]);
     }
-    return math.clamp(value, 0.1, 3);
+    return 1;
 };
 const main = (app, camera, settingsJson, config) => {
     const events = new EventHandler();
@@ -103026,7 +103048,14 @@ const main = (app, camera, settingsJson, config) => {
         defaultFov: initialFov,
         rotsens: getSensitivity('rotsens', config.rotsens),
         zoomsens: getSensitivity('zoomsens', config.zoomsens),
-        movesens: getSensitivity('movesens', config.movesens)
+        movesens: getSensitivity('movesens', config.movesens),
+        // reset target for the sensitivity sliders (like defaultFov):
+        // the URL parameter when present, otherwise 1
+        sensDefaults: {
+            rotsens: getSensitivityDefault(config.rotsens),
+            zoomsens: getSensitivityDefault(config.zoomsens),
+            movesens: getSensitivityDefault(config.movesens)
+        }
     });
     const global = {
         app,
