@@ -28,6 +28,7 @@
 #include "io/project_operations.hpp"
 #include "io/temporal_ply.hpp"
 #include "rendering/mesh2splat.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -35,6 +36,7 @@
 #include <fstream>
 #include <iostream>
 #include <istream>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <print>
 
@@ -384,6 +386,73 @@ namespace lfs::app {
             return true;
         }
 
+        bool saveSampledSequence(const SplatData& model, const std::filesystem::path& output, const double fps,
+                                 const core::ProvenanceStamp& provenance) {
+            if (!model.has_temporal_motion()) {
+                std::println(stderr, "  Error: input has no temporal motion");
+                return false;
+            }
+            const auto range = *model.temporal_time_range;
+            const double steps = std::floor((range.last_seconds - range.first_seconds) * fps + 1e-8);
+            if (!range.valid() || !std::isfinite(steps) || steps >= 1000000) {
+                std::println(stderr, "  Error: capture interval at {} FPS exceeds the six-digit frame range", fps);
+                return false;
+            }
+            if (const auto parent = io::ensure_output_parent_directory(output); !parent) {
+                std::println(stderr, "  Error: {}", parent.error().message);
+                return false;
+            }
+            const auto staging = io::make_atomic_temp_output_path(output);
+            std::error_code ec;
+            if (!core::native_fs::create_directory(staging, ec)) {
+                std::println(stderr, "  Error creating sequence staging directory '{}': {}", path_to_utf8(staging), ec.message());
+                return false;
+            }
+            struct Cleanup {
+                const std::filesystem::path& directory;
+                ~Cleanup() {
+                    std::error_code ignored;
+                    core::native_fs::remove_all(directory, ignored);
+                }
+            } cleanup{staging};
+
+            const auto count = static_cast<size_t>(steps) + 1;
+            auto host = Tensor::empty({model.size(), training::temporal_motion_words}, Device::CPU, DataType::Int32);
+            training::pack_temporal_motion_rows(model, host.ptr<std::int32_t>());
+            const auto motion = host.cuda();
+            host = {};
+            const auto means = model.means_raw().cuda();
+            const auto rotations = model.rotation_raw().cuda();
+            const auto logits = model.opacity_raw().cuda();
+            const auto device = model.means_raw().device();
+            nlohmann::json frames = nlohmann::json::array();
+            for (size_t i = 0; i < count; ++i) {
+                const double time = std::min(range.last_seconds, range.first_seconds + static_cast<double>(i) / fps);
+                auto pose = training::deform_temporal_tensors(means, rotations, logits, {.motion = motion, .seconds = time}, nullptr);
+                auto frame = model.render_pose(pose.means.to(device), pose.rotations.to(device), pose.logits.to(device));
+                const auto name = std::format("frame_{:06}.ply", i);
+                if (auto result = io::save_ply(frame, {.output_path = staging / name, .binary = true, .provenance = provenance}); !result) {
+                    std::println(stderr, "  Error writing {}: {}", name, result.error().message);
+                    return false;
+                }
+                frames.push_back(name);
+            }
+            std::ofstream manifest(lfs::core::native_fs::native_path(staging / "sequence.json"), std::ios::binary);
+            manifest << nlohmann::json{{"type", "lichtfeld.splat_sequence"}, {"version", 1}, {"fps", fps}, {"frames", std::move(frames)}}.dump();
+            manifest.close();
+            if (!manifest || core::native_fs::exists(output)) {
+                std::println(stderr, "  Error: cannot publish sequence to '{}'", path_to_utf8(output));
+                return false;
+            }
+            core::native_fs::rename(staging, output, ec);
+            if (ec) {
+                std::println(stderr, "  Error publishing '{}': {}", path_to_utf8(output), ec.message());
+                return false;
+            }
+            std::println("  Saved {} frames at {} FPS", count, fps);
+            return true;
+        }
+
         bool convertFile(
             const std::filesystem::path& input,
             const std::filesystem::path& output,
@@ -453,6 +522,10 @@ namespace lfs::app {
 
                 splat = std::move(*splat_ptr);
             }
+            if (params.sequence_fps && !playback.rows.empty()) {
+                splat->temporal_time_range = TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
+                splat->temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(playback.rows));
+            }
             if (params.format != param::OutputFormat::RAD && splat->lod_tree && splat->lod_tree->has_tree()) {
                 auto leaves = lfs::core::extract_lod_leaves(*splat);
                 if (!leaves) {
@@ -469,6 +542,9 @@ namespace lfs::app {
                 truncateSHDegree(*splat, params.sh_degree);
                 std::println("  Set SH degree {}", params.sh_degree);
             }
+
+            if (params.sequence_fps)
+                return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
 
             ConvertProgressBar bar;
             if (!playback.rows.empty()) {
@@ -561,6 +637,21 @@ namespace lfs::app {
     } // namespace
 
     int run_converter(const param::ConvertParameters& params) {
+        if (params.sequence_fps) {
+            if (!params.valid_sequence_output() ||
+                (!isPlyExtension(params.input_path) && !isLichtExtension(params.input_path)) ||
+                !core::native_fs::is_regular_file(params.input_path) || core::native_fs::exists(params.output_path)) {
+                std::println(stderr, "Error: sampling requires a temporal PLY or .licht file, 1-240 FPS and a new output directory");
+                return 1;
+            }
+            try {
+                return convertFile(params.input_path, params.output_path, params, false) ? 0 : 1;
+            } catch (const std::exception& error) {
+                LOG_ERROR("Temporal sequence sampling failed: {}", error.what());
+                std::println(stderr, "Error sampling temporal sequence: {}", error.what());
+                return 1;
+            }
+        }
         const auto files = getInputFiles(params.input_path, CONVERT_EXTENSIONS);
         if (files.empty()) {
             LOG_ERROR("No convertible files in: {}", path_to_utf8(params.input_path));

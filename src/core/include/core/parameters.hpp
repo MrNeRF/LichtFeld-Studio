@@ -765,6 +765,11 @@ namespace lfs::core {
 
         // Parameters for the convert command
         struct LFS_CORE_API ConvertParameters {
+            std::optional<double> sequence_fps;
+            [[nodiscard]] bool valid_sequence_output() const {
+                return sequence_fps && *sequence_fps >= 1.0 && *sequence_fps <= 240.0 &&
+                       format == OutputFormat::PLY && !output_path.empty();
+            }
             std::filesystem::path input_path;
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;

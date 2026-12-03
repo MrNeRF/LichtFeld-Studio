@@ -120,7 +120,7 @@ add_executable(lichtfeld_collision_tests test_collision.cpp
 target_compile_features(lichtfeld_collision_tests PRIVATE cxx_std_23)
 target_compile_definitions(lichtfeld_collision_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
 target_include_directories(lichtfeld_collision_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/app/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/external)
-target_link_libraries(lichtfeld_collision_tests PRIVATE lfs_io lfs_core lfs_rendering GTest::gtest_main CUDA::cudart CUDA::cuda_driver LibArchive::LibArchive)
+target_link_libraries(lichtfeld_collision_tests PRIVATE lfs_io lfs_core lfs_rendering lfs_training_kernels GTest::gtest_main CUDA::cudart CUDA::cuda_driver LibArchive::LibArchive)
 add_test(NAME lichtfeld.collision COMMAND lichtfeld_collision_tests --gtest_filter=-CollisionGpu.*)
 add_test(NAME lichtfeld.collision_gpu COMMAND lichtfeld_collision_tests --gtest_filter=CollisionGpu.*)
 set_tests_properties(lichtfeld.collision PROPERTIES LABELS "cpu;collision")

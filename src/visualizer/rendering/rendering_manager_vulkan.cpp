@@ -72,10 +72,7 @@ namespace lfs::vis {
                 }))
                 return {};
 
-            using lfs::training::decode_temporal_motion_row;
-            using lfs::training::TemporalMotion;
-            constexpr auto word_count = sizeof(TemporalMotion) / sizeof(std::int32_t);
-            static_assert(sizeof(TemporalMotion) % sizeof(std::int32_t) == 0);
+            constexpr auto word_count = lfs::training::temporal_motion_words;
             auto host = core::Tensor::empty({model.size(), word_count}, core::Device::CPU, core::DataType::Int32);
             auto* destination = host.ptr<std::int32_t>();
             size_t offset = 0;
@@ -84,15 +81,7 @@ namespace lfs::vis {
                 if (!source || source->size() > model.size() - offset)
                     return {};
                 ranges.emplace_back(slot.node->uuid, source->size());
-                const bool temporal = source->has_temporal_motion();
-                for (size_t i = 0; i < source->size(); ++i) {
-                    TemporalMotion motion;
-                    motion.is_static = true;
-                    if (temporal) {
-                        motion = decode_temporal_motion_row((*source->temporal_rows)[i]);
-                    }
-                    std::memcpy(destination + (offset + i) * word_count, &motion, sizeof(motion));
-                }
+                lfs::training::pack_temporal_motion_rows(*source, destination + offset * word_count);
                 offset += source->size();
             }
             return offset == model.size() ? host.cuda() : core::Tensor{};

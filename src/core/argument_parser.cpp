@@ -2379,7 +2379,7 @@ namespace {
 
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
-    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\n";
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =
@@ -2424,6 +2424,7 @@ namespace {
         namespace param = lfs::core::param;
 
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
+        ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal PLY or .licht into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
         ::args::HelpFlag help(parser, "help", "Display help menu", {'h', "help"});
         ::args::Positional<std::string> input(parser, "input", "Input file or directory");
         ::args::Positional<std::string> output(parser, "output", "Output file (optional)");
@@ -2504,7 +2505,7 @@ namespace {
             } else {
                 return std::unexpected(std::format("Invalid format '{}'. Use: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht", ::args::get(format)));
             }
-        } else if (!params.output_path.empty()) {
+        } else if (!sequence_fps && !params.output_path.empty()) {
             if (const auto fmt = convert_format(lfs::core::path_to_utf8(params.output_path.extension()))) {
                 params.format = *fmt;
             } else {
@@ -2512,7 +2513,11 @@ namespace {
             }
         }
 
-        if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
+        if (sequence_fps) {
+            params.sequence_fps = ::args::get(sequence_fps);
+            if (!params.valid_sequence_output())
+                return std::unexpected("--sequence-fps requires 1-240 FPS, PLY output and an explicit new output directory");
+        } else if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
             return std::unexpected(*suffix);
         }
 

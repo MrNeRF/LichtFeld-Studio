@@ -8,6 +8,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -305,6 +306,40 @@ namespace {
             ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
         }
     };
+
+    TEST_F(ConverterLichtTest, SamplesTemporalPlyAtExplicitRateIntoNewDirectory) {
+        const auto input = temp_dir / "motion.ply";
+        const auto output = temp_dir / "frames";
+        auto model = make_splat(2);
+        model->temporal_time_range = TemporalSplatTimeRange{4.0, 5.0};
+        std::vector<TemporalSplatRow> rows(model->size());
+        for (auto& row : rows)
+            row[2] = 1.0;
+        model->temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(rows);
+        ASSERT_TRUE(save_ply(*model, {.output_path = input}));
+        auto params = make_convert_params(input, output);
+        params.sequence_fps = 2.0;
+        ASSERT_EQ(lfs::app::run_converter(params), 0);
+        std::ifstream manifest;
+        ASSERT_TRUE(lfs::core::open_file_for_read(output / "sequence.json", std::ios::binary, manifest));
+        const auto reference = nlohmann::json::parse(manifest);
+        EXPECT_EQ(reference.at("type"), "lichtfeld.splat_sequence");
+        EXPECT_EQ(reference.at("version"), 1);
+        EXPECT_EQ(reference.at("fps"), 2.0);
+        EXPECT_EQ(reference.at("frames"), nlohmann::json::array({"frame_000000.ply", "frame_000001.ply", "frame_000002.ply"}));
+        for (int i = 0; i < 3; ++i) {
+            const auto pose = load_ply(output / std::format("frame_{:06}.ply", i));
+            ASSERT_TRUE(pose);
+            EXPECT_EQ(pose->value.size(), 2u);
+            EXPECT_EQ(pose->value.means_raw().cpu().to_vector(), model->means_raw().cpu().to_vector());
+        }
+        EXPECT_FALSE(fs::exists(output / "frame_000003.ply"));
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        params.input_path = output / "frame_000000.ply";
+        params.output_path = temp_dir / "rejected";
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+    }
 
     TEST_F(ConverterLichtTest, ConvertsSingleSpltProjectToPly) {
         const auto project = temp_dir / "single-splt.licht";
