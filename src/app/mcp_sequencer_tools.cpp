@@ -726,9 +726,29 @@ namespace lfs::app {
                         {"playing", json{{"type", "boolean"}}}},
                     .required = {"uuid"}}},
             [viewer, backend](const json& args) -> json {
-                const auto uuid = args.at("uuid").get<std::string>();
-                const auto frame = args.contains("frame") ? std::optional{args.at("frame").get<size_t>()} : std::nullopt;
-                const auto playing = args.contains("playing") ? std::optional{args.at("playing").get<bool>()} : std::nullopt;
+                if (!args.is_object() || !args.contains("uuid") || !args["uuid"].is_string() ||
+                    args["uuid"].get_ref<const std::string&>().empty())
+                    return json{{"error", "uuid must be a non-empty string"}};
+                const auto uuid = args["uuid"].get<std::string>();
+                std::optional<size_t> frame;
+                if (const auto it = args.find("frame"); it != args.end() && !it->is_null()) {
+                    if (it->is_number_unsigned()) {
+                        frame = it->get<size_t>();
+                    } else if (it->is_number_integer()) {
+                        const auto signed_frame = it->get<int64_t>();
+                        if (signed_frame < 0)
+                            return json{{"error", "frame must be a non-negative integer"}};
+                        frame = static_cast<size_t>(signed_frame);
+                    } else {
+                        return json{{"error", "frame must be a non-negative integer"}};
+                    }
+                }
+                std::optional<bool> playing;
+                if (const auto it = args.find("playing"); it != args.end() && !it->is_null()) {
+                    if (!it->is_boolean())
+                        return json{{"error", "playing must be a boolean"}};
+                    playing = it->get<bool>();
+                }
                 return post_and_wait(viewer, [backend, uuid, frame, playing]() -> json {
                     auto controller = ensure_ready_controller(backend);
                     if (!controller)

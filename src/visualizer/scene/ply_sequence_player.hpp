@@ -145,6 +145,7 @@ namespace lfs::vis {
                          const PlySequenceClip* restored_clip = nullptr);
         void stopStream();
         [[nodiscard]] size_t residentFrameLimit() const;
+        void ensureSchedulerAndBudget();
         void updateBudgetShares();
         void setFrameState(size_t frame, PlyStreamFrameState state);
 

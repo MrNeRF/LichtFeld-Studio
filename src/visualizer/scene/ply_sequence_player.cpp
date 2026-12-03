@@ -579,6 +579,7 @@ namespace lfs::vis {
 
     void PlySequencePlayer::decodeOne(lfs::io::Loader& loader) {
         size_t frame_index = 0;
+        size_t frame_count = 0;
         uint64_t generation = 0;
         std::filesystem::path path;
         lfs::io::SplatTensorAllocator allocator;
@@ -595,6 +596,7 @@ namespace lfs::vis {
                     frame_states_[frame_index] = PlyStreamFrameState::Loading;
                     inflight_ = true;
                     generation = generation_.load(std::memory_order_acquire);
+                    frame_count = paths_.size();
                     path = paths_[frame_index];
                     allocator = allocator_;
                     break;
@@ -609,7 +611,7 @@ namespace lfs::vis {
         completed.generation = generation;
         completed.frame_index = frame_index;
 
-        const auto cancelled = [this, generation, frame_index, frame_count = paths_.size()] {
+        const auto cancelled = [this, generation, frame_index, frame_count] {
             if (stopping_.load(std::memory_order_acquire) ||
                 generation_.load(std::memory_order_acquire) != generation)
                 return true;
@@ -937,6 +939,14 @@ namespace lfs::vis {
         return bytes == 0 ? slots : std::clamp(resident_byte_budget_.load(std::memory_order_relaxed) / bytes, size_t{1}, slots);
     }
 
+    void PlySequencePlayer::ensureSchedulerAndBudget() {
+        if (!scheduler_) {
+            const auto memory = core::debug::get_memory_snapshot();
+            total_resident_budget_ = memory.gpu_total_bytes > 0 ? memory.gpu_free_bytes / 8 : FALLBACK_RESIDENT_BYTES;
+            scheduler_ = std::make_shared<DecodeScheduler>();
+        }
+    }
+
     void PlySequencePlayer::updateBudgetShares() {
         const auto active = std::ranges::count_if(sources_, [](const auto& entry) { return !entry.second.detached; });
         const auto share = total_resident_budget_ / (static_cast<size_t>(active) + 1);
@@ -949,11 +959,7 @@ namespace lfs::vis {
                                          const core::Scene* restored_scene) {
         if (clip.node_uuid.is_nil() || clip.frames.empty() || sources_.contains(clip.node_uuid))
             return false;
-        if (!scheduler_) {
-            const auto memory = core::debug::get_memory_snapshot();
-            total_resident_budget_ = memory.gpu_total_bytes > 0 ? memory.gpu_free_bytes / 8 : FALLBACK_RESIDENT_BYTES;
-            scheduler_ = std::make_shared<DecodeScheduler>();
-        }
+        ensureSchedulerAndBudget();
         const auto uuid = clip.node_uuid;
         auto& source = sources_.emplace(uuid, Source{
                                                   .clip = std::move(clip),
@@ -1003,6 +1009,8 @@ namespace lfs::vis {
 
     void PlySequencePlayer::retryFailedFrame(const core::Uuid& uuid, const size_t frame) {
         const auto it = sources_.find(uuid);
+        if (it != sources_.end() && it->second.detached)
+            return;
         auto& stream = it == sources_.end() ? *this : *it->second.stream;
         if (stream.isFailed(frame))
             stream.requestFrame(frame, true, false);
@@ -1048,6 +1056,8 @@ namespace lfs::vis {
 
     void PlySequencePlayer::restorePrimary(const PlySequenceClip& clip, SceneManager& scene, const bool loop) {
         stopStream();
+        ensureSchedulerAndBudget();
+        updateBudgetShares();
         std::vector<std::filesystem::path> paths;
         paths.reserve(clip.frames.size());
         for (const auto& frame : clip.frames)
@@ -1076,6 +1086,7 @@ namespace lfs::vis {
             allocator_ = std::move(allocator);
             frame_states_.assign(paths_.size(), PlyStreamFrameState::Empty);
             if (restored_scene && restored_clip) {
+                size_t max_restored_bytes = 0;
                 for (size_t i = 0; i < restored_clip->frames.size(); ++i) {
                     const auto* node = restored_scene->getNodeByUuid(restored_clip->frames[i].node_uuid);
                     if (!node)
@@ -1083,11 +1094,22 @@ namespace lfs::vis {
                     if (node->visible)
                         initial_frame = i;
                     if (node->model) {
+                        const auto& model = *node->model;
+                        const size_t bytes = model.means_raw().bytes() + model.sh0_raw().bytes() + model.shN_raw().bytes() +
+                                             model.shN_value_bounds().bytes() + model.scaling_raw().bytes() +
+                                             model.rotation_raw().bytes() + model.opacity_raw().bytes() +
+                                             (model.has_deleted_mask() ? model.deleted().bytes() : 0);
+                        max_restored_bytes = std::max(max_restored_bytes, bytes);
                         frame_states_[i] = PlyStreamFrameState::Resident;
                         resident_frames_.push_back(i);
                         if (node->visible)
                             displayed_frame_ = i;
                     }
+                }
+                if (max_restored_bytes > 0) {
+                    largest_frame_bytes_.store(
+                        std::max(max_restored_bytes, largest_frame_bytes_.load(std::memory_order_relaxed)),
+                        std::memory_order_relaxed);
                 }
             }
         }

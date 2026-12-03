@@ -456,7 +456,7 @@ namespace lfs::vis::gui {
                     command.fps = *fps;
             } else if (scrub) {
                 const float frame = std::round(event.GetParameter<float>("value", -1.0f));
-                if (frame >= 0.0f && static_cast<double>(frame) < static_cast<double>(source.frame_count))
+                if (std::isfinite(frame) && frame >= 0.0f && static_cast<double>(frame) < static_cast<double>(source.frame_count))
                     command.frame = static_cast<size_t>(frame);
             } else {
                 size_t frame = 0;
@@ -547,8 +547,9 @@ namespace lfs::vis::gui {
             range->SetAttribute("max", max_frame);
         if (range->IsDisabled() != (state.frame_count < 2))
             range->SetDisabled(state.frame_count < 2);
-        if (range->GetAttribute<float>("value", -1.0f) != static_cast<float>(state.requested_frame))
-            range->SetValue(std::format("{}", state.requested_frame));
+        const auto frame_value = std::format("{}", state.requested_frame);
+        if (range->GetValue() != frame_value)
+            range->SetValue(frame_value);
         auto update_field = [&](const char* id, const std::string& value) {
             auto* field = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById(id));
             if (field && !field->IsPseudoClassSet("focus") && field->GetValue() != value)

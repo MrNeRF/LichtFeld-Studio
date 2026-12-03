@@ -971,3 +971,41 @@ TEST_F(McpSequencerToolsTest, PlaybackAndPersistenceToolsRoundTripState) {
 
     std::filesystem::remove(path);
 }
+
+TEST_F(McpSequencerToolsTest, SetPlySourcePlaybackValidatesArguments) {
+    auto backend = backend_.tool_backend();
+    std::string last_uuid;
+    std::optional<size_t> last_frame;
+    std::optional<bool> last_playing;
+    backend.set_ply_source_playback = [&](const std::string& uuid, const std::optional<size_t> frame,
+                                          const std::optional<bool> playing) {
+        last_uuid = uuid;
+        last_frame = frame;
+        last_playing = playing;
+        return true;
+    };
+    unregister_tools();
+    lfs::app::register_gui_sequencer_tools(lfs::mcp::ToolRegistry::instance(), &viewer_, backend);
+
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json::object())
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", ""}})
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"frame", -1}})
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"playing", "yes"}})
+                    .contains("error"));
+    EXPECT_TRUE(last_uuid.empty());
+
+    const auto ok = lfs::mcp::ToolRegistry::instance().call_tool(
+        "sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"frame", 3}, {"playing", true}});
+    EXPECT_FALSE(ok.contains("error"));
+    EXPECT_EQ(last_uuid, "abc");
+    EXPECT_EQ(last_frame, std::optional<size_t>{3});
+    EXPECT_EQ(last_playing, std::optional<bool>{true});
+    unregister_tools();
+}
