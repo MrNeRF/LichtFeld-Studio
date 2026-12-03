@@ -188,7 +188,47 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
             return result;
+        }
+
+        [[nodiscard]] std::unique_ptr<lfs::core::SplatData> cloneSplatDataToCuda(
+            const lfs::core::SplatData& src) {
+            auto result = std::make_unique<lfs::core::SplatData>(
+                src.get_max_sh_degree(),
+                src.means_raw().cuda(),
+                src.sh0_raw().cuda(),
+                src.shN_raw().is_valid() ? src.shN_raw().cuda() : lfs::core::Tensor{},
+                src.scaling_raw().cuda(),
+                src.rotation_raw().cuda(),
+                src.opacity_raw().cuda(),
+                src.get_scene_scale(),
+                lfs::core::SplatData::ShNLayout::Swizzled);
+            result->set_active_sh_degree(
+                src.get_active_sh_degree(),
+                src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
+            return result;
+        }
+
+        void publishSceneOperationToast(const std::string& message, const lfs::core::SourceSite site) {
+            try {
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = message,
+                        .detection = site,
+                    }),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+            } catch (...) {
+                LOG_ERROR("Unable to publish scene operation notification: {}", message);
+            }
         }
 
         [[nodiscard]] bool prepareSplatDataForEditMode(lfs::core::SplatData& model) {
@@ -3751,7 +3791,8 @@ namespace lfs::vis {
     bool SceneManager::canDetachTrainingMotion() const {
         if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
             return !manager->getTrainer()->isTemporalTraining() || (manager->getTrainer()->isInitialized() && scene_.getTrainingModel());
-        return !scene_.getTrainingModel() || !hasTemporalCapture();
+        const auto* model = scene_.getTrainingModel();
+        return !model || ((!model->temporal_time_range || model->has_temporal_motion()) && !hasTemporalCapture());
     }
 
     void SceneManager::switchToEditMode() {
@@ -3976,6 +4017,49 @@ namespace lfs::vis {
 
         op::undoHistory().clear();
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
+    }
+
+    const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
+        const auto* manager = getTrainerManager();
+        if (!manager || !manager->getTrainer() || !manager->getTrainer()->isTemporalTraining())
+            return nullptr;
+        return scene_.getNode(scene_.getTrainingModelNodeName());
+    }
+
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names) const {
+        const bool is_gallery_format = format == core::ExportFormat::GALLERY_SCENE ||
+                                       format == core::ExportFormat::GALLERY_SOG ||
+                                       format == core::ExportFormat::GALLERY_SSOG ||
+                                       format == core::ExportFormat::GALLERY_SPZ;
+        if (is_gallery_format)
+            return hasVisibleTemporalSplats();
+        if (format == core::ExportFormat::COLMAP)
+            return false;
+        const auto* live = temporalTrainingModelNode();
+        size_t count = 0;
+        bool temporal = false;
+        for (const auto& name : node_names) {
+            const auto* node = scene_.getNode(name);
+            if (node && node->type == core::NodeType::SPLAT && node->model) {
+                if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
+                    return true;
+                ++count;
+                temporal |= node->model->has_temporal_motion();
+            }
+        }
+        return temporal && (format != core::ExportFormat::PLY || count != 1);
+    }
+
+    bool SceneManager::hasVisibleTemporalSplats() const {
+        if (const auto* live = temporalTrainingModelNode(); live && live->model && scene_.isNodeEffectivelyVisible(live->id))
+            return true;
+        std::lock_guard lock(state_mutex_);
+        const auto generation = scene_.renderGeneration();
+        if (visible_temporal_generation_ != generation) {
+            visible_temporal_model_ = scene_.hasVisibleTemporalSplats();
+            visible_temporal_generation_ = generation;
+        }
+        return visible_temporal_model_;
     }
 
     bool SceneManager::shouldUseCombinedModelForDataset() const {
@@ -5908,6 +5992,10 @@ namespace lfs::vis {
                 LOG_ERROR("Unable to publish the merge allocation failure notification");
             }
             return {};
+        } catch (const std::exception& error) {
+            LOG_WARN("Failed to merge group '{}': {}", group_name, error.what());
+            publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
+            return {};
         }
         if (!merged_model) {
             LOG_WARN("Failed to merge group '{}'", group_name);
@@ -6465,7 +6553,13 @@ namespace lfs::vis {
             clipboard_source = single_chunk;
         } else {
             LOG_TIMER("SceneManager::copySelectedGaussians.merge");
-            merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            try {
+                merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            } catch (const std::exception& error) {
+                LOG_WARN("Failed to copy selected Gaussians: {}", error.what());
+                publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
+                return false;
+            }
             clipboard_source = merged.get();
         }
         if (!clipboard_source || clipboard_source->size() == 0)
@@ -6503,16 +6597,7 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureState(*this, {}, history_options);
 
         const auto& src = *gaussian_clipboard_;
-        auto data = std::make_unique<lfs::core::SplatData>(
-            src.get_max_sh_degree(),
-            src.means_raw().cuda(), src.sh0_raw().cuda(),
-            src.shN_raw().is_valid() ? src.shN_raw().cuda() : lfs::core::Tensor{},
-            src.scaling_raw().cuda(), src.rotation_raw().cuda(), src.opacity_raw().cuda(),
-            src.get_scene_scale(),
-            lfs::core::SplatData::ShNLayout::Swizzled);
-        data->set_active_sh_degree(
-            src.get_active_sh_degree(),
-            src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+        auto data = cloneSplatDataToCuda(src);
 
         const std::string name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
         if (auto allocator = makeExternalSplatAllocator()) {
@@ -6595,6 +6680,15 @@ namespace lfs::vis {
             return false;
         }
 
+        for (const auto* node : nodes) {
+            if (node->model && (node->model->has_temporal_motion() || node->model->temporal_time_range.has_value())) {
+                const std::string message = LOC("scene.temporal_operation_unavailable");
+                LOG_WARN("Mirror blocked for animated splat '{}': {}", node->name, message);
+                publishSceneOperationToast(message, LFS_SOURCE_SITE_CURRENT());
+                return false;
+            }
+        }
+
         // Cache selection mask count to avoid redundant GPU->CPU syncs
         const auto scene_mask = scene_.getSelectionMask();
         const size_t selection_count =
@@ -6673,17 +6767,7 @@ namespace lfs::vis {
                                 } else if (child.collision) {
                                     child_id = scene_.addCollision(child_name, child.collision, parent_id);
                                 } else if (child.type == core::NodeType::SPLAT && child.data) {
-                                    auto paste_data = std::make_unique<lfs::core::SplatData>(
-                                        child.data->get_max_sh_degree(),
-                                        child.data->means_raw().cuda(), child.data->sh0_raw().cuda(),
-                                        child.data->shN_raw().is_valid() ? child.data->shN_raw().cuda() : lfs::core::Tensor{},
-                                        child.data->scaling_raw().cuda(), child.data->rotation_raw().cuda(),
-                                        child.data->opacity_raw().cuda(), child.data->get_scene_scale(),
-                                        lfs::core::SplatData::ShNLayout::Swizzled);
-                                    paste_data->set_active_sh_degree(
-                                        child.data->get_active_sh_degree(),
-                                        child.data->shN_value_quantized() ? child.data->shN_value_bounds().cuda()
-                                                                          : lfs::core::Tensor{});
+                                    auto paste_data = cloneSplatDataToCuda(*child.data);
                                     child_id = scene_.addSplat(child_name, std::move(paste_data), parent_id);
                                 } else if (child.type == core::NodeType::MESH && child.mesh) {
                                     child_id = scene_.addMesh(child_name, cloneMeshData(*child.mesh), parent_id);
@@ -6726,17 +6810,7 @@ namespace lfs::vis {
                 pasted_id = scene_.addMesh(name, cloneMeshData(*entry.mesh));
             } else if (entry.data && entry.data->size() > 0) {
                 name = makeUniqueCounterNodeName(scene_, "Pasted", clipboard_counter_);
-                auto paste_data = std::make_unique<lfs::core::SplatData>(
-                    entry.data->get_max_sh_degree(),
-                    entry.data->means_raw().cuda(), entry.data->sh0_raw().cuda(),
-                    entry.data->shN_raw().is_valid() ? entry.data->shN_raw().cuda() : lfs::core::Tensor{},
-                    entry.data->scaling_raw().cuda(), entry.data->rotation_raw().cuda(), entry.data->opacity_raw().cuda(),
-                    entry.data->get_scene_scale(),
-                    lfs::core::SplatData::ShNLayout::Swizzled);
-                paste_data->set_active_sh_degree(
-                    entry.data->get_active_sh_degree(),
-                    entry.data->shN_value_quantized() ? entry.data->shN_value_bounds().cuda()
-                                                      : lfs::core::Tensor{});
+                auto paste_data = cloneSplatDataToCuda(*entry.data);
 
                 if (auto allocator = makeExternalSplatAllocator()) {
                     if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*paste_data, allocator);

@@ -563,10 +563,15 @@ class ExportPanel(Panel):
                 return True
         return False
 
+    def _temporal_export_blocked(self):
+        return lf.ui.is_temporal_splat_export_blocked(int(self._format), self._get_selected_node_names())
+
     def _get_export_error_text(self):
         if self._can_export():
             return ""
         tr = lf.ui.tr
+        if self._temporal_export_blocked():
+            return tr("scene.temporal_operation_unavailable")
         if self._format == ExportFormat.SSOG and not self._ssog_bundle and not self._valid_ssog_folder_name():
             return tr("export_dialog.invalid_folder_name")
         if self._format != ExportFormat.COLMAP:
@@ -958,7 +963,7 @@ class ExportPanel(Panel):
     def _can_export(self):
         if self._format == ExportFormat.COLMAP:
             return self._can_export_colmap()
-        return bool(self._selected_nodes) and (
+        return bool(self._selected_nodes) and not self._temporal_export_blocked() and (
             self._format != ExportFormat.SSOG or self._ssog_bundle or self._valid_ssog_folder_name())
 
     def _get_selected_node_names(self):

@@ -72,6 +72,8 @@ namespace lfs::vis::gui {
         const bool owned = capture == VideoExportCapture::Owned;
 
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
+        if (scene_manager.hasVisibleTemporalSplats())
+            return std::unexpected(std::string(LOC("scene.temporal_operation_unavailable")));
         const auto render_state = scene_manager.buildRenderState({.current_geometry = true});
         const auto& scene = scene_manager.getScene();
         snapshot.skybox_world_to_data = render_state.skybox_world_to_data;

@@ -32,6 +32,7 @@
 #include "gui/import_error.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/scene_tree_session.hpp"
+#include "gui/video_export_utils.hpp"
 #include "io/cache_image_loader.hpp"
 #include "training/components/temporal_motion_state.hpp"
 // Python's Windows headers define PLATFORM, also used as a localization key.
@@ -2450,6 +2451,31 @@ namespace lfs::vis {
     };
 
     using SequencerPanelClockTest = SequencerFrameDemandTest;
+
+    TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
+        VisualizerImpl viewer(projectOptions());
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        scene.addSplat("static source", lfs::test::licht::make_splat(1));
+
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto id = scene.addSplat("temporal source", std::move(temporal));
+
+        using core::ExportFormat;
+        const std::vector<std::string> static_only{"static source"};
+        const std::vector<std::string> temporal_only{"temporal source", "missing source"};
+        const std::vector<std::string> mixed{"static source", "temporal source"};
+        EXPECT_FALSE(manager.isTemporalSplatExportBlocked(ExportFormat::SPZ, static_only));
+        EXPECT_FALSE(manager.isTemporalSplatExportBlocked(ExportFormat::PLY, temporal_only));
+        EXPECT_TRUE(manager.isTemporalSplatExportBlocked(ExportFormat::SPZ, temporal_only));
+        EXPECT_TRUE(manager.isTemporalSplatExportBlocked(ExportFormat::PLY, mixed));
+
+        EXPECT_FALSE(gui::captureVideoExportSceneSnapshot(manager, gui::VideoExportCapture::ImmediateRender));
+        scene.setNodeVisibility(id, false);
+        EXPECT_TRUE(gui::captureVideoExportSceneSnapshot(manager, gui::VideoExportCapture::ImmediateRender));
+    }
 
     TEST_F(SequencerPanelClockTest, PreservesIdleTimeForGestures) {
         VisualizerImpl viewer(projectOptions());

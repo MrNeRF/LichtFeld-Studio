@@ -13,6 +13,7 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "io/selection_chapter.hpp"
+#include "io/temporal_ply.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
@@ -464,6 +465,23 @@ namespace lfs::vis::gui {
     void writeGalleryScenePublication(GalleryScenePublishRequest& request,
                                       const std::function<bool(float, const std::string&)>& report,
                                       const std::function<bool()>& canceled) {
+        for (const auto& node : request.nodes) {
+            if (node.snapshot.data && node.snapshot.data->temporal_time_range)
+                throw std::runtime_error("Gallery publication requires static splats.");
+            if (!node.snapshot.data && node.encoded && node.encoded->source_kind == "ply") {
+                std::optional<bool> temporal;
+                const auto inspected = node.encoded->bytes.visit_stream([&](std::istream& stream, std::uint64_t) -> lfs::Status {
+                    temporal = io::encoded_ply_is_temporal(stream);
+                    return {};
+                });
+                if (!inspected)
+                    throw std::runtime_error(std::string(inspected.error().user_message()));
+                if (!temporal)
+                    throw std::runtime_error("The embedded PLY header is invalid.");
+                if (*temporal)
+                    throw std::runtime_error("Gallery publication requires static splats.");
+            }
+        }
         if (request.published_timeline.is_object()) {
             const auto clip = request.published_timeline.find("reveal_clip");
             if (clip != request.published_timeline.end() && clip->is_object() && clip->contains("effect") && (*clip)["effect"] == 12) {
@@ -551,6 +569,8 @@ namespace lfs::vis::gui {
                         loaded_payload = published.load_payload();
                         if (!loaded_payload)
                             throw std::runtime_error("Embedded asset is not splat data.");
+                        if (loaded_payload->temporal_time_range)
+                            throw std::runtime_error("Gallery publication requires static splats.");
                         if (auto without_noise = core::without_noise_infill(*loaded_payload))
                             loaded_payload = std::make_shared<core::SplatData>(std::move(*without_noise));
                     }

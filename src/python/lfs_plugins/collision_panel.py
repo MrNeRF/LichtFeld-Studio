@@ -85,6 +85,7 @@ class CollisionPanel(Panel):
         self.update()
         for key, field, default in (("collision_has_collision", "has_collision", False), ("collision_source", "source_name", ""), ("collision_active", "active", False), ("collision_progress", "progress", 0)):
             model.bind_func(key, lambda k=field, d=default: self.state.get(k, d))
+        model.bind_func("collision_temporal_blocked", lambda: self.state.get("temporal_blocked", False))
         model.bind_func("collision_error", lambda: self.values["error"] or self.state.get("error" if popup else "walk_error", ""))
         if not popup:
             return

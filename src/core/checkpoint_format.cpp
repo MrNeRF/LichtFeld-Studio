@@ -235,7 +235,7 @@ namespace lfs::core {
             if (splat.get_max_sh_degree() != header->sh_degree)
                 return std::unexpected("Invalid checkpoint: model SH degree does not match header");
 
-            if (playback_rows) {
+            if (playback_rows || playback_range) {
                 std::vector<TemporalSplatRow> rows;
                 std::optional<TemporalSplatTimeRange> range;
                 if (has_flag(header->flags, CheckpointFlags::HAS_TEMPORAL_MOTION)) {
@@ -268,14 +268,17 @@ namespace lfs::core {
                         if (!range->valid())
                             return std::unexpected("Invalid checkpoint: invalid temporal capture range");
                     }
-                    stream.seekg(static_cast<std::streamoff>(motion_offset));
-                    rows.reserve(header->num_gaussians);
-                    read_temporal_checkpoint_block(stream, header->num_gaussians, header->version,
-                                                   [&](size_t, std::span<const TemporalSplatRow> batch) { rows.insert(rows.end(), batch.begin(), batch.end()); });
+                    if (playback_rows) {
+                        stream.seekg(static_cast<std::streamoff>(motion_offset));
+                        rows.reserve(header->num_gaussians);
+                        read_temporal_checkpoint_block(stream, header->num_gaussians, header->version,
+                                                       [&](size_t, std::span<const TemporalSplatRow> batch) { rows.insert(rows.end(), batch.begin(), batch.end()); });
+                    }
                 }
                 if (playback_range)
                     *playback_range = range;
-                *playback_rows = std::move(rows);
+                if (playback_rows)
+                    *playback_rows = std::move(rows);
             }
             LOG_DEBUG("SplatData loaded from bounded CKPT: {} Gaussians, iter {}",
                       header->num_gaussians, header->iteration);

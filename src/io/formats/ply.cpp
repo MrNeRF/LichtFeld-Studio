@@ -278,12 +278,7 @@ namespace lfs::io {
 
         template <typename Visitor>
         [[nodiscard]] bool visit_bounded_ply_header(
-            const std::filesystem::path& filepath,
-            Visitor&& visitor) {
-            std::ifstream file;
-            if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file))
-                return false;
-
+            std::istream& file, Visitor&& visitor) {
             std::vector<char> buffer(ply_constants::MAX_HEADER_BYTES + 1);
             file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const size_t bytes_read = static_cast<size_t>(file.gcount());
@@ -313,6 +308,13 @@ namespace lfs::io {
                 visitor(line);
             }
             return false;
+        }
+
+        template <typename Visitor>
+        [[nodiscard]] bool visit_bounded_ply_header(const std::filesystem::path& path, Visitor&& visitor) {
+            std::ifstream file;
+            return lfs::core::open_file_for_read(path, std::ios::binary, file) &&
+                   visit_bounded_ply_header(file, std::forward<Visitor>(visitor));
         }
 
         [[nodiscard]] bool parse_property_index(const std::string_view name,
@@ -4290,6 +4292,25 @@ namespace lfs::io {
                 has_faces = true;
         });
         return complete_header && has_faces;
+    }
+
+    std::optional<bool> encoded_ply_is_temporal(std::istream& stream) {
+        TemporalPlySignature signature;
+        bool vertex = false;
+        bool range = false;
+        if (!visit_bounded_ply_header(stream, [&](std::string_view line) {
+                line = trim_ascii_whitespace(line);
+                if (line.starts_with("element ")) {
+                    vertex = line.starts_with("element vertex ");
+                } else if (line.starts_with("comment ")) {
+                    auto comment = trim_ascii_whitespace(line.substr(8));
+                    range |= comment.substr(0, comment.find_first_of(" \t")) == temporal_ply_range_comment;
+                } else if (vertex && line.starts_with("property ")) {
+                    signature.observe(line.substr(line.find_last_of(" \t") + 1));
+                }
+            }))
+            return std::nullopt;
+        return range || signature.is_temporal();
     }
 
     bool is_gaussian_splat_ply(const std::filesystem::path& filepath) {

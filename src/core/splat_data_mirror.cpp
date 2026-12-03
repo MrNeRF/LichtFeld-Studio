@@ -10,6 +10,7 @@
 #include "core/splat_data.hpp"
 #include "splat_data_mirror_centroid.hpp"
 #include <mutex>
+#include <stdexcept>
 
 namespace lfs::core {
 
@@ -135,6 +136,10 @@ namespace lfs::core {
                           const MirrorAxis axis,
                           const glm::vec3& center) {
         LOG_TIMER("mirror_gaussians");
+
+        if (splat_data.has_temporal_motion() || splat_data.temporal_time_range.has_value()) {
+            throw std::invalid_argument("Mirroring animated splats is not supported");
+        }
 
         auto& means = splat_data.means();
         if (!means.is_valid() || means.size(0) == 0)

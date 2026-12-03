@@ -8,6 +8,7 @@
     <div data-if="!export_mode">
       <div data-if="collision_source == ''" class="text-muted">@tr:rendering_panel.simplify_select_source</div>
       <div data-if="collision_source != ''"><span>@tr:rendering_panel.simplify_source</span>: {{collision_source}}</div>
+      <div data-if="collision_temporal_blocked" class="text-muted">@tr:scene.temporal_operation_unavailable</div>
       <div id="collision-size-fields" data-if="!collision_automatic"></div>
       <div id="collision-generator-fields"></div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.collision.auto">
@@ -36,7 +37,7 @@
     </div>
     <div data-if="collision_error != ''" class="text-error"><span>@tr:status.error</span>: {{collision_error}}</div>
     <div class="ep-buttons">
-      <button data-if="!export_mode" class="btn btn--primary" data-attrif-disabled="collision_source == '' || collision_active" data-event-click="collision_generate">@tr:new_project.create</button>
+      <button data-if="!export_mode" class="btn btn--primary" data-attrif-disabled="collision_source == '' || collision_active || collision_temporal_blocked" data-event-click="collision_generate">@tr:new_project.create</button>
       <button data-if="export_mode" class="btn btn--primary ep-action-btn" data-attrif-disabled="!collision_exportable" data-event-click="collision_export">@tr:export.export</button>
       <button data-if="!collision_active" class="btn btn--secondary ep-action-btn" data-event-click="collision_close">@tr:common.cancel</button>
       <button data-if="collision_active" class="btn btn--secondary ep-action-btn" data-event-click="collision_cancel">@tr:common.cancel</button>

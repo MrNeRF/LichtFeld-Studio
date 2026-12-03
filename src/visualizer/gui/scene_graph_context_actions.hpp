@@ -39,18 +39,23 @@ namespace lfs::vis::gui {
         if (!node || node->type != core::NodeType::GROUP) {
             return false;
         }
-        const auto has_source = [&](const auto& self, const core::SceneNode& current) -> bool {
+        size_t splat_count = 0;
+        bool has_temporal = false;
+        const auto inspect = [&](const auto& self, const core::SceneNode& current) -> void {
             if (current.type == core::NodeType::SPLAT && current.model) {
-                return true;
-            }
-            for (const auto child_id : current.children) {
-                if (const auto* child = scene.getNodeById(child_id); child && self(self, *child)) {
-                    return true;
+                ++splat_count;
+                if (current.model->has_temporal_motion() || current.model->temporal_time_range.has_value()) {
+                    has_temporal = true;
                 }
             }
-            return false;
+            for (const auto child_id : current.children) {
+                if (const auto* child = scene.getNodeById(child_id)) {
+                    self(self, *child);
+                }
+            }
         };
-        return has_source(has_source, *node);
+        inspect(inspect, *node);
+        return splat_count > 0 && !(has_temporal && splat_count > 1);
     }
 
 } // namespace lfs::vis::gui

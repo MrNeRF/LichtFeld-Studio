@@ -117,6 +117,10 @@ class SplatData:
         Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.
         """
 
+    @property
+    def is_temporal(self) -> bool:
+        """Whether this splat uses per-Gaussian temporal motion"""
+
 class ExternalPreviewUpdate:
     @property
     def ready(self) -> bool:

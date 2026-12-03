@@ -150,7 +150,7 @@ class ViewMenu:
         vr_enterable = vr["active"] or vr["available"]
         # Offered while VR support is on and no headset was found: one may have
         # been connected since startup. Finding it makes Enter VR available.
-        detect_vr = [] if vr_enterable or not lf.ui.get_vr_preferences()["enabled"] else [
+        detect_vr = [] if vr_enterable or vr.get("temporal_blocked") or not lf.ui.get_vr_preferences()["enabled"] else [
             menu_action(tr("menu.view.detect_vr"), lf.detect_vr),
         ]
         return [

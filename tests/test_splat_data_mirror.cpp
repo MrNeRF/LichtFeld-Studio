@@ -195,3 +195,16 @@ TEST(MirrorPrecisionTest, CentroidRejectsMismatchedSelectionSize) {
     const auto mask = Tensor::ones({size_t{3}}, Device::CUDA, DataType::UInt8);
     EXPECT_THROW((void)compute_selection_center(model, mask), std::exception);
 }
+
+TEST(MirrorPrecisionTest, RejectsTemporalSplatWithoutMutatingMeans) {
+    auto model = mirror_model({1, 2, 3, 4, 5, 6});
+    model.temporal_time_range = TemporalSplatTimeRange{0.0, 2.0};
+    auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+    (*rows)[0][0] = 0.5;
+    (*rows)[1][0] = 1.5;
+    model.temporal_rows = std::move(rows);
+    const auto before = model.means().cpu().to_vector();
+    const auto mask = Tensor::ones({size_t{2}}, Device::CUDA, DataType::UInt8);
+    EXPECT_THROW(mirror_gaussians(model, mask, MirrorAxis::X, {0, 0, 0}), std::invalid_argument);
+    EXPECT_EQ(model.means().cpu().to_vector(), before);
+}

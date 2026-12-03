@@ -313,6 +313,9 @@ namespace lfs::io::project {
         [[nodiscard]] const ReferencesChapter& references() const noexcept;
         [[nodiscard]] ReferencesChapter& edit_references() noexcept;
         [[nodiscard]] const SceneGraphChapter& scene_graph() const noexcept;
+        // Older temporal checkpoints store their capture times only on the project cameras.
+        [[nodiscard]] lfs::Result<lfs::core::TemporalSplatTimeRange> checkpoint_capture_range(
+            std::optional<lfs::core::TemporalSplatTimeRange> recorded) const;
         [[nodiscard]] SceneGraphChapter& edit_scene_graph() noexcept;
         [[nodiscard]] const SelectionChapter& selection() const noexcept;
         [[nodiscard]] SelectionChapter& edit_selection() noexcept;

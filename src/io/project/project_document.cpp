@@ -2914,6 +2914,26 @@ namespace lfs::io::project {
         return impl_->scene_graph;
     }
 
+    lfs::Result<lfs::core::TemporalSplatTimeRange> ProjectDocument::checkpoint_capture_range(
+        const std::optional<lfs::core::TemporalSplatTimeRange> recorded) const {
+        if (recorded)
+            return *recorded;
+        auto nodes = scene_graph().nodes();
+        if (!nodes)
+            return std::move(nodes).error();
+        lfs::core::TemporalSplatTimeRange range{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+        for (const auto& node : *nodes) {
+            if (node.camera && node.camera->capture_seconds) {
+                range.first_seconds = std::min(range.first_seconds, *node.camera->capture_seconds);
+                range.last_seconds = std::max(range.last_seconds, *node.camera->capture_seconds);
+            }
+        }
+        if (!range.valid())
+            return fail<lfs::core::TemporalSplatTimeRange>(lfs::ErrorCode::DataLoss, "Missing temporal capture range.",
+                                                           "Expected two distinct camera times", "CKPT.LFKP.model");
+        return range;
+    }
+
     SceneGraphChapter& ProjectDocument::edit_scene_graph() noexcept {
         impl_->mark(FOURCC_SCNG);
         return impl_->scene_graph;
@@ -6470,9 +6490,11 @@ namespace lfs::io::project {
                         }
                         const auto deserialize_started =
                             std::chrono::steady_clock::now();
+                        std::optional<lfs::core::TemporalSplatTimeRange> recorded_range;
+                        const bool temporal = lfs::core::has_flag(header->flags, lfs::core::CheckpointFlags::HAS_TEMPORAL_MOTION);
                         auto model =
                             lfs::core::load_checkpoint_splat_data(
-                                stream, bytes, splat_allocator, use);
+                                stream, bytes, splat_allocator, use, nullptr, temporal ? &recorded_range : nullptr);
                         ckpt_deserialize_ms = milliseconds(
                             deserialize_started,
                             std::chrono::steady_clock::now());
@@ -6482,6 +6504,12 @@ namespace lfs::io::project {
                                 "The checkpoint display model is invalid.",
                                 model.error(),
                                 "CKPT.LFKP.model");
+                        }
+                        if (temporal) {
+                            auto range = checkpoint_capture_range(recorded_range);
+                            if (!range)
+                                return lfs::Result<void>::failure(std::move(range).error());
+                            model->temporal_time_range = *range;
                         }
                         materialized.emplace(
                             std::move(*model));

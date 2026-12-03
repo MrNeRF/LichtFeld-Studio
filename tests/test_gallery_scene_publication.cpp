@@ -439,6 +439,24 @@ TEST(GalleryScenePublicationTest, TransformedCleanNodeReusesEncodedBytesAndKeeps
     EXPECT_EQ(published.local_transform, expected);
 }
 
+TEST(GalleryScenePublicationTest, TemporalEncodedPlyIsRejectedBeforeStaging) {
+    TemporaryDirectory temporary;
+    auto request = base_request(temporary.path / "temporal.scene", ExportFormat::GALLERY_SCENE);
+    const std::string header = "ply\nformat binary_little_endian 1.0\ncomment lichtfeld_time_range 0 1\nelement vertex 1\nend_header\n";
+    const auto bytes = std::as_bytes(std::span(header));
+    request.nodes.push_back(GalleryScenePublishNode{
+        .name = "animated",
+        .encoded = owned_asset("ply", {bytes.begin(), bytes.end()}, fixed_uuid(13)),
+    });
+    try {
+        writeGalleryScenePublication(request, {}, {});
+        FAIL() << "Temporal Gallery export succeeded";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "Gallery publication requires static splats.");
+    }
+    EXPECT_FALSE(lfs::core::native_fs::exists(request.path));
+}
+
 TEST(GalleryScenePublicationTest, EditedNodeExportsChangedDataInsteadOfStaleOriginal) {
     TemporaryDirectory temporary;
     const auto original = unique_encoded_bytes(0x22);

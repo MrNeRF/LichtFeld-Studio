@@ -2688,6 +2688,12 @@ namespace lfs::core {
         return result;
     }
 
+    bool Scene::hasVisibleTemporalSplats() const {
+        return std::ranges::any_of(nodes_, [&](const auto& node) {
+            return node->model && node->model->temporal_time_range.has_value() && isNodeEffectivelyVisible(node->id);
+        });
+    }
+
     std::vector<const SceneNode*> Scene::getVisibleNodes() const {
         std::vector<const SceneNode*> visible;
         for (const auto& node : nodes_) {

@@ -2826,8 +2826,19 @@ namespace lfs::vis {
 
     void VisualizerImpl::updateVrSession() {
         const auto request = std::exchange(vr_request_, std::nullopt);
+        if (vr_active_ && request == false) {
+            exitVr();
+            return;
+        }
         if (!vr_active_ && request != true)
             return;
+        if (scene_manager_ && scene_manager_->hasVisibleTemporalSplats()) {
+            if (vr_active_)
+                exitVr();
+            lfs::ErrorBus::instance().publish(vrNotice(
+                lfs::ErrorCode::Unsupported, LOC("scene.temporal_operation_unavailable"), LFS_SOURCE_SITE_CURRENT()));
+            return;
+        }
         auto* const context = window_manager_ ? window_manager_->getVulkanContext() : nullptr;
         const bool training = trainer_manager_ &&
                               (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending());
@@ -2836,7 +2847,7 @@ namespace lfs::vis {
                              op::operators().hasModalOperator() ||
                              (gui_manager_ && (gui_manager_->isViewportExportLocked() || gui_manager_->isModalWindowOpen()));
         if (vr_active_) {
-            if (request == false || blocked || !vr_->active() ||
+            if (blocked || !vr_->active() ||
                 app_store().scene_generation.get() != vr_scene_generation_)
                 exitVr();
         } else if (blocked || !hasRenderableGaussians(scene_manager_->getModelForRendering())) {

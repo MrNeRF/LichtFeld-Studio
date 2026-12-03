@@ -13,6 +13,8 @@
 #include <string_view>
 
 namespace lfs::io {
+    [[nodiscard]] LFS_IO_API std::optional<bool> encoded_ply_is_temporal(std::istream& stream);
+
     struct TemporalPlySignature {
         bool has_motion = false;
         bool has_time = false;
