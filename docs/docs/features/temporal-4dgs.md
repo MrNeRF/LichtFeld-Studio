@@ -65,4 +65,8 @@ Importing as a sequence replaces the current scene. The drag detector sorts numb
 
 The Sequencer's FPS field controls the sequence playback rate. Scrubbing selects a static frame from the collection. By comparison, scrubbing a temporal PLY deforms the same animated object at its selected capture time.
 
+To play several numbered PLY sequences together, load the first one normally. In the sequencer's PLY menu, choose **Add PLY Sequence** for each additional source. Drag and drop continues to use the normal replacement workflow. MCP clients can pass `append: true` to `sequencer.load_ply_sequence`.
+
+Select an animated source to show its viewport transport. Each source has its own frame, play/pause, loop and reverse controls. The FPS field in the viewport changes that preview's rate. The primary sequence's FPS in the sequencer remains the project rate. A `.licht` project keeps the primary sequence and references to added sequences, so keep their source folders available when reopening it.
+
 To create numbered static PLYs from a temporal splat, use `convert --sequence-fps`. This samples the motion into standalone PLY files and writes a `sequence.json` with the frame rate and order. The command and its limits are described in [Sample a temporal model as numbered PLY files](../cli.md#sample-a-temporal-model-as-numbered-ply-files).

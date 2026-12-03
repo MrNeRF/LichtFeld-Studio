@@ -6104,7 +6104,7 @@ namespace lfs::app {
                 .load_path = [](const std::string& path) { return python::load_camera_path(path); },
                 .set_playback_speed = [](const float speed) { python::set_playback_speed(speed); },
                 .load_ply_sequence =
-                    [viewer_impl](const std::string& directory, const float fps, const bool numbered_order) -> lfs::Result<void> {
+                    [viewer_impl](const std::string& directory, const float fps, const bool numbered_order, const bool append) -> lfs::Result<void> {
                     auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
                     if (!gui_manager)
                         return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
@@ -6112,8 +6112,15 @@ namespace lfs::app {
                             .domain = lfs::ErrorDomain::MCP,
                             .user_message = "Sequencer unavailable",
                             .detection = LFS_SOURCE_SITE_CURRENT()}));
-                    return gui_manager->sequencerUI().loadPlySequenceFromDirectory(core::utf8_to_path(directory), fps, numbered_order);
+                    return gui_manager->sequencerUI().loadPlySequenceFromDirectory(core::utf8_to_path(directory), fps, numbered_order, append);
                 },
+                .set_ply_source_playback =
+                    [viewer_impl](const std::string& value, const std::optional<size_t> frame, const std::optional<bool> playing) {
+                        auto* const gui = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
+                        const auto uuid = core::Uuid::from_string(value);
+                        return gui && uuid && !uuid->is_nil() &&
+                               gui->sequencerUI().applyPlySourceTransport(*uuid, {.frame = frame, .playing = playing}).has_value();
+                    },
                 .scrub_to_time =
                     [viewer_impl](const float time, const bool update_camera) {
                         auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;

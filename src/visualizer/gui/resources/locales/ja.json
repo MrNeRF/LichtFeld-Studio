@@ -2943,6 +2943,7 @@
     "import_group_frames": "{}（{} フレーム）",
     "import_duplicate_frames": "重複するフレーム番号",
     "import_missing_frames": "欠けているフレーム番号",
+    "add_ply_sequence": "PLY シーケンスを追加…",
     "load_ply_sequence": "PLYシーケンスを読み込む…"
   },
   "file_association": {

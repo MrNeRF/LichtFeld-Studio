@@ -776,9 +776,15 @@ namespace lfs::vis {
         if (!sequence)
             return std::nullopt;
 
-        const float frame_time = std::max(time, 0.0f) * preview_fps.value_or(sequence->fps);
+        return sequence->frameIndex(time, preview_fps.value_or(sequence->fps));
+    }
+
+    std::optional<size_t> PlySequenceClip::frameIndex(const float time, const float playback_fps) const {
+        if (frames.empty())
+            return std::nullopt;
+        const float frame_time = std::max(time, 0.0f) * playback_fps;
         const auto frame = static_cast<size_t>(std::floor(frame_time + 1e-4f));
-        return std::min(frame, sequence->frames.size() - 1);
+        return std::min(frame, frames.size() - 1);
     }
 
     bool SequencerController::selectKeyframe(const size_t index) {

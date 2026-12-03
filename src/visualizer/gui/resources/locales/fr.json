@@ -2943,6 +2943,7 @@
     "import_group_frames": "{} ({} images)",
     "import_duplicate_frames": "Numéros d’image en double",
     "import_missing_frames": "Numéros d’image manquants",
+    "add_ply_sequence": "Ajouter une séquence PLY…",
     "load_ply_sequence": "Charger une séquence PLY…"
   },
   "file_association": {

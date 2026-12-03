@@ -2943,6 +2943,7 @@
     "import_group_frames": "{} ({}프레임)",
     "import_duplicate_frames": "중복 프레임 번호",
     "import_missing_frames": "누락된 프레임 번호",
+    "add_ply_sequence": "PLY 시퀀스 추가…",
     "load_ply_sequence": "PLY 시퀀스 불러오기…"
   },
   "file_association": {

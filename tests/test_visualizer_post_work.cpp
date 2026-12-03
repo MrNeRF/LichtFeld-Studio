@@ -2691,7 +2691,7 @@ namespace lfs::vis {
                 ASSERT_TRUE(waitUntil([&] {
                     transport.drainPlySequenceStream();
                     transport.applyPlySequenceFrame();
-                    return transport.last_ply_sequence_frame_ == 1u;
+                    return transport.ply_player_.displayedFrame() == 1u;
                 }));
                 transport.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(125);
                 transport.tickPlaybackBeforeSceneRender();
@@ -2699,10 +2699,86 @@ namespace lfs::vis {
                 ASSERT_TRUE(waitUntil([&] {
                     transport.drainPlySequenceStream();
                     transport.applyPlySequenceFrame();
-                    return transport.last_ply_sequence_frame_ == 2u;
+                    return transport.ply_player_.displayedFrame() == 2u;
                 }));
             }
         }
+    }
+
+    TEST_F(SequencerFrameDemandTest, AppendedNumberedSourcesPlayIndependentlyAndRestore) {
+        const auto first = temporary_.path / "first";
+        const auto second = temporary_.path / "second";
+        const auto model = lfs::test::licht::make_splat(1);
+        for (const auto& directory : {first, second}) {
+            ASSERT_TRUE(std::filesystem::create_directory(directory));
+            for (size_t frame = 0; frame < 3; ++frame) {
+                const auto path = directory / std::format("frame_{}.ply", frame);
+                ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+            }
+        }
+
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.input_controller_ = std::make_unique<InputController>(nullptr, viewer.getViewport());
+        auto& gui = *viewer.getGuiManager();
+        auto& manager = gui.sequencerUI();
+        EXPECT_FALSE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(first, 18.0f, true));
+        const auto first_uuid = gui.sequencer().plySequence()->node_uuid;
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        const auto clips = manager.numberedPlyClips();
+        ASSERT_EQ(clips.size(), 2u);
+        EXPECT_EQ(clips[0]->node_uuid, first_uuid);
+        const auto second_uuid = clips[1]->node_uuid;
+        ASSERT_NE(first_uuid, second_uuid);
+        ASSERT_TRUE(manager.applyPlySourceTransport(first_uuid, {.frame = 1u}));
+        ASSERT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 2u, .fps = 24.0f}));
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 2;
+        }));
+
+        using namespace lfs::vis::project;
+        using namespace lfs::io::project;
+        using lfs::test::licht::require_result;
+        const auto saved = require_result(captureGuiSession(viewer, ProjectSessionChapters{}, {}));
+        const auto entries = saved.sequencer.dom().get_json("ply_sequences");
+        ASSERT_TRUE(entries && entries->size() == 2);
+        EXPECT_TRUE((*entries)[0]["primary"].get<bool>());
+        EXPECT_FALSE((*entries)[1]["primary"].get<bool>());
+        EXPECT_FLOAT_EQ((*entries)[1]["fps"].get<float>(), 12.0f);
+
+        const auto project_file = temporary_.path / "numbered-sources.licht";
+        ASSERT_NE(viewer.project_lifecycle_, nullptr);
+        const auto stored = viewer.project_lifecycle_->saveAs(project_file, false);
+        ASSERT_TRUE(stored) << lfs::format_for_developer(stored.error());
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            viewer.project_lifecycle_->updateMaintenance();
+            return !viewer.jobs().anyRunning(JobType::ProjectWrite);
+        }));
+        const auto document = ProjectDocument::open(project_file);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        EXPECT_TRUE(document->splat_uuids().empty());
+        const auto graph = require_result(document->scene_graph().nodes());
+        EXPECT_EQ(std::ranges::count_if(graph, [](const auto& node) {
+                      return node.payload && node.payload->fourcc == "SEQR";
+                  }),
+                  6);
+
+        std::vector<CameraBookmarkProjectState> bookmarks;
+        auto prepared = require_result(prepareGuiSessionRestore(saved));
+        prepared.ply_sequence_directories = {first, second};
+        applyGuiSession(viewer, std::move(prepared), bookmarks);
+        const auto restored = manager.numberedPlyClips();
+        ASSERT_EQ(restored.size(), 2u);
+        EXPECT_EQ(restored[0]->node_uuid, first_uuid);
+        EXPECT_EQ(restored[1]->node_uuid, second_uuid);
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["sources"][0]["displayed_frame"] == 2;
+        }));
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
@@ -2844,21 +2920,21 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        using State = gui::SequencerUIManager::PlyStreamFrameState;
-        sequencer.ply_stream_states_.assign(2, State::Resident);
-        sequencer.last_ply_sequence_frame_ = 1;
+        using State = PlySequencePlayer::PlyStreamFrameState;
+        sequencer.ply_player_.frame_states_.assign(2, State::Resident);
+        sequencer.ply_player_.displayed_frame_ = 1;
         const auto status = [&] { return nlohmann::json::parse(sequencer.plyPlayerStatusJson()); };
-        const auto generation = sequencer.ply_stream_generation_.load();
-        sequencer.ply_stream_completed_.push_back(
+        const auto generation = sequencer.ply_player_.generation_.load();
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
         EXPECT_FALSE(status()["on_target"].get<bool>());
         EXPECT_EQ(status()["displayed_frame"], 1);
         sequencer.requestPlySequenceFrame(0, true);
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Queued);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Queued);
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_states_[0] = State::Loading;
+        sequencer.ply_player_.frame_states_[0] = State::Loading;
         EXPECT_TRUE(status().value("requested_frame_failed", false));
 
         controller.seek(1.0f);
@@ -2866,19 +2942,19 @@ namespace lfs::vis {
         EXPECT_TRUE(status()["on_target"].get<bool>());
         controller.seek(0.0f);
         // Cancellation and stale completions cannot hide a known failure.
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .cancelled = true});
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation + 1, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_FALSE(status().value("requested_frame_failed", true));
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Resident);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Resident);
 
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
@@ -2897,10 +2973,10 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        sequencer.ply_stream_states_ = {gui::SequencerUIManager::PlyStreamFrameState::Resident,
-                                        gui::SequencerUIManager::PlyStreamFrameState::Loading};
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_ = {PlySequencePlayer::PlyStreamFrameState::Resident,
+                                               PlySequencePlayer::PlyStreamFrameState::Loading};
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         controller.seek(0.25f);
         const auto pending = sequencer.preparePlySequenceExportFrame(1);
@@ -2908,8 +2984,8 @@ namespace lfs::vis {
         EXPECT_FALSE(*pending);
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Resident;
-        sequencer.loaded_ply_sequence_frames_.push_back(1);
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Resident;
+        sequencer.ply_player_.resident_frames_.push_back(1);
         const auto ready = sequencer.preparePlySequenceExportFrame(1);
         ASSERT_TRUE(ready);
         EXPECT_TRUE(*ready);
@@ -2917,16 +2993,16 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(second));
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 1u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 1u);
         sequencer.finishPlySequenceExport();
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 0u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 0u);
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(first));
         EXPECT_FALSE(scene.isNodeEffectivelyVisible(second));
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
         controller.pause();
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Failed;
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Failed;
         EXPECT_FALSE(sequencer.preparePlySequenceExportFrame(1));
         sequencer.finishPlySequenceExport();
         EXPECT_FALSE(controller.isPlaying());
@@ -3064,8 +3140,8 @@ namespace lfs::vis {
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
         ASSERT_EQ(controller.timeline().realKeyframeCount(), 0);
-        sequencer.ply_stream_states_.assign(2, gui::SequencerUIManager::PlyStreamFrameState::Resident);
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_.assign(2, PlySequencePlayer::PlyStreamFrameState::Resident);
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         expect_demand(true);
         const auto first_frame = controller.plySequenceFrameIndex(controller.playhead());
@@ -3079,22 +3155,22 @@ namespace lfs::vis {
         }
         EXPECT_GT(controller.playhead(), 0.0f);
         EXPECT_EQ(controller.plySequenceFrameIndex(controller.playhead()), first_frame);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, first_frame);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, first_frame);
         expect_demand(true);
         controller.pause();
         expect_demand(false);
 
         // Stage worker handoff states deterministically, without filesystem timing.
-        sequencer.ply_stream_inflight_ = true;
+        sequencer.ply_player_.inflight_ = true;
         expect_demand(true);
-        sequencer.ply_stream_inflight_ = false;
-        sequencer.ply_stream_completed_.push_back({.generation = sequencer.ply_stream_generation_.load() + 1});
+        sequencer.ply_player_.inflight_ = false;
+        sequencer.ply_player_.completions_.push_back({.generation = sequencer.ply_player_.generation_.load() + 1});
         expect_demand(true);
         sequencer.drainPlySequenceStream();
         expect_demand(false);
-        sequencer.ply_stream_requests_.push_back(0);
+        sequencer.ply_player_.requests_.push_back(0);
         expect_demand(true);
-        sequencer.ply_stream_requests_.clear();
+        sequencer.ply_player_.requests_.clear();
         expect_demand(false);
 
         // Remove unrelated pending panel localization while probing PiP alone.

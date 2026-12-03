@@ -2943,6 +2943,7 @@
     "import_group_frames": "{} ({} frames)",
     "import_duplicate_frames": "Dubbele framenummers",
     "import_missing_frames": "Ontbrekende framenummers",
+    "add_ply_sequence": "PLY-reeks toevoegen…",
     "load_ply_sequence": "PLY-reeks laden…"
   },
   "file_association": {

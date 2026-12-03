@@ -2954,6 +2954,7 @@
     "import_group_frames": "{} ({} frames)",
     "import_duplicate_frames": "Duplicate frame numbers",
     "import_missing_frames": "Missing frame numbers",
+    "add_ply_sequence": "Add PLY sequence…",
     "load_ply_sequence": "Load PLY sequence…"
   },
   "file_association": {

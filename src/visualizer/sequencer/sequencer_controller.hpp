@@ -66,6 +66,7 @@ namespace lfs::vis {
     };
 
     struct PlySequenceClip {
+        [[nodiscard]] std::optional<size_t> frameIndex(float time, float playback_fps) const;
         std::filesystem::path directory;
         std::string node_name;
         core::Uuid node_uuid;

@@ -2956,6 +2956,7 @@
     "import_group_frames": "{} ({} fotogrammi)",
     "import_duplicate_frames": "Numeri di fotogramma duplicati",
     "import_missing_frames": "Numeri di fotogramma mancanti",
+    "add_ply_sequence": "Aggiungi sequenza PLY…",
     "load_ply_sequence": "Carica sequenza PLY…"
   },
   "file_association": {

@@ -7,6 +7,7 @@
 #include "core/scene.hpp"
 #include "core/uuid.hpp"
 #include "gui/object_transport.hpp"
+#include "scene/ply_sequence_player.hpp"
 #include <unordered_map>
 
 #include "gui/film_strip_renderer.hpp"
@@ -85,6 +86,10 @@ namespace lfs::vis {
             void tickPlaybackBeforeSceneRender();
             [[nodiscard]] bool scrubToTime(float time, bool update_camera);
             // False means the exact frame is still streaming; never export a fallback.
+            [[nodiscard]] std::vector<const PlySequenceClip*> numberedPlyClips() const;
+            bool restoreAppendedPlyClip(PlySequenceClip clip);
+            void restorePrimaryPlyStream();
+            void resetNumberedPlyStreams();
             [[nodiscard]] lfs::Result<bool> preparePlySequenceExportFrame(size_t frame);
             void finishPlySequenceExport();
             [[nodiscard]] static std::optional<std::filesystem::path> datasetCaptureManifest(const std::filesystem::path& directory);
@@ -93,9 +98,9 @@ namespace lfs::vis {
                 const std::vector<std::filesystem::path>& paths);
             lfs::Result<void> loadPlySequenceFrames(std::filesystem::path directory,
                                                     std::vector<std::filesystem::path> paths,
-                                                    float fps, bool numbered_order);
+                                                    float fps, bool numbered_order, bool append = false);
             lfs::Result<void> loadPlySequenceFromDirectory(
-                const std::filesystem::path& directory, float fps = 0.0f, bool numbered_order = false);
+                const std::filesystem::path& directory, float fps = 0.0f, bool numbered_order = false, bool append = false);
 
             [[nodiscard]] SequencerController& controller() { return controller_; }
             [[nodiscard]] const SequencerController& controller() const { return controller_; }
@@ -157,19 +162,9 @@ namespace lfs::vis {
             void startPlySequenceStreaming(std::vector<std::filesystem::path> paths,
                                            lfs::io::SplatTensorAllocator allocator);
             void stopPlySequenceStreaming();
-            void plySequenceStreamWorker(uint64_t generation);
             void drainPlySequenceStream();
             void requestPlySequenceFrame(size_t frame_index, bool priority);
-            void requestPlySequenceWindow(size_t frame_index);
-            void prunePlySequenceRequests(size_t frame_index);
             bool evictPlySequenceFrames(size_t keep_frame_index, const core::Scene::PerNodeSelectionSlices& selection);
-            [[nodiscard]] std::optional<size_t> selectPlySequenceDisplayFrame(size_t requested_frame) const;
-            [[nodiscard]] bool isPlySequenceFrameInWindow(size_t frame_index, size_t center_frame, size_t frame_count) const;
-            [[nodiscard]] bool isPlySequenceFrameInWindow(size_t frame_index,
-                                                          size_t center_frame,
-                                                          size_t frame_count,
-                                                          bool loop) const;
-            [[nodiscard]] size_t plySequenceFrameDistance(size_t lhs, size_t rhs, size_t frame_count) const;
             [[nodiscard]] bool plySequenceStreamHasWork() const;
             float advancePanelClock();
             float advancePlaybackClock();
@@ -263,61 +258,10 @@ namespace lfs::vis {
             int pip_render_width_ = 320;
             int pip_render_height_ = 180;
             bool last_equirectangular_ = false;
-            std::optional<size_t> last_ply_sequence_frame_;
-            std::vector<size_t> loaded_ply_sequence_frames_;
-
-            enum class PlyStreamFrameState : uint8_t {
-                Empty,
-                Queued,
-                Loading,
-                Resident,
-                Failed
-            };
-
-            struct PlyStreamResult {
-                uint64_t generation = 0;
-                size_t frame_index = 0;
-                std::unique_ptr<lfs::core::SplatData> model;
-                std::string error;
-                double load_ms = 0.0;
-                bool cache_hit = false;
-                bool cache_miss = false;
-                bool cache_written = false;
-                bool cache_write_failed = false;
-                bool cancelled = false;
-            };
-
-            static constexpr size_t MAX_STREAM_RESIDENT_FRAMES = 64;
-            static constexpr size_t STREAM_PREFETCH_AHEAD = 48;
-            static constexpr size_t STREAM_PREFETCH_BEHIND = 12;
-
-            mutable std::mutex ply_stream_mutex_;
-            std::condition_variable ply_stream_cv_;
-            std::thread ply_stream_thread_;
-            std::atomic<bool> ply_stream_stop_{false};
-            std::atomic<uint64_t> ply_stream_generation_{0};
-            std::atomic<size_t> ply_stream_target_frame_{0};
-            std::atomic<bool> ply_stream_target_loop_{false};
-            std::atomic<bool> ply_stream_target_reverse_{false};
-            std::vector<std::filesystem::path> ply_stream_paths_;
-            lfs::io::SplatTensorAllocator ply_stream_allocator_;
-            std::vector<PlyStreamFrameState> ply_stream_states_;
-            // Retain failures while retries are queued or loading; successful loads clear them.
-            std::unordered_set<size_t> ply_stream_failed_frames_;
-            std::deque<size_t> ply_stream_requests_;
-            std::deque<PlyStreamResult> ply_stream_completed_;
-            bool ply_stream_inflight_ = false;
-            size_t ply_stream_inflight_frame_ = 0;
-            double ply_stream_last_load_ms_ = 0.0;
-            size_t ply_stream_failed_count_ = 0;
-            size_t ply_stream_miss_count_ = 0;
-            size_t ply_stream_fallback_count_ = 0;
-            size_t ply_stream_eviction_count_ = 0;
-            size_t ply_stream_stale_request_drop_count_ = 0;
-            size_t ply_stream_cache_hit_count_ = 0;
-            size_t ply_stream_cache_miss_count_ = 0;
-            size_t ply_stream_cache_write_count_ = 0;
-            size_t ply_stream_cache_write_fail_count_ = 0;
+            PlySequencePlayer ply_player_;
+            bool append_ply_sequence_request_ = false;
+            bool restore_primary_ply_stream_ = false;
+            void presentAppendedPlySources();
             std::chrono::steady_clock::time_point pip_last_render_time_ = std::chrono::steady_clock::now();
             std::optional<sequencer::Keyframe> viewport_keyframe_edit_snapshot_;
             struct KeyframeNavigationBoundary {

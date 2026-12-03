@@ -31,7 +31,7 @@ namespace {
 
     using json = nlohmann::json;
 
-    constexpr std::array<const char*, 17> kSequencerToolNames = {
+    constexpr std::array<const char*, 18> kSequencerToolNames = {
         "sequencer.get",
         "sequencer.reveal_get",
         "sequencer.reveal_set",
@@ -48,6 +48,7 @@ namespace {
         "sequencer.load_path",
         "sequencer.set_playback_speed",
         "sequencer.load_ply_sequence",
+        "sequencer.set_ply_source_playback",
         "sequencer.scrub",
     };
 
@@ -181,7 +182,7 @@ namespace {
                 .set_playback_speed = [this](const float speed) {
                     controller.setPlaybackSpeed(speed);
                     ui_state.playback_speed = controller.playbackSpeed(); },
-                .load_ply_sequence = [this](const std::string& directory, const float fps, bool) -> lfs::Result<void> {
+                .load_ply_sequence = [this](const std::string& directory, const float fps, bool, bool) -> lfs::Result<void> {
                     ply_sequence_directory = directory;
                     ply_sequence_load_rates.push_back(fps);
                     return {}; },
@@ -711,7 +712,7 @@ TEST_F(McpSequencerToolsTest, RejectedPlySequenceLoadReportsErrorAndPreservesSta
     backend_.controller.seek(1.0f / 24.0f);
     const auto before = lfs::mcp::ToolRegistry::instance().call_tool("sequencer.get", json::object());
     auto backend = backend_.tool_backend();
-    backend.load_ply_sequence = [](const std::string&, float, bool) -> lfs::Result<void> {
+    backend.load_ply_sequence = [](const std::string&, float, bool, bool) -> lfs::Result<void> {
         return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::InvalidArgument,
             .domain = lfs::ErrorDomain::IO,
@@ -734,7 +735,7 @@ TEST_F(McpSequencerToolsTest, RejectedPlySequenceLoadReportsErrorAndPreservesSta
 TEST_F(McpSequencerToolsTest, SuccessfulPlySequenceLoadPreservesResponseContract) {
     auto backend = backend_.tool_backend();
     std::vector<bool> requested_order;
-    backend.load_ply_sequence = [this, &requested_order](const std::string& directory, float fps, bool numbered_order) -> lfs::Result<void> {
+    backend.load_ply_sequence = [this, &requested_order](const std::string& directory, float fps, bool numbered_order, bool) -> lfs::Result<void> {
         requested_order.push_back(numbered_order);
         backend_.controller.setPlySequence(directory, "sequence", {"frame_0.ply", "frame_1.ply"},
                                            {"frame_0", "frame_1"}, fps);

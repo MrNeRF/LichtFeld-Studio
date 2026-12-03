@@ -75,6 +75,7 @@ namespace lfs::vis {
 
     class LFS_VIS_API VisualizerImpl : public Visualizer {
         friend class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+        friend class SequencerFrameDemandTest_AppendedNumberedSourcesPlayIndependentlyAndRestore_Test;
         friend class gui::GuiManager;
         friend class gui::AsyncTaskManager;
         friend class gui::CollisionJobsTest;

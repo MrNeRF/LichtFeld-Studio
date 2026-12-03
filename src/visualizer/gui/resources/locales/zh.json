@@ -2943,6 +2943,7 @@
     "import_group_frames": "{}（{} 帧）",
     "import_duplicate_frames": "帧编号重复",
     "import_missing_frames": "帧编号缺失",
+    "add_ply_sequence": "添加 PLY 序列…",
     "load_ply_sequence": "加载 PLY 序列…"
   },
   "file_association": {

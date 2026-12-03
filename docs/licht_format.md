@@ -253,6 +253,15 @@ These additive fields require retained-JSON writer bit 6. A draft without an
 asset does not require bit 12. Python entries retain their existing representation.
 SEQR remains version 1; switching a Custom clip to a built-in removes `shader_id`.
 
+Numbered PLY sources are listed in `SEQR.ply_sequences`. A clip's optional
+`primary` flag assigns its playback to the main sequencer. An older entry
+without the flag is primary only when it is the first entry. Unedited streamed
+frames can bind from `SCNG` to `SEQR` with source kind `ply_sequence_frame`.
+The binding's instance UUID is the parent sequence UUID, and the frame node UUID
+must be listed in that clip. The project keeps the source directory reference
+and frame locator. Frame geometry is decoded on demand, while edited geometry
+retains its embedded payload.
+
 Normal saves, autosaves/recovery, Save As and training snapshots carry SHDR.
 Portable and gallery publication omit SHDR, Shader drafts and Custom clips,
 preserve other timeline tracks, and disclose the omission.

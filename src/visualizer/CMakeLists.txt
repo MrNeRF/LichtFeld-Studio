@@ -149,6 +149,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         scene/slam_scene_publisher.cpp
         scene/slam_viewport_overlay.cpp
         scene/viewer_splat_quantize.cpp
+        scene/ply_sequence_player.cpp
 
         # Input handling
         input/input_controller.cpp

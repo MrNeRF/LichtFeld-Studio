@@ -26,5 +26,6 @@ namespace lfs::vis {
         std::optional<LoopMode> loop;
         std::optional<bool> reverse;
         bool toggle = false;
+        std::optional<bool> playing;
     };
 } // namespace lfs::vis

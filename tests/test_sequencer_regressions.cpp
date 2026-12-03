@@ -2907,12 +2907,12 @@ namespace lfs::vis {
                 paths.push_back(path);
                 names.push_back(name);
                 uuids.push_back(uuid);
-                sequencer.loaded_ply_sequence_frames_.push_back(i);
+                sequencer.ply_player_.resident_frames_.push_back(i);
             }
             sequencer.controller().setPlySequence(temporary_.path, "sequence", std::move(paths),
                                                   std::move(names), 1.0f, {}, std::move(uuids));
-            sequencer.ply_stream_states_.assign(FRAME_COUNT, gui::SequencerUIManager::PlyStreamFrameState::Resident);
-            sequencer.last_ply_sequence_frame_ = 1;
+            sequencer.ply_player_.frame_states_.assign(FRAME_COUNT, PlySequencePlayer::PlyStreamFrameState::Resident);
+            sequencer.ply_player_.displayed_frame_ = 1;
         }
 
         static void evict(VisualizerImpl& viewer) {
@@ -2922,20 +2922,20 @@ namespace lfs::vis {
         static void unload(VisualizerImpl& viewer, const size_t frame) {
             auto& sequencer = viewer.getGuiManager()->sequencerUI();
             (void)viewer.getSceneManager()->getScene().swapNodeModel(std::format("frame_{}", frame), nullptr);
-            std::erase(sequencer.loaded_ply_sequence_frames_, frame);
-            sequencer.ply_stream_states_[frame] = gui::SequencerUIManager::PlyStreamFrameState::Empty;
+            std::erase(sequencer.ply_player_.resident_frames_, frame);
+            sequencer.ply_player_.frame_states_[frame] = PlySequencePlayer::PlyStreamFrameState::Empty;
         }
 
         // Delivers a streamed frame through the production drain, which loads it and then evicts.
         static void stream(VisualizerImpl& viewer, const size_t frame) {
             auto& sequencer = viewer.getGuiManager()->sequencerUI();
-            gui::SequencerUIManager::PlyStreamResult result;
-            result.generation = sequencer.ply_stream_generation_.load();
+            PlySequencePlayer::PlyStreamResult result;
+            result.generation = sequencer.ply_player_.generation_.load();
             result.frame_index = frame;
             result.model = lfs::test::licht::make_splat(1);
             {
-                std::lock_guard lock(sequencer.ply_stream_mutex_);
-                sequencer.ply_stream_completed_.push_back(std::move(result));
+                std::lock_guard lock(sequencer.ply_player_.mutex_);
+                sequencer.ply_player_.completions_.push_back(std::move(result));
             }
             sequencer.drainPlySequenceStream();
         }
@@ -2949,11 +2949,11 @@ namespace lfs::vis {
         }
 
         static size_t residentCount(VisualizerImpl& viewer) {
-            return viewer.getGuiManager()->sequencerUI().loaded_ply_sequence_frames_.size();
+            return viewer.getGuiManager()->sequencerUI().ply_player_.resident_frames_.size();
         }
 
         static bool isLoaded(VisualizerImpl& viewer, const size_t frame) {
-            const auto& loaded = viewer.getGuiManager()->sequencerUI().loaded_ply_sequence_frames_;
+            const auto& loaded = viewer.getGuiManager()->sequencerUI().ply_player_.resident_frames_;
             return std::ranges::find(loaded, frame) != loaded.end();
         }
 
@@ -2969,9 +2969,9 @@ namespace lfs::vis {
             const auto* frames = sequence->frames.data();
             const auto* model = scene.getNode("frame_65")->model.get();
             const auto playhead = controller.playhead();
-            const auto loaded = sequencer.loaded_ply_sequence_frames_;
-            const auto states = sequencer.ply_stream_states_;
-            const auto generation = sequencer.ply_stream_generation_.load();
+            const auto loaded = sequencer.ply_player_.resident_frames_;
+            const auto states = sequencer.ply_player_.frame_states_;
+            const auto generation = sequencer.ply_player_.generation_.load();
             const auto result = sequencer.loadPlySequenceFromDirectory(directory, 12.0f);
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error().code(), lfs::ErrorCode::InvalidArgument);
@@ -2981,10 +2981,10 @@ namespace lfs::vis {
             EXPECT_FLOAT_EQ(sequencer.ui_state_.sequence_fps, 7.0f);
             EXPECT_FLOAT_EQ(controller.playhead(), playhead);
             EXPECT_TRUE(controller.isPlaying());
-            EXPECT_EQ(sequencer.last_ply_sequence_frame_, 1u);
-            EXPECT_EQ(sequencer.loaded_ply_sequence_frames_, loaded);
-            EXPECT_EQ(sequencer.ply_stream_states_, states);
-            EXPECT_EQ(sequencer.ply_stream_generation_.load(), generation);
+            EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 1u);
+            EXPECT_EQ(sequencer.ply_player_.resident_frames_, loaded);
+            EXPECT_EQ(sequencer.ply_player_.frame_states_, states);
+            EXPECT_EQ(sequencer.ply_player_.generation_.load(), generation);
             ASSERT_NE(scene.getNode("frame_65"), nullptr);
             EXPECT_EQ(scene.getNode("frame_65")->model.get(), model);
         }

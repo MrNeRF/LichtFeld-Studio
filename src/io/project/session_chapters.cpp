@@ -970,6 +970,8 @@ namespace lfs::io::project {
                     "SEQR is missing inline timeline, clips, controller state, or preferences",
                     "SEQR");
             }
+            bool primary_seen = false;
+            size_t clip_index = 0;
             for (const auto& clip :
                  root["ply_sequences"]) {
                 if (!clip.is_object() ||
@@ -981,6 +983,20 @@ namespace lfs::io::project {
                         "SEQR clip FPS is canonical; the UI mirror must not be serialized",
                         "SEQR.ply_sequences.fps");
                 }
+                const auto primary = clip.find("primary");
+                if (primary != clip.end() && !primary->is_boolean()) {
+                    return fail<void>(lfs::ErrorCode::DataLoss,
+                                      "SEQR PLY clip primary flag must be boolean",
+                                      "SEQR.ply_sequences.primary");
+                }
+                if (clip.value("primary", clip_index == 0)) {
+                    if (primary_seen)
+                        return fail<void>(lfs::ErrorCode::DataLoss,
+                                          "SEQR contains more than one primary PLY sequence",
+                                          "SEQR.ply_sequences.primary");
+                    primary_seen = true;
+                }
+                ++clip_index;
             }
             return {};
         }
