@@ -157,6 +157,9 @@ def _make_signal(value):
 
 
 class _ParamsStub:
+    temporal_training = False
+    temporal_auto_manual = False
+
     def __init__(self):
         self.iterations = 1234
         self.means_lr = 0.25
@@ -196,8 +199,10 @@ class _ParamsStub:
         self.stop_refine = int(self.stop_refine * scale)
         self.grow_until_iter = int(self.grow_until_iter * scale)
 
-    def auto_scale_steps(self, camera_count):
+    def auto_scale_steps(self, camera_count, resume_manual=False):
         self.auto_scaled_for = camera_count
+        if resume_manual:
+            self.temporal_auto_manual = False
 
     def set(self, prop, value):
         setattr(self, prop, value)
@@ -392,6 +397,154 @@ def test_auto_scale_marker_survives_reset_but_not_dataset_change(
     dataset.data_path = "/data/scene_b"
     assert panel._try_auto_scale_steps(params) is True
     assert params.auto_scaled_for == 600
+
+
+def test_temporal_manual_iteration_override_survives_panel_restore(training_panel_module, monkeypatch):
+    dataset = _DatasetStub()
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
+                            camera_training_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: dataset)
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    params.iterations = 8000
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._try_auto_scale_steps(params) is False
+    assert params.iterations == 8000
+
+    dataset.data_path = "/data/scene_b"
+    params.temporal_auto_manual = False
+    assert panel._try_auto_scale_steps(params) is True
+    assert params.auto_scaled_for == 144
+
+
+def test_temporal_auto_uses_training_camera_generation_not_viewport_render_generation(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=10,
+                            camera_training_generation=2, render_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
+
+    scene.render_generation += 1
+    assert not panel._try_auto_scale_steps(params)
+    scene.camera_training_generation += 1
+    assert panel._try_auto_scale_steps(params)
+    scene.camera_list_generation += 1
+    assert panel._try_auto_scale_steps(params)
+    scene.generation += 1
+    assert not panel._try_auto_scale_steps(params)
+
+
+def test_temporal_manual_override_is_per_strategy(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
+                            camera_training_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    params.iterations = 8000
+    panel = training_panel_module.TrainingPanel()
+
+    assert not panel._try_auto_scale_steps(params)
+    assert params.iterations == 8000
+    params.strategy = "mcmc"
+    params.temporal_auto_manual = False
+    assert panel._try_auto_scale_steps(params)
+    params.strategy = "mrnf"
+    params.temporal_auto_manual = True
+    assert not panel._try_auto_scale_steps(params)
+    assert params.iterations == 8000
+
+
+def test_temporal_auto_rechecks_changed_observations_at_equal_camera_count(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3, render_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
+    scene.render_generation += 1
+    assert not panel._try_auto_scale_steps(params)
+    scene.camera_training_generation += 1
+    assert panel._try_auto_scale_steps(params)
+
+
+def test_temporal_auto_does_not_rescan_camera_count_without_invalidation(
+    training_panel_module, monkeypatch
+):
+    reads = 0
+
+    class Scene:
+        generation = 1
+        camera_list_generation = 2
+        camera_training_generation = 3
+
+        @property
+        def active_camera_count(self):
+            nonlocal reads
+            reads += 1
+            return 144
+
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: Scene())
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._try_auto_scale_steps(params)
+    assert reads == 1
+    assert not panel._try_auto_scale_steps(params)
+    assert reads == 1
+
+
+def test_temporal_relock_resumes_manual_schedule_atomically(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    panel = training_panel_module.TrainingPanel()
+
+    assert not panel._step_scaling_auto_effective()
+    panel._set_auto_scale_steps_locked(True)
+    assert params.auto_scaled_for == 144
+    assert not params.temporal_auto_manual
+    assert panel._step_scaling_auto_effective()
+    assert panel._auto_scale_steps_locked
+
+
+def test_failed_temporal_relock_keeps_manual_schedule(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(training_panel_module.lf.ui, "message_dialog", lambda *args, **kwargs: None, raising=False)
+
+    def reject(_camera_count, resume_manual=False):
+        raise ValueError("bad schedule")
+
+    monkeypatch.setattr(params, "auto_scale_steps", reject)
+    panel = training_panel_module.TrainingPanel()
+    panel._set_auto_scale_steps_locked(True)
+    assert params.temporal_auto_manual
+    assert not panel._step_scaling_auto_effective()
 
 
 def test_failed_auto_scale_retries_same_camera_count(training_panel_module, monkeypatch):
@@ -2626,7 +2779,7 @@ def test_label_reset_uses_iterations_scaling_path(training_panel_module, monkeyp
     panel = module.TrainingPanel()
     panel._auto_scale_steps_locked = True
     calls = []
-    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
+    params = SimpleNamespace(temporal_training=False, has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
 
     def set_scaled_iterations(target):
         calls.append(target)

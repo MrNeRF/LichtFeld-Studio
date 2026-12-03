@@ -6,6 +6,7 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "io/project_chapters.hpp"
 #include <atomic>
@@ -15,6 +16,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace lfs::core {
+    class Scene;
+}
 
 namespace lfs::vis {
 
@@ -57,7 +62,9 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::OptimizationParameters& getActiveParams();
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getActiveParams() const;
 
-        void autoScaleSteps(size_t image_count);
+        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
+        [[nodiscard]] bool temporalAutoManual() const;
+        void autoScaleSteps(size_t image_count, const core::Scene* temporal_scene = nullptr, bool resume_manual = false);
 
         [[nodiscard]] lfs::core::param::TrainingParameters createForDataset(
             const std::filesystem::path& data_path,
@@ -100,13 +107,28 @@ namespace lfs::vis {
         }
 
         template <typename F>
-        void modifyActiveParams(F&& fn) {
+        void modifyActiveParams(F&& fn, std::optional<std::string_view> manual_temporal_strategy = std::nullopt) {
             std::lock_guard lock(params_mutex_);
+            lfs::io::project::TemporalAutoState* state = nullptr;
+            std::optional<nlohmann::json> source;
+            if (manual_temporal_strategy) {
+                state = &temporal_auto_[temporalRoleIndex(*manual_temporal_strategy)];
+                if (!state->source)
+                    source = core::param::capture_step_schedule(getCurrentParams(*manual_temporal_strategy));
+            }
             fn(getActiveParams());
+            if (state) {
+                if (source)
+                    state->source = std::move(source);
+                state->manual = true;
+            }
             markDirty();
         }
 
     private:
+        static size_t temporalRoleIndex(std::string_view strategy);
+        lfs::io::project::TemporalAutoStates temporal_auto_;
+        std::filesystem::path temporal_auto_dataset_;
         bool loaded_ = false;
         std::optional<std::string> cli_step_locked_strategy_;
         std::string active_strategy_ = std::string(lfs::core::param::kStrategyMRNF);

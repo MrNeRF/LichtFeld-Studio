@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/optimization_step_schedule.hpp"
+
 #include "core/path_utils.hpp"
 #include "io/project_chapters.hpp"
 #include "licht_test_support.hpp"
@@ -487,6 +489,48 @@ namespace {
         EXPECT_FALSE(require_result(parsed.checkpoint_retention("mcmc", true)));
         ASSERT_TRUE(parsed.dom().set("presets.mcmc.current.keep_all_checkpoints", std::string{"invalid"}));
         EXPECT_FALSE(parsed.checkpoint_retention("mcmc"));
+    }
+
+    TEST(ProjectChapterTest, TemporalAutoMetadataRoundTripsAndClearsObsoleteState) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.temporal_auto[1].manual = true;
+        snapshot.temporal_auto[1].source = lfs::core::param::capture_step_schedule(
+            lfs::core::param::OptimizationParameters::mrnf_defaults());
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto restored = require_result(parsed.snapshot());
+        EXPECT_EQ(restored.temporal_auto, snapshot.temporal_auto);
+        EXPECT_TRUE(parsed.dom().get<bool>("temporal_auto.mrnf.manual").value());
+        EXPECT_EQ(parsed.dom().get_json("temporal_auto.mrnf.sources"),
+                  snapshot.temporal_auto[1].source);
+
+        snapshot.temporal_auto = {};
+        ASSERT_TRUE(parsed.dom().set_json(
+            "temporal_auto.future_strategy",
+            lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        const auto cleared = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(cleared.dom().get_json("temporal_auto.mrnf"));
+        EXPECT_EQ(cleared.dom().get_json("temporal_auto.future_strategy"),
+                  (lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+    }
+
+    TEST(ProjectChapterTest, TemporalAutoMetadataRejectsMalformedManualAndSources) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.manual", "yes"));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::array()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::object()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
     }
 
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {

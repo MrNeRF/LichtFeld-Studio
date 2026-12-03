@@ -524,6 +524,8 @@ namespace lfs::python {
         bool is_valid() const;
         uint64_t generation() const;
         uint64_t render_generation() const;
+        uint64_t camera_list_generation() const;
+        uint64_t camera_training_generation() const;
 
         // Node CRUD
         int32_t add_group(const std::string& name, int32_t parent = core::NULL_NODE);

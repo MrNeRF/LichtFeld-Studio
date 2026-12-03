@@ -65,6 +65,7 @@
 #include <curand.h>
 #include <format>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <print>
@@ -72,6 +73,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef WIN32
 #include <windows.h>
@@ -1150,6 +1152,36 @@ namespace lfs::app {
                 return coordinator.interrupted() ? coordinator.interrupted_exit_code() : 1;
             }
             captures->clear();
+            if (!params.cli_step_values_set && !params.overrides.has_optimization_key("steps_scaler")) {
+                std::unordered_set<double> times;
+                for (const auto& camera : prepared->scene->getActiveCameras()) {
+                    if (const auto t = camera->capture_seconds())
+                        times.insert(*t);
+                }
+                if (!times.empty()) {
+                    constexpr size_t steps_per_time = 100;
+                    constexpr size_t minimum_steps = 6000;
+                    if (times.size() > static_cast<size_t>(std::numeric_limits<int>::max()) / steps_per_time) {
+                        LOG_ERROR("Temporal iteration count exceeds the trainer limit");
+                        return 1;
+                    }
+                    const size_t target = std::max(minimum_steps, times.size() * steps_per_time);
+                    if (params.optimization.iterations != target) {
+                        auto scaled = params.optimization.scaled_to_iterations(target);
+                        const float user_scaler = params.optimization.steps_scaler > 0.f
+                                                      ? params.optimization.steps_scaler / params.optimization.image_count_scaler
+                                                      : 1.f;
+                        scaled.image_count_scaler = scaled.steps_scaler / user_scaler;
+                        if (const auto error = scaled.validate(); !error.empty()) {
+                            LOG_ERROR("Auto-scaled temporal schedule invalid: {}", error);
+                            return 1;
+                        }
+                        params.optimization = std::move(scaled);
+                        LOG_INFO("Auto-scaled headless temporal schedule to {} iterations ({} capture timestamps)",
+                                 target, times.size());
+                    }
+                }
+            }
             auto trainer = std::make_unique<training::Trainer>(*prepared->scene);
             if (!params.python_scripts.empty()) {
                 trainer->set_python_scripts(params.python_scripts);

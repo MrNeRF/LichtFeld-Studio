@@ -901,7 +901,7 @@
       "max_screen_share": "Define el límite de tamaño en pantalla para cada Gaussian. Bájalo para evitar splats sobredimensionados, manchas borrosas o superficies falsas tipo lámina que cubren demasiado la vista; súbelo cuando superficies reales amplias necesiten splats más grandes. 0 o 1 desactiva el límite.",
       "screen_share_penalty": "Controla con qué fuerza se empujan a encoger los splats demasiado grandes en pantalla. Auméntalo cuando los splats grandes dominen; bájalo si superficies amplias importantes colapsan.",
       "strategy": "La estrategia principal de entrenamiento que decide como se anaden, refinan o podan los Gaussians. Usa MRNF como valor predeterminado; usa MCMC o IGS+ para comparar comportamientos o casos especificos.",
-      "iterations": "El número previsto de pasos de optimización. En modo Auto, usa unas 100 iteraciones por imagen de entrenamiento activa, con un mínimo de 30.000 iteraciones. Usa más para escenas complejas o mejor convergencia; menos para vistas previas rápidas.",
+      "iterations": "El número previsto de pasos de optimización. En modo Auto, usa unas 100 iteraciones por imagen de entrenamiento activa, con un mínimo de 30.000 iteraciones. Usa más para escenas complejas o mejor convergencia; menos para vistas previas rápidas. Para conjuntos de datos temporales, el modo automático usa 100 iteraciones por instante de captura activo, con un mínimo de 6000.",
       "max_gaussians": "El límite superior del tamaño del modelo. Auméntalo para más detalle si la VRAM lo permite; redúcelo para bajar memoria, coste de entrenamiento y tamaño de salida.",
       "sh_degree": "Controla cuánto color dependiente de la vista puede representar cada Gaussian. Usa 3 para la mejor calidad; usa valores menores para entrenar más rápido, usar menos VRAM o escenas casi difusas.",
       "mask_mode": "Controla como las máscaras afectan la pérdida de entrenamiento y la opacidad. Úsalo con máscaras de objeto/fondo para aislar el sujeto, ignorar zonas no deseadas o imponer alpha.",
@@ -928,7 +928,7 @@
       "bg_modulation": "Elige el fondo de entrenamiento detrás de píxeles transparentes o vacios. Color usa el color fijo seleccionado. Modulation varía un fondo RGB sólido con colores sinusoidales durante el entrenamiento. Image usa una imagen seleccionada. Random genera ruido RGB por píxel en cada paso.",
       "invert_masks": "Invierte el significado de la máscara. Úsalo cuando tus máscaras en blanco y negro usen el color opuesto para la región enmascarada.",
       "use_alpha_as_mask": "Usa la transparencia de la imagen como máscara de entrenamiento. Úsalo cuando imágenes RGBA ya contienen la máscara y no hacen falta archivos separados.",
-      "steps_scaler": "Escala conjuntamente ajustes de entrenamiento basados en pasos. Auto usa unas 100 iteraciones por imagen activa, con un mínimo de 30.000 iteraciones.",
+      "steps_scaler": "Escala conjuntamente ajustes de entrenamiento basados en pasos. Auto usa unas 100 iteraciones por imagen activa, con un mínimo de 30.000 iteraciones. Para conjuntos de datos temporales, el modo automático usa 100 iteraciones por instante de captura activo, con un mínimo de 6000.",
       "densify_vram": "Cuánto puede crecer aún la densificación antes de quedarse sin VRAM, medido en cada refinamiento. La barra compara las gaussianas actuales con el máximo que cabe. Siempre queda algo de VRAM libre para los pasos de entrenamiento y los refinamientos."
     },
     "section.masking": "Ajustes de Máscara",

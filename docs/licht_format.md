@@ -22,6 +22,14 @@ used by earlier temporal builds. The trainer restores per-splat motion and
 optimizer state together with the canonical Gaussian parameters. To resume training,
 keep the project checkpoint and its source captures.
 
+For a temporal dataset, the pending training parameters chapter (`PRMS`) can also
+contain `temporal_auto`, keyed by strategy (`mrnf`, `mcmc`, or `igs+`).
+A `manual` value of `true` preserves an explicit iteration budget when the project
+reopens. The optional `sources` object records the step counts, save and evaluation
+steps, and scale factors from before Auto first resized that schedule. This allows
+Auto to recalculate without accumulating rounding errors. Projects saved before
+this metadata was introduced open without it.
+
 ## The shape of the file
 
 ```

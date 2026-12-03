@@ -901,7 +901,7 @@
       "max_screen_share": "Stelt de schermgrootte-limiet per Gaussian in. Verlaag om te grote splats, wazige blobs of valse plaatvormige oppervlakken te voorkomen; verhoog wanneer brede echte oppervlakken grotere splats nodig hebben. 0 of 1 schakelt de limiet uit.",
       "screen_share_penalty": "Bepaalt hoe sterk te grote screen-space splats worden geduwd om te krimpen. Verhoog wanneer grote splats overnemen; verlaag als belangrijke brede oppervlakken instorten.",
       "strategy": "De hoofdstrategie voor training die bepaalt hoe Gaussians worden toegevoegd, verfijnd of gesnoeid. Gebruik MRNF als standaard; gebruik MCMC of IGS+ om trainingsgedrag te vergelijken of strategiespecifieke gevallen op te lossen.",
-      "iterations": "Het geplande aantal optimalisatiestappen. In Auto-modus gebruikt het schema ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Gebruik meer voor complexe scenes of schonere convergentie; minder voor snelle previews.",
+      "iterations": "Het geplande aantal optimalisatiestappen. In Auto-modus gebruikt het schema ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Gebruik meer voor complexe scenes of schonere convergentie; minder voor snelle previews. Bij temporele datasets gebruikt de automatische modus 100 iteraties per actief opnametijdstip, met een minimum van 6.000.",
       "max_gaussians": "De bovengrens voor modelgrootte. Verhoog voor meer scènedetail als VRAM dat toelaat; verlaag om geheugen, trainingskosten en uitvoergrootte te beperken.",
       "sh_degree": "Bepaalt hoeveel kijkrichting-afhankelijke kleur elke Gaussian kan weergeven. Gebruik 3 voor beste kwaliteit; lagere waarden voor snellere training, minder VRAM of vooral diffuse scenes.",
       "mask_mode": "Bepaalt hoe maskers trainingsloss en opacity beïnvloeden. Gebruik dit met object-/achtergrondmaskers om het onderwerp te isoleren, ongewenste gebieden te negeren of alpha-gedrag af te dwingen.",
@@ -928,7 +928,7 @@
       "bg_modulation": "Kiest de trainingsachtergrond achter transparante of lege pixels. Color gebruikt de geselecteerde vaste kleur. Modulation varieert een solide RGB-achtergrond met sinusvormige kleuren. Image gebruikt een afbeelding. Random genereert elke stap per-pixel RGB-ruis.",
       "invert_masks": "Draait de betekenis van het masker om. Gebruik dit wanneer je zwart-witmaskers de gemaskeerde regio met de tegenovergestelde kleur markeren.",
       "use_alpha_as_mask": "Gebruikt beeldtransparantie als trainingsmasker. Gebruik dit wanneer RGBA-afbeeldingen het masker al bevatten en aparte bestanden niet nodig zijn.",
-      "steps_scaler": "Schaalt step-gebaseerde trainingsinstellingen samen. Auto-modus gebruikt ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties.",
+      "steps_scaler": "Schaalt step-gebaseerde trainingsinstellingen samen. Auto-modus gebruikt ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Bij temporele datasets gebruikt de automatische modus 100 iteraties per actief opnametijdstip, met een minimum van 6.000.",
       "densify_vram": "Hoe ver de verdichting nog kan groeien voordat het VRAM op is, gemeten bij elke verfijning. De balk vergelijkt de huidige Gaussians met het maximum dat past. Er blijft altijd wat VRAM vrij voor trainingsstappen en verfijningen."
     },
     "section.masking": "Maskerinstellingen",

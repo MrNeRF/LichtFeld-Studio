@@ -590,6 +590,20 @@ namespace lfs::python {
         return scene_->renderGeneration();
     }
 
+    uint64_t PyScene::camera_list_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraListGeneration();
+    }
+
+    uint64_t PyScene::camera_training_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraTrainingGeneration();
+    }
+
     int32_t PyScene::add_group(const std::string& name, int32_t parent) {
         if (auto* const scene_manager = get_scene_manager()) {
             std::string parent_name;
@@ -2014,6 +2028,10 @@ namespace lfs::python {
                          "Generation counter when scene was acquired")
             .def_prop_ro("render_generation", &PyScene::render_generation,
                          "Scene content revision, excluding Gaussian selection changes")
+            .def_prop_ro("camera_list_generation", &PyScene::camera_list_generation,
+                         "Camera node list revision")
+            .def_prop_ro("camera_training_generation", &PyScene::camera_training_generation,
+                         "Camera training selection revision")
             // Node CRUD
             .def("add_group", &PyScene::add_group,
                  nb::arg("name"), nb::arg("parent") = core::NULL_NODE,

@@ -516,6 +516,14 @@ namespace lfs::io::project {
         mutable bool hierarchy_valid_ = false;
     };
 
+    struct TemporalAutoState {
+        bool manual = false;
+        std::optional<nlohmann::json> source;
+        friend bool operator==(const TemporalAutoState&, const TemporalAutoState&) = default;
+    };
+    inline constexpr std::array<std::string_view, 3> temporal_auto_roles{"mcmc", "mrnf", "igs+"};
+    using TemporalAutoStates = std::array<TemporalAutoState, temporal_auto_roles.size()>;
+
     struct ParameterManagerSnapshot {
         // Role-qualified logical identities. Raw filesystem paths are never
         // serialized in PRMS; the app-level restore adapter resolves these
@@ -543,6 +551,7 @@ namespace lfs::io::project {
         ReferenceBindings mcmc_current_references;
         ReferenceBindings mrnf_current_references;
         ReferenceBindings igs_current_references;
+        TemporalAutoStates temporal_auto;
         lfs::core::param::DatasetConfig dataset;
 
         // Calls fn(role, parameters, bindings) for every strategy role, so

@@ -901,7 +901,7 @@
       "max_screen_share": "Setzt die Bildschirmgrößen-Grenze für jeden Gaussian. Senke den Wert, um übergroße Splats, unscharfe Flecken oder falsche flächige Strukturen zu verhindern; erhöhe ihn, wenn breite echte Oberflächen größere Splats brauchen. 0 oder 1 deaktiviert die Grenze.",
       "screen_share_penalty": "Steuert, wie stark übergroße bildschirmfüllende Splats zum Schrumpfen gedrängt werden. Erhöhe den Wert, wenn große Splats dominieren; senke ihn, wenn wichtige breite Oberflächen kollabieren.",
       "strategy": "Die Haupt-Trainingsstrategie, die bestimmt, wie Gaussians hinzugefügt, verfeinert oder beschnitten werden. Verwende MRNF als Standard; nutze MCMC oder IGS+ zum Vergleichen oder für strategiespezifische Fälle.",
-      "iterations": "Die geplante Anzahl an Optimierungsschritten. Im Auto-Modus nutzt der Zeitplan etwa 100 Iterationen pro aktivem Trainingsbild, mit mindestens 30.000 Iterationen. Mehr für komplexe Szenen oder sauberere Konvergenz; weniger für schnelle Vorschauen.",
+      "iterations": "Die geplante Anzahl an Optimierungsschritten. Im Auto-Modus nutzt der Zeitplan etwa 100 Iterationen pro aktivem Trainingsbild, mit mindestens 30.000 Iterationen. Mehr für komplexe Szenen oder sauberere Konvergenz; weniger für schnelle Vorschauen. Bei zeitlichen Datensätzen verwendet die Automatik 100 Iterationen je aktivem Aufnahmezeitpunkt, mindestens jedoch 6.000.",
       "max_gaussians": "Die Obergrenze für die Modellgröße. Erhöhe sie für mehr Szenendetail, wenn der VRAM reicht; senke sie, um Speicherbedarf, Trainingskosten und Ausgabegröße zu reduzieren.",
       "sh_degree": "Steuert, wie viel blickabhängige Farbe jeder Gaussian darstellen kann. Nutze 3 für beste Qualität; niedrigere Werte für schnelleres Training, weniger VRAM oder meist diffuse Szenen.",
       "mask_mode": "Steuert, wie Masken Trainingsverlust und Opazität beeinflussen. Nutze es mit Objekt-/Hintergrundmasken, um das Motiv zu isolieren, unerwünschte Bereiche zu ignorieren oder Alpha-Verhalten zu erzwingen.",
@@ -928,7 +928,7 @@
       "bg_modulation": "Wählt den Trainingshintergrund hinter transparenten oder leeren Pixeln. Color nutzt die ausgewählte feste Farbe. Modulation variiert einen soliden RGB-Hintergrund sinusförmig über Trainingsschritte. Image nutzt ein Bild. Random erzeugt je Schritt pixelweises RGB-Rauschen.",
       "invert_masks": "Kehrt die Maskenbedeutung um. Nutze es, wenn deine Schwarz-Weiß-Masken die maskierte Region mit der entgegengesetzten Farbe markieren.",
       "use_alpha_as_mask": "Verwendet Bildtransparenz als Trainingsmaske. Nutze es, wenn RGBA-Bilder die Maske bereits enthalten und keine separaten Maskendateien nötig sind.",
-      "steps_scaler": "Skaliert schrittbasierte Trainingseinstellungen gemeinsam. Auto nutzt etwa 100 Iterationen pro aktivem Trainingsbild, mit mindestens 30.000 Iterationen.",
+      "steps_scaler": "Skaliert schrittbasierte Trainingseinstellungen gemeinsam. Auto nutzt etwa 100 Iterationen pro aktivem Trainingsbild, mit mindestens 30.000 Iterationen. Bei zeitlichen Datensätzen verwendet die Automatik 100 Iterationen je aktivem Aufnahmezeitpunkt, mindestens jedoch 6.000.",
       "densify_vram": "Wie weit die Densifizierung noch wachsen kann, bevor der VRAM ausgeht, gemessen bei jedem Refine. Der Balken vergleicht die aktuellen Gaussians mit der größten Anzahl, die passt. Etwas VRAM bleibt immer frei für Trainingsschritte und Refines."
     },
     "section.masking": "Masken Einstellungen",

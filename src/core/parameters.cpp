@@ -7,6 +7,7 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
@@ -580,17 +581,12 @@ namespace lfs::core {
         namespace {
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
-                const auto interval = [&](size_t v) { return std::max<size_t>(1, scale(v)); };
-                p.iterations = scale(p.iterations);
-                p.start_refine = scale(p.start_refine);
-                p.stop_refine = scale(p.stop_refine);
-                p.reset_every = interval(p.reset_every);
-                p.refine_every = interval(p.refine_every);
-                p.morton_reorder_interval = scale(p.morton_reorder_interval);
-                p.sh_degree_interval = interval(p.sh_degree_interval);
-                p.grow_until_iter = scale(p.grow_until_iter);
-                p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
-                for (auto* steps : {&p.eval_steps, &p.save_steps}) {
+                for (const auto& field : step_counts) {
+                    auto& count = p.*field.member;
+                    count = std::max(field.minimum, scale(count));
+                }
+                for (const auto& field : step_lists) {
+                    auto* steps = &(p.*field.member);
                     std::set<size_t> unique;
                     for (const size_t step : *steps) {
                         if (const size_t scaled = scale(step); scaled > 0)
@@ -600,6 +596,50 @@ namespace lfs::core {
                 }
             }
         } // namespace
+
+        nlohmann::json capture_step_schedule(const OptimizationParameters& p) {
+            nlohmann::json fields = {{"steps_scaler", p.steps_scaler}, {"image_count_scaler", p.image_count_scaler}};
+            for (const auto& field : core::param::step_counts)
+                fields[field.name] = p.*field.member;
+            for (const auto& field : core::param::step_lists)
+                fields[field.name] = p.*field.member;
+            return fields;
+        }
+
+        void restore_step_schedule(OptimizationParameters& p, const nlohmann::json& fields) {
+            fields.at("steps_scaler").get_to(p.steps_scaler);
+            fields.at("image_count_scaler").get_to(p.image_count_scaler);
+            for (const auto& field : core::param::step_counts)
+                fields.at(field.name).get_to(p.*field.member);
+            for (const auto& field : core::param::step_lists)
+                fields.at(field.name).get_to(p.*field.member);
+        }
+
+        bool valid_temporal_step_source(const std::string_view strategy, const nlohmann::json& fields) {
+            if (!fields.is_object() || !is_valid_strategy_name(strategy))
+                return false;
+            try {
+                auto source = OptimizationParameters::defaults_for_strategy(strategy);
+                const auto is_step = [](const nlohmann::json& value) {
+                    return value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0);
+                };
+                for (const auto& field : step_counts) {
+                    if (!is_step(fields.at(field.name)))
+                        return false;
+                }
+                for (const auto& field : step_lists) {
+                    const auto& list = fields.at(field.name);
+                    if (!list.is_array() || !std::ranges::all_of(list, is_step))
+                        return false;
+                }
+                restore_step_schedule(source, fields);
+                return fields.at("steps_scaler").is_number() &&
+                       fields.at("image_count_scaler").is_number() &&
+                       source.validate().empty();
+            } catch (const nlohmann::json::exception&) {
+                return false;
+            }
+        }
 
         void OptimizationParameters::scale_steps(const float ratio) {
             scale_schedule(*this, [ratio](const size_t step) {

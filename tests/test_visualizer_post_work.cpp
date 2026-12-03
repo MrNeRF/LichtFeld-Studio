@@ -8636,6 +8636,104 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(params.exclude_frozen_add_splats_from_export);
     }
 
+    TEST(TemporalAutoScheduleTest, CountsDistinctEnabledTimesAndRestoresStaticScaling) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        core::Scene scene;
+        ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        ParameterManager direct_static;
+        ASSERT_TRUE(direct_static.ensureLoaded());
+        for (auto* manager : {&parameters, &direct_static}) {
+            manager->modifyActiveParams([](auto& p) {
+                p.refine_every = 167;
+                p.save_steps = {101, 102, 30000};
+                p.steps_scaler = 0.f;
+            });
+        }
+        const auto group = scene.addGroup("Cameras");
+        for (int i = 0; i < 148; ++i) {
+            const auto name = std::to_string(i);
+            auto camera = make_project_request_test_camera({}, i, name);
+            camera->set_capture_seconds(i / 2);
+            scene.addCamera(name, group, std::move(camera));
+        }
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("147", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("146", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7300u);
+        const size_t active = scene.getActiveCameraCount();
+        const auto generation = scene.cameraTrainingGeneration();
+        scene.setNodeVisibility("143", false);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), generation);
+        scene.setCameraTrainingEnabled("145", false);
+        scene.setCameraTrainingEnabled("146", true);
+        EXPECT_EQ(scene.getActiveCameraCount(), active);
+        EXPECT_GT(scene.cameraTrainingGeneration(), generation);
+        parameters.autoScaleSteps(active, &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("145", true);
+        scene.setCameraTrainingEnabled("146", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        const auto expected_auto = parameters.getActiveParams().to_json();
+        parameters.modifyActiveParams([](auto& p) { p.iterations = 8000; }, "mrnf");
+        auto snapshot = parameters.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        ParameterManager reopened;
+        ASSERT_TRUE(reopened.ensureLoaded());
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        ASSERT_TRUE(reopened.temporalAutoManual());
+        core::param::DatasetConfig original_capture;
+        original_capture.data_path = "first/sequence.json";
+        const auto restored_serial = reopened.dirtySerial();
+        reopened.bindTrainingDataset(original_capture, true, true);
+        reopened.bindTrainingDataset(original_capture, true);
+        EXPECT_EQ(reopened.dirtySerial(), restored_serial);
+        EXPECT_TRUE(reopened.temporalAutoManual());
+        reopened.setActiveStrategy("mcmc");
+        ASSERT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(reopened.getCurrentParams("mrnf").iterations, 8000u);
+        reopened.setActiveStrategy("mrnf");
+        reopened.autoScaleSteps(scene.getActiveCameraCount(), &scene, true);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        EXPECT_EQ(reopened.getActiveParams().to_json(), expected_auto);
+        EXPECT_EQ(reopened.getActiveParams().iterations, 7300u);
+        direct_static.autoScaleSteps(600);
+        for (auto* manager : {&parameters, &reopened}) {
+            manager->autoScaleSteps(600);
+            for (const auto strategy : {"mrnf", "igs+", "mcmc"}) {
+                EXPECT_EQ(manager->getCurrentParams(strategy).to_json(),
+                          direct_static.getCurrentParams(strategy).to_json())
+                    << strategy;
+            }
+        }
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        reopened.bindTrainingDataset(original_capture, true, true);
+        const auto before_replacement = reopened.dirtySerial();
+        auto replacement = original_capture;
+        replacement.data_path = "second/sequence.json";
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(600);
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(600);
+        auto invalid = *snapshot;
+        invalid.temporal_auto[1].source->erase("iterations");
+        EXPECT_FALSE(reopened.restorePendingProjectState(invalid));
+        EXPECT_EQ(reopened.getActiveParams().to_json(), direct_static.getActiveParams().to_json());
+    }
+
     TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {
         VisualizerImpl viewer(projectOptions());
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
@@ -8665,6 +8763,12 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(viewer.getTrainer()->getParams().temporal_training);
         EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, manifest);
         auto* const parameters = viewer.getParameterManager();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        for (const auto strategy : {"mrnf", "igs+", "mcmc"})
+            EXPECT_EQ(parameters->getCurrentParams(strategy).iterations, 6000u);
+        const auto scaled_serial = parameters->dirtySerial();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters->dirtySerial(), scaled_serial);
         EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
         EXPECT_TRUE(viewer.getTrainerManager()->isFixedTemporalProperty("calibration_correction"));
         const auto config = temporary_.path / "calibration.json";

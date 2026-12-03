@@ -39,6 +39,12 @@ namespace lfs::python {
 
     namespace {
 
+        const core::Scene* temporal_training_scene() {
+            const auto* manager = get_trainer_manager();
+            const auto* trainer = manager ? manager->getTrainer() : nullptr;
+            return trainer && trainer->isTemporalTraining() ? trainer->getScene() : nullptr;
+        }
+
         void validate_resize_factor(const int value) {
             if (value < -1 || value == 0) {
                 throw std::invalid_argument("resize_factor must be -1 (auto) or a positive factor");
@@ -348,13 +354,13 @@ namespace lfs::python {
         }
 
         template <typename F>
-        void modify_params(F&& fn) {
+        void modify_params(F&& fn, std::optional<std::string_view> manual_temporal_strategy = std::nullopt) {
             std::vector<PropertyChange> changes;
             const auto write = [&](OptimizationParameters& p) {
                 changes = write_tracking_changes("optimization", p, fn);
             };
             if (auto* pm = get_parameter_manager())
-                pm->modifyActiveParams(write);
+                pm->modifyActiveParams(write, manual_temporal_strategy);
             else
                 write(get_default_params());
             notify_changes("optimization", changes);
@@ -553,6 +559,11 @@ namespace lfs::python {
             }
         }
 
+        std::optional<std::string_view> manual_temporal_strategy;
+        if (prop_id == "iterations" && temporal_training_scene()) {
+            if (const auto* const manager = get_parameter_manager())
+                manual_temporal_strategy = manager->getActiveStrategy();
+        }
         modify_params([&](auto& p) {
             auto candidate = scale_schedule ? p.scaled_to_iterations(std::any_cast<size_t>(new_value)) : p;
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
@@ -564,7 +575,8 @@ namespace lfs::python {
                     throw std::invalid_argument(error);
             }
             p = std::move(candidate);
-        });
+        },
+                      manual_temporal_strategy);
     }
 
     nb::dict PyOptimizationParams::prop_info(const std::string& prop_id) const {
@@ -1257,14 +1269,25 @@ namespace lfs::python {
                 },
                 nb::arg("new_scaler"),
                 "Set steps_scaler and scale all step-related parameters by the ratio")
+            .def_prop_ro(
+                "temporal_training", [](PyOptimizationParams&) { return temporal_training_scene() != nullptr; },
+                "Whether the current trainer uses a temporal capture")
+            .def_prop_ro(
+                "temporal_auto_manual", [](PyOptimizationParams&) {
+                    if (const auto* const manager = get_parameter_manager())
+                        return manager->temporalAutoManual();
+                    return false;
+                },
+                "Whether the temporal iteration schedule was set manually")
             .def(
                 "auto_scale_steps",
-                [](PyOptimizationParams&, const size_t image_count) {
+                [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) {
                     if (auto* pm = get_parameter_manager())
-                        pm->autoScaleSteps(image_count);
+                        pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual);
                 },
                 nb::arg("image_count"),
-                "Auto-scale steps for all strategies based on image count")
+                nb::arg("resume_manual") = false,
+                "Auto-scale schedules using active capture times for temporal training or image count for static training")
             .def_prop_rw(
                 "gut",
                 [](PyOptimizationParams& self) { return self.params().gut; },

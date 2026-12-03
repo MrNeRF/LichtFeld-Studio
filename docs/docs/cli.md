@@ -71,12 +71,13 @@ LichtFeld-Studio convert motion.ply playback.licht
 
 The PLY import accepts binary Gaussian splats. A temporal PLY requires the complete motion
 schema and the capture time range. PLY-to-project conversion records the source locator and fingerprint, so it rejects `--no-provenance`. A project created from a PLY contains the asset alone.
-Temporal PLY export supports a single visible model in its original coordinate system with
-no active crop. The embedded temporal asset requires a reader with the temporal SPLT capability.
+Converting a `.licht` project to temporal PLY preserves motion when the project has one visible temporal splat with no LOD hierarchy, noise infill, or active crop. Supported project transforms are applied to the motion; transforms that cannot preserve it are rejected. The embedded temporal asset requires a reader with the temporal SPLT capability. Static splat formats do not preserve temporal motion.
 
 ### Sample a temporal model as numbered PLY files
 
-`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat in the source coordinates. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
+`LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.
+
+In the GUI, a **temporal PLY** is one animated splat. A **PLY sequence** is a collection of separate static splats played in order. The sequence import choices, playback FPS, and supported operations differ. See [Temporal datasets and animated splats](features/temporal-4dgs.md).
 
 ## Embed a dataset in a project
 

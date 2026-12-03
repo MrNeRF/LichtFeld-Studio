@@ -910,7 +910,7 @@
       "max_screen_share": "Sets the screen-size cap for each Gaussian. Lower it to prevent oversized splats, blurry blobs, or false sheet-like surfaces from covering too much of the view; raise it when broad real surfaces need larger splats. 0 or 1 disables the cap.",
       "screen_share_penalty": "Controls how strongly oversized screen-space splats are pushed to shrink. Increase it when large splats take over; lower it if important broad surfaces collapse.",
       "strategy": "The main training strategy that decides how Gaussians are added, refined, or pruned. Use MRNF as the default; use MCMC or IGS+ when comparing training behavior or solving strategy-specific cases.",
-      "iterations": "The planned number of optimization steps. In Auto mode, the schedule uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. Use more for complex scenes or cleaner convergence; use fewer for quick previews.",
+      "iterations": "The planned number of optimization steps. In Auto mode, the schedule uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. Use more for complex scenes or cleaner convergence; use fewer for quick previews. For temporal datasets, Auto uses 100 iterations per distinct active capture time, with a minimum of 6,000.",
       "max_gaussians": "The upper limit on model size. Raise it for more scene detail if VRAM allows; lower it to reduce memory use, training cost, and output size.",
       "sh_degree": "Controls how much view-dependent color each Gaussian can represent. Use 3 for best quality; use lower values for faster training, lower VRAM use, or mostly diffuse scenes.",
       "mask_mode": "Controls how masks affect training loss and opacity. Use when your dataset has object/background masks and you want to isolate the subject, ignore unwanted areas, or enforce alpha behavior.",
@@ -937,7 +937,7 @@
       "bg_modulation": "Chooses how the training background is supplied behind transparent or empty pixels. Color uses the selected fixed background color. Modulation varies a solid RGB background over training steps using sinusoidal colors. Image uses a selected background image. Random generates a different per-pixel RGB noise background each step.",
       "invert_masks": "Reverses mask meaning. Use when your black-and-white masks use the opposite color for the masked region.",
       "use_alpha_as_mask": "Uses image transparency as the training mask. Use when RGBA images already contain the mask and no separate mask files are needed.",
-      "steps_scaler": "Scales step-based training settings together. Auto mode uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations.",
+      "steps_scaler": "Scales step-based training settings together. Auto mode uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. For temporal datasets, Auto uses 100 iterations per distinct active capture time, with a minimum of 6,000.",
       "densify_vram": "How far densification can still grow before VRAM runs out, measured at each refine. The bar compares the current Gaussians with the most that fit. Some VRAM always stays free for training steps and refines."
     },
     "section.masking": "Mask Settings",
