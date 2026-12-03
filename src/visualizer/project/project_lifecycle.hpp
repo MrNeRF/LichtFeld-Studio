@@ -254,6 +254,8 @@ namespace lfs::vis::project {
         void cancelCleanup();
         [[nodiscard]] lfs::Result<void> clean(
             const std::filesystem::path& destination, const lfs::core::Uuid& expected_commit);
+        // An explicit New Project resets Camera Tracking. An import that replaces
+        // the scene preserves tracking and any export delivering its result.
         enum class NewProjectPurpose { NewDocument,
                                        ReplaceLoad };
         [[nodiscard]] lfs::Result<void>

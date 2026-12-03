@@ -22960,6 +22960,28 @@ namespace lfs::vis::gui {
             if (open)
                 EXPECT_FALSE(viewer_->jobs().peek(open->handle));
         }
+        void DeferredActionsFollowOnlyCurrentReplacement() {
+            std::vector<int> calls;
+            EXPECT_FALSE(tasks().deferUntilSceneReplacement([&] { calls.push_back(3); }));
+
+            for (const bool stale : {false, true}) {
+                SCOPED_TRACE(stale);
+                calls.clear();
+                tasks().launchCollision([this](std::stop_token, const ProgressCallback&) {
+                    release_.acquire();
+                    return true;
+                });
+                ASSERT_TRUE(tasks().deferSceneReplacement([&] { calls.push_back(1); }));
+                ASSERT_TRUE(tasks().deferUntilSceneReplacement([&] { calls.push_back(2); }));
+                EXPECT_TRUE(calls.empty());
+                if (stale)
+                    ++tasks().splat_simplify_scene_epoch_;
+                finish();
+                EXPECT_EQ(calls, (stale ? std::vector<int>{} : std::vector<int>{1, 2}));
+                EXPECT_FALSE(tasks().sceneReplacementPending());
+            }
+        }
+
         void EligibilityAndAllOutcomesSettle() {
             for (int edit = 0; edit < 10; ++edit) {
                 SCOPED_TRACE(edit);
@@ -23204,6 +23226,10 @@ namespace lfs::vis::gui {
             }
         }
     };
+
+    TEST_F(CollisionJobsTest, DeferredActionsFollowOnlyCurrentReplacement) {
+        DeferredActionsFollowOnlyCurrentReplacement();
+    }
 
     TEST_F(CollisionJobsTest, EligibilityAndAllOutcomesSettle) {
         EligibilityAndAllOutcomesSettle();
