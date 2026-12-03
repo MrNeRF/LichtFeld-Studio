@@ -9641,6 +9641,22 @@ namespace lfs::vis::gui {
             showWindow(e.window_name, e.show);
         });
 
+        cmd::ChooseVideoDropAction::when([this](const auto& e) {
+            const std::string extract = LOC("video_extractor.title");
+            const std::string track = LOC("slam.panel_title");
+            core::ModalRequest request;
+            request.title = LOC("file_drop.open_video");
+            request.body_rml = escapeRmlText(core::path_to_utf8(e.path.filename()));
+            request.buttons = {{extract, "primary"}, {track, "secondary"}, {LOC("common.cancel"), "secondary"}};
+            request.on_result = [path = e.path, extract, track](const core::ModalResult& result) {
+                if (result.button_label == extract)
+                    cmd::ShowVideoExtractor{.video_path = path}.emit();
+                else if (result.button_label == track)
+                    cmd::OpenSlamCapture{.path = path}.emit();
+            };
+            enqueueModal(std::move(request));
+        });
+
         cmd::ShowVideoExtractor::when([this](const auto& e) {
             auto& panels = PanelRegistry::instance();
             panels.set_panel_enabled("native.video_extractor", true);

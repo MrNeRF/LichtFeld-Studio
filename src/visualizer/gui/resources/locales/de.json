@@ -1814,6 +1814,7 @@
     "cannot_open": "Kann nicht öffnen"
   },
   "file_drop": {
+    "open_video": "Video öffnen",
     "drop_video_project_separately": "Videos und Projekte müssen einzeln abgelegt werden. Die aufgeführten Elemente wurden nicht geöffnet.",
     "supported_formats_detail": "Unterstützte Formate: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap oder Datensatz-/Aufnahmeverzeichnisse",
     "blocked_during_training": "Beenden Sie das Training, bevor Sie eine neue Szene laden.",

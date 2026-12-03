@@ -1825,6 +1825,7 @@
     "cannot_open": "Cannot Open"
   },
   "file_drop": {
+    "open_video": "Open video",
     "drop_video_project_separately": "Drop videos and projects separately. The listed items were not opened.",
     "supported_formats_detail": "Supported formats: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap, or dataset/capture directories",
     "blocked_during_training": "Stop training before loading a new scene.",
