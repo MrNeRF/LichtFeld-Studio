@@ -170,14 +170,15 @@ namespace lfs::io {
             const auto sh = model.shN_canonical_cpu();
             const AttributeTable scale_table(scales), dc_table(dc);
             Vec minimum{INFINITY, INFINITY, INFINITY}, maximum{-INFINITY, -INFINITY, -INFINITY};
-            Vec linear_min{INFINITY, INFINITY, INFINITY}, linear_max{-INFINITY, -INFINITY, -INFINITY};
+            std::array<std::vector<double>, 3> axis_coords;
+            for (auto& coords : axis_coords)
+                coords.reserve(rows.size());
             const auto logged = [](double x) { return std::copysign(std::log1p(std::abs(x)), x); };
             double duration_min = INFINITY, duration_max = -INFINITY;
             for (const auto i : rows) {
                 for (size_t axis = 0; axis < 3; ++axis) {
                     const double linear = means.ptr<float>()[i * 3 + axis];
-                    linear_min[axis] = std::min(linear_min[axis], linear);
-                    linear_max[axis] = std::max(linear_max[axis], linear);
+                    axis_coords[axis].push_back(linear);
                     const auto value = logged(linear);
                     minimum[axis] = std::min(minimum[axis], value);
                     maximum[axis] = std::max(maximum[axis], value);
@@ -189,10 +190,22 @@ namespace lfs::io {
             }
             if (duration_min == INFINITY)
                 duration_min = duration_max = 0;
-            const double scene_diag = std::hypot(
-                linear_max[0] - linear_min[0],
-                linear_max[1] - linear_min[1],
-                linear_max[2] - linear_min[2]);
+            // Use the robust 5th-95th percentile extent so distant floaters do not
+            // coarsen motion quantization for the foreground scene.
+            Vec robust_span{};
+            for (size_t axis = 0; axis < 3; ++axis) {
+                auto& coords = axis_coords[axis];
+                if (coords.size() >= 2) {
+                    const size_t lo = (coords.size() - 1) * 5 / 100;
+                    const size_t hi = (coords.size() - 1) * 95 / 100;
+                    std::nth_element(coords.begin(), coords.begin() + lo, coords.end());
+                    const double p05 = coords[lo];
+                    std::nth_element(coords.begin() + lo, coords.begin() + hi, coords.end());
+                    const double p95 = coords[hi];
+                    robust_span[axis] = std::max(0.0, p95 - p05);
+                }
+            }
+            const double scene_diag = std::hypot(robust_span[0], robust_span[1], robust_span[2]);
             const double scale_ref = std::clamp(scene_diag / 10.0, 1e-4, 1e4);
             const double position_step = 0.002 * scale_ref;
             const double anchor_step = 0.008 * scale_ref;
