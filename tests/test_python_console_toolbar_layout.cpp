@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <iterator>
 #include <string>
+#include <utility>
 
 namespace {
     // RmlUi parses a document source as a URL, so a Windows drive colon takes its '|' form.
@@ -114,6 +115,34 @@ namespace {
                 context_->Update();
                 ASSERT_GT(shader_controls->GetBox().GetSize(Rml::BoxArea::Border).y, 0.0f);
                 expectToolbarVisible();
+            }
+        }
+    }
+
+    // The run button and the run status take their text from the locale and the
+    // console mode, e.g. "Compile and Apply" and "No shader asset" in shader mode.
+    // Neither may cut its text off.
+    TEST_F(PythonConsoleToolbarLayoutTest, RunLabelsAreNotCutOff) {
+        auto* run_button = document_->GetElementById("run-button");
+        auto* run_status = document_->GetElementById("run-status");
+        ASSERT_NE(run_button, nullptr);
+        ASSERT_NE(run_status, nullptr);
+        const std::pair<const char*, const char*> labels[] = {
+            {"Run", "Python"},
+            {"Ausführen", "Wird ausgeführt..."},
+            {"Compile and Apply", "No shader asset"},
+            {"Kompilieren und anwenden", "Sin recurso de sombreador"},
+        };
+        for (const auto& [run, status] : labels) {
+            run_button->SetInnerRML(run);
+            run_status->SetInnerRML(status);
+            for (const int width : {1280, 420}) {
+                SCOPED_TRACE(run);
+                SCOPED_TRACE(width);
+                context_->SetDimensions({width, 720});
+                context_->Update();
+                for (auto* element : {run_button, run_status})
+                    EXPECT_LE(element->GetScrollWidth(), element->GetClientWidth() + 0.5f) << element->GetId();
             }
         }
     }
