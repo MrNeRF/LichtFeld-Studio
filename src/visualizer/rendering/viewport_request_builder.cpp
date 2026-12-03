@@ -351,7 +351,8 @@ namespace lfs::vis {
 
         // The crop tool previews its pending bounds with the inverse of the edited volume, read from the scene
         // state so Invert and undo show at once. Only the gizmo owner's volumes count: the selected one, else its
-        // only enabled one. An ambiguous owner is not inverted, so another owner's inverse is never borrowed.
+        // only enabled one on a visible node. An ambiguous owner is not inverted, so another owner's inverse is
+        // never borrowed.
         template <typename Volume>
         bool editedCropInverse(const std::vector<Volume>& volumes, const core::NodeId selected, const int parent,
                                const core::Scene* point_cloud_scene = nullptr) {
@@ -363,7 +364,8 @@ namespace lfs::vis {
                     continue;
                 if (selected != core::NULL_NODE && volume.node_id == selected)
                     return volume.data->inverse;
-                if (volume.data->enabled) {
+                // Hidden nodes share the point clouds' owner index -1.
+                if (volume.data->enabled && volume.parent_effectively_visible) {
                     candidate = &volume;
                     ++enabled;
                 }
@@ -418,14 +420,15 @@ namespace lfs::vis {
             }
         }
         // The crop tool previews its pending edit on a point cloud only for a volume that filters it:
-        // an ROI, the selected one or the edited owner's, bounds training and never hides points.
+        // an ROI, the selected one or the edited owner's, bounds training and never hides points. With no
+        // selected volume, one on a hidden node does not count as the owner's.
         template <typename Volume>
         bool liveCropPreviewEnabled(const std::vector<Volume>& volumes, core::NodeId selected, int parent,
                                     const core::Scene* scene) {
             bool excluded = false;
             for (const auto& volume : volumes) {
                 if (selected >= 0 ? volume.node_id == selected : volume.parent_node_index == parent) {
-                    if (isPointCloudCropFilter(volume, scene))
+                    if (isPointCloudCropFilter(volume, scene) && (selected >= 0 || volume.parent_effectively_visible))
                         return true;
                     if (selected >= 0)
                         return false;
