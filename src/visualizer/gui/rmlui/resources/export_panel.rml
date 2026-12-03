@@ -100,6 +100,19 @@
               </div>
             </div>
 
+            <div class="setting-row setting-row--aligned" data-if="show_temporal_motion">
+              <span class="setting-row__label-col">@tr:export_dialog.motion_tolerance</span>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="motion_tolerance" /></div>
+            </div>
+            <div class="setting-row setting-row--aligned" data-if="show_temporal_fps">
+              <span class="setting-row__label-col">@tr:export_dialog.output_fps</span>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="output_fps" /></div>
+            </div>
+            <div class="setting-row setting-row--aligned" data-if="show_temporal_opacity">
+              <span class="setting-row__label-col">@tr:export_dialog.opacity_tolerance</span>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="opacity_tolerance" /></div>
+            </div>
+
             <!-- SSOG settings -->
             <div class="ep-section" data-if="show_ssog_settings">
               <div class="setting-row setting-row--aligned">

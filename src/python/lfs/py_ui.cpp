@@ -78,6 +78,7 @@
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -3703,6 +3704,14 @@ namespace lfs::python {
             "Open a save file dialog for SPZ files. Returns empty string if cancelled.");
 
         m.def(
+            "save_asog_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveAsogFileDialog(default_name));
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for an ASOG file. Returns empty string if cancelled.");
+
+        m.def(
             "save_trigsbin_file_dialog",
             [](const std::string& default_name) {
                 return lfs::core::path_to_utf8(lfs::vis::gui::SaveTrigsbinFileDialog(default_name));
@@ -6407,15 +6416,27 @@ namespace lfs::python {
 
         m.def(
             "is_temporal_splat_export_blocked",
-            [](const int format, const std::vector<std::string>& names) {
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
                 return invoke_on_viewer([&] {
                     const auto* sm = get_scene_manager();
-                    return sm && sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names);
+                    return !sm || sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
                 },
                                         true);
             },
-            nb::arg("format"), nb::arg("names"),
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
             "Check the native export policy for the selected splat nodes");
+
+        m.def(
+            "temporal_splat_export_error",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string(LOC("scene.temporal_operation_unavailable"));
+                },
+                                        std::string(LOC("scene.temporal_operation_unavailable")));
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Return the native export rejection reason, or an empty string when allowed.");
 
         m.def(
             "get_vr_state",

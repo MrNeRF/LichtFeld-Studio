@@ -502,7 +502,7 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] std::vector<DialogFilter> pointCloudFilters() {
-            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz", ".trigsbin"})};
+            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz", ".trigsbin", ".asog"})};
         }
 
         [[nodiscard]] std::vector<DialogFilter> meshFilters() {
@@ -955,6 +955,14 @@ namespace lfs::vis::gui {
                                       defaultPath,
                                       defaultName,
                                       ".spz"),
+                  result);
+        return result;
+    }
+
+    std::filesystem::path SaveAsogFileDialog(const std::string& defaultName) {
+        std::filesystem::path result;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("ASOG", ".asog"),
+                                      {}, defaultName, ".asog"),
                   result);
         return result;
     }

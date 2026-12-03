@@ -22,22 +22,6 @@
 #include <utility>
 
 namespace lfs::training {
-    template <typename Scalar>
-    [[nodiscard]] TemporalMotion decode_temporal_motion_row(const std::array<Scalar, 30>& values) {
-        const auto vector = [&](const size_t offset) {
-            return glm::dvec3(values[offset], values[offset + 1], values[offset + 2]);
-        };
-        TemporalMotion motion;
-        motion.center_seconds = values[0];
-        motion.log_duration = values[1];
-        motion.is_static = values[2] == 1;
-        motion.anchor = vector(3);
-        motion.base = {vector(6), vector(9)};
-        for (size_t i = 0; i < motion.residuals.size(); ++i)
-            motion.residuals[i] = {vector(12 + i * 6), vector(15 + i * 6)};
-        return motion;
-    }
-
     inline core::TemporalSplatRow encode_temporal_motion_row(const std::int32_t* source, const size_t i) {
         TemporalMotion row;
         std::memcpy(static_cast<void*>(&row), source + i * (sizeof(row) / sizeof(std::int32_t)), sizeof(row));
@@ -45,7 +29,7 @@ namespace lfs::training {
         auto out = values.begin();
         *out++ = row.center_seconds;
         *out++ = row.log_duration;
-        *out++ = row.is_static ? 1.0 : 0.0;
+        *out++ = row.axial_quartic ? core::axial_quartic_motion_tag : (row.is_static ? 1.0 : 0.0);
         const auto write_vector = [&out](const glm::dvec3& v) {
             *out++ = v.x;
             *out++ = v.y;
@@ -217,6 +201,10 @@ namespace lfs::training {
         explicit TemporalMotionState(std::span<const TemporalMotion> initial) {
             static_assert(std::is_trivially_copyable_v<TemporalMotion>);
             using namespace lfs::core;
+            for (const auto& row : initial) {
+                if (row.axial_quartic)
+                    throw std::invalid_argument("Temporal training does not support axial quartic motion");
+            }
             auto host = Tensor::empty({initial.size(), row_words}, Device::CPU, DataType::Int32);
             if (!initial.empty())
                 std::memcpy(host.ptr<std::int32_t>(), initial.data(), initial.size_bytes());

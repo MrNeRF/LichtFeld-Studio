@@ -2345,11 +2345,12 @@ NB_MODULE(lichtfeld, m) {
         "export_scene",
         [](int format, const std::string& path, const std::vector<std::string>& node_names, int sh_degree,
            bool rad_flip_y, bool rad_streamable, int spz_version, bool include_provenance,
-           int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+           int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
+           std::optional<double> output_fps, std::optional<double> motion_tolerance, std::optional<double> opacity_tolerance) {
             if (format >= 9 && format <= 12)
                 throw std::runtime_error("Use prepare_gallery_scene() to prepare a gallery upload.");
             lfs::python::invoke_export(format, path, node_names, sh_degree, rad_flip_y, rad_streamable,
-                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, {output_fps, motion_tolerance, opacity_tolerance});
         },
         nb::arg("format"), nb::arg("path"), nb::arg("node_names"), nb::arg("sh_degree"),
         nb::arg("rad_flip_y") = false,
@@ -2363,11 +2364,17 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("chunk_extent") = 16.0f,
         nb::arg("chunk_min_k") = 8,
         nb::arg("kmeans_iterations") = 10,
-        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS. "
+        nb::arg("output_fps") = nb::none(),
+        nb::arg("motion_tolerance") = nb::none(),
+        nb::arg("opacity_tolerance") = nb::none(),
+        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG. "
         "For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. "
         "spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. "
         "include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. "
-        "Ignored for COLMAP and SPZ v3.");
+        "Ignored for COLMAP and SPZ v3. "
+        "output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. "
+        "motion_tolerance sets the maximum sampled position error in scene units. "
+        "opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.");
 
     m.def(
         "save_config_file",

@@ -8,6 +8,7 @@
 #include "io/atomic_output.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
+#include "io/temporal_export.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -29,14 +30,7 @@ namespace lfs::io::trigsbin {
             int clip{};
         };
 
-        int64_t integer(const json& value) {
-            if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX))
-                throw std::runtime_error("Invalid TRiGS timeline or row count");
-            const auto v = value.get<int64_t>();
-            if (v < INT32_MIN)
-                throw std::runtime_error("Invalid TRiGS timeline index");
-            return v;
-        }
+        using animated::integer;
 
         core::TemporalPlaybackClip clip_schedule(const json& clip, int64_t frames) {
             const auto& g = clip.at("global");
@@ -46,15 +40,15 @@ namespace lfs::io::trigsbin {
             if (curve != "linear" && curve != "smoothstep")
                 throw std::runtime_error("Unsupported TRiGS clip fade curve");
             core::TemporalPlaybackClip c{
-                .active_start = integer(g.at("activeFrameStart")),
-                .active_end = integer(g.at("activeFrameEndExclusive")),
-                .core_start = integer(g.at("coreFrameStart")),
-                .core_end = integer(g.at("coreFrameEndExclusive")),
+                .active_start = static_cast<double>(integer(g.at("activeFrameStart"))),
+                .active_end = static_cast<double>(integer(g.at("activeFrameEndExclusive"))),
+                .core_start = static_cast<double>(integer(g.at("coreFrameStart"))),
+                .core_end = static_cast<double>(integer(g.at("coreFrameEndExclusive"))),
                 .local_origin = integer(g.at("frameStart")) - integer(l.at("frameStart")),
                 .fade_in = integer(r.at("fadeInFrames")),
                 .fade_out = integer(r.at("fadeOutFrames")),
                 .smooth_fade = curve == "smoothstep"};
-            if (!c.valid(frames))
+            if (!c.valid(frames) || c.active_start < 0 || c.active_end > frames)
                 throw std::runtime_error("Invalid TRiGS clip interval");
             const auto transition = r.value("transitionMode", c.fade_in || c.fade_out ? std::string("opacity_fade") : std::string("hard_cut"));
             if (r.value("blendMode", std::string("weighted_opacity")) != "weighted_opacity" ||
@@ -259,17 +253,17 @@ namespace lfs::io {
             return make_error(ErrorCode::INVALID_DATASET, "TRiGS export requires an animated model with its motion rows", output);
         const auto& range = *model.temporal_time_range;
         const auto stored = model.playback_timeline;
-        if (!stored && !fps)
-            return make_error(ErrorCode::INVALID_DATASET, "Specify --output-fps for a temporal model without a recorded frame rate", output);
-        if (stored && fps && *fps != stored->fps)
-            return make_error(ErrorCode::INVALID_DATASET, "Changing an existing clip schedule requires resampling", output);
-        const double rate = stored ? stored->fps : *fps;
-        const double last = (range.last_seconds - range.first_seconds) * rate;
-        if (!std::isfinite(last) || last < 1 || last >= INT32_MAX || std::abs(last - std::round(last)) > 1e-5)
-            return make_error(ErrorCode::INVALID_DATASET, "The selected frame rate must include both ends of the capture interval", output);
-        const auto frames = static_cast<int64_t>(std::llround(last)) + 1;
+        const auto clock = temporal_export_clock(model, fps);
+        if (!clock)
+            return make_error(clock.error().code, clock.error().message, output);
+        const auto [rate, frames] = *clock;
+        if (stored) {
+            if (auto reason = trigsbin_clip_rejection(*stored); !reason.empty())
+                return make_error(ErrorCode::UNSUPPORTED_FORMAT, std::move(reason), output);
+        }
         try {
-            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, frames, 0, frames}};
+            const double end_frame = static_cast<double>(frames);
+            std::vector<core::TemporalPlaybackClip> clips = stored ? stored->clips : std::vector<core::TemporalPlaybackClip>{{0, end_frame, 0, end_frame}};
             if (clips.empty() || (stored && stored->frames != frames))
                 throw std::runtime_error("Invalid animated model clip schedule");
             struct OutputGroup {
@@ -285,24 +279,28 @@ namespace lfs::io {
             }
             const auto deleted = model.has_deleted_mask() ? model.deleted().cpu().contiguous() : core::Tensor{};
             size_t row = 0;
-            const auto assign = [&](size_t count, int clip) {
+            const auto assign = [&](size_t count, int clip) -> Result<void> {
                 if (count > model.size() - row || clip < -1 || clip >= static_cast<int>(clips.size()))
                     throw std::runtime_error("Invalid animated model row group");
                 for (const size_t end = row + count; row < end; ++row) {
                     if (deleted.is_valid() && deleted.ptr<bool>()[row])
                         continue;
                     const auto& motion = (*model.temporal_rows)[row];
+                    if (motion[2] == core::axial_quartic_motion_tag)
+                        return make_error(ErrorCode::UNSUPPORTED_FORMAT, "TRiGS cannot preserve axial quartic motion", output);
                     if (!core::valid_temporal_splat_row(motion) || (clip < 0 && motion[2] == 0))
                         throw std::runtime_error("Invalid TRiGS motion row");
                     const size_t group = clip < 0 ? 0 : 1 + 2 * static_cast<size_t>(clip) + (motion[2] == 0);
                     groups[group].rows.push_back(row);
                 }
+                return {};
             };
             if (stored) {
                 for (const auto& group : stored->groups)
-                    assign(group.rows, group.clip);
-            } else {
-                assign(model.size(), 0);
+                    if (auto result = assign(group.rows, group.clip); !result)
+                        return result;
+            } else if (auto result = assign(model.size(), 0); !result) {
+                return result;
             }
             if (row != model.size())
                 throw std::runtime_error("Incomplete animated model row groups");
@@ -347,11 +345,15 @@ namespace lfs::io {
                     stat = describe(1 + 2 * i, prefix + "/static", id);
                     stat["storage"] = "local";
                 }
+                const int64_t active_start = static_cast<int64_t>(c.active_start);
+                const int64_t active_end = static_cast<int64_t>(c.active_end);
+                const int64_t core_start = static_cast<int64_t>(c.core_start);
+                const int64_t core_end = static_cast<int64_t>(c.core_end);
                 const auto stamps = [&](int64_t origin) -> json {
-                    return {{"frameStart", c.active_start - origin}, {"frameEndExclusive", c.active_end - origin}, {"activeFrameStart", c.active_start - origin}, {"activeFrameEndExclusive", c.active_end - origin}, {"coreFrameStart", c.core_start - origin}, {"coreFrameEndExclusive", c.core_end - origin}, {"activeTimeStart", (c.active_start - origin) / rate}, {"activeTimeEnd", (c.active_end - origin) / rate}, {"coreTimeStart", (c.core_start - origin) / rate}, {"coreTimeEnd", (c.core_end - origin) / rate}};
+                    return {{"frameStart", active_start - origin}, {"frameEndExclusive", active_end - origin}, {"activeFrameStart", active_start - origin}, {"activeFrameEndExclusive", active_end - origin}, {"coreFrameStart", core_start - origin}, {"coreFrameEndExclusive", core_end - origin}, {"activeTimeStart", (active_start - origin) / rate}, {"activeTimeEnd", (active_end - origin) / rate}, {"coreTimeStart", (core_start - origin) / rate}, {"coreTimeEnd", (core_end - origin) / rate}};
                 };
                 const auto dynamic = groups[2 + 2 * i].rows.size();
-                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)}, {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", c.active_end - c.active_start}}}, {"render", {{"frameCount", c.active_end - c.active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out}, {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"}, {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}}, {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients}, {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()}, {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}}, {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
+                manifest["clips"].push_back({{"id", id}, {"index", i}, {"path", prefix}, {"global", stamps(0)}, {"local", stamps(c.local_origin)}, {"training", {{"globalFrameStart", c.local_origin}, {"frameCount", active_end - active_start}}}, {"render", {{"frameCount", active_end - active_start}, {"fadeInFrames", c.fade_in}, {"fadeOutFrames", c.fade_out}, {"transitionMode", c.fade_in || c.fade_out ? "opacity_fade" : "hard_cut"}, {"fadeCurve", c.smooth_fade ? "smoothstep" : "linear"}, {"blendMode", "weighted_opacity"}}}, {"model", {{"shDegree", model.get_max_sh_degree()}, {"shCoeffCount", coefficients}, {"staticCount", stat.at("count")}, {"dynamicCount", dynamic}, {"count", dynamic + stat.at("count").get<size_t>()}, {"tensorLayout", "split_static_dynamic"}, {"motionModel", "trigs.se3_bezier_v1"}}}, {"static", std::move(stat)}, {"dynamic", describe(2 + 2 * i, prefix + "/dynamic", id)}});
             }
             animated::Header h{magic, 1, 64, 64, 0, 0, payload_size, alignment, 0};
             std::string text;

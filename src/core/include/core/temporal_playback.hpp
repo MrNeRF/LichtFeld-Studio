@@ -8,18 +8,27 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace lfs::core {
     // Clip intervals are in global frames, with exclusive end points. Motion
     // centers in the model are in seconds on the same global clock.
     struct TemporalPlaybackClip {
-        int64_t active_start{}, active_end{}, core_start{}, core_end{};
+        double active_start{}, active_end{}, core_start{}, core_end{};
         int64_t local_origin{}, fade_in{}, fade_out{};
         bool smooth_fade = true;
 
+        [[nodiscard]] bool has_fractional_boundaries() const noexcept {
+            return std::trunc(active_start) != active_start || std::trunc(active_end) != active_end ||
+                   std::trunc(core_start) != core_start || std::trunc(core_end) != core_end;
+        }
+
         [[nodiscard]] bool valid(int64_t frames) const noexcept {
-            return active_start >= 0 && active_start < active_end && active_end <= frames &&
+            return active_start >= INT32_MIN && active_end <= INT32_MAX &&
+                   active_start < active_end && active_start < frames && active_end > 0 &&
                    core_start >= active_start && core_end <= active_end && core_start <= core_end &&
                    fade_in >= 0 && fade_out >= 0;
         }
@@ -49,6 +58,12 @@ namespace lfs::core {
         std::vector<TemporalPlaybackClip> clips;
         std::vector<TemporalPlaybackGroup> groups;
 
+        [[nodiscard]] bool requires_extended_clip_boundaries() const noexcept {
+            return std::ranges::any_of(clips, [&](const auto& clip) {
+                return clip.has_fractional_boundaries() || clip.active_start < 0 || clip.active_end > frames;
+            });
+        }
+
         [[nodiscard]] bool requires_clip_playback() const noexcept {
             return opacity_cutoff != 0 ||
                    std::ranges::any_of(clips, [&](const auto& clip) {
@@ -61,7 +76,8 @@ namespace lfs::core {
             if (!std::isfinite(fps) || fps <= 0 || frames < 2 || frames > INT32_MAX ||
                 !std::isfinite(opacity_cutoff) || opacity_cutoff < 0 || opacity_cutoff >= 1 ||
                 first != 0 || !std::isfinite(last) || std::abs(last * fps - (frames - 1)) > 1e-5 ||
-                clips.empty() || !std::ranges::all_of(clips, [&](const auto& clip) { return clip.valid(frames); }))
+                clips.empty() ||
+                !std::ranges::all_of(clips, [&](const auto& clip) { return clip.valid(frames); }))
                 return false;
             for (const auto& group : groups) {
                 if (!group.rows || group.rows > rows || group.clip < -1 ||

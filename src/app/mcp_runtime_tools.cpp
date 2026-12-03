@@ -258,32 +258,8 @@ namespace lfs::app {
         }
 
         const char* export_format_to_string(const core::ExportFormat format) {
-            switch (format) {
-            case core::ExportFormat::PLY:
-                return "ply";
-            case core::ExportFormat::SOG:
-                return "sog";
-            case core::ExportFormat::SSOG:
-                return "ssog";
-            case core::ExportFormat::SPZ:
-                return "spz";
-            case core::ExportFormat::HTML_VIEWER:
-                return "html_viewer";
-            case core::ExportFormat::USD:
-                return "usd";
-            case core::ExportFormat::NUREC_USDZ:
-                return "usdz_nurec";
-            case core::ExportFormat::RAD:
-                return "rad";
-            case core::ExportFormat::COLMAP:
-                return "colmap";
-            case core::ExportFormat::GALLERY_SCENE:
-            case core::ExportFormat::GALLERY_SOG:
-            case core::ExportFormat::GALLERY_SSOG:
-            case core::ExportFormat::GALLERY_SPZ:
-                return "licht";
-            }
-            return "unknown";
+            // Preserve the existing runtime spelling used by MCP clients.
+            return format == core::ExportFormat::HTML_VIEWER ? "html_viewer" : mcp_export_format_name(format);
         }
 
         const char* modal_state_to_string(const vis::op::ModalState state) {

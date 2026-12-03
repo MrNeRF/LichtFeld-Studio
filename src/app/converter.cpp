@@ -27,6 +27,7 @@
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
+#include "io/temporal_export.hpp"
 #include "rendering/mesh2splat.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include <algorithm>
@@ -45,8 +46,7 @@ namespace lfs::app {
     using namespace lfs::core;
 
     namespace {
-
-        constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
+        constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".asog", ".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
         constexpr const char* MESH_EXTENSIONS[] = {".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".mesh", ".ply"};
 
         struct OutputTarget {
@@ -133,10 +133,13 @@ namespace lfs::app {
             const int spz_version,
             const core::ProvenanceStamp& provenance,
             lfs::io::SsogSaveOptions ssog,
-            const lfs::io::ExportProgressCallback& progress = nullptr, std::optional<double> output_fps = {}) {
+            const lfs::io::ExportProgressCallback& progress = nullptr,
+            const core::TemporalExportOptions& temporal = {}) {
             switch (format) {
             case param::OutputFormat::TRIGSBIN:
-                return lfs::io::save_trigsbin(splat, output, output_fps, progress);
+                return lfs::io::save_trigsbin(splat, output, temporal.fps, progress);
+            case param::OutputFormat::ASOG:
+                return lfs::io::save_asog(splat, output, temporal.fps, progress, temporal);
             case param::OutputFormat::PLY:
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::SSOG:
@@ -278,7 +281,9 @@ namespace lfs::app {
             std::shared_ptr<SplatData>& splat) {
             auto scene = lfs::io::project::load_project_splats(
                 input, format == param::OutputFormat::RAD, {},
-                (format == param::OutputFormat::PLY || format == param::OutputFormat::TRIGSBIN) ? io::project::ProjectSplatMotion::Preserve : io::project::ProjectSplatMotion::Reject);
+                (format == param::OutputFormat::PLY || format == param::OutputFormat::TRIGSBIN || format == param::OutputFormat::ASOG)
+                    ? io::project::ProjectSplatMotion::Preserve
+                    : io::project::ProjectSplatMotion::Reject);
             if (!scene) {
                 LOG_ERROR("Failed to load project splats: {}",
                           lfs::format_for_developer(scene.error()));
@@ -465,8 +470,8 @@ namespace lfs::app {
             const param::ConvertParameters& params, bool replace_existing) {
 
             if (params.format == param::OutputFormat::LICHT) {
-                if ((!isPlyExtension(input) && !core::has_extension(input, ".trigsbin")) || params.sh_degree >= 0) {
-                    std::println(stderr, "  Error: project creation requires PLY or TRiGS input with its original SH degree");
+                if ((!isPlyExtension(input) && !core::has_extension(input, ".trigsbin") && !core::has_extension(input, ".asog")) || params.sh_degree >= 0) {
+                    std::println(stderr, "  Error: project creation requires PLY, TRiGS or Animated SOG input with its original SH degree");
                     return false;
                 }
                 auto result = io::project::create_splat_project(input, output, replace_existing, params.include_provenance);
@@ -544,8 +549,34 @@ namespace lfs::app {
                 std::println("  Set SH degree {}", params.sh_degree);
             }
 
-            if (params.sequence_fps)
+            if (params.sequence_fps) {
                 return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
+            }
+
+            const auto format = params.format == param::OutputFormat::ASOG       ? core::ExportFormat::ASOG
+                                : params.format == param::OutputFormat::TRIGSBIN ? core::ExportFormat::TRIGSBIN
+                                : params.format == param::OutputFormat::PLY      ? core::ExportFormat::PLY
+                                                                                 : core::ExportFormat::COUNT;
+            const core::TemporalExportOptions temporal{
+                .fps = params.output_fps,
+                .motion_tolerance = params.motion_tolerance,
+                .opacity_tolerance = params.opacity_tolerance};
+            if (format != core::ExportFormat::ASOG) {
+                const auto prepared = io::prepare_temporal_export(*splat, format, temporal);
+                if (!prepared) {
+                    std::println(stderr, "  Error: {}", prepared.error().message);
+                    return false;
+                }
+                if (prepared->motion_rows)
+                    splat->temporal_rows = prepared->motion_rows;
+                if (prepared->omit_timeline)
+                    splat->playback_timeline.reset();
+                if (prepared->opacity_error)
+                    std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", *prepared->opacity_error);
+                if (prepared->motion_error)
+                    std::println("  Maximum sampled motion error: {:.6g} scene units (limit {:.6g})",
+                                 *prepared->motion_error, params.motion_tolerance.value_or(1e-6));
+            }
 
             ConvertProgressBar bar;
             const auto result = saveSplat(
@@ -555,7 +586,7 @@ namespace lfs::app {
                 [&bar](const float progress, const std::string& stage) {
                     return bar.report(progress, stage);
                 },
-                params.output_fps);
+                temporal);
 
             if (!result) {
                 bar.abort();
@@ -630,12 +661,26 @@ namespace lfs::app {
     } // namespace
 
     int run_converter(const param::ConvertParameters& params) {
+        if (params.motion_tolerance &&
+            (params.sequence_fps ||
+             (params.format != param::OutputFormat::ASOG && params.format != param::OutputFormat::TRIGSBIN &&
+              params.format != param::OutputFormat::PLY) ||
+             !std::isfinite(*params.motion_tolerance) || *params.motion_tolerance <= 0)) {
+            std::println(stderr, "Error: --motion-tolerance requires ASOG, TRiGS or single PLY output and a positive finite error in scene units");
+            return 1;
+        }
+        if (params.opacity_tolerance &&
+            (params.sequence_fps || (params.format != param::OutputFormat::PLY && params.format != param::OutputFormat::ASOG) ||
+             !(*params.opacity_tolerance >= 0 && *params.opacity_tolerance <= 1))) {
+            std::println(stderr, "Error: --opacity-tolerance requires ASOG or single PLY output and an alpha error from 0 to 1");
+            return 1;
+        }
         if (params.sequence_fps) {
             if (!params.valid_sequence_output() ||
                 (!isPlyExtension(params.input_path) && !isLichtExtension(params.input_path) &&
-                 !core::has_extension(params.input_path, ".trigsbin")) ||
+                 !core::has_extension(params.input_path, ".trigsbin") && !core::has_extension(params.input_path, ".asog")) ||
                 !core::native_fs::is_regular_file(params.input_path) || core::native_fs::exists(params.output_path)) {
-                std::println(stderr, "Error: sampling requires a temporal PLY, .licht or .trigsbin file, 1-240 FPS and a new output directory");
+                std::println(stderr, "Error: sampling requires a temporal PLY, .licht, .trigsbin or .asog file, 1-240 FPS and a new output directory");
                 return 1;
             }
             try {

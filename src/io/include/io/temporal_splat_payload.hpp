@@ -18,12 +18,17 @@ namespace lfs::io::project {
     using lfs::core::TemporalSplatRow;
 
     inline constexpr size_t temporal_splat_header_bytes = 40;
+    inline constexpr uint16_t temporal_splat_extended_version = 3;
+    inline constexpr size_t temporal_splat_extended_header_bytes = temporal_splat_header_bytes + 8;
 
     struct TemporalSplatPayloadHeader {
         size_t canonical_bytes;
         size_t row_count;
         core::TemporalSplatTimeRange time_range;
         size_t timeline_bytes{};
+        size_t envelope_bytes{};
+        bool axial_quartic{};
+        bool fractional_boundaries{};
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<TemporalSplatPayloadHeader>
@@ -37,7 +42,8 @@ namespace lfs::io::project {
     };
 
     [[nodiscard]] LFS_IO_API lfs::Result<std::shared_ptr<const core::TemporalPlaybackTimeline>>
-    decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range);
+    decode_playback_timeline(std::span<const std::byte> bytes, size_t rows, core::TemporalSplatTimeRange range,
+                             bool fractional_boundaries);
 
     class LFS_IO_API TemporalSplatPayloadView;
 
@@ -66,6 +72,7 @@ namespace lfs::io::project {
         double first_seconds_;
         double last_seconds_;
         std::shared_ptr<const core::TemporalPlaybackTimeline> timeline_;
+        bool axial_quartic_{};
     };
 
     [[nodiscard]] LFS_IO_API bool has_temporal_splat_prefix(std::span<const std::byte> bytes) noexcept;

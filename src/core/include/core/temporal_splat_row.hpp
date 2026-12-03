@@ -29,10 +29,20 @@ namespace lfs::core {
     };
 
     using PackedTemporalSplatRow = std::array<float, std::tuple_size_v<TemporalSplatRow>>;
+    inline constexpr double axial_quartic_motion_tag = 2.0;
+    // Five scalar coefficients in linear slots. Angular slots keep the TRiGS layout.
+    inline constexpr std::array<size_t, 5> axial_quartic_slots{9, 10, 11, 15, 16};
 
     template <typename Scalar>
     [[nodiscard]] inline bool valid_temporal_splat_row(const std::array<Scalar, 30>& row) {
         return (row[2] == 0.0 || row[2] == 1.0) &&
                std::ranges::all_of(row, [](const Scalar value) { return std::isfinite(value); });
+    }
+
+    template <typename Scalar>
+    [[nodiscard]] inline bool valid_playback_motion_row(const std::array<Scalar, 30>& row, bool allow_quartic) {
+        if (allow_quartic && row[2] == axial_quartic_motion_tag)
+            return std::ranges::all_of(row, [](Scalar value) { return std::isfinite(value); });
+        return valid_temporal_splat_row(row);
     }
 } // namespace lfs::core

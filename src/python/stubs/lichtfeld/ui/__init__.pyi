@@ -2084,6 +2084,11 @@ def save_spz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
     """
 
+def save_asog_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for an ASOG file. Returns empty string if cancelled.
+    """
+
 def save_trigsbin_file_dialog(default_name: str = 'export') -> str:
     """
     Open a save file dialog for a TRiGS file. Returns empty string if cancelled.
@@ -3204,8 +3209,13 @@ def get_mcp_access_token() -> str:
 def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_logging: bool = False) -> bool:
     """Persist and immediately apply MCP HTTP server preferences"""
 
-def is_temporal_splat_export_blocked(format: int, names: Sequence[str]) -> bool:
+def is_temporal_splat_export_blocked(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> bool:
     """Check the native export policy for the selected splat nodes"""
+
+def temporal_splat_export_error(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> str:
+    """
+    Return the native export rejection reason, or an empty string when allowed.
+    """
 
 def get_vr_state() -> dict:
     """

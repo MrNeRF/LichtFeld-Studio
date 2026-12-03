@@ -417,10 +417,23 @@ namespace lfs::io::project {
                 if (commit && (!commit->required_reader_capabilities.contains(TEMPORAL_SPLATS_V1) ||
                                !commit->required_writer_capabilities.contains(TEMPORAL_SPLATS_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A temporal splat capability is missing.", "TEMPORAL_SPLATS_V1");
-                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) == 2 &&
+                if (commit && bytes.size() >= 8 && get_u16(bytes, 6) >= 2 &&
                     (!commit->required_reader_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1) ||
                      !commit->required_writer_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1)))
                     return splat_error(lfs::ErrorCode::DataLoss, "A playback timeline capability is missing.", "TEMPORAL_PLAYBACK_TIMELINE_V1");
+                if (commit) {
+                    const auto header = parse_temporal_splat_header(bytes, bytes.size());
+                    if (!header)
+                        return std::move(header).error();
+                    const auto declared = [&](CapabilityBit bit) {
+                        return commit->required_reader_capabilities.contains(bit) &&
+                               commit->required_writer_capabilities.contains(bit);
+                    };
+                    if ((header->axial_quartic && !declared(TEMPORAL_AXIAL_QUARTIC_V1)) ||
+                        (header->fractional_boundaries && !declared(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1)))
+                        return splat_error(lfs::ErrorCode::DataLoss, "A temporal splat feature capability is missing.",
+                                           "Temporal SPLT feature flags are not declared in the commit");
+                }
                 if (auto parsed = checked_temporal_payload(bytes); !parsed)
                     return std::move(parsed).error();
             } else if (bytes.size() < RAW_MAGIC.size() || !std::equal(RAW_MAGIC.begin(), RAW_MAGIC.end(), bytes.begin())) {
@@ -925,8 +938,11 @@ namespace lfs::io::project {
         return has_temporal_splat_prefix(bytes_);
     }
 
-    bool SplatChapterPayload::has_playback_timeline() const noexcept {
-        return is_temporal() && bytes_.size() >= 8 && get_u16(bytes_, 6) == 2;
+    std::optional<TemporalSplatPayloadHeader> SplatChapterPayload::temporal_header() const {
+        if (!is_temporal())
+            return std::nullopt;
+        const auto header = parse_temporal_splat_header(bytes_, bytes_.size());
+        return header ? std::optional(*header) : std::nullopt;
     }
 
     lfs::Result<SplatChapterPayload> SplatChapterPayload::capture_temporal(
@@ -1039,7 +1055,17 @@ namespace lfs::io::project {
             if (has_temporal_splat_prefix(header)) {
                 if (!enable_playback)
                     return temporal_hydration_requires_playback();
-                auto envelope = parse_temporal_splat_header(header, static_cast<size_t>(size));
+                std::array<std::byte, temporal_splat_extended_header_bytes> extended{};
+                std::span<const std::byte> envelope_header = header;
+                if (get_u16(header, 6) == temporal_splat_extended_version) {
+                    std::ranges::copy(header, extended.begin());
+                    if (auto read = read_exact_stream(stream, std::span(extended).subspan(header.size()),
+                                                      "temporal SPLT feature flags");
+                        !read)
+                        return std::move(read).error();
+                    envelope_header = extended;
+                }
+                auto envelope = parse_temporal_splat_header(envelope_header, static_cast<size_t>(size));
                 if (!envelope)
                     return std::move(envelope).error();
                 temporal = *envelope;
@@ -1048,7 +1074,7 @@ namespace lfs::io::project {
                     return splat_error(lfs::ErrorCode::DataLoss,
                                        "The raw splat payload header is invalid.",
                                        "expected LFSPLT2 version 2");
-                if (!hasher.update(header))
+                if (!hasher.update(envelope_header))
                     return splat_error(lfs::ErrorCode::Internal,
                                        "The splat content hash could not be computed.",
                                        "XXH3 streaming update failed");
@@ -1104,7 +1130,7 @@ namespace lfs::io::project {
                     "The splat content hash could not be computed.",
                     "XXH3 streaming update failed");
             }
-            std::uint64_t consumed = manifest_bytes + (temporal ? temporal_splat_header_bytes : 0);
+            std::uint64_t consumed = manifest_bytes + (temporal ? temporal->envelope_bytes : 0);
             report(consumed);
 
             std::vector<lfs::core::Tensor> tensors(8);
@@ -1161,7 +1187,9 @@ namespace lfs::io::project {
                     const auto bytes = std::as_writable_bytes(batch);
                     if (auto read = read_exact_stream(stream, bytes, "temporal SPLT motion rows"); !read)
                         return std::move(read).error();
-                    if (!std::ranges::all_of(batch, core::valid_temporal_splat_row<double>))
+                    if (!std::ranges::all_of(batch, [&](const auto& row) {
+                            return core::valid_playback_motion_row(row, temporal->axial_quartic);
+                        }))
                         return splat_error(lfs::ErrorCode::DataLoss,
                                            "Invalid temporal splat motion coefficient.",
                                            "SPLT motion rows must contain finite values and a binary static flag");
@@ -1177,7 +1205,8 @@ namespace lfs::io::project {
                     std::vector<std::byte> bytes(temporal->timeline_bytes);
                     if (auto read = read_exact_stream(stream, bytes, "temporal SPLT playback timeline"); !read)
                         return std::move(read).error();
-                    auto timeline = decode_playback_timeline(bytes, rows->size(), temporal->time_range);
+                    auto timeline = decode_playback_timeline(bytes, rows->size(), temporal->time_range,
+                                                             temporal->fractional_boundaries);
                     if (!timeline)
                         return std::move(timeline).error();
                     (*splat)->playback_timeline = std::move(*timeline);

@@ -17,7 +17,6 @@
 class CropDampingStrategyTest_McmcRejectedRowsAreNeverSampledAtZeroScale_Test;
 
 namespace lfs::training {
-    struct TemporalMotion;
     class TemporalMotionState;
 
     /// MCMC-based optimization strategy. SplatData owned by Scene.

@@ -20,7 +20,7 @@ def _confirm_reply(state, buttons):
 
 
 def _make_node(node_type, name, gaussian_count):
-    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False)
+    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False, splat_data=lambda: None)
 
 
 def _install_lf_stub(monkeypatch):
@@ -62,7 +62,7 @@ def _install_lf_stub(monkeypatch):
         get_current_language=lambda: state.language[0],
         take_splat_export_request=lambda: state.splat_export_requests.pop(0) if state.splat_export_requests else [],
         get_export_state=lambda: dict(state.export_state),
-        is_temporal_splat_export_blocked=lambda _format, _names: False,
+        temporal_splat_export_error=lambda _format, _names, *_options: "",
         set_panel_enabled=lambda panel_id, enabled: state.set_panel_enabled_calls.append((panel_id, enabled)),
         cancel_export=lambda: setattr(state, "cancel_calls", state.cancel_calls + 1),
         save_ply_file_dialog=lambda default_name: f"/tmp/{default_name}.ply",
@@ -177,6 +177,7 @@ def test_export_panel_builds_format_and_model_records(export_panel_module):
         {"index": "2", "label": "export.format.spz_niantic", "description": "export_dialog.format_description.spz", "selected": True},
         {"index": "13", "label": "export.format.glb_gltf", "description": "export_dialog.format_description.glb", "selected": False},
         {"index": "14", "label": "export.format.trigsbin", "description": "export_dialog.format_description.trigsbin", "selected": False},
+        {"index": "15", "label": "export.format.asog", "description": "export_dialog.format_description.asog", "selected": False},
         {"index": "6", "label": "export.format.rad_random_access", "description": "export_dialog.format_description.rad", "selected": False},
         {"index": "4", "label": "export.format.usd_openusd", "description": "export_dialog.format_description.usd", "selected": False},
         {"index": "5", "label": "export.format.usdz_nurec", "description": "export_dialog.format_description.nurec_usdz", "selected": False},
@@ -201,7 +202,7 @@ def test_export_panel_counts_only_splats_that_are_not_deleted(export_panel_modul
     panel._handle = _HandleStub()
     panel._selected_nodes = {"Tree"}
     tree = _make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)
-    tree.splat_data = lambda: SimpleNamespace(visible_count=lambda: 96)
+    tree.splat_data = lambda: SimpleNamespace(is_temporal=False, visible_count=lambda: 96)
     state.nodes = [tree]
 
     panel._rebuild_model_records(state.nodes)
@@ -618,7 +619,7 @@ def _linked(node_type, name, count, node_id, parent_id=-1, children=()):
     node = _make_node(node_type, name, count)
     node.id, node.parent_id, node.children = node_id, parent_id, list(children)
     degree = 1 if name == "A" else 3
-    node.splat_data = lambda n=node, d=degree: SimpleNamespace(max_sh_degree=d, visible_count=lambda: n.gaussian_count)
+    node.splat_data = lambda n=node, d=degree: SimpleNamespace(is_temporal=False, max_sh_degree=d, visible_count=lambda: n.gaussian_count)
     return node
 
 def _toggle(panel, name, checked, group_id=""):
@@ -896,8 +897,9 @@ def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
     ])
     assert not locale_key_exists("export_dialog.no_models")
 
-    # Empty scene with PLY hides the "select at least one" error.
+    # An empty PLY scene hides the error but cannot export.
     panel.on_update(None)
+    assert not getters["can_export"]()
     assert getters["export_error_text"]() == ""
     assert getters["hide_export_error"]()
 
@@ -910,3 +912,59 @@ def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
     panel._on_select_none(None)
     assert getters["export_error_text"]() == "export.select_at_least_one"
     assert not getters["hide_export_error"]()
+
+
+@pytest.mark.parametrize("target", ("PLY", "ASOG"))
+def test_temporal_export_requires_valid_explicit_precision_settings(export_panel_module, target):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat[target]
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    node.splat_data = lambda: SimpleNamespace(is_temporal=True, has_temporal_frame_rate=True, visible_count=lambda: 1)
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._rebuild_model_records(state.nodes)
+    calls = []
+    module.lf.export_scene = lambda *args, **kwargs: calls.append(kwargs)
+    checks = []
+
+    def export_error(_format, _names, _fps, opacity):
+        checks.append(opacity)
+        return "Minimum alpha tolerance: 0.05" if opacity is None else ""
+
+    module.lf.ui.temporal_splat_export_error = export_error
+    panel._handle = _HandleStub()
+    panel._dirty_model("can_export", "export_error_text")
+    panel._dirty_model("can_export", "export_error_text")
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert checks == [None]
+    assert not panel._can_export()
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._set_temporal_setting("motion_tolerance", "nan")
+    assert not panel._can_export()
+    panel._set_temporal_setting("motion_tolerance", "0.06")
+    assert panel._can_export()
+    panel._start_export(f"animated.{target.lower()}", ["animated"])
+    assert calls[0]["motion_tolerance"] == 0.06
+    assert calls[0]["opacity_tolerance"] == 0.05
+    assert "output_fps" not in calls[0]
+
+
+def test_temporal_asog_export_uses_recorded_frame_rate_when_available(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.ASOG
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    data = SimpleNamespace(is_temporal=True, has_temporal_frame_rate=False, visible_count=lambda: 1)
+    node.splat_data = lambda: data
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._set_temporal_setting("output_fps", "30")
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"output_fps": 30, "opacity_tolerance": 0.05}
+
+    data.has_temporal_frame_rate = True
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"opacity_tolerance": 0.05}

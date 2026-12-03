@@ -4347,6 +4347,8 @@ namespace lfs::training {
             return invalid("Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled");
         if (input.motion.empty() || input.motion.size() != strategy_->get_model().size())
             return invalid("Temporal training requires one motion row per initial Gaussian");
+        if (std::ranges::any_of(input.motion, [](const auto& row) { return row.axial_quartic; }))
+            return invalid("Temporal training does not support axial quartic motion");
         auto range = compute_temporal_range();
         if (!range)
             return lfs::Status::failure(std::move(range.error()));

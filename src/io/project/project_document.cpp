@@ -53,12 +53,19 @@ namespace lfs::io::project {
 
         template <typename Splats>
         void set_temporal_splat_capability(const Splats& splats, CommitOptions& commit) {
-            if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.is_temporal(); })) {
-                commit.extra_reader_capabilities.set(TEMPORAL_SPLATS_V1);
-                commit.extra_writer_capabilities.set(TEMPORAL_SPLATS_V1);
-                if (std::ranges::any_of(splats, [](const auto& entry) { return entry.second.has_playback_timeline(); })) {
-                    commit.extra_reader_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
-                    commit.extra_writer_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1);
+            const auto require = [&](CapabilityBit bit) {
+                commit.extra_reader_capabilities.set(bit);
+                commit.extra_writer_capabilities.set(bit);
+            };
+            for (const auto& entry : splats) {
+                if (const auto header = entry.second.temporal_header()) {
+                    require(TEMPORAL_SPLATS_V1);
+                    if (header->timeline_bytes)
+                        require(TEMPORAL_PLAYBACK_TIMELINE_V1);
+                    if (header->axial_quartic)
+                        require(TEMPORAL_AXIAL_QUARTIC_V1);
+                    if (header->fractional_boundaries)
+                        require(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1);
                 }
             }
         }

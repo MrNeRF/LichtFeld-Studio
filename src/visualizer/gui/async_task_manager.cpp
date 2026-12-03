@@ -35,6 +35,7 @@
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/colmap.hpp"
+#include "io/temporal_export.hpp"
 #include "io/video/video_export_schedule.hpp"
 #include "io/video_frame_extractor.hpp"
 #include "nanoflann.hpp"
@@ -151,6 +152,7 @@ namespace lfs::vis::gui {
         case ExportFormat::SSOG: return "SSOG";
         case ExportFormat::SPZ: return "SPZ";
         case ExportFormat::TRIGSBIN: return "TRiGS";
+        case ExportFormat::ASOG: return "ASOG";
         case ExportFormat::GLB: return "GLB";
         case ExportFormat::HTML_VIEWER: return "HTML";
         case ExportFormat::USD: return "USD";
@@ -2281,7 +2283,7 @@ namespace lfs::vis::gui {
                                          bool rad_streamable,
                                          int spz_version,
                                          bool include_provenance,
-                                         int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                                         int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
         if (isExporting()) {
             if (lfs::vis::gui::isGalleryPublicationFormat(format))
                 throw std::runtime_error("Wait for the current export to finish before uploading.");
@@ -2348,8 +2350,8 @@ namespace lfs::vis::gui {
         }
 
         const auto& scene = scene_manager->getScene();
-        if (scene_manager->isTemporalSplatExportBlocked(format, node_names)) {
-            publishExportFailureState(format, path, LOC("scene.temporal_operation_unavailable"));
+        if (const auto reason = scene_manager->temporalSplatExportError(format, node_names, temporal); !reason.empty()) {
+            publishExportFailureState(format, path, reason);
             return;
         }
         const auto* const trainer_manager = scene_manager->getTrainerManager();
@@ -2397,7 +2399,7 @@ namespace lfs::vis::gui {
                          rad_streamable,
                          spz_version,
                          std::move(provenance), lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations,
-                         background_color);
+                         background_color, temporal);
     }
 
     void AsyncTaskManager::startColmapExport(const std::filesystem::path& path) {
@@ -2701,7 +2703,7 @@ namespace lfs::vis::gui {
                                             int spz_version,
                                             core::ProvenanceStamp provenance,
                                             int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                            std::optional<glm::vec3> background_color) {
+                                            std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal) {
         if (splats.empty()) {
             LOG_ERROR("No splat data to export");
             publishExportFailureState(format, path, LOC(lichtfeld::Strings::Runtime::NO_SPLAT_DATA));
@@ -2744,7 +2746,7 @@ namespace lfs::vis::gui {
              rad_flip_y,
              rad_streamable,
              spz_version,
-             provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, background_color](
+             provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, background_color, temporal](
                 std::stop_token stop_token) mutable {
                 bool cancellation_logged = false;
                 jobs_.work(job);
@@ -2830,10 +2832,34 @@ namespace lfs::vis::gui {
                         error_msg = LOC(lichtfeld::Strings::Runtime::EXPORT_CANCELLED);
                     }
 
+                    if (!cancelled && splat_data && format != ExportFormat::ASOG) {
+                        const auto precision = lfs::io::prepare_temporal_export(*splat_data, format, temporal, [&] {
+                            return stop_token.stop_requested();
+                        });
+                        if (!precision) {
+                            error_msg = precision.error().message;
+                            cancelled = precision.error().code == lfs::io::ErrorCode::CANCELLED;
+                            splat_data.reset();
+                        } else {
+                            if (precision->motion_rows)
+                                splat_data->temporal_rows = precision->motion_rows;
+                            if (precision->omit_timeline)
+                                splat_data->playback_timeline.reset();
+                            if (precision->motion_error)
+                                LOG_INFO("Maximum sampled position error during temporal export: {}", *precision->motion_error);
+                            if (precision->opacity_error)
+                                LOG_INFO("Per-splat alpha approximation bound during temporal export: {}", *precision->opacity_error);
+                        }
+                    }
+
                     if (!cancelled && splat_data) {
                         switch (format) {
+                        case ExportFormat::ASOG:
                         case ExportFormat::TRIGSBIN: {
-                            auto result = lfs::io::save_trigsbin(*splat_data, path, std::nullopt, update_progress);
+                            const auto result = format == ExportFormat::ASOG
+                                                    ? lfs::io::save_asog(*splat_data, path, temporal.fps, update_progress, temporal,
+                                                                         [&] { return stop_token.stop_requested(); })
+                                                    : lfs::io::save_trigsbin(*splat_data, path, temporal.fps, update_progress);
                             success = result.has_value();
                             if (!result) {
                                 error_msg = result.error().message;

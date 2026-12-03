@@ -85,6 +85,77 @@ LichtFeld-Studio convert motion.ply animation.trigsbin --output-fps 12
 
 For temporal PLY input, choose a frame rate that places both endpoints of the capture interval on the output cadence. To turn a clip schedule with fades or opacity remapping into PLY files, use `--sequence-fps`.
 
+### Convert Animated SOG assets
+
+```sh
+LichtFeld-Studio -v animation.asog
+LichtFeld-Studio convert animation.asog playback.licht
+LichtFeld-Studio convert playback.licht delivery.asog --sh-degree -1
+LichtFeld-Studio convert animation.asog frames --sequence-fps 12
+```
+
+Animated SOG quantizes appearance and motion. LichtFeld writes a single clip as
+version 1 and multiple clips as version 2. File imports read the segments into
+one playback model. Embedded audio is preserved byte for byte in `.licht`
+projects and Animated SOG exports. LichtFeld playback is currently silent.
+Clip boundaries can fall between recorded frames. ASOG times in seconds are
+preserved throughout playback and project saves. Background clips can extend
+beyond the capture. If both seconds and frame fields are supplied, they must
+agree within the parser's numeric tolerance. The capture uses a recorded
+frame rate and frame count. TRiGS export rejects boundaries between frames
+or outside the capture.
+The export accepts
+smoothstep fades and uses the Animated SOG opacity cutoff of 0.05. If the source
+cutoff differs, export requires explicit consent through `--opacity-tolerance`.
+For a temporal PLY input, `--opacity-tolerance 0.05` accepts this difference. The
+reported bound covers the cutoff change per Gaussian before compression. Large SH palettes use the SOG
+clustering pipeline. Use a frame rate that includes both capture
+endpoints when supplying `--output-fps`.
+
+When converting TRiGS-style motion to ASOG, export checks the sampled position
+difference before compression. The default limit is 0.000001 scene units.
+Pass `--motion-tolerance` to accept a larger approximation. ASOG quantization
+can introduce additional position and opacity error. If export is rejected for exceeding the
+position limit, the diagnostic reports the largest sampled error across the
+asset. A cutoff rejection reports the minimum opacity tolerance required.
+
+To convert a compatible Animated SOG clip to TRiGS, use
+`LichtFeld-Studio convert animation.asog -o animation.trigsbin`.
+The converter fits a quadratic translation curve while retaining the source
+rotation. It checks the destination float32 motion at 129 evenly spaced times
+per Gaussian over its visible capture interval. The default sampled position
+limit is 0.000001 scene units. To permit a larger approximation, pass a limit
+such as `--motion-tolerance 0.01`. With an explicit tolerance, the converter
+also tries a displacement fit for rows where the coefficient fit exceeds the
+default limit. It keeps the fit with the smaller sampled position error and reports the measured
+maximum and rejects an over-budget file before writing. The limit covers
+sampled positions and does not guarantee a continuous-time or rendered-image
+error bound.
+
+The graphical Export panel uses the same motion conversion. Select one animated
+splat and choose TRiGS, ASOG, or PLY. Leave the motion limit blank for the
+default behavior, or enter a positive limit in scene units to allow an
+approximation. For ASOG and a single temporal PLY, the optional opacity limit
+accepts values from zero to one. For ASOG and TRiGS, enter output FPS when the asset
+has no recorded frame rate. The panel checks the output cadence and reports
+unsupported linear fades before opening the save dialog for ASOG. Audio and
+unsupported clip schedules block export when the destination cannot preserve them.
+
+The resulting file uses the standard TRiGS layout. Audio and unsupported clip
+boundaries still prevent that export. A single temporal PLY requires a
+schedule that its format can represent. For a full-span clip without fades
+or audio, `--opacity-tolerance 0.05` allows a single temporal PLY to omit
+the ASOG opacity cutoff:
+
+```sh
+LichtFeld-Studio convert animation.asog -o animation.ply --motion-tolerance 0.01 --opacity-tolerance 0.05
+```
+
+The reported bound covers absolute per-Gaussian
+alpha error, not the composited image. Motion is checked over the entire
+capture when omitting the cutoff. For incompatible schedules, use a sampled
+PLY sequence or preserve the source in a `.licht` project.
+
 ### Sample a temporal model as numbered PLY files
 
 `LichtFeld-Studio convert motion.ply -o frames --sequence-fps 12` samples the recorded interval from its first observation at 12 FPS. A temporal `.licht` project can also be the input. Supply a new output directory and a rate between 1 and 240 FPS. Each file is a standalone static Gaussian splat sampled from the animated model, with any supported project transform applied. The last sample is the last frame on the requested cadence within the interval. The `sequence.json` file records the frame order and rate. Scripts can detect this operation through `temporal-ply-sequence-v1` in `convert --capabilities`.

@@ -86,6 +86,18 @@ core start and exclusive end, local frame origin, fade-in and fade-out lengths,
 and smoothstep flag. Each consecutive row group stores its row count and signed
 clip index. Index −1 identifies the global static background. The groups cover
 the canonical rows exactly once. Models without a clip schedule use version 1.
+Envelope version 3 adds a little-endian u64 feature mask after the fixed
+40-byte header. The remainder follows version 2 with these extensions:
+
+- Mask 1 requires `TEMPORAL_AXIAL_QUARTIC_V1` (capability bit 17). Motion-row
+  tag 2 stores three angular control points in the angular residual slots
+  and five axial coefficients at row offsets 9, 10, 11, 15 and 16.
+- Mask 2 requires `TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1` (capability bit 18).
+  The first four clip fields are IEEE 754 doubles in frame units to retain
+  fractional boundaries and clips that extend beyond the capture interval.
+
+Each enabled capability is required for readers and writers. Unknown or
+empty v3 feature masks are rejected. Versions 1 and 2 retain their layouts.
 The project loader hydrates the canonical model and motion together for playback.
 Readers that only accept static splats reject this payload.
 The project contains the model for playback and has no resumable checkpoint.

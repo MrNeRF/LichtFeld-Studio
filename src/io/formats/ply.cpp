@@ -4110,8 +4110,12 @@ namespace lfs::io {
         if (splat_data.temporal_time_range && !splat_data.has_temporal_motion() && !options.temporal_time_range)
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Export temporal motion through the trainer while it owns the motion rows", options.output_path);
         if (splat_data.has_temporal_motion() && !options.temporal_time_range) {
+            const auto deleted = splat_data.has_deleted_mask() ? splat_data.deleted().cpu().contiguous() : core::Tensor{};
+            const auto* const mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
+            const core::TemporalSplatRow discarded{};
             auto attributes = temporal_ply_attributes(splat_data.size(), [&](size_t i) -> const core::TemporalSplatRow& {
-                return (*splat_data.temporal_rows)[i];
+                // Raw-count attributes are filtered below with the same deletion mask.
+                return mask && mask[i] ? discarded : (*splat_data.temporal_rows)[i];
             });
             if (!attributes)
                 return std::unexpected(from_lfs_error(attributes.error()));

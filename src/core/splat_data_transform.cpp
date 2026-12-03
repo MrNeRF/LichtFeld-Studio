@@ -403,7 +403,13 @@ namespace lfs::core {
                 set_vector(3, linear * vector(3) + translation);
                 for (size_t offset = 6; offset < row.size(); offset += 6) {
                     set_vector(offset, rotation * vector(offset));
-                    set_vector(offset + 3, linear * vector(offset + 3));
+                    if (row[2] != axial_quartic_motion_tag)
+                        set_vector(offset + 3, linear * vector(offset + 3));
+                }
+                if (row[2] == axial_quartic_motion_tag) {
+                    const auto scale = glm::length(linear[0]);
+                    for (const auto offset : axial_quartic_slots)
+                        row[offset] *= scale;
                 }
             }
         }
