@@ -166,8 +166,9 @@ namespace lfs::vis {
 
         void setCropbox(bool active, const glm::vec3& min, const glm::vec3& max,
                         const glm::mat4& world_transform, bool affects_render = true,
-                        int parent_node_index = -1) {
+                        int parent_node_index = -1, core::NodeId node_id = core::NULL_NODE) {
             cropbox_active_ = active;
+            cropbox_node_id_ = node_id;
             cropbox_affects_render_ = affects_render;
             cropbox_parent_node_index_ = parent_node_index;
             if (active) {
@@ -178,8 +179,10 @@ namespace lfs::vis {
         }
 
         void setEllipsoid(bool active, const glm::vec3& radii, const glm::mat4& world_transform,
-                          bool affects_render = true, int parent_node_index = -1) {
+                          bool affects_render = true, int parent_node_index = -1,
+                          core::NodeId node_id = core::NULL_NODE) {
             ellipsoid_active_ = active;
+            ellipsoid_node_id_ = node_id;
             ellipsoid_affects_render_ = affects_render;
             ellipsoid_parent_node_index_ = parent_node_index;
             if (active) {
@@ -190,8 +193,9 @@ namespace lfs::vis {
 
         void setCropPolygon(bool active, const std::vector<glm::vec2>& vertices, const float half_depth,
                             const glm::mat4& world_transform, bool affects_render = true,
-                            int parent_node_index = -1) {
+                            int parent_node_index = -1, core::NodeId node_id = core::NULL_NODE) {
             crop_polygon_active_ = active;
+            crop_polygon_node_id_ = node_id;
             crop_polygon_affects_render_ = affects_render;
             crop_polygon_parent_node_index_ = parent_node_index;
             if (active) {
@@ -206,6 +210,7 @@ namespace lfs::vis {
             if (!active) {
                 crop_polygon_affects_render_ = true;
                 crop_polygon_parent_node_index_ = -1;
+                crop_polygon_node_id_ = core::NULL_NODE;
             }
         }
 
@@ -219,6 +224,7 @@ namespace lfs::vis {
             if (!active) {
                 cropbox_affects_render_ = true;
                 cropbox_parent_node_index_ = -1;
+                cropbox_node_id_ = core::NULL_NODE;
             }
         }
         void setEllipsoidActive(bool active) {
@@ -226,6 +232,7 @@ namespace lfs::vis {
             if (!active) {
                 ellipsoid_affects_render_ = true;
                 ellipsoid_parent_node_index_ = -1;
+                ellipsoid_node_id_ = core::NULL_NODE;
             }
         }
         [[nodiscard]] GizmoState makeFrameGizmoState() const {
@@ -236,17 +243,20 @@ namespace lfs::vis {
                 .cropbox_transform = cropbox_transform_,
                 .cropbox_affects_render = cropbox_affects_render_,
                 .cropbox_parent_node_index = cropbox_parent_node_index_,
+                .cropbox_node_id = cropbox_node_id_,
                 .ellipsoid_active = ellipsoid_active_,
                 .ellipsoid_radii = ellipsoid_radii_,
                 .ellipsoid_transform = ellipsoid_transform_,
                 .ellipsoid_affects_render = ellipsoid_affects_render_,
                 .ellipsoid_parent_node_index = ellipsoid_parent_node_index_,
+                .ellipsoid_node_id = ellipsoid_node_id_,
                 .crop_polygon_active = crop_polygon_active_,
                 .crop_polygon_vertices = crop_polygon_active_ ? crop_polygon_vertices_ : std::vector<glm::vec2>{},
                 .crop_polygon_half_depth = crop_polygon_half_depth_,
                 .crop_polygon_transform = crop_polygon_transform_,
                 .crop_polygon_affects_render = crop_polygon_affects_render_,
                 .crop_polygon_parent_node_index = crop_polygon_parent_node_index_,
+                .crop_polygon_node_id = crop_polygon_node_id_,
                 .crop_polygon_draft = crop_polygon_draft_,
                 .crop_polygon_draft_cursor = crop_polygon_draft_cursor_,
             };
@@ -292,8 +302,10 @@ namespace lfs::vis {
         bool ellipsoid_active_ = false;
         bool cropbox_affects_render_ = true;
         int cropbox_parent_node_index_ = -1;
+        core::NodeId cropbox_node_id_ = core::NULL_NODE;
         bool ellipsoid_affects_render_ = true;
         int ellipsoid_parent_node_index_ = -1;
+        core::NodeId ellipsoid_node_id_ = core::NULL_NODE;
         glm::vec3 cropbox_min_{0.0f};
         glm::vec3 cropbox_max_{0.0f};
         glm::mat4 cropbox_transform_{1.0f};
@@ -302,6 +314,7 @@ namespace lfs::vis {
         bool crop_polygon_active_ = false;
         bool crop_polygon_affects_render_ = true;
         int crop_polygon_parent_node_index_ = -1;
+        core::NodeId crop_polygon_node_id_ = core::NULL_NODE;
         std::vector<glm::vec2> crop_polygon_vertices_;
         float crop_polygon_half_depth_ = 1.0f;
         glm::mat4 crop_polygon_transform_{1.0f};

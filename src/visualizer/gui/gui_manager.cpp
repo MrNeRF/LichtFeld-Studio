@@ -4536,21 +4536,31 @@ namespace lfs::vis::gui {
                 const auto* gui = services().guiOrNull();
                 return gui && gui->gizmo().cropToolVolumeNodeId() == id;
             };
-            const auto selected_cropbox_is_visible = [&]() {
-                if (!scene_state || !scene_manager)
-                    return true;
-                const core::NodeId selected_id = scene_manager->getSelectedNodeCropBoxId();
-                return activeVolumeGuideVisible(gizmo.cropbox_affects_render, selected_id, scene_state->cropboxes);
+            // The pending outline belongs to the previewed volume, which need not be the selected one.
+            const auto previewed = [](const core::NodeId published, const core::NodeId selected) {
+                return published != core::NULL_NODE ? published : selected;
             };
-            const auto selected_ellipsoid_is_visible = [&]() {
+            const core::NodeId previewed_cropbox_id = previewed(
+                gizmo.cropbox_node_id, scene_manager ? scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE);
+            const core::NodeId previewed_ellipsoid_id = previewed(
+                gizmo.ellipsoid_node_id, scene_manager ? scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE);
+            const core::NodeId previewed_polygon_id = previewed(
+                gizmo.crop_polygon_node_id,
+                scene_manager ? scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE);
+            const auto previewed_cropbox_is_visible = [&]() {
                 if (!scene_state || !scene_manager)
                     return true;
-                const core::NodeId selected_id = scene_manager->getSelectedNodeEllipsoidId();
-                return activeVolumeGuideVisible(gizmo.ellipsoid_affects_render, selected_id, scene_state->ellipsoids);
+                return activeVolumeGuideVisible(gizmo.cropbox_affects_render, previewed_cropbox_id,
+                                                scene_state->cropboxes);
+            };
+            const auto previewed_ellipsoid_is_visible = [&]() {
+                if (!scene_state || !scene_manager)
+                    return true;
+                return activeVolumeGuideVisible(gizmo.ellipsoid_affects_render, previewed_ellipsoid_id,
+                                                scene_state->ellipsoids);
             };
 
-            if (gizmo.cropbox_active && selected_cropbox_is_visible() &&
-                (!scene_manager || !point_crop(scene_manager->getSelectedNodeCropBoxId()))) {
+            if (gizmo.cropbox_active && previewed_cropbox_is_visible() && !point_crop(previewed_cropbox_id)) {
                 appendProjectedBox(params, panel, settings,
                                    gizmo.cropbox_min,
                                    gizmo.cropbox_max,
@@ -4559,8 +4569,7 @@ namespace lfs::vis::gui {
                                    2.0f);
             }
 
-            if (gizmo.ellipsoid_active && selected_ellipsoid_is_visible() &&
-                (!scene_manager || !point_crop(scene_manager->getSelectedNodeEllipsoidId()))) {
+            if (gizmo.ellipsoid_active && previewed_ellipsoid_is_visible() && !point_crop(previewed_ellipsoid_id)) {
                 appendProjectedEllipsoid(params, panel, settings,
                                          gizmo.ellipsoid_radii,
                                          gizmo.ellipsoid_transform,
@@ -4570,8 +4579,8 @@ namespace lfs::vis::gui {
 
             const auto selected_polygon_id = scene_manager ? scene_manager->getSelectedNodeCropPolygonId()
                                                            : core::NULL_NODE;
-            if (gizmo.crop_polygon_active && !point_crop(selected_polygon_id) &&
-                (!scene_state || activeVolumeGuideVisible(gizmo.crop_polygon_affects_render, selected_polygon_id,
+            if (gizmo.crop_polygon_active && !point_crop(previewed_polygon_id) &&
+                (!scene_state || activeVolumeGuideVisible(gizmo.crop_polygon_affects_render, previewed_polygon_id,
                                                           scene_state->crop_polygons))) {
                 appendProjectedCropPolygon(params, panel, settings,
                                            gizmo.crop_polygon_vertices,
@@ -4611,7 +4620,7 @@ namespace lfs::vis::gui {
                 if (!cb.data || !cb.effectively_visible || (cb.node_id != selected_cropbox_id && !point_crop(cb.node_id))) {
                     continue;
                 }
-                const bool use_pending = gizmo.cropbox_active && cb.node_id == selected_cropbox_id && pending_belongs_to(cb.node_id);
+                const bool use_pending = gizmo.cropbox_active && cb.node_id == previewed_cropbox_id && pending_belongs_to(cb.node_id);
                 const glm::vec3 box_min = use_pending ? gizmo.cropbox_min : cb.data->min;
                 const glm::vec3 box_max = use_pending ? gizmo.cropbox_max : cb.data->max;
                 const glm::mat4 world_transform = use_pending ? gizmo.cropbox_transform : cb.world_transform;
@@ -4629,7 +4638,7 @@ namespace lfs::vis::gui {
                 if (!el.data || !el.effectively_visible || (el.node_id != selected_ellipsoid_id && !point_crop(el.node_id))) {
                     continue;
                 }
-                const bool use_pending = gizmo.ellipsoid_active && el.node_id == selected_ellipsoid_id && pending_belongs_to(el.node_id);
+                const bool use_pending = gizmo.ellipsoid_active && el.node_id == previewed_ellipsoid_id && pending_belongs_to(el.node_id);
                 const glm::vec3 radii = use_pending ? gizmo.ellipsoid_radii : el.data->radii;
                 const glm::mat4 world_transform = use_pending ? gizmo.ellipsoid_transform : el.world_transform;
                 const float flash = std::clamp(el.data->flash_intensity, 0.0f, 1.0f);
@@ -4645,7 +4654,7 @@ namespace lfs::vis::gui {
                     continue;
                 }
                 const float flash = std::clamp(polygon.data->flash_intensity, 0.0f, 1.0f);
-                const bool use_pending = gizmo.crop_polygon_active && polygon.node_id == selected_polygon_id && pending_belongs_to(polygon.node_id);
+                const bool use_pending = gizmo.crop_polygon_active && polygon.node_id == previewed_polygon_id && pending_belongs_to(polygon.node_id);
                 appendProjectedCropPolygon(params, panel, settings,
                                            use_pending ? gizmo.crop_polygon_vertices : polygon.data->vertices,
                                            use_pending ? gizmo.crop_polygon_half_depth : polygon.data->half_depth,
