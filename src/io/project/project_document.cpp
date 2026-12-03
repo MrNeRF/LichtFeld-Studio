@@ -5804,10 +5804,21 @@ namespace lfs::io::project {
             std::unordered_map<lfs::core::Uuid, LazyChunkValue>
                 dirty_ppisp;
             std::unordered_map<lfs::core::Uuid, LazyChunkValue>
+                dirty_dataset_sources;
+            std::unordered_map<lfs::core::Uuid, LazyChunkValue>
                 dirty_sfm_observations;
+            std::unordered_set<lfs::core::Uuid>
+                removed_dataset_sources;
+            for (const auto& key : preserved_dirty) {
+                if (key.fourcc == FOURCC_DSRC &&
+                    !impl_->dataset_sources.contains(key.instance_uuid)) {
+                    removed_dataset_sources.insert(key.instance_uuid);
+                }
+            }
             const auto extract_dirty =
                 [&preserved_dirty](auto& from, auto& to,
-                                   const Fourcc fourcc) {
+                                   const Fourcc fourcc,
+                                   const bool extract_unclean_file_backed = false) {
                     for (auto iterator = from.begin();
                          iterator != from.end();) {
                         const ChunkKey key{
@@ -5824,10 +5835,12 @@ namespace lfs::io::project {
                         // clean refs whose reader still owns that temp.
                         // Extracting them pins the replacement file through
                         // atomic_replace (ReplaceFileW error 32). Owned
-                        // in-memory payloads have no reader and must still
-                        // be extracted so refresh_source_rows cannot drop
-                        // them.
-                        if (iterator->second.impl_->reader) {
+                        // in-memory payloads (and retained non-clean DSRC
+                        // payloads from an older head) must still be extracted
+                        // so refresh_source_rows cannot drop them.
+                        if (iterator->second.impl_->reader &&
+                            (!extract_unclean_file_backed ||
+                             iterator->second.is_clean_reference())) {
                             ++iterator;
                             continue;
                         }
@@ -5842,6 +5855,9 @@ namespace lfs::io::project {
                 impl_->ppisp_payloads, dirty_ppisp,
                 FOURCC_PPIS);
             extract_dirty(
+                impl_->dataset_sources, dirty_dataset_sources,
+                FOURCC_DSRC, true);
+            extract_dirty(
                 impl_->sfm_observations, dirty_sfm_observations,
                 FOURCC_SFMO);
             auto refreshed = impl_->refresh_source_rows(
@@ -5853,6 +5869,10 @@ namespace lfs::io::project {
                 }
                 for (auto& [uuid, payload] : dirty_ppisp) {
                     impl_->ppisp_payloads.insert_or_assign(
+                        uuid, std::move(payload));
+                }
+                for (auto& [uuid, payload] : dirty_dataset_sources) {
+                    impl_->dataset_sources.insert_or_assign(
                         uuid, std::move(payload));
                 }
                 for (auto& [uuid, payload] : dirty_sfm_observations) {
@@ -5870,6 +5890,10 @@ namespace lfs::io::project {
             }
             for (auto& [uuid, payload] : dirty_ppisp) {
                 impl_->ppisp_payloads.insert_or_assign(
+                    uuid, std::move(payload));
+            }
+            for (auto& [uuid, payload] : dirty_dataset_sources) {
+                impl_->dataset_sources.insert_or_assign(
                     uuid, std::move(payload));
             }
             for (auto& [uuid, payload] : dirty_sfm_observations) {
@@ -5894,6 +5918,9 @@ namespace lfs::io::project {
             erase_recorded_removals(
                 impl_->ppisp_payloads, dirty_ppisp,
                 FOURCC_PPIS);
+            for (const auto& uuid : removed_dataset_sources) {
+                impl_->dataset_sources.erase(uuid);
+            }
             erase_recorded_removals(
                 impl_->sfm_observations, dirty_sfm_observations,
                 FOURCC_SFMO);

@@ -43,6 +43,7 @@
 #include "depth_anchor_cache.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/capture_omit_filter.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/project_container.hpp"
 #include "io/project_document.hpp"
@@ -2457,91 +2458,6 @@ namespace lfs::training {
             return {};
         }
 
-        lfs::Status stage_skybox_background_node(lfs::io::project::ProjectDocument& document,
-                                                 const lfs::io::project::SplatChapterPayload& payload) {
-            const auto nodes = document.scene_graph().nodes();
-            const auto train_uuid = document.scene_graph().training_model_uuid();
-            if (!nodes || !train_uuid || !*train_uuid)
-                return {};
-            const lfs::io::project::SceneNodeRecord* model_rec = nullptr;
-            const lfs::io::project::SceneNodeRecord* existing_bg = nullptr;
-            for (const auto& rec : *nodes) {
-                if (rec.uuid == **train_uuid)
-                    model_rec = &rec;
-                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName)
-                    existing_bg = &rec;
-            }
-            if (!model_rec)
-                return {};
-            std::uint32_t sibling_count = 0;
-            for (const auto& rec : *nodes)
-                sibling_count += static_cast<std::uint32_t>(rec.parent_uuid == model_rec->parent_uuid);
-
-            lfs::io::project::SceneNodeRecord bg_rec = existing_bg ? *existing_bg : lfs::io::project::SceneNodeRecord{};
-            if (!existing_bg) {
-                bg_rec.uuid = lfs::core::generate_uuid_v4();
-                bg_rec.type = "splat";
-                bg_rec.name = std::string(lfs::core::kSkyboxBackgroundNodeName);
-                bg_rec.parent_uuid = model_rec->parent_uuid;
-                bg_rec.child_order = sibling_count;
-                bg_rec.local_transform = model_rec->local_transform;
-                bg_rec.visible = true;
-                bg_rec.locked = false;
-            }
-            bg_rec.payload = lfs::io::project::PayloadBinding{
-                .fourcc = "SPLT",
-                .instance_uuid = bg_rec.uuid,
-                .reference_uuid = std::nullopt,
-                .source_kind = "generated",
-            };
-            if (auto s = document.edit_scene_graph().upsert_node(bg_rec); !s)
-                return lfs::Status::failure(std::move(s).error().with_context(
-                    "stage skybox background scene node", LFS_SOURCE_SITE_CURRENT()));
-            if (auto s = document.set_splat(bg_rec.uuid, payload); !s)
-                return lfs::Status::failure(std::move(s).error().with_context(
-                    "stage skybox background splat payload", LFS_SOURCE_SITE_CURRENT()));
-            auto& project = document.edit_project();
-            if (auto s = project.upsert_embed_decision({
-                    .uuid = bg_rec.uuid,
-                    .node_uuid = bg_rec.uuid,
-                    .payload_fourcc = "SPLT",
-                    .decision = "embedded",
-                    .reference_uuid = std::nullopt,
-                    .reason = "generated skybox background shell",
-                });
-                !s)
-                return lfs::Status::failure(std::move(s).error().with_context(
-                    "stage skybox background embed decision", LFS_SOURCE_SITE_CURRENT()));
-            if (auto s = project.upsert_embedded_payload_provenance({
-                    .uuid = bg_rec.uuid,
-                    .node_uuid = bg_rec.uuid,
-                    .fourcc = "SPLT",
-                    .import_locator = {.preferred = std::format("generated:{}", bg_rec.uuid.to_string()),
-                                       .base = lfs::io::project::LocatorBase::Absolute,
-                                       .absolute_fallback = std::nullopt},
-                    .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
-                    .content_xxh3_128 = {},
-                });
-                !s)
-                return lfs::Status::failure(std::move(s).error().with_context(
-                    "stage skybox background provenance", LFS_SOURCE_SITE_CURRENT()));
-            return {};
-        }
-
-        struct StagedTrainingExtraSplat {
-            lfs::core::Uuid uuid;
-            std::shared_ptr<const lfs::io::project::SplatChapterPayload> payload;
-            bool is_skybox_background = false;
-        };
-
-        struct StagedTrainingExtraGeometry {
-            lfs::io::project::ScenePayloadBindings bindings;
-            std::vector<StagedTrainingExtraSplat> splats;
-            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::PointCloudPayload>> point_clouds;
-            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::MeshPayload>> meshes;
-            std::optional<lfs::Error> capture_error;
-        };
-
         lfs::Status stage_embedded_geometry_metadata(lfs::io::project::ProjectDocument& document,
                                                      const lfs::core::Uuid& node_uuid,
                                                      const std::string_view fourcc,
@@ -2592,6 +2508,67 @@ namespace lfs::training {
             }
             return {};
         }
+
+        lfs::Status stage_skybox_background_node(lfs::io::project::ProjectDocument& document,
+                                                 const lfs::io::project::SplatChapterPayload& payload) {
+            const auto nodes = document.scene_graph().nodes();
+            const auto train_uuid = document.scene_graph().training_model_uuid();
+            if (!nodes || !train_uuid || !*train_uuid)
+                return {};
+            const lfs::io::project::SceneNodeRecord* model_rec = nullptr;
+            const lfs::io::project::SceneNodeRecord* existing_bg = nullptr;
+            for (const auto& rec : *nodes) {
+                if (rec.uuid == **train_uuid)
+                    model_rec = &rec;
+                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName)
+                    existing_bg = &rec;
+            }
+            if (!model_rec)
+                return {};
+            std::uint32_t sibling_count = 0;
+            for (const auto& rec : *nodes)
+                sibling_count += static_cast<std::uint32_t>(rec.parent_uuid == model_rec->parent_uuid);
+
+            lfs::io::project::SceneNodeRecord bg_rec = existing_bg ? *existing_bg : lfs::io::project::SceneNodeRecord{};
+            if (!existing_bg) {
+                bg_rec.uuid = lfs::core::generate_uuid_v4();
+                bg_rec.type = "splat";
+                bg_rec.name = std::string(lfs::core::kSkyboxBackgroundNodeName);
+                bg_rec.parent_uuid = model_rec->parent_uuid;
+                bg_rec.child_order = sibling_count;
+                bg_rec.local_transform = model_rec->local_transform;
+                bg_rec.visible = true;
+                bg_rec.locked = false;
+            }
+            bg_rec.payload = lfs::io::project::PayloadBinding{
+                .fourcc = "SPLT",
+                .instance_uuid = bg_rec.uuid,
+                .reference_uuid = std::nullopt,
+                .source_kind = "generated",
+            };
+            if (auto s = document.edit_scene_graph().upsert_node(bg_rec); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background scene node", LFS_SOURCE_SITE_CURRENT()));
+            if (auto s = document.set_splat(bg_rec.uuid, payload); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage skybox background splat payload", LFS_SOURCE_SITE_CURRENT()));
+            return stage_embedded_geometry_metadata(
+                document, bg_rec.uuid, "SPLT", "generated skybox background shell");
+        }
+
+        struct StagedTrainingExtraSplat {
+            lfs::core::Uuid uuid;
+            std::shared_ptr<const lfs::io::project::SplatChapterPayload> payload;
+            bool is_skybox_background = false;
+        };
+
+        struct StagedTrainingExtraGeometry {
+            lfs::io::project::ScenePayloadBindings bindings;
+            std::vector<StagedTrainingExtraSplat> splats;
+            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::PointCloudPayload>> point_clouds;
+            std::vector<std::pair<lfs::core::Uuid, lfs::io::project::MeshPayload>> meshes;
+            std::optional<lfs::Error> capture_error;
+        };
     } // namespace
 
     const CornerWedges* Trainer::corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo) {
@@ -5874,24 +5851,87 @@ namespace lfs::training {
         // The saved cameras are the ones the splats are fitted to.
         if (pose_refinement_)
             pose_refinement_->commit();
+        std::shared_ptr<lfs::io::project::ProjectReader> effective_source_reader;
+        bool has_effective_source_path = false;
         {
             std::lock_guard lock(project_snapshot_mutex_);
             extra_geometry->bindings =
                 chapters->document_context ? chapters->document_context->payload_bindings
                                            : project_snapshot_payload_bindings_;
+            effective_source_reader =
+                chapters->document_context ? chapters->document_context->retained_source
+                                           : retained_project_source_;
+            if (retained_project_source_ && chapters->document_context && effective_source_reader &&
+                retained_project_source_->path().lexically_normal() == effective_source_reader->path().lexically_normal() &&
+                retained_project_source_->superblock().project_uuid == effective_source_reader->superblock().project_uuid &&
+                retained_project_source_->commit().wallclock_unix_ns > effective_source_reader->commit().wallclock_unix_ns) {
+                effective_source_reader = retained_project_source_;
+            }
+            has_effective_source_path =
+                effective_source_reader != nullptr ||
+                (chapters->document_context && chapters->document_context->source_path.has_value()) ||
+                (!chapters->document_context &&
+                 (lfs::core::native_fs::exists(prepared_project_path_) || headless_project_source_path_.has_value()));
         }
         if (scene_) {
+            const lfs::io::project::CaptureOmitFilter omit_filter(*scene_, {});
             const auto training_uuid = scene_->getTrainingModelNodeUuid();
+            const auto context_has_payload = [&](const std::string_view fourcc, const lfs::core::Uuid& instance_uuid) {
+                if (!chapters->document_context) {
+                    return false;
+                }
+                const auto& ctx = *chapters->document_context;
+                if (fourcc == "SPLT") {
+                    return std::ranges::any_of(ctx.splat_payloads, [&](const auto& entry) {
+                        return entry.first == instance_uuid && entry.second != nullptr;
+                    });
+                }
+                if (fourcc == "PCLD") {
+                    return std::ranges::any_of(ctx.point_cloud_payloads, [&](const auto& entry) {
+                        return entry.first == instance_uuid;
+                    });
+                }
+                if (fourcc == "MESH") {
+                    return std::ranges::any_of(ctx.mesh_payloads, [&](const auto& entry) {
+                        return entry.first == instance_uuid;
+                    });
+                }
+                return false;
+            };
+            const auto effective_source_has_chunk = [&](const lfs::io::project::Fourcc fourcc,
+                                                        const lfs::core::Uuid& instance_uuid) {
+                if (effective_source_reader) {
+                    const auto* row = effective_source_reader->find(fourcc, instance_uuid);
+                    return row != nullptr && row->is_live();
+                }
+                return has_effective_source_path;
+            };
             for (const auto* node : scene_->getNodes()) {
-                if (!node || node->transient || node->uuid == training_uuid) {
+                if (!node || omit_filter.omits(node->uuid) || node->uuid == training_uuid) {
                     continue;
                 }
                 const bool geometry =
                     node->type == lfs::core::NodeType::SPLAT ||
                     node->type == lfs::core::NodeType::POINTCLOUD ||
                     node->type == lfs::core::NodeType::MESH;
-                if (!geometry || extra_geometry->bindings.contains(node->uuid)) {
+                if (!geometry) {
                     continue;
+                }
+                const auto existing_binding = extra_geometry->bindings.find(node->uuid);
+                lfs::core::Uuid target_uuid = node->uuid;
+                if (existing_binding != extra_geometry->bindings.end()) {
+                    const auto& fourcc = existing_binding->second.fourcc;
+                    if (fourcc != "SPLT" && fourcc != "PCLD" && fourcc != "MESH") {
+                        continue;
+                    }
+                    target_uuid = existing_binding->second.instance_uuid;
+                    const auto fourcc_tag = fourcc == "SPLT"   ? lfs::io::project::FOURCC_SPLT
+                                            : fourcc == "PCLD" ? lfs::io::project::FOURCC_PCLD
+                                                               : lfs::io::project::FOURCC_MESH;
+                    if (context_has_payload(fourcc, target_uuid) ||
+                        effective_source_has_chunk(fourcc_tag, target_uuid)) {
+                        continue;
+                    }
                 }
                 if (node->type == lfs::core::NodeType::SPLAT) {
                     std::unique_ptr<lfs::core::SplatData> extracted_model;
@@ -5916,16 +5956,18 @@ namespace lfs::training {
                             LFS_SOURCE_SITE_CURRENT());
                         break;
                     }
-                    extra_geometry->bindings.emplace(
-                        node->uuid,
-                        lfs::io::project::PayloadBinding{
-                            .fourcc = "SPLT",
-                            .instance_uuid = node->uuid,
-                            .reference_uuid = std::nullopt,
-                            .source_kind = "generated",
-                        });
+                    if (existing_binding == extra_geometry->bindings.end()) {
+                        extra_geometry->bindings.emplace(
+                            node->uuid,
+                            lfs::io::project::PayloadBinding{
+                                .fourcc = "SPLT",
+                                .instance_uuid = target_uuid,
+                                .reference_uuid = std::nullopt,
+                                .source_kind = "generated",
+                            });
+                    }
                     extra_geometry->splats.push_back({
-                        .uuid = node->uuid,
+                        .uuid = target_uuid,
                         .payload = std::make_shared<const lfs::io::project::SplatChapterPayload>(
                             std::move(*captured)),
                         .is_skybox_background = node->name == lfs::core::kSkyboxBackgroundNodeName,
@@ -5939,16 +5981,18 @@ namespace lfs::training {
                             LFS_SOURCE_SITE_CURRENT());
                         break;
                     }
-                    extra_geometry->bindings.emplace(
-                        node->uuid,
-                        lfs::io::project::PayloadBinding{
-                            .fourcc = "PCLD",
-                            .instance_uuid = node->uuid,
-                            .reference_uuid = std::nullopt,
-                            .source_kind = "pointcloud",
-                        });
+                    if (existing_binding == extra_geometry->bindings.end()) {
+                        extra_geometry->bindings.emplace(
+                            node->uuid,
+                            lfs::io::project::PayloadBinding{
+                                .fourcc = "PCLD",
+                                .instance_uuid = target_uuid,
+                                .reference_uuid = std::nullopt,
+                                .source_kind = "pointcloud",
+                            });
+                    }
                     extra_geometry->point_clouds.emplace_back(
-                        node->uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                        target_uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
                 } else {
                     if (!node->mesh) {
                         extra_geometry->capture_error = project_snapshot_error(
@@ -5958,16 +6002,18 @@ namespace lfs::training {
                             LFS_SOURCE_SITE_CURRENT());
                         break;
                     }
-                    extra_geometry->bindings.emplace(
-                        node->uuid,
-                        lfs::io::project::PayloadBinding{
-                            .fourcc = "MESH",
-                            .instance_uuid = node->uuid,
-                            .reference_uuid = std::nullopt,
-                            .source_kind = "mesh",
-                        });
+                    if (existing_binding == extra_geometry->bindings.end()) {
+                        extra_geometry->bindings.emplace(
+                            node->uuid,
+                            lfs::io::project::PayloadBinding{
+                                .fourcc = "MESH",
+                                .instance_uuid = target_uuid,
+                                .reference_uuid = std::nullopt,
+                                .source_kind = "mesh",
+                            });
+                    }
                     extra_geometry->meshes.emplace_back(
-                        node->uuid, lfs::io::project::MeshPayload(node->mesh));
+                        target_uuid, lfs::io::project::MeshPayload(node->mesh));
                 }
             }
         }

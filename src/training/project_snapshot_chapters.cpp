@@ -164,7 +164,7 @@ namespace lfs::training {
         const auto selm_begin = Clock::now();
         auto selection =
             lfs::io::project::capture_selection_state(
-                scene, selected_node_uuids);
+                scene, selected_node_uuids, omitted_nodes);
         metrics.selm_ms =
             Milliseconds(Clock::now() - selm_begin)
                 .count();
