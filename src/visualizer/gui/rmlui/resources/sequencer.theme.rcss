@@ -21,6 +21,7 @@
 .sequence-fps-field.active,
 .sequence-fps-field.is-editing {
     border-color: @{border};
+    background-color: @{surface};
 }
 
 .snap-check {
@@ -37,13 +38,16 @@
 
 .reveal-clip {
     border-color: @{primary};
-    background-color: @{alpha(secondary,0.70)};
 }
 
 .sequence-clip {
     border-color: @{primary};
     border-radius: 4dp;
     background-color: @{alpha(primary,0.37)};
+}
+
+.sequence-clip.reveal-clip {
+    background-color: @{alpha(secondary,0.70)};
 }
 
 .keyframe {
@@ -94,6 +98,7 @@
 #duration-field:hover,
 #duration-field.is-editing {
     border-color: @{border};
+    background-color: @{surface};
 }
 
 .easing-curve-segment {
@@ -205,6 +210,11 @@
 }
 
 #current-time,
+#floating-title,
+#sequence-fps-display,
+#sequence-fps-input,
+#duration-input,
+.sequence-clip-label,
 .transport-label,
 .speed-val {
     color: @{text};
@@ -222,6 +232,18 @@
 
 .transport-sep {
     background-color: @{alpha(border,0.3)};
+}
+
+.transport-btn:hover {
+    background-color: @{alpha(text,0.12)};
+}
+
+.transport-btn:active {
+    background-color: @{alpha(text,0.20)};
+}
+
+.transport-btn.active {
+    background-color: @{alpha(primary,0.31)};
 }
 
 .transport-btn.toggle.active {
@@ -422,51 +444,6 @@
 
 .menu-chevron { image-color: @{text_dim}; }
 
-#floating-title {
-    color: @{text};
-}
-
-.transport-btn:hover {
-    background-color: @{alpha(text,0.12)};
-}
-
-.transport-btn:active {
-    background-color: @{alpha(text,0.20)};
-}
-
-.transport-btn.active {
-    background-color: @{alpha(primary,0.31)};
-}
-
-.sequence-fps-field:hover,
-.sequence-fps-field.active,
-.sequence-fps-field.is-editing {
-    background-color: @{surface};
-}
-
-#sequence-fps-display,
-#sequence-fps-input {
-    color: @{text};
-}
-
-.ruler-tick {
-    background-color: @{alpha(text_dim,0.47)};
-}
-
-.sequence-clip-label {
-    color: @{text};
-}
-
 .sequence-frame-tick {
     background-color: @{alpha(text,0.37)};
-}
-
-#duration-field:hover,
-#duration-field.is-editing {
-    background-color: @{surface};
-}
-
-#duration,
-#duration-input {
-    color: @{text};
 }
