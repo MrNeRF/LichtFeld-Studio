@@ -3671,9 +3671,6 @@ namespace lfs::io {
                     }
 
                     if (!used_gpu) {
-                        if (!item.params.cuda_stream && sidecar_stream) {
-                            item.params.cuda_stream = sidecar_stream;
-                        }
                         decoded = decode_file_on_cpu(item.path, item.params);
                     }
 
