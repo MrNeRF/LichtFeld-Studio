@@ -52,6 +52,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -1218,6 +1219,14 @@ namespace lfs::vis {
         float scene_time_ = 0.0f;
         std::optional<double> temporal_splat_seconds_;
         TemporalSplatPreviewTimes temporal_preview_times_;
+        struct TemporalMotionSlotKey {
+            core::Uuid uuid{};
+            const core::SplatData* model = nullptr;
+            size_t count = 0;
+            const void* rows = nullptr;
+            bool operator==(const TemporalMotionSlotKey&) const = default;
+        };
+        std::vector<TemporalMotionSlotKey> temporal_motion_slots_;
         std::vector<std::pair<core::Uuid, size_t>> temporal_motion_ranges_;
         const core::SplatData* temporal_source_ = nullptr;
         uint64_t temporal_source_generation_ = 0;
@@ -1225,6 +1234,7 @@ namespace lfs::vis {
         std::optional<double> temporal_sample_seconds_;
         std::optional<std::uint64_t> temporal_sample_live_revision_;
         std::shared_ptr<const core::SplatData> temporal_sample_;
+        void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
         std::unique_ptr<ViewportInteropService> viewport_interop_;

@@ -2210,7 +2210,7 @@ namespace lfs::vis::gui {
                 if (ui_state_.equirectangular)
                     break;
                 constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                for (const auto [w, h] : ratios)
+                for (const auto& [w, h] : ratios)
                     items.push_back({std::format("{}:{}", w, h), std::format("aspect_{}_{}", w, h), false, false, false,
                                      static_cast<int64_t>(ui_state_.camera_width) * h == static_cast<int64_t>(ui_state_.camera_height) * w});
                 items.push_back({LOC("ui.custom"), "custom_aspect"});
@@ -2314,7 +2314,7 @@ namespace lfs::vis::gui {
                                        break;
                                    }
                                    constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                                   for (const auto [w, h] : ratios) {
+                                   for (const auto& [w, h] : ratios) {
                                        if (action == std::format("aspect_{}_{}", w, h)) {
                                            setCameraAspect(w, h);
                                            break;

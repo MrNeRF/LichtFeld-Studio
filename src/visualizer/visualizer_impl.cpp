@@ -2720,7 +2720,7 @@ namespace lfs::vis {
         return gui_animation_frame_interval_;
     }
 
-    void VisualizerImpl::waitForNextEvent(const bool is_training, const bool continuous_animation) {
+    void VisualizerImpl::waitForNextEvent(const bool /*is_training*/, const bool continuous_animation) {
         if (!window_manager_)
             return;
         if (vr_active_ && vr_->running()) {

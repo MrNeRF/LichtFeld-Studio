@@ -2832,17 +2832,39 @@ namespace lfs::vis {
                 capture_seconds = seconds;
         }
         auto* preview_trainer = live_trainer;
-        if (!is_training && trainer_manager)
+        std::optional<std::shared_lock<std::shared_mutex>> preview_read_lock;
+        bool preview_lock_contended = false;
+        if (!is_training && trainer_manager) {
             preview_trainer = trainer_manager->getTrainer();
+            if (preview_trainer && preview_trainer->isInitialized()) {
+                std::shared_lock<std::shared_mutex> candidate(
+                    preview_trainer->getModelAccessMutex(), std::try_to_lock);
+                if (candidate.owns_lock()) {
+                    preview_read_lock.emplace(std::move(candidate));
+                } else {
+                    preview_lock_contended = true;
+                    preview_trainer = nullptr;
+                }
+            }
+        }
         auto* temporal = preview_trainer && preview_trainer->isInitialized() && model && capture_seconds &&
                                  scene_manager->getScene().getTrainingModel() == model
                              ? dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&preview_trainer->get_strategy_mutable())
                              : nullptr;
         auto* motion = temporal ? temporal->temporal_motion() : nullptr;
-        if (motion && vksplat_viewport_renderer_) {
+        if (preview_lock_contended && temporal_source_ == model && temporal_sample_) {
+            model = temporal_sample_.get();
+            scene_state.combined_model = model;
+            scene_state.owned_combined_model = temporal_sample_;
+        } else if (motion && vksplat_viewport_renderer_) {
             const auto generation = scene_manager->getScene().renderGeneration();
-            // Camera redraws within one trainer revision can reuse the pose.
-            const bool reuse = live_revision && temporal_sample_live_revision_ == live_revision &&
+            const auto effective_revision =
+                live_revision
+                    ? live_revision
+                    : std::optional<std::uint64_t>{static_cast<std::uint64_t>(preview_trainer->get_current_iteration())};
+            // Camera redraws within one trainer revision (including post-training orbit)
+            // reuse the deformed pose without reallocating GPU buffers.
+            const bool reuse = effective_revision && temporal_sample_live_revision_ == effective_revision &&
                                temporal_source_ == model && temporal_source_generation_ == generation &&
                                temporal_sample_seconds_ == capture_seconds && (frame_dirty & DirtyFlag::SPLATS) == 0;
             auto sampled = reuse ? temporal_sample_ : nullptr;
@@ -2855,60 +2877,26 @@ namespace lfs::vis {
                 sampled = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
             }
-            temporal_source_ = live_revision ? model : nullptr;
+            temporal_source_ = model;
             temporal_source_generation_ = generation;
+            temporal_motion_slots_.clear();
             temporal_motion_gpu_ = {};
-            temporal_sample_ = live_revision ? sampled : nullptr;
-            temporal_sample_seconds_ = live_revision ? capture_seconds : std::nullopt;
-            temporal_sample_live_revision_ = live_revision;
+            temporal_sample_ = sampled;
+            temporal_sample_seconds_ = capture_seconds;
+            temporal_sample_live_revision_ = effective_revision;
             model = sampled.get();
             scene_state.combined_model = model;
             scene_state.owned_combined_model = std::move(sampled);
         } else if (!scene_manager || !model || is_training || !temporal_splat_seconds_) {
             temporal_source_ = nullptr;
+            temporal_motion_slots_.clear();
             temporal_motion_gpu_ = {};
             temporal_sample_.reset();
             temporal_sample_seconds_.reset();
             temporal_sample_live_revision_.reset();
         } else {
-            const auto& scene = scene_manager->getScene();
-            const auto generation = scene.renderGeneration();
-            if (temporal_sample_live_revision_ || temporal_source_ != model || temporal_source_generation_ != generation) {
-                temporal_sample_live_revision_.reset();
-                temporal_motion_gpu_ = uploadTemporalMotion(scene, *model, temporal_motion_ranges_);
-                temporal_source_ = model;
-                temporal_source_generation_ = generation;
-                temporal_sample_.reset();
-                temporal_sample_seconds_.reset();
-            }
-            if (temporal_motion_gpu_.is_valid() && vksplat_viewport_renderer_) {
-                if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
-                    std::vector<lfs::training::TemporalRasterRange> ranges;
-                    if (!temporal_preview_times_.empty()) {
-                        ranges.reserve(temporal_motion_ranges_.size());
-                        for (const auto& [uuid, count] : temporal_motion_ranges_) {
-                            const auto preview = temporal_preview_times_.find(uuid);
-                            const double seconds = preview == temporal_preview_times_.end()
-                                                       ? *temporal_splat_seconds_
-                                                       : preview->second;
-                            if (!ranges.empty() && ranges.back().seconds == seconds)
-                                ranges.back().count += count;
-                            else
-                                ranges.push_back({count, seconds});
-                        }
-                    }
-                    auto pose = lfs::training::deform_temporal_tensors(
-                        model->means_raw(), model->rotation_raw(), model->opacity_raw(),
-                        {.motion = temporal_motion_gpu_, .seconds = *temporal_splat_seconds_},
-                        vksplat_viewport_renderer_->renderStream(), makeViewerSplatTensorAllocator(), ranges);
-                    temporal_sample_ = std::make_shared<const core::SplatData>(
-                        model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
-                    temporal_sample_seconds_ = temporal_splat_seconds_;
-                }
-                model = temporal_sample_.get();
-                scene_state.combined_model = model;
-                scene_state.owned_combined_model = temporal_sample_;
-            }
+            applyTemporalPoseToSceneState(scene_manager, scene_state);
+            model = scene_state.combined_model;
         }
 
         // Explicit panel models are rendered without scene-wide meshes or effects.
@@ -5663,6 +5651,62 @@ namespace lfs::vis {
             tensor->set_name(debug_name);
             return std::move(*tensor);
         };
+    }
+
+    void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {
+        const auto* model = scene_state.combined_model;
+        if (!scene_manager || !model || !temporal_splat_seconds_)
+            return;
+        const auto& scene = scene_manager->getScene();
+        const auto slots = scene.getCombinedSplatNodeSlots(model);
+        std::vector<TemporalMotionSlotKey> current_slots;
+        current_slots.reserve(slots.size());
+        for (const auto& slot : slots) {
+            const auto* source = slot.node ? slot.node->model.get() : nullptr;
+            current_slots.push_back(TemporalMotionSlotKey{
+                .uuid = slot.node ? slot.node->uuid : core::Uuid{},
+                .model = source,
+                .count = source ? source->size() : 0,
+                .rows = source ? static_cast<const void*>(source->temporal_rows.get()) : nullptr,
+            });
+        }
+        if (temporal_sample_live_revision_ || temporal_source_ != model || temporal_motion_slots_ != current_slots) {
+            temporal_sample_live_revision_.reset();
+            temporal_motion_gpu_ = uploadTemporalMotion(scene, *model, temporal_motion_ranges_);
+            temporal_source_ = model;
+            temporal_motion_slots_ = std::move(current_slots);
+            temporal_sample_.reset();
+            temporal_sample_seconds_.reset();
+        }
+        if (temporal_motion_gpu_.is_valid()) {
+            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
+                std::vector<lfs::training::TemporalRasterRange> ranges;
+                if (!temporal_preview_times_.empty()) {
+                    ranges.reserve(temporal_motion_ranges_.size());
+                    for (const auto& [uuid, count] : temporal_motion_ranges_) {
+                        const auto preview = temporal_preview_times_.find(uuid);
+                        const double seconds = preview == temporal_preview_times_.end()
+                                                   ? *temporal_splat_seconds_
+                                                   : preview->second;
+                        if (!ranges.empty() && ranges.back().seconds == seconds)
+                            ranges.back().count += count;
+                        else
+                            ranges.push_back({count, seconds});
+                    }
+                }
+                const cudaStream_t stream =
+                    vksplat_viewport_renderer_ ? vksplat_viewport_renderer_->renderStream() : nullptr;
+                auto pose = lfs::training::deform_temporal_tensors(
+                    model->means_raw(), model->rotation_raw(), model->opacity_raw(),
+                    {.motion = temporal_motion_gpu_, .gradient = {}, .seconds = *temporal_splat_seconds_, .batch_pose = nullptr},
+                    stream, makeViewerSplatTensorAllocator(), ranges);
+                temporal_sample_ = std::make_shared<const core::SplatData>(
+                    model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                temporal_sample_seconds_ = temporal_splat_seconds_;
+            }
+            scene_state.combined_model = temporal_sample_.get();
+            scene_state.owned_combined_model = temporal_sample_;
+        }
     }
 
 } // namespace lfs::vis
