@@ -2023,7 +2023,7 @@ namespace lfs::vis {
             return {};
         }
 
-        std::expected<void, std::string> ensureIndirectBuffers(const std::size_t chunk_count) {
+        void ensureIndirectBuffers(const std::size_t chunk_count) {
             const VkDeviceSize cmd_bytes =
                 std::max<VkDeviceSize>(chunk_count * sizeof(VkDrawIndirectCommand), kPlaceholderSize);
             constexpr VkBufferUsageFlags kCmdUsage =
@@ -2031,22 +2031,21 @@ namespace lfs::vis {
             if (cache.indirect_fast.buffer == VK_NULL_HANDLE || cache.indirect_fast.size < cmd_bytes) {
                 if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_fast,
                                         "vulkan.point_cloud.buffer", "indirect_fast")) {
-                    return std::unexpected<std::string>("Failed to allocate fast indirect draw buffer");
+                    throw std::runtime_error("Failed to allocate fast indirect draw buffer");
                 }
             }
             if (cache.indirect_disk.buffer == VK_NULL_HANDLE || cache.indirect_disk.size < cmd_bytes) {
                 if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_disk,
                                         "vulkan.point_cloud.buffer", "indirect_disk")) {
-                    return std::unexpected<std::string>("Failed to allocate disk indirect draw buffer");
+                    throw std::runtime_error("Failed to allocate disk indirect draw buffer");
                 }
             }
             if (cache.indirect_counts.buffer == VK_NULL_HANDLE) {
                 if (!createDeviceBuffer(allocator, kPlaceholderSize, kCmdUsage, cache.indirect_counts,
                                         "vulkan.point_cloud.buffer", "indirect_counts")) {
-                    return std::unexpected<std::string>("Failed to allocate indirect draw-count buffer");
+                    throw std::runtime_error("Failed to allocate indirect draw-count buffer");
                 }
             }
-            return {};
         }
 
         // Attempts GPU Morton spatial chunking for large point clouds.
@@ -2116,9 +2115,7 @@ namespace lfs::vis {
                     destroyBuffer(allocator, cache.point_order.staged);
                 }
 
-                if (auto ind = ensureIndirectBuffers(chunk_count); !ind) {
-                    throw std::runtime_error(ind.error());
-                }
+                ensureIndirectBuffers(chunk_count);
 
                 lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
                 const bool built = lfs::core::cuda::build_spatial_point_chunks(

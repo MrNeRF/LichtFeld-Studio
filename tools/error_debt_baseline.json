@@ -1,12 +1,5 @@
 {
   "discarded-status-macro-free-cuda": {
-    "app": [
-      "src/app/main.cpp:88",
-      "src/app/main.cpp:95",
-      "src/app/main.cpp:118",
-      "src/app/main.cpp:119",
-      "src/app/main.cpp:120"
-    ],
     "core": [
       "src/core/cuda/tensor_debug.cu:157",
       "src/core/cuda/tensor_debug.cu:160",
