@@ -995,15 +995,15 @@ namespace {
         write_one_splat_document(source, *model, fixed_uuid(12970), fixed_uuid(12971), 12972, &playback);
         (void)require_result(export_project_as(source, ProjectExportFormat::Ply, ply));
         require_status(create_splat_project_from_ply(ply, dest, false, true));
-        TemporalSplatPlayback actual;
-        auto scene = require_result(load_project_splats(dest, false, {}, &actual));
+        auto scene = require_result(load_project_splats(dest, false, {}, ProjectSplatMotion::Preserve));
+        ASSERT_TRUE(scene.splats->has_temporal_motion());
         EXPECT_EQ(scene.splats->size(), model->size());
-        EXPECT_EQ(actual.first_seconds, playback.first_seconds);
-        EXPECT_EQ(actual.last_seconds, playback.last_seconds);
-        EXPECT_EQ(actual.rows, playback.rows);
+        EXPECT_EQ(scene.splats->temporal_time_range->first_seconds, playback.first_seconds);
+        EXPECT_EQ(scene.splats->temporal_time_range->last_seconds, playback.last_seconds);
+        EXPECT_EQ(*scene.splats->temporal_rows, playback.rows);
     }
 
-    TEST(SplatChapterTest, TemporalExportRejectsTransformCropAndMixedModelsBeforeWriting) {
+    TEST(SplatChapterTest, TemporalExportAppliesTranslationAndRejectsUnsupportedOperationsBeforeWriting) {
         TemporaryDirectory temp;
         const auto input = temp.path / "source.licht";
         const auto output = temp.path / "export.ply";
@@ -1029,9 +1029,33 @@ namespace {
             EXPECT_EQ(result.error().code(), lfs::ErrorCode::Unsupported);
             EXPECT_FALSE(fs::exists(output));
         };
+        {
+            auto document = require_result_ptr(ProjectDocument::open(input));
+            auto node = require_result(document->scene_graph().nodes()).front();
+            node.local_transform[12] = 2;
+            require_status(document->edit_scene_graph().upsert_node(node));
+            const auto translated = temp.path / "translated.licht";
+            (void)require_result(document->save_as(translated, save_options(12983, 300)));
+            const auto ply = temp.path / "translated.ply";
+            (void)require_result(export_project_as(translated, ProjectExportFormat::Ply, ply));
+            const auto roundtrip = temp.path / "roundtrip.licht";
+            require_status(create_splat_project_from_ply(ply, roundtrip, false, true));
+            auto loaded = require_result(load_project_splats(roundtrip, false, {}, ProjectSplatMotion::Preserve));
+            ASSERT_TRUE(loaded.splats->has_temporal_motion());
+            ASSERT_EQ(loaded.splats->temporal_rows->size(), motion.rows.size());
+            EXPECT_EQ(loaded.splats->temporal_time_range->first_seconds, motion.first_seconds);
+            EXPECT_EQ(loaded.splats->temporal_time_range->last_seconds, motion.last_seconds);
+            for (const auto& row : *loaded.splats->temporal_rows)
+                EXPECT_DOUBLE_EQ(row[3], 2.0);
+            const auto before = model->means_raw().to_vector();
+            const auto after = loaded.splats->means_raw().to_vector();
+            ASSERT_EQ(before.size(), after.size());
+            for (size_t i = 0; i < before.size(); ++i)
+                EXPECT_NEAR(after[i], before[i] + (i % 3 == 0 ? 2.0f : 0.0f), 1e-5f);
+        }
         rejected([&](ProjectDocument& document) {
             auto node = require_result(document.scene_graph().nodes()).front();
-            node.local_transform[12] = 2;
+            node.local_transform[0] = 2;
             require_status(document.edit_scene_graph().upsert_node(node));
         });
         rejected([&](ProjectDocument& document) {

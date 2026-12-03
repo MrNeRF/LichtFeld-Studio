@@ -106,13 +106,15 @@ namespace {
                 while (!stop.load(std::memory_order_acquire)) {
                     const int iteration = next_iteration.fetch_add(1, std::memory_order_acq_rel);
                     publisher.offer({.iteration = iteration, .loss = 0.1f, .num_gaussians = 1}, Clock::now());
+                    std::this_thread::yield();
                 }
             });
         }
         const auto start = Clock::now();
         int changes = 0;
         int last_seen = publishedIteration();
-        while (Clock::now() - start < milliseconds(550)) {
+        const auto window = 5 * TrainingProgressPublisher::kInterval + milliseconds(50);
+        while (Clock::now() - start < window) {
             publisher.flushDue(Clock::now());
             (void)store.store().drain_dirty_into_frame();
             const int seen = publishedIteration();

@@ -13,6 +13,12 @@ namespace lfs::core {
     // angular and linear components of the base twist and three residuals.
     using TemporalSplatRow = std::array<double, 30>;
 
+    struct TemporalFrameSample {
+        int frame_index; // One-based position in the ordered capture times.
+        int frame_count;
+        double capture_seconds;
+    };
+
     struct TemporalSplatTimeRange {
         double first_seconds;
         double last_seconds;

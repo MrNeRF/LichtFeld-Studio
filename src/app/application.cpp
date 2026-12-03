@@ -826,6 +826,83 @@ namespace lfs::app {
             };
         }
 
+        void trainWithTcp(const core::param::TrainingParameters& params,
+                          const std::shared_ptr<vis::TrainerManager>& manager,
+                          HeadlessRunCoordinator& coordinator) {
+            tcp::ResponderServer responder(params.server.tcp_server_connection_port, manager);
+            tcp::PublisherServer publisher(params.server.tcp_broadcast_connection_port, manager);
+
+            responder.start();
+            publisher.start();
+            LOG_INFO("Responder server listening on {}", responder.getEndpoint());
+            LOG_INFO("Publisher server listening on {}", publisher.getEndpoint());
+
+            std::mutex completion_mutex;
+            std::condition_variable completion_cv;
+            std::optional<core::events::state::TrainingCompleted> completion;
+            lfs::event::ScopedHandler completion_subscription;
+            completion_subscription.subscribe<core::events::state::TrainingCompleted>(
+                [&](const core::events::state::TrainingCompleted& event) {
+                    {
+                        std::lock_guard lock(completion_mutex);
+                        if (completion) {
+                            return;
+                        }
+                        completion = event;
+                    }
+                    completion_cv.notify_all();
+                });
+
+            if (!manager->startTraining()) {
+                throw std::runtime_error("Failed to start TCP headless training");
+            }
+
+            bool stop_requested = false;
+            std::optional<std::chrono::steady_clock::time_point> stop_deadline;
+            std::string completion_error;
+            std::unique_lock completion_lock(completion_mutex);
+            while (!completion) {
+                completion_cv.wait_for(completion_lock, std::chrono::milliseconds(100));
+                if (completion) {
+                    break;
+                }
+
+                if (coordinator.interrupted() && !stop_requested) {
+                    stop_requested = true;
+                    stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    completion_lock.unlock();
+                    LOG_INFO("Interrupt signal received, requesting TCP training stop");
+                    manager->stopTraining();
+                    completion_lock.lock();
+                }
+
+                if (manager->isFinished()) {
+                    completion_error = "Training reached a terminal state without a completion event";
+                    break;
+                }
+                if (stop_deadline && std::chrono::steady_clock::now() >= *stop_deadline) {
+                    completion_error = "Timed out waiting for interrupted TCP training to save and stop";
+                    break;
+                }
+            }
+            completion_lock.unlock();
+
+            if (!manager->waitForCompletion()) {
+                throw std::runtime_error("Training worker did not finish after terminal event");
+            }
+
+            if (!completion_error.empty()) {
+                throw std::runtime_error(completion_error);
+            }
+            if (!completion) {
+                throw std::runtime_error("TCP training completion was not observed");
+            }
+
+            publisher.stop();
+            responder.stop();
+            responder.join();
+        }
+
         int runHeadlessWithTCP(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
             if (params->dataset.data_path.empty() &&
                 !params->resume_checkpoint &&
@@ -958,78 +1035,7 @@ namespace lfs::app {
                 core::Tensor::trim_memory_pool();
 
                 try {
-                    tcp::ResponderServer responder(params->server.tcp_server_connection_port, manager);
-                    tcp::PublisherServer publisher(params->server.tcp_broadcast_connection_port, manager);
-
-                    responder.start();
-                    publisher.start();
-                    LOG_INFO("Responder server listening on {}", responder.getEndpoint());
-                    LOG_INFO("Publisher server listening on {}", publisher.getEndpoint());
-
-                    std::mutex completion_mutex;
-                    std::condition_variable completion_cv;
-                    std::optional<core::events::state::TrainingCompleted> completion;
-                    lfs::event::ScopedHandler completion_subscription;
-                    completion_subscription.subscribe<core::events::state::TrainingCompleted>(
-                        [&](const core::events::state::TrainingCompleted& event) {
-                            {
-                                std::lock_guard lock(completion_mutex);
-                                if (completion) {
-                                    return;
-                                }
-                                completion = event;
-                            }
-                            completion_cv.notify_all();
-                        });
-
-                    if (!manager->startTraining()) {
-                        throw std::runtime_error("Failed to start TCP headless training");
-                    }
-
-                    bool stop_requested = false;
-                    std::optional<std::chrono::steady_clock::time_point> stop_deadline;
-                    std::string completion_error;
-                    std::unique_lock completion_lock(completion_mutex);
-                    while (!completion) {
-                        completion_cv.wait_for(completion_lock, std::chrono::milliseconds(100));
-                        if (completion) {
-                            break;
-                        }
-
-                        if (coordinator.interrupted() && !stop_requested) {
-                            stop_requested = true;
-                            stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                            completion_lock.unlock();
-                            LOG_INFO("Interrupt signal received, requesting TCP training stop");
-                            manager->stopTraining();
-                            completion_lock.lock();
-                        }
-
-                        if (manager->isFinished()) {
-                            completion_error = "Training reached a terminal state without a completion event";
-                            break;
-                        }
-                        if (stop_deadline && std::chrono::steady_clock::now() >= *stop_deadline) {
-                            completion_error = "Timed out waiting for interrupted TCP training to save and stop";
-                            break;
-                        }
-                    }
-                    completion_lock.unlock();
-
-                    if (!manager->waitForCompletion()) {
-                        throw std::runtime_error("Training worker did not finish after terminal event");
-                    }
-
-                    if (!completion_error.empty()) {
-                        throw std::runtime_error(completion_error);
-                    }
-                    if (!completion) {
-                        throw std::runtime_error("TCP training completion was not observed");
-                    }
-
-                    publisher.stop();
-                    responder.stop();
-                    responder.join();
+                    trainWithTcp(*params, manager, coordinator);
                 } catch (const std::exception& e) {
                     LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
                     return 1;
@@ -1145,6 +1151,14 @@ namespace lfs::app {
             }
             captures->clear();
             auto trainer = std::make_unique<training::Trainer>(*prepared->scene);
+            if (!params.python_scripts.empty()) {
+                trainer->set_python_scripts(params.python_scripts);
+                vis::gui::panels::PythonScriptManagerState::getInstance().setScripts(params.python_scripts);
+                if (!python::ensure_plugins_loaded(true)) {
+                    LOG_ERROR("Failed to load plugins before running headless Python scripts");
+                    return 1;
+                }
+            }
             if (const auto initialized = trainer->initialize(
                     params, prepared->scene->getActiveCameras(),
                     training::Trainer::TemporalInitialization{prepared->motion});
@@ -1154,13 +1168,30 @@ namespace lfs::app {
             }
             prepared->motion.clear();
             training::grant_headless_project_saves(*trainer, params);
-            if (const auto trained = trainer->train(coordinator.stop_token()); !trained) {
+            std::shared_ptr<vis::TrainerManager> manager;
+            if (params.server.tcp_connection) {
+                manager = std::make_shared<vis::TrainerManager>();
+                manager->setTrainer(std::move(trainer));
+                try {
+                    trainWithTcp(params, manager, coordinator);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
+                    return 1;
+                }
+                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
+                    LOG_ERROR("Training error: {}", manager->getLastError());
+                    return 1;
+                }
+            } else if (const auto trained = trainer->train(coordinator.stop_token()); !trained) {
                 LOG_ERROR("{}", lfs::format_for_developer(trained.error()));
                 return 1;
             }
-            const auto updates = trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
-            const bool interrupted = updates < trainer->get_total_iterations() && coordinator.interrupted();
-            const int exit_code = interrupted ? coordinator.interrupted_exit_code() : 0;
+            auto* active_trainer = manager ? manager->getTrainer() : trainer.get();
+            const auto updates = active_trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
+            const bool interrupted = updates < active_trainer->get_total_iterations() &&
+                                     (active_trainer->has_stopped() || coordinator.interrupted() ||
+                                      (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped));
+            const int exit_code = interrupted && coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             const auto& destination = interrupted ? partial_output : output;
             if (interrupted && updates == 0)
                 return exit_code;
@@ -1168,7 +1199,7 @@ namespace lfs::app {
                 LOG_ERROR("Temporal output already exists: {}", core::path_to_utf8(destination));
                 return interrupted ? exit_code : 1;
             }
-            if (const auto saved = training::exportTemporalTrainingModel(*trainer, destination); !saved) {
+            if (const auto saved = training::exportTemporalTrainingModel(*active_trainer, destination); !saved) {
                 LOG_ERROR("{}", lfs::format_for_developer(saved.error()));
                 return 1;
             }
@@ -1195,6 +1226,10 @@ namespace lfs::app {
                 core::teardown_gpu_before_exit();
                 if (result == 0)
                     core::mark_clean_exit();
+                if (!params->python_scripts.empty()) {
+                    python::finalize();
+                    core::flush_and_exit(result);
+                }
                 return result;
             }
             const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
@@ -2122,7 +2157,7 @@ namespace lfs::app {
             }
         }
 
-        if (params->optimization.headless && params->server.tcp_connection) {
+        if (params->optimization.headless && params->server.tcp_connection && !params->temporal_training) {
             return runHeadlessWithTCP(std::move(params));
         }
 

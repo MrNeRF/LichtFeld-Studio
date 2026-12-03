@@ -53,7 +53,7 @@ def validate(value):
     return value
 
 
-def from_native_scene(scene, source=None):
+def from_native_scene(scene, source=None, *, temporal=False):
     """Capture actual loaded calibration and poses, including resized images."""
     import numpy as np
 
@@ -66,7 +66,12 @@ def from_native_scene(scene, source=None):
         for key in ("source_frame", "data_to_source"):
             if key in source:
                 value[key] = source[key]
-    for node in scene.get_active_cameras():
+    cameras = scene.get_active_cameras()
+    # A temporal scene contains one camera observation per view per instant.
+    # Keep coordinate metadata even when the optional frustums exceed the wire limit.
+    if temporal and len(cameras) > MAX_CAMERAS:
+        return validate(value)
+    for node in cameras:
         if not node.has_camera:
             continue
         rotation = node.camera_R.cpu().numpy().reshape(3, 3)

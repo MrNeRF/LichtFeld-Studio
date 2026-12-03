@@ -26,7 +26,7 @@ class PreviewCapacityError(ValueError):
     """Requested preview exceeds its transport budget before attribute copies."""
 
 
-def capture(lf, *, limit=None, degree=None, max_bytes=None):
+def capture(lf, *, limit=None, degree=None, max_bytes=None, temporal=False):
     import numpy as np
 
     if limit is not None and (type(limit) is not int or limit < 1):
@@ -51,10 +51,12 @@ def capture(lf, *, limit=None, degree=None, max_bytes=None):
         raise PreviewCapacityError("Full preview exceeds the shared-memory limit.")
     if not output_count:
         raise ValueError("No active Gaussians are available")
+    means, rotations, logits = (lf.sample_training_preview_pose() if temporal else
+                                (model.means_raw, model.rotation_raw, model.opacity_raw))
     if limit is not None and active_count > limit:
         samples = np.linspace(0, active_count - 1, min(active_count, limit * 4), dtype=np.int64)
         candidates = indices[samples] if indices is not None else samples
-        positions = model.means_raw.index_select(0, lf.Tensor.from_numpy(candidates).cuda()).cpu()
+        positions = means.index_select(0, lf.Tensor.from_numpy(candidates).cuda()).cpu()
         positions.sync()
         indices = candidates[spatial_indices(positions.numpy(), limit)]
     cpu_selection = lf.Tensor.from_numpy(indices) if indices is not None else None
@@ -72,5 +74,5 @@ def capture(lf, *, limit=None, degree=None, max_bytes=None):
         sh = np.concatenate((dc, rest), axis=1)
     else:
         sh = dc
-    return {"means": owned(model.means_raw), "scale": owned(model.scaling_raw),
-            "rotation": owned(model.rotation_raw), "opacity": owned(model.opacity_raw), "sh": sh}
+    return {"means": owned(means), "scale": owned(model.scaling_raw),
+            "rotation": owned(rotations), "opacity": owned(logits), "sh": sh}

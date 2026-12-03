@@ -213,6 +213,9 @@ namespace lfs::io::project {
                            ProjectOperationProgress progress = {},
                            ProjectOperationCancel cancel = {});
 
+    enum class ProjectSplatMotion { Reject,
+                                    Preserve };
+
     // Merge the visible splat nodes of a saved project in project world space:
     // parent visibility and transforms, the SH degree of each published asset,
     // applied enabled crops and removal of each source's noise infill.
@@ -221,7 +224,7 @@ namespace lfs::io::project {
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         bool keep_lod_tree = false,
-                        ProjectOperationCancel cancel = {}, TemporalSplatPlayback* playback = nullptr);
+                        ProjectOperationCancel cancel = {}, ProjectSplatMotion motion = ProjectSplatMotion::Reject);
 
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectExportResult>
     export_project_as(const std::filesystem::path& path,

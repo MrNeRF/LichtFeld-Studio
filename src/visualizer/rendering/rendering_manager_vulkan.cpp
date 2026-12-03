@@ -2858,11 +2858,8 @@ namespace lfs::vis {
                                temporal_sample_seconds_ == capture_seconds && (frame_dirty & DirtyFlag::SPLATS) == 0;
             auto sampled = reuse ? temporal_sample_ : nullptr;
             if (!sampled) {
-                auto sample = motion->sample(*capture_seconds);
-                sample.gradient = {};
-                auto pose = lfs::training::deform_temporal_tensors(
-                    model->means_raw(), model->rotation_raw(), model->opacity_raw(),
-                    sample, vksplat_viewport_renderer_->renderStream(), makeViewerSplatTensorAllocator());
+                auto pose = motion->preview_pose(*model, *capture_seconds, vksplat_viewport_renderer_->renderStream(),
+                                                 makeViewerSplatTensorAllocator());
                 sampled = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
             }

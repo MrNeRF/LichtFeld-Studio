@@ -7,6 +7,7 @@
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/extracted_frame.hpp"
 #include "core/side_dock.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/uuid.hpp"
 #include "geometry/bounding_box.hpp"
 #include <cstdint>
@@ -216,7 +217,7 @@ namespace lfs::core {
         namespace state {
             // Training state
             EVENT(TrainingStarted, int total_iterations;);
-            EVENT(TrainingProgress, int iteration; float loss; int num_gaussians; bool is_refining = false;);
+            EVENT(TrainingProgress, int iteration; float loss; int num_gaussians; bool is_refining = false; std::optional<TemporalFrameSample> temporal = {};);
             EVENT(TrainingPaused, int iteration;);
             EVENT(TrainingResumed, int iteration;);
             EVENT(TrainingCompleted, int iteration; float final_loss; float elapsed_seconds; bool success; bool user_stopped; std::optional<std::string> error; bool resource_exhausted = false; std::optional<core::WireError> error_info; bool suppress_notification = false; std::string error_message_key;);

@@ -57,7 +57,7 @@ class TrainingPublisher:
 
     def prepare(self):
         ensure_numpy(self.lf)
-        if self.dataset:
+        if self.dataset and Path(self.dataset).is_dir():
             try:
                 value = json.loads(read_text_shared(Path(self.dataset) / "view_geometry.json",
                                                     max_chars=geometry.MAX_BYTES))
@@ -70,7 +70,8 @@ class TrainingPublisher:
         if self.closed or self.publisher is None:
             return
         # Only a short memory lock; heartbeat and writer own all metadata IO.
-        self.publisher.update(flush=False, iteration=hook["iteration"],
+        temporal = hook.get("temporal")
+        self.publisher.update(flush=False, **({"temporal": temporal} if temporal else {}), iteration=hook["iteration"],
                               iterations=hook["iterations"], count=hook["num_gaussians"],
                               state="paused" if hook["is_paused"] else "training")
         if time.monotonic() < self.retry_at:
@@ -90,21 +91,21 @@ class TrainingPublisher:
             if not self.publisher.has_clients or time.monotonic() - self.last < self.interval:
                 return
             if self.geometry is None:
-                self.geometry = geometry.from_native_scene(self.lf.get_scene(), self.source_geometry)
+                self.geometry = geometry.from_native_scene(self.lf.get_scene(), self.source_geometry, temporal=temporal is not None)
             started = time.perf_counter()
-            arrays = capture(self.lf, limit=self.limit, degree=self.degree, max_bytes=MAX_BYTES)
+            arrays = capture(self.lf, limit=self.limit, degree=self.degree, max_bytes=MAX_BYTES, temporal=temporal is not None)
             elapsed = time.perf_counter() - started
             self.last = time.monotonic()
-            self.pending = self.writer.submit(self._publish, arrays, hook["iteration"], elapsed)
+            self.pending = self.writer.submit(self._publish, arrays, hook["iteration"], elapsed, temporal)
         except Exception as error:
             self.pending = None
             self.publisher.update(flush=False, error=str(error))
             self.retry_at = time.monotonic() + 30
 
-    def _publish(self, arrays, iteration, elapsed):
+    def _publish(self, arrays, iteration, elapsed, temporal):
         if not self.publisher.record.get("geometry"):
             geometry.publish(self.publisher, self.geometry)
-        self.publisher.publish(arrays, iteration, update_progress=False)
+        self.publisher.publish(arrays, iteration, update_progress=False, temporal=temporal)
         self.publisher.update(error="", preview_capture_seconds=elapsed)
 
     def end(self, hook):

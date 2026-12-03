@@ -13,6 +13,10 @@ On first use, the panel shows dependency preparation while the normal package ma
 
 The progress line belongs to the trainer. The preview line reports the step, Gaussian count and SH degree of the snapshot actually installed in the viewer. Quality and update frequency follow the publisher's preview settings.
 
+For 4DGS training, both lines also show the sampled frame and total frame count. Training can revisit capture times in any order. The preview shows the deformed Gaussians at its own capture time and updates on demand at the publisher's configured interval. Between snapshots, the trainer can advance through several steps.
+
+Temporal progress events (TCP and MCP), Python post-step hooks, and local session records carry an optional `temporal` object. Its `frame_index` starts at 1, `frame_count` counts capture times, and `capture_seconds` is the sampled time. A snapshot carries its own copy so viewers can label it even after progress advances. Use `--temporal --tcp-connection` for headless control and progress, and the session publisher below for local live geometry.
+
 ## Ownership and persistence
 
 The preview is read-only. It cannot be transformed, renamed, unlocked, cropped, edited through the Gaussian API or used as a local training model. Capture cameras cannot be enabled for local training. Preview nodes are transient: project saves, exports and document undo history leave them out, and incoming updates do not make the document dirty. To export a trained model, open the file saved by its trainer. Local models remain editable and exportable while observation runs.

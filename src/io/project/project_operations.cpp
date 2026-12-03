@@ -12,9 +12,8 @@
 #include "core/user_paths.hpp"
 #include "crc32c.hpp"
 #ifndef LFS_FORMAT_TEST_TARGET
-#include "io/formats/ply.hpp"
 #include "geometry/bounding_box.hpp"
-#include "io/temporal_ply.hpp"
+#include "io/formats/ply.hpp"
 #endif
 #include "io/atomic_output.hpp"
 #include "io/embedded_dataset.hpp"
@@ -931,9 +930,9 @@ namespace lfs::io::project {
                 // Same per-source contract as the GUI export: the merged model
                 // can no longer identify each source's leading infill rows.
                 if (playback && (!playback->rows.empty() ||
-                                 (!motion.rows.empty() && (!result.splats.empty() || world != glm::mat4{1.f} ||
+                                 (!motion.rows.empty() && (!result.splats.empty() ||
                                                            core::noise_infill_rows(**data) || (*data)->lod_tree))))
-                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one untransformed splat model.",
+                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one splat model without LOD or noise infill.",
                                                  record.name, "export.scene_graph");
                 if (auto kept = lfs::core::without_noise_infill(**data)) {
                     if (kept->size() == 0) {
@@ -2828,7 +2827,7 @@ namespace lfs::io::project {
 
 #ifdef LFS_FORMAT_TEST_TARGET
     lfs::Result<ProjectSplatScene>
-    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel, TemporalSplatPlayback*) {
+    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel, ProjectSplatMotion) {
         return fail<ProjectSplatScene>(
             lfs::ErrorCode::Unsupported, path,
             "Project export is unavailable in the CPU format-test composition.",
@@ -2891,16 +2890,24 @@ namespace lfs::io::project {
     lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         const bool keep_lod_tree,
-                        ProjectOperationCancel cancel, TemporalSplatPlayback* playback) {
+                        ProjectOperationCancel cancel, const ProjectSplatMotion policy) {
         TemporalSplatPlayback motion;
-        auto scene = load_export_scene(path, cancel, playback ? &motion : nullptr);
-        if (!scene) {
+        auto scene = load_export_scene(path, cancel, policy == ProjectSplatMotion::Preserve ? &motion : nullptr);
+        if (!scene)
             return std::move(scene).error();
-        }
-        if (playback) {
-            *playback = std::move(motion);
-            if (!playback->rows.empty())
-                return ProjectSplatScene{.splats = std::move(scene->owners.front()), .node_count = 1};
+        if (!motion.rows.empty()) {
+            auto& model = *scene->owners.front();
+            model.temporal_time_range = core::TemporalSplatTimeRange{motion.first_seconds, motion.last_seconds};
+            model.temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(motion.rows));
+            const auto& world = scene->splats.front().second;
+            if (world != glm::mat4{1.0f}) {
+                try {
+                    core::transform(model, world);
+                } catch (const std::invalid_argument& error) {
+                    return fail<ProjectSplatScene>(lfs::ErrorCode::Unsupported, path, error.what(), "temporal transform", "export.scene_graph");
+                }
+            }
+            return ProjectSplatScene{.splats = std::move(scene->owners.front()), .node_count = 1};
         }
         // The loaded sources are private to this call, so a lone untransformed
         // source can be borrowed instead of copied. Other LOD sources must be
@@ -2963,8 +2970,7 @@ namespace lfs::io::project {
         if (progress) {
             progress(0.05F, "Loading visible splats");
         }
-        TemporalSplatPlayback playback;
-        auto scene = load_project_splats(path, false, cancel, format == ProjectExportFormat::Ply ? &playback : nullptr);
+        auto scene = load_project_splats(path, false, cancel, format == ProjectExportFormat::Ply ? ProjectSplatMotion::Preserve : ProjectSplatMotion::Reject);
         if (!scene) {
             return std::move(scene).error();
         }
@@ -2987,12 +2993,6 @@ namespace lfs::io::project {
         };
         switch (format) {
         case ProjectExportFormat::Ply:
-            if (!playback.rows.empty()) {
-                auto saved = save_temporal_ply(*merged, destination, {playback.first_seconds, playback.last_seconds}, playback.rows.size(), [&](size_t i) { return playback.rows[i]; }, {}, report);
-                if (!saved)
-                    return std::move(saved).error();
-                break;
-            }
             if (auto saved = save_ply(*merged, PlySaveOptions{
                                                    .output_path = destination,
                                                    .binary = true,

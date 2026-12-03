@@ -324,6 +324,15 @@ namespace lfs::training {
             std::lock_guard lock(params_mutex_);
             return params_.temporal_training;
         }
+        // Called on the trainer thread at the reporting or post-step boundary.
+        std::optional<core::TemporalFrameSample> currentTemporalSample() const {
+            if (!temporal_range_)
+                return std::nullopt;
+            const auto frame = activeTemporalFrame();
+            if (frame.index == 0)
+                return std::nullopt;
+            return core::TemporalFrameSample{frame.index, frame.total, activeTemporalSeconds()};
+        }
         double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
         TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
@@ -1339,6 +1348,7 @@ namespace lfs::training {
             float* pinned = nullptr; // [loss, weight of the reported region]
             cudaEvent_t done = nullptr;
             int iter = 0;
+            std::optional<core::TemporalFrameSample> temporal;
             bool in_flight = false;
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};

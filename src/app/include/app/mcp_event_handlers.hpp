@@ -6,6 +6,7 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/path_utils.hpp"
+#include "core/training_progress_json.hpp"
 #include "shaders/shader_api.hpp"
 
 #include <algorithm>
@@ -193,12 +194,7 @@ namespace lfs::app {
             return nlohmann::json{{"total_iterations", event.total_iterations}};
         });
         register_handler.template operator()<core::events::state::TrainingProgress>("training.progress", [](const auto& event) {
-            return nlohmann::json{
-                {"iteration", event.iteration},
-                {"loss", event.loss},
-                {"num_gaussians", static_cast<int64_t>(event.num_gaussians)},
-                {"is_refining", event.is_refining},
-            };
+            return nlohmann::json(event);
         });
         register_handler.template operator()<core::events::state::TrainingPaused>("training.paused", [](const auto& event) {
             return nlohmann::json{{"iteration", event.iteration}};

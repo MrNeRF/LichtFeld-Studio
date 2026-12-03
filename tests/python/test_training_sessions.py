@@ -138,6 +138,17 @@ def test_session_round_trip_in_long_unicode_and_verbatim_directory(tmp_path, mon
                 geometry.load(session.root, missing_revision)
             snapshot = session.publish(arrays(), 17)
             np.testing.assert_array_equal(transport.read_snapshot(snapshot)["means"], arrays()["means"])
+            assert "temporal" not in snapshot
+            captured = {"frame_index": 3, "frame_count": 24, "capture_seconds": 0.125}
+            current = {"frame_index": 1, "frame_count": 24, "capture_seconds": 0.0}
+            session.update(iteration=19, temporal=current)
+            session.publish(arrays(), 18, update_progress=False, temporal=captured)
+            record = transport.validate_session(client.status(), session.id)
+            assert (record["iteration"], record["temporal"]) == (19, current)
+            assert (record["snapshot"]["iteration"], record["snapshot"]["temporal"]) == (18, captured)
+            np.testing.assert_array_equal(transport.read_snapshot(record["snapshot"])["means"], arrays()["means"])
+            with pytest.raises(ValueError, match="temporal"):
+                transport.read_snapshot({**record["snapshot"], "temporal": {**captured, "frame_index": 25}})
         finally:
             if client is not None:
                 client.close()
@@ -227,8 +238,9 @@ class Tensor:
     def index_select(self, axis, rows): return Tensor(self.value[rows.value])
 
 
+@pytest.mark.parametrize("temporal", [False, True])
 @pytest.mark.parametrize("degree", [0, 1, 3])
-def test_capture_filters_deleted_rows_and_gathers_only_requested_sh(degree):
+def test_capture_filters_deleted_rows_and_gathers_only_requested_sh(degree, temporal):
     model = SimpleNamespace(num_points=8, active_sh_degree=3,
         has_deleted_mask=lambda: True, deleted=Tensor([0, 1, 0, 1, 0, 1, 0, 1]),
         means_raw=Tensor(np.arange(24).reshape(8, 3)), scaling_raw=Tensor(np.zeros((8, 3))),
@@ -237,9 +249,14 @@ def test_capture_filters_deleted_rows_and_gathers_only_requested_sh(degree):
         shN_rows=Mock(side_effect=lambda rows, band: Tensor(np.zeros((len(rows.value), (band + 1)**2 - 1, 3)))))
     lf = SimpleNamespace(get_scene=lambda: SimpleNamespace(training_model=lambda: model),
                          Tensor=SimpleNamespace(from_numpy=Tensor))
-    result = capture(lf, limit=2, degree=degree)
+    lf.sample_training_preview_pose = Mock(return_value=(
+        Tensor(model.means_raw.value + 1), Tensor(-model.rotation_raw.value), Tensor(model.opacity_raw.value + 4)))
+    result = capture(lf, limit=2, degree=degree, temporal=temporal)
+    assert lf.sample_training_preview_pose.call_count == int(temporal)
+    assert np.all(result["rotation"][:, 0] == (-1 if temporal else 1))
+    assert np.all(result["opacity"] == (4 if temporal else 0))
     assert len(result["means"]) == 2
-    assert np.all(result["means"][:, 0] % 6 == 0)
+    assert np.all(result["means"][:, 0] % 6 == int(temporal))
     assert result["sh"].shape == (2, (degree + 1)**2, 3)
     if degree:
         assert len(model.shN_rows.call_args.args[0].value) == 2
@@ -282,6 +299,17 @@ def test_native_camera_uses_actual_principal_point_and_model_frame():
     camera.camera_focal_x = float("nan")
     with pytest.raises(ValueError, match="intrinsics"):
         geometry.from_native_scene(scene)
+
+
+def test_temporal_preview_preserves_coordinates_when_frustums_exceed_limit():
+    model = np.eye(4)
+    model[1, 3] = 2
+    scene = SimpleNamespace(training_model_node_name="model", get_node=lambda _: SimpleNamespace(world_transform=model),
+                            get_active_cameras=lambda: [object()] * (geometry.MAX_CAMERAS + 1))
+    value = geometry.from_native_scene(scene, {"source_frame": "blender-world"}, temporal=True)
+    assert value["cameras"] == []
+    assert value["source_frame"] == "blender-world"
+    np.testing.assert_array_equal(value["model_to_data"], model)
 
 
 def test_publisher_waits_for_training_start_before_registering(tmp_path, monkeypatch):
