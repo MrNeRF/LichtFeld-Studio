@@ -1738,7 +1738,8 @@ namespace lfs::vis::op {
             }
         }
 
-        void restorePreparedNode(SceneManager& scene_manager, PreparedRestoreNode& prepared) {
+        void restorePreparedNode(SceneManager& scene_manager, PreparedRestoreNode& prepared,
+                                 const bool preserve_stream_frame_visibility) {
             auto& scene = scene_manager.getScene();
             const auto& snapshot = *prepared.snapshot;
             lfs::core::NodeId desired_parent = lfs::core::NULL_NODE;
@@ -1751,6 +1752,12 @@ namespace lfs::vis::op {
             }
 
             if (auto* existing = scene.getNodeByUuid(snapshot.uuid)) {
+                const auto* stream_parent = scene.getNodeById(desired_parent);
+                const bool preserve_visibility = preserve_stream_frame_visibility &&
+                                                 existing->type == lfs::core::NodeType::SPLAT &&
+                                                 existing->type == snapshot.type &&
+                                                 existing->parent_id == desired_parent &&
+                                                 stream_parent && stream_parent->type == lfs::core::NodeType::PLY_SEQUENCE;
                 if (existing->type != snapshot.type) {
                     existing->type = snapshot.type;
                     existing->model.reset();
@@ -1786,7 +1793,8 @@ namespace lfs::vis::op {
                 }
 
                 existing->local_transform.setQuiet(snapshot.local_transform);
-                existing->visible.setQuiet(snapshot.visible);
+                if (!preserve_visibility)
+                    existing->visible.setQuiet(snapshot.visible);
                 existing->locked.setQuiet(snapshot.locked);
                 existing->training_enabled = snapshot.training_enabled;
                 existing->payload_diverged = snapshot.payload_diverged;
@@ -3776,6 +3784,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot snapshot;
         snapshot.preserve_node_ids = options.preserve_node_ids;
         snapshot.scoped_topology = options.scoped_topology;
+        snapshot.preserve_stream_frame_visibility = options.preserve_stream_frame_visibility;
         if (options.include_selected_nodes) {
             const auto selected_node_ids = scene_manager.getSelectedNodeIds();
             std::vector<std::string> selected_node_names;
@@ -4002,7 +4011,7 @@ namespace lfs::vis::op {
             }
 
             for (auto& prepared : restore_plan.nodes) {
-                restorePreparedNode(scene_, prepared);
+                restorePreparedNode(scene_, prepared, desired.preserve_stream_frame_visibility);
             }
             restoreSnapshotOrder(scene, desired);
 

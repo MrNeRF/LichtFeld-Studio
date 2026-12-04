@@ -12,6 +12,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/training_snapshot.hpp"
+#include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene/viewer_splat_quantize.hpp"
@@ -401,6 +402,65 @@ namespace lfs::vis {
         last_load_ms_ = result.load_ms;
     }
 
+    void PlySequencePlayer::adoptRestoredFrame(const size_t frame) {
+        {
+            std::lock_guard lock(mutex_);
+            setFrameState(frame, PlyStreamFrameState::Resident);
+            failed_frames_.erase(frame);
+            std::erase(requests_, frame);
+        }
+        if (std::ranges::find(resident_frames_, frame) == resident_frames_.end())
+            resident_frames_.push_back(frame);
+    }
+
+    bool PlySequencePlayer::reconcileHistoryResidency(const core::Scene& scene, const PlySequenceClip& sequence) {
+        const auto history_generation = op::undoHistory().generation();
+        if (residency_history_generation_ == history_generation)
+            return false;
+        residency_history_generation_ = history_generation;
+
+        // Undo/Redo can restore or unload a payload outside the streaming window.
+        // Look at the scene once per history change, never on every scrub update.
+        std::vector<bool> has_model;
+        has_model.reserve(sequence.frames.size());
+        for (const auto& frame : sequence.frames) {
+            const auto node_id = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);
+            const auto* node = node_id ? scene.getNodeById(*node_id) : nullptr;
+            has_model.push_back(node && node->model);
+        }
+
+        // Scene lookup and resident_frames_ are viewer-thread work. Only the
+        // decoder's states and queues need the worker mutex.
+        std::vector<size_t> unloaded;
+        std::erase_if(resident_frames_, [&](const size_t index) {
+            if (index < has_model.size() && has_model[index])
+                return false;
+            unloaded.push_back(index);
+            return true;
+        });
+        std::vector<size_t> adopted;
+        {
+            std::lock_guard lock(mutex_);
+            const auto count = std::min(frame_states_.size(), has_model.size());
+            for (const size_t index : unloaded)
+                setFrameState(index, PlyStreamFrameState::Empty);
+            for (size_t index = 0; index < count; ++index) {
+                if (frame_states_[index] != PlyStreamFrameState::Resident && has_model[index]) {
+                    setFrameState(index, PlyStreamFrameState::Resident);
+                    failed_frames_.erase(index);
+                    adopted.push_back(index);
+                }
+            }
+            if (!adopted.empty()) {
+                std::erase_if(requests_, [&](const size_t index) {
+                    return index < count && frame_states_[index] == PlyStreamFrameState::Resident;
+                });
+            }
+        }
+        resident_frames_.insert(resident_frames_.end(), adopted.begin(), adopted.end());
+        return !unloaded.empty() || !adopted.empty();
+    }
+
     void PlySequencePlayer::markResident(const PlyStreamResult& result) {
         std::lock_guard lock(mutex_);
         setFrameState(result.frame_index, PlyStreamFrameState::Resident);
@@ -710,11 +770,12 @@ namespace lfs::vis {
     void PlySequencePlayer::drain(SceneManager& scene_manager, const PlySequenceClip& sequence,
                                   const std::optional<size_t> current_frame, const bool loop,
                                   RenderingManager* rendering) {
+        auto& scene = scene_manager.getScene();
+        const bool residency_changed = reconcileHistoryResidency(scene, sequence);
         auto completed = takeCompletions();
-        if (completed.empty())
+        if (completed.empty() && !residency_changed)
             return;
 
-        auto& scene = scene_manager.getScene();
         const uint64_t active_generation = generation();
         // Loading or unloading a frame shifts the selection offsets of every later
         // node. Keep the selection by node and restore it once the topology settles.
@@ -742,6 +803,14 @@ namespace lfs::vis {
             }
             const auto* frame_node = scene.getNodeById(*resolved_node);
             assert(frame_node);
+            // History may have restored the payload while this read was in flight.
+            if (frame_node->model &&
+                (frame_node->payload_diverged ||
+                 std::ranges::find(resident_frames_, result.frame_index) != resident_frames_.end())) {
+                adoptRestoredFrame(result.frame_index);
+                continue;
+            }
+
             const std::string node_name = frame_node->name;
             if (!result.model) {
                 if (result.cancelled) {
@@ -871,6 +940,8 @@ namespace lfs::vis {
     void PlySequencePlayer::present(SceneManager& scene_manager, const PlySequenceClip& sequence,
                                     const std::optional<size_t> frame_index, const bool playing,
                                     const bool loop, const bool exporting, RenderingManager* rendering) {
+        // Reconcile inside drain before requesting the new window. A seek can
+        // arrive immediately after history restores a frame, before the next tick.
         drain(scene_manager, sequence, frame_index, loop, rendering);
         if (!frame_index) {
             displayed_frame_.reset();
@@ -880,12 +951,21 @@ namespace lfs::vis {
             return;
 
         const size_t requested_frame = *frame_index;
+        auto& scene = scene_manager.getScene();
+        if (std::ranges::find(resident_frames_, requested_frame) == resident_frames_.end()) {
+            const auto& frame = sequence.frames[requested_frame];
+            if (const auto resolved = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name)) {
+                if (const auto* node = scene.getNodeById(*resolved);
+                    node && node->model) {
+                    adoptRestoredFrame(requested_frame);
+                }
+            }
+        }
         requestWindow(requested_frame, sequence.frames.size(), loop, exporting, playing);
         const auto display_frame = selectDisplayFrame(requested_frame, sequence.frames.size(), playing, loop);
         recordDisplay(requested_frame, display_frame);
         if (!display_frame)
             return;
-        auto& scene = scene_manager.getScene();
         const auto evict_excess = [&] {
             if (resident_frames_.size() <= residentFrameLimit())
                 return;
@@ -1083,6 +1163,7 @@ namespace lfs::vis {
         {
             std::lock_guard lock(mutex_);
             paths_ = std::move(paths);
+            residency_history_generation_ = op::undoHistory().generation();
             allocator_ = std::move(allocator);
             frame_states_.assign(paths_.size(), PlyStreamFrameState::Empty);
             if (restored_scene && restored_clip) {
@@ -1141,6 +1222,7 @@ namespace lfs::vis {
 
         std::lock_guard lock(mutex_);
         resident_frames_.clear();
+        residency_history_generation_.reset();
         resident_frame_limit_.store(MAX_STREAM_RESIDENT_FRAMES, std::memory_order_relaxed);
         largest_frame_bytes_.store(0, std::memory_order_relaxed);
         displayed_frame_.reset();

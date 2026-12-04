@@ -132,6 +132,8 @@ namespace lfs::vis {
         [[nodiscard]] std::pair<size_t, size_t> prefetchWindow(size_t limit) const;
         void markFailed(size_t frame, std::optional<double> load_ms = std::nullopt);
         void markCancelled(const PlyStreamResult& result);
+        void adoptRestoredFrame(size_t frame);
+        bool reconcileHistoryResidency(const core::Scene& scene, const PlySequenceClip& sequence);
         void markResident(const PlyStreamResult& result);
         void markEvicted(size_t frame);
         void recordDisplay(size_t requested, std::optional<size_t> displayed);
@@ -175,6 +177,7 @@ namespace lfs::vis {
                                  const core::Scene* restored_scene);
         std::unordered_map<core::Uuid, Source> sources_;
         std::vector<size_t> resident_frames_;
+        std::optional<uint64_t> residency_history_generation_;
         std::optional<size_t> displayed_frame_;
         std::vector<std::filesystem::path> paths_;
         lfs::io::SplatTensorAllocator allocator_;
