@@ -120,3 +120,12 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
         assert studio._poll_frame_decode()
         assert not studio.frame_preview_failed
         assert studio.displayed == (0, "current", None)
+
+        studio.frame = 1
+        studio.source.lens_count = 2
+        studio.source.read_preview.side_effect = ["left", None]
+        studio.request_frame_decode(1)
+        studio._drain_frame_decode()
+        assert studio._poll_frame_decode()
+        assert studio.frame_preview_failed
+        assert studio.displayed == (0, "current", None)

@@ -319,8 +319,7 @@ class CaptureStudio(SlamHandoffMixin):
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
                 odo["speeds_mps"] = [float(v) for v in odo.get("speeds_mps", [])]
                 odo["positions_dataset"] = [tuple(map(float, p)) for p in odo.get("positions_dataset", [])]
-            img0 = src.read_preview(0, 0, mk.PREVIEW_PX)
-            img1 = src.read_preview(1, 0, mk.PREVIEW_PX) if src.lens_count > 1 else None
+            first = self._decode_frame_preview(src, 0)
             resolved = norm
             try:
                 resolved = lf.slam.resolve_capture_path(norm) or norm
@@ -331,7 +330,7 @@ class CaptureStudio(SlamHandoffMixin):
                 rep = lf.slam.inspect_recording(resolved) or {}
             except Exception:
                 pass
-            return src, meta, lenses, times, odo, (img0, img1), resolved, rep
+            return src, meta, lenses, times, odo, first, resolved, rep
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -398,7 +397,6 @@ class CaptureStudio(SlamHandoffMixin):
                 if odo is not None and odo.get("at_rest_spans"):
                     a, b = odo["at_rest_spans"][0]
                     self.suggestion = (float(a), float(b))
-                self.displayed = (0, first[0], first[1])
                 self.mask_presets["circle"] = self.is_fisheye
                 self.mask_presets["rim"] = self.is_fisheye
                 for lens in range(min(2, self.lens_count)):
@@ -411,8 +409,8 @@ class CaptureStudio(SlamHandoffMixin):
                         )
                     else:
                         self.circles[lens] = lf.Tensor.full([fh, fw], 255.0, dtype="uint8", device="cpu")
+                self._accept_frame_preview(src, 0, *first)
                 self._update_coverage()
-                self.wells_rev += 1
                 self.lanes_rev += 1
                 self.range_rev += 1
                 self.loading = False
@@ -609,6 +607,15 @@ class CaptureStudio(SlamHandoffMixin):
         fut = self._scrub_pool.submit(self._drain_frame_decode)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
 
+    @staticmethod
+    def _decode_frame_preview(source, index):
+        try:
+            left = source.read_preview(0, index, mk.PREVIEW_PX)
+            right = source.read_preview(1, index, mk.PREVIEW_PX) if source.lens_count > 1 else None
+            return left, right
+        except Exception:
+            return None, None
+
     def _drain_frame_decode(self) -> None:
         while True:
             with self._frame_lock:
@@ -618,11 +625,7 @@ class CaptureStudio(SlamHandoffMixin):
                     self._frame_worker_busy = False
                     return
             src, idx = request
-            try:
-                img0 = src.read_preview(0, idx, mk.PREVIEW_PX)
-                img1 = src.read_preview(1, idx, mk.PREVIEW_PX) if src.lens_count > 1 else None
-            except Exception:
-                img0, img1 = None, None
+            img0, img1 = self._decode_frame_preview(src, idx)
             with self._frame_lock:
                 self._ready_frame = (src, idx, img0, img1)
 
@@ -631,10 +634,12 @@ class CaptureStudio(SlamHandoffMixin):
             ready, self._ready_frame = self._ready_frame, None
         if ready is None:
             return False
-        source, index, left, right = ready
+        return self._accept_frame_preview(*ready)
+
+    def _accept_frame_preview(self, source, index, left, right) -> bool:
         if source is not self.source:
             return False
-        if left is None:
+        if left is None or (source.lens_count > 1 and right is None):
             if index != self.frame or self.frame_preview_failed:
                 return False
             self.frame_preview_failed = True
