@@ -2927,17 +2927,37 @@ namespace lfs::vis {
         }
 
         // Delivers a streamed frame through the production drain, which loads it and then evicts.
-        static void stream(VisualizerImpl& viewer, const size_t frame) {
+        static void stream(VisualizerImpl& viewer, const size_t frame,
+                           const bool cancelled = false, const bool failed = false) {
             auto& sequencer = viewer.getGuiManager()->sequencerUI();
             PlySequencePlayer::PlyStreamResult result;
             result.generation = sequencer.ply_player_.generation_.load();
             result.frame_index = frame;
-            result.model = lfs::test::licht::make_splat(1);
+            if (!cancelled && !failed)
+                result.model = lfs::test::licht::make_splat(1);
+            result.cancelled = cancelled;
+            if (failed)
+                result.error = "fixture read failed";
             {
                 std::lock_guard lock(sequencer.ply_player_.mutex_);
                 sequencer.ply_player_.completions_.push_back(std::move(result));
             }
             sequencer.drainPlySequenceStream();
+        }
+
+        static bool isMarkedResident(VisualizerImpl& viewer, const size_t frame) {
+            const auto& player = viewer.getGuiManager()->sequencerUI().ply_player_;
+            return player.frame_states_[frame] == PlySequencePlayer::PlyStreamFrameState::Resident;
+        }
+
+        static void present(VisualizerImpl& viewer, const size_t frame) {
+            auto& sequencer = viewer.getGuiManager()->sequencerUI();
+            sequencer.controller().seek(static_cast<float>(frame));
+            sequencer.applyPlySequenceFrame();
+        }
+
+        static void reconcile(VisualizerImpl& viewer) {
+            viewer.getGuiManager()->sequencerUI().drainPlySequenceStream();
         }
 
         static void selectOnly(core::Scene& scene, const size_t index) {
@@ -3024,9 +3044,47 @@ namespace lfs::vis {
 
         stream(viewer, 64);
         EXPECT_TRUE(isLoaded(viewer, 64));
+        EXPECT_TRUE(isMarkedResident(viewer, 64));
         EXPECT_EQ(scene.getNode("frame_64")->model.get(), restored);
         EXPECT_EQ(scene.getNode("frame_64")->model->size(), 2u);
         EXPECT_TRUE(scene.getNode("frame_64")->payload_diverged);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, HistoryAccountsForRestoredFramesBeforeTheyAreRequested) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        unload(viewer, 63);
+        unload(viewer, 64);
+        unload(viewer, 65);
+        auto& scene = viewer.getSceneManager()->getScene();
+        EXPECT_FALSE(scene.swapNodeModel("frame_64", lfs::test::licht::make_splat(2)));
+
+        // Undo can restore the original, clean payload as well as an edited one.
+        reconcile(viewer);
+        EXPECT_TRUE(isLoaded(viewer, 64));
+        EXPECT_TRUE(isMarkedResident(viewer, 64));
+
+        present(viewer, 64);
+        EXPECT_TRUE(scene.getNode("frame_64")->visible.get());
+        EXPECT_EQ(scene.getNode("frame_64")->model->size(), 2u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, CancelledAndFailedReadsKeepRestoredFrameResident) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        unload(viewer, 64);
+        auto& scene = viewer.getSceneManager()->getScene();
+        EXPECT_FALSE(scene.swapNodeModel("frame_64", lfs::test::licht::make_splat(2)));
+        scene.markPayloadDiverged(scene.getNode("frame_64")->id);
+        const auto* restored = scene.getNode("frame_64")->model.get();
+        ASSERT_NE(restored, nullptr);
+
+        stream(viewer, 64, true);
+        EXPECT_TRUE(isMarkedResident(viewer, 64));
+        EXPECT_EQ(scene.getNode("frame_64")->model.get(), restored);
+        stream(viewer, 64, false, true);
+        EXPECT_TRUE(isMarkedResident(viewer, 64));
+        EXPECT_EQ(scene.getNode("frame_64")->model.get(), restored);
     }
 
     TEST_F(SequencerFrameIntegrityTest, RenamedEditedFramesAreProtectedByUuid) {

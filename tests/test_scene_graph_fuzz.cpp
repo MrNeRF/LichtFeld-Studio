@@ -633,7 +633,9 @@ namespace {
         const auto matrix = glm::translate(glm::mat4(1), glm::vec3(2, 3, 4));
         scene.setNodeTransform(dataset, matrix);
 
-        ASSERT_TRUE(lfs::vis::cap::bakeNodeTransforms(*manager_, {"dataset"}));
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"dataset"});
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, 2u);
         EXPECT_EQ(scene.getWorldTransform(first), matrix);
         EXPECT_TRUE(scene.swapNodeModel("first", nullptr));
         EXPECT_FALSE(scene.swapNodeModel("second", make_cpu_splat(3, 0.0f)));

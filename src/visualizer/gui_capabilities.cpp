@@ -1532,7 +1532,7 @@ namespace lfs::vis::cap {
                 scene_manager, std::string(undo_label), std::move(before), std::move(after)));
         };
 
-        size_t baked_count = bake_names.empty() ? dataset_transform_names.size() : 0;
+        size_t baked_count = dataset_transform_names.size();
         for (const auto& name : bake_names) {
             auto* const node = scene.getMutableNode(name);
             if (!node)
