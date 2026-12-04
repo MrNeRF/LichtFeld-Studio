@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from _lfs_path_io import Path
 from typing import Any
 
 import lichtfeld as lf

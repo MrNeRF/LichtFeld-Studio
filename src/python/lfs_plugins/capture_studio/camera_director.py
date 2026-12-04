@@ -10,7 +10,7 @@ import os
 import tempfile
 import time
 from datetime import datetime
-from pathlib import Path
+from _lfs_path_io import Path
 
 import lichtfeld as lf
 
