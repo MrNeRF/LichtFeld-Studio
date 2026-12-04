@@ -787,8 +787,10 @@ namespace lfs::slam {
             if (mask_ptr && p.calibration.width > 0 && p.calibration.height > 0) {
                 const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(p.calibration.width) - 0.5));
                 const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(p.calibration.height) - 0.5));
-                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7))
+                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7)) {
+                    ++state.masked_keypoints_rejected;
                     continue;
+                }
             }
             const auto b = p.camera.unprojectSensor(0, px);
             if (!b)

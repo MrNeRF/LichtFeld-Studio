@@ -1,6 +1,7 @@
 """Native calibrated camera tracking"""
 
 import lichtfeld
+import lichtfeld.capture
 
 
 MOGE_PRODUCTION_TOKENS: int = 1800
@@ -18,7 +19,7 @@ def resolve_capture_path(path: str) -> str:
 class Session:
     def __init__(self) -> None: ...
 
-    def start(self, video: str, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 1800, surface_consolidation: str = 'on', rig_face_size: int = 512) -> None: ...
+    def start(self, video: str, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 1800, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None) -> None: ...
 
     def gravity_alignment(self) -> dict: ...
 

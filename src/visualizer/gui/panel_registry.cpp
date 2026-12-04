@@ -2107,6 +2107,8 @@ apply_registered_chrome:
             lfs::python::request_redraw();
         }
         if (panel_to_notify) {
+            if (!enabled)
+                panel_to_notify->suspendInput();
             try {
                 panel_to_notify->on_visibility_changed(enabled);
             } catch (const std::exception& e) {

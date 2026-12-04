@@ -3,6 +3,7 @@
 #pragma once
 
 #include "lidar/lio_types.hpp"
+#include "slam/capture_mask.hpp"
 
 #include <Eigen/Core>
 
@@ -37,6 +38,8 @@ namespace lfs::slam::lidar {
         std::array<double, 2> extrinsic_rot_deg{};
         std::array<Eigen::Matrix3d, 2> refined_R_cam_imu{Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
         std::array<Eigen::Vector3d, 2> refined_t_cam_imu{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+        size_t masked_keypoints_rejected = 0;
+        size_t masked_keypoints_in_mask = 0;
     };
 
     // Pure CPU LiDAR-anchored Schur-complement fisheye bundle adjuster for a stereo camera rig.
@@ -60,6 +63,7 @@ namespace lfs::slam::lidar {
         const std::array<int, 2>& mask_w,
         const std::array<int, 2>& mask_h,
         const LioParams& params,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const CaptureMaskSpec* capture_masks = nullptr);
 
 } // namespace lfs::slam::lidar

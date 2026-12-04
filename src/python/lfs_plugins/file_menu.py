@@ -335,16 +335,22 @@ class ImportDatasetOperator(Operator):
 
 class ImportSlamCaptureOperator(Operator):
     label = "menu.file.video_or_mcap"
-    description = "Import a video (.mp4, .insv, .osv) or .mcap capture into Camera Tracking"
+    description = "Import a video (.mp4, .insv, .osv) or .mcap capture into Capture Studio"
 
     def execute(self, context) -> set:
         picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
         path = picker()
         if path:
-            from .slam_panel import open_video
+            from .capture_studio import open_capture, use_legacy_windows
 
-            if not _run_import(path, lambda: open_video(path)):
-                return {"CANCELLED"}
+            if use_legacy_windows():
+                from .slam_panel import open_video
+
+                if not _run_import(path, lambda: open_video(path)):
+                    return {"CANCELLED"}
+            else:
+                if not _run_import(path, lambda: open_capture(path)):
+                    return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -454,22 +460,32 @@ class Mesh2SplatOperator(Operator):
 
 class ExtractVideoFramesOperator(Operator):
     label = "menu.file.extract_video_frames"
-    description = "Extract frames from a video file"
+    description = "Extract frames from a video or capture in Capture Studio"
 
     def execute(self, context) -> set:
-        lf.ui.set_panel_enabled("native.video_extractor", True)
+        from .capture_studio import open_for_extraction, use_legacy_windows
+
+        if use_legacy_windows():
+            lf.ui.set_panel_enabled("native.video_extractor", True)
+        else:
+            open_for_extraction()
         return {"FINISHED"}
 
 
 class CameraTrackingOperator(Operator):
     label = "menu.file.camera_tracking"
-    description = "Track a calibrated video with a live camera and map preview"
+    description = "Track a calibrated capture with a live camera and map preview"
 
     def execute(self, context) -> set:
-        lf.ui.set_panel_enabled("lfs.slam", True)
-        activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
-        if callable(activate):
-            activate("lfs.slam")
+        from .capture_studio import open_capture, use_legacy_windows
+
+        if use_legacy_windows():
+            lf.ui.set_panel_enabled("lfs.slam", True)
+            activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
+            if callable(activate):
+                activate("lfs.slam")
+        else:
+            open_capture()
         return {"FINISHED"}
 
 

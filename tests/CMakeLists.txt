@@ -2498,6 +2498,27 @@ if(TARGET lfs_slam)
     add_test(NAME slam_lidar_tests COMMAND $<TARGET_FILE:slam_lidar_tests> --gtest_color=no)
     set_tests_properties(slam_lidar_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
 
+    add_executable(capture_studio_tests
+        test_capture_range.cpp
+        test_mcap_random_access.cpp
+        test_capture_mask_slam.cpp
+    )
+    target_include_directories(capture_studio_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(capture_studio_tests PRIVATE lfs_slam lfs_core GTest::gtest_main nlohmann_json::nlohmann_json ${_test_zstd_target})
+    target_compile_features(capture_studio_tests PRIVATE cxx_std_23)
+    add_test(NAME capture_studio_tests COMMAND $<TARGET_FILE:capture_studio_tests> --gtest_color=no)
+    set_tests_properties(capture_studio_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;capture;fast;cpu" TIMEOUT 120)
+
+    if(TARGET lfs_visualizer)
+        add_executable(bottom_dock_focus_tests test_bottom_dock_focus.cpp)
+        target_include_directories(bottom_dock_focus_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/visualizer)
+        target_compile_definitions(bottom_dock_focus_tests PRIVATE PROJECT_ROOT_PATH="${PROJECT_SOURCE_DIR}")
+        target_link_libraries(bottom_dock_focus_tests PRIVATE lfs_visualizer lfs_core GTest::gtest_main)
+        target_compile_features(bottom_dock_focus_tests PRIVATE cxx_std_23)
+        add_test(NAME bottom_dock_focus_tests COMMAND $<TARGET_FILE:bottom_dock_focus_tests> --gtest_color=no)
+        set_tests_properties(bottom_dock_focus_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "gui;capture;fast;cpu" TIMEOUT 120)
+    endif()
+
     if(TARGET lfs_visualizer)
         add_executable(slam_scene_publisher_tests test_slam_scene_publisher.cpp)
         target_include_directories(slam_scene_publisher_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)

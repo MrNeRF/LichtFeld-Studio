@@ -7,6 +7,8 @@ find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
 add_library(lfs_slam STATIC
     calibration.cpp
+    capture_mask.cpp
+    capture_source.cpp
     image_sequence.cpp
     recording_metadata.cpp
     recording_calibration.cpp

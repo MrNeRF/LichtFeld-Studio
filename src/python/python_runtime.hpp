@@ -333,6 +333,8 @@ namespace lfs::python {
         // Lifecycle
         void (*cleanup)() = nullptr;
         void (*begin_ui_frame)() = nullptr;
+        void (*tick_ui_callbacks)() = nullptr;
+        bool (*dispatch_key_event)(int logical_key, int physical_key, int mods, bool repeat) = nullptr;
         void (*prepare_ui)() = nullptr;
         void (*shutdown_ui_resources)() = nullptr;
     };

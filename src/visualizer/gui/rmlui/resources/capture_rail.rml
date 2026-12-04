@@ -1,0 +1,238 @@
+<rml>
+<head>
+  <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/rcss" href="capture_rail.rcss"/>
+</head>
+<body template="docked-panel" data-model="capture_rail">
+  <div class="cs-rail">
+
+    <div class="cs-rail-head">
+      <span class="cs-rail-title">@tr:capture.studio_title</span>
+      <span class="cs-spacer"></span>
+      <span class="cs-rail-flow">{{flow_text}}</span>
+    </div>
+
+    <!-- 1 · Source -->
+    <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1">
+      <div class="cs-card-head" data-event-click="stage1">
+        <span class="cs-num">1</span>
+        <span class="cs-card-title">@tr:capture.stage_source</span>
+        <span class="cs-card-sum" data-if="!open1">{{sum1}}</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-dot" data-class-dot-done="done1" data-class-dot-busy="busy1" data-class-dot-error="error1"></span>
+      </div>
+      <div class="cs-card-body" data-if="open1">
+        <div data-if="!has_capture">
+          <div class="cs-drop">
+            <span class="cs-drop-title">@tr:capture.drop_title</span>
+            <span class="cs-drop-hint">@tr:capture.drop_hint</span>
+            <div class="cs-btn-row cs-drop-actions">
+              <button class="btn btn--primary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
+              <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_file</button>
+            </div>
+          </div>
+          <span class="cs-section-label" data-if="has_recent">@tr:capture.recent_captures</span>
+          <div id="cs-shelf" class="cs-shelf"></div>
+          <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
+        </div>
+        <div data-if="has_capture">
+          <div class="cs-device">
+            <div id="cs-device-thumb" class="cs-device-thumb"></div>
+            <div class="cs-device-text">
+              <span class="cs-device-name">{{dev_name}}</span>
+              <span class="cs-device-product">{{dev_product}}</span>
+              <span class="cs-device-serial">{{dev_serial}}</span>
+            </div>
+          </div>
+          <div class="cs-pills">
+            <span class="cs-pill" data-if="has_lidar" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_lidar</span>{{pill_lidar}}</span>
+            <span class="cs-pill" data-if="has_imu" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">IMU</span>{{pill_imu}}</span>
+            <span class="cs-pill" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_cameras</span>{{pill_cam}}</span>
+            <span class="cs-pill" data-if="has_calib" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_calibration</span>{{pill_calib}}</span>
+            <span class="cs-pill pill-neutral" data-if="has_lidar"><span class="cs-pill-k">@tr:capture.pill_imu_mount</span>{{pill_mount}}</span>
+            <span class="cs-pill pill-dim" data-if="has_lidar"><span class="cs-pill-k">RTK</span>{{pill_rtk}}</span>
+          </div>
+          <div class="cs-kv-row">
+            <div class="cs-kv"><span class="cs-k">@tr:capture.fact_duration</span><span class="cs-v">{{fact_dur}}</span></div>
+            <div class="cs-kv" data-if="has_odo"><span class="cs-k">@tr:capture.fact_path</span><span class="cs-v">{{fact_path}}</span></div>
+            <div class="cs-kv"><span class="cs-k">@tr:capture.fact_disk</span><span class="cs-v">{{fact_size}}</span></div>
+          </div>
+          <span class="cs-facts">{{facts}}</span>
+          <span class="cs-note">{{source_note}}</span>
+          <div class="cs-btn-row">
+            <button class="btn btn--secondary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
+            <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_file</button>
+          </div>
+          <button class="btn btn--primary cs-primary" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2 · Range -->
+    <div class="cs-card" data-class-is-open="open2" data-class-is-done="done2" data-class-is-locked="locked2">
+      <div class="cs-card-head" data-event-click="stage2">
+        <span class="cs-num">2</span>
+        <span class="cs-card-title">@tr:capture.stage_range</span>
+        <span class="cs-card-sum" data-if="!open2">{{sum2}}</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
+      </div>
+      <div class="cs-card-body" data-if="open2">
+        <div class="cs-kv-row">
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{kept_text}}</span></div>
+        </div>
+        <div class="cs-btn-row">
+          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_in_here">@tr:capture.btn_in_key</button>
+          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_out_here">@tr:capture.btn_out_key</button>
+          <button class="btn btn--secondary cs-tool-btn" data-event-click="exclude_here">@tr:capture.btn_exclude_key</button>
+          <button class="btn btn--secondary cs-tool-btn" data-event-click="reset_range">@tr:capture.btn_reset</button>
+        </div>
+        <div class="cs-suggest" data-if="suggestion_accepted">
+          <span class="cs-suggest-icon">&#x25CB;</span>
+          <span class="cs-suggest-text">{{suggestion_text}}</span>
+          <span class="cs-spacer"></span>
+          <button class="btn btn--secondary cs-chip-btn" data-event-click="restore_span">@tr:capture.btn_restore</button>
+        </div>
+        <div class="cs-suggest" data-if="suggestion_pending">
+          <span class="cs-suggest-icon">&#x25CF;</span>
+          <span class="cs-suggest-text">{{suggestion_hint}}</span>
+          <span class="cs-spacer"></span>
+          <button class="btn btn--primary cs-chip-btn" data-event-click="accept_suggestion">@tr:capture.suggestion_accept</button>
+        </div>
+        <span class="cs-section-label">@tr:capture.range_density</span>
+        <div class="cs-seg">
+          <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="dens_all">@tr:capture.density_all</span>
+          <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="dens_every2">@tr:capture.density_every2</span>
+          <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="dens_distance">@tr:capture.density_half_m</span>
+        </div>
+        <span class="cs-truth">{{range_truth}}</span>
+        <span class="cs-note" data-if="export_frames_status">{{export_frames_status}}</span>
+        <div class="cs-btn-row">
+          <button class="btn btn--secondary cs-half" data-event-click="export_frames" data-attrif-disabled="export_frames_busy">@tr:capture.export_frames</button>
+          <button class="btn btn--primary cs-half" data-event-click="continue2">@tr:capture.next_mask</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3 · Mask -->
+    <div class="cs-card" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
+      <div class="cs-card-head" data-event-click="stage3">
+        <span class="cs-num">3</span>
+        <span class="cs-card-title">@tr:capture.stage_mask</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-dot" data-class-dot-done="done3" data-class-dot-busy="mask_busy" data-class-dot-ready="ready3"></span>
+      </div>
+      <span class="cs-card-subline" data-if="!open3 && has_capture" data-event-click="stage3">{{sum3}}</span>
+      <div class="cs-card-body" data-if="open3">
+        <div class="cs-chips">
+          <span class="cs-chip" data-class-is-on="circle_on" data-event-click="preset_circle">@tr:capture.mask_lens_circle</span>
+          <span class="cs-chip" data-class-is-on="rim_on" data-event-click="preset_rim">@tr:capture.mask_rim_occluder</span>
+          <span class="cs-chip" data-class-is-on="sam_on" data-event-click="preset_operator">@tr:capture.mask_sam2</span>
+        </div>
+        <div class="cs-seg cs-tools">
+          <span id="cs-tool-sam" class="cs-seg-item" data-class-is-on="tool_sam" data-event-click="tool_sam">@tr:capture.tool_sam_click</span>
+          <span id="cs-tool-box" class="cs-seg-item" data-class-is-on="tool_box" data-event-click="tool_box">@tr:capture.tool_box</span>
+          <span id="cs-tool-paint" class="cs-seg-item" data-class-is-on="tool_paint" data-event-click="tool_paint">@tr:capture.tool_brush_key</span>
+          <span id="cs-tool-erase" class="cs-seg-item" data-class-is-on="tool_erase" data-event-click="tool_erase">@tr:capture.tool_erase_key</span>
+        </div>
+        <div class="cs-mask-row" data-if="tool_brushing">
+          <span class="cs-k">@tr:capture.mask_size</span>
+          <input type="range" id="cs-brush-size" class="cs-alpha" min="4" max="48" step="1" data-value="brush_px"/>
+          <span class="cs-v cs-alpha-v">{{brush_text}}</span>
+        </div>
+        <div class="cs-mask-row" data-if="tool_brushing">
+          <div class="cs-seg cs-scope">
+            <span id="cs-scope-static" class="cs-seg-item" data-class-is-on="scope_static" data-event-click="scope_static">@tr:capture.mask_scope_static</span>
+            <span id="cs-scope-frame" class="cs-seg-item" data-class-is-on="scope_frame" data-event-click="scope_frame">@tr:capture.mask_scope_frame</span>
+          </div>
+          <button class="btn btn--secondary cs-chip-btn" data-event-click="clear_paint">@tr:capture.btn_clear</button>
+        </div>
+        <div class="cs-mask-row">
+          <span class="cs-k">@tr:capture.mask_overlay_short</span>
+          <input type="range" class="cs-alpha" min="0" max="1" step="0.01" data-value="mask_alpha"/>
+          <span class="cs-v cs-alpha-v">{{alpha_text}}</span>
+          <button class="btn btn--secondary cs-chip-btn" data-event-click="toggle_overlay">{{overlay_label}}</button>
+        </div>
+        <div class="cs-btn-row" data-if="has_sam_seed || track_running">
+          <button class="btn btn--primary cs-half" data-if="!track_running" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range">@tr:capture.mask_apply_range</button>
+          <button class="btn btn--secondary cs-half" data-if="track_running" data-event-click="cancel_mask_range">@tr:capture.mask_cancel_range</button>
+          <button class="btn btn--secondary cs-half" data-if="!track_running" data-event-click="clear_sam">@tr:capture.btn_clear_sam</button>
+        </div>
+        <progress class="cs-step-progress" max="1" data-attr-value="track_mask_progress" data-if="track_running"></progress>
+        <span class="cs-sam" data-class-sam-busy="mask_busy" data-class-sam-ready="sam_ready">{{sam_text}}</span>
+        <span class="cs-readout">{{cov0}}</span>
+        <span class="cs-readout" data-if="has_second_lens">{{cov1}}</span>
+        <span class="cs-truth">@tr:capture.mask_legend</span>
+        <button class="btn btn--primary cs-primary" data-event-click="continue3">@tr:capture.next_slam</button>
+      </div>
+    </div>
+
+    <!-- 4 · SLAM -->
+    <div class="cs-card" data-class-is-open="open4" data-class-is-done="done4" data-class-is-locked="locked4" data-class-is-running="running4">
+      <div class="cs-card-head" data-event-click="stage4">
+        <span class="cs-num">4</span>
+        <span class="cs-card-title">@tr:capture.stage_slam</span>
+        <span class="cs-card-sum" data-if="!open4">{{sum4}}</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-dot" data-class-dot-done="done4" data-class-dot-busy="running4" data-class-dot-ready="ready4"></span>
+      </div>
+      <div class="cs-card-body" data-if="open4">
+        <span class="cs-engine">{{engine_text}}</span>
+        <div class="cs-steps" data-if="slam_started">
+          <div class="cs-step" data-class-step-done="step0_done" data-class-step-on="step0_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_tracking</span><span class="cs-spacer"></span><span class="cs-step-v">{{step0_v}}</span></div>
+          <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step0_on"></progress>
+          <div class="cs-step" data-class-step-done="step1_done" data-class-step-on="step1_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_loops</span><span class="cs-spacer"></span><span class="cs-step-v">{{step1_v}}</span></div>
+          <div class="cs-step" data-class-step-done="step2_done" data-class-step-on="step2_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_refine</span><span class="cs-spacer"></span><span class="cs-step-v">{{step2_v}}</span></div>
+          <div class="cs-step" data-class-step-done="step3_done" data-class-step-on="step3_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_colorize</span><span class="cs-spacer"></span><span class="cs-step-v">{{step3_v}}</span></div>
+        </div>
+        <span class="cs-slam-msg" data-if="slam_started">{{slam_msg}}</span>
+        <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
+        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam">@tr:capture.start_slam</button>
+        <div class="cs-btn-row" data-if="slam_running">
+          <button class="btn cs-half" data-event-click="pause_slam">{{pause_label}}</button>
+          <button class="btn btn--secondary cs-half" data-event-click="stop_slam">@tr:capture.stop_slam</button>
+        </div>
+        <div class="cs-btn-row" data-if="slam_started">
+          <button class="btn btn--secondary cs-half" data-event-click="toggle_visuals">{{visuals_btn}}</button>
+          <button class="btn btn--secondary cs-half" data-event-click="show_timeline">{{timeline_btn}}</button>
+        </div>
+        <div class="cs-visuals" data-if="show_visuals && slam_started">
+          <div class="cs-chips">
+            <span class="cs-chip" data-class-is-on="vis_traj" data-event-click="vis_traj">@tr:capture.vis_trajectory</span>
+            <span class="cs-chip" data-class-is-on="vis_frustum" data-event-click="vis_frustum">@tr:capture.vis_frustums</span>
+            <span class="cs-chip" data-class-is-on="vis_loops" data-event-click="vis_loops">@tr:capture.vis_loop_rings</span>
+            <span class="cs-chip" data-class-is-on="vis_beam" data-event-click="vis_beam">@tr:capture.vis_scan_beam</span>
+            <span class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="vis_cutaway">@tr:capture.vis_cutaway</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5 · Train (clean handoff to LichtFeld Studio's regular Training tab) -->
+    <div class="cs-card" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
+      <div class="cs-card-head" data-event-click="stage5">
+        <span class="cs-num">5</span>
+        <span class="cs-card-title">@tr:capture.stage_train</span>
+        <span class="cs-card-sum" data-if="!open5">{{sum5}}</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-dot" data-class-dot-done="done5" data-class-dot-busy="busy5" data-class-dot-ready="ready5"></span>
+      </div>
+      <div class="cs-card-body" data-if="open5">
+        <span class="cs-result">{{result_line}}</span>
+        <span class="cs-result">{{result_line2}}</span>
+        <span class="cs-result-dim">{{result_masks}}</span>
+        <span class="cs-result-dim">{{result_range}}</span>
+        <progress class="cs-step-progress" max="1" data-attr-value="handoff_progress" data-if="handoff_busy"></progress>
+        <span class="cs-slam-msg">{{handoff_text}}</span>
+        <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="train" data-attrif-disabled="!can_train">{{train_label}}</button>
+        <button class="btn btn--secondary cs-primary" data-if="handed_off" data-event-click="open_training_tab">@tr:capture.open_training_tab</button>
+        <span class="cs-note">{{export_note}}</span>
+      </div>
+    </div>
+
+    <span class="cs-error" data-if="has_error">{{error_text}}</span>
+  </div>
+</body>
+</rml>

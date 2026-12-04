@@ -90,6 +90,7 @@ set(CORE_SOURCES
         argument_parser.cpp
         camera.cpp
         camera_views.cpp
+        capture_range.cpp
         collision_volume.cpp
         collision_walk.cpp
         collision_voxelization.cpp

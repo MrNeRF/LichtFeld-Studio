@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lidar_inertial_slam.hpp"
 
+#include "image_sequence.hpp"
 #include "lidar/colorized_cloud.hpp"
 #include "lidar/ieskf.hpp"
 #include "lidar/lio_types.hpp"
@@ -64,9 +65,11 @@ namespace lfs::slam {
         void updateLiveFeatureMatchPreview(
             const size_t lens_idx,
             const size_t pidx,
+            const uint64_t source_frame_index,
             const PreviewImageBuffer& prev,
             const TersusCameraCalibration& cam,
             const rig::LensCalibration& rcal,
+            const CaptureMaskSpec* capture_masks,
             std::unique_ptr<TensorSift>& live_sift,
             bool& live_sift_disabled,
             std::array<LiveLensMatchRef, 2>& refs,
@@ -111,7 +114,11 @@ namespace lfs::slam {
 
             const double sx = double(cam.width) / double(prev.width);
             const double sy = double(cam.height) / double(prev.height);
-            const double max_r = 0.445 * double(std::min(cam.width, cam.height));
+            const bool apply_circle = !capture_masks || capture_masks->enable_lens_circle;
+            const double circle_frac = capture_masks
+                                           ? std::max(0.1, capture_masks->lens_circle_radius_fraction - 0.01)
+                                           : 0.445;
+            const double max_r = circle_frac * double(std::min(cam.width, cam.height));
 
             std::vector<size_t> kept;
             kept.reserve(raw_kps.size());
@@ -122,8 +129,21 @@ namespace lfs::slam {
             for (size_t k = 0; k < raw_kps.size(); ++k) {
                 const double u = double(raw_kps[k].pt.x) * sx;
                 const double v = double(raw_kps[k].pt.y) * sy;
-                if (std::hypot(u - cam.cx, v - cam.cy) > max_r)
+                if (apply_circle && std::hypot(u - cam.cx, v - cam.cy) > max_r) {
+                    ++state.masked_keypoints_rejected;
                     continue;
+                }
+                const double u_norm = u / double(cam.width);
+                const double v_norm = v / double(cam.height);
+                if (capture_masks &&
+                    !capture_masks->isPixelValid(lens_idx, source_frame_index, u_norm, v_norm, nullptr, 0, 0, 2)) {
+                    ++state.masked_keypoints_rejected;
+                    continue;
+                }
+                if (capture_masks &&
+                    !capture_masks->isPixelValid(lens_idx, source_frame_index, u_norm, v_norm, nullptr, 0, 0, 0)) {
+                    ++state.masked_keypoints_in_mask;
+                }
                 kept.push_back(k);
                 curr_xy.emplace_back(u, v);
                 display.push_back({glm::vec2(float(u), float(v)), false});
@@ -246,12 +266,22 @@ namespace lfs::slam {
         using Clock = std::chrono::steady_clock;
         const LioParams params;
 
+        state.phase = SlamPhase::Opening;
+        state.startup_progress = 0.15;
         state.state = "Opening LiDAR rig";
         state.message = "Reading Tersus MVP-S1 calibration and MCAP index";
         publish(state);
 
         TersusMvpS1Capture cap = loadTersusMvpS1Capture(options.video);
         const McapSummary summary = readMcapSummary(cap.mcap_path);
+        state.startup_progress = 0.45;
+        publish(state);
+
+        const CaptureMaskSpec* capture_masks = options.capture_masks.get();
+        core::CaptureRange active_range = options.range;
+        if (options.start_timestamp > 0.0 && active_range.in_time <= 0.0)
+            active_range.in_time = options.start_timestamp;
+        active_range.normalize(summary.durationSeconds());
 
         auto ch_imu = summary.findChannelByTopic(cap.imu_topic);
         if (!ch_imu)
@@ -300,6 +330,9 @@ namespace lfs::slam {
                 if (owned_temp_dir)
                     owned_temp_dir->clear();
             }
+            state.preview = {};
+            state.preview_right = {};
+            state.phase = SlamPhase::Stopped;
             state.state = "Stopped";
             state.message = "LiDAR tracking stopped";
             publish(state);
@@ -328,6 +361,8 @@ namespace lfs::slam {
         state.gravity_alignment.source = GravitySource::Imu;
         state.gravity_alignment.rotation = glm::dmat3(1.0);
         state.gravity_leveling = true;
+        state.phase = SlamPhase::Initializing;
+        state.startup_progress = 0.70;
         state.state = "Initializing IMU";
         state.message = "Aligning gravity and static gyro bias from IMU";
         state.startup_seconds = std::chrono::duration<double>(Clock::now() - started).count();
@@ -364,21 +399,50 @@ namespace lfs::slam {
         std::vector<CapturedRigPair> rig_pairs;
         rig_pairs.reserve(700);
         std::array<PreviewImageBuffer, 2> latest_previews;
+        std::array<std::vector<uint8_t>, 2> latest_live_masks;
+        std::array<int, 2> latest_live_mask_w{0, 0};
+        std::array<int, 2> latest_live_mask_h{0, 0};
+        std::array<std::vector<uint8_t>, 2> precomputed_circle_lowres;
+        for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
+            const int lw = params.preview_max_dim;
+            const int lh = params.preview_max_dim;
+            if (!capture_masks || capture_masks->enable_lens_circle) {
+                const double frac = capture_masks ? capture_masks->lens_circle_radius_fraction : 0.455;
+                const auto c = buildFisheyeCircleMask(
+                    lw, lh,
+                    cap.cameras[l].cx * double(lw) / double(std::max(1, cap.cameras[l].width)),
+                    cap.cameras[l].cy * double(lh) / double(std::max(1, cap.cameras[l].height)),
+                    frac);
+                precomputed_circle_lowres[l].assign(c.ptr<uint8_t>(), c.ptr<uint8_t>() + size_t(lw) * size_t(lh));
+            } else {
+                precomputed_circle_lowres[l].assign(size_t(lw) * size_t(lh), 255);
+            }
+        }
 
         struct PendingCam {
             size_t lens = 0;
+            uint64_t source_frame_index = 0;
+            uint64_t log_time_ns = 0;
             Ros1CompressedImage msg;
         };
         std::deque<PendingCam> pending_cams;
         size_t pending_cam_bytes = 0;
+        std::array<uint64_t, 2> source_frame_counters{0, 0};
+        size_t seen_valid_pairs = 0;
+        bool has_last_kept_pair = false;
+        Eigen::Vector3d last_kept_p = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d last_kept_R = Eigen::Matrix3d::Identity();
+        double last_kept_time_s = -1e9;
+        size_t skipped_range_pairs = 0;
 
         std::array<LiveLensMatchRef, 2> live_match_ref;
         std::unique_ptr<TensorSift> live_sift_extractor;
         bool live_sift_disabled = false;
 
-        auto stageAndDecodePreview = [&](const size_t pair_idx, const size_t lens_idx,
+        auto stageAndDecodePreview = [&](const size_t pair_idx, const uint64_t source_pair_idx,
+                                         const size_t lens_idx, const uint64_t source_frame_idx,
                                          const Ros1CompressedImage& msg) -> size_t {
-            const auto jpg_path = ensureStageDir() / std::format("rig_{:012}_lens{}.jpg", pair_idx, lens_idx + 1);
+            const auto jpg_path = ensureStageDir() / std::format("rig_{:012}_lens{}.jpg", source_pair_idx, lens_idx + 1);
             {
                 std::ofstream out(lfs::core::native_fs::native_path(jpg_path), std::ios::binary);
                 if (!out)
@@ -391,6 +455,7 @@ namespace lfs::slam {
 
             CapturedCameraFrame cf;
             cf.pair_index = pair_idx;
+            cf.source_frame_index = source_frame_idx;
             cf.lens_index = lens_idx;
             cf.timestamp_ns = msg.timestamp_ns;
             cf.staged_jpg_path = jpg_path;
@@ -449,8 +514,13 @@ namespace lfs::slam {
                 const size_t pidx = rig_pairs.size();
                 CapturedRigPair rp;
                 rp.pair_index = pidx;
+                rp.source_pair_index = first.source_frame_index;
+                if (partner && partner->lens == 0)
+                    rp.source_pair_index = partner->source_frame_index;
+                uint64_t pair_log_ns = first.log_time_ns;
                 if (partner) {
                     rp.timestamp_ns = (first.msg.timestamp_ns / 2) + (partner->msg.timestamp_ns / 2);
+                    pair_log_ns = (first.log_time_ns / 2) + (partner->log_time_ns / 2);
                     state.pair_skew_ns = int64_t(first.msg.timestamp_ns) - int64_t(partner->msg.timestamp_ns);
                 } else {
                     rp.timestamp_ns = first.msg.timestamp_ns;
@@ -462,9 +532,40 @@ namespace lfs::slam {
                 rp.R_WI = rp.R_WI_lidar;
                 rp.p_WI = rp.p_WI_lidar;
 
+                // Enforce shared CaptureRange on camera pairs while LiDAR+IMU track continuously.
+                const double pair_rel_t =
+                    double(pair_log_ns > first_ts_ns ? (pair_log_ns - first_ts_ns) : 0ULL) * 1e-9;
+                if (!active_range.isTimeKept(pair_rel_t, 0.05)) {
+                    ++skipped_range_pairs;
+                    continue;
+                }
+                const size_t cur_valid_idx = seen_valid_pairs++;
+                bool keep_by_density = true;
+                if (active_range.density == core::CaptureDensityMode::EveryNth) {
+                    keep_by_density = (cur_valid_idx % static_cast<size_t>(std::max(1, active_range.every_n))) == 0;
+                } else if (active_range.density == core::CaptureDensityMode::ByDistance && has_last_kept_pair) {
+                    const double dist = (rp.p_WI_lidar - last_kept_p).norm();
+                    const double rot_deg = engine::logSO3(last_kept_R.transpose() * rp.R_WI_lidar).norm() *
+                                           (180.0 / 3.14159265358979323846);
+                    keep_by_density = (dist >= active_range.min_distance_m) || (rot_deg >= active_range.min_angle_deg);
+                } else if (active_range.density == core::CaptureDensityMode::Fps && has_last_kept_pair) {
+                    const double min_dt = 1.0 / std::max(1e-3, active_range.target_fps);
+                    keep_by_density = (pair_rel_t - last_kept_time_s) >= (min_dt - 0.02);
+                }
+                if (!keep_by_density) {
+                    ++skipped_range_pairs;
+                    continue;
+                }
+                has_last_kept_pair = true;
+                last_kept_p = rp.p_WI_lidar;
+                last_kept_R = rp.R_WI_lidar;
+                last_kept_time_s = pair_rel_t;
+
                 std::array<bool, 2> updated_lens = {false, false};
+                std::array<uint64_t, 2> updated_src_idx = {0, 0};
                 auto attach = [&](const PendingCam& pc_item) {
-                    const size_t cf_idx = stageAndDecodePreview(pidx, pc_item.lens, pc_item.msg);
+                    const size_t cf_idx = stageAndDecodePreview(
+                        pidx, rp.source_pair_index, pc_item.lens, pc_item.source_frame_index, pc_item.msg);
                     rp.cam_frame_idx[pc_item.lens] = cf_idx;
                     auto& cf = cam_frames[cf_idx];
                     Eigen::Matrix3d R_wi = rp.R_WI_lidar;
@@ -475,7 +576,24 @@ namespace lfs::slam {
                     cf.preview.R_WC = R_wi * cam.R_cam_imu.transpose();
                     cf.preview.C_W = p_wi - cf.preview.R_WC * cam.t_cam_imu;
                     latest_previews[pc_item.lens] = cf.preview;
+                    if (cf.preview.width > 0 && cf.preview.height > 0) {
+                        const int lw = cf.preview.width;
+                        const int lh = cf.preview.height;
+                        const auto& base_circle =
+                            (lw == params.preview_max_dim && lh == params.preview_max_dim)
+                                ? precomputed_circle_lowres[pc_item.lens]
+                                : std::vector<uint8_t>{};
+                        if (capture_masks) {
+                            latest_live_masks[pc_item.lens] = capture_masks->composeLowresValidMask(
+                                pc_item.lens, cf.source_frame_index, lw, lh, base_circle);
+                        } else {
+                            latest_live_masks[pc_item.lens] = base_circle;
+                        }
+                        latest_live_mask_w[pc_item.lens] = lw;
+                        latest_live_mask_h[pc_item.lens] = lh;
+                    }
                     updated_lens[pc_item.lens] = true;
+                    updated_src_idx[pc_item.lens] = cf.source_frame_index;
                 };
                 attach(first);
                 if (partner)
@@ -483,11 +601,12 @@ namespace lfs::slam {
 
                 rig_pairs.push_back(std::move(rp));
 
-                // Update live side-by-side feature-matching preview only for arrived lens(es).
+                // Update live side-by-side feature-matching preview using unified Stage 3 masks from frame 0.
                 for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                     if (updated_lens[l] && !latest_previews[l].rgb.empty()) {
-                        updateLiveFeatureMatchPreview(l, pidx, latest_previews[l], cap.cameras[l], rig_cals[l],
-                                                      live_sift_extractor, live_sift_disabled, live_match_ref, state);
+                        updateLiveFeatureMatchPreview(
+                            l, pidx, updated_src_idx[l], latest_previews[l], cap.cameras[l], rig_cals[l],
+                            capture_masks, live_sift_extractor, live_sift_disabled, live_match_ref, state);
                     }
                 }
             }
@@ -650,7 +769,9 @@ namespace lfs::slam {
                 for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                     Eigen::Vector3f rgb;
                     float w = 0.0f;
-                    if (sampleColorFromImage(latest_previews[l], cap.cameras[l], pw, nullptr, 0, 0, rgb, w)) {
+                    const uint8_t* lm = latest_live_masks[l].empty() ? nullptr : latest_live_masks[l].data();
+                    if (sampleColorFromImage(latest_previews[l], cap.cameras[l], pw,
+                                             lm, latest_live_mask_w[l], latest_live_mask_h[l], rgb, w)) {
                         v.col_sum += w * rgb;
                         v.col_weight += w;
                     }
@@ -727,6 +848,8 @@ namespace lfs::slam {
             const double scan_ms = std::chrono::duration<double, std::milli>(Clock::now() - scan_wall_start).count();
             const double rel_t = double(scan_end_ns > first_ts_ns ? (scan_end_ns - first_ts_ns) : 0ULL) * 1e-9;
 
+            state.phase = SlamPhase::Tracking;
+            state.startup_progress = 1.0;
             state.state = "Tracking";
             state.message = "LiDAR-Inertial SLAM active";
             state.frames = scans_processed;
@@ -736,6 +859,7 @@ namespace lfs::slam {
             state.map_points = surfel_map.voxelCount();
             state.timestamp = rel_t;
             state.processing_ms = scan_ms;
+            state.lidar_rmse_m = upd.rmse_m;
             state.rmse = upd.rmse_m;
             state.depth_views = scans_processed;
             state.depth_updates = scans_processed;
@@ -796,6 +920,7 @@ namespace lfs::slam {
                     }
                 } else if ((ch_left && msg.channel_id == *ch_left) || (ch_right && msg.channel_id == *ch_right)) {
                     const size_t lens = (ch_left && msg.channel_id == *ch_left) ? 0 : 1;
+                    const uint64_t src_frame_idx = source_frame_counters[lens]++;
                     Ros1CompressedImage img;
                     if (decodeRos1CompressedImage(msg.data, lens == 0 ? left_foxglove : right_foxglove, img)) {
                         if (pending_cams.size() >= params.max_pending_cam_frames ||
@@ -804,8 +929,13 @@ namespace lfs::slam {
                                 "Pending camera buffer exceeded budget; LiDAR timestamps are not advancing");
                         }
                         pending_cam_bytes += img.data.size();
-                        pending_cams.push_back({lens, std::move(img)});
+                        pending_cams.push_back({lens, src_frame_idx, msg.log_time_ns, std::move(img)});
                     }
+                }
+                if (active_range.out_time > 0.0 && imu_initialized && msg.log_time_ns > first_ts_ns) {
+                    const double rel_msg_t = double(msg.log_time_ns - first_ts_ns) * 1e-9;
+                    if (rel_msg_t > active_range.out_time + 2.5)
+                        return false;
                 }
                 return !stop.stop_requested();
             },
@@ -824,6 +954,9 @@ namespace lfs::slam {
             flushPendingCameras(continuous_poses.back().t_ns + params.pose_interp_tolerance_ns, true);
 
         if (lidar_kfs.empty()) {
+            state.preview = {};
+            state.preview_right = {};
+            state.phase = SlamPhase::Error;
             state.state = "Error";
             state.error = "No LiDAR keyframes tracked from capture";
             state.message = state.error;
@@ -831,11 +964,20 @@ namespace lfs::slam {
             return;
         }
 
-        LOG_INFO("LiDAR stream summary: {} scans, {} KFs, {} extrapolated IMU steps, {} out-of-order scans dropped",
-                 scans_processed, lidar_kfs.size(), total_extrapolated_imu, sync_buf.droppedOutOfOrderScans());
+        // Stop re-emitting the last live match pair once tracking has finished.
+        state.preview = {};
+        state.preview_right = {};
+        state.processing_ms = 0.0;
+
+        LOG_INFO("LiDAR stream summary: {} scans, {} KFs, {} kept pairs ({} skipped by range), "
+                 "{} masked keypoints rejected ({} in-mask audit), {} extrapolated IMU steps, {} out-of-order scans dropped",
+                 scans_processed, lidar_kfs.size(), rig_pairs.size(), skipped_range_pairs,
+                 state.masked_keypoints_rejected, state.masked_keypoints_in_mask,
+                 total_extrapolated_imu, sync_buf.droppedOutOfOrderScans());
 
         // Stage 3: Global multi-submap loop closure sweep + 6-DOF pose graph optimization.
         if (lidar_kfs.size() >= 25 && !stop.stop_requested()) {
+            state.phase = SlamPhase::LoopClosure;
             state.state = "Loop detection";
             state.message = "Verifying revisiting submap loop closures";
             publish(state);
@@ -873,6 +1015,7 @@ namespace lfs::slam {
         }
 
         if (!loop_pairs_found.empty()) {
+            state.phase = SlamPhase::LoopClosure;
             state.state = "Loop optimization";
             state.message = std::format("Optimizing 6-DOF pose graph ({} loop closures)", loop_pairs_found.size());
             publish(state);
@@ -912,28 +1055,59 @@ namespace lfs::slam {
         // Release live-preview SIFT singleton before high-res BA extractor.
         live_sift_extractor.reset();
 
-        // Stage 4: Build per-lens fisheye and static occluder masks.
+        // Stage 4: Build per-lens fisheye, rim occluder, and unified per-frame masks.
         std::array<core::Tensor, 2> native_masks;
         std::array<std::vector<uint8_t>, 2> lowres_masks;
         std::array<int, 2> mask_w{0, 0}, mask_h{0, 0};
         if (!cam_frames.empty() && !stop.stop_requested()) {
+            state.phase = SlamPhase::Refining;
             state.state = "Refining poses";
-            state.message = "Computing fisheye masks and Visual-LiDAR bundle adjustment";
+            state.message = "Computing unified masks and Visual-LiDAR bundle adjustment";
             publish(state);
 
+            const bool use_circle = !capture_masks || capture_masks->enable_lens_circle;
+            const bool use_rim = !capture_masks || capture_masks->enable_rim_occluder;
             for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                 std::vector<const PreviewImageBuffer*> samples;
-                for (const auto& cf : cam_frames) {
-                    if (cf.lens_index == l && !cf.preview.rgb.empty())
-                        samples.push_back(&cf.preview);
+                if (use_rim) {
+                    for (const auto& cf : cam_frames) {
+                        if (cf.lens_index == l && !cf.preview.rgb.empty())
+                            samples.push_back(&cf.preview);
+                    }
                 }
-                native_masks[l] = buildNativeFisheyeMask(cap.cameras[l], samples, lowres_masks[l], mask_w[l], mask_h[l]);
+                if (use_circle) {
+                    native_masks[l] = buildNativeFisheyeMask(cap.cameras[l], samples, lowres_masks[l], mask_w[l], mask_h[l]);
+                } else {
+                    mask_w[l] = params.preview_max_dim;
+                    mask_h[l] = params.preview_max_dim;
+                    lowres_masks[l].assign(size_t(mask_w[l]) * size_t(mask_h[l]), 255);
+                    native_masks[l] = core::Tensor::full(
+                        {size_t(cap.cameras[l].height), size_t(cap.cameras[l].width)},
+                        uint8_t(255), core::Device::CPU, core::DataType::UInt8);
+                }
+            }
+
+            // Compose per-frame unified low-res masks (fisheye + rim + static paint + per-frame paint/SAM2)
+            // for Visual-LiDAR BA feature filtering and final LiDAR point cloud colorization.
+            for (auto& cf : cam_frames) {
+                const size_t l = cf.lens_index;
+                if (l >= 2)
+                    continue;
+                cf.unified_mask_w = mask_w[l];
+                cf.unified_mask_h = mask_h[l];
+                cf.unified_lowres_mask = capture_masks
+                                             ? capture_masks->composeLowresValidMask(
+                                                   l, cf.source_frame_index, mask_w[l], mask_h[l], lowres_masks[l])
+                                             : lowres_masks[l];
             }
 
             // Stage 5: Non-fatal LiDAR-anchored visual refinement (retains LiDAR poses on failure).
             try {
                 const auto ba_stats = runVisualLidarRefinement(
-                    rig_pairs, cam_frames, cap, continuous_poses, lowres_masks, mask_w, mask_h, params, stop);
+                    rig_pairs, cam_frames, cap, continuous_poses, lowres_masks, mask_w, mask_h,
+                    params, stop, capture_masks);
+                state.masked_keypoints_rejected += ba_stats.masked_keypoints_rejected;
+                state.masked_keypoints_in_mask += ba_stats.masked_keypoints_in_mask;
                 if (!stop.stop_requested() && ba_stats.num_tracks > 0) {
                     for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                         cap.cameras[l].R_cam_imu = ba_stats.refined_R_cam_imu[l];
@@ -947,6 +1121,7 @@ namespace lfs::slam {
                     state.final_ba_attempted = true;
                     state.final_ba_applied = true;
                     state.image_rmse = ba_stats.reproj_after_rmse_px;
+                    state.reprojection_median_px = ba_stats.reproj_after_median_px;
                     state.rmse = ba_stats.reproj_after_median_px;
                     state.final_ba_status = std::format(
                         "Visual-LiDAR BA: {:.2f}->{:.2f} px med ({:.2f} px RMSE), dt={:.1f} ms, {} tracks",
@@ -966,7 +1141,8 @@ namespace lfs::slam {
             return;
         }
 
-        // Stage 6: Rebuild final colorized metric LiDAR cloud using refined poses.
+        // Stage 6: Rebuild final colorized metric LiDAR cloud using refined poses and unified masks.
+        state.phase = SlamPhase::Colorizing;
         state.state = "Colorizing LiDAR";
         state.message = "Building final colorized metric LiDAR point cloud";
         publish(state);
@@ -1023,9 +1199,14 @@ namespace lfs::slam {
                         const auto& cf = cam_frames[*rig_pairs[pi].cam_frame_idx[l]];
                         Eigen::Vector3f rgb;
                         float w = 0.0f;
-                        if (sampleColorFromImage(cf.preview, cap.cameras[l], pw,
-                                                 lowres_masks[l].empty() ? nullptr : lowres_masks[l].data(),
-                                                 mask_w[l], mask_h[l], rgb, w)) {
+                        const bool use_frame_mask = !cf.unified_lowres_mask.empty() &&
+                                                    cf.unified_mask_w > 0 && cf.unified_mask_h > 0;
+                        const uint8_t* mptr = use_frame_mask
+                                                  ? cf.unified_lowres_mask.data()
+                                                  : (lowres_masks[l].empty() ? nullptr : lowres_masks[l].data());
+                        const int mw = use_frame_mask ? cf.unified_mask_w : mask_w[l];
+                        const int mh = use_frame_mask ? cf.unified_mask_h : mask_h[l];
+                        if (sampleColorFromImage(cf.preview, cap.cameras[l], pw, mptr, mw, mh, rgb, w)) {
                             v.col_sum += w * rgb;
                             v.col_weight += w;
                         }
@@ -1034,7 +1215,24 @@ namespace lfs::slam {
             }
         }
 
-        // Publish final trajectory, calibrated OPENCV_FISHEYE cameras with masks, and final dense cloud.
+        // Precompute per-lens static-only composed native masks (fisheye + rim + static paint)
+        // so frames without per-frame masks share one immutable tensor pointer for fast COLMAP export.
+        std::array<core::Tensor, 2> static_native_masks = native_masks;
+        if (capture_masks) {
+            for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
+                if (capture_masks->static_lens_valid_mask[l].is_valid()) {
+                    CaptureMaskSpec static_only;
+                    static_only.enable_lens_circle = capture_masks->enable_lens_circle;
+                    static_only.lens_circle_radius_fraction = capture_masks->lens_circle_radius_fraction;
+                    static_only.enable_rim_occluder = capture_masks->enable_rim_occluder;
+                    static_only.static_lens_valid_mask[l] = capture_masks->static_lens_valid_mask[l];
+                    static_native_masks[l] = static_only.composeNativeValidMask(
+                        l, 0, cap.cameras[l].width, cap.cameras[l].height, native_masks[l]);
+                }
+            }
+        }
+
+        // Publish final trajectory, calibrated OPENCV_FISHEYE cameras with unified masks, and final dense cloud.
         ++state.map_version;
         state.trajectory.clear();
         state.cameras.clear();
@@ -1064,7 +1262,7 @@ namespace lfs::slam {
 
                     CameraSample s;
                     s.id = static_cast<uint32_t>(state.cameras.size());
-                    s.pair_index = rp.pair_index;
+                    s.pair_index = rp.source_pair_index;
                     s.lens_index = static_cast<unsigned>(l);
                     s.timestamp = double(cf.timestamp_ns > first_ts_ns ? (cf.timestamp_ns - first_ts_ns) : 0ULL) * 1e-9;
                     s.rotation = toGlmMat3(R_DW * R_wc);
@@ -1082,7 +1280,24 @@ namespace lfs::slam {
                     s.colmap_width = cam.width;
                     s.colmap_height = cam.height;
                     s.colmap_params = {cam.fx, cam.fy, cam.cx, cam.cy, cam.k[0], cam.k[1], cam.k[2], cam.k[3]};
-                    s.native_valid_mask = native_masks[l];
+                    if (capture_masks && capture_masks->hasFrameMask(l, cf.source_frame_index)) {
+                        // Compose crisp unified native mask (fisheye + rim + static paint + per-frame paint/SAM2)
+                        // with the same 4 px JPEG-ringing safety erosion as colmap_export, and write directly
+                        // to stage_dir so RAM stays bounded across 700+ unique per-frame masks.
+                        auto composed = capture_masks->composeNativeValidMask(
+                            l, cf.source_frame_index, cam.width, cam.height, static_native_masks[l]);
+                        if (composed.is_valid()) {
+                            composed = erodeBinaryMaskU8(composed, 4);
+                            const auto mask_stage_path =
+                                ensureStageDir() / std::format("rig_{:012}_lens{}_mask.png", rp.source_pair_index, l + 1);
+                            if (core::save_png(mask_stage_path, composed.ptr<uint8_t>(), cam.width, cam.height, 1, 8, 1))
+                                s.source_mask_path = mask_stage_path;
+                            else
+                                s.native_valid_mask = std::move(composed);
+                        }
+                    } else {
+                        s.native_valid_mask = static_native_masks[l];
+                    }
                     state.cameras.push_back(std::move(s));
                 }
             }
@@ -1101,6 +1316,9 @@ namespace lfs::slam {
 
         exportVoxelCloudToSnapshot(final_dense, R_DW, state);
         state.keyframes = !rig_pairs.empty() ? rig_pairs.size() : lidar_kfs.size();
+        state.phase = SlamPhase::Finished;
+        state.preview = {};
+        state.preview_right = {};
         state.state = "Finished";
         state.message = state.final_ba_status.empty()
                             ? std::format("LiDAR-Inertial SLAM complete ({} points, {} loops)",

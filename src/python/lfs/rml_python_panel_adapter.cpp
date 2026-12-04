@@ -772,8 +772,11 @@ namespace lfs::vis::gui {
 
     void RmlPythonPanelAdapter::on_visibility_changed(const bool visible) {
         enabled_visible_ = visible;
-        if (visible)
+        if (visible) {
             content_dirty_ = true;
+        } else {
+            suspendInput();
+        }
         if (!isMounted() || !lfs::python::can_acquire_gil())
             return;
         const lfs::python::GilAcquire gil;

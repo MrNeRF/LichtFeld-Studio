@@ -841,6 +841,55 @@ namespace lfs::python {
         std::unordered_map<std::string, std::vector<HookEntry>> hooks_;
     };
 
+    class LFS_LOCAL_SYMBOL PyTickCallbackRegistry {
+    public:
+        static PyTickCallbackRegistry& instance();
+
+        void add(nb::object callback);
+        void remove(nb::object callback);
+        void clear_all();
+        void invoke_all();
+        bool has_callbacks() const;
+
+    private:
+        PyTickCallbackRegistry() = default;
+        ~PyTickCallbackRegistry() = default;
+        PyTickCallbackRegistry(const PyTickCallbackRegistry&) = delete;
+        PyTickCallbackRegistry& operator=(const PyTickCallbackRegistry&) = delete;
+
+        struct LFS_LOCAL_SYMBOL Entry {
+            nb::object callback;
+            std::string name;
+        };
+
+        mutable std::mutex mutex_;
+        std::vector<Entry> callbacks_;
+    };
+
+    class LFS_LOCAL_SYMBOL PyKeyHandlerRegistry {
+    public:
+        static PyKeyHandlerRegistry& instance();
+
+        void add(nb::object callback);
+        void remove(nb::object callback);
+        void clear_all();
+        bool dispatch(int logical_key, int physical_key, int mods, bool repeat);
+
+    private:
+        PyKeyHandlerRegistry() = default;
+        ~PyKeyHandlerRegistry() = default;
+        PyKeyHandlerRegistry(const PyKeyHandlerRegistry&) = delete;
+        PyKeyHandlerRegistry& operator=(const PyKeyHandlerRegistry&) = delete;
+
+        struct LFS_LOCAL_SYMBOL Entry {
+            nb::object callback;
+            std::string name;
+        };
+
+        mutable std::mutex mutex_;
+        std::vector<Entry> handlers_;
+    };
+
     // MenuLocation enum defined in python/python_runtime.hpp
 
     struct LFS_LOCAL_SYMBOL PyMenuClassInfo {

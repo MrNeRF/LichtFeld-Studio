@@ -935,10 +935,15 @@ class NewProjectPanel(_ImportDialogPanel):
             elif source_kind == "splat":
                 lf.load_file(path=source_path, is_dataset=False, discard_changes=True)
             elif source_kind == "slam":
-                from .slam_panel import open_video
+                from .capture_studio import open_capture, use_legacy_windows
 
                 resolved = self._resolve_slam_capture_path(source_path) or source_path
-                open_video(resolved)
+                if use_legacy_windows():
+                    from .slam_panel import open_video
+
+                    open_video(resolved)
+                else:
+                    open_capture(resolved)
 
         def _after_consent(overwrite: bool) -> None:
             confirm_discard_work_then(

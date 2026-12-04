@@ -3,6 +3,7 @@
 #include "tersus_mvp_s1.hpp"
 
 #include "engine/geometry.hpp"
+#include "lidar/lio_types.hpp"
 
 #include <Eigen/LU>
 #include <Eigen/SVD>
@@ -11,9 +12,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace lfs::slam {
     namespace {
@@ -116,7 +121,301 @@ namespace lfs::slam {
                                          "' on " + role + " topic '" + it->second.topic + "' (expected ros1)");
             }
         }
+
+        std::string trimAscii(std::string_view sv) {
+            size_t b = 0;
+            while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b])))
+                ++b;
+            size_t e = sv.size();
+            while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1])))
+                --e;
+            return std::string(sv.substr(b, e - b));
+        }
+
+        uint64_t computeFolderBytes(const std::filesystem::path& root) noexcept {
+            std::error_code ec;
+            uint64_t total = 0;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                     root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                if (entry.is_regular_file(ec)) {
+                    const auto sz = entry.file_size(ec);
+                    if (!ec)
+                        total += sz;
+                }
+            }
+            return total;
+        }
     } // namespace
+
+    TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path) {
+        TersusMetadataYaml out;
+        std::ifstream in(lfs::core::native_fs::native_path(path));
+        if (!in)
+            return out;
+        std::string line;
+        std::string section;
+        std::unordered_map<std::string, std::string> kv;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const std::string trimmed = trimAscii(line);
+            if (trimmed.empty() || trimmed[0] == '#')
+                continue;
+            const size_t indent = line.find_first_not_of(" \t");
+            const size_t colon = trimmed.find(':');
+            if (colon == std::string::npos)
+                continue;
+            const std::string key = trimAscii(std::string_view(trimmed).substr(0, colon));
+            std::string val = trimAscii(std::string_view(trimmed).substr(colon + 1));
+            if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                    (val.front() == '\'' && val.back() == '\''))) {
+                val = val.substr(1, val.size() - 2);
+            }
+            if (indent == 0) {
+                if (val.empty()) {
+                    section = key;
+                } else {
+                    section.clear();
+                    kv[key] = val;
+                }
+            } else {
+                kv[section.empty() ? key : (section + "." + key)] = val;
+            }
+        }
+        auto get = [&](const char* k) -> std::string {
+            const auto it = kv.find(k);
+            return it != kv.end() ? it->second : std::string{};
+        };
+        out.start_time = get("project.start_time");
+        out.end_time = get("project.end_time");
+        out.duration = get("project.duration");
+        out.size = get("project.size");
+        out.rtk_fixed_ratio = get("project.rtk_fixed_ratio");
+        const std::string img_str = get("project.image_num");
+        if (!img_str.empty()) {
+            try {
+                out.image_num = std::stoi(img_str);
+            } catch (...) {
+            }
+        }
+        return out;
+    }
+
+    TersusOdometry loadTersusOdometry(const std::filesystem::path& csv_path,
+                                      const uint64_t mcap_start_ns,
+                                      const double at_rest_speed_mps,
+                                      const double at_rest_min_s) {
+        TersusOdometry out;
+        std::ifstream in(lfs::core::native_fs::native_path(csv_path));
+        if (!in)
+            return out;
+
+        const Eigen::Matrix3d R_DW = lidar::datasetFromWorldRotation();
+        std::string line;
+        out.samples.reserve(4096);
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#')
+                continue;
+            std::stringstream ss(line);
+            std::string tok;
+            std::array<double, 8> vals{};
+            int col = 0;
+            bool ok = true;
+            while (col < 8 && std::getline(ss, tok, ',')) {
+                try {
+                    vals[size_t(col)] = std::stod(tok);
+                } catch (...) {
+                    ok = false;
+                    break;
+                }
+                ++col;
+            }
+            if (!ok || col < 4)
+                continue;
+            TersusOdometrySample s;
+            s.time_s = (vals[0] - static_cast<double>(mcap_start_ns)) * 1e-9;
+            s.pos_world = Eigen::Vector3d(vals[1], vals[2], vals[3]);
+            if (!std::isfinite(s.time_s) || !s.pos_world.allFinite())
+                continue;
+            s.pos_dataset = R_DW * s.pos_world;
+            if (col >= 8) {
+                const double qx = vals[4], qy = vals[5], qz = vals[6], qw = vals[7];
+                const double siny_cosp = 2.0 * (qw * qz + qx * qy);
+                const double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
+                s.yaw_rad = std::atan2(siny_cosp, cosy_cosp);
+            }
+            out.samples.push_back(s);
+        }
+
+        const size_t n = out.samples.size();
+        if (n < 2)
+            return out;
+
+        double path_len = 0.0;
+        for (size_t i = 1; i < n; ++i)
+            path_len += (out.samples[i].pos_world - out.samples[i - 1].pos_world).norm();
+        out.path_length_m = path_len;
+
+        constexpr size_t kHalfWin = 5;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t a = i > kHalfWin ? (i - kHalfWin) : 0;
+            const size_t b = std::min(n - 1, i + kHalfWin);
+            const double dt = std::max(1e-6, out.samples[b].time_s - out.samples[a].time_s);
+            out.samples[i].speed_mps = (out.samples[b].pos_world - out.samples[a].pos_world).norm() / dt;
+        }
+
+        std::optional<size_t> rest_start;
+        for (size_t i = 0; i < n; ++i) {
+            const bool is_rest = out.samples[i].speed_mps < at_rest_speed_mps;
+            if (is_rest && !rest_start)
+                rest_start = i;
+            if (rest_start && (!is_rest || i + 1 == n)) {
+                const double t0 = out.samples[*rest_start].time_s;
+                const double t1 = out.samples[i].time_s;
+                if (t1 - t0 >= at_rest_min_s)
+                    out.at_rest_spans.emplace_back(t0, t1);
+                rest_start.reset();
+            }
+        }
+        return out;
+    }
+
+    BinaryPcdCloud loadBinaryPcd(const std::filesystem::path& path, int keep_every) {
+        keep_every = std::max(1, keep_every);
+        std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary);
+        if (!in)
+            throw std::runtime_error("Cannot open PCD file: " + core::path_to_utf8(path));
+
+        std::unordered_map<std::string, std::string> header;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const std::string trimmed = trimAscii(line);
+            if (trimmed.empty() || trimmed[0] == '#')
+                continue;
+            const size_t sp = trimmed.find_first_of(" \t");
+            std::string key = sp == std::string::npos ? trimmed : trimmed.substr(0, sp);
+            std::string val = sp == std::string::npos ? std::string{} : trimAscii(std::string_view(trimmed).substr(sp + 1));
+            std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+            header[key] = val;
+            if (key == "DATA")
+                break;
+        }
+
+        if (header["DATA"] != "binary")
+            throw std::runtime_error("Unsupported PCD DATA mode: " + header["DATA"]);
+
+        std::vector<std::string> fields;
+        {
+            std::stringstream fs(header["FIELDS"]);
+            std::string f;
+            while (fs >> f)
+                fields.push_back(f);
+        }
+        int idx_x = -1, idx_y = -1, idx_z = -1, idx_rgb = -1;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i] == "x")
+                idx_x = int(i);
+            else if (fields[i] == "y")
+                idx_y = int(i);
+            else if (fields[i] == "z")
+                idx_z = int(i);
+            else if (fields[i] == "rgb" || fields[i] == "rgba")
+                idx_rgb = int(i);
+        }
+        if (idx_x < 0 || idx_y < 0 || idx_z < 0)
+            throw std::runtime_error("PCD missing x/y/z fields: " + header["FIELDS"]);
+
+        std::vector<size_t> field_sizes;
+        {
+            std::stringstream ss(header["SIZE"]);
+            size_t sz = 0;
+            while (ss >> sz)
+                field_sizes.push_back(sz);
+        }
+        if (field_sizes.size() != fields.size())
+            throw std::runtime_error("PCD SIZE field count mismatch");
+
+        std::vector<size_t> field_offsets(fields.size(), 0);
+        size_t stride = 0;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            field_offsets[i] = stride;
+            stride += field_sizes[i];
+        }
+        if (field_sizes[size_t(idx_x)] != 4 || field_sizes[size_t(idx_y)] != 4 || field_sizes[size_t(idx_z)] != 4)
+            throw std::runtime_error("PCD x/y/z must be 4-byte float32");
+
+        size_t point_count = 0;
+        if (!header["POINTS"].empty()) {
+            point_count = std::stoull(header["POINTS"]);
+        } else if (!header["WIDTH"].empty()) {
+            const size_t w = std::stoull(header["WIDTH"]);
+            const size_t h = header["HEIGHT"].empty() ? 1 : std::stoull(header["HEIGHT"]);
+            point_count = w * h;
+        }
+        constexpr size_t kMaxPoints = 100'000'000ULL;
+        if (point_count == 0 || point_count > kMaxPoints)
+            throw std::runtime_error("Invalid PCD point count");
+
+        std::vector<uint8_t> raw(point_count * stride);
+        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        const size_t bytes_read = static_cast<size_t>(in.gcount());
+        const size_t avail_pts = bytes_read / stride;
+
+        const size_t est = (avail_pts + size_t(keep_every) - 1) / size_t(keep_every);
+        std::vector<float> xyz;
+        std::vector<uint8_t> rgb;
+        xyz.reserve(est * 3);
+        rgb.reserve(est * 3);
+
+        const Eigen::Matrix3f R_dw = lidar::datasetFromWorldRotation().cast<float>();
+        const size_t ox = field_offsets[size_t(idx_x)];
+        const size_t oy = field_offsets[size_t(idx_y)];
+        const size_t oz = field_offsets[size_t(idx_z)];
+        const bool has_rgb = idx_rgb >= 0 && field_sizes[size_t(idx_rgb)] == 4;
+        const size_t orgb = has_rgb ? field_offsets[size_t(idx_rgb)] : 0;
+
+        for (size_t i = 0; i < avail_pts; i += size_t(keep_every)) {
+            const uint8_t* p = raw.data() + i * stride;
+            float x = 0, y = 0, z = 0;
+            std::memcpy(&x, p + ox, 4);
+            std::memcpy(&y, p + oy, 4);
+            std::memcpy(&z, p + oz, 4);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                continue;
+            const Eigen::Vector3f d = R_dw * Eigen::Vector3f(x, y, z);
+            xyz.push_back(d.x());
+            xyz.push_back(d.y());
+            xyz.push_back(d.z());
+            if (has_rgb) {
+                uint32_t packed = 0;
+                std::memcpy(&packed, p + orgb, 4);
+                rgb.push_back(static_cast<uint8_t>((packed >> 16) & 0xFFu));
+                rgb.push_back(static_cast<uint8_t>((packed >> 8) & 0xFFu));
+                rgb.push_back(static_cast<uint8_t>(packed & 0xFFu));
+            } else {
+                rgb.push_back(180);
+                rgb.push_back(180);
+                rgb.push_back(180);
+            }
+        }
+
+        const size_t kept = xyz.size() / 3;
+        BinaryPcdCloud result;
+        result.total_points_in_file = avail_pts;
+        result.positions = core::Tensor::empty({kept, 3}, core::Device::CPU, core::DataType::Float32);
+        result.colors = core::Tensor::empty({kept, 3}, core::Device::CPU, core::DataType::UInt8);
+        if (kept > 0) {
+            std::memcpy(result.positions.ptr<float>(), xyz.data(), xyz.size() * sizeof(float));
+            std::memcpy(result.colors.ptr<uint8_t>(), rgb.data(), rgb.size());
+        }
+        return result;
+    }
 
     rig::LensCalibration TersusCameraCalibration::toRigLensCalibration() const {
         rig::LensCalibration cal;
@@ -167,6 +466,22 @@ namespace lfs::slam {
         cap.calibration_path = resolved->calibration_path;
         cap.device_info_path = resolved->device_info_path;
 
+        {
+            std::error_code ec;
+            const auto meta_p = cap.root_dir / "metadata.yaml";
+            if (lfs::core::native_fs::is_regular_file(meta_p, ec))
+                cap.metadata_yaml_path = meta_p;
+            const auto pcd_p = cap.root_dir / "Preview.pcd";
+            if (lfs::core::native_fs::is_regular_file(pcd_p, ec))
+                cap.preview_cloud_path = pcd_p;
+            const auto jpg_p = cap.root_dir / "Preview.jpg";
+            if (lfs::core::native_fs::is_regular_file(jpg_p, ec))
+                cap.preview_image_path = jpg_p;
+            const auto odom_p = cap.root_dir / "odom-realtime.csv";
+            if (lfs::core::native_fs::is_regular_file(odom_p, ec))
+                cap.odometry_path = odom_p;
+        }
+
         if (!cap.device_info_path.empty()) {
             std::ifstream dev_in(lfs::core::native_fs::native_path(cap.device_info_path));
             if (dev_in) {
@@ -174,6 +489,8 @@ namespace lfs::slam {
                 if (!dj.is_discarded()) {
                     cap.model = dj.value("model", cap.model);
                     cap.serial_number = dj.value("SN", std::string{});
+                    if (dj.contains("versions") && dj.at("versions").is_object())
+                        cap.firmware = dj.at("versions").value("firmware", std::string{});
                 }
             }
         }
@@ -193,6 +510,12 @@ namespace lfs::slam {
 
         if (cj.contains("imu") && cj.at("imu").is_array() && !cj.at("imu").empty()) {
             const auto& imu0 = cj.at("imu").at(0);
+            if (imu0.contains("is_calibrated")) {
+                if (imu0.at("is_calibrated").is_boolean())
+                    cap.imu_calibrated = imu0.at("is_calibrated").get<bool>();
+                else if (imu0.at("is_calibrated").is_number())
+                    cap.imu_calibrated = imu0.at("is_calibrated").get<int>() != 0;
+            }
             if (imu0.contains("lidar_to_imu_transform")) {
                 const auto& xform = imu0.at("lidar_to_imu_transform");
                 cap.R_imu_lidar = readMat3(xform.at("rotation"));
@@ -278,6 +601,14 @@ namespace lfs::slam {
         const bool has_lidar = ch_lidar.has_value() && (!has_stats || lidar_count > 0);
         const bool ready = has_lidar && has_imu && !cap.cameras.empty();
 
+        const TersusMetadataYaml yaml_meta =
+            !cap.metadata_yaml_path.empty() ? loadTersusMetadataYaml(cap.metadata_yaml_path) : TersusMetadataYaml{};
+        const TersusOdometry odom =
+            !cap.odometry_path.empty() ? loadTersusOdometry(cap.odometry_path, summary.start_time_ns) : TersusOdometry{};
+        json at_rest_json = json::array();
+        for (const auto& [t0, t1] : odom.at_rest_spans)
+            at_rest_json.push_back({t0, t1});
+
         RecordingMetadata meta;
         meta.source = cap.root_dir;
         auto& report = meta.report;
@@ -285,9 +616,23 @@ namespace lfs::slam {
             {"requested_vendor", cameraVendorName(vendor)},
             {"vendor", "tersus_mvp_s1"},
             {"product", "Tersus " + cap.model + (cap.serial_number.empty() ? "" : (" (" + cap.serial_number + ")"))},
+            {"model", cap.model},
+            {"serial_number", cap.serial_number},
+            {"firmware", cap.firmware},
+            {"calibration_time", cap.calibration_time},
+            {"imu_calibrated", cap.imu_calibrated},
+            {"capture_time", yaml_meta.start_time},
+            {"rtk_fixed_ratio", yaml_meta.rtk_fixed_ratio},
             {"input_kind", "lidar_rig_mcap"},
             {"mcap_path", core::path_to_utf8(cap.mcap_path)},
+            {"mcap_start_ns", summary.start_time_ns},
             {"calibration_path", core::path_to_utf8(cap.calibration_path)},
+            {"preview_cloud_path", cap.preview_cloud_path.empty() ? std::string{} : core::path_to_utf8(cap.preview_cloud_path)},
+            {"preview_image_path", cap.preview_image_path.empty() ? std::string{} : core::path_to_utf8(cap.preview_image_path)},
+            {"odometry_path", cap.odometry_path.empty() ? std::string{} : core::path_to_utf8(cap.odometry_path)},
+            {"path_length_m", odom.path_length_m},
+            {"at_rest_spans", std::move(at_rest_json)},
+            {"folder_bytes", computeFolderBytes(cap.root_dir)},
             {"has_lidar", has_lidar},
             {"has_imu", has_imu},
             {"lidar_scans", lidar_count},

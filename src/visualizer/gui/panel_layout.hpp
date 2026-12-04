@@ -11,6 +11,7 @@
 #include "gui/resize_geometry.hpp"
 #include "gui/ui_context.hpp"
 #include "input/frame_input_buffer.hpp"
+#include <chrono>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <string>
@@ -176,6 +177,9 @@ namespace lfs::vis::gui {
         float computeBottomDockReservedHeight(bool show_main_panel, bool ui_hidden,
                                               const ScreenState& screen) const;
         float getBottomDockHeight() const { return bottom_dock_height_; }
+        void setBottomDockHeight(float height, int animate_ms = 0);
+        [[nodiscard]] bool isBottomDockAnimating() const noexcept { return bottom_dock_animating_; }
+        bool tickBottomDockAnimation();
         bool isLeftDockResizing() const { return left_dock_resizing_; }
         bool isBottomDockCollapsed() const { return bottom_dock_collapsed_; }
         bool isBottomDockVisible() const { return bottom_dock_visible_; }
@@ -245,6 +249,11 @@ namespace lfs::vis::gui {
         bool python_console_hovering_edge_ = false;
         ResizeDrag python_console_drag_{};
         float bottom_dock_height_ = 320.0f;
+        bool bottom_dock_animating_ = false;
+        float bottom_dock_anim_start_h_ = 320.0f;
+        float bottom_dock_anim_target_h_ = 320.0f;
+        int bottom_dock_anim_duration_ms_ = 0;
+        std::chrono::steady_clock::time_point bottom_dock_anim_start_tp_{};
         bool bottom_dock_resizing_ = false;
         bool bottom_dock_hovering_edge_ = false;
         ResizeDrag bottom_dock_drag_{};

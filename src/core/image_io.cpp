@@ -769,6 +769,57 @@ namespace lfs::core {
         return ::load_image_t<unsigned char>(std::move(p), -1, max_width, false, nullptr, true);
     }
 
+    std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview_from_memory(const uint8_t* data, const size_t size, const int max_width) {
+        if (!data || size == 0)
+            throw std::invalid_argument("load_image_dct_preview_from_memory: empty buffer");
+        if (max_width <= 0)
+            throw std::invalid_argument("load_image_dct_preview_from_memory: max_width must be positive");
+
+        image_codecs::DecodeTarget target{3, image_codecs::SampleType::UInt8, nullptr,
+                                          ::allocate_image_buffer, nullptr, max_width * 2};
+        image_codecs::Probe direct_info;
+        std::string error;
+        unsigned char* base = nullptr;
+        int source_width = 0;
+        int source_height = 0;
+
+        if (image_codecs::decode_memory_to_buffer(data, size, target, direct_info, error) &&
+            target.data && direct_info.width > 0 && direct_info.height > 0) {
+            base = static_cast<unsigned char*>(target.data);
+            source_width = direct_info.width;
+            source_height = direct_info.height;
+        } else {
+            if (target.data)
+                std::free(target.data);
+            image_codecs::Image decoded;
+            if (!image_codecs::decode_memory(data, size, decoded, error) ||
+                decoded.width <= 0 || decoded.height <= 0 || decoded.channels <= 0) {
+                throw std::runtime_error("load_image_dct_preview_from_memory failed" +
+                                         (error.empty() ? std::string{} : (": " + error)));
+            }
+            source_width = decoded.width;
+            source_height = decoded.height;
+            base = ::convert_to_rgb<unsigned char>(decoded);
+        }
+
+        const auto [target_width, target_height] =
+            resized_image_dimensions(source_width, source_height, -1, max_width);
+        if (target_width == source_width && target_height == source_height)
+            return {base, source_width, source_height, 3};
+
+        unsigned char* resized = nullptr;
+        try {
+            resized = ::downscale_resample_direct<unsigned char>(base, source_width, source_height,
+                                                                 target_width, target_height, 0);
+        } catch (...) {
+            std::free(base);
+            throw;
+        }
+        std::free(base);
+        return {resized, target_width, target_height, 3};
+    }
+
     std::tuple<uint16_t*, int, int, int>
     load_image_u16(std::filesystem::path p, int res_div, int max_width) {
         return ::load_image_t<uint16_t>(p, res_div, max_width);

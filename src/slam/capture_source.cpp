@@ -1,0 +1,1052 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "slam/capture_source.hpp"
+
+#include "image_sequence.hpp"
+#include "mcap_reader.hpp"
+#include "recording_metadata.hpp"
+#include "slam/recording_playback.hpp"
+#include "tersus_mvp_s1.hpp"
+#include "video.hpp"
+
+#include <core/cuda_error.hpp>
+#include <core/image_io.hpp>
+#include <core/logger.hpp>
+#include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
+#include <core/user_paths.hpp>
+#include <core/uuid.hpp>
+#include <cuda_runtime.h>
+#include <nlohmann/json.hpp>
+#include <tbb/parallel_for.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace lfs::slam {
+    namespace {
+        using Clock = std::chrono::steady_clock;
+
+        const char* videoMaskStageName(const preprocessing::VideoMaskStage stage) noexcept {
+            switch (stage) {
+            case preprocessing::VideoMaskStage::Patches:
+                return "patches";
+            case preprocessing::VideoMaskStage::Motion:
+                return "motion";
+            case preprocessing::VideoMaskStage::Seed:
+                return "seed";
+            case preprocessing::VideoMaskStage::Forward:
+                return "forward";
+            case preprocessing::VideoMaskStage::Reverse:
+                return "reverse";
+            case preprocessing::VideoMaskStage::Writing:
+                return "writing";
+            }
+            return "running";
+        }
+
+        double laplacianVariance(const core::Tensor& rgb_cpu) noexcept {
+            if (!rgb_cpu.is_valid() || rgb_cpu.ndim() != 3 || rgb_cpu.shape()[2] < 3 ||
+                rgb_cpu.dtype() != core::DataType::UInt8) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            const int h = static_cast<int>(rgb_cpu.shape()[0]);
+            const int w = static_cast<int>(rgb_cpu.shape()[1]);
+            const int c = static_cast<int>(rgb_cpu.shape()[2]);
+            if (h < 4 || w < 4)
+                return std::numeric_limits<double>::quiet_NaN();
+
+            const uint8_t* p = rgb_cpu.ptr<uint8_t>();
+            std::vector<float> gray(static_cast<size_t>(h) * static_cast<size_t>(w));
+            for (size_t i = 0, n = gray.size(); i < n; ++i) {
+                gray[i] = 0.299f * float(p[i * size_t(c) + 0]) +
+                          0.587f * float(p[i * size_t(c) + 1]) +
+                          0.114f * float(p[i * size_t(c) + 2]);
+            }
+
+            // Restrict to central 70% box to avoid dark fisheye corners skewing variance.
+            const int y0 = std::max(1, int(h * 0.15));
+            const int y1 = std::min(h - 1, int(h * 0.85));
+            const int x0 = std::max(1, int(w * 0.15));
+            const int x1 = std::min(w - 1, int(w * 0.85));
+            double sum = 0.0;
+            double sum2 = 0.0;
+            size_t count = 0;
+            for (int y = y0; y < y1; ++y) {
+                const float* row_u = gray.data() + size_t(y - 1) * size_t(w);
+                const float* row_c = gray.data() + size_t(y) * size_t(w);
+                const float* row_d = gray.data() + size_t(y + 1) * size_t(w);
+                for (int x = x0; x < x1; ++x) {
+                    const double lap = double(row_u[x]) + double(row_d[x]) +
+                                       double(row_c[x - 1]) + double(row_c[x + 1]) -
+                                       4.0 * double(row_c[x]);
+                    sum += lap;
+                    sum2 += lap * lap;
+                    ++count;
+                }
+            }
+            if (count == 0)
+                return std::numeric_limits<double>::quiet_NaN();
+            const double mean = sum / double(count);
+            return std::max(0.0, (sum2 / double(count)) - mean * mean);
+        }
+
+        core::Tensor downsampleMaskNearest(const core::Tensor& src_u8, const int target_size) {
+            if (!src_u8.is_valid() || src_u8.ndim() != 2 || src_u8.dtype() != core::DataType::UInt8)
+                return {};
+            const auto cpu = src_u8.device() == core::Device::CPU ? src_u8.contiguous() : src_u8.cpu().contiguous();
+            const int sh = static_cast<int>(cpu.shape()[0]);
+            const int sw = static_cast<int>(cpu.shape()[1]);
+            if (sh <= 0 || sw <= 0)
+                return {};
+
+            int dw = sw;
+            int dh = sh;
+            if (target_size > 0 && std::max(sw, sh) > target_size) {
+                if (sw >= sh) {
+                    dw = target_size;
+                    dh = std::max(1, int(std::lround(double(sh) * double(target_size) / double(sw))));
+                } else {
+                    dh = target_size;
+                    dw = std::max(1, int(std::lround(double(sw) * double(target_size) / double(sh))));
+                }
+            }
+            auto dst = core::Tensor::empty({size_t(dh), size_t(dw)}, core::Device::CPU, core::DataType::UInt8);
+            const uint8_t* sp = cpu.ptr<uint8_t>();
+            uint8_t* dp = dst.ptr<uint8_t>();
+            if (dw == sw && dh == sh) {
+                std::memcpy(dp, sp, size_t(dw) * size_t(dh));
+                return dst;
+            }
+            const double sx = double(sw) / double(dw);
+            const double sy = double(sh) / double(dh);
+            for (int y = 0; y < dh; ++y) {
+                const int sy_i = std::clamp(int(y * sy), 0, sh - 1);
+                const uint8_t* srow = sp + size_t(sy_i) * size_t(sw);
+                uint8_t* drow = dp + size_t(y) * size_t(dw);
+                for (int x = 0; x < dw; ++x) {
+                    const int sx_i = std::clamp(int(x * sx), 0, sw - 1);
+                    drow[x] = srow[sx_i] > 127 ? 255 : 0;
+                }
+            }
+            return dst;
+        }
+
+        float computeMaskedFractionInCircle(const core::Tensor& keep_mask_u8,
+                                            const double cx_norm,
+                                            const double cy_norm,
+                                            const double rad_x,
+                                            const double rad_y) noexcept {
+            if (!keep_mask_u8.is_valid() || keep_mask_u8.ndim() != 2 ||
+                keep_mask_u8.dtype() != core::DataType::UInt8) {
+                return 0.0f;
+            }
+            const int h = static_cast<int>(keep_mask_u8.shape()[0]);
+            const int w = static_cast<int>(keep_mask_u8.shape()[1]);
+            const uint8_t* p = keep_mask_u8.ptr<uint8_t>();
+            const bool use_circle = rad_x > 0.0 && rad_y > 0.0;
+            size_t inside = 0;
+            size_t masked = 0;
+            for (int y = 0; y < h; ++y) {
+                const double dy = use_circle ? ((double(y) + 0.5) / double(h) - cy_norm) / rad_y : 0.0;
+                const uint8_t* row = p + size_t(y) * size_t(w);
+                for (int x = 0; x < w; ++x) {
+                    if (use_circle) {
+                        const double dx = ((double(x) + 0.5) / double(w) - cx_norm) / rad_x;
+                        if (dx * dx + dy * dy > 1.0)
+                            continue;
+                    }
+                    ++inside;
+                    if (row[x] == 0)
+                        ++masked;
+                }
+            }
+            return inside > 0 ? float(double(masked) / double(inside)) : 0.0f;
+        }
+
+        void removeDirQuietly(const std::filesystem::path& dir) noexcept {
+            if (dir.empty())
+                return;
+            std::error_code ec;
+            core::native_fs::remove_all(dir, ec);
+        }
+    } // namespace
+
+    const char* captureSourceKindName(const CaptureSourceKind kind) noexcept {
+        switch (kind) {
+        case CaptureSourceKind::TersusMcap:
+            return "lidar_rig_mcap";
+        case CaptureSourceKind::Video:
+            return "video";
+        case CaptureSourceKind::ImageFolder:
+            return "image_folder";
+        }
+        return "video";
+    }
+
+    struct CaptureSource::Impl {
+        CaptureSourceKind kind = CaptureSourceKind::Video;
+        std::filesystem::path path;
+        std::string metadata_json;
+        double duration_s = 0.0;
+        uint64_t start_time_ns = 0;
+        std::vector<CaptureLensInfo> lenses;
+        std::vector<std::vector<double>> frame_times;
+        std::optional<CaptureOdometryData> odometry;
+        std::filesystem::path preview_cloud_path;
+
+        // Tersus MCAP backend
+        std::optional<TersusMvpS1Capture> tersus_cap;
+        std::unique_ptr<McapRandomReader> mcap_reader;
+        std::vector<McapChannelIndex> mcap_channels;
+
+        // Image folder backend
+        std::optional<ImageSequenceInfo> image_seq;
+
+        // Video backend
+        mutable std::mutex video_mutex;
+        mutable std::unique_ptr<RecordingPlayback> playback;
+        int video_playback_width = 0;
+        std::vector<int> video_stream_indices;
+        double video_fps = 30.0;
+    };
+
+    CaptureSource::CaptureSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+    CaptureSource::~CaptureSource() {
+        if (impl_ && impl_->playback)
+            impl_->playback->close();
+    }
+
+    std::shared_ptr<CaptureSource> CaptureSource::open(const std::filesystem::path& path,
+                                                       const CameraVendor vendor) {
+        auto impl = std::make_unique<Impl>();
+        impl->path = path;
+
+        if (isTersusMvpS1Capture(path)) {
+            impl->kind = CaptureSourceKind::TersusMcap;
+            auto cap = loadTersusMvpS1Capture(path);
+            auto meta = readTersusMvpS1Metadata(path, vendor);
+            impl->metadata_json = meta.report.dump();
+            impl->preview_cloud_path = cap.preview_cloud_path;
+
+            const auto summary = readMcapSummary(cap.mcap_path);
+            impl->start_time_ns = summary.start_time_ns;
+            impl->duration_s = summary.durationSeconds();
+
+            if (!cap.odometry_path.empty()) {
+                const auto odo = loadTersusOdometry(cap.odometry_path, summary.start_time_ns);
+                if (!odo.samples.empty()) {
+                    CaptureOdometryData od;
+                    od.path_length_m = odo.path_length_m;
+                    od.at_rest_spans = odo.at_rest_spans;
+                    od.times_s.reserve(odo.samples.size());
+                    od.positions_world.reserve(odo.samples.size());
+                    od.positions_dataset.reserve(odo.samples.size());
+                    od.yaws_rad.reserve(odo.samples.size());
+                    od.speeds_mps.reserve(odo.samples.size());
+                    for (const auto& s : odo.samples) {
+                        od.times_s.push_back(s.time_s);
+                        od.positions_world.push_back({s.pos_world.x(), s.pos_world.y(), s.pos_world.z()});
+                        od.positions_dataset.push_back({s.pos_dataset.x(), s.pos_dataset.y(), s.pos_dataset.z()});
+                        od.yaws_rad.push_back(s.yaw_rad);
+                        od.speeds_mps.push_back(s.speed_mps);
+                    }
+                    impl->odometry = std::move(od);
+                }
+            }
+
+            impl->mcap_channels.reserve(cap.cameras.size());
+            impl->lenses.reserve(cap.cameras.size());
+            impl->frame_times.reserve(cap.cameras.size());
+            for (const auto& cam : cap.cameras) {
+                CaptureLensInfo li;
+                li.name = cam.name;
+                li.width = cam.width;
+                li.height = cam.height;
+                li.fx = cam.fx;
+                li.fy = cam.fy;
+                li.cx = cam.cx;
+                li.cy = cam.cy;
+                li.k = cam.k;
+                li.is_fisheye = true;
+                impl->lenses.push_back(std::move(li));
+
+                const auto cid = summary.findChannelByTopic(cam.topic);
+                McapChannelIndex idx;
+                if (cid)
+                    idx = buildMcapChannelIndex(cap.mcap_path, summary, *cid);
+                std::vector<double> times;
+                times.reserve(idx.size());
+                for (size_t i = 0; i < idx.size(); ++i)
+                    times.push_back(idx.entryTimeSeconds(i));
+                impl->frame_times.push_back(std::move(times));
+                impl->mcap_channels.push_back(std::move(idx));
+            }
+            impl->mcap_reader = std::make_unique<McapRandomReader>(cap.mcap_path, summary);
+            impl->tersus_cap = std::move(cap);
+            return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
+        }
+
+        if (isImageSequenceDirectory(path)) {
+            impl->kind = CaptureSourceKind::ImageFolder;
+            auto seq = discoverImageSequence(path);
+            impl->metadata_json = inspectRecordingMetadata(path, vendor);
+            constexpr double kDefaultSeqFps = 2.0;
+            impl->duration_s = seq.frame_count > 1 ? double(seq.frame_count - 1) / kDefaultSeqFps : 0.0;
+            for (const auto& tr : seq.tracks) {
+                CaptureLensInfo li;
+                li.name = tr.name;
+                li.width = tr.width;
+                li.height = tr.height;
+                li.cx = 0.5 * double(tr.width);
+                li.cy = 0.5 * double(tr.height);
+                impl->lenses.push_back(std::move(li));
+
+                std::vector<double> times(tr.image_paths.size(), 0.0);
+                for (size_t i = 0; i < tr.image_paths.size(); ++i)
+                    times[i] = double(i) / kDefaultSeqFps;
+                impl->frame_times.push_back(std::move(times));
+            }
+            impl->image_seq = std::move(seq);
+            return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
+        }
+
+        // Video (monocular or dual-fisheye recording such as .mp4/.mov/.insv/.osv).
+        impl->kind = CaptureSourceKind::Video;
+        impl->metadata_json = inspectRecordingMetadata(path, vendor);
+        const auto report = nlohmann::json::parse(impl->metadata_json, nullptr, false);
+        double duration = 0.0;
+        if (!report.is_discarded()) {
+            duration = report.value("duration_seconds", 0.0);
+            if (report.contains("video_tracks") && report.at("video_tracks").is_array()) {
+                for (const auto& tr : report.at("video_tracks")) {
+                    CaptureLensInfo li;
+                    li.name = tr.value("name", std::string{"lens"});
+                    li.width = tr.value("width", 0);
+                    li.height = tr.value("height", 0);
+                    li.cx = 0.5 * double(li.width);
+                    li.cy = 0.5 * double(li.height);
+                    li.is_fisheye = report.at("video_tracks").size() == 2;
+                    impl->lenses.push_back(li);
+                    impl->video_stream_indices.push_back(tr.value("stream_index", -1));
+
+                    double tr_dur = tr.value("duration_seconds", duration);
+                    if (tr_dur > duration)
+                        duration = tr_dur;
+                    double fps = 30.0;
+                    if (tr.contains("average_frame_rate") && tr.at("average_frame_rate").is_array() &&
+                        tr.at("average_frame_rate").size() == 2) {
+                        const double num = tr.at("average_frame_rate").at(0).get<double>();
+                        const double den = tr.at("average_frame_rate").at(1).get<double>();
+                        if (den > 0.0 && num > 0.0)
+                            fps = num / den;
+                    }
+                    impl->video_fps = fps;
+                    size_t fcount = tr.value("frame_count", size_t(0));
+                    if (fcount == 0 && tr_dur > 0.0 && fps > 0.0)
+                        fcount = static_cast<size_t>(std::max<double>(1.0, std::round(tr_dur * fps)));
+                    std::vector<double> times(fcount, 0.0);
+                    for (size_t i = 0; i < fcount; ++i)
+                        times[i] = double(i) / std::max(1e-3, fps);
+                    impl->frame_times.push_back(std::move(times));
+                }
+            }
+        }
+        impl->duration_s = duration;
+        return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
+    }
+
+    CaptureSourceKind CaptureSource::kind() const noexcept { return impl_->kind; }
+    const std::filesystem::path& CaptureSource::path() const noexcept { return impl_->path; }
+    const std::string& CaptureSource::metadataJson() const noexcept { return impl_->metadata_json; }
+    double CaptureSource::duration() const noexcept { return impl_->duration_s; }
+    size_t CaptureSource::lensCount() const noexcept { return impl_->lenses.size(); }
+    const std::vector<CaptureLensInfo>& CaptureSource::lenses() const noexcept { return impl_->lenses; }
+    uint64_t CaptureSource::startTimeNs() const noexcept { return impl_->start_time_ns; }
+
+    size_t CaptureSource::frameCount(const size_t lens) const noexcept {
+        return lens < impl_->frame_times.size() ? impl_->frame_times[lens].size() : 0;
+    }
+
+    double CaptureSource::frameTime(const size_t lens, const size_t frame_index) const noexcept {
+        if (lens >= impl_->frame_times.size() || frame_index >= impl_->frame_times[lens].size())
+            return 0.0;
+        return impl_->frame_times[lens][frame_index];
+    }
+
+    const std::vector<double>& CaptureSource::frameTimes(const size_t lens) const noexcept {
+        static const std::vector<double> kEmpty;
+        return lens < impl_->frame_times.size() ? impl_->frame_times[lens] : kEmpty;
+    }
+
+    size_t CaptureSource::nearestFrame(const size_t lens, const double time_s) const noexcept {
+        const auto& times = frameTimes(lens);
+        if (times.empty())
+            return 0;
+        const auto it = std::lower_bound(times.begin(), times.end(), time_s);
+        if (it == times.begin())
+            return 0;
+        if (it == times.end())
+            return times.size() - 1;
+        const size_t hi = static_cast<size_t>(it - times.begin());
+        const size_t lo = hi - 1;
+        return std::abs(times[hi] - time_s) < std::abs(times[lo] - time_s) ? hi : lo;
+    }
+
+    double CaptureSource::captureTime(const uint64_t raw_timestamp_ns) const noexcept {
+        if (raw_timestamp_ns <= impl_->start_time_ns)
+            return 0.0;
+        return double(raw_timestamp_ns - impl_->start_time_ns) * 1e-9;
+    }
+
+    std::vector<uint8_t> CaptureSource::readEncoded(const size_t lens, const size_t frame_index) const {
+        if (impl_->kind == CaptureSourceKind::TersusMcap) {
+            if (!impl_->mcap_reader || lens >= impl_->mcap_channels.size())
+                return {};
+            Ros1CompressedImage img;
+            if (!impl_->mcap_reader->readCompressedImage(impl_->mcap_channels[lens], frame_index, img))
+                return {};
+            return std::move(img.data);
+        }
+        if (impl_->kind == CaptureSourceKind::ImageFolder && impl_->image_seq) {
+            if (lens >= impl_->image_seq->tracks.size())
+                return {};
+            const auto& paths = impl_->image_seq->tracks[lens].image_paths;
+            if (frame_index >= paths.size())
+                return {};
+            std::ifstream in(core::native_fs::native_path(paths[frame_index]), std::ios::binary | std::ios::ate);
+            if (!in)
+                return {};
+            const auto sz = in.tellg();
+            if (sz <= 0)
+                return {};
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            in.seekg(0, std::ios::beg);
+            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            if (!in)
+                return {};
+            return buf;
+        }
+        return {};
+    }
+
+    core::Tensor CaptureSource::readPreview(const size_t lens, const size_t frame_index, const int max_dim) const {
+        const int dim = std::max(32, max_dim);
+        if (impl_->kind == CaptureSourceKind::TersusMcap) {
+            const auto bytes = readEncoded(lens, frame_index);
+            if (bytes.empty())
+                return {};
+            auto [ptr, w, h, c] = core::load_image_dct_preview_from_memory(bytes.data(), bytes.size(), dim);
+            if (!ptr || w <= 0 || h <= 0 || c < 3) {
+                if (ptr)
+                    core::free_image(ptr);
+                return {};
+            }
+            auto out = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
+            if (c == 3) {
+                std::memcpy(out.ptr<uint8_t>(), ptr, size_t(w) * size_t(h) * 3);
+            } else {
+                uint8_t* dst = out.ptr<uint8_t>();
+                for (size_t i = 0, n = size_t(w) * size_t(h); i < n; ++i) {
+                    dst[3 * i + 0] = ptr[size_t(c) * i + 0];
+                    dst[3 * i + 1] = ptr[size_t(c) * i + 1];
+                    dst[3 * i + 2] = ptr[size_t(c) * i + 2];
+                }
+            }
+            core::free_image(ptr);
+            return out;
+        }
+
+        if (impl_->kind == CaptureSourceKind::ImageFolder && impl_->image_seq) {
+            if (lens >= impl_->image_seq->tracks.size())
+                return {};
+            const auto& paths = impl_->image_seq->tracks[lens].image_paths;
+            if (frame_index >= paths.size())
+                return {};
+            auto [ptr, w, h, c] = core::load_image_dct_preview(paths[frame_index], dim);
+            if (!ptr || w <= 0 || h <= 0 || c < 3) {
+                if (ptr)
+                    core::free_image(ptr);
+                return {};
+            }
+            auto out = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
+            std::memcpy(out.ptr<uint8_t>(), ptr, size_t(w) * size_t(h) * 3);
+            core::free_image(ptr);
+            return out;
+        }
+
+        // Video random seek via RecordingPlayback (reused lazily across scrubs).
+        if (impl_->kind == CaptureSourceKind::Video && lens < 2) {
+            std::lock_guard lock(impl_->video_mutex);
+            if (!impl_->playback || impl_->video_playback_width != dim) {
+                impl_->playback = std::make_unique<RecordingPlayback>();
+                impl_->playback->open(impl_->path, CameraVendor::Auto, dim);
+                impl_->video_playback_width = dim;
+            }
+            const double target_t = frameTime(lens, frame_index);
+            const uint64_t before_rev = impl_->playback->snapshot()->revision;
+            impl_->playback->seek(target_t);
+            const auto deadline = Clock::now() + std::chrono::milliseconds(800);
+            while (Clock::now() < deadline) {
+                const auto snap = impl_->playback->snapshot();
+                if (snap->revision != before_rev && snap->preview[lens].is_valid())
+                    return snap->preview[lens];
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const auto snap = impl_->playback->snapshot();
+            if (snap->preview[lens].is_valid())
+                return snap->preview[lens];
+        }
+        return {};
+    }
+
+    const std::optional<CaptureOdometryData>& CaptureSource::odometry() const noexcept {
+        return impl_->odometry;
+    }
+
+    bool CaptureSource::hasPreviewPointCloud() const noexcept {
+        return !impl_->preview_cloud_path.empty();
+    }
+
+    std::filesystem::path CaptureSource::previewPointCloudPath() const noexcept {
+        return impl_->preview_cloud_path;
+    }
+
+    std::pair<core::Tensor, core::Tensor> CaptureSource::loadPreviewPointCloud(const int keep_every) const {
+        if (impl_->preview_cloud_path.empty())
+            return {};
+        auto cloud = loadBinaryPcd(impl_->preview_cloud_path, keep_every);
+        return {std::move(cloud.positions), std::move(cloud.colors)};
+    }
+
+    std::vector<double> CaptureSource::computeSharpness(const size_t lens, const int max_dim, int stride) const {
+        stride = std::max(1, stride);
+        const size_t n = frameCount(lens);
+        std::vector<double> scores(n, std::numeric_limits<double>::quiet_NaN());
+        if (n == 0)
+            return scores;
+        if (impl_->kind == CaptureSourceKind::Video) {
+            for (size_t i = 0; i < n; i += size_t(stride))
+                scores[i] = laplacianVariance(readPreview(lens, i, max_dim));
+            return scores;
+        }
+        std::vector<size_t> indices;
+        indices.reserve((n + size_t(stride) - 1) / size_t(stride));
+        for (size_t i = 0; i < n; i += size_t(stride))
+            indices.push_back(i);
+        tbb::parallel_for(size_t(0), indices.size(), [&](const size_t k) {
+            const size_t idx = indices[k];
+            scores[idx] = laplacianVariance(readPreview(lens, idx, max_dim));
+        });
+        return scores;
+    }
+
+    CaptureExportResult CaptureSource::exportFrames(
+        const core::CaptureRange& range,
+        const std::filesystem::path& output_dir,
+        const std::string& format,
+        const int jpeg_quality,
+        const std::function<void(size_t, size_t)>& progress,
+        const std::function<bool()>& cancel) const {
+        core::native_fs::create_directories(output_dir);
+        CaptureExportResult res;
+        res.output_dir = output_dir;
+
+        const size_t nlenses = std::max<size_t>(1, lensCount());
+        const auto& times = frameTimes(0);
+        if (times.empty())
+            return res;
+
+        std::vector<std::array<double, 3>> interp_pos;
+        std::vector<double> interp_yaw;
+        if (impl_->odometry && !impl_->odometry->times_s.empty() &&
+            range.density == core::CaptureDensityMode::ByDistance) {
+            const auto& od = *impl_->odometry;
+            interp_pos.resize(times.size());
+            interp_yaw.resize(times.size(), 0.0);
+            for (size_t i = 0; i < times.size(); ++i) {
+                const auto it = std::lower_bound(od.times_s.begin(), od.times_s.end(), times[i]);
+                const size_t idx = it == od.times_s.end() ? (od.times_s.size() - 1)
+                                                          : static_cast<size_t>(it - od.times_s.begin());
+                interp_pos[i] = od.positions_world[idx];
+                interp_yaw[i] = od.yaws_rad[idx];
+            }
+        }
+
+        const auto selected = range.selectFrameIndices(times, interp_pos, interp_yaw);
+        const size_t total = selected.size() * nlenses;
+        size_t done = 0;
+
+        if (impl_->kind == CaptureSourceKind::Video) {
+            for (size_t l = 0; l < nlenses; ++l) {
+                if (cancel && cancel())
+                    break;
+                std::vector<NativeFrameRequest> reqs;
+                reqs.reserve(selected.size());
+                for (const size_t fi : selected) {
+                    if (fi < frameCount(l))
+                        reqs.push_back({uint64_t(fi), frameTime(l, fi), std::numeric_limits<int64_t>::min()});
+                }
+                const std::optional<int> stream_opt =
+                    (l < impl_->video_stream_indices.size() && impl_->video_stream_indices[l] >= 0)
+                        ? std::optional<int>(impl_->video_stream_indices[l])
+                        : std::nullopt;
+                const std::string ext = (format == "png" || format == "PNG") ? ".png" : ".jpg";
+                extractNativeVideoFrames(
+                    impl_->path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
+                    [&](uint64_t fid, const core::Tensor& rgb) {
+                        if ((cancel && cancel()) || !rgb.is_valid())
+                            return;
+                        const auto fname = nlenses > 1
+                                               ? std::format("frame_{:06}_lens{}{}", fid, l + 1, ext)
+                                               : std::format("frame_{:06}{}", fid, ext);
+                        core::save_image_u8(output_dir / fname, rgb, jpeg_quality);
+                        ++res.written_frames;
+                        ++done;
+                        if (progress)
+                            progress(done, total);
+                    });
+            }
+            return res;
+        }
+
+        const bool want_png = (format == "png" || format == "PNG");
+        for (const size_t fi : selected) {
+            if (cancel && cancel())
+                break;
+            for (size_t l = 0; l < nlenses; ++l) {
+                if (fi >= frameCount(l))
+                    continue;
+                const auto encoded = readEncoded(l, fi);
+                if (encoded.empty())
+                    continue;
+                const auto fname = nlenses > 1
+                                       ? std::format("rig_{:06}_lens{}{}", fi, l + 1, want_png ? ".png" : ".jpg")
+                                       : std::format("frame_{:06}{}", fi, want_png ? ".png" : ".jpg");
+                const auto out_path = output_dir / fname;
+                if (!want_png && impl_->kind == CaptureSourceKind::TersusMcap) {
+                    std::ofstream out(core::native_fs::native_path(out_path), std::ios::binary);
+                    if (!out)
+                        throw std::runtime_error("Cannot write exported frame: " + core::path_to_utf8(out_path));
+                    out.write(reinterpret_cast<const char*>(encoded.data()),
+                              static_cast<std::streamsize>(encoded.size()));
+                } else {
+                    auto [ptr, w, h, c] = core::load_image_from_memory(encoded.data(), encoded.size());
+                    if (ptr && w > 0 && h > 0 && c >= 3) {
+                        auto t = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
+                        if (c == 3) {
+                            std::memcpy(t.ptr<uint8_t>(), ptr, size_t(w) * size_t(h) * 3);
+                        } else {
+                            uint8_t* dst = t.ptr<uint8_t>();
+                            for (size_t i = 0, n = size_t(w) * size_t(h); i < n; ++i) {
+                                dst[3 * i + 0] = ptr[size_t(c) * i + 0];
+                                dst[3 * i + 1] = ptr[size_t(c) * i + 1];
+                                dst[3 * i + 2] = ptr[size_t(c) * i + 2];
+                            }
+                        }
+                        core::free_image(ptr);
+                        core::save_image_u8(out_path, t, jpeg_quality);
+                    } else if (ptr) {
+                        core::free_image(ptr);
+                    }
+                }
+                ++res.written_frames;
+                ++done;
+                if (progress)
+                    progress(done, total);
+            }
+        }
+        return res;
+    }
+
+    // ------------------------------------------------------------------ CaptureMaskRangeJob
+
+    struct CaptureMaskRangeJob::Impl {
+        mutable std::mutex mutex;
+        std::atomic<bool> cancel_flag{false};
+        std::thread worker;
+
+        size_t lens = 0;
+        CaptureMaskJobStatus status;
+        std::vector<CaptureMaskFrameCoverage> coverage;
+        std::unordered_map<uint64_t, core::Tensor> preview_masks;
+        std::unordered_map<uint64_t, std::filesystem::path> mask_paths;
+        std::filesystem::path staging_frames_dir;
+        std::filesystem::path owned_masks_dir;
+
+        ~Impl() {
+            cancel_flag.store(true, std::memory_order_release);
+            if (worker.joinable())
+                worker.join();
+            removeDirQuietly(staging_frames_dir);
+        }
+    };
+
+    CaptureMaskRangeJob::CaptureMaskRangeJob() : impl_(std::make_unique<Impl>()) {}
+    CaptureMaskRangeJob::~CaptureMaskRangeJob() = default;
+
+    void CaptureMaskRangeJob::cancel() {
+        impl_->cancel_flag.store(true, std::memory_order_release);
+    }
+
+    void CaptureMaskRangeJob::wait() {
+        if (impl_->worker.joinable())
+            impl_->worker.join();
+    }
+
+    size_t CaptureMaskRangeJob::lens() const noexcept { return impl_->lens; }
+
+    CaptureMaskJobStatus CaptureMaskRangeJob::status() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->status;
+    }
+
+    std::vector<CaptureMaskFrameCoverage> CaptureMaskRangeJob::coverage() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->coverage;
+    }
+
+    core::Tensor CaptureMaskRangeJob::previewMask(const uint64_t source_frame) const {
+        std::lock_guard lock(impl_->mutex);
+        const auto it = impl_->preview_masks.find(source_frame);
+        return it != impl_->preview_masks.end() ? it->second : core::Tensor{};
+    }
+
+    std::unordered_map<uint64_t, core::Tensor> CaptureMaskRangeJob::allPreviewMasks() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->preview_masks;
+    }
+
+    std::unordered_map<uint64_t, std::filesystem::path> CaptureMaskRangeJob::allMaskPaths() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->mask_paths;
+    }
+
+    void CaptureMaskRangeJob::populateMaskSpec(CaptureMaskSpec& spec) const {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->lens >= 2)
+            return;
+        for (const auto& [src_idx, t] : impl_->preview_masks) {
+            if (t.is_valid())
+                spec.frame_valid_masks[impl_->lens][src_idx] = t;
+        }
+        for (const auto& [src_idx, p] : impl_->mask_paths) {
+            if (!p.empty())
+                spec.frame_mask_paths[impl_->lens][src_idx] = p;
+        }
+    }
+
+    void CaptureMaskRangeJob::start(std::shared_ptr<const CaptureSource> source,
+                                    core::CaptureRange range,
+                                    CaptureMaskRangeRequest request) {
+        if (!source)
+            throw std::invalid_argument("CaptureMaskRangeJob: null source");
+        if (request.lens >= source->lensCount())
+            throw std::invalid_argument("CaptureMaskRangeJob: invalid lens index");
+
+        impl_->lens = request.lens;
+        impl_->cancel_flag.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(impl_->mutex);
+            impl_->status = {};
+            impl_->status.running = true;
+            impl_->status.stage = "preparing";
+            impl_->coverage.clear();
+            impl_->preview_masks.clear();
+            impl_->mask_paths.clear();
+        }
+
+        impl_->worker = std::thread([this, source = std::move(source), range = std::move(range),
+                                     req = std::move(request)]() mutable {
+            const auto t_start = Clock::now();
+            std::filesystem::path work_root;
+            std::filesystem::path frames_dir;
+            std::filesystem::path masks_dir;
+            cudaStream_t stream = nullptr;
+
+            auto fail = [&](const std::string& msg) {
+                std::lock_guard lock(impl_->mutex);
+                impl_->status.running = false;
+                impl_->status.done = true;
+                impl_->status.cancelled = impl_->cancel_flag.load(std::memory_order_acquire);
+                impl_->status.stage = impl_->status.cancelled ? "cancelled" : "error";
+                impl_->status.error = msg;
+                impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+            };
+
+            try {
+                const auto& times = source->frameTimes(req.lens);
+                if (times.empty()) {
+                    fail("Capture source has no frames for the requested lens");
+                    return;
+                }
+
+                std::vector<std::array<double, 3>> interp_pos;
+                std::vector<double> interp_yaw;
+                if (source->odometry() && !source->odometry()->times_s.empty() &&
+                    range.density == core::CaptureDensityMode::ByDistance) {
+                    const auto& od = *source->odometry();
+                    interp_pos.resize(times.size());
+                    interp_yaw.resize(times.size(), 0.0);
+                    for (size_t i = 0; i < times.size(); ++i) {
+                        const auto it = std::lower_bound(od.times_s.begin(), od.times_s.end(), times[i]);
+                        const size_t idx = it == od.times_s.end() ? (od.times_s.size() - 1)
+                                                                  : static_cast<size_t>(it - od.times_s.begin());
+                        interp_pos[i] = od.positions_world[idx];
+                        interp_yaw[i] = od.yaws_rad[idx];
+                    }
+                }
+
+                auto selected = range.selectFrameIndices(times, interp_pos, interp_yaw);
+                if (req.frame_window) {
+                    const auto [lo, hi] = *req.frame_window;
+                    std::erase_if(selected, [&](const size_t idx) { return idx < lo || idx > hi; });
+                }
+                // Always include the seed frame in the tracked sequence so the prompt index is valid.
+                if (req.seed_source_frame < times.size() &&
+                    std::find(selected.begin(), selected.end(), size_t(req.seed_source_frame)) == selected.end()) {
+                    selected.push_back(size_t(req.seed_source_frame));
+                    std::sort(selected.begin(), selected.end());
+                }
+                if (selected.empty()) {
+                    fail("No frames selected in capture range for masking");
+                    return;
+                }
+
+                if (!req.cache_dir.empty()) {
+                    work_root = req.cache_dir / core::generate_uuid_v4().to_string();
+                } else if (const auto paths = core::UserPaths::resolve()) {
+                    work_root = paths->cacheDir() / "capture_masks" / core::generate_uuid_v4().to_string();
+                } else {
+                    work_root = core::native_fs::temp_directory_path() /
+                                ("lfs_capture_masks_" + core::generate_uuid_v4().to_string());
+                }
+                frames_dir = work_root / "frames";
+                masks_dir = work_root / "masks";
+                core::native_fs::create_directories(frames_dir);
+                core::native_fs::create_directories(masks_dir);
+                {
+                    std::lock_guard lock(impl_->mutex);
+                    impl_->staging_frames_dir = frames_dir;
+                    impl_->owned_masks_dir = masks_dir;
+                    impl_->status.stage = "staging";
+                    impl_->status.total = selected.size();
+                    impl_->status.completed = 0;
+                    impl_->coverage.resize(selected.size());
+                    for (size_t i = 0; i < selected.size(); ++i) {
+                        impl_->coverage[i].source_frame = selected[i];
+                        impl_->coverage[i].time_s = source->frameTime(req.lens, selected[i]);
+                    }
+                }
+
+                const auto& lens_info = source->lenses()[req.lens];
+                const int frame_w = lens_info.width;
+                const int frame_h = lens_info.height;
+                std::vector<preprocessing::VideoMaskFrame> vm_frames;
+                vm_frames.reserve(selected.size());
+
+                int seed_seq_idx = 0;
+                for (size_t seq_i = 0; seq_i < selected.size(); ++seq_i) {
+                    if (impl_->cancel_flag.load(std::memory_order_acquire)) {
+                        removeDirQuietly(frames_dir);
+                        fail("Mask tracking cancelled");
+                        return;
+                    }
+                    const size_t src_idx = selected[seq_i];
+                    if (src_idx == size_t(req.seed_source_frame))
+                        seed_seq_idx = static_cast<int>(seq_i);
+
+                    std::filesystem::path img_path;
+                    int fw = frame_w;
+                    int fh = frame_h;
+                    if (source->kind() == CaptureSourceKind::TersusMcap) {
+                        const auto bytes = source->readEncoded(req.lens, src_idx);
+                        if (bytes.empty())
+                            throw std::runtime_error("Failed reading MCAP frame " + std::to_string(src_idx));
+                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                        std::ofstream out(core::native_fs::native_path(img_path), std::ios::binary);
+                        if (!out)
+                            throw std::runtime_error("Cannot stage frame for SAM 2 tracking: " +
+                                                     core::path_to_utf8(img_path));
+                        out.write(reinterpret_cast<const char*>(bytes.data()),
+                                  static_cast<std::streamsize>(bytes.size()));
+                        if (fw <= 0 || fh <= 0) {
+                            const auto [pw, ph, pc] = core::probe_image_info(img_path);
+                            (void)pc;
+                            fw = pw;
+                            fh = ph;
+                        }
+                    } else if (source->kind() == CaptureSourceKind::ImageFolder) {
+                        const auto bytes = source->readEncoded(req.lens, src_idx);
+                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                        std::ofstream out(core::native_fs::native_path(img_path), std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(bytes.data()),
+                                  static_cast<std::streamsize>(bytes.size()));
+                        if (fw <= 0 || fh <= 0) {
+                            const auto [pw, ph, pc] = core::probe_image_info(img_path);
+                            (void)pc;
+                            fw = pw;
+                            fh = ph;
+                        }
+                    } else {
+                        const auto prev = source->readPreview(req.lens, src_idx, 1024);
+                        if (!prev.is_valid())
+                            throw std::runtime_error("Failed decoding video frame " + std::to_string(src_idx));
+                        fw = static_cast<int>(prev.shape()[1]);
+                        fh = static_cast<int>(prev.shape()[0]);
+                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                        core::save_image_u8(img_path, prev, 95);
+                    }
+
+                    preprocessing::VideoMaskFrame vf;
+                    vf.image_path = std::move(img_path);
+                    vf.width = fw;
+                    vf.height = fh;
+                    vf.time_seconds = source->frameTime(req.lens, src_idx);
+                    vm_frames.push_back(std::move(vf));
+
+                    if ((seq_i % 16 == 0) || (seq_i + 1 == selected.size())) {
+                        std::lock_guard lock(impl_->mutex);
+                        impl_->status.completed = seq_i + 1;
+                        impl_->status.progress = 0.15 * double(seq_i + 1) / double(selected.size());
+                    }
+                }
+
+                preprocessing::ImageCircle circle{};
+                if (req.apply_lens_circle && lens_info.is_fisheye && frame_w > 0 && frame_h > 0) {
+                    const double min_d = double(std::min(frame_w, frame_h));
+                    circle.center_x = lens_info.cx > 0.0 ? (lens_info.cx / double(frame_w)) : 0.5;
+                    circle.center_y = lens_info.cy > 0.0 ? (lens_info.cy / double(frame_h)) : 0.5;
+                    circle.radius_x = req.circle_radius_fraction * min_d / double(frame_w);
+                    circle.radius_y = req.circle_radius_fraction * min_d / double(frame_h);
+                }
+
+                preprocessing::VideoMaskOptions vm_opts;
+                vm_opts.enabled = true;
+                vm_opts.weights = req.weights;
+                vm_opts.allow_download = false;
+                vm_opts.recenter_fisheye = false;
+                vm_opts.dilation_radius = std::clamp(req.dilation_radius, 0, 64);
+                vm_opts.profile = req.keep_subject ? preprocessing::VideoMaskProfile::Subject
+                                                   : preprocessing::VideoMaskProfile::Operator;
+                vm_opts.direction = req.direction;
+                vm_opts.keep_subject = req.keep_subject;
+                vm_opts.cancel_requested = [this]() { return impl_->cancel_flag.load(std::memory_order_acquire); };
+                vm_opts.progress = [this, t_start](const preprocessing::VideoMaskProgress& p) {
+                    std::lock_guard lock(impl_->mutex);
+                    impl_->status.stage = videoMaskStageName(p.stage);
+                    impl_->status.completed = p.completed;
+                    impl_->status.total = p.total;
+                    if (p.total > 0)
+                        impl_->status.progress = 0.15 + 0.85 * (double(p.completed) / double(p.total));
+                    impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+                };
+
+                if (!req.points.empty() || req.box.has_value() || req.seed_mask.is_valid()) {
+                    preprocessing::VideoMaskSeedPrompt prompt;
+                    prompt.frame = seed_seq_idx;
+                    prompt.points = req.points;
+                    prompt.box = req.box;
+                    prompt.mask = req.seed_mask;
+                    vm_opts.prompt = std::move(prompt);
+                }
+
+                vm_opts.mask_ready = [this, &selected, &masks_dir, req_lens = req.lens,
+                                      prev_sz = req.preview_mask_size, circle](
+                                         const size_t seq_idx,
+                                         const core::Tensor& keep_mask_u8,
+                                         const float score,
+                                         const bool found) {
+                    if (seq_idx >= selected.size() || !keep_mask_u8.is_valid())
+                        return;
+                    const uint64_t src_idx = selected[seq_idx];
+                    const auto cpu_keep = keep_mask_u8.device() == core::Device::CPU
+                                              ? keep_mask_u8.contiguous()
+                                              : keep_mask_u8.cpu().contiguous();
+                    const int mh = static_cast<int>(cpu_keep.shape()[0]);
+                    const int mw = static_cast<int>(cpu_keep.shape()[1]);
+                    const auto mask_path = masks_dir / std::format("lens{}_{:06}.png", req_lens + 1, src_idx);
+                    if (mw > 0 && mh > 0) {
+                        (void)core::save_png(mask_path, cpu_keep.ptr<uint8_t>(), mw, mh, 1, 8, 1);
+                    }
+                    auto prev_mask = downsampleMaskNearest(cpu_keep, prev_sz);
+                    const float masked_frac = computeMaskedFractionInCircle(
+                        prev_mask, circle.center_x, circle.center_y, circle.radius_x, circle.radius_y);
+
+                    std::lock_guard lock(impl_->mutex);
+                    impl_->preview_masks[src_idx] = std::move(prev_mask);
+                    impl_->mask_paths[src_idx] = mask_path;
+                    if (seq_idx < impl_->coverage.size()) {
+                        impl_->coverage[seq_idx].found = found;
+                        impl_->coverage[seq_idx].score = score;
+                        impl_->coverage[seq_idx].masked_fraction = masked_frac;
+                    }
+                };
+
+                const cudaError_t err_stream = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+                if (err_stream != cudaSuccess)
+                    throw std::runtime_error(std::string("cudaStreamCreate failed: ") + cudaGetErrorString(err_stream));
+
+                auto report = preprocessing::mask_video_sequence(vm_frames, circle, vm_opts, stream);
+                cudaStreamSynchronize(stream);
+                cudaStreamDestroy(stream);
+                stream = nullptr;
+
+                // Clean up temporary staged source JPEGs immediately; keep compact masks/*.png.
+                removeDirQuietly(frames_dir);
+                {
+                    std::lock_guard lock(impl_->mutex);
+                    impl_->staging_frames_dir.clear();
+                }
+
+                if (!report) {
+                    const auto msg = report.error().user_message().empty()
+                                         ? report.error().detail()
+                                         : report.error().user_message();
+                    fail(std::string(msg));
+                    return;
+                }
+
+                std::lock_guard lock(impl_->mutex);
+                impl_->status.running = false;
+                impl_->status.done = true;
+                impl_->status.cancelled = impl_->cancel_flag.load(std::memory_order_acquire);
+                impl_->status.stage = impl_->status.cancelled ? "cancelled" : "done";
+                impl_->status.completed = selected.size();
+                impl_->status.total = selected.size();
+                impl_->status.progress = 1.0;
+                impl_->status.warning = report->warning;
+                impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+                LOG_INFO("CaptureMaskRangeJob completed: lens={} frames={} wall={:.2f}s warning='{}'",
+                         req.lens + 1, selected.size(), impl_->status.wall_seconds, report->warning);
+            } catch (const std::exception& e) {
+                if (stream) {
+                    cudaStreamSynchronize(stream);
+                    cudaStreamDestroy(stream);
+                }
+                removeDirQuietly(frames_dir);
+                fail(e.what());
+            }
+        });
+    }
+
+    std::shared_ptr<CaptureMaskRangeJob> CaptureSource::maskRange(
+        const core::CaptureRange& range,
+        CaptureMaskRangeRequest request) const {
+        auto job = std::make_shared<CaptureMaskRangeJob>();
+        job->start(shared_from_this(), range, std::move(request));
+        return job;
+    }
+
+} // namespace lfs::slam

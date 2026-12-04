@@ -1,0 +1,52 @@
+/* Capture Timeline (bottom dock): lens monitors on the left, shared time lanes on the right. */
+body { width: 100%; height: 100%; }
+#content-wrap { overflow: hidden; height: 100%; }
+#content { display: flex; flex-direction: column; height: 100%; padding: 4dp 8dp 4dp 8dp; box-sizing: border-box; }
+.cs-dock { display: flex; flex-direction: row; gap: 10dp; flex: 1 1 0; min-height: 0; height: 100%; overflow: hidden; }
+.cs-spacer { flex: 1 1 0; min-width: 4dp; }
+
+.cs-media { display: flex; flex-direction: column; flex: 0 0 auto; width: 540px; min-height: 0; height: 100%; overflow: hidden; }
+.cs-wells { display: flex; flex-direction: row; gap: 6dp; flex: 1 1 0; min-height: 0; align-items: flex-start; }
+.cs-well { position: relative; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; background-color: #14161a; }
+.cs-well-img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.cs-well-label { display: block; position: absolute; z-index: 2; pointer-events: none; left: 6dp; right: 6dp; top: 4dp; height: 17dp; font-size: 11dp; color: #eeeeee; background-color: #16181dcc; padding: 1dp 5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-well-foot { display: block; position: absolute; z-index: 2; pointer-events: none; left: 6dp; bottom: 4dp; height: 16dp; font-size: 10.5dp; color: #dfe3ea; background-color: #16181dcc; padding: 0 5dp; white-space: nowrap; }
+.cs-well-empty { position: absolute; pointer-events: none; left: 8dp; right: 8dp; top: 46%; text-align: center; font-size: 11dp; color: #8f97a6; }
+.cs-legend { display: flex; flex-direction: row; height: 16dp; line-height: 16dp; font-size: 10dp; margin-top: 3dp; flex-shrink: 0; white-space: nowrap; overflow: hidden; gap: 8dp; }
+
+.cs-lanes { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; }
+.cs-transport { display: flex; flex-direction: row; align-items: center; gap: 5dp; height: 22dp; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
+.cs-tbtn { width: 22dp; height: 19dp; padding: 0; line-height: 17dp; font-size: 9dp; }
+.cs-play { width: 26dp; }
+.cs-time { font-size: 12dp; font-weight: bold; margin-left: 3dp; }
+.cs-tsep { display: block; width: 1dp; height: 13dp; margin: 0 3dp; }
+.cs-tk { font-size: 10dp; }
+.cs-tv { font-size: 11dp; }
+.cs-kept { font-weight: bold; }
+.cs-tdim { font-size: 10.5dp; flex: 0 0 auto; white-space: nowrap; }
+.cs-time, .cs-tk, .cs-tv, .cs-tbtn, .cs-state, .cs-state-dot, .cs-tsep, .cs-suggest-chip { flex-shrink: 0; }
+.cs-state { font-size: 12dp; font-weight: bold; }
+.cs-state-dot { display: block; width: 8dp; height: 8dp; flex-shrink: 0; }
+.cs-suggest-chip { display: inline-block; font-size: 11dp; font-weight: bold; padding: 1dp 10dp; border-width: 1.5dp; cursor: pointer; transition: background-color 0.12s quadratic-out; }
+
+.cs-stack { display: flex; flex-direction: row; flex: 1 1 0; min-height: 0; margin-top: 3dp; }
+.cs-labels { display: flex; flex-direction: column; width: 62dp; flex-shrink: 0; gap: 2dp; }
+.cs-lab { display: block; font-size: 10dp; text-align: right; padding-right: 7dp; white-space: nowrap; }
+.cs-texcol { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; gap: 2dp; }
+.cs-tex { display: block; width: 100%; flex-shrink: 0; }
+.cs-lab-film, .cs-tex-film { height: 48dp; line-height: 48dp; }
+.cs-lab-motion, .cs-tex-motion { height: 28dp; line-height: 28dp; }
+.cs-lab-sharp, .cs-tex-sharp { height: 18dp; line-height: 18dp; }
+.cs-lab-mask, .cs-tex-mask { height: 15dp; line-height: 15dp; }
+.cs-lab-range, .cs-tex-range { height: 16dp; line-height: 16dp; }
+.cs-lab-slam, .cs-tex-slam { height: 15dp; line-height: 15dp; }
+.cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
+.cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
+.cs-hit { position: absolute; z-index: 4; left: 0; right: 0; top: 0; bottom: 0; cursor: pointer; }
+.cs-axis { position: relative; display: block; height: 14dp; line-height: 14dp; margin-top: 2dp; font-size: 9.5dp; flex-shrink: 0; }
+.cs-tick { position: absolute; top: 0; width: 1dp; height: 4dp; }
+.cs-tick-l { position: absolute; top: 1dp; white-space: nowrap; }
+.cs-inset { display: none; position: absolute; z-index: 5; right: 4dp; top: 0; width: 46%; height: 62dp; padding: 3dp; pointer-events: none; }
+.cs-inset-tex { display: block; width: 100%; height: 42dp; }
+.cs-inset-label { display: block; font-size: 10.5dp; height: 14dp; line-height: 14dp; margin-top: 2dp; white-space: nowrap; }
+.cs-status { display: block; height: 15dp; line-height: 15dp; font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }

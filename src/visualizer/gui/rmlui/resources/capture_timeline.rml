@@ -1,0 +1,77 @@
+<rml>
+<head>
+  <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/rcss" href="capture_timeline.rcss"/>
+</head>
+<body template="docked-panel" data-model="capture_timeline">
+  <div id="cs-dock" class="cs-dock">
+
+    <div id="cs-media" class="cs-media">
+      <div class="cs-wells">
+        <div id="cs-well-0" class="cs-well">
+          <div id="cs-img-0" class="cs-well-img"></div>
+          <span class="cs-well-label">{{lens0_label}}</span>
+          <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
+          <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
+        </div>
+        <div id="cs-well-1" class="cs-well" data-if="show_second_well">
+          <div id="cs-img-1" class="cs-well-img"></div>
+          <span class="cs-well-label">{{lens1_label}}</span>
+          <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
+          <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
+        </div>
+      </div>
+      <div class="cs-legend">
+        <span>{{legend_left}}</span>
+        <span class="cs-spacer"></span>
+        <span>{{legend_right}}</span>
+      </div>
+    </div>
+
+    <div id="cs-lanes" class="cs-lanes">
+      <div class="cs-transport">
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode">&#x25C0;</button>
+        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode">{{play_glyph}}</button>
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode">&#x25B6;</button>
+        <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
+        <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
+        <span class="cs-time">{{time_text}}</span>
+        <span class="cs-tsep" data-if="show_inout"></span>
+        <span class="cs-tk" data-if="show_inout">@tr:capture.range_in</span><span class="cs-tv" data-if="show_inout">{{in_text}}</span>
+        <span class="cs-tk" data-if="show_inout">@tr:capture.range_out</span><span class="cs-tv" data-if="show_inout">{{out_text}}</span>
+        <span class="cs-tsep" data-if="show_kept"></span>
+        <span class="cs-tv cs-kept" data-if="show_kept">{{kept_text}}</span>
+        <span class="cs-spacer"></span>
+        <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
+        <span class="cs-tdim" data-if="!show_chip">{{right_text}}</span>
+      </div>
+      <div class="cs-stack">
+        <div class="cs-labels">
+          <span class="cs-lab cs-lab-film" data-if="show_film">@tr:capture.lane_lens1</span>
+          <span class="cs-lab cs-lab-motion">@tr:capture.lane_motion</span>
+          <span class="cs-lab cs-lab-sharp" data-if="show_sharp">@tr:capture.lane_sharpness</span>
+          <span class="cs-lab cs-lab-mask" data-if="show_mask_lane">@tr:capture.lane_mask</span>
+          <span class="cs-lab cs-lab-range">@tr:capture.lane_range</span>
+          <span class="cs-lab cs-lab-slam">SLAM</span>
+        </div>
+        <div id="cs-texcol" class="cs-texcol">
+          <div id="cs-tex-film" class="cs-tex cs-tex-film" data-if="show_film"></div>
+          <div id="cs-tex-motion" class="cs-tex cs-tex-motion"></div>
+          <div id="cs-tex-sharp" class="cs-tex cs-tex-sharp" data-if="show_sharp"></div>
+          <div id="cs-tex-mask" class="cs-tex cs-tex-mask" data-if="show_mask_lane"></div>
+          <div id="cs-tex-range" class="cs-tex cs-tex-range"></div>
+          <div id="cs-tex-slam" class="cs-tex cs-tex-slam"></div>
+          <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
+          <div id="cs-hit" class="cs-hit"></div>
+          <div id="cs-inset" class="cs-inset">
+            <div id="cs-inset-tex" class="cs-inset-tex"></div>
+            <span class="cs-inset-label">{{inset_text}}</span>
+          </div>
+        </div>
+      </div>
+      <div id="cs-axis" class="cs-axis"></div>
+      <span class="cs-status">{{status_text}}</span>
+    </div>
+  </div>
+</body>
+</rml>
