@@ -188,3 +188,41 @@ TEST(Gravity, PortraitCameraDownUsesDisplayBasis) {
         EXPECT_LT(glm::length(gravity.rotation * expected - glm::dvec3(0, 1, 0)), 1e-8);
     }
 }
+
+TEST(Gravity, ActionCamera5ProStabilizedQ9IngestsAttitudeAndGravity) {
+    auto make_stabilized_packet = [&](uint64_t stamp_us, float w, float x, float y, float z, bool include_sensor_fps) {
+        std::string clip = bytes(1, bytes(1, "dvtm_ac204.proto") + bytes(10, "DJI OsmoAction5 Pro")) +
+                           bytes(9, varint(1 << 3) + varint(1)); // EIS active
+        if (include_sensor_fps)
+            clip += bytes(11, real(1, 120.0f));
+        const std::string q9 = real(1, w) + real(2, x) + real(3, y) + real(4, z);
+        return bytes(1, clip) +
+               bytes(2, bytes(3, real(3, 29.97f))) +
+               bytes(3, bytes(1, varint(2 << 3) + varint(stamp_us)) + bytes(2, bytes(9, q9)));
+    };
+
+    // Stabilized clip without clip.11 (sensor_fps omitted when EIS is active).
+    Motion m;
+    const float half_ang = float(10.0 * std::numbers::pi / 360.0);
+    m.ingest(make_stabilized_packet(1000000, 1.0f, 0.0f, 0.0f, 0.0f, false), 0.0);
+    m.ingest(make_stabilized_packet(1033367, std::cos(half_ang), 0.0f, 0.0f, std::sin(half_ang), false), 0.033367);
+    m.ingest(make_stabilized_packet(1066733, std::cos(2.0f * half_ang), 0.0f, 0.0f, std::sin(2.0f * half_ang), false), 0.066733);
+
+    EXPECT_TRUE(m.isStabilizedAttitude());
+    EXPECT_FALSE(m.isGimbalAttitude());
+    EXPECT_EQ(m.sampleCount(), 3u);
+    const auto q = m.orientation(0.033367);
+    ASSERT_TRUE(q.has_value());
+    EXPECT_NEAR(glm::length(*q), 1.0, 1e-6);
+    const auto down = m.downOptical(0.0);
+    ASSERT_TRUE(down.has_value());
+    EXPECT_NEAR(down->x, 0.0, 1e-6);
+    EXPECT_NEAR(down->y, 1.0, 1e-6);
+    EXPECT_NEAR(down->z, 0.0, 1e-6);
+
+    // Even if sensor_fps is present, EIS active must remain stabilized and never enter raw IMU mode.
+    Motion m_with_fps;
+    m_with_fps.ingest(make_stabilized_packet(1000000, 1.0f, 0.0f, 0.0f, 0.0f, true), 0.0);
+    EXPECT_TRUE(m_with_fps.isStabilizedAttitude());
+    EXPECT_EQ(m_with_fps.sampleCount(), 1u);
+}

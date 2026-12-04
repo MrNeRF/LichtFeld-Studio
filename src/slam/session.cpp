@@ -126,7 +126,7 @@ namespace lfs::slam {
             to.depth_memory_total_bytes = from.depth_memory_total_bytes + to.depth_memory_keyframe_preview_bytes;
             to.depth_memory_cached_views = from.depth_memory_cached_views;
             to.depth_memory_evicted_views = from.depth_memory_evicted_views;
-            if (to.gravity_alignment.source != GravitySource::Imu &&
+            if ((to.gravity_alignment.source != GravitySource::Imu || to.gravity_alignment.stabilized_imu) &&
                 from.gravity_alignment.available &&
                 from.gravity_alignment.source == GravitySource::VisualNormals) {
                 to.gravity_alignment = from.gravity_alignment;

@@ -101,6 +101,15 @@ namespace lfs::slam::engine {
         double huber_delta = 2.5;                                 // Huber threshold in sigma units
     };
 
+    // 1-DOF scalar baseline distance prior between two camera centers ||c_b - c_a|| = target_distance.
+    // Locks monocular scale gauge cleanly without overconstraining relative rotation or direction.
+    struct BaDistPrior {
+        int pose_a = 0;
+        int pose_b = 0;
+        double target_distance = 0.0;
+        double inv_var = 0.0;
+    };
+
     struct BaOptions {
         int max_iterations = 12;
         int second_pass_iterations = 6;
@@ -109,7 +118,8 @@ namespace lfs::slam::engine {
         double budget_seconds = 0.0; // 0 = unbounded
         double initial_lambda = 1e-3;
         bool reject_outliers = true;
-        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, cx, cy, k1, k2) in Schur LM.
+        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
+        bool optimize_principal_point = true;  // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
     };
 
     struct BaStats {
@@ -136,7 +146,8 @@ namespace lfs::slam::engine {
         std::stop_token stop = {},
         CameraModel* refined_camera = nullptr,
         const std::vector<BaPosPrior>& pos_priors = {},
-        const std::vector<BaAbsRotPrior>& abs_rot_priors = {});
+        const std::vector<BaAbsRotPrior>& abs_rot_priors = {},
+        const std::vector<BaDistPrior>& dist_priors = {});
 
     struct PoseGraphNode {
         uint32_t kf_id = 0;

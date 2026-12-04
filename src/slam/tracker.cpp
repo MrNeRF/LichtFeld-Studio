@@ -118,6 +118,7 @@ namespace lfs::slam {
         std::mutex extractor_mutex;
         CaptureMotion motion;
         GravityEstimator gravity;
+        bool gravity_is_stabilized = false;
 
         std::stop_token stop_token;
         std::filesystem::path camera_image_directory;
@@ -526,8 +527,9 @@ namespace lfs::slam {
                     ++it;
             }
 
-            const auto imu_est = gravity.estimate(state.trajectory);
-            if (imu_est.available) {
+            auto imu_est = gravity.estimate(state.trajectory);
+            imu_est.stabilized_imu = gravity_is_stabilized;
+            if (imu_est.available && (!imu_est.stabilized_imu || state.gravity_alignment.source != GravitySource::VisualNormals)) {
                 state.gravity_alignment = imu_est;
             } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
                 const auto visual = estimateVisualGravityFromPoses(state.trajectory, nullptr, 0, state.display_rotation);
@@ -697,8 +699,10 @@ namespace lfs::slam {
         state.jpeg_ms = 0.0;
         if (frame.gravity_down_optical) {
             p.gravity.down_camera[frame.timestamp] = *frame.gravity_down_optical;
-            p.gravity.source = frame.attitude_is_gimbal ? "DJI gimbal attitude; reference down +Z"
-                                                        : "DJI frame q9; reference down +Z";
+            p.gravity_is_stabilized = frame.attitude_is_stabilized;
+            p.gravity.source = frame.attitude_is_gimbal       ? "DJI gimbal attitude; reference down +Z"
+                               : frame.attitude_is_stabilized ? "DJI stabilized frame q9; reference down +Z"
+                                                              : "DJI frame q9; reference down +Z";
         }
 
         // Initialize camera intrinsics metadata on first frame.
@@ -771,7 +775,8 @@ namespace lfs::slam {
         fdata.source_pts = frame.source_pts;
         fdata.source_image_path = frame.source_image_path;
         fdata.source_mask_path = frame.source_mask_path;
-        fdata.motion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu, frame.attitude_is_gimbal);
+        fdata.motion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu,
+                                      frame.attitude_is_gimbal, frame.attitude_is_stabilized);
         fdata.observations.reserve(keypoints.size());
         fdata.descriptors.reserve(keypoints.size() * kRootSiftDim);
 

@@ -283,7 +283,36 @@ namespace lfs::slam {
                         report["calibration_profiles"] = report["calibration_profiles"].get<size_t>() + result.dji_osmo.back().dewarp_profiles.size();
                         report["status"] = "DJI Osmo 360 lens profiles and module rotations loaded. Lens projection, track assignment and baseline still need validation before shared-rig tracking.";
                     } else {
-                        report["metadata_streams"].push_back({{"stream_index", stream}, {"schema", schema}, {"product", product}});
+                        const auto clip_bytes = dji::field(bytes, 1).bytes;
+                        const auto eis_field = dji::field(clip_bytes, 9);
+                        const bool eis_known = eis_field.number != 0;
+                        const uint64_t eis_status = eis_known ? dji::field(eis_field.bytes, 1).integer : 0;
+                        const auto frame_bytes = dji::field(bytes, 3).bytes;
+                        const auto cam_bytes = dji::field(frame_bytes, 2).bytes;
+                        const bool has_attitude =
+                            !dji::field(cam_bytes, 9).bytes.empty() ||
+                            !dji::field(dji::field(frame_bytes, 3).bytes, 2).bytes.empty() ||
+                            !dji::field(dji::field(frame_bytes, 4).bytes, 4).bytes.empty();
+                        const bool has_accelerometer = !dji::field(cam_bytes, 10).bytes.empty();
+                        const auto zoom_bytes = dji::field(dji::field(cam_bytes, 5).bytes, 1).bytes;
+                        const bool has_digital_zoom = zoom_bytes.size() == 4;
+                        const double raw_zoom = has_digital_zoom ? double(dji::readFloat(zoom_bytes)) : 1.0;
+                        const double digital_zoom =
+                            (std::isfinite(raw_zoom) && raw_zoom >= 0.5 && raw_zoom <= 8.0) ? raw_zoom : 1.0;
+                        const bool is_action_cam =
+                            (schema == "dvtm_ac203.proto" && product == "DJI OsmoAction4") ||
+                            (schema == "dvtm_ac204.proto" && product == "DJI OsmoAction5 Pro");
+                        nlohmann::json stream_info = {
+                            {"stream_index", stream},
+                            {"schema", schema},
+                            {"product", product},
+                            {"has_attitude", has_attitude},
+                            {"has_accelerometer", has_accelerometer}};
+                        if (eis_known)
+                            stream_info["eis_status"] = eis_status;
+                        if (has_digital_zoom)
+                            stream_info["digital_zoom"] = digital_zoom;
+                        report["metadata_streams"].push_back(std::move(stream_info));
                         try {
                             if (report["video_tracks"].size() != 1 || dji_tracks.size() != 1)
                                 throw std::runtime_error("Multiple camera tracks require a validated rig calibration");
@@ -305,12 +334,23 @@ namespace lfs::slam {
                                     est.model = Calibration::Model::Pinhole;
                                     est.width = w;
                                     est.height = h;
-                                    const double focal = 0.60 * std::hypot(double(w), double(h));
+                                    // Action cameras with EIS active crop/dewarp an ultra-wide fisheye sensor
+                                    // to a ~95-115 deg rectilinear FOV scaled by digital zoom, rather than a
+                                    // generic 72 deg smartphone/DSLR FOV (0.60 * diag).
+                                    const double diag_factor =
+                                        (is_action_cam && eis_known && eis_status != 0)
+                                            ? std::clamp(0.38 * digital_zoom, 0.30, 1.50)
+                                            : 0.60;
+                                    const double focal = diag_factor * std::hypot(double(w), double(h));
                                     est.fx = focal;
                                     est.fy = focal;
                                     est.cx = 0.5 * double(w);
                                     est.cy = 0.5 * double(h);
-                                    est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                                    if (eis_known && eis_status != 0 && has_attitude) {
+                                        est.source = "Automatic pinhole estimate (DJI stabilization active; embedded attitude available for calibration)";
+                                    } else {
+                                        est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                                    }
                                     est.centered_principal_point = true;
                                     result.tracking_calibration = est;
                                     report["tracking_calibration_ready"] = true;

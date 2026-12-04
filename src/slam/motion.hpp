@@ -33,16 +33,24 @@ namespace lfs::slam {
                     (schema == "dvtm_ac203.proto" && product == "DJI OsmoAction4") ||
                     (schema == "dvtm_ac204.proto" && product == "DJI OsmoAction5 Pro");
                 if (is_action_cam) {
+                    const auto eis = field(clip, 9);
+                    const bool eis_on = eis.number && field(eis.bytes, 1).integer != 0;
                     const auto sensor = field(field(clip, 11).bytes, 1).bytes;
                     const auto stream = field(field(packet, 2).bytes, 3).bytes;
                     const auto video = field(stream, 3).bytes;
-                    if (sensor.size() != 4 || video.size() != 4)
+                    if (!eis_on && sensor.size() == 4 && video.size() == 4) {
+                        sensor_fps_ = readFloat(sensor);
+                        video_fps_ = readFloat(video);
+                        if (std::isfinite(sensor_fps_) && std::isfinite(video_fps_) && sensor_fps_ >= 1 && video_fps_ >= 1)
+                            mode_ = Mode::ActionCamera;
+                    } else if (eis_on || sensor.size() != 4) {
+                        // Stabilized (EIS/RockSteady) or per-frame-only action-camera recording:
+                        // ingest per-frame fused q9 attitude/gravity rather than unstabilized
+                        // high-rate IMU batches.
+                        mode_ = Mode::ActionCameraStabilized;
+                    }
+                    if (mode_ == Mode::Unsupported)
                         return;
-                    sensor_fps_ = readFloat(sensor);
-                    video_fps_ = readFloat(video);
-                    if (!std::isfinite(sensor_fps_) || !std::isfinite(video_fps_) || sensor_fps_ < 1 || video_fps_ < 1)
-                        return;
-                    mode_ = Mode::ActionCamera;
                 } else if (schema.starts_with("dvtm_")) {
                     mode_ = Mode::DroneGimbal;
                 } else {
@@ -61,6 +69,10 @@ namespace lfs::slam {
 
             if (mode_ == Mode::DroneGimbal) {
                 ingestDroneFrame(frame, stamp.integer, packet_time);
+                return;
+            }
+            if (mode_ == Mode::ActionCameraStabilized) {
+                ingestActionCameraStabilizedFrame(frame, stamp.integer, packet_time);
                 return;
             }
 
@@ -134,20 +146,21 @@ namespace lfs::slam {
         std::optional<glm::dquat> orientation(double time) const {
             if (samples_.empty() || !std::isfinite(time))
                 return std::nullopt;
-            const double max_gap = mode_ == Mode::DroneGimbal ? 0.15 : 0.02;
+            const bool frame_rate_samples = mode_ == Mode::DroneGimbal || mode_ == Mode::ActionCameraStabilized;
+            const double max_gap = frame_rate_samples ? 0.15 : 0.02;
             const auto it = std::lower_bound(samples_.begin(), samples_.end(), time,
                                              [](const auto& sample, double t) { return sample.time < t; });
             glm::dquat native;
             if (it != samples_.end() && std::abs(it->time - time) <= 1e-4) {
                 native = it->quaternion;
             } else if (it == samples_.begin()) {
-                if (mode_ == Mode::DroneGimbal && std::abs(it->time - time) <= 0.05)
+                if (frame_rate_samples && std::abs(it->time - time) <= 0.05)
                     native = it->quaternion;
                 else
                     return std::nullopt;
             } else if (it == samples_.end()) {
                 const auto& last = samples_.back();
-                if (mode_ == Mode::DroneGimbal && std::abs(last.time - time) <= 0.05)
+                if (frame_rate_samples && std::abs(last.time - time) <= 0.05)
                     native = last.quaternion;
                 else
                     return std::nullopt;
@@ -172,25 +185,26 @@ namespace lfs::slam {
         std::optional<glm::dvec3> downOptical(double time) const {
             if (gravity_samples_.empty() || !std::isfinite(time))
                 return {};
+            const bool frame_rate_samples = mode_ == Mode::DroneGimbal || mode_ == Mode::ActionCameraStabilized;
             auto it = std::lower_bound(gravity_samples_.begin(), gravity_samples_.end(), time,
                                        [](const auto& sample, double t) { return sample.time < t; });
             glm::dquat q;
             if (it != gravity_samples_.end() && std::abs(it->time - time) <= 1e-4) {
                 q = it->quaternion;
             } else if (it == gravity_samples_.end()) {
-                if (mode_ == Mode::DroneGimbal && std::abs(gravity_samples_.back().time - time) <= 0.05)
+                if (frame_rate_samples && std::abs(gravity_samples_.back().time - time) <= 0.05)
                     q = gravity_samples_.back().quaternion;
                 else
                     return {};
             } else if (it == gravity_samples_.begin()) {
-                if (mode_ == Mode::DroneGimbal && std::abs(it->time - time) <= 0.05)
+                if (frame_rate_samples && std::abs(it->time - time) <= 0.05)
                     q = it->quaternion;
                 else
                     return {};
             } else {
                 const auto before = std::prev(it);
                 const double gap = it->time - before->time;
-                if (gap <= 0 || (mode_ == Mode::DroneGimbal && gap > 0.25))
+                if (gap <= 0 || (frame_rate_samples && gap > 0.25))
                     return {};
                 q = glm::slerp(before->quaternion, it->quaternion, (time - before->time) / gap);
             }
@@ -221,11 +235,13 @@ namespace lfs::slam {
         size_t sampleCount() const { return sample_count_; }
         size_t gpsSampleCount() const { return gps_sample_count_; }
         bool isGimbalAttitude() const { return mode_ == Mode::DroneGimbal; }
+        bool isStabilizedAttitude() const { return mode_ == Mode::ActionCameraStabilized; }
 
     private:
         enum class Mode : uint8_t {
             Unsupported,
             ActionCamera,
+            ActionCameraStabilized,
             DroneGimbal,
         };
 
@@ -246,6 +262,48 @@ namespace lfs::slam {
             double rel_alt_m = 0.0;
             bool has_rel_alt = false;
         };
+
+        void ingestActionCameraStabilizedFrame(std::string_view frame, uint64_t stamp_us, std::optional<double> packet_time) {
+            using namespace dji;
+            const double sample_time = (packet_time && std::isfinite(*packet_time) && *packet_time >= 0.0)
+                                           ? *packet_time
+                                           : (double(stamp_us) - double(*first_timestamp_)) * 1e-6;
+            if (!std::isfinite(sample_time))
+                return;
+            try {
+                const auto q9_bytes = field(field(frame, 2).bytes, 9).bytes;
+                if (q9_bytes.empty())
+                    return;
+                glm::dquat q9(0, 0, 0, 0);
+                unsigned present = 0;
+                for (const auto& component : fields(q9_bytes)) {
+                    if (component.number >= 1 && component.number <= 4 && component.wire == 5) {
+                        const double v = readFloat(component.bytes);
+                        if (component.number == 1)
+                            q9.w = v;
+                        else
+                            q9[int(component.number) - 2] = v;
+                        present |= 1u << (component.number - 1);
+                    }
+                }
+                const double norm = glm::length(q9);
+                if (present != 0 && std::isfinite(norm) && norm > 0.5 && norm < 1.5 &&
+                    (samples_.empty() || sample_time > samples_.back().time)) {
+                    q9 = glm::normalize(q9);
+                    if (!samples_.empty() && glm::dot(q9, samples_.back().quaternion) < 0.0)
+                        q9 = -q9;
+                    samples_.push_back({sample_time, q9});
+                    gravity_samples_.push_back({sample_time, q9});
+                    ++sample_count_;
+                    while (samples_.size() > 4000)
+                        samples_.pop_front();
+                    while (gravity_samples_.size() > 4000)
+                        gravity_samples_.pop_front();
+                }
+            } catch (const std::runtime_error&) {
+                // Malformed optional attitude telemetry must not stop video tracking.
+            }
+        }
 
         void ingestDroneFrame(std::string_view frame, uint64_t stamp_us, std::optional<double> packet_time) {
             using namespace dji;

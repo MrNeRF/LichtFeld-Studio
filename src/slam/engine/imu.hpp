@@ -58,6 +58,7 @@ namespace lfs::slam::engine {
         bool tracking_rotation_prior = false;
         std::optional<Eigen::Vector3d> position_enu;
         bool attitude_is_gimbal = false;
+        bool attitude_is_stabilized = false;
     };
 
     // Integrate relative rotation R_{curr <- prev} in rig/camera frame from
