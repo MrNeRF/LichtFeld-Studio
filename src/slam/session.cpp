@@ -650,6 +650,13 @@ namespace lfs::slam {
                 poll();
                 bool ready = required();
                 poll();
+                // Do not let one-time model download or initialization inside required() consume
+                // the post-tracking depth admission budget.
+                {
+                    std::lock_guard lock(mutex);
+                    began = Clock::now();
+                    final_drain_started = began;
+                }
                 while (ready && !stop.stop_requested() && !processing_stop.stop_requested() && !owner.final_drain_signal.load()) {
                     if (budget > 0 && seconds(began) >= budget)
                         break;

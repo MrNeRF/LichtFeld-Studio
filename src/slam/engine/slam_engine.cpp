@@ -4793,10 +4793,12 @@ namespace lfs::slam::engine {
                 if (spread < 120.0)
                     continue;
 
-                // If P3P found a large pose disagreement (e.g. a drifted/rotated wing!), do NOT discard it
-                // or inject bad pre-BA links: verify a bidirectional Sim3 loop seed to snap poses first!
+                // If P3P found a large pose disagreement on a genuinely non-local loop pair
+                // (e.g. a drifted/rotated wing!), do NOT discard it or inject bad pre-BA links:
+                // verify a bidirectional Sim3 loop seed to snap poses first!
                 const bool large_disagreement = rot_diff_deg > 10.0 || center_diff > 0.25 * median_depth;
-                if (large_disagreement && loop_seeds != nullptr && cnt >= 22 && spread >= 130.0) {
+                if (large_disagreement && loop_seeds != nullptr && candidates[ci].b >= candidates[ci].a + 25 &&
+                    cnt >= 22 && spread >= 130.0) {
                     std::vector<Sim3Observation> sim3_obs;
                     sim3_obs.reserve(matches.size());
                     for (const auto& [ia, ib] : matches) {
@@ -5005,15 +5007,17 @@ namespace lfs::slam::engine {
         return enriched_links;
     }
 
-    size_t SlamEngine::repairOutlierKeyframes() {
-        // Detect isolated single-keyframe pose glitches (e.g. temporal rotation spikes or
-        // sparsely observed keyframes) and repair them via temporal-neighbor P3P + pose-only BA,
-        // or prune unrecoverable corrupt keyframes before Global BA and export.
+    size_t SlamEngine::repairOutlierKeyframes(const bool post_ba_chord_repair) {
+        // Detect isolated single-keyframe pose glitches (e.g. temporal rotation spikes,
+        // sparsely observed keyframes, or post-BA isolated chord jumps left behind by loop-seam
+        // pruning) and repair them via temporal-neighbor P3P + pose-only BA, or prune
+        // unrecoverable corrupt keyframes before Global BA and export.
         struct KfInfo {
             uint32_t id = 0;
             std::shared_ptr<Keyframe> kf;
             size_t valid_obs = 0;
             bool is_spike = false;
+            bool is_chord_jump = false;
             bool flagged = false;
         };
         std::vector<KfInfo> kfs;
@@ -5034,7 +5038,7 @@ namespace lfs::slam::engine {
                                 ++valid;
                         }
                     }
-                    kfs.push_back({id, kf, valid, false, valid < 18});
+                    kfs.push_back({id, kf, valid, false, false, !post_ba_chord_repair && valid < 18});
                 }
             }
         }
@@ -5045,7 +5049,23 @@ namespace lfs::slam::engine {
         kf_ptrs.reserve(kfs.size());
         for (const auto& info : kfs)
             kf_ptrs.push_back(info.kf);
-        const GimbalWorldFit gimbal_fit = fitGimbalWorldRotation(kf_ptrs);
+        const GimbalWorldFit gimbal_fit = post_ba_chord_repair ? GimbalWorldFit{} : fitGimbalWorldRotation(kf_ptrs);
+
+        double med_step = 0.0;
+        if (post_ba_chord_repair) {
+            std::vector<double> consec_steps;
+            consec_steps.reserve(kfs.size());
+            for (size_t i = 1; i < kfs.size(); ++i) {
+                const double dt = kfs[i].kf->timestamp - kfs[i - 1].kf->timestamp;
+                if (dt > 0.0 && dt <= 2.0) {
+                    const double d = (kfs[i].kf->pose_cw.center() - kfs[i - 1].kf->pose_cw.center()).norm();
+                    if (std::isfinite(d) && d > 1e-6)
+                        consec_steps.push_back(d);
+                }
+            }
+            if (!consec_steps.empty())
+                med_step = medianOf(std::move(consec_steps));
+        }
 
         size_t flagged_count = 0;
         for (size_t i = 0; i < kfs.size(); ++i) {
@@ -5053,36 +5073,55 @@ namespace lfs::slam::engine {
                 const auto& prev = *kfs[i - 1].kf;
                 const auto& curr = *kfs[i].kf;
                 const auto& next = *kfs[i + 1].kf;
-                if (next.timestamp - prev.timestamp <= 4.0) {
-                    const double ang_prev =
-                        logSO3(curr.pose_cw.R * prev.pose_cw.R.transpose()).norm() * kRadToDeg;
-                    const double ang_next =
-                        logSO3(curr.pose_cw.R * next.pose_cw.R.transpose()).norm() * kRadToDeg;
-                    const double ang_span =
-                        logSO3(next.pose_cw.R * prev.pose_cw.R.transpose()).norm() * kRadToDeg;
-                    if (kfs[i].valid_obs < 40 && ang_prev > 30.0 && ang_next > 30.0 && ang_span < 20.0) {
-                        kfs[i].is_spike = true;
-                        kfs[i].flagged = true;
+                if (post_ba_chord_repair) {
+                    const double dt_prev = curr.timestamp - prev.timestamp;
+                    const double dt_next = next.timestamp - curr.timestamp;
+                    const double dt_span = next.timestamp - prev.timestamp;
+                    if (med_step > 1e-6 && dt_prev > 0.0 && dt_next > 0.0 &&
+                        dt_prev <= 1.2 && dt_next <= 1.2 && dt_span > 1e-6) {
+                        const double alpha = std::clamp(dt_prev / dt_span, 0.0, 1.0);
+                        const Eigen::Vector3d c_prev = prev.pose_cw.center();
+                        const Eigen::Vector3d c_next = next.pose_cw.center();
+                        const Eigen::Vector3d c_interp = (1.0 - alpha) * c_prev + alpha * c_next;
+                        const double dev = (curr.pose_cw.center() - c_interp).norm();
+                        const double span = (c_next - c_prev).norm();
+                        if (dev > std::max(0.45 * med_step, 0.30 * span)) {
+                            kfs[i].is_chord_jump = true;
+                            kfs[i].flagged = true;
+                        }
                     }
-                }
-                if (!kfs[i].is_spike && gimbal_fit.valid &&
-                    curr.motion.attitude_is_gimbal && curr.motion.world_from_camera_attitude &&
-                    prev.motion.world_from_camera_attitude && next.motion.world_from_camera_attitude) {
-                    const double g_curr =
-                        logSO3(curr.pose_cw.R * gimbal_fit.priorRcw(*curr.motion.world_from_camera_attitude).transpose())
-                            .norm() *
-                        kRadToDeg;
-                    const double g_prev =
-                        logSO3(prev.pose_cw.R * gimbal_fit.priorRcw(*prev.motion.world_from_camera_attitude).transpose())
-                            .norm() *
-                        kRadToDeg;
-                    const double g_next =
-                        logSO3(next.pose_cw.R * gimbal_fit.priorRcw(*next.motion.world_from_camera_attitude).transpose())
-                            .norm() *
-                        kRadToDeg;
-                    if (g_curr > 22.0 && g_prev < 15.0 && g_next < 15.0) {
-                        kfs[i].is_spike = true;
-                        kfs[i].flagged = true;
+                } else {
+                    if (next.timestamp - prev.timestamp <= 4.0) {
+                        const double ang_prev =
+                            logSO3(curr.pose_cw.R * prev.pose_cw.R.transpose()).norm() * kRadToDeg;
+                        const double ang_next =
+                            logSO3(curr.pose_cw.R * next.pose_cw.R.transpose()).norm() * kRadToDeg;
+                        const double ang_span =
+                            logSO3(next.pose_cw.R * prev.pose_cw.R.transpose()).norm() * kRadToDeg;
+                        if (kfs[i].valid_obs < 40 && ang_prev > 30.0 && ang_next > 30.0 && ang_span < 20.0) {
+                            kfs[i].is_spike = true;
+                            kfs[i].flagged = true;
+                        }
+                    }
+                    if (!kfs[i].is_spike && gimbal_fit.valid &&
+                        curr.motion.attitude_is_gimbal && curr.motion.world_from_camera_attitude &&
+                        prev.motion.world_from_camera_attitude && next.motion.world_from_camera_attitude) {
+                        const double g_curr =
+                            logSO3(curr.pose_cw.R * gimbal_fit.priorRcw(*curr.motion.world_from_camera_attitude).transpose())
+                                .norm() *
+                            kRadToDeg;
+                        const double g_prev =
+                            logSO3(prev.pose_cw.R * gimbal_fit.priorRcw(*prev.motion.world_from_camera_attitude).transpose())
+                                .norm() *
+                            kRadToDeg;
+                        const double g_next =
+                            logSO3(next.pose_cw.R * gimbal_fit.priorRcw(*next.motion.world_from_camera_attitude).transpose())
+                                .norm() *
+                            kRadToDeg;
+                        if (g_curr > 22.0 && g_prev < 15.0 && g_next < 15.0) {
+                            kfs[i].is_spike = true;
+                            kfs[i].flagged = true;
+                        }
                     }
                 }
             }
@@ -5183,7 +5222,38 @@ namespace lfs::slam::engine {
                             min_nbr_ang = std::min(min_nbr_ang, a);
                         }
                     }
-                    if (opt.inliers >= 15 && min_nbr_ang <= 25.0) {
+                    bool accept_pose = (opt.inliers >= 15 && min_nbr_ang <= 25.0);
+                    if (accept_pose && post_ba_chord_repair) {
+                        // Only accept a post-BA chord repair when temporal P3P has strong support
+                        // and moves the keyframe significantly closer to the unflagged chord.
+                        accept_pose = false;
+                        if (opt.inliers >= 25) {
+                            std::optional<size_t> left_ni, right_ni;
+                            for (const size_t ni : nbr_indices) {
+                                if (ni < i)
+                                    left_ni = left_ni ? std::max(*left_ni, ni) : ni;
+                                else if (ni > i)
+                                    right_ni = right_ni ? std::min(*right_ni, ni) : ni;
+                            }
+                            if (left_ni && right_ni) {
+                                const auto lkf = map_.getKeyframe(kfs[*left_ni].id);
+                                const auto rkf = map_.getKeyframe(kfs[*right_ni].id);
+                                if (lkf && rkf && rkf->timestamp > lkf->timestamp + 1e-6) {
+                                    const double alpha = std::clamp(
+                                        (kf->timestamp - lkf->timestamp) / (rkf->timestamp - lkf->timestamp),
+                                        0.0, 1.0);
+                                    const Eigen::Vector3d c_interp =
+                                        (1.0 - alpha) * lkf->pose_cw.center() + alpha * rkf->pose_cw.center();
+                                    const double old_dev = (kf->pose_cw.center() - c_interp).norm();
+                                    const double new_dev = (opt.pose_cw.center() - c_interp).norm();
+                                    if (new_dev < 0.65 * old_dev && old_dev > 0.25 * med_step) {
+                                        accept_pose = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (accept_pose) {
                         kf->pose_cw = opt.pose_cw;
                         for (uint32_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
                             const uint32_t lm_id = kf->landmark_ids[oi];
@@ -5210,12 +5280,14 @@ namespace lfs::slam::engine {
                         map_.dirty_keyframes.insert(kf->id);
                         did_repair = true;
                         ++repaired;
-                        LOG_INFO("Repaired outlier keyframe {} via temporal neighbor P3P ({} inliers, min_nbr_ang={:.1f}deg)",
+                        LOG_INFO("Repaired {} keyframe {} via temporal neighbor P3P ({} inliers, min_nbr_ang={:.1f}deg)",
+                                 post_ba_chord_repair ? "post-BA spike" : "outlier",
                                  kf->id, opt.inliers, min_nbr_ang);
                     }
                 }
             }
-            if (!did_repair && (kfs[i].valid_obs < 12 || (kfs[i].is_spike && kfs[i].valid_obs < 25)) &&
+            if (!did_repair && !post_ba_chord_repair &&
+                (kfs[i].valid_obs < 12 || (kfs[i].is_spike && kfs[i].valid_obs < 25)) &&
                 map_.numKeyframes() > 4) {
                 map_.eraseKeyframe(kf->id);
                 ++removed;
@@ -5613,6 +5685,32 @@ namespace lfs::slam::engine {
                     stats.final_cost = pass2.final_cost;
                     stats.final_lambda = pass2.final_lambda;
                     stats.budget_exhausted = pass2.budget_exhausted;
+                }
+            }
+        }
+
+        // Stage 3C: Repair any remaining isolated single-keyframe pose spike left behind after
+        // Global BA (e.g. a loop-seam keyframe whose foreground temporal tracks were pruned during
+        // live Sim3 warping) without disturbing global loop constraints, then polish briefly.
+        if (stats.applied && !stop_.stop_requested() && repairOutlierKeyframes(/*post_ba_chord_repair=*/true) > 0) {
+            const double elapsed_3 = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            const double pass3_budget = std::max(1.0, total_budget - elapsed_3);
+            if (!stop_.stop_requested()) {
+                const auto pass3 = run_global_ba_pass(
+                    pass3_budget,
+                    12,
+                    6,
+                    144.0,
+                    /*opt_mono=*/false,
+                    1.5,
+                    3.0,
+                    1e-5);
+                if (pass3.applied) {
+                    stats.iterations += pass3.iterations;
+                    stats.outlier_edges += pass3.outlier_edges;
+                    stats.final_cost = pass3.final_cost;
+                    stats.final_lambda = pass3.final_lambda;
+                    stats.budget_exhausted = pass3.budget_exhausted;
                 }
             }
         }

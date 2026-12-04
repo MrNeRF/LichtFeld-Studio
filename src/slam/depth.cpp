@@ -66,6 +66,7 @@ namespace lfs::slam {
         bool fisheye = false;
         std::array<double, 4> radial{};
         std::array<double, 2> tangential{};
+        unsigned quarter_turns = 0;
     };
     struct DepthSurfaceDependency {
         uint32_t id = 0;
@@ -591,32 +592,42 @@ namespace lfs::slam {
                    a.image_path == b.image_path && a.depth_image_path == b.depth_image_path && a.image_width == b.image_width && a.image_height == b.image_height &&
                    depth_projection_equal(a, b) && tensors_equal_exact(a.depth_valid_mask, b.depth_valid_mask);
         }
+        unsigned resolved_moge_quarter_turns(const Snapshot& state, const CameraSample& camera) {
+            if (camera.depth_image_quarter_turns != 0)
+                return camera.depth_image_quarter_turns;
+            if (!camera.depth_rectified && state.display_rotation != 0)
+                return mogeQuarterTurnsForDisplayRotation(state.display_rotation);
+            return 0;
+        }
         struct DepthCalibrationSignature {
             int image_width = 0, image_height = 0;
             double fx = 0, fy = 0, cx = 0, cy = 0;
             bool fisheye = false;
             std::array<double, 4> radial{};
             std::array<double, 2> tangential{};
+            unsigned quarter_turns = 0;
             friend bool operator==(const DepthCalibrationSignature& a, const DepthCalibrationSignature& b) {
                 return a.image_width == b.image_width && a.image_height == b.image_height &&
                        bits64(a.fx) == bits64(b.fx) && bits64(a.fy) == bits64(b.fy) && bits64(a.cx) == bits64(b.cx) && bits64(a.cy) == bits64(b.cy) &&
-                       a.fisheye == b.fisheye && a.radial == b.radial && a.tangential == b.tangential;
+                       a.fisheye == b.fisheye && a.radial == b.radial && a.tangential == b.tangential &&
+                       a.quarter_turns == b.quarter_turns;
             }
         };
         DepthSurfaceCalibration public_calibration(const DepthCalibrationSignature& c) {
-            return {c.image_width, c.image_height, c.fx, c.fy, c.cx, c.cy, c.fisheye, c.radial, c.tangential};
+            return {c.image_width, c.image_height, c.fx, c.fy, c.cx, c.cy, c.fisheye, c.radial, c.tangential, c.quarter_turns};
         }
         bool calibration_equal_exact(const DepthSurfaceCalibration& a, const DepthCalibrationSignature& b) {
             return a.image_width == b.image_width && a.image_height == b.image_height &&
                    bits64(a.fx) == bits64(b.fx) && bits64(a.fy) == bits64(b.fy) &&
                    bits64(a.cx) == bits64(b.cx) && bits64(a.cy) == bits64(b.cy) && a.fisheye == b.fisheye &&
-                   a.radial == b.radial && a.tangential == b.tangential;
+                   a.radial == b.radial && a.tangential == b.tangential && a.quarter_turns == b.quarter_turns;
         }
         DepthCalibrationSignature calibration_signature(const Snapshot& state, const CameraSample& camera) {
+            const unsigned quarter = resolved_moge_quarter_turns(state, camera);
             if (camera.depth_rectified)
-                return {camera.image_width, camera.image_height, camera.fx, camera.fy, camera.cx, camera.cy, false, {}, {}};
+                return {camera.image_width, camera.image_height, camera.fx, camera.fy, camera.cx, camera.cy, false, {}, {}, quarter};
             return {state.image_width, state.image_height, state.fx, state.fy, state.cx, state.cy, state.fisheye,
-                    state.radial_distortion, state.tangential_distortion};
+                    state.radial_distortion, state.tangential_distortion, quarter};
         }
         bool validation_lattice(uint32_t a, uint32_t b, int x, int y) {
             const uint32_t lo = std::min(a, b), hi = std::max(a, b);
@@ -3256,23 +3267,62 @@ namespace lfs::slam {
             view.affine_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
             return true;
         }
-        Tensor restore_moge_head(const Tensor& tensor, int extent, unsigned quarter, bool vectors = false) {
+        Tensor rotate_hwc_for_moge(const Tensor& tensor, int width, int height, unsigned quarter) {
             if (!quarter)
                 return tensor;
-            if (tensor.device() != Device::CPU || !tensor.is_contiguous())
+            if (quarter > 3 || width <= 0 || height <= 0 || tensor.device() != Device::CPU || !tensor.is_contiguous() ||
+                tensor.ndim() != 3 || tensor.shape()[0] != size_t(height) || tensor.shape()[1] != size_t(width) ||
+                tensor.shape()[2] != 3 || (tensor.dtype() != DataType::UInt8 && tensor.dtype() != DataType::Float32))
+                throw std::runtime_error("Upright MoGe input requires a contiguous HWC RGB view");
+            const auto rot_size = mogeRotatedSize(width, height, quarter);
+            auto rotated = Tensor::empty_unpinned({size_t(rot_size.y), size_t(rot_size.x), size_t{3}}, tensor.dtype());
+            const size_t bytes = size_t{3} * (tensor.dtype() == DataType::Float32 ? sizeof(float) : size_t{1});
+            const auto* source = static_cast<const uint8_t*>(tensor.data_ptr());
+            auto* target = static_cast<uint8_t*>(rotated.data_ptr());
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    std::memcpy(target + mogeRotatedPixel(x, y, width, height, quarter) * bytes,
+                                source + (size_t(y) * size_t(width) + size_t(x)) * bytes, bytes);
+            return rotated;
+        }
+        Tensor restore_moge_head(const Tensor& tensor, int orig_width, int orig_height, unsigned quarter,
+                                 bool vectors = false) {
+            if (!quarter)
+                return tensor;
+            if (quarter > 3 || orig_width <= 0 || orig_height <= 0 || tensor.device() != Device::CPU ||
+                !tensor.is_contiguous())
                 throw std::runtime_error("MoGe orientation requires a contiguous host head");
-            const size_t pixels = size_t(extent) * extent, channels = tensor.numel() / pixels;
+            const auto rot_size = mogeRotatedSize(orig_width, orig_height, quarter);
+            const size_t pixels = size_t(orig_width) * size_t(orig_height);
+            const size_t channels = pixels ? tensor.numel() / pixels : 0;
             if (tensor.numel() != pixels * channels || !channels ||
                 (tensor.dtype() != DataType::Float32 && tensor.dtype() != DataType::UInt8) ||
                 (vectors && (channels != 3 || tensor.dtype() != DataType::Float32)))
                 throw std::runtime_error("Unexpected MoGe orientation head");
-            auto restored = Tensor::empty_unpinned(tensor.shape(), tensor.dtype());
-            const size_t bytes = channels * (tensor.dtype() == DataType::Float32 ? sizeof(float) : 1);
+            std::vector<size_t> dims;
+            dims.reserve(tensor.ndim());
+            for (size_t d = 0; d < tensor.ndim(); ++d)
+                dims.push_back(tensor.shape()[d]);
+            size_t h_dim = 0, w_dim = 1;
+            if (dims.size() >= 3 && dims[0] == 1 && dims[1] == size_t(rot_size.y) && dims[2] == size_t(rot_size.x)) {
+                h_dim = 1;
+                w_dim = 2;
+            } else if (dims.size() >= 2 && dims[0] == size_t(rot_size.y) && dims[1] == size_t(rot_size.x)) {
+                h_dim = 0;
+                w_dim = 1;
+            } else {
+                throw std::runtime_error("Unexpected MoGe orientation head shape");
+            }
+            dims[h_dim] = size_t(orig_height);
+            dims[w_dim] = size_t(orig_width);
+            auto restored = Tensor::empty_unpinned(core::TensorShape(dims), tensor.dtype());
+            const size_t bytes = channels * (tensor.dtype() == DataType::Float32 ? sizeof(float) : size_t{1});
             const auto* source = static_cast<const uint8_t*>(tensor.data_ptr());
             auto* destination = static_cast<uint8_t*>(restored.data_ptr());
-            for (int y = 0; y < extent; ++y)
-                for (int x = 0; x < extent; ++x) {
-                    const size_t original = size_t(y) * extent + x, rotated = mogeRotatedPixel(x, y, extent, quarter);
+            for (int y = 0; y < orig_height; ++y)
+                for (int x = 0; x < orig_width; ++x) {
+                    const size_t original = size_t(y) * size_t(orig_width) + size_t(x);
+                    const size_t rotated = mogeRotatedPixel(x, y, orig_width, orig_height, quarter);
                     std::memcpy(destination + original * bytes, source + rotated * bytes, bytes);
                     if (vectors) {
                         auto* value = restored.ptr<float>() + 3 * original;
@@ -3294,23 +3344,12 @@ namespace lfs::slam {
             auto raw = rgb_for(camera, req, width, height);
             view.source_rgb = raw.contiguous();
             view.source_rgb_hash = tensor_content_hash(view.source_rgb);
-            const unsigned quarter = camera.depth_image_quarter_turns;
-            if (quarter) {
-                if (!camera.depth_rectified || quarter > 3 || width != height || raw.device() != Device::CPU ||
-                    raw.dtype() != DataType::UInt8 || raw.numel() != size_t(width) * height * 3)
-                    throw std::runtime_error("Upright MoGe input requires a calibrated square RGB view");
-                auto rotated = Tensor::empty_unpinned(raw.shape(), raw.dtype());
-                const auto* source = view.source_rgb.ptr<uint8_t>();
-                auto* target = rotated.ptr<uint8_t>();
-                for (int y = 0; y < height; ++y)
-                    for (int x = 0; x < width; ++x)
-                        std::memcpy(target + 3 * mogeRotatedPixel(x, y, width, quarter), source + 3 * (size_t(y) * width + x), 3);
-                raw = std::move(rotated);
-            }
             view.calibration = calibration_signature(state, camera);
             const auto& calibration = view.calibration;
+            const unsigned quarter = calibration.quarter_turns;
+            if (quarter > 3)
+                throw std::runtime_error("Invalid MoGe orientation quarter turn");
             const auto stream = core::getCurrentCUDAStream();
-            auto input = raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
             const double sx = double(width) / calibration.image_width, sy = double(height) / calibration.image_height;
             view.width = width;
             view.height = height;
@@ -3326,7 +3365,10 @@ namespace lfs::slam {
                 distorted = distorted || calibration.radial[i] != 0;
             for (double value : calibration.tangential)
                 distorted = distorted || value != 0;
+            Tensor model_input;
+            Tensor oriented_host;
             if (distorted) {
+                auto input = view.source_rgb.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
                 const auto params = core::compute_undistort_params(
                     float(view.fx), float(view.fy), float(view.cx), float(view.cy), width, height,
                     Tensor::from_vector(
@@ -3343,15 +3385,31 @@ namespace lfs::slam {
                 view.fy = params.dst_fy;
                 view.cx = params.dst_cx;
                 view.cy = params.dst_cy;
+                view.rgb = input.mul(255.f).to(DataType::UInt8).permute({1, 2, 0}).contiguous().to(Device::CPU, stream);
+                if (quarter) {
+                    auto input_hwc = input.permute({1, 2, 0}).contiguous().to(Device::CPU, stream);
+                    const auto sync_status = cudaStreamSynchronize(stream);
+                    if (sync_status != cudaSuccess)
+                        throw std::runtime_error(cudaGetErrorString(sync_status));
+                    oriented_host = rotate_hwc_for_moge(input_hwc, view.width, view.height, quarter);
+                    model_input = oriented_host.to(Device::CUDA, stream).permute({2, 0, 1}).contiguous();
+                } else {
+                    model_input = std::move(input);
+                }
+            } else {
+                if (quarter)
+                    oriented_host = rotate_hwc_for_moge(view.source_rgb, width, height, quarter);
+                const auto& oriented_raw = quarter ? oriented_host : view.source_rgb;
+                model_input = oriented_raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
+                view.rgb = view.source_rgb;
             }
-            auto output = model->forward(input.unsqueeze(0), req.depth_tokens);
+            auto output = model->forward(model_input.unsqueeze(0), req.depth_tokens);
             if (!output)
                 throw std::runtime_error(std::string(output.error().detail()));
             auto point_head = output->points.contiguous().to(Device::CPU, stream);
             auto mask = output->mask.contiguous().to(Device::CPU, stream);
             auto metric_scale = output->metric_scale.contiguous().to(Device::CPU, stream);
             view.normal = output->normal.contiguous().to(Device::CPU, stream);
-            view.rgb = input.mul(255.f).to(DataType::UInt8).permute({1, 2, 0}).contiguous().to(Device::CPU, stream);
             const auto status = cudaStreamSynchronize(stream);
             if (status != cudaSuccess)
                 throw std::runtime_error(cudaGetErrorString(status));
@@ -3395,10 +3453,9 @@ namespace lfs::slam {
                 domain ? std::span<const uint8_t>(domain, count) : std::span<const uint8_t>{},
                 view.width, view.height, view.fx, view.fy, view.cx, view.cy, quarter);
             if (quarter) {
-                point_head = restore_moge_head(point_head, width, quarter, true);
-                mask = restore_moge_head(mask, width, quarter);
-                view.normal = restore_moge_head(view.normal, width, quarter, true);
-                view.rgb = restore_moge_head(view.rgb, width, quarter);
+                point_head = restore_moge_head(point_head, view.width, view.height, quarter, true);
+                mask = restore_moge_head(mask, view.width, view.height, quarter);
+                view.normal = restore_moge_head(view.normal, view.width, view.height, quarter, true);
             }
             const auto* p = point_head.ptr<float>();
             const auto* valid = mask.ptr<float>();

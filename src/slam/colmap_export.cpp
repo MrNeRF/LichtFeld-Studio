@@ -71,6 +71,7 @@ namespace lfs::slam {
             int64_t source_pts = std::numeric_limits<int64_t>::min();
             double timestamp = 0.0;
             int video_stream_index = -1;
+            int rotate_cw_turns = 0;
             core::Tensor valid_mask;
         };
 
@@ -299,6 +300,81 @@ namespace lfs::slam {
                 return VideoColorMatrix::BT601;
             return VideoColorMatrix::SoftwareDefault;
         }
+
+        int normalizedClockwiseTurns(const int display_rotation_cw) {
+            const int angle = ((display_rotation_cw % 360) + 360) % 360;
+            if (angle == 90)
+                return 1;
+            if (angle == 180)
+                return 2;
+            if (angle == 270)
+                return 3;
+            return 0;
+        }
+
+        glm::dmat3 displayFromSensorRotation(const int cw_turns) {
+            // One 90 deg clockwise display turn maps sensor pixel (u, v) to (H - 1 - v, u),
+            // which corresponds to camera-frame coordinates (x', y', z') = (-y, x, z).
+            glm::dmat3 step(0.0);
+            step[0] = glm::dvec3(0.0, 1.0, 0.0);
+            step[1] = glm::dvec3(-1.0, 0.0, 0.0);
+            step[2] = glm::dvec3(0.0, 0.0, 1.0);
+            glm::dmat3 result(1.0);
+            for (int i = 0; i < cw_turns; ++i)
+                result = step * result;
+            return result;
+        }
+
+        core::Tensor rotateImageU8Clockwise(const core::Tensor& src, const int cw_turns) {
+            if (cw_turns <= 0 || !src.is_valid())
+                return src;
+            const auto cpu = src.device() == core::Device::CPU ? src.contiguous() : src.cpu().contiguous();
+            if (cpu.dtype() != core::DataType::UInt8 || (cpu.ndim() != 2 && cpu.ndim() != 3))
+                throw std::runtime_error("Display rotation requires a 2D or 3D CPU uint8 tensor");
+            const size_t h = cpu.shape()[0];
+            const size_t w = cpu.shape()[1];
+            const size_t c = cpu.ndim() == 3 ? cpu.shape()[2] : size_t{1};
+            const size_t dst_h = (cw_turns & 1) ? w : h;
+            const size_t dst_w = (cw_turns & 1) ? h : w;
+            core::Tensor dst = cpu.ndim() == 3
+                                   ? core::Tensor::empty({dst_h, dst_w, c}, core::Device::CPU, core::DataType::UInt8)
+                                   : core::Tensor::empty({dst_h, dst_w}, core::Device::CPU, core::DataType::UInt8);
+            const uint8_t* sptr = cpu.ptr<uint8_t>();
+            uint8_t* dptr = dst.ptr<uint8_t>();
+            for (size_t y = 0; y < h; ++y) {
+                for (size_t x = 0; x < w; ++x) {
+                    size_t dx = x, dy = y;
+                    if (cw_turns == 1) {
+                        dx = h - 1 - y;
+                        dy = x;
+                    } else if (cw_turns == 2) {
+                        dx = w - 1 - x;
+                        dy = h - 1 - y;
+                    } else if (cw_turns == 3) {
+                        dx = y;
+                        dy = w - 1 - x;
+                    }
+                    std::copy_n(sptr + (y * w + x) * c, c, dptr + (dy * dst_w + dx) * c);
+                }
+            }
+            return dst;
+        }
+
+        void rotateImageFileClockwise(const std::filesystem::path& source,
+                                      const std::filesystem::path& destination,
+                                      const int cw_turns,
+                                      const int quality = 95) {
+            auto [data, w, h, c] = core::load_image(source);
+            if (!data || w <= 0 || h <= 0 || c != 3) {
+                if (data)
+                    core::free_image(data);
+                throw std::runtime_error("Cannot load image for display rotation: " + core::path_to_utf8(source));
+            }
+            auto tensor = core::Tensor::empty({size_t(h), size_t(w), size_t{3}}, core::Device::CPU, core::DataType::UInt8);
+            std::copy_n(data, size_t(w) * size_t(h) * size_t{3}, tensor.ptr<uint8_t>());
+            core::free_image(data);
+            core::save_image_u8(destination, rotateImageU8Clockwise(tensor, cw_turns), quality);
+        }
     } // namespace
 
     void exportColmapDataset(const Snapshot& state,
@@ -353,6 +429,7 @@ namespace lfs::slam {
         }
 
         const glm::dmat3 R_align = state.outputAlignment();
+        const int mono_cw_turns = state.lens_count != 2 ? normalizedClockwiseTurns(state.display_rotation) : 0;
         std::map<ColmapCameraKey, uint32_t> camera_ids;
         std::vector<ColmapCamera> cameras;
         std::vector<ColmapImage> images;
@@ -365,11 +442,14 @@ namespace lfs::slam {
 
             int width = 0;
             int height = 0;
+            int sensor_width = 0;
+            int sensor_height = 0;
+            const int sample_cw_turns = (!sample->depth_rectified && state.lens_count != 2) ? mono_cw_turns : 0;
             ColmapCameraKey key;
             if (sample->colmap_model_id > 0 && !sample->colmap_params.empty() &&
                 sample->colmap_width > 0 && sample->colmap_height > 0) {
-                width = sample->colmap_width;
-                height = sample->colmap_height;
+                width = sensor_width = sample->colmap_width;
+                height = sensor_height = sample->colmap_height;
                 key.model_id = sample->colmap_model_id;
                 key.width = static_cast<uint64_t>(width);
                 key.height = static_cast<uint64_t>(height);
@@ -385,8 +465,8 @@ namespace lfs::slam {
                     (have_source_video_file || file_exists(sample->source_image_path)) &&
                     state.source_image_width > 0 && state.source_image_height > 0 &&
                     (state.source_image_width > base_w || state.source_image_height > base_h);
-                width = upgrade_mono_native ? state.source_image_width : base_w;
-                height = upgrade_mono_native ? state.source_image_height : base_h;
+                width = sensor_width = upgrade_mono_native ? state.source_image_width : base_w;
+                height = sensor_height = upgrade_mono_native ? state.source_image_height : base_h;
 
                 double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
                 int intr_w = base_w, intr_h = base_h;
@@ -415,8 +495,20 @@ namespace lfs::slam {
                 fy *= sy;
                 // Convert SLAM's 0-indexed pixel-center principal point to COLMAP's corner-based convention
                 // and scale cleanly to native output dimensions.
-                const double colmap_cx = (cx + 0.5) * sx;
-                const double colmap_cy = (cy + 0.5) * sy;
+                double colmap_cx = (cx + 0.5) * sx;
+                double colmap_cy = (cy + 0.5) * sy;
+                double p1 = state.tangential_distortion[0];
+                double p2 = state.tangential_distortion[1];
+                for (int turn = 0; turn < sample_cw_turns; ++turn) {
+                    const double old_cx = colmap_cx;
+                    colmap_cx = double(height) - colmap_cy;
+                    colmap_cy = old_cx;
+                    std::swap(fx, fy);
+                    std::swap(width, height);
+                    const double old_p1 = p1;
+                    p1 = p2;
+                    p2 = -old_p1;
+                }
                 if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(colmap_cx) || !std::isfinite(colmap_cy) ||
                     !(fx > 0.0) || !(fy > 0.0))
                     continue;
@@ -435,12 +527,12 @@ namespace lfs::slam {
                     const bool has_distortion =
                         state.radial_distortion[0] != 0.0 || state.radial_distortion[1] != 0.0 ||
                         state.radial_distortion[2] != 0.0 || state.radial_distortion[3] != 0.0 ||
-                        state.tangential_distortion[0] != 0.0 || state.tangential_distortion[1] != 0.0;
+                        p1 != 0.0 || p2 != 0.0;
                     if (has_distortion) {
                         key.model_id = 4; // OPENCV
                         key.params = {fx, fy, colmap_cx, colmap_cy,
                                       state.radial_distortion[0], state.radial_distortion[1],
-                                      state.tangential_distortion[0], state.tangential_distortion[1]};
+                                      p1, p2};
                     } else {
                         key.model_id = 1; // PINHOLE
                         key.params = {fx, fy, colmap_cx, colmap_cy};
@@ -464,7 +556,8 @@ namespace lfs::slam {
             if (filename.empty() || !seen_names.insert(filename).second)
                 continue;
 
-            const glm::dmat3 R_c2w_out = R_align * sample->rotation;
+            const glm::dmat3 R_disp_from_sens = displayFromSensorRotation(sample_cw_turns);
+            const glm::dmat3 R_c2w_out = R_align * sample->rotation * glm::transpose(R_disp_from_sens);
             const glm::dvec3 C_out = R_align * sample->center;
             const glm::dmat3 R_w2c = glm::transpose(R_c2w_out);
             const glm::dvec3 t_w2c = -(R_w2c * C_out);
@@ -494,16 +587,19 @@ namespace lfs::slam {
             img.source_pts = sample->source_pts;
             img.timestamp = sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
+            img.rotate_cw_turns = sample_cw_turns;
             if (sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
                 sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->native_valid_mask.shape()[0] == static_cast<size_t>(height) &&
-                sample->native_valid_mask.shape()[1] == static_cast<size_t>(width)) {
-                img.valid_mask = sample->native_valid_mask;
+                sample->native_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
+                sample->native_valid_mask.shape()[1] == static_cast<size_t>(sensor_width)) {
+                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->native_valid_mask, sample_cw_turns)
+                                                 : sample->native_valid_mask;
             } else if (sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
                        sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
-                       sample->depth_valid_mask.shape()[0] == static_cast<size_t>(height) &&
-                       sample->depth_valid_mask.shape()[1] == static_cast<size_t>(width)) {
-                img.valid_mask = sample->depth_valid_mask;
+                       sample->depth_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
+                       sample->depth_valid_mask.shape()[1] == static_cast<size_t>(sensor_width)) {
+                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->depth_valid_mask, sample_cw_turns)
+                                                 : sample->depth_valid_mask;
             }
             images.push_back(std::move(img));
         }
@@ -533,7 +629,10 @@ namespace lfs::slam {
             const auto& img = images[idx];
             const auto dest = images_dir / core::utf8_to_path(img.name);
             if (file_exists(img.source_image_path)) {
-                stageImageFile(img.source_image_path, dest);
+                if (img.rotate_cw_turns)
+                    rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
+                else
+                    stageImageFile(img.source_image_path, dest);
                 image_materialized[idx] = 1;
                 continue;
             }
@@ -542,7 +641,7 @@ namespace lfs::slam {
             if (file_exists(img.staged_path)) {
                 if (!have_source_video_file) {
                     staged_is_native = true;
-                } else {
+                } else if (!img.rotate_cw_turns) {
                     try {
                         const auto [iw, ih, ic] = core::get_image_info(img.staged_path);
                         (void)ic;
@@ -555,7 +654,10 @@ namespace lfs::slam {
                 }
             }
             if (staged_is_native) {
-                stageImageFile(img.staged_path, dest);
+                if (img.rotate_cw_turns)
+                    rotateImageFileClockwise(img.staged_path, dest, img.rotate_cw_turns);
+                else
+                    stageImageFile(img.staged_path, dest);
                 image_materialized[idx] = 1;
             } else if (have_source_video_file) {
                 video_extract_by_stream[img.video_stream_index].push_back(idx);
@@ -582,7 +684,10 @@ namespace lfs::slam {
                         if (idx >= images.size() || !rgb_cpu.is_valid())
                             return;
                         image_materialized[idx] = 1;
-                        writer.push(images_dir / core::utf8_to_path(images[idx].name), rgb_cpu);
+                        const auto oriented = images[idx].rotate_cw_turns
+                                                  ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
+                                                  : rgb_cpu;
+                        writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
                     });
             }
             writer.finish();
@@ -624,16 +729,20 @@ namespace lfs::slam {
                 const auto mask_dest = masks_dir / mask_name;
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-                if (ext == ".png") {
+                if (ext == ".png" && !img.rotate_cw_turns) {
                     stageImageFile(img.source_mask_path, mask_dest);
                 } else {
                     auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
                     if (data && mw > 0 && mh > 0) {
-                        std::vector<uint8_t> gray(size_t(mw) * size_t(mh));
-                        for (size_t i = 0; i < gray.size(); ++i)
+                        auto gray_t = core::Tensor::empty({size_t(mh), size_t(mw)}, core::Device::CPU, core::DataType::UInt8);
+                        uint8_t* gray = gray_t.ptr<uint8_t>();
+                        for (size_t i = 0; i < size_t(mw) * size_t(mh); ++i)
                             gray[i] = data[i * size_t(mc)] > 127 ? 255 : 0;
                         core::free_image(data);
-                        if (!core::save_png(mask_dest, gray.data(), mw, mh, 1, 8, 1))
+                        const auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        const int omh = static_cast<int>(oriented.shape()[0]);
+                        const int omw = static_cast<int>(oriented.shape()[1]);
+                        if (!core::save_png(mask_dest, oriented.ptr<uint8_t>(), omw, omh, 1, 8, 1))
                             throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
                     } else if (data) {
                         core::free_image(data);
