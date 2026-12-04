@@ -7,11 +7,14 @@
 #include "image_sequence.hpp"
 
 #include <core/image_io.hpp>
+#include <core/logger.hpp>
 #include <core/native_fs.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 
 namespace lfs::slam {
     namespace {
@@ -198,17 +201,16 @@ namespace lfs::slam {
         if (has_frame_path) {
             try {
                 auto [raw, mw, mh, mc] = core::load_image(fit_path->second);
+                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
                 if (raw && mw > 0 && mh > 0 && mc >= 1) {
                     std::vector<uint8_t> gray(static_cast<size_t>(mw) * static_cast<size_t>(mh));
                     for (size_t i = 0; i < gray.size(); ++i)
                         gray[i] = raw[i * static_cast<size_t>(mc)] > 127 ? 255 : 0;
-                    core::free_image(raw);
                     applyMaskAndNearest(dst, native_w, native_h, gray.data(), mw, mh);
                     applied_frame_path = true;
-                } else if (raw) {
-                    core::free_image(raw);
                 }
-            } catch (...) {
+            } catch (const std::runtime_error& error) {
+                LOG_WARN("Could not decode capture frame mask: {}", error.what());
             }
         }
         if (!applied_frame_path && has_frame_tensor) {

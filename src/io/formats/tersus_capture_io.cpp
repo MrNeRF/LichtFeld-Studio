@@ -7,8 +7,11 @@
 #include <core/native_fs.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
@@ -33,7 +36,7 @@ namespace lfs::io {
 
     TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path) {
         TersusMetadataYaml out;
-        std::ifstream in(lfs::core::native_fs::native_path(path));
+        std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!in)
             return out;
         std::string line;
@@ -77,9 +80,12 @@ namespace lfs::io {
         out.rtk_fixed_ratio = get("project.rtk_fixed_ratio");
         const std::string img_str = get("project.image_num");
         if (!img_str.empty()) {
-            try {
-                out.image_num = std::stoi(img_str);
-            } catch (...) {
+            char* end = nullptr;
+            errno = 0;
+            const long count = std::strtol(img_str.c_str(), &end, 10);
+            if (end != img_str.c_str() && errno != ERANGE &&
+                count >= std::numeric_limits<int>::min() && count <= std::numeric_limits<int>::max()) {
+                out.image_num = static_cast<int>(count);
             }
         }
         return out;
@@ -90,7 +96,7 @@ namespace lfs::io {
                                       const double at_rest_speed_mps,
                                       const double at_rest_min_s) {
         TersusOdometry out;
-        std::ifstream in(lfs::core::native_fs::native_path(csv_path));
+        std::ifstream in(lfs::core::native_fs::native_path(csv_path), std::ios::binary);
         if (!in)
             return out;
 
@@ -105,9 +111,10 @@ namespace lfs::io {
             int col = 0;
             bool ok = true;
             while (col < 8 && std::getline(ss, tok, ',')) {
-                try {
-                    vals[size_t(col)] = std::stod(tok);
-                } catch (...) {
+                char* end = nullptr;
+                errno = 0;
+                vals[size_t(col)] = std::strtod(tok.c_str(), &end);
+                if (end == tok.c_str() || errno == ERANGE) {
                     ok = false;
                     break;
                 }
