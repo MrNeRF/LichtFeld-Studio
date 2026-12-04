@@ -147,6 +147,7 @@ lf.reparent_node({name!r}, {parent!r})
 lf.set_node_transform({name!r}, identity)
 lf.select_nodes([{name!r}])
 """)
+    baseline = capture_frames()
     editor(f"""
 import lichtfeld as lf
 from lfs_plugins.transform_controls import TransformControlsController
@@ -177,6 +178,8 @@ assert lf.get_node_transform(name) == expected
 """)
     after = capture_frames()
     assert ImageChops.difference(before[0], before[1]).getbbox(), "fixture did not animate"
-    for preview, applied in zip(before, after):
+    for unchanged, preview, applied in zip(baseline, before, after):
+        effect = max(ImageStat.Stat(ImageChops.difference(unchanged, preview)).mean)
         error = max(ImageStat.Stat(ImageChops.difference(preview, applied)).mean)
-        assert error < 0.30, f"Apply changed the rendered pose by {error:.3f}/255"
+        assert effect > 0.01, "numeric edit did not visibly change the fixture"
+        assert error < min(0.30, effect / 2), f"Apply changed the rendered pose by {error:.3f}/255"

@@ -1343,6 +1343,7 @@ namespace lfs::vis::cap {
         auto& scene = scene_manager.getScene();
         std::vector<std::string> bake_names;
         std::vector<std::string> sequence_names;
+        std::vector<std::string> dataset_transform_names;
         bake_names.reserve(targets.size());
 
         for (const auto& name : targets) {
@@ -1359,24 +1360,27 @@ namespace lfs::vis::cap {
                 if (is_identity_transform(dataset_transform))
                     continue;
 
-                const auto inspect_descendants = [&](const auto& self,
-                                                     const core::SceneNode& parent) -> std::pair<bool, bool> {
+                struct DescendantState {
                     bool has_camera = false;
                     bool has_locked = false;
+                    bool has_sequence = false;
+                };
+                const auto inspect_descendants = [&](const auto& self,
+                                                     const core::SceneNode& parent) -> DescendantState {
+                    DescendantState result;
                     for (const core::NodeId child_id : parent.children) {
                         const auto* const child = scene.getNodeById(child_id);
                         if (!child)
                             continue;
-                        has_camera |= child->type == core::NodeType::CAMERA ||
-                                      child->type == core::NodeType::CAMERA_GROUP;
-                        has_locked |= scene.isNodeEffectivelyLocked(child->id);
                         const auto nested = self(self, *child);
-                        has_camera |= nested.first;
-                        has_locked |= nested.second;
+                        result.has_camera |= nested.has_camera || child->type == core::NodeType::CAMERA ||
+                                             child->type == core::NodeType::CAMERA_GROUP;
+                        result.has_locked |= nested.has_locked || scene.isNodeEffectivelyLocked(child->id);
+                        result.has_sequence |= nested.has_sequence || child->type == core::NodeType::PLY_SEQUENCE;
                     }
-                    return {has_camera, has_locked};
+                    return result;
                 };
-                const auto [has_camera, has_locked] = inspect_descendants(inspect_descendants, *node);
+                const auto [has_camera, has_locked, has_sequence] = inspect_descendants(inspect_descendants, *node);
                 if (has_camera) {
                     return std::unexpected(
                         "Cannot bake a dataset transform while it contains cameras: camera extrinsics are not transformed by this operation");
@@ -1396,11 +1400,14 @@ namespace lfs::vis::cap {
                     }
                     child_names.push_back(child->name);
                 }
-                if (child_names.empty())
+                if (child_names.empty() && !has_sequence)
                     continue;
 
-                if (std::ranges::find(bake_names, name) == bake_names.end())
-                    bake_names.push_back(name);
+                // A dataset with streaming descendants needs transform-only history
+                // for the container, plus payload history for the splats actually baked.
+                auto& container_names = has_sequence ? dataset_transform_names : bake_names;
+                if (std::ranges::find(container_names, name) == container_names.end())
+                    container_names.push_back(name);
                 for (const auto& child_name : child_names) {
                     if (std::ranges::find(bake_names, child_name) == bake_names.end())
                         bake_names.push_back(child_name);
@@ -1446,9 +1453,8 @@ namespace lfs::vis::cap {
             }
             return value;
         };
-        std::ranges::stable_sort(bake_names, [&](const std::string& lhs, const std::string& rhs) {
-            return depth(lhs) < depth(rhs);
-        });
+        std::ranges::stable_sort(bake_names, {}, depth);
+        std::ranges::stable_sort(dataset_transform_names, {}, depth);
 
         // Container transforms are pushed down before their children are baked.
         // Validate temporal payloads first so a mixed selection cannot be applied partially.
@@ -1459,7 +1465,9 @@ namespace lfs::vis::cap {
             glm::mat4 transform = node->local_transform.get();
             for (auto parent_id = node->parent_id; parent_id != core::NULL_NODE;) {
                 const auto* parent = scene.getNodeById(parent_id);
-                if (!parent || std::ranges::find(bake_names, parent->name) == bake_names.end())
+                if (!parent ||
+                    (std::ranges::find(bake_names, parent->name) == bake_names.end() &&
+                     std::ranges::find(dataset_transform_names, parent->name) == dataset_transform_names.end()))
                     break;
                 transform = parent->local_transform.get() * transform;
                 parent_id = parent->parent_id;
@@ -1468,24 +1476,47 @@ namespace lfs::vis::cap {
                 return std::unexpected("Cannot bake non-uniform or reflected scale into temporal motion: " + name);
         }
 
-        if (bake_names.empty() && sequence_names.empty())
+        if (bake_names.empty() && sequence_names.empty() && dataset_transform_names.empty())
             return std::unexpected("No bakeable node transforms selected");
 
+        const auto transfer_container_transforms = [&](const std::vector<std::string>& names) {
+            auto transform_names = names;
+            for (const auto& name : names) {
+                for (const auto id : scene.getNode(name)->children) {
+                    if (const auto* child = scene.getNodeById(id))
+                        transform_names.push_back(child->name);
+                }
+            }
+            auto entry = std::make_unique<op::SceneSnapshot>(scene_manager, std::string(undo_label));
+            entry->captureTransforms(transform_names);
+            for (const auto& name : names) {
+                const auto* node = scene.getNode(name);
+                preserve_child_world_transforms(scene_manager, *node, node->local_transform.get());
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+            }
+            entry->captureAfter();
+            op::pushSceneSnapshotIfChanged(std::move(entry));
+        };
+
         std::optional<op::TransactionGuard> transaction;
-        if (!bake_names.empty() && !sequence_names.empty())
+        if ((!bake_names.empty() && !sequence_names.empty()) ||
+            (!dataset_transform_names.empty() && (!bake_names.empty() || !sequence_names.empty())))
             transaction.emplace(std::string(undo_label));
+
+        if (!dataset_transform_names.empty())
+            transfer_container_transforms(dataset_transform_names);
 
         const op::SceneGraphCaptureOptions history_options{
             .mode = op::SceneGraphCaptureMode::FULL,
             .include_selected_nodes = true,
             .include_scene_context = false,
-            .scoped_topology = !sequence_names.empty(),
+            .scoped_topology = !sequence_names.empty() || !dataset_transform_names.empty(),
         };
         op::SceneGraphStateSnapshot before;
         if (!bake_names.empty())
             before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
 
-        size_t baked_count = 0;
+        size_t baked_count = bake_names.empty() ? dataset_transform_names.size() : 0;
         for (const auto& name : bake_names) {
             auto* const node = scene.getMutableNode(name);
             if (!node)
@@ -1527,22 +1558,7 @@ namespace lfs::vis::cap {
 
         if (!sequence_names.empty()) {
             // Undo only the transforms. Frame residency and visibility belong to the player.
-            auto transform_names = sequence_names;
-            for (const auto& name : sequence_names) {
-                for (const auto id : scene.getNode(name)->children) {
-                    if (const auto* child = scene.getNodeById(id))
-                        transform_names.push_back(child->name);
-                }
-            }
-            auto entry = std::make_unique<op::SceneSnapshot>(scene_manager, std::string(undo_label));
-            entry->captureTransforms(transform_names);
-            for (const auto& name : sequence_names) {
-                const auto* node = scene.getNode(name);
-                preserve_child_world_transforms(scene_manager, *node, node->local_transform.get());
-                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
-            }
-            entry->captureAfter();
-            op::pushSceneSnapshotIfChanged(std::move(entry));
+            transfer_container_transforms(sequence_names);
             baked_count += sequence_names.size();
         }
 
