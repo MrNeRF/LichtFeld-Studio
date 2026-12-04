@@ -13,10 +13,12 @@
 
 namespace lfs::io::video {
 
-    inline constexpr std::array<std::string_view, 7> kSupportedVideoExtensions{
+    inline constexpr std::array<std::string_view, 9> kSupportedVideoExtensions{
         ".mp4",
         ".avi",
         ".mov",
+        ".m4v",
+        ".qt",
         ".mkv",
         ".webm",
         ".flv",

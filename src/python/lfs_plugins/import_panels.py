@@ -385,7 +385,7 @@ class NewProjectPanel(_ImportDialogPanel):
             return str(resolver(path) or "")
         candidate = Path(path)
         if candidate.is_file() and candidate.suffix.lower() in {
-            ".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv", ".mcap"
+            ".mp4", ".mov", ".m4v", ".qt", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv", ".mcap"
         }:
             return str(candidate)
         return ""

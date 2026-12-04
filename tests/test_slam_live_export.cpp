@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
+#include "../src/slam/moge_depth.hpp"
+#include "../src/slam/moge_orientation.hpp"
 #include "../src/slam/preview.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
@@ -10,6 +12,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <core/image_io.hpp>
+#include <core/slam_capture_path.hpp>
 #include <cstdint>
 #include <cstdlib>
 #include <cuda_runtime.h>
@@ -17,7 +21,9 @@
 #include <format>
 #include <fstream>
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <gtest/gtest.h>
+#include <io/include/io/video/video_extensions.hpp>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <slam/session.hpp>
@@ -825,4 +831,275 @@ TEST(SlamPreview, PortraitOverlaysRemainOnTheirSensorPixelsInBothPanes) {
     EXPECT_TRUE(lit(274 + 89, 400));
     EXPECT_TRUE(lit(274 + 149, 320));
     EXPECT_FALSE(lit(40, 100));
+}
+
+TEST(SlamCapturePath, AcceptsQuickTimeAndM4vExtensions) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_capture_path_qt_test";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const auto qt_file = root / "statua.M4V.qt";
+    const auto qt_upper = root / "CLIP.QT";
+    const auto m4v_file = root / "clip.m4v";
+    const auto m4v_upper = root / "CLIP.M4V";
+    for (const auto& p : {qt_file, qt_upper, m4v_file, m4v_upper}) {
+        std::ofstream(p, std::ios::binary) << "ftypqt  ";
+        EXPECT_TRUE(lfs::core::is_slam_capture_file_extension(lfs::core::path_to_utf8(p.extension())));
+        const auto resolved = lfs::core::resolve_slam_capture_path(p);
+        ASSERT_TRUE(resolved.has_value());
+        EXPECT_EQ(*resolved, p);
+    }
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".qt"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".QT"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".m4v"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".M4V"));
+    fs::remove_all(root);
+}
+
+TEST(MogeOrientation, RectangularQuarterTurnsAndDisplayRotationMatchShiftRecovery) {
+    using namespace lfs::slam;
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(0), 0u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(90), 3u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(180), 2u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(270), 1u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(-90), 1u);
+
+    constexpr int kW = 96;
+    constexpr int kH = 64;
+    constexpr double kFx = 82.0;
+    constexpr double kFy = 80.0;
+    constexpr double kCx = 49.5;
+    constexpr double kCy = 30.25;
+    constexpr double kTrueShift = 0.75;
+
+    for (const int display_rot : {0, 90, 180, 270}) {
+        const unsigned quarter = mogeQuarterTurnsForDisplayRotation(display_rot);
+        const glm::ivec2 rot_size = mogeRotatedSize(kW, kH, quarter);
+        const DisplayOrientation orient(display_rot);
+        EXPECT_EQ(rot_size, orient.size(kW, kH));
+
+        // Check pixel bijection and vector basis inverse against DisplayOrientation.
+        std::vector<uint8_t> seen(size_t(kW) * size_t(kH), 0);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
+                ASSERT_LT(rot_idx, seen.size());
+                seen[rot_idx] = 1;
+                const glm::vec2 dp = orient.point(float(x), float(y), kW, kH);
+                const size_t expected_idx = size_t(std::lround(dp.y)) * size_t(rot_size.x) + size_t(std::lround(dp.x));
+                EXPECT_EQ(rot_idx, expected_idx);
+            }
+        }
+        EXPECT_EQ(std::count(seen.begin(), seen.end(), uint8_t{1}), std::ptrdiff_t(kW * kH));
+
+        // Synthesize an upright MoGe point head shifted by -kTrueShift along Z and recover exact shift.
+        const size_t pixels = size_t(kW) * size_t(kH);
+        std::vector<float> upright_points(pixels * 3, 0.f);
+        std::vector<float> upright_mask(pixels, 1.f);
+        std::vector<uint8_t> support(pixels, 1);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const double true_z = 2.0 + 0.015 * double(x) + 0.02 * double(y);
+                const double X = (double(x) - kCx) / kFx * true_z;
+                const double Y = (double(y) - kCy) / kFy * true_z;
+                float rx = float(X), ry = float(Y);
+                // Rotate sensor vector into upright MoGe basis (inverse of mogeOriginalVectorBasis).
+                for (unsigned q = 0; q < quarter; ++q) {
+                    const float prev = rx;
+                    rx = ry;
+                    ry = -prev;
+                }
+                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
+                upright_points[3 * rot_idx + 0] = rx;
+                upright_points[3 * rot_idx + 1] = ry;
+                upright_points[3 * rot_idx + 2] = float(true_z - kTrueShift);
+
+                float restored_x = rx, restored_y = ry;
+                mogeOriginalVectorBasis(restored_x, restored_y, quarter);
+                EXPECT_NEAR(restored_x, float(X), 1e-4f);
+                EXPECT_NEAR(restored_y, float(Y), 1e-4f);
+            }
+        }
+        const auto cal = recoverUprightMogeDepthShift(
+            upright_points, upright_mask, support, kW, kH, kFx, kFy, kCx, kCy, quarter);
+        ASSERT_TRUE(cal.valid) << "display_rot=" << display_rot;
+        EXPECT_NEAR(cal.shift, kTrueShift, 1e-4) << "display_rot=" << display_rot;
+        EXPECT_LT(cal.projection_rmse, 1e-4) << "display_rot=" << display_rot;
+    }
+}
+
+TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReprojection) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_display_rot_test";
+    fs::remove_all(root);
+    const auto src_dir = root / "src";
+    fs::create_directories(src_dir);
+
+    constexpr int kW = 80;
+    constexpr int kH = 60;
+    constexpr int kMarkerX = 17;
+    constexpr int kMarkerY = 11;
+    auto img_t = lfs::core::Tensor::zeros({size_t(kH), size_t(kW), size_t{3}},
+                                          lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    uint8_t* px = img_t.ptr<uint8_t>();
+    px[(kMarkerY * kW + kMarkerX) * 3 + 0] = 250;
+    px[(kMarkerY * kW + kMarkerX) * 3 + 1] = 20;
+    px[(kMarkerY * kW + kMarkerX) * 3 + 2] = 10;
+    const auto img0_path = src_dir / "frame_000001.png";
+    const auto img1_path = src_dir / "frame_000002.png";
+    lfs::core::save_image_u8(img0_path, img_t);
+    lfs::core::save_image_u8(img1_path, img_t);
+
+    std::vector<uint8_t> mask_buf(size_t(kW) * size_t(kH), 255);
+    mask_buf[kMarkerY * kW + kMarkerX] = 0;
+    const auto mask0_path = src_dir / "mask_000001.png";
+    ASSERT_TRUE(lfs::core::save_png(mask0_path, mask_buf.data(), kW, kH, 1, 8, 1));
+
+    const auto project_opencv = [](const glm::dvec3& p_cam, double fx, double fy, double cx, double cy,
+                                   double k1, double k2, double p1, double p2) {
+        const double x = p_cam.x / p_cam.z;
+        const double y = p_cam.y / p_cam.z;
+        const double r2 = x * x + y * y;
+        const double radial = 1.0 + k1 * r2 + k2 * r2 * r2;
+        const double xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        const double yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        return glm::dvec2(fx * xd + cx, fy * yd + cy);
+    };
+
+    const double kFx = 72.0, kFy = 75.0, kCx = 43.2, kCy = 27.6;
+    const double k1 = 0.06, k2 = -0.08, p1 = 0.004, p2 = -0.003;
+
+    // Portrait camera rotated so sensor +X points along world +Y (down), sensor +Y points along world -X (left).
+    glm::dmat3 R_portrait_90(0.0);
+    R_portrait_90[0] = glm::dvec3(0.0, 1.0, 0.0);
+    R_portrait_90[1] = glm::dvec3(-1.0, 0.0, 0.0);
+    R_portrait_90[2] = glm::dvec3(0.0, 0.0, 1.0);
+
+    const glm::dvec3 test_world_pt(0.35, -0.22, 3.4);
+
+    for (const int display_rot : {90, 180, 270}) {
+        const auto out_dir = root / std::format("out_{}", display_rot);
+        Snapshot state;
+        state.image_width = kW;
+        state.image_height = kH;
+        state.fx = kFx;
+        state.fy = kFy;
+        state.cx = kCx;
+        state.cy = kCy;
+        state.radial_distortion = {k1, k2, 0.0, 0.0};
+        state.tangential_distortion = {p1, p2};
+        state.display_rotation = display_rot;
+
+        CameraSample c0;
+        c0.id = 1;
+        c0.image_path = img0_path;
+        c0.source_image_path = img0_path;
+        c0.source_mask_path = mask0_path;
+        c0.image_width = kW;
+        c0.image_height = kH;
+        c0.center = glm::dvec3(0.1, -0.05, 0.2);
+        c0.rotation = (display_rot == 90)
+                          ? R_portrait_90
+                          : glm::mat3_cast(glm::normalize(glm::dquat(0.92, 0.14, -0.25, 0.26)));
+
+        CameraSample c1 = c0;
+        c1.id = 2;
+        c1.image_path = img1_path;
+        c1.source_image_path = img1_path;
+        c1.source_mask_path.clear();
+        c1.center = glm::dvec3(0.5, 0.1, 0.3);
+
+        state.cameras = {c0, c1};
+        exportColmapDataset(state, out_dir, 100);
+
+        const DisplayOrientation orient(display_rot);
+        const glm::ivec2 expected_size = orient.size(kW, kH);
+
+        // 1. Check exported PNG dimensions and exact marker pixel coordinate.
+        auto [out_data, ow, oh, oc] = lfs::core::load_image(out_dir / "images" / "frame_000001.png");
+        ASSERT_NE(out_data, nullptr);
+        EXPECT_EQ(ow, expected_size.x);
+        EXPECT_EQ(oh, expected_size.y);
+        EXPECT_EQ(oc, 3);
+        const glm::vec2 exp_marker = orient.point(float(kMarkerX), float(kMarkerY), kW, kH);
+        const int ex = int(std::lround(exp_marker.x));
+        const int ey = int(std::lround(exp_marker.y));
+        const size_t moff = (size_t(ey) * size_t(ow) + size_t(ex)) * 3;
+        EXPECT_EQ(out_data[moff + 0], 250);
+        EXPECT_EQ(out_data[moff + 1], 20);
+        EXPECT_EQ(out_data[moff + 2], 10);
+        lfs::core::free_image(out_data);
+
+        // 2. Check exported mask rotation matches image rotation.
+        auto [mdata, mw, mh, mc] = lfs::core::load_image(out_dir / "masks" / "frame_000001.png");
+        ASSERT_NE(mdata, nullptr);
+        EXPECT_EQ(mw, expected_size.x);
+        EXPECT_EQ(mh, expected_size.y);
+        EXPECT_EQ(mdata[(size_t(ey) * size_t(mw) + size_t(ex)) * size_t(mc)], 0);
+        lfs::core::free_image(mdata);
+
+        // 3. Parse cameras.bin & images.bin and check exact OPENCV reprojection + upright pose.
+        std::ifstream cams_in(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+        ASSERT_TRUE(cams_in.is_open());
+        uint64_t num_cams = 0, cam_w = 0, cam_h = 0;
+        uint32_t cam_id = 0;
+        int32_t model_id = 0;
+        double params[8]{};
+        cams_in.read(reinterpret_cast<char*>(&num_cams), sizeof(num_cams));
+        cams_in.read(reinterpret_cast<char*>(&cam_id), sizeof(cam_id));
+        cams_in.read(reinterpret_cast<char*>(&model_id), sizeof(model_id));
+        cams_in.read(reinterpret_cast<char*>(&cam_w), sizeof(cam_w));
+        cams_in.read(reinterpret_cast<char*>(&cam_h), sizeof(cam_h));
+        cams_in.read(reinterpret_cast<char*>(params), sizeof(params));
+        EXPECT_EQ(num_cams, 1u);
+        EXPECT_EQ(model_id, 4); // OPENCV
+        EXPECT_EQ(int(cam_w), expected_size.x);
+        EXPECT_EQ(int(cam_h), expected_size.y);
+
+        std::ifstream imgs_in(out_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+        ASSERT_TRUE(imgs_in.is_open());
+        uint64_t num_imgs = 0;
+        uint32_t img_id = 0, img_cam_id = 0;
+        double qvec[4]{}, tvec[3]{};
+        imgs_in.read(reinterpret_cast<char*>(&num_imgs), sizeof(num_imgs));
+        imgs_in.read(reinterpret_cast<char*>(&img_id), sizeof(img_id));
+        imgs_in.read(reinterpret_cast<char*>(qvec), sizeof(qvec));
+        imgs_in.read(reinterpret_cast<char*>(tvec), sizeof(tvec));
+        imgs_in.read(reinterpret_cast<char*>(&img_cam_id), sizeof(img_cam_id));
+        EXPECT_EQ(num_imgs, 2u);
+
+        const glm::dquat q_w2c(qvec[0], qvec[1], qvec[2], qvec[3]);
+        const glm::dmat3 R_w2c_out = glm::mat3_cast(q_w2c);
+        const glm::dvec3 t_w2c_out(tvec[0], tvec[1], tvec[2]);
+        const glm::dmat3 R_c2w_out = glm::transpose(R_w2c_out);
+
+        if (display_rot == 90) {
+            // Upright camera must have camera +Y pointing along world +Y (down).
+            const glm::dvec3 cam_down_world = R_c2w_out * glm::dvec3(0.0, 1.0, 0.0);
+            EXPECT_NEAR(cam_down_world.x, 0.0, 1e-9);
+            EXPECT_NEAR(cam_down_world.y, 1.0, 1e-9);
+            EXPECT_NEAR(cam_down_world.z, 0.0, 1e-9);
+        }
+
+        // Project test_world_pt in sensor camera (COLMAP corner coordinates) and rotate pixel CW.
+        const glm::dvec3 p_sens = glm::transpose(c0.rotation) * (test_world_pt - c0.center);
+        const glm::dvec2 uv_sens_colmap =
+            project_opencv(p_sens, kFx, kFy, kCx + 0.5, kCy + 0.5, k1, k2, p1, p2);
+        glm::dvec2 uv_expected = uv_sens_colmap;
+        double cur_w = double(kW), cur_h = double(kH);
+        for (int t = 0; t < display_rot / 90; ++t) {
+            uv_expected = glm::dvec2(cur_h - uv_expected.y, uv_expected.x);
+            std::swap(cur_w, cur_h);
+        }
+
+        // Project test_world_pt in exported display COLMAP camera.
+        const glm::dvec3 p_disp = R_w2c_out * test_world_pt + t_w2c_out;
+        const glm::dvec2 uv_exported = project_opencv(
+            p_disp, params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
+        EXPECT_NEAR(uv_exported.x, uv_expected.x, 1e-9) << "display_rot=" << display_rot;
+        EXPECT_NEAR(uv_exported.y, uv_expected.y, 1e-9) << "display_rot=" << display_rot;
+    }
+
+    fs::remove_all(root);
 }

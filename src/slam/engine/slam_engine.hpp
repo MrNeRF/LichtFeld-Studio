@@ -194,7 +194,7 @@ namespace lfs::slam::engine {
         void drainOrdered();
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr);
-        size_t repairOutlierKeyframes();
+        size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
 
         CameraModel camera_;
         EngineConfig config_;

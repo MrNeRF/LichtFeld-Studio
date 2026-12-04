@@ -6,6 +6,7 @@
 #include "engine/slam_engine.hpp"
 #include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
+#include "moge_orientation.hpp"
 #include "physical_observation.hpp"
 #include "rig_observation_provenance.hpp"
 #include "sift_matcher.hpp"
@@ -359,6 +360,7 @@ namespace lfs::slam {
                 c.snapshot_ns = snap_ns;
                 c.spanning_root_id = k.spanning_root;
                 c.map_version = state.map_version;
+                c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(state.display_rotation);
 
                 std::vector<float> anchors;
                 auto measured = std::make_shared<DepthAnchorObservations>();
@@ -820,12 +822,21 @@ namespace lfs::slam {
             const Calibration& eng_cal = eng_cam.monoCalibration();
             if (eng_cal.model != p.calibration.model ||
                 std::abs(eng_cal.fx - p.calibration.fx) > 1e-6 ||
+                std::abs(eng_cal.fy - p.calibration.fy) > 1e-6 ||
                 std::abs(eng_cal.cx - p.calibration.cx) > 1e-6 ||
                 std::abs(eng_cal.cy - p.calibration.cy) > 1e-6 ||
                 std::abs(eng_cal.k[0] - p.calibration.k[0]) > 1e-6 ||
                 std::abs(eng_cal.k[1] - p.calibration.k[1]) > 1e-6) {
                 p.camera = eng_cam;
                 p.calibration = eng_cal;
+                p.rectification_jacobians.clear();
+                state.fx = eng_cal.fx;
+                state.fy = eng_cal.fy;
+                state.cx = eng_cal.cx;
+                state.cy = eng_cal.cy;
+                state.fisheye = eng_cal.model == Calibration::Model::Fisheye;
+                state.radial_distortion = eng_cal.k;
+                state.tangential_distortion = {eng_cal.p1, eng_cal.p2};
             }
         }
         const auto tracked_done = std::chrono::steady_clock::now();

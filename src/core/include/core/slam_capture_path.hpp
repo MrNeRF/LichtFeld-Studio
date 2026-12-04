@@ -33,8 +33,8 @@ namespace lfs::core {
         }
 
         inline bool is_slam_video_extension(const std::string_view lower_ext) {
-            constexpr std::array<std::string_view, 9> kVideoExts{
-                ".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv"};
+            constexpr std::array<std::string_view, 11> kVideoExts{
+                ".mp4", ".mov", ".m4v", ".qt", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv"};
             return std::ranges::find(kVideoExts, lower_ext) != kVideoExts.end();
         }
 
