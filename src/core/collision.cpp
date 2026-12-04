@@ -51,11 +51,21 @@ namespace lfs::core {
         return source;
     }
 #if !LFS_HAS_CUDA
-    // Voxelization runs CUDA kernels; collision_voxelization.cpp implements it in CUDA builds.
-    CollisionVolume generateCollision(const CollisionSource&, CollisionSettings settings, std::stop_token,
-                                      ProgressCallback, std::function<void(float)>, std::function<void(uint64_t)>) {
+    CollisionVolume generateCollision(const CollisionSource& source, CollisionSettings settings, std::stop_token stop,
+                                      ProgressCallback progress, std::function<void(float)> resolution,
+                                      std::function<void(uint64_t)> mixed_blocks) {
+#if defined(LFS_TENSOR_METAL) && LFS_TENSOR_METAL
+        return generateCollisionMetal(source, settings, std::move(stop), std::move(progress),
+                                      std::move(resolution), std::move(mixed_blocks));
+#else
+        (void)source;
+        (void)stop;
+        (void)progress;
+        (void)resolution;
+        (void)mixed_blocks;
         settings.validate();
-        throw collisionError("collision.cuda_required", "Collision generation requires a build with CUDA support", ErrorCode::Unsupported);
+        throw collisionError("collision.cuda_required", "Collision generation requires a build with CUDA or Metal support", ErrorCode::Unsupported);
+#endif
     }
 #endif
 } // namespace lfs::core

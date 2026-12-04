@@ -19,6 +19,11 @@ namespace lfs::core {
     LFS_CORE_API CollisionVolume generateCollision(const CollisionSource&, CollisionSettings,
                                                    std::stop_token = {}, ProgressCallback = {}, std::function<void(float)> resolution = {},
                                                    std::function<void(uint64_t)> mixed_blocks = {});
+#if defined(LFS_TENSOR_METAL) && LFS_TENSOR_METAL
+    LFS_CORE_API CollisionVolume generateCollisionMetal(const CollisionSource&, CollisionSettings,
+                                                        std::stop_token = {}, ProgressCallback = {}, std::function<void(float)> resolution = {},
+                                                        std::function<void(uint64_t)> mixed_blocks = {});
+#endif
     struct LFS_CORE_API WalkSettings {
         float height = 1.7f, radius = .25f, step = .3f, speed = 2;
         void validate() const;

@@ -15,8 +15,8 @@ def test_generate_save_and_decode_voxels(lf, numpy, gpu_available, tmp_path):
     lf.io.save_ply(splats, source)
     settings = lf.io.VoxelSettings()
     settings.voxel_size = .05
-    if lf.Tensor.ones([1], device="gpu").backend != "cuda":
-        # Voxelization has CUDA kernels only; other tensor backends reject it with a translated error.
+    if lf.Tensor.ones([1], device="gpu").backend not in ("cuda", "metal"):
+        # Voxelization has CUDA and Metal kernels; other tensor backends reject it with a translated error.
         with pytest.raises(lf.Error) as caught:
             lf.io.generate_voxels(source, settings)
         assert caught.value.message_key == "collision.cuda_required"
