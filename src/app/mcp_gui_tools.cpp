@@ -1200,19 +1200,28 @@ namespace lfs::app {
 
         std::expected<void, std::string> apply_render_settings_patch(const json& args, vis::RenderSettingsProxy& settings) {
             bool touched = false;
+            std::string field_error;
 
-            const auto set_bool = [&args, &touched](const char* key, bool& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<bool>();
-                    touched = true;
+            const auto set_bool = [&args, &touched, &field_error](const char* key, bool& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_boolean()) {
+                    field_error = std::format("Field '{}' must be a boolean", key);
+                    return;
                 }
+                field = args[key].get<bool>();
+                touched = true;
             };
 
-            const auto set_int = [&args, &touched](const char* key, int& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<int>();
-                    touched = true;
+            const auto set_int = [&args, &touched, &field_error](const char* key, int& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_number_integer()) {
+                    field_error = std::format("Field '{}' must be an integer", key);
+                    return;
                 }
+                field = args[key].get<int>();
+                touched = true;
             };
 
             // Enum-backed fields reject values outside their declared range.
@@ -1220,6 +1229,10 @@ namespace lfs::app {
             const auto set_choice = [&args, &touched, &choice_error](const char* key, int& field, const int count) {
                 if (!args.contains(key))
                     return true;
+                if (!args[key].is_number_integer()) {
+                    choice_error = std::format("Field '{}' must be an integer in [0, {}]", key, count - 1);
+                    return false;
+                }
                 const int value = args[key].get<int>();
                 if (value < 0 || value >= count) {
                     choice_error = std::format("{} must be in [0, {}] (got {})", key, count - 1, value);
@@ -1230,18 +1243,31 @@ namespace lfs::app {
                 return true;
             };
 
-            const auto set_float = [&args, &touched](const char* key, float& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<float>();
-                    touched = true;
+            const auto set_float = [&args, &touched, &field_error](const char* key, float& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_number()) {
+                    field_error = std::format("Field '{}' must be a number", key);
+                    return;
                 }
+                const double value = args[key].get<double>();
+                if (!std::isfinite(value)) {
+                    field_error = std::format("Field '{}' must be a finite number", key);
+                    return;
+                }
+                field = static_cast<float>(value);
+                touched = true;
             };
 
-            const auto set_string = [&args, &touched](const char* key, std::string& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<std::string>();
-                    touched = true;
+            const auto set_string = [&args, &touched, &field_error](const char* key, std::string& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_string()) {
+                    field_error = std::format("Field '{}' must be a string", key);
+                    return;
                 }
+                field = args[key].get<std::string>();
+                touched = true;
             };
 
             const auto set_raster_backend = [&args, &touched](vis::RenderSettingsProxy& settings)
@@ -1309,8 +1335,9 @@ namespace lfs::app {
                 if (!args.contains(key))
                     return {};
                 const auto& value = args[key];
-                if (!value.is_array() || value.size() != 3)
-                    return std::unexpected(std::string("Field '") + key + "' must be a 3-element array");
+                if (!value.is_array() || value.size() != 3 ||
+                    !value[0].is_boolean() || !value[1].is_boolean() || !value[2].is_boolean())
+                    return std::unexpected(std::string("Field '") + key + "' must be a 3-element boolean array");
                 field = {value[0].get<bool>(), value[1].get<bool>(), value[2].get<bool>()};
                 touched = true;
                 return {};
@@ -1462,7 +1489,13 @@ namespace lfs::app {
             set_float("mesh_ambient", settings.mesh_ambient);
             set_bool("mesh_backface_culling", settings.mesh_backface_culling);
             set_bool("mesh_shadow_enabled", settings.mesh_shadow_enabled);
-            set_int("mesh_shadow_resolution", settings.mesh_shadow_resolution);
+            if (args.contains("mesh_shadow_resolution")) {
+                const auto& value = args["mesh_shadow_resolution"];
+                if (!value.is_number_integer() || value.get<int>() < 256 || value.get<int>() > 8192)
+                    return std::unexpected("Field 'mesh_shadow_resolution' must be an integer in [256, 8192]");
+                settings.mesh_shadow_resolution = value.get<int>();
+                touched = true;
+            }
             set_bool("depth_filter_enabled", settings.depth_filter_enabled);
             if (auto result = set_vec3("background_color", settings.background_color); !result)
                 return result;
@@ -1526,6 +1559,9 @@ namespace lfs::app {
                 set_ppisp_float("crf_toe", settings.ppisp.crf_toe);
                 set_ppisp_float("crf_shoulder", settings.ppisp.crf_shoulder);
             }
+
+            if (!field_error.empty())
+                return std::unexpected(field_error);
 
             if (!touched)
                 return std::unexpected("No render settings fields were provided");
@@ -3818,6 +3854,15 @@ namespace lfs::app {
                         {"hide_outside_depth_box", json{{"type", "boolean"}}},
                         {"depth_filter_viz_mode", json{{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
                         {"gt_comparison_actual_size", json{{"type", "boolean"}}},
+                        {"mesh_wireframe", json{{"type", "boolean"}}},
+                        {"mesh_wireframe_width", json{{"type", "number"}}},
+                        {"mesh_wireframe_color", number_array_schema(3, "Mesh wireframe RGB color [r,g,b]")},
+                        {"mesh_light_intensity", json{{"type", "number"}, {"description", "Directional light intensity for PBR meshes"}}},
+                        {"mesh_ambient", json{{"type", "number"}, {"description", "Ambient light factor for PBR meshes"}}},
+                        {"mesh_light_dir", number_array_schema(3, "Directional light direction vector [x,y,z] for PBR meshes")},
+                        {"mesh_backface_culling", json{{"type", "boolean"}}},
+                        {"mesh_shadow_enabled", json{{"type", "boolean"}}},
+                        {"mesh_shadow_resolution", json{{"type", "integer"}, {"minimum", 256}, {"maximum", 8192}}},
                         {"ppisp_exposure", json{{"type", "number"}}},
                         {"ppisp", json{{"type", "object"}}}},
                     .required = {}}},

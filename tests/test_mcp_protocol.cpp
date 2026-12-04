@@ -242,6 +242,22 @@ namespace lfs::mcp {
         EXPECT_EQ(result["serverInfo"]["name"], "lichtfeld-mcp");
         EXPECT_EQ(result["serverInfo"]["version"].get<std::string>(), GIT_TAGGED_VERSION);
         EXPECT_NE(result["serverInfo"]["version"], "1.0.0");
+        ASSERT_TRUE(result.contains("instructions"));
+        const auto instructions = result["instructions"].get<std::string>();
+        EXPECT_NE(instructions.find("lf.Tensor"), std::string::npos);
+        EXPECT_NE(instructions.find("add_texture"), std::string::npos);
+        EXPECT_NE(instructions.find("diag(1, -1, -1)"), std::string::npos);
+    }
+
+    TEST(McpProtocolTest, InitializeSupportsCustomInstructions) {
+        McpServer server(McpServerOptions{.instructions = "Custom MCP guidance"});
+        const auto response = server.handle_request(JsonRpcRequest{
+            .id = int64_t{1},
+            .method = "initialize",
+            .params = json::object()});
+
+        ASSERT_TRUE(response.result.has_value());
+        EXPECT_EQ((*response.result)["instructions"], "Custom MCP guidance");
     }
 
     TEST(McpProtocolTest, ToolCallReturnsStructuredContent) {

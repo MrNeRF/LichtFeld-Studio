@@ -52,6 +52,35 @@ namespace lfs::mcp {
             }});
         }
 
+        std::string default_server_instructions() {
+            return "LichtFeld Studio MCP runtime guide:\n"
+                   "- Embedded Python (editor_run): `import lichtfeld as lf; sc = lf.get_scene()`. Use LichtFeld's "
+                   "built-in vectorized `lf.Tensor` (`zeros`, `ones`, `full`, `arange`, `linspace`, `sin`, `cos`, "
+                   "`sqrt`, `clamp`, `stack`, `cat`, `reshape([dims...])`, CPU or GPU) instead of assuming `numpy` "
+                   "or `PIL` are installed. Stdlib `array('f', ...)` / `array('i', ...)` convert via "
+                   "`lf.Tensor.from_numpy(arr).reshape([-1, 3])`.\n"
+                   "- Coordinate convention: visualizer world and `camera_set_view` use +X right, +Y up, +Z back. "
+                   "Raw scene/mesh/splat data uses dataset coordinates (+X right, +Y down, +Z forward), transformed "
+                   "by diag(1, -1, -1) at display time. To place a Y-up mesh upright in visualizer coordinates, "
+                   "negate Y and Z on vertices/normals `(x, -y, -z)` (determinant +1 preserves CCW winding) or set "
+                   "the node transform via `lf.set_node_visualizer_world_transform`.\n"
+                   "- Direct PBR meshes via `lf.Tensor` (no disk round-trip; missing normals and normal-map tangents "
+                   "are computed automatically; ORM texture = R:AO, G:Roughness, B:Metallic; `parent` is an `int` "
+                   "node ID from `sc.add_group(...)` or `sc.get_node(name).id`):\n"
+                   "  md = lf.mesh.MeshData(verts_f32_V3, idx_i32_F3); md.set_texcoords(uv_f32_V2)\n"
+                   "  t_alb = md.add_texture(alb_HWC_u8_or_f32)  # 1-based texture ID\n"
+                   "  m0 = md.add_material(lf.mesh.Material(name='m', base_color=(1,1,1,1), metallic=0.8, "
+                   "roughness=0.2, albedo_tex=t_alb))\n"
+                   "  md.add_submesh(0, idx_i32_F3.shape[0] * 3, m0)  # (start_index, index_count, material_index)\n"
+                   "  sc.add_mesh('part', md, parent=root_id); sc.notify_changed()\n"
+                   "  (Single-material shortcut: `sc.add_mesh(name, verts, idx, texcoords=uv, material=mat, "
+                   "albedo_tex=alb, normal_tex=nrm, metallic_roughness_tex=orm, parent=root_id)`.)\n"
+                   "- Visual verification: configure lighting with `render_settings_set` (`mesh_light_intensity`, "
+                   "`mesh_ambient`, `mesh_shadow_enabled`, `mesh_backface_culling`, `mesh_light_dir`, "
+                   "`background_color`, `antialiasing`), pose views with `camera_set_view`, and inspect with "
+                   "`render_capture`.";
+        }
+
     } // namespace
 
     McpServer::McpServer(const McpServerOptions& options) {
@@ -59,6 +88,7 @@ namespace lfs::mcp {
         capabilities_.resources = options.enable_resources;
         capabilities_.prompts = false;
         capabilities_.logging = options.enable_logging;
+        instructions_ = options.instructions.empty() ? default_server_instructions() : options.instructions;
     }
 
     McpServer::~McpServer() {
@@ -106,6 +136,7 @@ namespace lfs::mcp {
         result.capabilities = capabilities_;
         result.server_info.name = "lichtfeld-mcp";
         result.server_info.version = GIT_TAGGED_VERSION;
+        result.instructions = instructions_;
 
         initialized_ = true;
 

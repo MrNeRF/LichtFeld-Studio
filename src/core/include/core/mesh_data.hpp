@@ -122,6 +122,7 @@ namespace lfs::core {
         }
 
         void compute_normals();
+        void compute_tangents();
         void validate_indices() const;
 
     private:

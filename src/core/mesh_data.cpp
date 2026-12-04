@@ -5,8 +5,11 @@
 #include "core/mesh_data.hpp"
 #include <OpenMesh/Core/Mesh/TriMesh_ArrayKernelT.hh>
 #include <cassert>
+#include <cmath>
+#include <glm/glm.hpp>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace lfs::core {
 
@@ -83,6 +86,105 @@ namespace lfs::core {
 
         if (vertices.device() == Device::GPU) {
             normals = normals.to(Device::GPU);
+        }
+
+        mark_dirty();
+    }
+
+    void MeshData::compute_tangents() {
+        validate_indices();
+
+        const int64_t nv = vertex_count();
+        const int64_t nf = face_count();
+        if (!has_texcoords() || texcoords.ndim() != 2 || texcoords.shape()[0] != nv ||
+            texcoords.shape()[1] != 2 || texcoords.dtype() != DataType::Float32) {
+            throw std::invalid_argument("MeshData::compute_tangents requires float32 texcoords with shape [V, 2]");
+        }
+
+        if (!has_normals()) {
+            compute_normals();
+        } else if (normals.ndim() != 2 || normals.shape()[0] != nv ||
+                   normals.shape()[1] != 3 || normals.dtype() != DataType::Float32) {
+            throw std::invalid_argument("MeshData::compute_tangents requires float32 normals with shape [V, 3]");
+        }
+
+        auto cpu_verts = vertices.to(Device::CPU).contiguous();
+        auto cpu_norms = normals.to(Device::CPU).contiguous();
+        auto cpu_uvs = texcoords.to(Device::CPU).contiguous();
+        auto cpu_idx = indices.to(Device::CPU).contiguous();
+
+        auto vacc = cpu_verts.accessor<float, 2>();
+        auto nacc = cpu_norms.accessor<float, 2>();
+        auto uacc = cpu_uvs.accessor<float, 2>();
+        auto iacc = cpu_idx.accessor<int32_t, 2>();
+
+        std::vector<glm::vec3> tan1(static_cast<size_t>(nv), glm::vec3(0.0f));
+        std::vector<glm::vec3> tan2(static_cast<size_t>(nv), glm::vec3(0.0f));
+
+        for (int64_t f = 0; f < nf; ++f) {
+            const int32_t i0 = iacc(f, 0);
+            const int32_t i1 = iacc(f, 1);
+            const int32_t i2 = iacc(f, 2);
+
+            const glm::vec3 p0(vacc(i0, 0), vacc(i0, 1), vacc(i0, 2));
+            const glm::vec3 p1(vacc(i1, 0), vacc(i1, 1), vacc(i1, 2));
+            const glm::vec3 p2(vacc(i2, 0), vacc(i2, 1), vacc(i2, 2));
+
+            const float du1 = uacc(i1, 0) - uacc(i0, 0);
+            const float dv1 = uacc(i1, 1) - uacc(i0, 1);
+            const float du2 = uacc(i2, 0) - uacc(i0, 0);
+            const float dv2 = uacc(i2, 1) - uacc(i0, 1);
+
+            const float det = du1 * dv2 - du2 * dv1;
+            if (std::abs(det) <= 1e-12f)
+                continue;
+
+            const float inv_det = 1.0f / det;
+            const glm::vec3 e1 = p1 - p0;
+            const glm::vec3 e2 = p2 - p0;
+            const glm::vec3 sdir = (e1 * dv2 - e2 * dv1) * inv_det;
+            const glm::vec3 tdir = (e2 * du1 - e1 * du2) * inv_det;
+
+            tan1[static_cast<size_t>(i0)] += sdir;
+            tan1[static_cast<size_t>(i1)] += sdir;
+            tan1[static_cast<size_t>(i2)] += sdir;
+
+            tan2[static_cast<size_t>(i0)] += tdir;
+            tan2[static_cast<size_t>(i1)] += tdir;
+            tan2[static_cast<size_t>(i2)] += tdir;
+        }
+
+        const size_t n = static_cast<size_t>(nv);
+        tangents = Tensor::empty({n, 4}, Device::CPU, DataType::Float32);
+        auto tacc = tangents.accessor<float, 2>();
+
+        for (int64_t i = 0; i < nv; ++i) {
+            glm::vec3 normal(nacc(i, 0), nacc(i, 1), nacc(i, 2));
+            const float nlen = glm::length(normal);
+            normal = nlen > 1e-8f ? normal / nlen : glm::vec3(0.0f, 1.0f, 0.0f);
+
+            const glm::vec3& t = tan1[static_cast<size_t>(i)];
+            glm::vec3 ortho = t - normal * glm::dot(normal, t);
+            const float tlen = glm::length(ortho);
+
+            float handedness = 1.0f;
+            if (tlen > 1e-8f) {
+                ortho /= tlen;
+                handedness = glm::dot(glm::cross(normal, ortho), tan2[static_cast<size_t>(i)]) < 0.0f ? -1.0f : 1.0f;
+            } else {
+                const glm::vec3 axis = std::abs(normal.x) < 0.9f ? glm::vec3(1.0f, 0.0f, 0.0f)
+                                                                 : glm::vec3(0.0f, 1.0f, 0.0f);
+                ortho = glm::normalize(glm::cross(axis, normal));
+            }
+
+            tacc(i, 0) = ortho.x;
+            tacc(i, 1) = ortho.y;
+            tacc(i, 2) = ortho.z;
+            tacc(i, 3) = handedness;
+        }
+
+        if (vertices.device() == Device::GPU) {
+            tangents = tangents.to(Device::GPU);
         }
 
         mark_dirty();

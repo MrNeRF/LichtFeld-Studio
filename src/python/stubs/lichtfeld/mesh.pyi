@@ -1,6 +1,7 @@
 """Mesh operations and OpenMesh bindings"""
 
 from collections.abc import Sequence
+import enum
 from typing import Annotated, overload
 
 import numpy
@@ -8,6 +9,139 @@ from numpy.typing import NDArray
 
 import lichtfeld
 
+
+class AlphaMode(enum.Enum):
+    """Material alpha blending mode"""
+
+    Opaque = 0
+
+    Mask = 1
+
+    Blend = 2
+
+class Material:
+    """PBR metallic-roughness material for MeshData"""
+
+    def __init__(self, name: str = '', base_color: Sequence | None = None, emissive: Sequence | None = None, metallic: float = 0.0, roughness: float = 1.0, ao: float = 1.0, albedo_tex: int = 0, normal_tex: int = 0, metallic_roughness_tex: int = 0, double_sided: bool = False, alpha_mode: AlphaMode = AlphaMode.Opaque, alpha_cutoff: float = 0.5) -> None: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @name.setter
+    def name(self, arg: str, /) -> None: ...
+
+    @property
+    def base_color(self) -> tuple[float, float, float, float]:
+        """Linear RGB or RGBA base color factor (3-tuple defaults alpha to 1.0)"""
+
+    @base_color.setter
+    def base_color(self, arg: Sequence, /) -> None: ...
+
+    @property
+    def emissive(self) -> tuple[float, float, float]:
+        """Linear RGB emissive factor (r, g, b)"""
+
+    @emissive.setter
+    def emissive(self, arg: Sequence, /) -> None: ...
+
+    @property
+    def metallic(self) -> float:
+        """Metallic factor in [0, 1]"""
+
+    @metallic.setter
+    def metallic(self, arg: float, /) -> None: ...
+
+    @property
+    def roughness(self) -> float:
+        """Roughness factor in [0, 1]"""
+
+    @roughness.setter
+    def roughness(self, arg: float, /) -> None: ...
+
+    @property
+    def ao(self) -> float:
+        """Ambient occlusion factor in [0, 1]"""
+
+    @ao.setter
+    def ao(self, arg: float, /) -> None: ...
+
+    @property
+    def albedo_tex(self) -> int:
+        """1-based texture ID in MeshData (0 = none)"""
+
+    @albedo_tex.setter
+    def albedo_tex(self, arg: int, /) -> None: ...
+
+    @property
+    def normal_tex(self) -> int:
+        """1-based tangent-space normal map ID in MeshData (0 = none)"""
+
+    @normal_tex.setter
+    def normal_tex(self, arg: int, /) -> None: ...
+
+    @property
+    def metallic_roughness_tex(self) -> int:
+        """
+        1-based ORM texture ID in MeshData (R=AO, G=Roughness, B=Metallic; 0 = none)
+        """
+
+    @metallic_roughness_tex.setter
+    def metallic_roughness_tex(self, arg: int, /) -> None: ...
+
+    @property
+    def double_sided(self) -> bool: ...
+
+    @double_sided.setter
+    def double_sided(self, arg: bool, /) -> None: ...
+
+    @property
+    def alpha_mode(self) -> AlphaMode: ...
+
+    @alpha_mode.setter
+    def alpha_mode(self, arg: AlphaMode, /) -> None: ...
+
+    @property
+    def alpha_cutoff(self) -> float:
+        """Alpha cutoff threshold for AlphaMode.Mask in [0, 1]"""
+
+    @alpha_cutoff.setter
+    def alpha_cutoff(self, arg: float, /) -> None: ...
+
+    @property
+    def has_albedo_texture(self) -> bool: ...
+
+    @property
+    def has_normal_texture(self) -> bool: ...
+
+    @property
+    def has_metallic_roughness_texture(self) -> bool: ...
+
+    def __repr__(self) -> str: ...
+
+class Submesh:
+    """Index range within a MeshData bound to a material index"""
+
+    def __init__(self, start_index: int = 0, index_count: int = 0, material_index: int = 0) -> None: ...
+
+    @property
+    def start_index(self) -> int: ...
+
+    @start_index.setter
+    def start_index(self, arg: int, /) -> None: ...
+
+    @property
+    def index_count(self) -> int: ...
+
+    @index_count.setter
+    def index_count(self, arg: int, /) -> None: ...
+
+    @property
+    def material_index(self) -> int: ...
+
+    @material_index.setter
+    def material_index(self, arg: int, /) -> None: ...
+
+    def __repr__(self) -> str: ...
 
 class MeshData:
     def __init__(self, vertices: lichtfeld.Tensor, indices: lichtfeld.Tensor) -> None: ...
@@ -48,9 +182,34 @@ class MeshData:
     @property
     def has_colors(self) -> bool: ...
 
+    @property
+    def texture_count(self) -> int: ...
+
+    @property
+    def material_count(self) -> int: ...
+
+    @property
+    def submesh_count(self) -> int: ...
+
+    @property
+    def materials(self) -> list[Material]:
+        """List of PBR Material objects used by this mesh"""
+
+    @materials.setter
+    def materials(self, arg: Sequence[Material], /) -> None: ...
+
+    @property
+    def submeshes(self) -> list[Submesh]:
+        """List of Submesh index ranges assigning materials to triangle ranges"""
+
+    @submeshes.setter
+    def submeshes(self, arg: Sequence[Submesh], /) -> None: ...
+
     def set_vertices(self, tensor: lichtfeld.Tensor) -> None: ...
 
     def set_normals(self, tensor: lichtfeld.Tensor) -> None: ...
+
+    def set_tangents(self, tensor: lichtfeld.Tensor) -> None: ...
 
     def set_indices(self, tensor: lichtfeld.Tensor) -> None: ...
 
@@ -59,6 +218,31 @@ class MeshData:
     def set_colors(self, tensor: lichtfeld.Tensor) -> None: ...
 
     def compute_normals(self) -> None: ...
+
+    def compute_tangents(self) -> None:
+        """
+        Compute [V, 4] tangent-space basis (xyz + handedness w) from vertices, normals, and texcoords
+        """
+
+    def add_texture(self, tensor: lichtfeld.Tensor) -> int:
+        """
+        Attach a [H, W] or [H, W, C] (C in 1..4) uint8 or float32 [0, 1] tensor texture; returns 1-based texture ID
+        """
+
+    def get_texture(self, tex_id: int) -> lichtfeld.Tensor:
+        """Return the [H, W, C] uint8 CPU tensor for a 1-based texture ID"""
+
+    def clear_textures(self) -> None: ...
+
+    def add_material(self, material: Material) -> int:
+        """Append a Material and return its 0-based material index"""
+
+    def clear_materials(self) -> None: ...
+
+    def add_submesh(self, start_index: int, index_count: int, material_index: int = 0) -> None:
+        """Append a Submesh range (index_count must be a positive multiple of 3)"""
+
+    def clear_submeshes(self) -> None: ...
 
     def to(self, device: str) -> MeshData: ...
 

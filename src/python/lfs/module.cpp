@@ -433,7 +433,7 @@ namespace {
         if (auto posted = lfs::vis::post_guarded_and_wait<void>(
                 viewer, context,
                 [emit = std::forward<EmitFn>(emit_fn)]() mutable
-                -> lfs::Result<void> {
+                    -> lfs::Result<void> {
                     emit();
                     return {};
                 },
@@ -3811,6 +3811,9 @@ NB_MODULE(lichtfeld, m) {
     auto nn_module = m.def_submodule("nn", "Neural network inference");
     lfs::python::register_nn(nn_module);
 
+    auto mesh_module = m.def_submodule("mesh", "Mesh operations and OpenMesh bindings");
+    lfs::python::register_mesh(mesh_module);
+
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");
     lfs::python::register_splat_data(scene_module);
@@ -3818,9 +3821,6 @@ NB_MODULE(lichtfeld, m) {
     for (const auto* name : {"generate_collision", "export_collision", "cancel_collision", "get_collision_state", "set_walk_settings"})
         m.attr(name) = scene_module.attr(name);
     lfs::python::register_cameras(scene_module);
-
-    auto mesh_module = m.def_submodule("mesh", "Mesh operations and OpenMesh bindings");
-    lfs::python::register_mesh(mesh_module);
 
     // Mesh-to-splat conversion (async, uses the graphics thread)
     lfs::python::register_mesh2splat(m);

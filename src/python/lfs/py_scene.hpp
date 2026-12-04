@@ -9,6 +9,7 @@
 #include "core/events.hpp"
 #include "core/mesh_data.hpp"
 #include "core/scene.hpp"
+#include "py_mesh.hpp"
 #include "py_prop.hpp"
 #include "py_splat_data.hpp"
 #include "py_tensor.hpp"
@@ -221,7 +222,13 @@ namespace lfs::python {
         int64_t vertex_count() const { return mesh_->vertex_count(); }
         int64_t face_count() const { return mesh_->face_count(); }
         bool has_normals() const { return mesh_->has_normals(); }
+        bool has_tangents() const { return mesh_->has_tangents(); }
         bool has_texcoords() const { return mesh_->has_texcoords(); }
+        bool has_colors() const { return mesh_->has_colors(); }
+        size_t material_count() const { return mesh_->materials.size(); }
+        size_t submesh_count() const { return mesh_->submeshes.size(); }
+        size_t texture_count() const { return mesh_->texture_images.size(); }
+        PyMeshData mesh_data() const { return PyMeshData(mesh_); }
 
     private:
         std::shared_ptr<core::MeshData> mesh_;
@@ -542,7 +549,16 @@ namespace lfs::python {
                          const PyTensor& indices,
                          std::optional<PyTensor> colors = std::nullopt,
                          std::optional<PyTensor> normals = std::nullopt,
-                         int32_t parent = core::NULL_NODE);
+                         int32_t parent = core::NULL_NODE,
+                         std::optional<PyTensor> texcoords = std::nullopt,
+                         std::optional<PyTensor> tangents = std::nullopt,
+                         std::optional<core::Material> material = std::nullopt,
+                         std::optional<PyTensor> albedo_tex = std::nullopt,
+                         std::optional<PyTensor> normal_tex = std::nullopt,
+                         std::optional<PyTensor> metallic_roughness_tex = std::nullopt);
+        int32_t add_mesh_data(const std::string& name,
+                              const PyMeshData& mesh_data,
+                              int32_t parent = core::NULL_NODE);
         int32_t add_camera_group(const std::string& name, int32_t parent, size_t camera_count);
         int32_t add_camera(const std::string& name,
                            int32_t parent,

@@ -1228,6 +1228,8 @@ if(NOT LFS_HAS_CUDA)
     if(LFS_BUILD_TRAINER)
         list(APPEND TEST_SOURCES
             test_session_loader_storage.cpp
+            test_mcp_protocol.cpp
+            test_mesh_data.cpp
             test_training_command_masks.cpp
             test_mesh_mask_kernels.cpp
             test_training_ops_parity.cpp
