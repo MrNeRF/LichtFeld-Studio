@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace lfs::slam {
     namespace {
@@ -198,17 +199,17 @@ namespace lfs::slam {
         if (has_frame_path) {
             try {
                 auto [raw, mw, mh, mc] = core::load_image(fit_path->second);
+                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
                 if (raw && mw > 0 && mh > 0 && mc >= 1) {
                     std::vector<uint8_t> gray(static_cast<size_t>(mw) * static_cast<size_t>(mh));
                     for (size_t i = 0; i < gray.size(); ++i)
                         gray[i] = raw[i * static_cast<size_t>(mc)] > 127 ? 255 : 0;
-                    core::free_image(raw);
                     applyMaskAndNearest(dst, native_w, native_h, gray.data(), mw, mh);
                     applied_frame_path = true;
-                } else if (raw) {
-                    core::free_image(raw);
                 }
             } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): preserve the in-memory fallback when the optional
+                // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
             }
         }
         if (!applied_frame_path && has_frame_tensor) {

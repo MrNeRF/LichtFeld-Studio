@@ -7,18 +7,23 @@
 #include <core/native_fs.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
 
 namespace lfs::io {
     namespace {
+        constexpr std::string_view kAsciiWhitespace = " \t\r\n";
+
         std::string trimAscii(std::string_view sv) {
-            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+            while (!sv.empty() && kAsciiWhitespace.find(sv.front()) != std::string_view::npos)
                 sv.remove_prefix(1);
-            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+            while (!sv.empty() && kAsciiWhitespace.find(sv.back()) != std::string_view::npos)
                 sv.remove_suffix(1);
             return std::string(sv);
         }
@@ -33,7 +38,7 @@ namespace lfs::io {
 
     TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path) {
         TersusMetadataYaml out;
-        std::ifstream in(lfs::core::native_fs::native_path(path));
+        std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!in)
             return out;
         std::string line;
@@ -77,9 +82,13 @@ namespace lfs::io {
         out.rtk_fixed_ratio = get("project.rtk_fixed_ratio");
         const std::string img_str = get("project.image_num");
         if (!img_str.empty()) {
-            try {
-                out.image_num = std::stoi(img_str);
-            } catch (...) {
+            char* end = nullptr;
+            errno = 0;
+            const long count = std::strtol(img_str.c_str(), &end, 10);
+            if (end != img_str.c_str() && errno != ERANGE &&
+                img_str.find_first_not_of(kAsciiWhitespace, end - img_str.c_str()) == std::string::npos &&
+                count >= std::numeric_limits<int>::min() && count <= std::numeric_limits<int>::max()) {
+                out.image_num = static_cast<int>(count);
             }
         }
         return out;
@@ -90,7 +99,7 @@ namespace lfs::io {
                                       const double at_rest_speed_mps,
                                       const double at_rest_min_s) {
         TersusOdometry out;
-        std::ifstream in(lfs::core::native_fs::native_path(csv_path));
+        std::ifstream in(lfs::core::native_fs::native_path(csv_path), std::ios::binary);
         if (!in)
             return out;
 
@@ -105,9 +114,11 @@ namespace lfs::io {
             int col = 0;
             bool ok = true;
             while (col < 8 && std::getline(ss, tok, ',')) {
-                try {
-                    vals[size_t(col)] = std::stod(tok);
-                } catch (...) {
+                char* end = nullptr;
+                errno = 0;
+                vals[size_t(col)] = std::strtod(tok.c_str(), &end);
+                if (end == tok.c_str() || errno == ERANGE ||
+                    tok.find_first_not_of(kAsciiWhitespace, end - tok.c_str()) != std::string::npos) {
                     ok = false;
                     break;
                 }

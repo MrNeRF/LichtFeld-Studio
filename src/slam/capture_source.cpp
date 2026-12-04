@@ -1142,6 +1142,7 @@ namespace lfs::slam {
                 LOG_INFO("CaptureMaskRangeJob completed: lens={} frames={} wall={:.2f}s warning='{}'",
                          req.lens + 1, selected.size(), impl_->status.wall_seconds, report->warning);
             } catch (const std::exception& e) {
+                // LFS-CENSUS-OK(empty-catch): publish the exception in the job status after cleaning up.
                 removeDirQuietly(frames_dir);
                 fail(e.what());
             }

@@ -8,7 +8,9 @@
 #include "slam/capture_ops.hpp"
 #include "slam/session.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 namespace {
@@ -86,6 +88,15 @@ namespace {
         EXPECT_EQ(up[130 * 200 + 130], 0u); // inside frame 3 mask
         EXPECT_EQ(up[2 * 200 + 2], 0u);     // outside fisheye circle
         EXPECT_EQ(up[100 * 200 + 100], 255u);
+
+        // An existing non-image file exercises decode failure rather than a missing file.
+        const std::filesystem::path invalid_mask(__FILE__);
+        ASSERT_TRUE(std::filesystem::is_regular_file(invalid_mask));
+        spec.frame_mask_paths[0][3] = invalid_mask;
+        const auto fallback = spec.composeNativeValidMask(0, 3, 200, 200, base_native);
+        ASSERT_TRUE(fallback.is_valid());
+        ASSERT_EQ(fallback.shape(), unified.shape());
+        EXPECT_TRUE(std::equal(up, up + 200 * 200, fallback.ptr<uint8_t>()));
     }
 
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {
