@@ -7,12 +7,14 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <numbers>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -152,19 +154,24 @@ namespace {
         using namespace lfs::core;
         constexpr float kPi = std::numbers::pi_v<float>;
 
+        const auto lensSpec = [](const CameraModelType model, const int width, const int height,
+                                 const float fx, const float fy,
+                                 const std::vector<float>& radial = {}, const std::vector<float>& tangential = {}) {
+            std::array<float, 12> distortion{};
+            const int count = packCameraDistortion(model, radial, tangential, std::span<float, 12>(distortion));
+            return computeCameraLensSpec(model, width, height, fx, fy, width * 0.5f, height * 0.5f,
+                                         distortion.data(), count);
+        };
+
         // 1. Anisotropic pinhole respects both FoVx and FoVy.
-        const auto pinhole = makeSyntheticCamera(
-            CameraModelType::PINHOLE, 1600, 900, 800.0f, 900.0f, {}, {}, 1);
-        const auto pinhole_spec = computeCameraLensSpec(*pinhole);
+        const auto pinhole_spec = lensSpec(CameraModelType::PINHOLE, 1600, 900, 800.0f, 900.0f);
         EXPECT_EQ(pinhole_spec.shape, CameraLensShape::Pinhole);
         EXPECT_EQ(cameraLensEdgeCount(pinhole_spec.shape), kPinholeLensEdgeCount);
         EXPECT_NEAR(pinhole_spec.half_width, 1.0f, 1e-3f);
         EXPECT_NEAR(pinhole_spec.half_height, 0.5f, 1e-3f);
 
         // 2. Orthographic produces parallel box prism (front and back faces identical size).
-        const auto ortho = makeSyntheticCamera(
-            CameraModelType::ORTHO, 1600, 800, 800.0f, 800.0f, {}, {}, 2);
-        const auto ortho_spec = computeCameraLensSpec(*ortho);
+        const auto ortho_spec = lensSpec(CameraModelType::ORTHO, 1600, 800, 800.0f, 800.0f);
         EXPECT_EQ(ortho_spec.shape, CameraLensShape::Orthographic);
         EXPECT_EQ(cameraLensEdgeCount(ortho_spec.shape), kOrthoLensEdgeCount);
         glm::vec3 front_a{}, front_b{}, back_a{}, back_b{};
@@ -178,9 +185,7 @@ namespace {
 
         // 3. Super-hemispherical 200-degree circular fisheye wraps past equator (z > 0 at rim).
         // Equidistant: half_px / f = theta_rad -> 1440 / 825 = 1.745 rad (~100 deg half-FOV, 200 deg full FOV).
-        const auto fisheye_200 = makeSyntheticCamera(
-            CameraModelType::FISHEYE, 2880, 2880, 825.0f, 825.0f, {0.0f, 0.0f, 0.0f, 0.0f}, {}, 3);
-        const auto fe200_spec = computeCameraLensSpec(*fisheye_200);
+        const auto fe200_spec = lensSpec(CameraModelType::FISHEYE, 2880, 2880, 825.0f, 825.0f, {0.0f, 0.0f, 0.0f, 0.0f});
         EXPECT_EQ(fe200_spec.shape, CameraLensShape::Fisheye);
         EXPECT_EQ(cameraLensEdgeCount(fe200_spec.shape), kFisheyeLensEdgeCount);
         EXPECT_GT(fe200_spec.theta_x, kPi * 0.5f);
@@ -191,17 +196,13 @@ namespace {
         EXPECT_NEAR(glm::length(rim_pt), kFisheyeDomeRadius, 1e-4f);
 
         // 4. Wide 16:10 thin-prism fisheye produces an elliptical spherical cap (theta_x > theta_y).
-        const auto tp_fisheye = makeSyntheticCamera(
-            CameraModelType::THIN_PRISM_FISHEYE, 1920, 1200, 720.0f, 720.0f,
-            {-0.03f, 0.005f, 0.0f, 0.0f}, {0.001f, -0.001f, 0.0f, 0.0f}, 4);
-        const auto tp_spec = computeCameraLensSpec(*tp_fisheye);
+        const auto tp_spec = lensSpec(CameraModelType::THIN_PRISM_FISHEYE, 1920, 1200, 720.0f, 720.0f,
+                                      {-0.03f, 0.005f, 0.0f, 0.0f}, {0.001f, -0.001f, 0.0f, 0.0f});
         EXPECT_EQ(tp_spec.shape, CameraLensShape::Fisheye);
         EXPECT_GT(tp_spec.theta_x, tp_spec.theta_y + 0.25f);
 
         // 5. Equirectangular produces a UNIFORM 360-degree sphere (no 2:1 ellipsoid stretch).
-        const auto equirect = makeSyntheticCamera(
-            CameraModelType::EQUIRECTANGULAR, 4096, 2048, 20.0f, 20.0f, {}, {}, 5);
-        const auto eq_spec = computeCameraLensSpec(*equirect);
+        const auto eq_spec = lensSpec(CameraModelType::EQUIRECTANGULAR, 4096, 2048, 20.0f, 20.0f);
         EXPECT_EQ(eq_spec.shape, CameraLensShape::Equirectangular);
         EXPECT_EQ(cameraLensEdgeCount(eq_spec.shape), kEquirectLensEdgeCount);
         const glm::mat4 eq_model = cameraLensModelMatrix(eq_spec, glm::mat4(1.0f), 1.0f);
