@@ -483,11 +483,11 @@ if(BUILD_UNICODE_TEST_ONLY)
         )
     endif()
 
-    # Register with CTest
-    include(GoogleTest)
-    gtest_discover_tests(unicode_path_test
+    # Keep test startup out of the build, just like the other standalone suites.
+    add_test(NAME unicode_path_test COMMAND unicode_path_test --gtest_color=no)
+    set_tests_properties(unicode_path_test PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        PROPERTIES TIMEOUT 30
+        TIMEOUT 120
     )
 
     message(STATUS "Building standalone Unicode path tests (no CUDA runtime linkage)")
