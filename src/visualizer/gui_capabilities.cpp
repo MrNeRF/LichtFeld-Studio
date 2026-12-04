@@ -1342,6 +1342,7 @@ namespace lfs::vis::cap {
 
         auto& scene = scene_manager.getScene();
         std::vector<std::string> bake_names;
+        std::vector<std::string> sequence_names;
         bake_names.reserve(targets.size());
 
         for (const auto& name : targets) {
@@ -1414,8 +1415,8 @@ namespace lfs::vis::cap {
                     if (scene.isNodeEffectivelyLocked(child_id))
                         return std::unexpected("Cannot bake a PLY sequence transform while it contains locked frames");
                 }
-                if (std::ranges::find(bake_names, name) == bake_names.end())
-                    bake_names.push_back(name);
+                if (std::ranges::find(sequence_names, name) == sequence_names.end())
+                    sequence_names.push_back(name);
                 continue;
             }
 
@@ -1467,15 +1468,22 @@ namespace lfs::vis::cap {
                 return std::unexpected("Cannot bake non-uniform or reflected scale into temporal motion: " + name);
         }
 
-        if (bake_names.empty())
+        if (bake_names.empty() && sequence_names.empty())
             return std::unexpected("No bakeable node transforms selected");
+
+        std::optional<op::TransactionGuard> transaction;
+        if (!bake_names.empty() && !sequence_names.empty())
+            transaction.emplace(std::string(undo_label));
 
         const op::SceneGraphCaptureOptions history_options{
             .mode = op::SceneGraphCaptureMode::FULL,
             .include_selected_nodes = true,
             .include_scene_context = false,
+            .scoped_topology = !sequence_names.empty(),
         };
-        auto before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+        op::SceneGraphStateSnapshot before;
+        if (!bake_names.empty())
+            before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
 
         size_t baked_count = 0;
         for (const auto& name : bake_names) {
@@ -1488,13 +1496,6 @@ namespace lfs::vis::cap {
                 // Children are baked in later iterations, after their local transforms include this one.
                 preserve_child_world_transforms(scene_manager, *node, local_transform);
                 scene_manager.setNodeTransform(name, glm::mat4(1.0f));
-                continue;
-            }
-            if (node->type == core::NodeType::PLY_SEQUENCE) {
-                // Keep streamed frames lazy: move the transform into their scene nodes.
-                preserve_child_world_transforms(scene_manager, *node, local_transform);
-                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
-                ++baked_count;
                 continue;
             }
             if (node->model) {
@@ -1517,15 +1518,36 @@ namespace lfs::vis::cap {
             scene_manager.setNodeTransform(name, glm::mat4(1.0f));
         }
 
-        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+        if (!bake_names.empty()) {
+            scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                scene_manager, std::string(undo_label), std::move(before), std::move(after)));
+        }
 
-        auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
-        op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-            scene_manager,
-            std::string(undo_label),
-            std::move(before),
-            std::move(after)));
+        if (!sequence_names.empty()) {
+            // Undo only the transforms. Frame residency and visibility belong to the player.
+            auto transform_names = sequence_names;
+            for (const auto& name : sequence_names) {
+                for (const auto id : scene.getNode(name)->children) {
+                    if (const auto* child = scene.getNodeById(id))
+                        transform_names.push_back(child->name);
+                }
+            }
+            auto entry = std::make_unique<op::SceneSnapshot>(scene_manager, std::string(undo_label));
+            entry->captureTransforms(transform_names);
+            for (const auto& name : sequence_names) {
+                const auto* node = scene.getNode(name);
+                preserve_child_world_transforms(scene_manager, *node, node->local_transform.get());
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+            }
+            entry->captureAfter();
+            op::pushSceneSnapshotIfChanged(std::move(entry));
+            baked_count += sequence_names.size();
+        }
 
+        if (transaction)
+            transaction->commit();
         return baked_count;
     }
 

@@ -566,20 +566,58 @@ namespace {
         EXPECT_NE(*scene.getNodeByUuid(uuid)->model->temporal_rows, *rows);
     }
 
-    TEST_F(SceneGraphRegression, BakeSequenceMovesTransformToUnloadedFrames) {
+    TEST_F(SceneGraphRegression, BakeSequenceHistoryLeavesStreamedFrameStateAlone) {
         auto& scene = manager_->getScene();
         const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);
         const auto first = scene.addSplatPlaceholder("first", sequence);
         const auto second = scene.addSplatPlaceholder("second", sequence);
+        ASSERT_NE(first, lfs::core::NULL_NODE);
         ASSERT_NE(second, lfs::core::NULL_NODE);
+        EXPECT_FALSE(scene.swapNodeModel("first", make_cpu_splat(2, 0.0f)));
+        ASSERT_TRUE(scene.getNodeById(first)->model);
+        scene.setNodeVisibility(first, true);
+        scene.setNodeVisibility(second, false);
         const auto matrix = glm::scale(glm::mat4(1), glm::vec3(2, 3, 4));
         scene.setNodeTransform(sequence, matrix);
+        const auto static_splat = scene.addSplat("static_splat", make_cpu_splat(2, 1.0f));
+        ASSERT_NE(static_splat, lfs::core::NULL_NODE);
+        scene.setNodeTransform(static_splat, matrix);
 
-        ASSERT_TRUE(lfs::vis::cap::bakeNodeTransforms(*manager_, {"sequence"}));
+        const auto result = lfs::vis::cap::bakeNodeTransforms(*manager_, {"sequence", "static_splat"});
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, 2u);
+        EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+        EXPECT_EQ(scene.getNodeTransform(static_splat), glm::mat4(1));
         EXPECT_EQ(scene.getNodeById(sequence)->local_transform.get(), glm::mat4(1));
         EXPECT_EQ(scene.getWorldTransform(first), matrix);
         EXPECT_EQ(scene.getWorldTransform(second), matrix);
         EXPECT_FALSE(scene.getNodeById(second)->model);
+
+        // These are the same in-place changes the player makes when it switches frames.
+        EXPECT_TRUE(scene.swapNodeModel("first", nullptr));
+        EXPECT_FALSE(scene.swapNodeModel("second", make_cpu_splat(3, 1.0f)));
+        scene.setNodeVisibility(first, false);
+        scene.setNodeVisibility(second, true);
+        const auto* resident = scene.getNodeById(second)->model.get();
+        ASSERT_NE(resident, nullptr);
+
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getNodeTransform(static_splat), matrix);
+        EXPECT_EQ(scene.getNodeById(sequence)->local_transform.get(), matrix);
+        EXPECT_EQ(scene.getNodeById(second)->local_transform.get(), glm::mat4(1));
+        EXPECT_EQ(scene.getWorldTransform(second), matrix);
+        EXPECT_FALSE(scene.getNodeById(first)->model);
+        EXPECT_EQ(scene.getNodeById(second)->model.get(), resident);
+        EXPECT_TRUE(scene.getNodeById(second)->visible.get());
+
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        EXPECT_EQ(scene.getNodeTransform(static_splat), glm::mat4(1));
+        EXPECT_EQ(scene.getNodeById(sequence)->local_transform.get(), glm::mat4(1));
+        EXPECT_EQ(scene.getWorldTransform(second), matrix);
+        EXPECT_FALSE(scene.getNodeById(first)->model);
+        EXPECT_EQ(scene.getNodeById(second)->model.get(), resident);
+        EXPECT_FALSE(scene.getNodeById(first)->visible.get());
+        EXPECT_TRUE(scene.getNodeById(second)->visible.get());
     }
 
     TEST_F(SceneGraphRegression, BakeTransformUndoRestoresMeans) {

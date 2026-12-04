@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from test_render_capture_camera import _capture
 from test_render_on_demand_idle import _tool
 
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
@@ -93,10 +94,17 @@ def test_apply_numeric_transform_to_temporal_splat(space, tool, group, values, r
     if not endpoint or not fixture:
         pytest.skip("requires an isolated MCP app and a temporal splat fixture")
 
+    from PIL import ImageChops, ImageStat
+
     path = Path(fixture).resolve(strict=True)
-    name = path.stem
+    # The runner owns one empty application per case and disposes it on exit.
+    existing = _tool(endpoint, "scene.list_nodes")["nodes"]
+    assert not any(node["gaussian_count"] for node in existing), "use a fresh app for each case"
+    parent = "numeric_temporal_test_parent"
     loaded = _tool(endpoint, "scene.load_ply", {"path": str(path)})
     assert loaded.get("success"), loaded
+    job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+    assert job.get("success"), job
 
     def editor(code):
         result = _tool(endpoint, "editor_run", {
@@ -111,14 +119,35 @@ def test_apply_numeric_transform_to_temporal_splat(space, tool, group, values, r
         assert "Traceback" not in result["output"]["text"], result
         return result
 
-    try:
-        editor(f"""
+    nodes = _tool(endpoint, "scene.list_nodes")["nodes"]
+    node, = [node for node in nodes if node["gaussian_count"] > 0]
+    name, uuid = node["name"], node["uuid"]
+
+    def capture_frames():
+        images = []
+        for frame in (0, 8):
+            state = _tool(endpoint, "sequencer.set_ply_source_playback", {
+                "uuid": uuid, "frame": frame, "playing": False,
+            })
+            assert "error" not in state, state
+            result, image = _capture(endpoint, {})
+            assert image is not None, result
+            images.append(image)
+        return images
+
+    _tool(endpoint, "render_settings_set", {
+        "show_grid": False, "show_coord_axes": False, "show_pivot": False,
+    })
+    editor(f"""
 import lichtfeld as lf
 identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]
+lf.get_scene().add_group({parent!r})
+lf.set_node_transform({parent!r}, lf.compose_transform([0,0,0], [0,20,30], [1,1,1]))
+lf.reparent_node({name!r}, {parent!r})
 lf.set_node_transform({name!r}, identity)
 lf.select_nodes([{name!r}])
 """)
-        result = editor(f"""
+    editor(f"""
 import lichtfeld as lf
 from lfs_plugins.transform_controls import TransformControlsController
 from types import SimpleNamespace
@@ -139,15 +168,15 @@ for axis, value in enumerate({values!r}):
     panel._on_input_blur(event, prop)
 preview = lf.get_node_transform(name)
 assert preview != identity
+""")
+    before = capture_frames()
+    editor(f"""
 panel._on_action(None, None, ["bake"])
 expected = preview if {retains_node_transform!r} else identity
 assert lf.get_node_transform(name) == expected
-assert lf.undo.undo()
-assert lf.get_node_transform(name) == {"identity" if retains_node_transform else "preview"}
-assert lf.undo.redo()
-assert lf.get_node_transform(name) == expected
-print("TEMPORAL_NUMERIC_APPLY_PASS")
 """)
-        assert "TEMPORAL_NUMERIC_APPLY_PASS" in str(result), result
-    finally:
-        editor(f"import lichtfeld as lf\nlf.remove_node({name!r})")
+    after = capture_frames()
+    assert ImageChops.difference(before[0], before[1]).getbbox(), "fixture did not animate"
+    for preview, applied in zip(before, after):
+        error = max(ImageStat.Stat(ImageChops.difference(preview, applied)).mean)
+        assert error < 0.30, f"Apply changed the rendered pose by {error:.3f}/255"
