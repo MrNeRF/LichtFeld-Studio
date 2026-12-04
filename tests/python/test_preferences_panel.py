@@ -274,7 +274,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
             {
                 name: index
                 for index, name in enumerate(
-                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW")
+                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW", "CAPTURE")
                 )
             },
         ),
@@ -290,6 +290,11 @@ def preferences_panel_module(monkeypatch, tmp_path):
             IMAGE_PREVIEW_DELETE=SimpleNamespace(name="IMAGE_PREVIEW_DELETE", value=107),
             IMAGE_PREVIEW_GENERATE=SimpleNamespace(name="IMAGE_PREVIEW_GENERATE", value=108),
             IMAGE_PREVIEW_REMOVE_POINT=SimpleNamespace(name="IMAGE_PREVIEW_REMOVE_POINT", value=109),
+            CAPTURE_TOGGLE_TIMELINE=SimpleNamespace(name="CAPTURE_TOGGLE_TIMELINE", value=110),
+            CAPTURE_TOGGLE_MASK_OVERLAY=SimpleNamespace(name="CAPTURE_TOGGLE_MASK_OVERLAY", value=111),
+            CAPTURE_MASK_BRUSH=SimpleNamespace(name="CAPTURE_MASK_BRUSH", value=112),
+            CAPTURE_MASK_ERASE=SimpleNamespace(name="CAPTURE_MASK_ERASE", value=113),
+            CAPTURE_EXCLUDE_SPAN=SimpleNamespace(name="CAPTURE_EXCLUDE_SPAN", value=114),
             CAMERA_ORBIT=SimpleNamespace(name="CAMERA_ORBIT", value=1),
             CAMERA_PAN=SimpleNamespace(name="CAMERA_PAN", value=2),
             CAMERA_ZOOM=SimpleNamespace(name="CAMERA_ZOOM", value=3),

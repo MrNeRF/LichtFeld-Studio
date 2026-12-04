@@ -1,0 +1,529 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Stage 4 (SLAM execution/visuals) and Stage 5 (COLMAP + regular Training tab handoff)."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import time
+from typing import Any
+
+import lichtfeld as lf
+
+from .camera_director import _default_export_dir
+
+SLAM_STEPS = (
+    ("Tracking", ("initializing", "tracking")),
+    ("Closing loops", ("loop_closure",)),
+    ("Refining poses", ("refining",)),
+    ("Colouring cloud", ("colorizing",)),
+)
+SCENE_PUBLISH_INTERVAL_S = 0.25
+PREVIEW_NODE = "Capture preview"
+PATH_NODE = "Capture path"
+TRAIN_ITERATIONS = 30000
+
+DOCK_HEIGHT_RANGE = 260.0
+DOCK_HEIGHT_MASK = 280.0
+DOCK_HEIGHT_MATCH = 290.0
+
+
+class SlamHandoffMixin:
+    """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureStudio."""
+
+    # ------------------------------------------------------------------ Stage 4: SLAM
+    def start_slam(self) -> None:
+        if self.session is not None and self.snap.get("running"):
+            return
+        if not self.capture_path:
+            return
+        self.sam.close()
+        self.error = ""
+        mask_spec = self.build_mask_spec()
+        self.session = lf.slam.Session()
+        self.publisher = lf.slam.ScenePublisher()
+        try:
+            self.publisher.set_color_mode("live_rgb")
+            self.publisher.set_cutaway_mode(self.cutaway_mode)
+            self.publisher.set_visual_options(dict(self.visual_opts))
+        except Exception:
+            pass
+
+        slam_target = self.resolved_slam_path or self.capture_path
+        self.session.start(
+            slam_target,
+            save_camera_images=True,
+            capture_range=self.capture_range,
+            capture_masks=mask_spec,
+        )
+        self.slam_phase = "starting"
+        self.slam_t0 = time.monotonic()
+        self.slam_revision = -1
+        self.next_publish = 0.0
+        self.kf_marks, self.loop_marks, self.last_loops = [], [], 0
+        self.match_images = [None, None]
+        self.render_mode_set = False
+        self.voxel_unit = None
+        self.chase = None
+        self.camera.mode = "chase"
+        self.stage = 4
+        self.status[4] = "running"
+        self.status[5] = "locked"
+        self.collapse_state = "none"
+        self._advanced = False
+        self.timeline_visible = True
+        self.set_timeline_mode("match")
+        self._sync_timeline_dock(force=True)
+        self.touch()
+
+    def pause_slam(self) -> None:
+        if self.session is not None and self.snap.get("running"):
+            self.session.pause(not self.snap.get("paused", False))
+            self.touch()
+
+    def stop_slam(self) -> None:
+        if self.session is not None and self.snap.get("running"):
+            self.pool.submit(self.session.stop)
+
+    def toggle_visual_option(self, key: str) -> None:
+        if key == "cutaway":
+            self.cutaway_mode = "off" if self.cutaway_mode == "auto" else "auto"
+            if self.publisher is not None:
+                try:
+                    self.publisher.set_cutaway_mode(self.cutaway_mode)
+                except Exception:
+                    pass
+        elif key in self.visual_opts:
+            self.visual_opts[key] = not self.visual_opts[key]
+            if self.publisher is not None:
+                try:
+                    self.publisher.set_visual_options(dict(self.visual_opts))
+                except Exception:
+                    pass
+        self.touch()
+
+    def slam_step_index(self) -> int:
+        if self.slam_phase == "done":
+            return len(SLAM_STEPS)
+        phase = str(self.snap.get("phase", "")).lower()
+        for i, (_label, phases) in enumerate(SLAM_STEPS):
+            if phase in phases:
+                return i
+        return 0
+
+    def _apply_slam_render_settings(self, unit=None) -> None:
+        settings = lf.get_render_settings()
+        if settings is None:
+            return
+        if not self.render_mode_set:
+            settings.show_camera_frustums = True
+            settings.point_cloud_mode = True
+            settings.camera_frustum_scale = 0.045
+            settings.focal_length_mm = 24.0
+            settings.background_color = (0.038, 0.056, 0.088)
+            settings.show_grid = True
+            settings.grid_opacity = 0.20
+            settings.voxel_size = 0.0048
+            self.render_mode_set = True
+        if unit is not None:
+            unit_f = max(0.25, float(unit))
+            if self.voxel_unit is None or abs(unit_f - self.voxel_unit) > 0.15 * self.voxel_unit:
+                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit_f))
+                self.voxel_unit = unit_f
+
+    def _poll_slam(self) -> bool:
+        if self.session is None:
+            return False
+        now = time.monotonic()
+        if self.publisher is not None and self.publisher.name:
+            self.publisher.tick_visuals()
+        state = self.session.snapshot(self.slam_revision if self.slam_revision >= 0 else (2**64 - 1))
+        img_l = img_r = None
+        if state is not None:
+            self.slam_revision = state["revision"]
+            img_l = state.pop("preview", None)
+            img_r = state.pop("preview_right", None)
+            self.snap = state
+        phase_str = str(self.snap.get("phase", "")).lower()
+        terminal = (
+            state is not None
+            and phase_str in ("finished", "stopped", "error")
+            and not state.get("running", False)
+        )
+        dense = now >= self.next_publish or terminal
+        if dense:
+            self.next_publish = now + SCENE_PUBLISH_INTERVAL_S
+        created = self.publisher.publish(self.session, dense) if self.publisher is not None else False
+        if created or (self.publisher is not None and self.publisher.name and not self.render_mode_set):
+            self._apply_slam_render_settings()
+            if self.preview_cloud:
+                scene = lf.get_scene()
+                for name in (PREVIEW_NODE, PATH_NODE):
+                    if scene is not None and scene.get_node(name) is not None:
+                        scene.remove_node(name)
+                self.preview_cloud = False
+
+        if (img_l is not None or img_r is not None) and self.slam_phase not in ("finishing", "done"):
+            if img_l is not None:
+                self.match_images[0] = img_l
+            if img_r is not None:
+                self.match_images[1] = img_r
+            self.match_rev += 1
+
+        if state is not None:
+            if self.slam_phase == "starting" and phase_str == "tracking":
+                self.slam_phase = "running"
+            ts = float(state.get("timestamp", 0.0) or 0.0)
+            kf = int(state.get("keyframes", 0) or 0)
+            if phase_str == "tracking" and (not self.kf_marks or kf != self.kf_marks[-1][1]):
+                self.kf_marks.append((ts, kf))
+                self.range_rev += 1
+            loops = int(state.get("loop_closures", 0) or 0)
+            if loops > self.last_loops and phase_str in ("tracking", "loop_closure"):
+                self.loop_marks.extend([ts] * (loops - self.last_loops))
+                self.last_loops = loops
+                self.range_rev += 1
+            if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase == "running":
+                self.slam_phase = "finishing"
+                self.match_images = [None, None]
+                self.match_rev += 1
+                self.track_done_at = time.monotonic()
+                if self.collapse_state == "none":
+                    self.collapse_state = "armed"
+            if terminal and self.slam_phase not in ("done", "stopped", "error"):
+                self._on_slam_terminal(state)
+
+        self._update_slam_camera()
+        return True
+
+    def _on_slam_terminal(self, state: dict[str, Any]) -> None:
+        phase_str = str(state.get("phase", "")).lower()
+        if phase_str == "finished":
+            if self.publisher is not None:
+                self.publisher.publish(self.session, True)
+            self.slam_phase = "done"
+            self.status[4] = "done"
+            self.status[5] = "ready"
+            self.handoff_phase = "ready"
+            self.finished_at = time.monotonic()
+            if self.collapse_state == "none":
+                self.collapse_state = "armed"
+            self.match_images = [None, None]
+            self.match_rev += 1
+            try:
+                self.samples = list(self.session.keyframe_samples())
+            except Exception:
+                self.samples = []
+        else:
+            self.slam_phase = "stopped" if phase_str == "stopped" else "error"
+            self.status[4] = "error" if phase_str == "error" else "ready"
+            self.error = str(state.get("error") or state.get("message") or "")
+        self.touch()
+
+    def _update_slam_camera(self) -> None:
+        if self.camera.mode != "chase" or self.publisher is None or not self.publisher.name:
+            return
+        if self.camera.commanded is not None and self.camera.user_moved():
+            self.camera.mode = "idle"
+            return
+        pose = self.publisher.viewport_state()
+        if not pose:
+            return
+        if "scene_scale_unit" in pose:
+            self._apply_slam_render_settings(pose["scene_scale_unit"])
+        from .. import slam_panel as sp
+        now = time.monotonic()
+        if self.chase is None:
+            self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now)
+        c = self.chase
+        dt = 0.016 if c["last"] is None else max(0.001, min(0.25, now - c["last"]))
+        c["last"] = now
+        eye, target, _up, c["center"], c["fwd"] = sp._chase_34_view(
+            c["eye"], c["target"], c["center"], c["fwd"], pose, dt, now - c["t0"]
+        )
+        c["eye"], c["target"] = eye, target
+        self.camera._set(eye, target)
+
+    def slam_bounds(self):
+        scene = lf.get_scene()
+        if scene is None or self.publisher is None or not self.publisher.name:
+            return None
+        node = scene.get_node(self.publisher.name + " Depth")
+        if node is None or node.gaussian_count == 0:
+            node = scene.get_node(self.publisher.name + " Points")
+        if node is None:
+            return None
+        cloud = node.point_cloud()
+        if cloud is None:
+            return None
+        return lf.capture.point_cloud_bounds(cloud.means, 2.0, 98.0)
+
+    def _update_collapse(self) -> None:
+        if (
+            self.slam_phase == "done"
+            and self.stage == 4
+            and self.handoff_phase == "ready"
+            and not self._advanced
+            and time.monotonic() - self.finished_at >= 2.5
+        ):
+            self._advanced = True
+            self.open_stage(5)
+
+        if self.collapse_state != "armed":
+            return
+        since = time.monotonic() - (self.track_done_at or self.finished_at)
+        if since < 1.2:
+            return
+        if self._pointer_in_timeline:
+            self.collapse_state = "cancelled"
+            return
+        self.collapse_state = "collapsed"
+        self.timeline_visible = False
+        self._sync_timeline_dock(force=True)
+        b = self.slam_bounds()
+        self.final_bounds = b
+        if b is not None:
+            self.frame_bounds(
+                b,
+                azimuth=self._current_azimuth(),
+                elevation=46.0,
+                fill=0.82,
+                duration=2.2,
+                orbit=True,
+                deg_per_s=2.5,
+            )
+        self.touch()
+
+    def _current_azimuth(self) -> float:
+        cam = lf.get_camera()
+        if cam is None:
+            return 215.0
+        e, t = cam.eye, cam.target
+        return math.degrees(math.atan2(e[0] - t[0], e[2] - t[2]))
+
+    def _sync_timeline_dock(self, force: bool = False) -> None:
+        if not force and self._applied_timeline == self.timeline_visible:
+            return
+        self._applied_timeline = self.timeline_visible
+        try:
+            if self.timeline_visible:
+                lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+                lf.ui.set_bottom_dock_collapsed(False)
+                lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+                target_h = (
+                    DOCK_HEIGHT_MASK if self.timeline_mode == "mask"
+                    else (DOCK_HEIGHT_MATCH if self.timeline_mode == "match" else DOCK_HEIGHT_RANGE)
+                )
+                lf.ui.set_bottom_dock_height(target_h, 180)
+                self._applied_dock_height = target_h
+            else:
+                lf.ui.set_bottom_dock_collapsed(True)
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_timeline_dock").format(error=error)
+
+    def toggle_timeline(self) -> None:
+        now = time.monotonic()
+        if now - self._last_toggle < 0.2:
+            return
+        self._last_toggle = now
+        self.timeline_visible = not self.timeline_visible
+        if self.timeline_visible and self.timeline_mode == "match" and self.slam_phase == "done":
+            self.set_timeline_mode("range")
+        self._sync_timeline_dock(force=True)
+        self.touch()
+
+    def fit_chip(self) -> tuple[str, str]:
+        s = self.snap
+        if not s:
+            return ("Fit", "—")
+        reproj = float(s.get("reprojection_median_px", 0.0) or 0.0)
+        if s.get("final_ba_applied") and reproj > 0.0:
+            return ("Reprojection", f"{reproj:.2f} px")
+        lidar_m = float(s.get("lidar_rmse_m", 0.0) or 0.0)
+        if lidar_m > 0.0:
+            return ("LiDAR fit", f"{100.0 * lidar_m:.1f} cm")
+        if reproj > 0.0:
+            return ("Reprojection", f"{reproj:.2f} px")
+        return ("Fit", "—")
+
+    # ------------------------------------------------------------------ Stage 5: Regular Trainer Handoff
+    def train(self, output_dir: str | None = None) -> None:
+        if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
+            return
+        # Ensure SAM preview worker is closed and polled down to idle before training begins.
+        self.sam.close()
+        self.error = ""
+        target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
+        self.dataset_dir = str(target)
+        if os.path.isdir(self.dataset_dir):
+            shutil.rmtree(self.dataset_dir, ignore_errors=True)
+        os.makedirs(self.dataset_dir, exist_ok=True)
+        self.handoff_phase = "exporting"
+        self.status[5] = "running"
+        self.handoff_t = time.monotonic()
+        fut = self.pool.submit(self.session.export_colmap, self.dataset_dir)
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.export_future = fut
+        self.touch()
+
+    def open_training_tab(self) -> None:
+        try:
+            lf.ui.set_main_panel_active_tab("lfs.training")
+        except Exception:
+            pass
+
+    def _poll_handoff(self) -> None:
+        if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
+            fut, self.export_future = self.export_future, None
+            try:
+                fut.result()
+            except Exception as error:
+                self.handoff_phase = "error"
+                self.status[5] = "error"
+                self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
+                self.touch()
+                return
+            self.camera.mode = "idle"
+            settings = lf.get_render_settings()
+            if settings is not None:
+                settings.point_cloud_mode = False
+            params = lf.optimization_params()
+            masks_dir = os.path.join(self.dataset_dir, "masks")
+            has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
+            if params and params.has_params():
+                params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
+                params.gut = False
+                params.undistort = True
+                params.pose_opt = True
+                params.bg_mode = lf.BackgroundMode.SKYBOX
+            self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
+            self.timeline_visible = False
+            self._sync_timeline_dock(force=True)
+            lf.load_file(
+                self.dataset_dir,
+                is_dataset=True,
+                min_track_length=0,
+                discard_changes=True,
+                preserve_view=True,
+            )
+            self.handoff_phase = "loading"
+            self.handoff_t = time.monotonic()
+            self.touch()
+        elif self.handoff_phase == "loading":
+            names = self._scene_camera_names()
+            if names or time.monotonic() - self.handoff_t > 20.0:
+                self._apply_range_to_cameras(names)
+        elif self.handoff_phase in ("settling", "handed_off"):
+            self._settle_view()
+
+    @staticmethod
+    def _scene_camera_names() -> list[str]:
+        scene = lf.get_scene()
+        if scene is None:
+            return []
+        names = []
+        try:
+            for node in scene.get_nodes():
+                if str(getattr(node, "type", "")).endswith("CAMERA"):
+                    names.append(node.name)
+        except Exception:
+            return []
+        return names
+
+    def _apply_range_to_cameras(self, names: list[str]) -> None:
+        kept = self.kept_set()
+        disabled = []
+        for name in names:
+            base = os.path.splitext(os.path.basename(name))[0]
+            pair = None
+            if base.startswith("rig_"):
+                try:
+                    pair = int(base.split("_")[1])
+                except (IndexError, ValueError):
+                    pair = None
+            if pair is not None and 0 <= pair < self.frame_count and pair not in kept:
+                try:
+                    lf.set_camera_training_enabled(name, False)
+                    disabled.append(name)
+                except Exception:
+                    pass
+        self.disabled_cameras = disabled
+        self.handoff_counts["cameras"] = len(names)
+        self.handoff_counts["disabled"] = len(disabled)
+        self.handoff_phase = "settling"
+        self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
+        self.touch()
+
+    @staticmethod
+    def loaded_bounds():
+        scene = lf.get_scene()
+        if scene is None:
+            return None
+        means = None
+        try:
+            for node in scene.get_nodes():
+                if str(getattr(node, "type", "")).endswith("POINTCLOUD"):
+                    pc = node.point_cloud()
+                    if pc is not None:
+                        means = pc.means
+                        break
+        except Exception:
+            means = None
+        if means is None:
+            try:
+                model = scene.training_model()
+                means = model.get_means() if model is not None else None
+            except Exception:
+                means = None
+        return lf.capture.point_cloud_bounds(means, 2.0, 98.0) if means is not None else None
+
+    def _settle_view(self) -> None:
+        st = self.settle
+        if st is None:
+            return
+        now = time.monotonic()
+        if st["framed_at"] is None:
+            if now - st["t0"] < 1.2:
+                return
+            settings = lf.get_render_settings()
+            if settings is not None:
+                if hasattr(settings, "show_camera_frustums"):
+                    settings.show_camera_frustums = False
+                settings.point_cloud_mode = False
+                settings.show_grid = False
+                settings.background_color = (0.038, 0.056, 0.088)
+            self._set_iteration_budget()
+            lb = self.loaded_bounds()
+            b = lb if lb is not None else self.final_bounds
+            if b is not None:
+                self._frame_overview(b)
+            self.open_training_tab()
+            st["framed_at"] = now
+            self.handoff_phase = "handed_off"
+            self.status[5] = "done"
+            self.touch()
+        elif not st["rechecked"] and now - st["framed_at"] > 2.5:
+            st["rechecked"] = True
+            if self.camera.mode == "idle":
+                lb = self.loaded_bounds()
+                b = lb if lb is not None else self.final_bounds
+                if b is not None:
+                    self._frame_overview(b)
+
+    def _frame_overview(self, bounds) -> None:
+        self.frame_bounds(bounds, azimuth=220.0, elevation=28.0, fill=1.3, duration=1.8, orbit=False)
+
+    def _set_iteration_budget(self) -> None:
+        params = lf.optimization_params()
+        if not params or not params.has_params():
+            return
+        try:
+            if hasattr(params, "set_scaled_iterations"):
+                params.set_scaled_iterations(TRAIN_ITERATIONS)
+            else:
+                params.iterations = TRAIN_ITERATIONS
+            self.handoff_counts["iterations"] = int(params.iterations)
+        except Exception:
+            pass

@@ -10,7 +10,11 @@
 #include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
+#include <io/capture_range.hpp>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <slam/capture_mask.hpp>
 #include <slam/session.hpp>
 
 namespace lfs::python {
@@ -134,7 +138,9 @@ namespace lfs::python {
                    const std::string& depth_view_gate,
                    int depth_tokens,
                    const std::string& surface_consolidation,
-                   int rig_face_size) {
+                   int rig_face_size,
+                   std::optional<io::CaptureRange> capture_range,
+                   std::shared_ptr<slam::CaptureMaskSpec> capture_masks) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -178,6 +184,9 @@ namespace lfs::python {
                     options.depth_view_gate = depth_view_gate;
                     options.depth_tokens = depth_tokens;
                     options.rig_face_size = rig_face_size;
+                    if (capture_range)
+                        options.range = *capture_range;
+                    options.capture_masks = std::move(capture_masks);
                     options.on_update = [] { request_redraw(); };
 
                     const auto paths = core::UserPaths::resolve();
@@ -225,7 +234,9 @@ namespace lfs::python {
                 nb::arg("depth_view_gate") = "permissive",
                 nb::arg("depth_tokens") = lfs::core::nn::models::kMogeProductionTokens,
                 nb::arg("surface_consolidation") = "on",
-                nb::arg("rig_face_size") = 512)
+                nb::arg("rig_face_size") = 512,
+                nb::arg("capture_range") = std::nullopt,
+                nb::arg("capture_masks") = nullptr)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -282,6 +293,7 @@ namespace lfs::python {
                     result["lens_inliers"] = nb::make_tuple(s->lens_inliers[0], s->lens_inliers[1]);
                     result["running"] = s->running;
                     result["paused"] = s->paused;
+                    result["phase"] = std::string(slam::slamPhaseName(s->phase));
                     result["startup_progress"] = s->startup_progress;
                     result["state"] = s->state;
                     result["message"] = s->message;
@@ -295,6 +307,8 @@ namespace lfs::python {
                     result["inliers"] = s->inliers;
                     result["keyframes"] = s->keyframes;
                     result["map_points"] = s->map_points;
+                    result["masked_keypoints_rejected"] = s->masked_keypoints_rejected;
+                    result["masked_keypoints_in_mask"] = s->masked_keypoints_in_mask;
                     result["orientation_status"] = s->orientation_status;
                     result["orientation_samples"] = s->orientation_samples;
                     result["orientation_predictions"] = s->orientation_predictions;
@@ -302,6 +316,8 @@ namespace lfs::python {
                     result["timestamp"] = s->timestamp;
                     result["duration"] = s->duration;
                     result["rmse"] = s->rmse;
+                    result["lidar_rmse_m"] = s->lidar_rmse_m;
+                    result["reprojection_median_px"] = s->reprojection_median_px;
                     result["processing_ms"] = s->processing_ms;
                     result["image_rmse"] = s->image_rmse;
                     result["feature_ms"] = s->feature_ms;

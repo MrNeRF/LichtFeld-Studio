@@ -1,0 +1,315 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unified masking helpers for Capture Studio (pure lf.Tensor + lf.capture C++ ops, zero numpy)."""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+import lichtfeld as lf
+
+PREVIEW_PX = 364
+ENGINE_CIRCLE_FRAC = 0.455
+
+
+def lens_circle(cx: float, cy: float, width: int, height: int,
+                out_w: int = PREVIEW_PX, out_h: int = PREVIEW_PX) -> lf.Tensor:
+    """CPU uint8 [out_h, out_w] valid-pixel circle (255=valid, 0=masked)."""
+    if width <= 0 or height <= 0:
+        return lf.Tensor.full([out_h, out_w], 255.0, dtype="uint8", device="cpu")
+    cxl = float(cx) * float(out_w) / float(width)
+    cyl = float(cy) * float(out_h) / float(height)
+    return lf.capture.build_fisheye_circle_mask(int(out_w), int(out_h), cxl, cyl, float(ENGINE_CIRCLE_FRAC))
+
+
+def zero_mask(h: int, w: int) -> lf.Tensor:
+    return lf.Tensor.zeros([int(h), int(w)], dtype="uint8", device="cpu")
+
+
+def any_nonzero(mask: lf.Tensor | None) -> bool:
+    return mask is not None and bool(lf.capture.mask_any_nonzero(mask))
+
+
+def overlay_to_masked(overlay: Any, out_h: int, out_w: int) -> lf.Tensor | None:
+    if overlay is None:
+        return None
+    return lf.capture.overlay_to_masked_u8(overlay, int(out_h), int(out_w))
+
+
+def valid_to_masked(valid_mask: Any, out_h: int, out_w: int) -> lf.Tensor | None:
+    if valid_mask is None:
+        return None
+    return lf.capture.valid_to_masked_u8(valid_mask, int(out_h), int(out_w))
+
+
+def stamp_segment(mask: lf.Tensor, p0: tuple[float, float], p1: tuple[float, float],
+                  radius_px: float, value: bool, clip_valid: lf.Tensor | None = None) -> None:
+    lf.capture.stamp_brush_segment(
+        mask, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]),
+        float(radius_px), bool(value), clip_valid,
+    )
+
+
+def coverage(h: int, w: int, circle_valid: lf.Tensor | None,
+             occluder_masked: lf.Tensor | None,
+             sam_masked: lf.Tensor | None,
+             paint_masked: lf.Tensor | None = None) -> dict[str, float]:
+    return dict(lf.capture.mask_coverage(int(h), int(w), circle_valid, occluder_masked, sam_masked, paint_masked))
+
+
+def compose_mask_well(
+    frame_rgb: lf.Tensor,
+    circle_valid: lf.Tensor | None,
+    occluder_masked: lf.Tensor | None,
+    sam_masked: lf.Tensor | None,
+    alpha: float,
+    error_rgb: tuple[float, float, float],
+    warning_rgb: tuple[float, float, float],
+    show_overlay: bool = True,
+    points: list[tuple[float, float, bool]] = (),
+    box: tuple[float, float, float, float] | None = None,
+    paint_masked: lf.Tensor | None = None,
+    static_masked: lf.Tensor | None = None,
+    cursor: tuple[float, float, float, str] | None = None,
+) -> lf.Tensor:
+    return lf.capture.compose_mask_well(
+        frame_rgb=frame_rgb,
+        circle_valid=circle_valid,
+        occluder_masked=occluder_masked,
+        sam_masked=sam_masked,
+        paint_masked=paint_masked,
+        static_masked=static_masked,
+        alpha=float(alpha),
+        error_rgb=[float(error_rgb[0]), float(error_rgb[1]), float(error_rgb[2])],
+        warning_rgb=[float(warning_rgb[0]), float(warning_rgb[1]), float(warning_rgb[2])],
+        show_overlay=bool(show_overlay),
+        points=[(float(x), float(y), bool(p)) for (x, y, p) in points],
+        box=[float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None,
+        cursor=(float(cursor[0]), float(cursor[1]), float(cursor[2]), str(cursor[3])) if cursor is not None else None,
+    )
+
+
+def build_capture_mask_spec(
+    *,
+    enable_lens_circle: bool,
+    enable_rim_occluder: bool,
+    lens_count: int,
+    lens_shapes: list[tuple[int, int]],
+    static_paint: list[lf.Tensor | None],
+    frame_add: dict[tuple[int, int], lf.Tensor],
+    frame_erase: dict[tuple[int, int], lf.Tensor],
+    sam_single_masks: dict[tuple[int, int], lf.Tensor],
+    sam_enabled: bool,
+    range_jobs: dict[int, Any],
+) -> Any:
+    """Build native lf.capture.CaptureMaskSpec fed into SLAM tracking AND COLMAP export."""
+    spec = lf.capture.CaptureMaskSpec()
+    spec.enable_lens_circle = bool(enable_lens_circle)
+    spec.lens_circle_radius_fraction = float(ENGINE_CIRCLE_FRAC)
+    spec.enable_rim_occluder = bool(enable_rim_occluder)
+
+    for lens in range(min(2, max(1, lens_count))):
+        h, w = lens_shapes[lens] if lens < len(lens_shapes) else (PREVIEW_PX, PREVIEW_PX)
+        st = static_paint[lens] if lens < len(static_paint) else None
+        if any_nonzero(st):
+            valid_st = lf.capture.combine_masks_to_valid_u8(h, w, st, None, None, None)
+            spec.set_static_lens_mask(lens, valid_st)
+
+        tracked_frames: set[int] = set()
+        job = range_jobs.get(lens) if sam_enabled else None
+        if job is not None:
+            job.populate_mask_spec(spec)
+            try:
+                tracked_frames = {int(k) for k in job.mask_paths().keys()}
+            except Exception:
+                tracked_frames = set()
+
+        per_frame_keys = {f for (l, f) in frame_add.keys() if l == lens} | {
+            f for (l, f) in frame_erase.keys() if l == lens
+        }
+        if sam_enabled:
+            per_frame_keys |= {f for (l, f) in sam_single_masks.keys() if l == lens}
+
+        for frame_idx in sorted(per_frame_keys):
+            add = frame_add.get((lens, frame_idx))
+            erase = frame_erase.get((lens, frame_idx))
+            sam = sam_single_masks.get((lens, frame_idx)) if sam_enabled else None
+            has_add = any_nonzero(add)
+            has_erase = any_nonzero(erase)
+            has_sam = any_nonzero(sam)
+
+            tracked_masked = None
+            if job is not None and frame_idx in tracked_frames:
+                pm = job.preview_mask(int(frame_idx))
+                if pm is not None:
+                    tracked_masked = valid_to_masked(pm, h, w)
+
+            # If only tracked SAM exists (no brush edits), keep the native disk PNG path untouched
+            if tracked_masked is not None and not has_add and not has_erase and not has_sam:
+                continue
+
+            # Combine any active per-frame layers
+            if has_add or has_erase or has_sam or tracked_masked is not None:
+                if has_add or has_erase:
+                    spec.set_frame_mask_path(lens, int(frame_idx), "")
+                # Combine SAM (tracked or single) with per-frame brush add/erase
+                sam_combined = tracked_masked if tracked_masked is not None else sam
+                if tracked_masked is not None and has_sam:
+                    # Combine both SAM sources
+                    valid_tmp = lf.capture.combine_masks_to_valid_u8(h, w, tracked_masked, sam, None, None)
+                    sam_combined = valid_to_masked(valid_tmp, h, w)
+                valid_frame = lf.capture.combine_masks_to_valid_u8(
+                    h, w, st if has_erase else None, add, erase, sam_combined
+                )
+                spec.set_frame_mask(lens, int(frame_idx), valid_frame)
+
+    return spec
+
+
+_SAM_BUSY_PHASES = frozenset((
+    "queued", "loading", "encoding", "predicting", "rendering",
+    "closing", "tracking", "storing", "saving",
+))
+
+
+class SamBridge:
+    """Single-frame SAM 2 click/box proposal via native assisted-masking worker."""
+
+    def __init__(self, work_dir: str):
+        self.work_dir = work_dir
+        os.makedirs(work_dir, exist_ok=True)
+        self.request = 0
+        self.key: tuple[int, int] | None = None
+        self.phase = "idle"
+        self.error = ""
+        self.mask: lf.Tensor | None = None
+        self.scores: list[float] = []
+        self.points: list[tuple[float, float, bool]] = []
+        self.box: tuple[float, float, float, float] | None = None
+        self.submitted_at = 0.0
+        self.ready_ms = 0.0
+        self._shape = (PREVIEW_PX, PREVIEW_PX)
+        self._closing = False
+        self._close_pending = False
+
+    @property
+    def busy(self) -> bool:
+        return (
+            self._close_pending
+            or self._closing
+            or self.phase in ("queued", "running")
+            or self.phase in _SAM_BUSY_PHASES
+        )
+
+    def submit(
+        self,
+        lens: int,
+        frame_idx: int,
+        encoded_bytes: bytes,
+        points: list[tuple[float, float, bool]],
+        box: tuple[float, float, float, float] | None,
+        out_shape: tuple[int, int],
+    ) -> int:
+        os.makedirs(self.work_dir, exist_ok=True)
+        img_path = os.path.join(self.work_dir, f"lens{lens}_frame{frame_idx:05d}.jpg")
+        with open(img_path, "wb") as fh:
+            fh.write(encoded_bytes)
+        st = os.stat(img_path)
+        self._closing = False
+        self._close_pending = False
+        self.key = (lens, frame_idx)
+        self.points = list(points)
+        self.box = box
+        self._shape = out_shape
+        self.submitted_at = time.monotonic()
+        self.phase = "queued"
+        self.error = ""
+        self.mask = None
+        self.scores = []
+        fg_bg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in points]
+        box_arg = [float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None
+        req = lf.ui.sam_preview_submit(
+            path=img_path,
+            revision=f"lens{lens}_f{frame_idx}_{int(st.st_mtime_ns)}",
+            mtime_ns=int(st.st_mtime_ns),
+            size_bytes=int(st.st_size),
+            points=fg_bg,
+            box=box_arg,
+        )
+        self.request = int(req)
+        self.phase = "running" if self.request else "closing"
+        if not self.request:
+            self._closing = True
+        return self.request
+
+    def poll(self) -> bool:
+        if self._close_pending:
+            try:
+                lf.ui.sam_preview_close()
+                self._close_pending = False
+                self._closing = True
+                self.phase = "closing"
+            except Exception:
+                return False
+        if self._closing:
+            try:
+                res = lf.ui.sam_preview_poll()
+            except Exception:
+                return False
+            phase = str((res or {}).get("phase", "idle")).lower() if res else "idle"
+            if phase == "idle":
+                self._closing = False
+                self.phase = "idle"
+            return False
+        if not self.request or not self.busy:
+            return False
+        res = lf.ui.sam_preview_poll()
+        if not res:
+            return False
+        if int(res.get("request", 0)) != self.request:
+            return False
+        phase = str(res.get("phase", ""))
+        if phase in _SAM_BUSY_PHASES or phase == "idle":
+            return False
+        if phase == "ready":
+            overlays = res.get("overlays") or []
+            scores = [float(s) for s in (res.get("scores") or [])]
+            best = 0
+            if scores and len(scores) == len(overlays):
+                best = max(range(len(scores)), key=lambda i: scores[i])
+            overlay = overlays[best] if overlays else None
+            self.mask = overlay_to_masked(overlay, self._shape[0], self._shape[1]) if overlay is not None else None
+            self.scores = sorted(scores, reverse=True)
+            self.ready_ms = (time.monotonic() - self.submitted_at) * 1000.0
+            self.phase = "ready"
+            self.error = ""
+            return True
+        self.phase = "error"
+        self.error = str(res.get("error") or phase or lf.ui.tr("capture.err_sam_failed"))
+        return True
+
+    def close(self) -> None:
+        self.request = 0
+        try:
+            lf.ui.sam_preview_close()
+            self._close_pending = False
+            res = lf.ui.sam_preview_poll()
+            phase = str((res or {}).get("phase", "idle")).lower() if res else "idle"
+            if phase == "idle":
+                self._closing = False
+                self.phase = "idle"
+            else:
+                # Native AssistedMasking retires asynchronously; keep polling on UI ticks until idle.
+                self._closing = True
+                self.phase = "closing"
+        except Exception:
+            # sam_preview_close requires the UI thread; defer it to the next UI-thread poll() tick.
+            self._close_pending = True
+            self._closing = True
+            self.phase = "closing"
+            try:
+                lf.ui.request_redraw()
+            except Exception:
+                pass

@@ -781,6 +781,11 @@
             <input type="checkbox" data-checked="native_floating_windows"/>
           </div>
           <span class="preferences-description">@tr:preferences.native_floating_windows_restart</span>
+          <div class="preferences-row preferences-checkbox-row">
+            <span class="preferences-label">@tr:capture.legacy_windows_label</span>
+            <input type="checkbox" data-checked="use_legacy_capture_windows"/>
+          </div>
+          <span class="preferences-description">@tr:capture.legacy_windows_desc</span>
         </div>
       </div>
 
