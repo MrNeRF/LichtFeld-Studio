@@ -12,10 +12,13 @@
 #include "video.hpp"
 
 #include <core/cuda_error.hpp>
+#include <core/cuda_error_typed.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <core/tensor/internal/cuda_stream_context.hpp>
+#include <core/tensor/internal/memory_pool.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
 #include <cuda_runtime.h>
@@ -773,7 +776,6 @@ namespace lfs::slam {
             std::filesystem::path work_root;
             std::filesystem::path frames_dir;
             std::filesystem::path masks_dir;
-            cudaStream_t stream = nullptr;
 
             auto fail = [&](const std::string& msg) {
                 std::lock_guard lock(impl_->mutex);
@@ -994,14 +996,29 @@ namespace lfs::slam {
                     }
                 };
 
-                const cudaError_t err_stream = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-                if (err_stream != cudaSuccess)
-                    throw std::runtime_error(std::string("cudaStreamCreate failed: ") + cudaGetErrorString(err_stream));
-
-                auto report = preprocessing::mask_video_sequence(vm_frames, circle, vm_opts, stream);
-                cudaStreamSynchronize(stream);
-                cudaStreamDestroy(stream);
-                stream = nullptr;
+                auto report = [&]() {
+                    struct Stream {
+                        cudaStream_t value = nullptr;
+                        Stream() {
+                            const cudaError_t err = cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking);
+                            if (err != cudaSuccess) {
+                                value = nullptr;
+                                throw std::runtime_error(std::string("cudaStreamCreate failed: ") +
+                                                         cudaGetErrorString(err));
+                            }
+                        }
+                        ~Stream() {
+                            if (value) {
+                                LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(value), value,
+                                                      "capture mask range stream drain");
+                                core::CudaMemoryPool::instance().release_stream(value);
+                                LFS_CUDA_LOG_STREAM_DESTROY(value, "capture mask range stream teardown");
+                            }
+                        }
+                    } stream;
+                    const core::CUDAStreamGuard guard(stream.value);
+                    return preprocessing::mask_video_sequence(vm_frames, circle, vm_opts, stream.value);
+                }();
 
                 // Clean up temporary staged source JPEGs immediately; keep compact masks/*.png.
                 removeDirQuietly(frames_dir);
@@ -1031,10 +1048,6 @@ namespace lfs::slam {
                 LOG_INFO("CaptureMaskRangeJob completed: lens={} frames={} wall={:.2f}s warning='{}'",
                          req.lens + 1, selected.size(), impl_->status.wall_seconds, report->warning);
             } catch (const std::exception& e) {
-                if (stream) {
-                    cudaStreamSynchronize(stream);
-                    cudaStreamDestroy(stream);
-                }
                 removeDirQuietly(frames_dir);
                 fail(e.what());
             }
