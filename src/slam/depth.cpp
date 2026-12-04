@@ -5446,7 +5446,7 @@ namespace lfs::slam {
                     }
                     SurfaceConsolidationParameters consolidation_parameters;
                     consolidation_parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
-                    if (state.gravity_alignment.source != GravitySource::Imu &&
+                    if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                         result.normals.is_valid() && result.normals.ndim() == 2 &&
                         result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
                         const auto normals_cpu = result.normals.cpu().contiguous();
@@ -5541,7 +5541,8 @@ namespace lfs::slam {
                             const bool normals_locked =
                                 state.gravity_alignment.source == GravitySource::VisualNormals &&
                                 state.gravity_alignment.samples >= 5000;
-                            if (!normals_locked && state.gravity_alignment.source != GravitySource::Imu &&
+                            if (!normals_locked &&
+                                (state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                                 result.normals.is_valid() && result.normals.ndim() == 2 &&
                                 result.normals.shape()[0] >= 1500 && result.normals.shape()[1] == 3) {
                                 const auto normals_cpu = result.normals.cpu().contiguous();
@@ -5623,7 +5624,7 @@ namespace lfs::slam {
                     }
                     SurfaceConsolidationParameters consolidation_parameters;
                     consolidation_parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
-                    if (state.gravity_alignment.source != GravitySource::Imu &&
+                    if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                         result.normals.is_valid() && result.normals.ndim() == 2 &&
                         result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
                         const auto normals_cpu = result.normals.cpu().contiguous();

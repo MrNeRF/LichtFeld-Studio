@@ -957,6 +957,7 @@ namespace lfs::slam {
                 output.gravity_down_optical = d.motion.downOptical(output.timestamp);
                 output.gps_position_enu = d.motion.positionEnu(output.timestamp);
                 output.attitude_is_gimbal = d.motion.isGimbalAttitude();
+                output.attitude_is_stabilized = d.motion.isStabilizedAttitude();
                 output.orientation_samples = d.motion.sampleCount();
                 output.decode_seconds = frame_decode_seconds;
                 const auto conversion_started = std::chrono::steady_clock::now();

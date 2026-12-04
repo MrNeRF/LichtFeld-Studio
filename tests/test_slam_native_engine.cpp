@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
+#include "capture_motion.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "engine/camera_model.hpp"
 #include "engine/geometry.hpp"
@@ -1590,4 +1591,133 @@ TEST(NativeSlamDepthFusion, RebuildStridesConsensusDisplacementsWhenPixelCountEx
     EXPECT_TRUE(std::isfinite(result.consensus_displacement_p95));
     EXPECT_GE(result.consensus_displacement_median, 0.0);
     EXPECT_LE(result.consensus_displacement_p95, 0.01);
+}
+
+TEST(NativeSlamDjiMetadata, CaptureMotionKeepsStabilizedAttitudeUnfused) {
+    CaptureMotion cm(/*enabled=*/true, nullptr, nullptr);
+    const glm::dquat q_id(1.0, 0.0, 0.0, 0.0);
+    const auto m0 = cm.frame(0.0, q_id, std::nullopt, /*attitude_is_gimbal=*/false, /*attitude_is_stabilized=*/true);
+    EXPECT_TRUE(m0.attitude_is_stabilized);
+    EXPECT_FALSE(m0.rotation_enabled);
+    ASSERT_TRUE(m0.world_from_camera_attitude.has_value());
+    EXPECT_TRUE(m0.world_from_camera_attitude->isApprox(Eigen::Matrix3d::Identity(), 1e-9));
+
+    cm.observe(m0, Eigen::Matrix3d::Identity(), true);
+    const glm::dquat q1 = glm::angleAxis(0.3, glm::dvec3(0.0, 1.0, 0.0));
+    const auto m1 = cm.frame(1.0, q1, std::nullopt, false, true);
+    cm.observe(m1, Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY()).toRotationMatrix(), true);
+    const auto m2 = cm.frame(2.0, q1, std::nullopt, false, true);
+    EXPECT_FALSE(m2.rotation_enabled);
+    EXPECT_FALSE(cm.diagnostics().value("rotation_qualified", true));
+    EXPECT_NE(cm.status().find("stabilization"), std::string::npos);
+}
+
+TEST(NativeSlamOptimizer, DistPriorFixesScaleWithoutOverconstrainingFocalRecovery) {
+    // Verify that a 1-DOF scalar baseline distance prior (BaDistPrior) combined with
+    // Cauchy pass-1 / Huber pass-2 polish and fixed principal point recovers a wide-angle
+    // focal length from a +65% too-long initial guess even with systematically biased outliers,
+    // across both dense (n <= 40) and sparse (n > 40) Schur-complement BA paths.
+    auto run_case = [](int n_poses) {
+        Calibration gt_cal;
+        gt_cal.model = Calibration::Model::RadialTangential;
+        gt_cal.width = 1920;
+        gt_cal.height = 1080;
+        gt_cal.fx = gt_cal.fy = 800.0;
+        gt_cal.cx = 960.0;
+        gt_cal.cy = 540.0;
+        gt_cal.k = {0.004, -0.001, 0.0, 0.0};
+        const CameraModel gt_cam = CameraModel::fromMono(gt_cal);
+
+        Calibration init_cal = gt_cal;
+        init_cal.fx = init_cal.fy = 1320.0; // +65% too long (typical 0.60*diag default on wide action cam)
+        init_cal.k = {0.0, 0.0, 0.0, 0.0};
+        init_cal.model = Calibration::Model::Pinhole;
+        init_cal.source = "Automatic pinhole estimate";
+        CameraModel refined_cam = CameraModel::fromMono(init_cal);
+
+        std::mt19937 rng(2026 + n_poses);
+        std::uniform_real_distribution<double> u_xy(-4.5, 4.5);
+        std::uniform_real_distribution<double> u_y(-2.0, 3.0);
+        std::normal_distribution<double> px_noise(0.0, 0.25);
+
+        std::vector<BaPose> poses(n_poses);
+        for (int i = 0; i < n_poses; ++i) {
+            const double ang = 1.6 * M_PI * double(i) / double(n_poses - 1);
+            const double rad = 5.2 + 0.25 * std::sin(2.0 * ang);
+            const Eigen::Vector3d c(rad * std::cos(ang), 0.15 * std::sin(3.0 * ang), rad * std::sin(ang));
+            // Look roughly inward toward the origin with mild pitch variation.
+            const Eigen::Vector3d z_axis = (-c + Eigen::Vector3d(0.0, 0.3, 0.0)).normalized();
+            const Eigen::Vector3d up_ref(0.0, -1.0, 0.0);
+            const Eigen::Vector3d x_axis = up_ref.cross(z_axis).normalized();
+            const Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+            Eigen::Matrix3d R_cw;
+            R_cw.row(0) = x_axis.transpose();
+            R_cw.row(1) = y_axis.transpose();
+            R_cw.row(2) = z_axis.transpose();
+            poses[i].kf_id = uint32_t(i + 1);
+            poses[i].pose_cw = {R_cw, -R_cw * c};
+            poses[i].fixed = (i == 0); // Only pose 0 fixed; scale locked via 1-DOF BaDistPrior!
+        }
+
+        constexpr int kPts = 260;
+        std::vector<BaPoint> pts(kPts);
+        std::vector<BaEdge> edges;
+        for (int j = 0; j < kPts; ++j) {
+            pts[j].lm_id = uint32_t(j + 1);
+            pts[j].pos = Eigen::Vector3d(u_xy(rng) * 0.55, u_y(rng), u_xy(rng) * 0.55);
+            for (int i = 0; i < n_poses; ++i) {
+                Eigen::Vector2d uv;
+                if (!gt_cam.projectRig(0, poses[i].pose_cw * pts[j].pos, uv, true, 16.0))
+                    continue;
+                BaEdge e;
+                e.pose_idx = i;
+                e.point_idx = j;
+                e.pixel = uv + Eigen::Vector2d(px_noise(rng), px_noise(rng));
+                // Inject 8% radially-outward biased outliers (mimicking wrong-f tracking tracks).
+                if ((i * 31 + j * 17) % 13 == 0) {
+                    const Eigen::Vector2d radial = uv - Eigen::Vector2d(960.0, 540.0);
+                    e.pixel += 0.06 * radial;
+                }
+                edges.push_back(e);
+            }
+        }
+        ASSERT_GT(edges.size(), 1500u);
+
+        const double target_d = (poses[2].pose_cw.center() - poses[0].pose_cw.center()).norm();
+        ASSERT_GT(target_d, 0.2);
+
+        // Perturb all non-fixed poses (including pose 2's rotation!) and 3D points.
+        std::normal_distribution<double> t_pert(0.0, 0.08);
+        std::normal_distribution<double> r_pert(0.0, 0.03);
+        for (int i = 1; i < n_poses; ++i) {
+            Eigen::Matrix<double, 6, 1> xi;
+            xi << r_pert(rng), r_pert(rng), r_pert(rng), t_pert(rng), t_pert(rng), t_pert(rng);
+            poses[i].pose_cw = expSE3(xi) * poses[i].pose_cw;
+        }
+        for (auto& pt : pts)
+            pt.pos += Eigen::Vector3d(t_pert(rng), t_pert(rng), t_pert(rng));
+
+        const double sigma_d = 0.01 * target_d;
+        std::vector<BaDistPrior> dist_priors = {{0, 2, target_d, 1.0 / (sigma_d * sigma_d)}};
+
+        BaOptions opts;
+        opts.max_iterations = 45;
+        opts.second_pass_iterations = 15;
+        opts.reject_outliers = true;
+        opts.optimize_mono_intrinsics = true;
+        opts.optimize_principal_point = false;
+        opts.initial_lambda = 1e-4;
+        const BaStats stats = optimizeBundleAdjustment(
+            refined_cam, poses, pts, edges, {}, opts, {}, &refined_cam, {}, {}, dist_priors);
+        EXPECT_TRUE(stats.applied);
+        EXPECT_LE(stats.final_cost, stats.initial_cost);
+        EXPECT_NEAR(refined_cam.monoCalibration().fx, gt_cal.fx, 15.0);
+        EXPECT_NEAR(refined_cam.monoCalibration().cx, gt_cal.cx, 1e-6);
+        EXPECT_NEAR(refined_cam.monoCalibration().cy, gt_cal.cy, 1e-6);
+        const double final_d = (poses[2].pose_cw.center() - poses[0].pose_cw.center()).norm();
+        EXPECT_NEAR(final_d, target_d, 0.05 * target_d);
+    };
+
+    run_case(20); // Dense Schur path (n_var <= 40)
+    run_case(48); // Sparse Schur path (n_var > 40)
 }

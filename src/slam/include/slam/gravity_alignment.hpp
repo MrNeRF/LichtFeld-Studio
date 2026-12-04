@@ -35,6 +35,7 @@ namespace lfs::slam {
         size_t samples = 0;
         double median_degrees = 0, p95_degrees = 0;
         bool available = false;
+        bool stabilized_imu = false;
         GravitySource source = GravitySource::None;
         std::string status = "No usable gravity samples";
     };

@@ -172,6 +172,7 @@ namespace lfs::slam {
         std::optional<glm::dvec3> gravity_down_optical;
         std::optional<glm::dvec3> gps_position_enu;
         bool attitude_is_gimbal = false;
+        bool attitude_is_stabilized = false;
         size_t orientation_samples = 0;
         bool hardware = false;
         double decode_seconds = 0.0;

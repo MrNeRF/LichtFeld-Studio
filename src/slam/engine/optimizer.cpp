@@ -34,6 +34,15 @@ namespace lfs::slam::engine {
             }
         }
 
+        // Redescending Cauchy M-estimator: keeps quadratic behavior near zero while
+        // suppressing high-residual outliers (which otherwise bias focal self-calibration
+        // through Huber's non-decaying linear tail).
+        inline void cauchyLoss(double e2, double delta2, double& rho, double& weight) {
+            const double s = 1.0 + e2 / delta2;
+            rho = delta2 * std::log(s);
+            weight = 1.0 / s;
+        }
+
         // Exact inverse of symmetric positive-definite 3x3 matrix.
         inline bool invertSym3x3(const Eigen::Matrix3d& A, Eigen::Matrix3d& A_inv) {
             const double a00 = A(0, 0), a01 = A(0, 1), a02 = A(0, 2);
@@ -402,7 +411,8 @@ namespace lfs::slam::engine {
         std::stop_token stop,
         CameraModel* refined_camera,
         const std::vector<BaPosPrior>& pos_priors,
-        const std::vector<BaAbsRotPrior>& abs_rot_priors) {
+        const std::vector<BaAbsRotPrior>& abs_rot_priors,
+        const std::vector<BaDistPrior>& dist_priors) {
         BaStats stats;
         const auto start_time = std::chrono::steady_clock::now();
         const auto over_budget = [&] {
@@ -427,19 +437,21 @@ namespace lfs::slam::engine {
         const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
                               !camera.isRig() && !camera.isFisheye() &&
                               poses.size() >= 6 && points.size() >= 40;
+        const bool opt_pp = opt_mono && options.optimize_principal_point;
         CameraModel active_cam = camera;
         const Calibration cal0 = camera.monoCalibration();
         const double f0 = std::max(50.0, 0.5 * (cal0.fx + cal0.fy));
-        const double cx0 = cal0.cx;
-        const double cy0 = cal0.cy;
-        const double k1_0 = cal0.k[0];
-        const double k2_0 = cal0.k[1];
+        const bool auto_pinhole_cal = cal0.source.find("Automatic pinhole") != std::string::npos;
+        const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width) : cal0.cx;
+        const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height) : cal0.cy;
+        const double k1_0 = auto_pinhole_cal ? 0.0 : cal0.k[0];
+        const double k2_0 = auto_pinhole_cal ? 0.0 : cal0.k[1];
         const double img_dim0 = std::max(100.0, double(std::max(cal0.width, cal0.height)));
         const Eigen::Matrix<double, kIntrDim, 1> intr_prior_w =
             (Eigen::Matrix<double, kIntrDim, 1>()
                  << 1.0 / ((0.60 * f0) * (0.60 * f0)),
-             1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)),
-             1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)),
+             opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
+             opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
              1.0 / (0.40 * 0.40),
              1.0 / (0.30 * 0.30))
                 .finished();
@@ -447,7 +459,8 @@ namespace lfs::slam::engine {
         auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
             const auto& c = cam.monoCalibration();
             Eigen::Matrix<double, kIntrDim, 1> d;
-            d << 0.5 * (c.fx + c.fy) - f0, c.cx - cx0, c.cy - cy0, c.k[0] - k1_0, c.k[1] - k2_0;
+            d << 0.5 * (c.fx + c.fy) - f0, opt_pp ? (c.cx - cx0) : 0.0, opt_pp ? (c.cy - cy0) : 0.0,
+                c.k[0] - k1_0, c.k[1] - k2_0;
             return d;
         };
 
@@ -455,8 +468,10 @@ namespace lfs::slam::engine {
                                          const Eigen::Matrix<double, kIntrDim, 1>& di) -> CameraModel {
             Calibration c = base.monoCalibration();
             const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], 0.32 * f0, 2.5 * f0);
-            const double cx_new = std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width));
-            const double cy_new = std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height));
+            const double cx_new =
+                opt_pp ? std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width)) : c.cx;
+            const double cy_new =
+                opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
             const double k1_new = std::clamp(c.k[0] + di[3], -0.8, 0.8);
             const double k2_new = std::clamp(c.k[1] + di[4], -0.8, 0.8);
             c.fx = f_new;
@@ -472,8 +487,8 @@ namespace lfs::slam::engine {
             return CameraModel::fromMono(c);
         };
 
-        auto mono_intrinsics_jacobian = [](const CameraModel& cam, const Eigen::Vector3d& p_rig,
-                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+        auto mono_intrinsics_jacobian = [opt_pp](const CameraModel& cam, const Eigen::Vector3d& p_rig,
+                                                 Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
             if (p_rig.z() <= 1e-6)
                 return false;
             const auto& c = cam.monoCalibration();
@@ -489,13 +504,13 @@ namespace lfs::slam::engine {
             const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
             const double f = 0.5 * (c.fx + c.fy);
             J_i(0, 0) = dx;
-            J_i(0, 1) = 1.0;
+            J_i(0, 1) = opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
             J_i(0, 3) = f * a * r2;
             J_i(0, 4) = f * a * r4;
             J_i(1, 0) = dy;
             J_i(1, 1) = 0.0;
-            J_i(1, 2) = 1.0;
+            J_i(1, 2) = opt_pp ? 1.0 : 0.0;
             J_i(1, 3) = f * b * r2;
             J_i(1, 4) = f * b * r4;
             return J_i.allFinite();
@@ -519,6 +534,10 @@ namespace lfs::slam::engine {
         const double delta2 = options.huber_delta_px * options.huber_delta_px;
         const bool use_dense = (n_var <= 40);
         const int cam_dim = 6 * n_var;
+        // During pass 1 of monocular intrinsics self-calibration, use redescending Cauchy loss
+        // so high-residual outliers created under an inaccurate initial focal length do not bias f;
+        // switch to Huber after outlier rejection for exact unit-weight Gaussian MLE polish on inliers.
+        bool use_cauchy = opt_mono;
 
         auto eval_total_cost = [&](const std::vector<BaPose>& P, const std::vector<BaPoint>& X,
                                    const CameraModel& cam) {
@@ -536,7 +555,10 @@ namespace lfs::slam::engine {
                     }
                     const double e2 = e.inv_var * (uv - e.pixel).squaredNorm();
                     double rho = 0.0, w = 1.0;
-                    huberLoss(e2, delta2, rho, w);
+                    if (use_cauchy)
+                        cauchyLoss(e2, delta2, rho, w);
+                    else
+                        huberLoss(e2, delta2, rho, w);
                     sum += rho;
                 }
                 return sum;
@@ -577,6 +599,15 @@ namespace lfs::slam::engine {
                 huberLoss(e2, ap.huber_delta * ap.huber_delta, rho, w);
                 total += rho;
             }
+            for (const auto& dp : dist_priors) {
+                if (!(dp.inv_var > 0.0) || !(dp.target_distance > 0.0) ||
+                    dp.pose_a < 0 || size_t(dp.pose_a) >= P.size() ||
+                    dp.pose_b < 0 || size_t(dp.pose_b) >= P.size() || dp.pose_a == dp.pose_b)
+                    continue;
+                const double d = (P[dp.pose_b].pose_cw.center() - P[dp.pose_a].pose_cw.center()).norm();
+                const double r = d - dp.target_distance;
+                total += dp.inv_var * r * r;
+            }
             if (opt_mono) {
                 const auto d = intr_delta_from_init(cam);
                 total += (intr_prior_w.array() * d.array().square()).sum();
@@ -584,8 +615,14 @@ namespace lfs::slam::engine {
             return total;
         };
 
-        stats.initial_cost = eval_total_cost(poses, points, active_cam);
-        double current_cost = stats.initial_cost;
+        double current_cost = eval_total_cost(poses, points, active_cam);
+        double initial_huber_cost = current_cost;
+        if (use_cauchy) {
+            use_cauchy = false;
+            initial_huber_cost = eval_total_cost(poses, points, active_cam);
+            use_cauchy = true;
+        }
+        stats.initial_cost = current_cost;
         double lambda = std::clamp(options.initial_lambda, 1e-8, 1e3);
         double nu = 2.0;
 
@@ -718,6 +755,16 @@ namespace lfs::slam::engine {
                 const int vj = pose_to_var[rp.pose_j];
                 if (vi >= 0 && vj >= 0 && vi != vj)
                     block_keys.push_back(key_of(std::min(vi, vj), std::max(vi, vj)));
+            }
+            for (const auto& dp : dist_priors) {
+                if (!(dp.inv_var > 0.0) || !(dp.target_distance > 0.0) ||
+                    dp.pose_a < 0 || size_t(dp.pose_a) >= poses.size() ||
+                    dp.pose_b < 0 || size_t(dp.pose_b) >= poses.size() || dp.pose_a == dp.pose_b)
+                    continue;
+                const int va = pose_to_var[dp.pose_a];
+                const int vb = pose_to_var[dp.pose_b];
+                if (va >= 0 && vb >= 0 && va != vb)
+                    block_keys.push_back(key_of(std::min(va, vb), std::max(va, vb)));
             }
             std::vector<int> p_vcs;
             p_vcs.reserve(32);
@@ -882,7 +929,10 @@ namespace lfs::slam::engine {
                             const Eigen::Vector2d r = uv - e.pixel;
                             const double e2 = e.inv_var * r.squaredNorm();
                             double rho = 0.0, w = 1.0;
-                            huberLoss(e2, delta2, rho, w);
+                            if (use_cauchy)
+                                cauchyLoss(e2, delta2, rho, w);
+                            else
+                                huberLoss(e2, delta2, rho, w);
                             const double wi = w * e.inv_var;
 
                             const Eigen::Matrix<double, 2, 3> J_p = J_proj * T.R;
@@ -1025,6 +1075,43 @@ namespace lfs::slam::engine {
                     g_c[vc].head<3>().noalias() += wi * (J.transpose() * r);
                 }
 
+                // Assemble 1-DOF scalar baseline distance priors (translation-only, zero rotation constraint).
+                struct DistCrossBlock {
+                    int va, vb;
+                    Eigen::Matrix3d H_ab;
+                };
+                std::vector<DistCrossBlock> dist_cross;
+                dist_cross.reserve(dist_priors.size());
+                for (const auto& dp : dist_priors) {
+                    if (!(dp.inv_var > 0.0) || !(dp.target_distance > 0.0) ||
+                        dp.pose_a < 0 || size_t(dp.pose_a) >= poses.size() ||
+                        dp.pose_b < 0 || size_t(dp.pose_b) >= poses.size() || dp.pose_a == dp.pose_b)
+                        continue;
+                    const SE3& Ta = poses[dp.pose_a].pose_cw;
+                    const SE3& Tb = poses[dp.pose_b].pose_cw;
+                    const Eigen::Vector3d d_vec = Tb.center() - Ta.center();
+                    const double d = d_vec.norm();
+                    if (!std::isfinite(d) || d <= 1e-8)
+                        continue;
+                    const Eigen::Vector3d u = d_vec / d;
+                    const double r = d - dp.target_distance;
+                    const Eigen::Vector3d j_a = Ta.R * u;
+                    const Eigen::Vector3d j_b = -(Tb.R * u);
+                    const int va = pose_to_var[dp.pose_a];
+                    const int vb = pose_to_var[dp.pose_b];
+                    if (va >= 0) {
+                        H_cc[va].bottomRightCorner<3, 3>().noalias() += dp.inv_var * (j_a * j_a.transpose());
+                        g_c[va].tail<3>().noalias() += (dp.inv_var * r) * j_a;
+                    }
+                    if (vb >= 0) {
+                        H_cc[vb].bottomRightCorner<3, 3>().noalias() += dp.inv_var * (j_b * j_b.transpose());
+                        g_c[vb].tail<3>().noalias() += (dp.inv_var * r) * j_b;
+                    }
+                    if (va >= 0 && vb >= 0 && va != vb) {
+                        dist_cross.push_back({va, vb, dp.inv_var * (j_a * j_b.transpose())});
+                    }
+                }
+
                 t_asm += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
 
                 // LM damping trials
@@ -1032,11 +1119,11 @@ namespace lfs::slam::engine {
                 bool point_schur_cached = false;
                 double cached_point_lambda = lambda;
                 auto reject_trial = [&] {
-                    lambda = std::min(1e7, lambda * nu);
+                    lambda = std::min(1e7, std::max(lambda * nu, 1e-5));
                     nu = std::min(64.0, nu * 2.0);
                 };
 
-                for (int trial = 0; trial < 6; ++trial) {
+                for (int trial = 0; trial < 12; ++trial) {
                     if (over_budget())
                         break;
                     ++total_trials;
@@ -1144,6 +1231,10 @@ namespace lfs::slam::engine {
                             S.block<3, 3>(6 * rc.vi, 6 * rc.vj) += rc.H_ij;
                             S.block<3, 3>(6 * rc.vj, 6 * rc.vi) += rc.H_ij.transpose();
                         }
+                        for (const auto& dc : dist_cross) {
+                            S.block<3, 3>(6 * dc.va + 3, 6 * dc.vb + 3) += dc.H_ab;
+                            S.block<3, 3>(6 * dc.vb + 3, 6 * dc.va + 3) += dc.H_ab.transpose();
+                        }
                         if (points.size() >= 256) {
                             tbb::combinable<DenseSchurAccum> tls([&] {
                                 DenseSchurAccum a;
@@ -1218,9 +1309,8 @@ namespace lfs::slam::engine {
                         t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts1).count();
                     } else {
                         // Use consistent point damping (point_lambda = lambda at iter start, never 1e-6).
-                        // Cache point Schur once per iteration; rebuild at most once at trial == 2
-                        // (and once more at trial == 4 if still rejected) with the increased lambda.
-                        const bool need_point_schur = !point_schur_cached || trial == 2 || trial == 4;
+                        // Cache point Schur across small lambda steps, and refresh whenever lambda grows >4x.
+                        const bool need_point_schur = !point_schur_cached || lambda > 4.0 * cached_point_lambda;
                         if (need_point_schur) {
                             const auto ts0 = std::chrono::steady_clock::now();
                             cached_point_lambda = lambda;
@@ -1377,6 +1467,17 @@ namespace lfs::slam::engine {
                                     sparse_blocks[bi].topLeftCorner<3, 3>().noalias() += rc.H_ij;
                                 else
                                     sparse_blocks[bi].topLeftCorner<3, 3>().noalias() += rc.H_ij.transpose();
+                            }
+                        }
+                        for (const auto& dc : dist_cross) {
+                            const int lo = std::min(dc.va, dc.vb);
+                            const int hi = std::max(dc.va, dc.vb);
+                            const int32_t bi = lookup_block(lo, hi);
+                            if (bi >= 0) {
+                                if (dc.va < dc.vb)
+                                    sparse_blocks[bi].bottomRightCorner<3, 3>().noalias() += dc.H_ab;
+                                else
+                                    sparse_blocks[bi].bottomRightCorner<3, 3>().noalias() += dc.H_ab.transpose();
                             }
                         }
 
@@ -1670,7 +1771,9 @@ namespace lfs::slam::engine {
                 }
             }
             stats.outlier_edges = newly_rejected;
-            if (newly_rejected > 0 && options.second_pass_iterations > 0) {
+            if ((newly_rejected > 0 || use_cauchy) && options.second_pass_iterations > 0) {
+                use_cauchy = false;
+                stats.initial_cost = initial_huber_cost;
                 current_cost = eval_total_cost(poses, points, active_cam);
                 run_pass(options.second_pass_iterations);
             }

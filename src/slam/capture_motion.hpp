@@ -23,7 +23,8 @@ namespace lfs::slam {
                       const rig::RigFrontendOptions* rig = nullptr);
         engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
                                   const std::optional<glm::dvec3>& position_enu = {},
-                                  bool attitude_is_gimbal = false) const;
+                                  bool attitude_is_gimbal = false,
+                                  bool attitude_is_stabilized = false) const;
         void observe(const engine::FrameMotion& motion,
                      const Eigen::Matrix3d& visual_rotation_cw, bool tracked);
         size_t samplesThrough(double time) const;

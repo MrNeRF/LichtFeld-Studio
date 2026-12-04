@@ -78,14 +78,16 @@ namespace lfs::slam {
 
     engine::FrameMotion CaptureMotion::frame(double time, const std::optional<glm::dquat>& attitude,
                                              const std::optional<glm::dvec3>& position_enu,
-                                             bool attitude_is_gimbal) const {
+                                             bool attitude_is_gimbal,
+                                             bool attitude_is_stabilized) const {
         engine::FrameMotion motion;
         motion.timestamp = time;
         if (!requested_)
             return motion;
         motion.source = source_;
-        motion.rotation_enabled = qualified_;
+        motion.rotation_enabled = qualified_ && !attitude_is_stabilized;
         motion.attitude_is_gimbal = attitude_is_gimbal;
+        motion.attitude_is_stabilized = attitude_is_stabilized;
         if (!source_ && attitude) {
             const auto& q = *attitude;
             const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
@@ -103,6 +105,11 @@ namespace lfs::slam {
                                 const Eigen::Matrix3d& visual, bool tracked) {
         if (!requested_ || qualified_)
             return;
+        if (motion.attitude_is_stabilized) {
+            source_status_ = "DJI stabilization active; attitude used for coarse calibration only";
+            anchor_.reset();
+            return;
+        }
         if (!tracked || (!motion.source && !motion.world_from_camera_attitude)) {
             anchor_.reset();
             return;
