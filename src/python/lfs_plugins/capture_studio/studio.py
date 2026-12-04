@@ -52,8 +52,8 @@ class CaptureStudio(SlamHandoffMixin):
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
         self._frame_lock = threading.Lock()
-        self._pending_frame_idx: int | None = None
-        self._ready_frame: tuple[int, lf.Tensor | None, lf.Tensor | None] | None = None
+        self._pending_frame: tuple[lf.capture.CaptureSource, int] | None = None
+        self._ready_frame: tuple[lf.capture.CaptureSource, int, lf.Tensor | None, lf.Tensor | None] | None = None
         self._frame_worker_busy = False
         self.camera = CameraDirector()
         self.rail_handle = None
@@ -97,6 +97,9 @@ class CaptureStudio(SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        with self._frame_lock:
+            self._pending_frame = None
+            self._ready_frame = None
         self.capture_path = ""
         self.resolved_slam_path = ""
         self.stage = 1
@@ -590,11 +593,12 @@ class CaptureStudio(SlamHandoffMixin):
         self.lanes_rev += 1
 
     def request_frame_decode(self, idx: int) -> None:
-        if self.source is None or self.frame_count <= 0:
+        source = self.source
+        if source is None or self.frame_count <= 0:
             return
         idx = max(0, min(self.frame_count - 1, int(idx)))
         with self._frame_lock:
-            self._pending_frame_idx = idx
+            self._pending_frame = (source, idx)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
@@ -604,21 +608,33 @@ class CaptureStudio(SlamHandoffMixin):
     def _drain_frame_decode(self) -> None:
         while True:
             with self._frame_lock:
-                idx = self._pending_frame_idx
-                self._pending_frame_idx = None
-                if idx is None:
+                request = self._pending_frame
+                self._pending_frame = None
+                if request is None:
                     self._frame_worker_busy = False
                     return
-            src = self.source
-            if src is None:
-                continue
+            src, idx = request
             try:
                 img0 = src.read_preview(0, idx, mk.PREVIEW_PX)
                 img1 = src.read_preview(1, idx, mk.PREVIEW_PX) if src.lens_count > 1 else None
                 with self._frame_lock:
-                    self._ready_frame = (idx, img0, img1)
+                    self._ready_frame = (src, idx, img0, img1)
             except Exception:
                 pass
+
+    def _poll_frame_decode(self) -> bool:
+        with self._frame_lock:
+            ready, self._ready_frame = self._ready_frame, None
+        if ready is None:
+            return False
+        source, index, left, right = ready
+        if source is not self.source or index != self.frame or left is None:
+            return False
+        self.displayed = (index, left, right)
+        self.wells_rev += 1
+        if self.stage == 3:
+            self._update_coverage()
+        return True
 
     def seek(self, seconds: float) -> None:
         if self.source is None or self.frame_count <= 0:
@@ -1250,17 +1266,7 @@ class CaptureStudio(SlamHandoffMixin):
         self._last_tick = now
 
         changed = self._poll_jobs()
-        ready_frame = None
-        with self._frame_lock:
-            if self._ready_frame is not None:
-                ready_frame = self._ready_frame
-                self._ready_frame = None
-        if ready_frame is not None and ready_frame[1] is not None:
-            self.displayed = ready_frame
-            self.wells_rev += 1
-            if self.stage == 3:
-                self._update_coverage()
-            changed = True
+        changed |= self._poll_frame_decode()
 
         changed |= self._poll_sam()
         if self.session is not None and self.slam_phase in ("starting", "running", "finishing", "done"):
