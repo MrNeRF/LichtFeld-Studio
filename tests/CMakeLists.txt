@@ -164,6 +164,15 @@ if(TARGET lfs_core)
         set_tests_properties(lichtfeld.collision_volume PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
     endif()
+
+    if(LFS_TENSOR_METAL)
+        add_executable(lichtfeld_collision_metal_tests test_collision_metal.cpp)
+        target_compile_features(lichtfeld_collision_metal_tests PRIVATE cxx_std_23)
+        target_include_directories(lichtfeld_collision_metal_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        target_link_libraries(lichtfeld_collision_metal_tests PRIVATE lfs_core GTest::gtest_main)
+        add_test(NAME lichtfeld.collision_metal COMMAND lichtfeld_collision_metal_tests)
+        set_tests_properties(lichtfeld.collision_metal PROPERTIES LABELS "gpu;collision" TIMEOUT 60)
+    endif()
 endif()
 
 if(TARGET Vulkan::Vulkan)

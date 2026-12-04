@@ -240,7 +240,7 @@ if(LFS_TENSOR_METAL)
     set(_lfs_metal_kernels_cpp ${CMAKE_CURRENT_BINARY_DIR}/lfs_metal_kernels.cpp)
     set(_lfs_metal_sources tensor/backend/metal/kernels.metal tensor/backend/metal/export.metal
                            tensor/backend/metal/nn.metal tensor/backend/metal/raster.metal
-                           tensor/backend/metal/image.metal)
+                           tensor/backend/metal/image.metal tensor/backend/metal/collision.metal)
     list(TRANSFORM _lfs_metal_sources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/ OUTPUT_VARIABLE _lfs_metal_inputs)
     string(REPLACE ";" "$<SEMICOLON>" _lfs_metal_inputs "${_lfs_metal_inputs}")
     add_custom_command(
@@ -300,6 +300,7 @@ set(CORE_SOURCES
         collision_volume.cpp
         collision_walk.cpp
         $<$<BOOL:${LFS_HAS_CUDA}>:collision_voxelization.cpp>
+        $<$<BOOL:${LFS_TENSOR_METAL}>:collision_voxelization_metal.mm>
         checkpoint_format.cpp
         crop_polygon.cpp
         image_loader.cpp
