@@ -1,0 +1,80 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include <array>
+#include <core/tensor.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <unordered_map>
+#include <vector>
+
+namespace lfs::slam {
+
+    // Unified per-lens + per-frame valid-pixel mask stack shared across Stage 3 masking,
+    // Stage 4 SLAM feature extraction/matching/colorization/BA, and Stage 5 dataset export.
+    // Convention: 255 (nonzero) = valid pixel kept for tracking & training; 0 = masked/ignored.
+    struct CaptureMaskSpec {
+        bool enable_lens_circle = true;
+        double lens_circle_radius_fraction = 0.455;
+        bool enable_rim_occluder = true;
+
+        // Static per-lens valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Applies to every frame of that lens (e.g. static brush paint over rig/hand/stick).
+        std::array<core::Tensor, 2> static_lens_valid_mask{};
+
+        // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Combines tracked SAM 2 masks and per-frame brush touch-ups.
+        std::array<std::unordered_map<uint64_t, core::Tensor>, 2> frame_valid_masks{};
+
+        // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
+        // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
+        std::array<std::unordered_map<uint64_t, std::filesystem::path>, 2> frame_mask_paths{};
+
+        [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
+        [[nodiscard]] bool hasExternalMasks() const noexcept;
+        [[nodiscard]] bool hasFrameMask(size_t lens, uint64_t source_frame_index) const noexcept;
+
+        // Evaluates whether normalized image coordinate (u_norm, v_norm) in [0, 1]^2 is valid
+        // across base_mask (if provided), static_lens_valid_mask[lens], and frame_valid_masks[lens][frame].
+        // clearance_norm_px is expressed in the coordinate space of base_w (or 364 if base_w == 0).
+        [[nodiscard]] bool isPixelValid(size_t lens,
+                                        uint64_t source_frame_index,
+                                        double u_norm,
+                                        double v_norm,
+                                        const uint8_t* base_mask = nullptr,
+                                        int base_w = 0,
+                                        int base_h = 0,
+                                        int clearance_px = 0) const noexcept;
+
+        // Composes base_lowres (size lw*lh, or empty for all-valid) with static and per-frame masks.
+        [[nodiscard]] std::vector<uint8_t> composeLowresValidMask(
+            size_t lens,
+            uint64_t source_frame_index,
+            int lw,
+            int lh,
+            const std::vector<uint8_t>& base_lowres) const;
+
+        // Composes base_native_mask ([native_h, native_w] CPU uint8, or invalid for all-valid)
+        // with static and per-frame masks (preferring native-resolution frame_mask_paths if present).
+        [[nodiscard]] core::Tensor composeNativeValidMask(
+            size_t lens,
+            uint64_t source_frame_index,
+            int native_w,
+            int native_h,
+            const core::Tensor& base_native_mask) const;
+    };
+
+    // Builds a CPU uint8 [height, width] circular fisheye valid mask (255 inside, 0 outside).
+    [[nodiscard]] core::Tensor buildFisheyeCircleMask(int width,
+                                                      int height,
+                                                      double cx,
+                                                      double cy,
+                                                      double radius_fraction = 0.455);
+
+    // Normalizes any valid 2D CPU uint8 tensor to contiguous binary 0/255 values.
+    [[nodiscard]] core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask);
+
+} // namespace lfs::slam

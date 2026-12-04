@@ -1215,6 +1215,7 @@ namespace lfs::slam {
                 const auto depth_begin = Clock::now();
                 depth->drain(state, options.final_drain_budget_seconds);
                 state.state = "Tracking";
+                state.phase = SlamPhase::Refining;
                 state.final_depth_drain_seconds = seconds(depth_begin);
                 publish(state);
             } else if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
@@ -1234,6 +1235,10 @@ namespace lfs::slam {
                 std::lock_guard lock(mutex);
                 paused = false;
             }
+            state.preview = {};
+            state.preview_right = {};
+            state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+            state.reprojection_median_px = state.rmse;
             state.message = stop.stop_requested() ? "Rig tracking stopped" : "Video finished";
         }
         void run(const Options& requested, const std::stop_token stop) {
@@ -1248,6 +1253,7 @@ namespace lfs::slam {
                 }
             } gpu_cache_release_guard;
             state.running = true;
+            state.phase = SlamPhase::Opening;
             state.state = "Opening";
             state.message = "Opening video and camera metadata";
             publish(state);
@@ -1339,8 +1345,9 @@ namespace lfs::slam {
                 std::exception_ptr decode_error;
                 std::jthread decoder([&] {
                     try {
-                        double next_timestamp = options.start_timestamp;
+                        double next_timestamp = options.start_timestamp > 0.0 ? options.start_timestamp : options.range.in_time;
                         size_t selected_frames = 0;
+                        size_t decoded_frame_index = 0;
                         uint64_t applied_pause_ns = 0;
                         for (;;) {
                             {
@@ -1358,6 +1365,20 @@ namespace lfs::slam {
                             if (!video.next(queued.frame, next_timestamp))
                                 break;
                             next_timestamp = queued.frame.timestamp + 1 / options.target_fps - 0.001;
+                            const uint64_t src_idx = decoded_frame_index++;
+                            if (!options.range.isDefault(video.duration())) {
+                                if (options.range.out_time > 0.0 && queued.frame.timestamp > options.range.out_time + 1e-3)
+                                    break;
+                                if (!options.range.isTimeKept(queued.frame.timestamp, 1e-3))
+                                    continue;
+                            }
+                            if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0) &&
+                                queued.frame.rgb.is_valid() && queued.frame.rgb.ndim() >= 2) {
+                                const int fh = static_cast<int>(queued.frame.rgb.shape()[0]);
+                                const int fw = static_cast<int>(queued.frame.rgb.shape()[1]);
+                                queued.frame.mask = options.capture_masks->composeNativeValidMask(
+                                    0, src_idx, fw, fh, queued.frame.mask);
+                            }
                             queued.decoded_ns = ns();
                             queued.available_ns = source_epoch_ns.load(std::memory_order_relaxed) +
                                                   uint64_t(queued.frame.timestamp * 1e9);
@@ -1450,6 +1471,8 @@ namespace lfs::slam {
                     state.decode_ms = frame.decode_seconds * 1000;
                     state.conversion_ms = frame.convert_seconds * 1000;
                     arena.execute([&] { tracker.process(frame, state, queued.features); });
+                    state.phase = state.state == "Tracking" ? SlamPhase::Tracking : SlamPhase::Initializing;
+                    state.reprojection_median_px = state.rmse;
                     const bool encode_preview =
                         last_preview == Clock::time_point{} || seconds(last_preview) >= preview_publish_interval;
                     const auto preview_begin = Clock::now();
@@ -1551,12 +1574,19 @@ namespace lfs::slam {
                 if (depth)
                     depth->close();
                 state.required_drain_seconds = seconds(drain_begin);
+                state.preview = {};
+                state.preview_right = {};
+                state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+                state.reprojection_median_px = state.rmse;
                 state.message = stop.stop_requested() ? "Tracking stopped" : "Video finished";
                 if (!state.frames && !stop.stop_requested())
                     state.message = "Video contains no decoded frames";
             } catch (const std::exception& error) {
                 LOG_ERROR("SLAM tracking session failed: {}", error.what());
                 if (!stop.stop_requested()) {
+                    state.preview = {};
+                    state.preview_right = {};
+                    state.phase = SlamPhase::Error;
                     state.state = "Error";
                     state.error = error.what();
                     state.message = "Tracking could not continue";
