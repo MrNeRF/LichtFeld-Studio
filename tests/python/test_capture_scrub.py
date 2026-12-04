@@ -11,8 +11,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 
-@pytest.mark.parametrize("switch_source", [False, True])
-def test_capture_scrub_discards_result_after_navigation(switch_source):
+@pytest.mark.parametrize(("switch_source", "stage", "show_intermediate"), [
+    (True, 2, False),
+    (False, 3, False),
+    (False, 2, True),
+])
+def test_capture_scrub_handles_result_after_navigation(switch_source, stage, show_intermediate):
     package = ModuleType("_capture_scrub_test")
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
     fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None))
@@ -26,7 +30,8 @@ def test_capture_scrub_discards_result_after_navigation(switch_source):
     studio._ready_frame = None
     studio.frame_count = 3
     studio.frame = 1
-    studio.stage = 2
+    studio.stage = stage
+    studio._update_coverage = Mock()
     studio.wells_rev = 0
     studio.displayed = (-1, None, None)
 
@@ -43,9 +48,9 @@ def test_capture_scrub_discards_result_after_navigation(switch_source):
     studio.request_frame_decode(1)
     studio._drain_frame_decode()
 
-    assert not studio._poll_frame_decode()
-    assert studio.displayed == (-1, None, None)
-    assert studio.wells_rev == 0
+    assert studio._poll_frame_decode() == show_intermediate
+    assert studio.displayed == ((1, "old", None) if show_intermediate else (-1, None, None))
+    assert studio.wells_rev == int(show_intermediate)
 
     if not switch_source:
         first.read_preview.side_effect = None
@@ -55,4 +60,4 @@ def test_capture_scrub_discards_result_after_navigation(switch_source):
 
     assert studio._poll_frame_decode()
     assert studio.displayed == (studio.frame, "current", None)
-    assert studio.wells_rev == 1
+    assert studio.wells_rev == 1 + int(show_intermediate)

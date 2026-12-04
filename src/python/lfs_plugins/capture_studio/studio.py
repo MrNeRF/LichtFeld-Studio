@@ -628,7 +628,11 @@ class CaptureStudio(SlamHandoffMixin):
         if ready is None:
             return False
         source, index, left, right = ready
-        if source is not self.source or index != self.frame or left is None:
+        if source is not self.source or left is None:
+            return False
+        # Range scrubbing can display the latest decoded image while the
+        # playhead moves. Mask controls require the exact selected frame.
+        if self.stage == 3 and index != self.frame:
             return False
         self.displayed = (index, left, right)
         self.wells_rev += 1

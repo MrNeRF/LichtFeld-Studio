@@ -469,6 +469,8 @@ class CaptureTimelinePanel(Panel):
             return None
         s = studio_mod.get()
         if s.timeline_mode == "mask":
+            if s.displayed[0] != s.frame:
+                return None
             u = (u * 2.0) if u <= 0.5 else ((u - 0.5) * 2.0)
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
