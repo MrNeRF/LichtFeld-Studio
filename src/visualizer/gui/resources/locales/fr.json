@@ -2089,7 +2089,13 @@
     "mode.image_preview": "Aperçu de l’image",
     "action.image_preview_delete": "Supprimer un point ou un cadre",
     "action.image_preview_generate": "Générer le masque",
-    "action.image_preview_remove_point": "Supprimer le contrôle sous le curseur"
+    "action.image_preview_remove_point": "Supprimer le contrôle sous le curseur",
+    "mode.capture": "Capture",
+    "action.capture_toggle_timeline": "Toggle Capture Timeline",
+    "action.capture_toggle_mask_overlay": "Toggle Mask Overlay",
+    "action.capture_mask_brush": "Mask Brush",
+    "action.capture_mask_erase": "Mask Erase",
+    "action.capture_exclude_span": "Exclude Span"
   },
   "debug_info": {
     "free_memory": "Libre : %.2f GB",

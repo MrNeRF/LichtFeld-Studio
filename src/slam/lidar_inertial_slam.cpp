@@ -7,11 +7,11 @@
 #include "lidar/lio_types.hpp"
 #include "lidar/loop_closure.hpp"
 #include "lidar/visual_lidar_refinement.hpp"
-#include "mcap_reader.hpp"
 #include "preview.hpp"
 #include "sift_matcher.hpp"
 #include "tensor_sift.hpp"
 #include "tersus_mvp_s1.hpp"
+#include <io/mcap_reader.hpp>
 
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -32,6 +32,7 @@
 #include <vector>
 
 namespace lfs::slam {
+    using namespace lfs::io;
     namespace {
         using namespace lfs::slam::lidar;
 

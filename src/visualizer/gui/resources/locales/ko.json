@@ -2089,7 +2089,13 @@
     "mode.image_preview": "이미지 미리보기",
     "action.image_preview_delete": "점 또는 상자 삭제",
     "action.image_preview_generate": "마스크 생성",
-    "action.image_preview_remove_point": "커서 위치의 제어점 삭제"
+    "action.image_preview_remove_point": "커서 위치의 제어점 삭제",
+    "mode.capture": "Capture",
+    "action.capture_toggle_timeline": "Toggle Capture Timeline",
+    "action.capture_toggle_mask_overlay": "Toggle Mask Overlay",
+    "action.capture_mask_brush": "Mask Brush",
+    "action.capture_mask_erase": "Mask Erase",
+    "action.capture_exclude_span": "Exclude Span"
   },
   "debug_info": {
     "free_memory": "여유: %.2f GB",

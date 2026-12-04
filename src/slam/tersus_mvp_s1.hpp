@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
-#include "mcap_reader.hpp"
 #include "recording_metadata.hpp"
 #include "rig_camera.hpp"
+#include <io/mcap_reader.hpp>
 
 #include <Eigen/Core>
 #include <array>

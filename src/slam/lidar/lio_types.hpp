@@ -4,10 +4,10 @@
 
 #include "engine/geometry.hpp"
 #include "engine/imu.hpp"
-#include "mcap_reader.hpp"
 #include "rig_camera.hpp"
 #include "sift_matcher.hpp"
 #include "tersus_mvp_s1.hpp"
+#include <io/mcap_reader.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
@@ -25,6 +25,9 @@
 #include <vector>
 
 namespace lfs::slam::lidar {
+
+    using io::LivoxLidarScan;
+    using io::Ros1ImuSample;
 
     // Centralized LiDAR-Inertial-Visual parameters and explicit host memory budgets.
     struct LioParams {
