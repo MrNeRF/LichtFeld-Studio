@@ -7,13 +7,14 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <vector>
 
-namespace lfs::slam {
+namespace lfs::io {
 
     struct McapSchema {
         uint16_t id = 0;
@@ -34,6 +35,8 @@ namespace lfs::slam {
         uint64_t end_time_ns = 0;
         uint64_t chunk_start_offset = 0;
         uint64_t chunk_length = 0;
+        std::map<uint16_t, uint64_t> message_index_offsets;
+        uint64_t message_index_length = 0;
         std::string compression;
         uint64_t compressed_size = 0;
         uint64_t uncompressed_size = 0;
@@ -101,6 +104,57 @@ namespace lfs::slam {
     // Reads the MCAP summary section (schemas, channels, statistics, chunk indices) in O(summary) time.
     [[nodiscard]] McapSummary readMcapSummary(const std::filesystem::path& path);
 
+    struct McapMessageLocation {
+        uint64_t log_time_ns = 0;
+        size_t chunk_index = 0;
+        uint64_t offset_in_chunk_records = 0;
+    };
+
+    struct McapChannelIndex {
+        uint16_t channel_id = 0;
+        uint64_t start_time_ns = 0;
+        bool is_foxglove_schema = false;
+        std::vector<McapMessageLocation> entries;
+
+        [[nodiscard]] size_t size() const noexcept { return entries.size(); }
+        [[nodiscard]] double entryTimeSeconds(const size_t i) const noexcept {
+            if (i >= entries.size())
+                return 0.0;
+            const uint64_t t = entries[i].log_time_ns;
+            return t > start_time_ns ? double(t - start_time_ns) * 1e-9 : 0.0;
+        }
+    };
+
+    // Builds a random-access index for one channel using MCAP MessageIndex records (no chunk payload reads
+    // when message indices are present; falls back to scanning chunks if message indices are omitted).
+    [[nodiscard]] McapChannelIndex buildMcapChannelIndex(
+        const std::filesystem::path& path,
+        const McapSummary& summary,
+        uint16_t channel_id);
+
+    // Random-access reader for indexed MCAP messages. Supports uncompressed (single seek per frame)
+    // and zstd-compressed chunks (bounded 2-chunk LRU cache). Thread-safe.
+    class McapRandomReader {
+    public:
+        McapRandomReader(std::filesystem::path path, McapSummary summary);
+        ~McapRandomReader();
+        McapRandomReader(const McapRandomReader&) = delete;
+        McapRandomReader& operator=(const McapRandomReader&) = delete;
+
+        [[nodiscard]] const McapSummary& summary() const noexcept { return summary_; }
+        [[nodiscard]] bool readMessagePayload(const McapMessageLocation& loc,
+                                              std::vector<uint8_t>& payload_out,
+                                              uint64_t* log_time_ns_out = nullptr) const;
+        [[nodiscard]] bool readCompressedImage(const McapChannelIndex& index,
+                                               size_t frame_index,
+                                               Ros1CompressedImage& out) const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+        McapSummary summary_;
+    };
+
     // Streams chunks in non-decreasing log_time order, merging overlapping chunks and sorting
     // intra-chunk records before invoking callback for wanted channels (all channels if empty).
     // Supports uncompressed and zstd chunks with strict bounds validation.
@@ -117,4 +171,4 @@ namespace lfs::slam {
     [[nodiscard]] bool decodeRos1CompressedImage(std::span<const uint8_t> payload, bool is_foxglove_schema,
                                                  Ros1CompressedImage& out);
 
-} // namespace lfs::slam
+} // namespace lfs::io

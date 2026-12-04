@@ -2089,7 +2089,13 @@
     "mode.image_preview": "画像プレビュー",
     "action.image_preview_delete": "点またはボックスを削除",
     "action.image_preview_generate": "マスクを生成",
-    "action.image_preview_remove_point": "カーソル位置の制御点を削除"
+    "action.image_preview_remove_point": "カーソル位置の制御点を削除",
+    "mode.capture": "Capture",
+    "action.capture_toggle_timeline": "Toggle Capture Timeline",
+    "action.capture_toggle_mask_overlay": "Toggle Mask Overlay",
+    "action.capture_mask_brush": "Mask Brush",
+    "action.capture_mask_erase": "Mask Erase",
+    "action.capture_exclude_span": "Exclude Span"
   },
   "debug_info": {
     "free_memory": "空き: %.2f GB",

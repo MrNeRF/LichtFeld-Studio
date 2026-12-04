@@ -2089,7 +2089,13 @@
     "mode.image_preview": "图像预览",
     "action.image_preview_delete": "删除点或边界框",
     "action.image_preview_generate": "生成蒙版",
-    "action.image_preview_remove_point": "删除光标处的控制点"
+    "action.image_preview_remove_point": "删除光标处的控制点",
+    "mode.capture": "Capture",
+    "action.capture_toggle_timeline": "Toggle Capture Timeline",
+    "action.capture_toggle_mask_overlay": "Toggle Mask Overlay",
+    "action.capture_mask_brush": "Mask Brush",
+    "action.capture_mask_erase": "Mask Erase",
+    "action.capture_exclude_span": "Exclude Span"
   },
   "debug_info": {
     "free_memory": "可用：%.2f GB",

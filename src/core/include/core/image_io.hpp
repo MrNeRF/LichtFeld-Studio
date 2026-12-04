@@ -61,6 +61,10 @@ namespace lfs::core {
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_dct_preview(std::filesystem::path p, int max_width);
 
+    // Same libjpeg DCT-scaled RGB preview directly from an in-memory JPEG/image buffer.
+    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview_from_memory(const uint8_t* data, size_t size, int max_width);
+
     LFS_CORE_API std::tuple<uint16_t*, int, int, int>
     load_image_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
 

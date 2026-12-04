@@ -7,8 +7,8 @@
 #include "lidar/visual_lidar_refinement.hpp"
 #include "lidar/voxel_surfel_map.hpp"
 #include "lidar_inertial_slam.hpp"
-#include "mcap_reader.hpp"
 #include "tersus_mvp_s1.hpp"
+#include <io/mcap_reader.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace {
+    using namespace lfs::io;
     using namespace lfs::slam;
     using namespace lfs::slam::lidar;
 

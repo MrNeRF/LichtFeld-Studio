@@ -16,6 +16,7 @@
 #include <stdexcept>
 
 namespace lfs::slam {
+    using namespace lfs::io;
     namespace {
         struct ResolvedPaths {
             std::filesystem::path root_dir;

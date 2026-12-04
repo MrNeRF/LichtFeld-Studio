@@ -270,6 +270,10 @@ add_library(lfs_io STATIC
         sidecar_discovery.cpp
 
         # Format implementations (load + save)
+        capture_range.cpp
+        formats/mcap_reader.cpp
+        formats/pcd.cpp
+        formats/tersus_capture_io.cpp
         formats/ply.hpp
         formats/ply.cpp
         formats/colmap.hpp

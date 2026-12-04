@@ -2089,7 +2089,13 @@
     "mode.image_preview": "Afbeeldingsvoorbeeld",
     "action.image_preview_delete": "Punt of kader verwijderen",
     "action.image_preview_generate": "Masker genereren",
-    "action.image_preview_remove_point": "Besturingspunt onder cursor verwijderen"
+    "action.image_preview_remove_point": "Besturingspunt onder cursor verwijderen",
+    "mode.capture": "Capture",
+    "action.capture_toggle_timeline": "Toggle Capture Timeline",
+    "action.capture_toggle_mask_overlay": "Toggle Mask Overlay",
+    "action.capture_mask_brush": "Mask Brush",
+    "action.capture_mask_erase": "Mask Erase",
+    "action.capture_exclude_span": "Exclude Span"
   },
   "debug_info": {
     "free_memory": "Vrij: %.2f GB",

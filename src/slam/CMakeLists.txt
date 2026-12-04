@@ -18,7 +18,6 @@ add_library(lfs_slam STATIC
     rig_self_calibration.cpp
     insv_metadata.cpp
     osmo_metadata.cpp
-    mcap_reader.cpp
     tersus_mvp_s1.cpp
     lidar/voxel_surfel_map.cpp
     lidar/ieskf.cpp
@@ -85,8 +84,9 @@ else()
 endif()
 
 target_link_libraries(lfs_slam
-    PUBLIC lfs_core glm::glm Eigen3::Eigen
+    PUBLIC lfs_core lfs_io glm::glm Eigen3::Eigen
     PRIVATE
+        lfs_video
         lfs_preprocessing
         lfs_training_kernels
         lfs_slam_depth_kernels
