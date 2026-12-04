@@ -473,6 +473,7 @@ namespace lfs::vis::op {
         bool include_scene_context = true;
         bool preserve_node_ids = false;
         bool scoped_topology = false;
+        bool preserve_stream_frame_visibility = false;
         // A missing allowlist preserves the legacy FULL capture behavior. An
         // engaged allowlist captures payloads only for these node UUIDs.
         std::optional<std::vector<lfs::core::Uuid>> payload_uuids = std::nullopt;
@@ -565,6 +566,7 @@ namespace lfs::vis::op {
         bool preserve_node_ids = false;
         bool complete_root_order = false;
         bool scoped_topology = false;
+        bool preserve_stream_frame_visibility = false;
         std::optional<std::vector<lfs::core::Uuid>> selected_node_uuids;
         std::optional<std::vector<std::string>> selected_node_names;
         std::optional<SceneGraphContextSnapshot> context;

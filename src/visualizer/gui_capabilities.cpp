@@ -1506,15 +1506,31 @@ namespace lfs::vis::cap {
         if (!dataset_transform_names.empty())
             transfer_container_transforms(dataset_transform_names);
 
+        const bool bakes_sequence_frame = std::ranges::any_of(bake_names, [&](const std::string& name) {
+            for (const auto* parent = scene.getNodeById(scene.getNode(name)->parent_id);
+                 parent; parent = scene.getNodeById(parent->parent_id)) {
+                if (parent->type == core::NodeType::PLY_SEQUENCE)
+                    return true;
+            }
+            return false;
+        });
         const op::SceneGraphCaptureOptions history_options{
             .mode = op::SceneGraphCaptureMode::FULL,
             .include_selected_nodes = true,
             .include_scene_context = false,
-            .scoped_topology = !sequence_names.empty() || !dataset_transform_names.empty(),
+            .scoped_topology = !sequence_names.empty() || !dataset_transform_names.empty() || bakes_sequence_frame,
+            .preserve_stream_frame_visibility = bakes_sequence_frame,
         };
         op::SceneGraphStateSnapshot before;
         if (!bake_names.empty())
             before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+
+        const auto record_bake_history = [&] {
+            scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                scene_manager, std::string(undo_label), std::move(before), std::move(after)));
+        };
 
         size_t baked_count = bake_names.empty() ? dataset_transform_names.size() : 0;
         for (const auto& name : bake_names) {
@@ -1531,8 +1547,13 @@ namespace lfs::vis::cap {
             }
             if (node->model) {
                 if (auto result = bakeSplatTransformPreservingStorage(*node->model, local_transform); !result) {
-                    // Earlier nodes, or part of this one, may already hold baked values.
-                    scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+                    if (transaction) {
+                        // Undo baked payloads before undoing the container transforms.
+                        record_bake_history();
+                        transaction->rollback();
+                    } else {
+                        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+                    }
                     return std::unexpected(std::string(result.error().user_message()));
                 }
             } else if (node->point_cloud) {
@@ -1549,12 +1570,8 @@ namespace lfs::vis::cap {
             scene_manager.setNodeTransform(name, glm::mat4(1.0f));
         }
 
-        if (!bake_names.empty()) {
-            scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-            auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
-            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-                scene_manager, std::string(undo_label), std::move(before), std::move(after)));
-        }
+        if (!bake_names.empty())
+            record_bake_history();
 
         if (!sequence_names.empty()) {
             // Undo only the transforms. Frame residency and visibility belong to the player.
