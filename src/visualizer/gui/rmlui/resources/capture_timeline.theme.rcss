@@ -1,0 +1,19 @@
+/* Capture Timeline: palette-dependent roles using LichtFeld theme tokens. */
+.cs-well { background-color: @{background}; border-radius: @{radius.surface}dp; border-width: 1dp; border-color: @{alpha(border,0.35)}; }
+.cs-well-label, .cs-well-foot { color: @{text}; background-color: @{alpha(background,0.80)}; border-radius: @{radius.control}dp; }
+.cs-well-empty { color: @{text_dim}; }
+.cs-legend { color: @{text_dim}; }
+.cs-time, .cs-tv, .cs-state { color: @{text}; }
+.cs-kept { color: @{primary}; }
+.cs-tk, .cs-tdim, .cs-lab, .cs-axis, .cs-status { color: @{text_dim}; }
+.cs-tsep { background-color: @{alpha(border,0.7)}; }
+.cs-state-dot { border-radius: @{radius.round}dp; background-color: @{text_dim}; }
+.cs-state-dot.is-live { background-color: @{primary}; }
+.cs-suggest-chip { color: @{warning}; border-color: @{warning}; border-radius: @{radius.round}dp; background-color: @{alpha(warning,0.20)}; }
+.cs-suggest-chip:hover { background-color: @{alpha(warning,0.34)}; }
+.cs-tick { background-color: @{alpha(text_dim,0.7)}; }
+.cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{alpha(warning,0.8)}; border-radius: @{radius.control}dp; }
+.cs-inset-label { color: @{warning}; }
+.cs-tex { border-radius: @{radius.control}dp; }
+.cs-playhead { background-color: @{primary}; }
+.cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }

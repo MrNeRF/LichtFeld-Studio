@@ -198,6 +198,7 @@ nanobind_add_module(
     lfs/py_slam.cpp
     lfs/py_slam_playback.cpp
     lfs/py_slam_scene.cpp
+    lfs/py_capture.cpp
     lfs/py_scripts.cpp
     lfs/py_cameras.cpp
     lfs/py_diagnostics.cpp

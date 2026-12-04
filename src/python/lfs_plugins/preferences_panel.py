@@ -255,6 +255,9 @@ class PreferencesPanel(Panel):
         model.bind("scale_idx", self._scale_index, self._set_scale_index)
         model.bind("native_floating_windows", lf.ui.get_native_floating_windows,
                    lambda value: lf.ui.set_native_floating_windows(bool(value)))
+        from .capture_studio import preferences as capture_prefs
+        model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
+                   lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
             "scene_upscaler_idx",
             self._scene_upscaler_index,
@@ -1959,6 +1962,8 @@ class PreferencesPanel(Panel):
         elif section == "interface":
             lf.ui.clear_startup_sidebar()
             lf.ui.set_native_floating_windows(False)
+            from .capture_studio import preferences as capture_prefs
+            capture_prefs.set_use_legacy_windows(False)
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
@@ -1987,6 +1992,7 @@ class PreferencesPanel(Panel):
             self._handle.dirty("viewport_toolbar_position_idx")
             self._handle.dirty("scale_idx")
             self._handle.dirty("native_floating_windows")
+            self._handle.dirty("use_legacy_capture_windows")
             self._handle.dirty("scene_upscaler_idx")
             self._handle.dirty("scene_upscaler_preset_idx")
             self._handle.dirty("scene_upscaler_has_preset")

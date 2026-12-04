@@ -24,6 +24,7 @@
 #include "py_animation.hpp"
 #include "py_apriltag.hpp"
 #include "py_cameras.hpp"
+#include "py_capture.hpp"
 #include "py_command.hpp"
 #include "py_diagnostics.hpp"
 #include "py_error.hpp"
@@ -3734,6 +3735,9 @@ NB_MODULE(lichtfeld, m) {
 
     auto slam_module = m.def_submodule("slam", "Native calibrated camera tracking");
     lfs::python::register_slam(slam_module);
+
+    auto capture_module = m.def_submodule("capture", "Unified capture source, range, and SAM 2 range masking");
+    lfs::python::register_capture(capture_module);
 
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");

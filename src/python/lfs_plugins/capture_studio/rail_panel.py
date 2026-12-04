@@ -1,0 +1,626 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Capture Studio right-rail panel (lfs.capture_rail)."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+import lichtfeld as lf
+
+from ..panels import panel_class
+from ..types import Panel
+from . import studio as studio_mod
+
+MODEL = "capture_rail"
+_SAFE = "/:._-~"
+_BA_RE = re.compile(r"(?P<a>[\d.]+)\s*->\s*(?P<b>[\d.]+)\s*px\s*med.*?(?P<n>\d+)\s*tracks", re.S)
+
+
+def _preview_src(path: str, thumb: int = 128) -> str:
+    if not path:
+        return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    rev = quote(f"{st.st_size}-{st.st_mtime_ns}", safe="-._~")
+    return f"preview://kind=image&thumb={thumb}&rev={rev}&path={quote(path, safe=_SAFE)}"
+
+
+def _fmt_ba(text: str) -> str:
+    m = _BA_RE.search(text or "")
+    if not m:
+        return text or ""
+    head = text.split(":")[0].strip() if ":" in text else "Visual-LiDAR BA"
+    return f"{head} · {m.group('a')} → {m.group('b')} px median · {int(m.group('n')):,} tracks"
+
+
+@panel_class("capture_rail")
+class CaptureRailPanel(Panel):
+    """Five-stage Capture Studio rail hosted as a right-panel tab."""
+
+    def __init__(self):
+        self._handle = None
+        self._doc = None
+        self._shelf_sig = None
+        self._thumb_path = ""
+
+    def on_bind_model(self, ctx):
+        model = ctx.create_data_model(MODEL)
+        if model is None:
+            return
+        st = studio_mod.get
+        b = model.bind_func
+
+        b("flow_text", self._flow_text)
+        b("has_capture", lambda: bool(st().capture_path))
+        b("has_recent", lambda: bool(st().recent_shelf()))
+        b("ready", lambda: st().status[1] == "done")
+        for n in range(1, 6):
+            idx = str(n)
+            b("open" + idx, lambda n=n: st().stage == n and st().status[n] != "locked")
+            b("done" + idx, lambda n=n: st().status[n] == "done")
+            b("locked" + idx, lambda n=n: st().status[n] == "locked")
+            b("ready" + idx, lambda n=n: st().status[n] == "ready")
+        b("busy1", lambda: st().status[1] == "busy")
+        b("error1", lambda: st().status[1] == "error")
+        b("running4", lambda: st().slam_phase in ("starting", "running", "finishing"))
+        b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("sum1", self._sum1)
+        b("sum2", self._sum2)
+        b("sum3", lambda: st().mask_summary() if st().capture_path else "")
+        b("sum4", self._sum4)
+        b("sum5", self._sum5)
+
+        # Stage 1: Source
+        b("dev_name", self._dev_name)
+        b("dev_product", self._dev_product)
+        b("dev_serial", self._dev_serial)
+        b("has_lidar", lambda: bool((st().report or {}).get("lidar_scans", 0)))
+        b("has_imu", lambda: bool((st().report or {}).get("imu_samples", 0)))
+        b("has_calib", lambda: bool((st().report or {}).get("tracking_calibration_ready")))
+        b("has_odo", lambda: st().odometry is not None)
+        b("pill_lidar", lambda: f"10 Hz · {(st().report or {}).get('lidar_scans', 0):,} scans" if st().report else "…")
+        b("pill_imu", lambda: f"200 Hz · {(st().report or {}).get('imu_samples', 0):,}" if st().report else "…")
+        b("pill_cam", self._pill_cam)
+        b("pill_calib", self._pill_calib)
+        b("pill_mount", self._pill_mount)
+        b("pill_rtk", self._pill_rtk)
+        b("fact_dur", lambda: studio_mod.fmt_clock(st().duration) if st().frame_count else "…")
+        b("fact_path", lambda: f"{st().odometry['path_length_m']:.0f} m" if st().odometry else "—")
+        b("fact_size", self._fact_size)
+        b("facts", self._facts)
+        b("source_note", self._source_note)
+
+        # Stage 2: Range
+        b("in_text", lambda: studio_mod.fmt_clock(st().range_in))
+        b("out_text", lambda: studio_mod.fmt_clock(st().range_out))
+        b("kept_text", self._kept_text)
+        b("suggestion_accepted", lambda: st().suggestion_accepted)
+        b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
+        b("suggestion_text", self._suggestion_text)
+        b("suggestion_hint", self._suggestion_hint)
+        b("dens_all", lambda: st().density == "all")
+        b("dens_every2", lambda: st().density == "every2")
+        b("dens_distance", lambda: st().density == "distance")
+        b("range_truth", self._range_truth)
+        b("export_frames_busy", lambda: st().export_frames_future is not None)
+        b("export_frames_status", lambda: st().export_frames_status)
+
+        # Stage 3: Unified Mask
+        b("circle_on", lambda: bool(st().mask_presets.get("circle", False)))
+        b("rim_on", lambda: bool(st().mask_presets.get("rim", False)))
+        b("sam_on", lambda: bool(st().mask_presets.get("operator", False)))
+        b("tool_sam", lambda: st().mask_tool == "sam")
+        b("tool_box", lambda: st().mask_tool == "box")
+        b("tool_paint", lambda: st().mask_tool == "paint")
+        b("tool_erase", lambda: st().mask_tool == "erase")
+        b("tool_brushing", lambda: st().mask_tool in ("paint", "erase"))
+        b("scope_static", lambda: st().paint_scope == "static")
+        b("scope_frame", lambda: st().paint_scope == "frame")
+        model.bind("brush_px", lambda: st().brush_px, lambda v: st().set_brush_px(float(v)))
+        b("brush_text", lambda: f"{st().brush_px:.0f} px")
+        model.bind("mask_alpha", lambda: st().mask_alpha, lambda v: st().set_mask_alpha(float(v)))
+        b("alpha_text", lambda: f"{int(round(100.0 * st().mask_alpha))} %")
+        b("overlay_label", lambda: "Hide  M" if st().mask_show else "Show  M")
+        b("has_sam_seed", lambda: bool(st().sam_points or st().sam_boxes or st().tracked_mask_count()))
+        b("track_running", lambda: st()._active_range_job_lens is not None)
+        b("can_track_range", lambda: bool(st().sam_points or st().sam_boxes) and st().slam_phase == "ready")
+        b("track_mask_progress", lambda: str(float(st().mask_range_status.get("progress", 0.0))))
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job_lens is not None)
+        b("sam_ready", lambda: st().sam.phase == "ready" or st().tracked_mask_count() > 0)
+        b("sam_text", self._sam_text)
+        b("has_second_lens", lambda: st().lens_count > 1)
+        b("cov0", lambda: self._cov(0))
+        b("cov1", lambda: self._cov(1))
+
+        # Stage 4: SLAM
+        b("engine_text", self._engine_text)
+        b("slam_started", lambda: st().slam_phase != "ready")
+        b("slam_running", lambda: st().slam_phase in ("starting", "running", "finishing"))
+        for i in range(4):
+            b(f"step{i}_on", lambda i=i: st().slam_phase not in ("done", "ready") and (
+                st().slam_step_index() == i
+                or (i == 1 and st().slam_step_index() == 0 and int(st().snap.get("loop_closures", 0) or 0) > 0)
+            ))
+            b(f"step{i}_done", lambda i=i: st().slam_step_index() > i)
+            b(f"step{i}_v", lambda i=i: self._step_value(i))
+        b("track_progress", self._track_progress)
+        b("slam_msg", self._slam_msg)
+        b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
+        b("mask_audit_text", self._mask_audit_text)
+        b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
+        b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
+        b("visuals_btn", lambda: "Hide overlays" if st().show_visuals else "3D Overlays")
+        b("show_visuals", lambda: st().show_visuals)
+        b("vis_traj", lambda: bool(st().visual_opts.get("show_trajectory_ribbon", True)))
+        b("vis_frustum", lambda: bool(st().visual_opts.get("show_camera_frustum", True)))
+        b("vis_loops", lambda: bool(st().visual_opts.get("show_loop_rings", True)))
+        b("vis_beam", lambda: bool(st().visual_opts.get("show_scan_beam", True)))
+        b("vis_cutaway", lambda: st().cutaway_mode == "auto")
+
+        # Stage 5: Train handoff (no duplicate training controls!)
+        b("result_line", self._result_line)
+        b("result_line2", self._result_line2)
+        b("result_masks", self._result_masks)
+        b("result_range", self._result_range)
+        b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("handoff_progress", self._handoff_progress)
+        b("handoff_text", self._handoff_text)
+        b("can_train", lambda: st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
+        b("train_label", self._train_label)
+        b("handed_off", lambda: st().handoff_phase == "handed_off")
+        b("export_note", self._export_note)
+
+        b("has_error", lambda: bool(st().error))
+        b("error_text", lambda: st().error)
+
+        events = {
+            "stage1": lambda: st().open_stage(1),
+            "stage2": lambda: st().open_stage(2),
+            "stage3": lambda: st().open_stage(3),
+            "stage4": lambda: st().open_stage(4),
+            "stage5": lambda: st().open_stage(5),
+            "pick_folder": lambda: st().pick_folder(),
+            "pick_file": lambda: st().pick_file(),
+            "continue1": lambda: st().open_stage(2),
+            "continue2": lambda: st().open_stage(3),
+            "continue3": lambda: st().open_stage(4),
+            "set_in_here": lambda: st().set_in(st().playhead),
+            "set_out_here": lambda: st().set_out(st().playhead),
+            "exclude_here": lambda: st().exclude_around_playhead(),
+            "reset_range": lambda: st().reset_range(),
+            "accept_suggestion": lambda: st().accept_suggestion(),
+            "restore_span": lambda: st().restore_excluded(),
+            "dens_all": lambda: st().set_density("all"),
+            "dens_every2": lambda: st().set_density("every2"),
+            "dens_distance": lambda: st().set_density("distance"),
+            "export_frames": lambda: st().export_frames(),
+            "preset_circle": lambda: st().toggle_preset("circle"),
+            "preset_rim": lambda: st().toggle_preset("rim"),
+            "preset_operator": lambda: st().toggle_preset("operator"),
+            "tool_sam": lambda: st().set_mask_tool("sam"),
+            "tool_box": lambda: st().set_mask_tool("box"),
+            "tool_paint": lambda: st().set_mask_tool("paint"),
+            "tool_erase": lambda: st().set_mask_tool("erase"),
+            "scope_static": lambda: st().set_paint_scope("static"),
+            "scope_frame": lambda: st().set_paint_scope("frame"),
+            "clear_paint": lambda: st().clear_paint(),
+            "clear_sam": lambda: st().clear_sam(),
+            "apply_mask_range": lambda: st().apply_mask_range(),
+            "cancel_mask_range": lambda: st().cancel_mask_range(),
+            "toggle_overlay": lambda: st().toggle_mask_overlay(),
+            "start_slam": lambda: st().start_slam(),
+            "pause_slam": lambda: st().pause_slam(),
+            "stop_slam": lambda: st().stop_slam(),
+            "show_timeline": lambda: st().toggle_timeline(),
+            "toggle_visuals": self._toggle_visuals_drawer,
+            "vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
+            "vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
+            "vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
+            "vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
+            "vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "train": lambda: st().train(),
+            "open_training_tab": lambda: st().open_training_tab(),
+        }
+        for name, fn in events.items():
+            model.bind_event(name, lambda *_a, fn=fn: fn())
+
+        self._handle = model.get_handle()
+        st().rail_handle = self._handle
+
+    def on_mount(self, doc):
+        self._doc = doc
+        self._shelf_sig = None
+        self._thumb_path = ""
+        s = studio_mod.get()
+        s.ensure_hooks()
+        s.rail_handle = self._handle
+        s.rail_doc = doc
+        doc.add_event_listener("keydown", lambda ev: studio_mod.get().on_rml_key(ev))
+
+    def on_unmount(self, doc):
+        s = studio_mod.get()
+        if s.rail_handle is self._handle:
+            s.rail_handle = None
+        if s.rail_doc is doc:
+            s.rail_doc = None
+        doc.remove_data_model(MODEL)
+        self._handle = None
+        self._doc = None
+
+    def on_update(self, doc):
+        s = studio_mod.get()
+        if not s.capture_path:
+            rows = s.recent_shelf()
+            sig = tuple(r["path"] for r in rows)
+            if sig != self._shelf_sig:
+                self._build_shelf(doc, rows)
+                self._shelf_sig = sig
+        thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
+        if thumb != self._thumb_path:
+            el = doc.get_element_by_id("cs-device-thumb")
+            if el is not None:
+                self._thumb_path = thumb
+                src = _preview_src(thumb, 128)
+                if src:
+                    el.set_property("decorator", f"image({src} cover center)")
+                else:
+                    el.remove_property("decorator")
+        if s.dirty and self._handle is not None:
+            self._handle.dirty_all()
+        return True
+
+    def _build_shelf(self, doc, rows):
+        el = doc.get_element_by_id("cs-shelf")
+        if el is None:
+            return
+        html = []
+        for i, r in enumerate(rows):
+            src = _preview_src(r["thumb"], 128)
+            thumb_style = f' style="decorator: image({src} cover center);"' if src else ""
+            html.append(
+                f'<div class="cs-shelf-row" id="cs-shelf-{i}">'
+                f'<div class="cs-shelf-thumb"{thumb_style}></div>'
+                f'<div class="cs-shelf-text"><span class="cs-shelf-name">{r["name"]}</span>'
+                f'<span class="cs-shelf-meta">{r["meta"]}</span></div></div>'
+            )
+        el.set_inner_rml("".join(html))
+        for i, r in enumerate(rows):
+            row = doc.get_element_by_id(f"cs-shelf-{i}")
+            if row is not None:
+                row.add_event_listener("click", lambda _e, p=r["path"]: studio_mod.get().open(p))
+
+    @staticmethod
+    def _toggle_visuals_drawer():
+        s = studio_mod.get()
+        s.show_visuals = not s.show_visuals
+        s.touch(timeline=False)
+
+    # ------------------------------------------------------------------ Text helpers
+    @staticmethod
+    def _flow_text() -> str:
+        s = studio_mod.get()
+        if not s.capture_path:
+            return "No capture"
+        return f"{s.stage}/5 · {studio_mod.STAGES[s.stage - 1]}"
+
+    @staticmethod
+    def _dev_name() -> str:
+        s = studio_mod.get()
+        if not s.capture_path:
+            return ""
+        return Path(s.capture_path).name or s.capture_path
+
+    @staticmethod
+    def _dev_product() -> str:
+        s = studio_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            model = str((s.metadata or {}).get("device_model") or "MVP-S1")
+            return f"Tersus {model} · LiDAR · fisheye · IMU"
+        if s.source_kind == "video":
+            return "Dual-fisheye video" if s.lens_count > 1 else "Video recording"
+        if s.source_kind == "image_folder":
+            return f"Image folder · {s.frame_count:,} frames"
+        return "Reading capture…"
+
+    @staticmethod
+    def _dev_serial() -> str:
+        s = studio_mod.get()
+        m = s.metadata or {}
+        sn = str(m.get("serial_number") or "")
+        fw = str(m.get("firmware") or "")
+        if sn and fw:
+            return f"SN {sn} · firmware {fw}"
+        if sn:
+            return f"SN {sn}"
+        return s.capture_path
+
+    @staticmethod
+    def _pill_cam() -> str:
+        s = studio_mod.get()
+        if not s.lenses:
+            return "…"
+        l0 = s.lenses[0]
+        kind = "fisheye" if l0.get("is_fisheye") else "pinhole"
+        return f"{s.lens_count}× {l0['width']}×{l0['height']} {kind}"
+
+    @staticmethod
+    def _pill_calib() -> str:
+        s = studio_mod.get()
+        cal = str((s.metadata or {}).get("calibration_time") or "")
+        if cal:
+            return f"Factory · {cal[:10]}"
+        return "Ready" if (s.report or {}).get("tracking_calibration_ready") else "Auto"
+
+    @staticmethod
+    def _pill_mount() -> str:
+        s = studio_mod.get()
+        return "Calibrated" if (s.metadata or {}).get("imu_calibrated") else "Nominal"
+
+    @staticmethod
+    def _pill_rtk() -> str:
+        s = studio_mod.get()
+        rtk = str((s.metadata or {}).get("rtk_fixed_ratio") or "")
+        if not rtk or rtk.startswith("0.00"):
+            return "No fix"
+        return rtk
+
+    @staticmethod
+    def _fact_size() -> str:
+        s = studio_mod.get()
+        n = int((s.metadata or {}).get("folder_bytes") or 0)
+        if n <= 0 and s.capture_path and os.path.isfile(s.capture_path):
+            try:
+                n = os.path.getsize(s.capture_path)
+            except OSError:
+                n = 0
+        return studio_mod.fmt_bytes(n) if n > 0 else "—"
+
+    @staticmethod
+    def _facts() -> str:
+        s = studio_mod.get()
+        parts = []
+        dt = studio_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
+        if dt:
+            parts.append(dt)
+        if s.frame_count > 0:
+            unit = "pairs" if s.lens_count > 1 else "frames"
+            parts.append(f"{s.frame_count:,} {unit}")
+        return " · ".join(parts)
+
+    @staticmethod
+    def _source_note() -> str:
+        s = studio_mod.get()
+        if s.loading:
+            return "Indexing frames and device preview…"
+        if s.preview_cloud:
+            return f"Preview.pcd loaded ({s.preview_point_count / 1e6:.1f} M points) · scrub timeline to inspect"
+        return "Ready — scrub timeline or continue to Range."
+
+    @staticmethod
+    def _sum1() -> str:
+        s = studio_mod.get()
+        if not s.capture_path:
+            return ""
+        name = Path(s.capture_path).name
+        if s.odometry:
+            return f"{name} · {s.odometry['path_length_m']:.0f} m"
+        return name
+
+    @staticmethod
+    def _sum2() -> str:
+        s = studio_mod.get()
+        if s.frame_count <= 0:
+            return ""
+        kept = s.kept_count()
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        ex = f" · {len(s.excluded)} excluded" if s.excluded else ""
+        return f"{kept} / {s.frame_count} {unit}{ex}"
+
+    @staticmethod
+    def _kept_text() -> str:
+        s = studio_mod.get()
+        if s.frame_count <= 0:
+            return "—"
+        return f"{s.kept_count()} / {s.frame_count}"
+
+    @staticmethod
+    def _suggestion_text() -> str:
+        s = studio_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"Excluded {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+
+    @staticmethod
+    def _suggestion_hint() -> str:
+        s = studio_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"At rest {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+
+    @staticmethod
+    def _range_truth() -> str:
+        s = studio_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            return "LiDAR tracks the full walk · range applies to camera tracking, colorization, and 3DGS export"
+        return "Range and density apply to masking, SLAM tracking, and frame export"
+
+    @staticmethod
+    def _cov(lens: int) -> str:
+        s = studio_mod.get()
+        if lens >= len(s.coverage):
+            return ""
+        c = s.coverage[lens]
+        parts = [f"Lens {lens + 1}: {100.0 * c['masked']:.1f}% masked"]
+        if c["rim"] > 0.001:
+            parts.append(f"rim {100.0 * c['rim']:.1f}%")
+        if c["paint"] > 0.001:
+            parts.append(f"paint {100.0 * c['paint']:.1f}%")
+        if c["sam"] > 0.001:
+            parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
+        return " · ".join(parts)
+
+    @staticmethod
+    def _sam_text() -> str:
+        s = studio_mod.get()
+        if s._active_range_job_lens is not None:
+            st = s.mask_range_status
+            comp = int(st.get("completed", 0))
+            tot = int(st.get("total", 0))
+            stage = str(st.get("stage", "tracking"))
+            return f"SAM 2 tracking ({stage}): {comp}/{tot} frames…"
+        tracked = s.tracked_mask_count()
+        if tracked > 0:
+            wall = float(s.mask_range_status.get("wall_seconds", 0.0))
+            return f"SAM 2 tracked {tracked} frames ({wall:.1f} s) — feeds SLAM & 3DGS"
+        if s.sam.phase == "running" or s.sam.phase == "queued":
+            return "SAM 2 proposing mask…"
+        if s.sam.phase == "error":
+            return f"SAM 2: {s.sam.error}"
+        if s.sam.phase == "ready":
+            sc = f" (score {s.sam.scores[0]:.2f})" if s.sam.scores else ""
+            return f"SAM 2 seed ready{sc} — click Apply to range to track across capture"
+        return "Click or draw a box on an object, or brush with B / E."
+
+    @staticmethod
+    def _engine_text() -> str:
+        s = studio_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            return "Tersus LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
+        return "Visual SLAM · unified mask filtering · bundle adjustment"
+
+    @staticmethod
+    def _step_value(i: int) -> str:
+        s = studio_mod.get()
+        snap = s.snap
+        if not snap:
+            return ""
+        if i == 0:
+            return f"{int(snap.get('keyframes', 0) or 0)} KF"
+        if i == 1:
+            loops = int(snap.get("loop_closures", 0) or 0)
+            return f"{loops} loop{'s' if loops != 1 else ''}" if loops else "—"
+        if i == 2:
+            rp = float(snap.get("reprojection_median_px", 0.0) or 0.0)
+            return f"{rp:.2f} px" if rp > 0.0 else "…"
+        if i == 3:
+            pts = int(snap.get("map_points", 0) or 0)
+            return f"{pts / 1e6:.2f} M pts" if pts >= 1e6 else (f"{pts / 1e3:.0f}k pts" if pts > 0 else "…")
+        return ""
+
+    @staticmethod
+    def _track_progress() -> str:
+        s = studio_mod.get()
+        snap = s.snap
+        if not snap:
+            return "0"
+        if str(snap.get("phase", "")).lower() == "initializing":
+            return str(float(snap.get("startup_progress", 0.0) or 0.0))
+        dur = max(0.001, float(snap.get("duration", s.duration) or s.duration or 1.0))
+        ts = float(snap.get("timestamp", 0.0) or 0.0)
+        return str(min(1.0, max(0.0, ts / dur)))
+
+    @staticmethod
+    def _slam_msg() -> str:
+        s = studio_mod.get()
+        if s.slam_phase == "done":
+            return _fmt_ba(str(s.snap.get("final_ba_status") or "Finished"))
+        return str(s.snap.get("message") or "Starting SLAM…")
+
+    @staticmethod
+    def _mask_audit_text() -> str:
+        s = studio_mod.get()
+        rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
+        inside = int(s.snap.get("masked_keypoints_in_mask", 0) or 0)
+        return f"Masks: {rej:,} rejected · {inside} inside"
+
+    @staticmethod
+    def _sum4() -> str:
+        s = studio_mod.get()
+        if s.slam_phase == "done":
+            label, val = s.fit_chip()
+            return f"{label} {val}"
+        if s.slam_phase in ("starting", "running", "finishing"):
+            return str(s.snap.get("state") or "Running")
+        return ""
+
+    @staticmethod
+    def _sum5() -> str:
+        s = studio_mod.get()
+        if s.handoff_phase == "handed_off":
+            return "Training tab active"
+        if s.handoff_phase in ("exporting", "loading", "settling"):
+            return "Preparing…"
+        return ""
+
+    @staticmethod
+    def _result_line() -> str:
+        s = studio_mod.get()
+        snap = s.snap
+        pts = int(snap.get("map_points", 0) or 0)
+        cloud = f"{pts / 1e6:.2f} M points" if pts >= 1e6 else f"{pts:,} points"
+        kf = int(snap.get("keyframes", 0) or 0)
+        loops = int(snap.get("loop_closures", 0) or 0)
+        return f"{kf} keyframes · {loops} loops · {cloud}"
+
+    @staticmethod
+    def _result_line2() -> str:
+        s = studio_mod.get()
+        label, val = s.fit_chip()
+        rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
+        if rej > 0:
+            return f"{label} {val} · {rej:,} masked keypoints rejected"
+        return f"{label} {val}"
+
+    @staticmethod
+    def _result_masks() -> str:
+        s = studio_mod.get()
+        return f"Unified masks: {s.mask_summary()}"
+
+    @staticmethod
+    def _result_range() -> str:
+        s = studio_mod.get()
+        kept = s.kept_count() if s.frame_count else 0
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        return f"Training range: {kept} / {s.frame_count} {unit}"
+
+    @staticmethod
+    def _handoff_progress() -> str:
+        s = studio_mod.get()
+        return {"exporting": "0.35", "loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
+
+    @staticmethod
+    def _handoff_text() -> str:
+        s = studio_mod.get()
+        if s.handoff_phase == "exporting":
+            return "Writing COLMAP dataset & unified masks…"
+        if s.handoff_phase == "loading":
+            return "Loading dataset & enabling Mask Mode…"
+        if s.handoff_phase == "settling":
+            return "Framing scene & opening Training tab…"
+        if s.handoff_phase == "handed_off":
+            cams = int(s.handoff_counts.get("cameras", 0))
+            masks = int(s.handoff_counts.get("masks", 0))
+            return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
+        return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
+
+    @staticmethod
+    def _train_label() -> str:
+        s = studio_mod.get()
+        if s.handoff_phase in ("exporting", "loading", "settling"):
+            return "Preparing scene…"
+        return "Train 3DGS"
+
+    @staticmethod
+    def _export_note() -> str:
+        s = studio_mod.get()
+        if s.dataset_dir:
+            return f"Dataset: {s.dataset_dir}"
+        return ""

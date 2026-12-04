@@ -1,0 +1,334 @@
+"""Unified capture source, range, and SAM 2 range masking"""
+
+from collections.abc import Sequence
+import enum
+from typing import overload
+
+import lichtfeld
+
+
+class CaptureSpan:
+    """Time interval in canonical capture seconds."""
+
+    @overload
+    def __init__(self) -> None: ...
+
+    @overload
+    def __init__(self, start: float = 0.0, end: float = -1.0) -> None: ...
+
+    @property
+    def start(self) -> float: ...
+
+    @start.setter
+    def start(self, arg: float, /) -> None: ...
+
+    @property
+    def end(self) -> float: ...
+
+    @end.setter
+    def end(self, arg: float, /) -> None: ...
+
+    def __repr__(self) -> str: ...
+
+class CaptureDensityMode(enum.Enum):
+    ALL = 0
+
+    EVERY_NTH = 1
+
+    BY_DISTANCE = 2
+
+    FPS = 3
+
+    SHARPEST_IN_WINDOW = 4
+
+class CaptureRange:
+    """
+    Canonical time range, exclusions, and density rule shared by extraction, masking, and SLAM.
+    """
+
+    def __init__(self) -> None: ...
+
+    @property
+    def in_time(self) -> float: ...
+
+    @in_time.setter
+    def in_time(self, arg: float, /) -> None: ...
+
+    @property
+    def out_time(self) -> float: ...
+
+    @out_time.setter
+    def out_time(self, arg: float, /) -> None: ...
+
+    @property
+    def excluded_spans(self) -> list[CaptureSpan]: ...
+
+    @excluded_spans.setter
+    def excluded_spans(self, arg: Sequence[CaptureSpan], /) -> None: ...
+
+    @property
+    def density(self) -> CaptureDensityMode: ...
+
+    @density.setter
+    def density(self, arg: CaptureDensityMode, /) -> None: ...
+
+    @property
+    def every_n(self) -> int: ...
+
+    @every_n.setter
+    def every_n(self, arg: int, /) -> None: ...
+
+    @property
+    def min_distance_m(self) -> float: ...
+
+    @min_distance_m.setter
+    def min_distance_m(self, arg: float, /) -> None: ...
+
+    @property
+    def min_angle_deg(self) -> float: ...
+
+    @min_angle_deg.setter
+    def min_angle_deg(self, arg: float, /) -> None: ...
+
+    @property
+    def target_fps(self) -> float: ...
+
+    @target_fps.setter
+    def target_fps(self, arg: float, /) -> None: ...
+
+    def normalize(self, duration: float = -1.0) -> None: ...
+
+    def set_in(self, time_s: float, duration: float = -1.0) -> None: ...
+
+    def set_out(self, time_s: float, duration: float = -1.0) -> None: ...
+
+    def reset(self, duration: float = -1.0) -> None: ...
+
+    def exclude_span(self, start_s: float, end_s: float, duration: float = -1.0) -> None: ...
+
+    def restore_span(self, start_s: float, end_s: float) -> None: ...
+
+    def remove_excluded_span(self, index: int) -> bool: ...
+
+    def split_or_join_at(self, time_s: float, duration: float, cut_half_width_s: float = 0.25) -> None: ...
+
+    def kept_segments(self, duration: float = -1.0) -> list[CaptureSpan]: ...
+
+    def is_time_kept(self, time_s: float, tolerance_s: float = 1e-06) -> bool: ...
+
+    def is_time_excluded(self, time_s: float, tolerance_s: float = 1e-06) -> bool: ...
+
+    def is_default(self, duration: float = -1.0) -> bool: ...
+
+    def select_frame_indices(self, frame_times: Sequence[float], positions: Sequence[Sequence[float]] = [], yaws_rad: Sequence[float] = [], sharpness: Sequence[float] = []) -> list[int]: ...
+
+class CaptureMaskSpec:
+    """
+    Unified per-lens and per-frame valid-pixel mask stack (255=valid, 0=masked) fed into SLAM & export.
+    """
+
+    def __init__(self) -> None: ...
+
+    @property
+    def enable_lens_circle(self) -> bool: ...
+
+    @enable_lens_circle.setter
+    def enable_lens_circle(self, arg: bool, /) -> None: ...
+
+    @property
+    def lens_circle_radius_fraction(self) -> float: ...
+
+    @lens_circle_radius_fraction.setter
+    def lens_circle_radius_fraction(self, arg: float, /) -> None: ...
+
+    @property
+    def enable_rim_occluder(self) -> bool: ...
+
+    @enable_rim_occluder.setter
+    def enable_rim_occluder(self, arg: bool, /) -> None: ...
+
+    def set_static_lens_mask(self, lens: int, mask: lichtfeld.Tensor) -> None:
+        """
+        Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
+        """
+
+    def clear_static_lens_mask(self, lens: int) -> None: ...
+
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor) -> None:
+        """
+        Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
+        """
+
+    def set_frame_mask_path(self, lens: int, frame_index: int, path: str) -> None: ...
+
+    def clear_frame_masks(self, lens: int) -> None: ...
+
+    def merge_job(self, job: CaptureMaskRangeJob) -> None:
+        """
+        Copy all tracked per-frame preview masks and native mask paths from a CaptureMaskRangeJob.
+        """
+
+    @property
+    def has_external_masks(self) -> bool: ...
+
+    def frame_mask_count(self, lens: int = 0) -> int: ...
+
+    def is_pixel_valid(self, lens: int, frame_index: int, u_norm: float, v_norm: float, clearance_px: int = 0) -> bool: ...
+
+class CaptureMaskRangeJob:
+    """
+    Async SAM 2 video-sequence masking job operating on a CaptureSource + CaptureRange.
+    """
+
+    def cancel(self) -> None: ...
+
+    def wait(self) -> None: ...
+
+    @property
+    def lens(self) -> int: ...
+
+    def status(self) -> dict: ...
+
+    def coverage(self) -> list: ...
+
+    def preview_mask(self, source_frame: int) -> object: ...
+
+    def mask_paths(self) -> dict: ...
+
+    def populate_mask_spec(self, spec: CaptureMaskSpec) -> None: ...
+
+class CaptureSource:
+    """
+    Unified random-access capture source over MCAP, video, dual-fisheye recordings, and image folders.
+    """
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def path(self) -> str: ...
+
+    @property
+    def duration(self) -> float: ...
+
+    @property
+    def lens_count(self) -> int: ...
+
+    @property
+    def start_time_ns(self) -> int: ...
+
+    @property
+    def has_preview_point_cloud(self) -> bool: ...
+
+    @property
+    def preview_point_cloud_path(self) -> str: ...
+
+    def metadata(self) -> object: ...
+
+    def lenses(self) -> list: ...
+
+    def frame_count(self, lens: int = 0) -> int: ...
+
+    def frame_time(self, lens: int, frame_index: int) -> float: ...
+
+    def frame_times(self, lens: int = 0) -> list[float]: ...
+
+    def nearest_frame(self, lens: int, time_s: float) -> int: ...
+
+    def capture_time(self, raw_timestamp_ns: int) -> float: ...
+
+    def read_encoded(self, lens: int, frame_index: int) -> bytes: ...
+
+    def read_preview(self, lens: int, frame_index: int, max_dim: int = 364) -> object: ...
+
+    def odometry(self) -> object: ...
+
+    def load_preview_point_cloud(self, keep_every: int = 1) -> object: ...
+
+    def compute_sharpness(self, lens: int = 0, max_dim: int = 364, stride: int = 1) -> list[float]: ...
+
+    def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95) -> dict: ...
+
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob: ...
+
+def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
+    """
+    Open a capture directory, MCAP recording, video, or image folder as a unified CaptureSource.
+    """
+
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob:
+    """
+    Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
+    """
+
+def load_binary_pcd(path: str, keep_every: int = 1) -> tuple:
+    """
+    Load a binary PCD point cloud (x y z rgb) into LichtFeld dataset-frame positions and RGB colors.
+    """
+
+def build_fisheye_circle_mask(width: int, height: int, cx: float, cy: float, radius_fraction: float = 0.455) -> lichtfeld.Tensor:
+    """
+    Build a binary CPU uint8 [height, width] circular fisheye valid-pixel mask (255=valid, 0=masked).
+    """
+
+def tensor_from_bytes(data: bytes, shape: Sequence[int]) -> lichtfeld.Tensor:
+    """Create a CPU uint8 Tensor by copying raw bytes into the given shape."""
+
+def mask_any_nonzero(mask: lichtfeld.Tensor | None) -> bool:
+    """Return True if a uint8 mask tensor contains any nonzero byte."""
+
+def point_cloud_bounds(means: lichtfeld.Tensor, lo_pct: float = 2.0, hi_pct: float = 98.0) -> object:
+    """
+    Compute robust percentile 3D bounds of a finite [N, 3] point cloud tensor.
+    """
+
+def desaturate_rgb_u8(rgb: lichtfeld.Tensor, saturation: float = 0.78) -> lichtfeld.Tensor:
+    """Return a desaturated copy of a [N, 3] uint8 RGB tensor."""
+
+def build_path_ribbon(positions: Sequence[Sequence[float]], rgb: Sequence[int], max_points: int = 40000) -> object:
+    """
+    Densify a 3D trajectory polyline into point-cloud position and RGB tensors.
+    """
+
+def estimate_rim_occluders(source: CaptureSource, max_dim: int = 364, num_samples: int = 20) -> list:
+    """
+    Estimate persistent near-black rim occluder masks for up to 2 lenses in a single MCAP pass.
+    """
+
+def overlay_to_masked_u8(overlay: lichtfeld.Tensor, out_h: int, out_w: int) -> lichtfeld.Tensor:
+    """
+    Convert a SAM preview overlay tensor to uint8 [out_h, out_w] (255=masked, 0=clear).
+    """
+
+def valid_to_masked_u8(valid_mask: lichtfeld.Tensor, out_h: int, out_w: int) -> lichtfeld.Tensor:
+    """
+    Invert a valid-pixel mask (255=valid, 0=masked) into a masked-pixel tensor (255=masked).
+    """
+
+def stamp_brush_segment(mask: lichtfeld.Tensor, x0: float, y0: float, x1: float, y1: float, radius_px: float, value: bool, clip_valid: lichtfeld.Tensor | None = None) -> None:
+    """
+    Paint (value=True -> 255) or erase (value=False -> 0) a continuous brush stroke onto a CPU uint8 mask.
+    """
+
+def combine_masks_to_valid_u8(h: int, w: int, static_masked: lichtfeld.Tensor | None = None, frame_add: lichtfeld.Tensor | None = None, frame_erase: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None) -> lichtfeld.Tensor:
+    """
+    Combine masked layers (255=masked) into a valid-pixel tensor (255=valid, 0=masked).
+    """
+
+def combine_paint_masked_u8(h: int, w: int, static_masked: lichtfeld.Tensor | None = None, frame_add: lichtfeld.Tensor | None = None, frame_erase: lichtfeld.Tensor | None = None) -> object:
+    """
+    Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).
+    """
+
+def mask_coverage(h: int, w: int, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None) -> dict:
+    """Compute per-layer masked fraction inside the valid lens area."""
+
+def compose_mask_well(frame_rgb: lichtfeld.Tensor, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None, static_masked: lichtfeld.Tensor | None = None, alpha: float = 0.550000011920929, error_rgb: Sequence[float] = [235.0, 82.0, 72.0], warning_rgb: Sequence[float] = [240.0, 178.0, 64.0], show_overlay: bool = True, points: Sequence[tuple[float, float, bool]] = [], box: Sequence[float] | None = None, cursor: tuple[float, float, float, str] | None = None) -> lichtfeld.Tensor:
+    """
+    Compose side-by-side [Frame + mask | Training view] uint8 RGB monitor tensor.
+    """
+
+def render_filmstrip_lane(tiles: Sequence[lichtfeld.Tensor | None], w: int, h: int, is_fisheye: bool, bg_rgb: Sequence[int], dim_cols: Sequence[int] = [], dim_amount: float = 0.6800000071525574) -> lichtfeld.Tensor:
+    """
+    Render a filmstrip timeline lane RGBA uint8 tensor from preview frame tensors.
+    """

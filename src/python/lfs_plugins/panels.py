@@ -85,6 +85,16 @@ PANEL_SPECS = {
         "BOTTOM_DOCK", 98, "rmlui/slam_panel.rml", "FILL", (1100, 320),
         update_policy="interval", update_interval_ms=80,
     ),
+    "capture_rail": _PanelSpec(
+        "lfs_plugins.capture_studio.rail_panel", "CaptureRailPanel", "lfs.capture_rail",
+        "Capture", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
+        (360, 0), options=(), update_policy="interval", update_interval_ms=60,
+    ),
+    "capture_timeline": _PanelSpec(
+        "lfs_plugins.capture_studio.timeline_panel", "CaptureTimelinePanel", "lfs.capture_timeline",
+        "Capture Timeline", "BOTTOM_DOCK", 25, "rmlui/capture_timeline.rml", "FILL",
+        (1100, 280), update_policy="interval", update_interval_ms=33,
+    ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",
         "FLOATING", 200, "rmlui/scripts_panel.rml", "CONTENT", (520, 0),
@@ -345,6 +355,15 @@ def _build_builtin_panel_steps(lf):
     def slam_panel():
         _register_lazy_panel(lf, "slam")
 
+    def capture_studio():
+        from .capture_studio import CaptureHudOverlay, CaptureRailPanel, CaptureTimelinePanel, get_studio
+
+        lf.register_class(CaptureRailPanel)
+        lf.register_class(CaptureTimelinePanel)
+        lf.register_class(CaptureHudOverlay)
+        lf.ui.set_panel_enabled("lfs.capture_timeline", False)
+        get_studio().ensure_hooks()
+
     def scripts_panel():
         _register_lazy_panel(lf, "scripts")
 
@@ -391,6 +410,7 @@ def _build_builtin_panel_steps(lf):
         ("image_preview_panel", image_preview_panel),
         ("histogram_panel", histogram_panel),
         ("slam_panel", slam_panel),
+        ("capture_studio", capture_studio),
         ("scripts_panel", scripts_panel),
         ("logging_panel", logging_panel),
         ("preferences_panel", preferences_panel),

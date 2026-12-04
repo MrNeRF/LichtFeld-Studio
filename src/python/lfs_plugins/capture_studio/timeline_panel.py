@@ -1,0 +1,645 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Capture Timeline bottom-dock panel (lfs.capture_timeline, zero numpy)."""
+
+from __future__ import annotations
+
+import time
+
+import lichtfeld as lf
+
+from ..panels import panel_class
+from ..types import Panel
+from . import lanes as lanes_mod
+from . import masks as mk
+from . import studio as studio_mod
+
+MODEL = "capture_timeline"
+MATCH_ASPECT = 964.0 / 360.0
+LANE_IDS = ("film", "motion", "sharp", "mask", "range", "slam")
+
+
+@panel_class("capture_timeline")
+class CaptureTimelinePanel(Panel):
+    """Shared bottom-dock timeline morphing across Source, Range, Mask, and SLAM."""
+
+    def __init__(self):
+        self._handle = None
+        self._doc = None
+        self._tex = {}
+        self._tex_src = {}
+        self._lane_keys = {}
+        self._well_tex = [None, None]
+        self._well_src = ["", ""]
+        self._well_key = [None, None]
+        self._well_aspect = [1.0, 1.0]
+        self._layout_key = None
+        self._drag = None
+        self._playing = False
+        self._play_last = 0.0
+        self._film = None
+        self._film_n = 0
+        self._film_src_path = ""
+        self._film_job = None
+        self._renderer = None
+        self._axis_key = None
+        self._inset_key = None
+
+    def on_bind_model(self, ctx):
+        model = ctx.create_data_model(MODEL)
+        if model is None:
+            return
+        st = studio_mod.get
+        b = model.bind_func
+
+        b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
+        b("show_second_well", lambda: st().lens_count > 1 or st().timeline_mode == "match")
+        b("empty_text", lambda: "Indexing capture frames…" if st().capture_path else "Open a capture in the Capture tab")
+        b("lens0_label", lambda: self._lens_label(0))
+        b("lens1_label", lambda: self._lens_label(1))
+        b("show_foot", lambda: st().timeline_mode in ("range", "mask") and st().displayed[1] is not None)
+        b("lens0_foot", lambda: self._lens_foot(0))
+        b("lens1_foot", lambda: self._lens_foot(1))
+        b("legend_left", self._legend_left)
+        b("legend_right", self._legend_right)
+        b("scrub_mode", lambda: st().timeline_mode in ("range", "mask"))
+        b("slam_live", lambda: st().slam_phase in ("starting", "running", "finishing"))
+        b("slam_state", self._slam_state)
+        b("play_glyph", lambda: "❚❚" if self._playing else "▶")
+        b("time_text", self._time_text)
+        b("in_text", lambda: studio_mod.fmt_clock(st().range_in))
+        b("out_text", lambda: studio_mod.fmt_clock(st().range_out))
+        b("show_inout", lambda: st().timeline_mode == "range" and st().frame_count > 0 and not (st().suggestion is not None and not st().suggestion_accepted and st().stage == 2))
+        b("show_kept", lambda: st().timeline_mode != "match" and st().frame_count > 0)
+        b("kept_text", self._kept_text)
+        b("show_chip", lambda: st().suggestion is not None and not st().suggestion_accepted and st().timeline_mode == "range" and st().stage == 2)
+        b("chip_text", self._chip_text)
+        b("right_text", self._right_text)
+        b("show_film", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_sharp", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_mask_lane", lambda: st().timeline_mode == "mask" or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
+        b("inset_text", self._inset_text)
+        b("status_text", self._status_text)
+
+        events = {
+            "step_back": lambda: st().step(-1),
+            "step_fwd": lambda: st().step(1),
+            "play": self._toggle_play,
+            "accept_suggestion": lambda: st().accept_suggestion(),
+        }
+        for name, fn in events.items():
+            model.bind_event(name, lambda *_a, fn=fn: fn())
+
+        self._handle = model.get_handle()
+        st().timeline_handle = self._handle
+
+    def on_mount(self, doc):
+        self._doc = doc
+        s = studio_mod.get()
+        s.ensure_hooks()
+        s.timeline_doc = doc
+        s.timeline_handle = self._handle
+        doc.add_event_listener("keydown", lambda ev: studio_mod.get().on_rml_key(ev))
+        self._layout_key = None
+        self._lane_keys = {}
+        self._well_key = [None, None]
+        hit = doc.get_element_by_id("cs-hit")
+        if hit is not None:
+            hit.add_event_listener("mousedown", self._on_lane_down)
+        dock = doc.get_element_by_id("cs-dock")
+        if dock is not None:
+            dock.add_event_listener("mousemove", self._on_move)
+            dock.add_event_listener("mouseup", self._on_up)
+            dock.add_event_listener("mouseover", lambda _e: setattr(studio_mod.get(), "_pointer_in_timeline", True))
+            dock.add_event_listener("mouseout", lambda _e: setattr(studio_mod.get(), "_pointer_in_timeline", False))
+        for lens in range(2):
+            img = doc.get_element_by_id(f"cs-img-{lens}")
+            if img is not None:
+                img.add_event_listener("mousedown", lambda e, lens=lens: self._on_well_down(lens, e))
+                img.add_event_listener("mousemove", lambda e, lens=lens: self._on_well_hover(lens, e))
+                img.add_event_listener("mouseout", lambda _e: studio_mod.get().set_brush_cursor(None, 0.0, 0.0))
+        self._axis_key = None
+
+    def on_unmount(self, doc):
+        s = studio_mod.get()
+        if s.timeline_doc is doc:
+            s.timeline_doc = None
+            s.timeline_handle = None
+        for tex in list(self._tex.values()) + [t for t in self._well_tex if t is not None]:
+            try:
+                tex.destroy()
+            except Exception:
+                pass
+        self._tex, self._tex_src = {}, {}
+        self._well_tex, self._well_src = [None, None], ["", ""]
+        doc.remove_data_model(MODEL)
+        self._handle = None
+        self._doc = None
+
+    def on_update(self, doc):
+        s = studio_mod.get()
+        if self._playing and s.frame_count > 0:
+            now = time.monotonic()
+            dt = min(0.1, now - self._play_last)
+            self._play_last = now
+            nxt = s.playhead + dt * 6.0
+            if nxt >= s.range_out:
+                self._playing = False
+            s.seek(min(nxt, s.range_out))
+        self._layout(doc, s)
+        self._update_wells(doc, s)
+        self._update_lanes(doc, s)
+        self._update_inset(doc, s)
+        self._update_axis(doc, s)
+        self._update_playhead(doc, s)
+        if s.dirty and self._handle is not None:
+            self._handle.dirty_all()
+        return True
+
+    def _layout(self, doc, s):
+        dock = doc.get_element_by_id("cs-dock")
+        media = doc.get_element_by_id("cs-media")
+        if dock is None or media is None:
+            return
+        W, H = dock.absolute_width, dock.absolute_height
+        if W < 50 or H < 50:
+            return
+        key = (int(W), int(H), s.timeline_mode, s.lens_count)
+        if key == self._layout_key:
+            return
+        first = self._layout_key is None
+        self._layout_key = key
+        well_h = max(40.0, H - 19.0)
+        wells_n = 2 if (s.lens_count > 1 or s.timeline_mode == "match") else 1
+        if s.timeline_mode == "range":
+            width = min(W * 0.56, wells_n * well_h + (6 if wells_n == 2 else 0))
+            wells_h = well_h
+        else:
+            lanes_w = 340
+            width = max(360, W - lanes_w - 10)
+            well_w = (width - (6 if wells_n == 2 else 0)) / wells_n
+            aspect = MATCH_ASPECT if s.timeline_mode == "match" else 2.0
+            wells_h = min(well_h, well_w / aspect)
+        if first:
+            media.set_property("width", f"{width:.0f}px")
+        else:
+            media.animate("width", f"{width:.0f}px", 0.24, "cubic-out")
+        for lens in range(2):
+            well = doc.get_element_by_id(f"cs-well-{lens}")
+            if well is not None:
+                well.set_property("height", f"{wells_h:.0f}px")
+            img = doc.get_element_by_id(f"cs-img-{lens}")
+            if img is not None:
+                img_h = max(24.0, wells_h - 20.0) if s.timeline_mode == "mask" else wells_h
+                img.set_property("height", f"{img_h:.0f}px")
+        self._lane_keys = {}
+
+    def _well_image(self, s, lens: int):
+        mode = s.timeline_mode
+        if mode == "match":
+            img = s.match_images[lens]
+            return ("match", s.match_rev, lens), img, MATCH_ASPECT
+        idx, left, right = s.displayed
+        frame = left if lens == 0 else right
+        if frame is None:
+            return None, None, 1.0
+        fh, fw = int(frame.shape[0]), int(frame.shape[1])
+        aspect = float(fw) / max(1.0, float(fh))
+        if mode == "mask":
+            circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
+            occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
+            op = s.sam_mask_for(lens, idx)
+            pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
+            box = None
+            if self._drag and self._drag[0] == "box" and self._drag[1] == lens:
+                box = (self._drag[2], self._drag[3], self._drag[4], self._drag[5])
+            elif (lens, idx) in s.sam_boxes:
+                box = s.sam_boxes[(lens, idx)]
+            paint = s.user_paint(lens, idx)
+            static = s.static_paint[lens]
+            cur = None
+            if s.brush_cursor is not None and s.brush_cursor[0] == lens and s.mask_tool in ("paint", "erase"):
+                cur = (s.brush_cursor[1], s.brush_cursor[2], s.brush_px, s.mask_tool)
+            pal = s.palette()
+            key = ("mask", idx, lens, s.wells_rev, box)
+            comp = mk.compose_mask_well(
+                frame,
+                circ,
+                occ,
+                op,
+                s.mask_alpha,
+                studio_mod._rgb255(pal["error"]),
+                studio_mod._rgb255(pal["warning"]),
+                s.mask_show,
+                pts,
+                box=box,
+                paint_masked=paint,
+                static_masked=static if s.mask_show else None,
+                cursor=cur,
+            )
+            return key, comp, aspect * 2.0
+        return ("raw", idx, lens), frame, aspect
+
+    def _update_wells(self, doc, s):
+        for lens in range(2):
+            el = doc.get_element_by_id(f"cs-img-{lens}")
+            if el is None:
+                continue
+            key, tensor, aspect = self._well_image(s, lens)
+            if key == self._well_key[lens]:
+                continue
+            self._well_key[lens] = key
+            if tensor is None:
+                if self._well_src[lens]:
+                    el.remove_property("decorator")
+                    self._well_src[lens] = ""
+                continue
+            if self._well_tex[lens] is None:
+                self._well_tex[lens] = lf.ui.DynamicTexture()
+            self._well_tex[lens].update(tensor)
+            self._well_aspect[lens] = aspect
+            src = self._well_tex[lens].rml_source
+            if src != self._well_src[lens]:
+                el.set_property("decorator", f"image({src} contain center)")
+                self._well_src[lens] = src
+
+    def _ensure_film(self, s, n: int):
+        if s.source is None or s.frame_count <= 0:
+            return None
+        if self._film_src_path != s.capture_path:
+            self._film = None
+            self._film_n = 0
+            self._film_job = None
+            self._film_src_path = s.capture_path
+        if self._film is not None and self._film_n == n:
+            return self._film
+        if self._film_job is not None:
+            if self._film_job.done():
+                try:
+                    tiles = self._film_job.result()
+                    self._film, self._film_n = tiles, len(tiles)
+                except Exception:
+                    self._film = []
+                self._film_job = None
+                return self._film
+            return self._film
+        fc = s.frame_count
+        idxs = [int(round(k * (fc - 1) / max(1, n - 1))) for k in range(n)] if n > 1 else [0]
+        src = s.source
+
+        def _work():
+            return [(i, src.read_preview(0, i, 160)) for i in idxs]
+
+        self._film_job = s.pool.submit(_work)
+        self._film_job.add_done_callback(lambda _f: lf.ui.request_redraw())
+        return self._film
+
+    def _set_tex(self, doc, key_name: str, el_id: str, tensor: lf.Tensor) -> None:
+        el = doc.get_element_by_id(el_id)
+        if el is None:
+            return
+        if key_name not in self._tex:
+            self._tex[key_name] = lf.ui.DynamicTexture()
+        self._tex[key_name].update(tensor)
+        src = self._tex[key_name].rml_source
+        if src != self._tex_src.get(key_name):
+            el.set_property("decorator", f"image({src} fill)")
+            self._tex_src[key_name] = src
+
+    def _update_lanes(self, doc, s):
+        if s.frame_count <= 0 or s.duration <= 0.0:
+            return
+        if self._renderer is None:
+            self._renderer = lanes_mod.LaneRenderer(s.palette())
+        R = self._renderer
+        for lane in LANE_IDS:
+            el = doc.get_element_by_id(f"cs-tex-{lane}")
+            if el is None:
+                continue
+            w, h = int(el.absolute_width), int(el.absolute_height)
+            if w < 8 or h < 4:
+                continue
+            if lane == "film":
+                n = max(4, int(w // max(1, h)))
+                tiles = self._ensure_film(s, n)
+                key = (w, h, s.range_rev, len(tiles or []), self._film_n)
+            elif lane == "motion":
+                key = (w, h, s.range_rev, s.odometry is not None)
+            elif lane == "sharp":
+                key = (w, h, s.range_rev, s.lanes_rev)
+            elif lane == "mask":
+                key = (w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), len(s.mask_range_coverage_entries()))
+            elif lane == "range":
+                key = (w, h, s.range_rev, s.timeline_mode)
+            else:
+                ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
+                key = (w, h, ts, len(s.kf_marks), len(s.loop_marks), s.slam_phase)
+            if key == self._lane_keys.get(lane):
+                continue
+            self._lane_keys[lane] = key
+            if lane == "film":
+                tensor = R.filmstrip(s, w, h, tiles or [])
+            elif lane == "motion":
+                tensor = R.motion(s, w, h)
+            elif lane == "sharp":
+                tensor = R.sharpness(s, w, h)
+            elif lane == "mask":
+                tensor = R.mask_lane(s, w, h)
+            elif lane == "range":
+                tensor = R.range_lane(s, w, h, show_handles=(s.timeline_mode == "range"))
+            else:
+                tensor = R.slam_lane(s, w, h)
+            self._set_tex(doc, lane, f"cs-tex-{lane}", tensor)
+
+    def _update_inset(self, doc, s):
+        el = doc.get_element_by_id("cs-inset")
+        tex_el = doc.get_element_by_id("cs-inset-tex")
+        if el is None or tex_el is None:
+            return
+        show = bool(s.suggestion_accepted and s.suggestion is not None and s.timeline_mode == "range" and s.stage == 2)
+        if not show:
+            el.set_property("display", "none")
+            return
+        el.set_property("display", "block")
+        w, h = int(tex_el.absolute_width), int(tex_el.absolute_height)
+        if w < 16 or h < 8:
+            return
+        a, b = s.suggestion
+        view = (max(0.0, a - 12.0), min(s.duration, b + 1.5))
+        key = (w, h, s.range_rev, view)
+        if key == self._inset_key:
+            return
+        self._inset_key = key
+        R = self._renderer or lanes_mod.LaneRenderer(s.palette())
+        self._set_tex(doc, "inset", "cs-inset-tex", R.inset_lane(s, w, h, view))
+
+    def _update_axis(self, doc, s):
+        axis = doc.get_element_by_id("cs-axis")
+        if axis is None or s.duration <= 0.0:
+            return
+        w = int(axis.absolute_width)
+        if w < 40:
+            return
+        key = (w, round(s.duration, 1))
+        if key == self._axis_key:
+            return
+        self._axis_key = key
+        step = 60.0 if s.duration > 180.0 else (30.0 if s.duration > 60.0 else 10.0)
+        html = []
+        t = 0.0
+        while t <= s.duration + 0.1:
+            frac = min(1.0, t / max(1e-6, s.duration))
+            x = int(round(frac * (w - 36))) + 64
+            html.append(f'<span class="cs-tick" style="left:{x}px;"></span>')
+            html.append(f'<span class="cs-tick-l" style="left:{x + 3}px;">{studio_mod.fmt_clock(t, False)}</span>')
+            t += step
+        axis.set_inner_rml("".join(html))
+
+    def _update_playhead(self, doc, s):
+        ph = doc.get_element_by_id("cs-playhead")
+        col = doc.get_element_by_id("cs-texcol")
+        if ph is None or col is None or s.duration <= 0.0:
+            return
+        w = float(col.absolute_width)
+        if w < 10.0:
+            return
+        t = (
+            float(s.snap.get("timestamp", 0.0) or 0.0)
+            if (s.timeline_mode == "match" and s.session is not None)
+            else s.playhead
+        )
+        frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
+        ph.set_property("left", f"{frac * w:.1f}px")
+
+    # ------------------------------------------------------------------ Mouse interactions
+    def _lane_time(self, event) -> tuple[float, float, float]:
+        hit = self._doc.get_element_by_id("cs-hit") if self._doc else None
+        if hit is None:
+            return 0.0, 0.0, 1.0
+        s = studio_mod.get()
+        mx = float(event.get_parameter("mouse_x", "0"))
+        my = float(event.get_parameter("mouse_y", "0"))
+        x0 = float(hit.absolute_left)
+        w = max(1.0, float(hit.absolute_width))
+        frac = max(0.0, min(1.0, (mx - x0) / w))
+        return frac * s.duration, my, w
+
+    def _on_lane_down(self, event):
+        s = studio_mod.get()
+        if s.frame_count <= 0 or s.timeline_mode == "match":
+            return
+        t, my, w = self._lane_time(event)
+        tol = max(1.5, s.duration * (10.0 / max(1.0, w)))
+        range_el = self._doc.get_element_by_id("cs-tex-range") if self._doc else None
+        in_range_row = False
+        if range_el is not None:
+            ry = float(range_el.absolute_top)
+            rh = float(range_el.absolute_height)
+            in_range_row = (ry - 4.0) <= my <= (ry + rh + 4.0)
+        if s.timeline_mode == "range" and in_range_row:
+            if abs(t - s.range_in) <= tol:
+                self._drag = ("in",)
+                return
+            if abs(t - s.range_out) <= tol:
+                self._drag = ("out",)
+                return
+        self._drag = ("scrub",)
+        s.seek(t)
+
+    def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
+        el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None
+        if el is None:
+            return None
+        mx = float(event.get_parameter("mouse_x", "0"))
+        my = float(event.get_parameter("mouse_y", "0"))
+        ex, ey = float(el.absolute_left), float(el.absolute_top)
+        ew, eh = float(el.absolute_width), float(el.absolute_height)
+        if ew < 4.0 or eh < 4.0:
+            return None
+        aspect = self._well_aspect[lens]
+        if ew / eh > aspect:
+            rw, rh = eh * aspect, eh
+            rx, ry = ex + 0.5 * (ew - rw), ey
+        else:
+            rw, rh = ew, ew / aspect
+            rx, ry = ex, ey + 0.5 * (eh - rh)
+        u = (mx - rx) / max(1.0, rw)
+        v = (my - ry) / max(1.0, rh)
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            return None
+        s = studio_mod.get()
+        if s.timeline_mode == "mask":
+            u = (u * 2.0) if u <= 0.5 else ((u - 0.5) * 2.0)
+        return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
+
+    def _on_well_down(self, lens: int, event):
+        s = studio_mod.get()
+        if s.timeline_mode != "mask" or s.slam_phase != "ready":
+            return
+        uv = self._well_norm(lens, event)
+        if uv is None:
+            return
+        u, v = uv
+        btn = int(event.get_parameter("button", "0"))
+        if s.mask_tool in ("paint", "erase"):
+            self._drag = ("brush", lens)
+            s.brush_start(lens, u, v)
+        elif s.mask_tool == "box":
+            self._drag = ("box", lens, u, v, u, v)
+            s.wells_rev += 1
+            s.touch(rail=False)
+        else:
+            s.mask_click(lens, u, v, positive=(btn == 0))
+
+    def _on_well_hover(self, lens: int, event):
+        s = studio_mod.get()
+        if s.timeline_mode != "mask":
+            return
+        uv = self._well_norm(lens, event)
+        if uv is None:
+            s.set_brush_cursor(None, 0.0, 0.0)
+            return
+        s.set_brush_cursor(lens, uv[0], uv[1])
+
+    def _on_move(self, event):
+        if self._drag is None:
+            return
+        s = studio_mod.get()
+        kind = self._drag[0]
+        if kind == "scrub":
+            t, _, _ = self._lane_time(event)
+            s.seek(t)
+        elif kind == "in":
+            t, _, _ = self._lane_time(event)
+            s.set_in(t)
+        elif kind == "out":
+            t, _, _ = self._lane_time(event)
+            s.set_out(t)
+        elif kind == "brush":
+            lens = self._drag[1]
+            uv = self._well_norm(lens, event)
+            if uv is not None:
+                s.brush_to(lens, uv[0], uv[1])
+        elif kind == "box":
+            lens, u0, v0 = self._drag[1], self._drag[2], self._drag[3]
+            uv = self._well_norm(lens, event)
+            if uv is not None:
+                self._drag = ("box", lens, u0, v0, uv[0], uv[1])
+                s.wells_rev += 1
+                lf.ui.request_redraw()
+
+    def _on_up(self, _event):
+        if self._drag is None:
+            return
+        drag, self._drag = self._drag, None
+        s = studio_mod.get()
+        if drag[0] == "brush":
+            s.brush_end()
+        elif drag[0] == "box":
+            _, lens, u0, v0, u1, v1 = drag
+            s.mask_box(lens, u0, v0, u1, v1)
+
+    def _toggle_play(self):
+        self._playing = not self._playing
+        self._play_last = time.monotonic()
+        studio_mod.get().touch(rail=False)
+
+    # ------------------------------------------------------------------ Text helpers
+    @staticmethod
+    def _lens_label(lens: int) -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match":
+            if s.lens_count > 1:
+                return f"Lens {lens + 1} · Reference KF | Live Frame (Feature Matching)"
+            return "Reference KF | Live Frame (Feature Matching)" if lens == 0 else "Secondary lens"
+        if s.timeline_mode == "mask":
+            return f"Lens {lens + 1} · Frame + mask  |  Training view"
+        return f"Lens {lens + 1}"
+
+    @staticmethod
+    def _lens_foot(lens: int) -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "mask":
+            if lens < len(s.coverage):
+                return f"{100.0 * s.coverage[lens]['masked']:.1f}% masked"
+            return ""
+        return f"Frame {s.frame + 1} / {s.frame_count}"
+
+    @staticmethod
+    def _legend_left() -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match":
+            return "Green: mapped points · Yellow: candidate features"
+        if s.timeline_mode == "mask":
+            return "Click/Box = SAM 2 · B = Brush · E = Erase · M = Overlay"
+        return "Drag timeline to scrub · I / O = In / Out · X = Exclude"
+
+    @staticmethod
+    def _legend_right() -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match":
+            rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
+            return f"Masked rejected: {rej:,}" if rej > 0 else "T = Toggle timeline"
+        return "T = Toggle timeline"
+
+    @staticmethod
+    def _slam_state() -> str:
+        s = studio_mod.get()
+        if s.slam_phase == "done":
+            return "Tracking done"
+        return str(s.snap.get("state") or "Starting")
+
+    @staticmethod
+    def _time_text() -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match" and s.session is not None:
+            t = float(s.snap.get("timestamp", 0.0) or 0.0)
+            return f"{studio_mod.fmt_clock(t, False)} / {studio_mod.fmt_clock(s.duration, False)}"
+        return f"{studio_mod.fmt_clock(s.playhead)} / {studio_mod.fmt_clock(s.duration)}"
+
+    @staticmethod
+    def _kept_text() -> str:
+        s = studio_mod.get()
+        kept = s.kept_count() if s.frame_count else 0
+        return f"{kept}/{s.frame_count} kept"
+
+    @staticmethod
+    def _chip_text() -> str:
+        s = studio_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"At rest {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)} · Exclude"
+
+    @staticmethod
+    def _right_text() -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match":
+            snap = s.snap
+            kf = int(snap.get("keyframes", 0) or 0)
+            loops = int(snap.get("loop_closures", 0) or 0)
+            s.shown["kf"] = kf
+            s.shown["loops"] = loops
+            _label, val = s.fit_chip()
+            return f"KF {kf} · Loops {loops} · {val}"
+        return ""
+
+    @staticmethod
+    def _inset_text() -> str:
+        s = studio_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"Excluded at-rest tail · {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+
+    @staticmethod
+    def _status_text() -> str:
+        s = studio_mod.get()
+        if s.timeline_mode == "match":
+            return str(s.snap.get("message") or "")
+        if s.timeline_mode == "mask":
+            tracked = s.tracked_mask_count()
+            if tracked > 0:
+                return f"Unified mask stack active ({tracked} tracked SAM 2 frames) — applied during SLAM & 3DGS export"
+            return "Unified masks (lens circle + rim + paint + SAM 2) are applied during SLAM tracking and 3DGS export."
+        return f"Source: {s.capture_path}"
