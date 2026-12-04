@@ -60,7 +60,7 @@ namespace {
             out << "project:\r\n"
                    "  start_time: 2026-12-03T11:18:17+01:00\r\n"
                    "  duration: 00:06:20\r\n"
-                   "  image_num: 1518\r\n";
+                   "  image_num: \"1518 \"\r\n";
         }
         const auto meta = loadTersusMetadataYaml(yaml_path);
         EXPECT_EQ(meta.start_time, "2026-12-03T11:18:17+01:00");
@@ -73,16 +73,22 @@ namespace {
         }
         EXPECT_EQ(loadTersusMetadataYaml(yaml_path).image_num, 0);
 
+        {
+            std::ofstream out(yaml_path, std::ios::binary);
+            out << "project:\r\n  image_num: 1518oops\r\n";
+        }
+        EXPECT_EQ(loadTersusMetadataYaml(yaml_path).image_num, 0);
+
         const auto csv_path = dir / "odom-realtime.csv";
         {
             std::ofstream out(csv_path, std::ios::binary);
-            out << "1000000000,invalid,0,0\r\n1000000000,1e999,0,0\r\n";
+            out << "1000000000,invalid,0,0\r\n1000000000,1e999,0,0\r\n1000000000,1.25oops,0,0\r\n";
             const uint64_t t0 = 1'000'000'000ULL;
             // 3s walking at 1 m/s then 4s stationary
             for (int i = 0; i <= 70; ++i) {
                 const uint64_t t_ns = t0 + uint64_t(i) * 100'000'000ULL;
                 const double x = i <= 30 ? (0.1 * double(i)) : 3.0;
-                out << t_ns << "," << x << ",0,0,0,0,0,1\r\n";
+                out << t_ns << "," << x << " ,0,0,0,0,0,1 \r\n";
             }
         }
         const auto odom = loadTersusOdometry(csv_path, 1'000'000'000ULL);

@@ -7,14 +7,12 @@
 #include "image_sequence.hpp"
 
 #include <core/image_io.hpp>
-#include <core/logger.hpp>
 #include <core/native_fs.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
-#include <stdexcept>
 
 namespace lfs::slam {
     namespace {
@@ -209,8 +207,9 @@ namespace lfs::slam {
                     applyMaskAndNearest(dst, native_w, native_h, gray.data(), mw, mh);
                     applied_frame_path = true;
                 }
-            } catch (const std::runtime_error& error) {
-                LOG_WARN("Could not decode capture frame mask: {}", error.what());
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): preserve the in-memory fallback when the optional
+                // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
             }
         }
         if (!applied_frame_path && has_frame_tensor) {

@@ -18,10 +18,12 @@
 
 namespace lfs::io {
     namespace {
+        constexpr std::string_view kAsciiWhitespace = " \t\r\n";
+
         std::string trimAscii(std::string_view sv) {
-            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+            while (!sv.empty() && kAsciiWhitespace.find(sv.front()) != std::string_view::npos)
                 sv.remove_prefix(1);
-            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+            while (!sv.empty() && kAsciiWhitespace.find(sv.back()) != std::string_view::npos)
                 sv.remove_suffix(1);
             return std::string(sv);
         }
@@ -84,6 +86,7 @@ namespace lfs::io {
             errno = 0;
             const long count = std::strtol(img_str.c_str(), &end, 10);
             if (end != img_str.c_str() && errno != ERANGE &&
+                img_str.find_first_not_of(kAsciiWhitespace, end - img_str.c_str()) == std::string::npos &&
                 count >= std::numeric_limits<int>::min() && count <= std::numeric_limits<int>::max()) {
                 out.image_num = static_cast<int>(count);
             }
@@ -114,7 +117,8 @@ namespace lfs::io {
                 char* end = nullptr;
                 errno = 0;
                 vals[size_t(col)] = std::strtod(tok.c_str(), &end);
-                if (end == tok.c_str() || errno == ERANGE) {
+                if (end == tok.c_str() || errno == ERANGE ||
+                    tok.find_first_not_of(kAsciiWhitespace, end - tok.c_str()) != std::string::npos) {
                     ok = false;
                     break;
                 }
