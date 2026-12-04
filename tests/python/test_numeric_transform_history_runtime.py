@@ -3,6 +3,7 @@
 """Native history coverage for numeric transform preview gestures."""
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -73,3 +74,80 @@ print("NUMERIC_HISTORY_PASS")
     })
     assert result["completed"] and result["success"], result
     assert "NUMERIC_HISTORY_PASS" in str(result), result
+
+
+@pytest.mark.parametrize("space", [0, 1], ids=["local", "world"])
+@pytest.mark.parametrize(
+    "tool,group,values,retains_node_transform",
+    [
+        ("translate", "pos", ("0.2",), False),
+        ("rotate", "rot", ("90",), False),
+        ("scale", "scale", ("1.5", "1.5", "1.5"), False),
+        ("scale", "scale", ("1.5",), True),
+    ],
+    ids=["translate-x", "rotate-x-90", "uniform-scale", "scale-x"],
+)
+def test_apply_numeric_transform_to_temporal_splat(space, tool, group, values, retains_node_transform):
+    endpoint = os.environ.get("LFS_TEST_MCP_ENDPOINT")
+    fixture = os.environ.get("LFS_TEST_TEMPORAL_TRANSFORM_ASSET")
+    if not endpoint or not fixture:
+        pytest.skip("requires an isolated MCP app and a temporal splat fixture")
+
+    path = Path(fixture).resolve(strict=True)
+    name = path.stem
+    loaded = _tool(endpoint, "scene.load_ply", {"path": str(path)})
+    assert loaded.get("success"), loaded
+
+    def editor(code):
+        result = _tool(endpoint, "editor_run", {
+            "code": code,
+            "show_console": False,
+            "wait_for_completion": True,
+            "wait_for_output": True,
+            "timeout_ms": 10000,
+            "output_max_chars": 5000,
+        })
+        assert result["completed"] and result["success"], result
+        assert "Traceback" not in result["output"]["text"], result
+        return result
+
+    try:
+        editor(f"""
+import lichtfeld as lf
+identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]
+lf.set_node_transform({name!r}, identity)
+lf.select_nodes([{name!r}])
+""")
+        result = editor(f"""
+import lichtfeld as lf
+from lfs_plugins.transform_controls import TransformControlsController
+from types import SimpleNamespace
+name = {name!r}
+identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]
+assert lf.get_selected_node_names() == [name]
+assert lf.can_transform_selection()
+panel = TransformControlsController()
+panel._selected = [name]
+panel._active_tool = "builtin.{tool}"
+panel._transform_space = {space}
+panel._update_single_node()
+event = SimpleNamespace(current_target=lambda: None)
+for axis, value in enumerate({values!r}):
+    prop = "transform_{group}_" + "xyz"[axis] + "_str"
+    panel._on_input_focus(event, prop)
+    panel._set_value("{group}", axis, value)
+    panel._on_input_blur(event, prop)
+preview = lf.get_node_transform(name)
+assert preview != identity
+panel._on_action(None, None, ["bake"])
+expected = preview if {retains_node_transform!r} else identity
+assert lf.get_node_transform(name) == expected
+assert lf.undo.undo()
+assert lf.get_node_transform(name) == {"identity" if retains_node_transform else "preview"}
+assert lf.undo.redo()
+assert lf.get_node_transform(name) == expected
+print("TEMPORAL_NUMERIC_APPLY_PASS")
+""")
+        assert "TEMPORAL_NUMERIC_APPLY_PASS" in str(result), result
+    finally:
+        editor(f"import lichtfeld as lf\nlf.remove_node({name!r})")
