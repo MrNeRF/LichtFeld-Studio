@@ -855,6 +855,35 @@ namespace lfs::python {
             "Return whether the bottom dock is collapsed.");
 
         m.def(
+            "set_bottom_dock_collapsed", [](const bool collapsed) {
+                invoke_on_viewer([collapsed] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockCollapsed(collapsed);
+                });
+            },
+            nb::arg("collapsed"), "Collapse or expand the bottom dock.");
+
+        m.def(
+            "get_bottom_dock_height", [] {
+                return invoke_on_viewer(
+                    [] {
+                        const auto* gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->panelLayout().getBottomDockHeight() : 0.0f;
+                    },
+                    0.0f);
+            },
+            "Get the bottom dock height in logical pixels.");
+
+        m.def(
+            "set_bottom_dock_height", [](const float height, const int animate_ms) {
+                invoke_on_viewer([height, animate_ms] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockHeight(height, animate_ms);
+                });
+            },
+            nb::arg("height"), nb::arg("animate_ms") = 0, "Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.");
+
+        m.def(
             "activate_bottom_dock_tab", [](const std::string& panel_id) {
                 invoke_on_viewer([panel_id] {
                     if (auto* const gui_manager = get_gui_manager())

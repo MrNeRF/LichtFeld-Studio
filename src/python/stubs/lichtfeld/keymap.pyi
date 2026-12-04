@@ -23,6 +23,16 @@ class Action(enum.Enum):
 
     TOGGLE_BOTTOM_DOCK = 112
 
+    CAPTURE_TOGGLE_TIMELINE = 113
+
+    CAPTURE_TOGGLE_MASK_OVERLAY = 114
+
+    CAPTURE_MASK_BRUSH = 115
+
+    CAPTURE_MASK_ERASE = 116
+
+    CAPTURE_EXCLUDE_SPAN = 117
+
     NONE = 0
 
     CAMERA_ORBIT = 1
@@ -231,6 +241,8 @@ class ToolMode(enum.Enum):
     EDITOR = 10
 
     IMAGE_PREVIEW = 11
+
+    CAPTURE = 12
 
     GLOBAL = 0
 

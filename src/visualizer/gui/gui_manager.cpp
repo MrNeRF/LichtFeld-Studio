@@ -6969,6 +6969,37 @@ namespace lfs::vis::gui {
         lfs::python::request_redraw();
     }
 
+    void GuiManager::setBottomDockCollapsed(const bool collapsed) {
+        const bool current_target =
+            ui_visibility_resize_active_
+                ? ui_target_bottom_collapsed_
+                : (panel_layout_.isBottomDockCollapsed() !=
+                   side_dock_toggle_pending_.test(std::to_underlying(lfs::core::SideDock::Bottom)));
+        if (collapsed) {
+            rml_bottom_dock_.setVisible(false);
+        }
+        panel_layout_.setSideDockCollapsed(lfs::core::SideDock::Bottom, collapsed);
+        side_dock_toggle_pending_.reset(std::to_underlying(lfs::core::SideDock::Bottom));
+        if (ui_visibility_resize_active_)
+            ui_target_bottom_collapsed_ = collapsed;
+        if (current_target != collapsed) {
+            if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                     "bottom_dock_collapse");
+            }
+        }
+        lfs::python::request_redraw();
+    }
+
+    void GuiManager::setBottomDockHeight(const float height, const int animate_ms) {
+        panel_layout_.setBottomDockHeight(height, animate_ms);
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                 "bottom_dock_height");
+        }
+        lfs::python::request_redraw();
+    }
+
     void GuiManager::queueSideDockToggle(const lfs::core::SideDock side) {
         if (!viewer_)
             return;
@@ -7363,6 +7394,8 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.python_flush_callbacks", 0.25);
             if (!startup_plugin_preload_blocking_python && python::has_pending_graphics_callbacks())
                 python::flush_graphics_callbacks();
+            if (!startup_plugin_preload_blocking_python && python::bridge().tick_ui_callbacks)
+                python::bridge().tick_ui_callbacks();
         }
 
         bool modal_overlay_open = false;
@@ -7747,6 +7780,13 @@ namespace lfs::vis::gui {
             };
             screen.any_item_active = rmlui_manager_.anyItemActive();
         }
+        const bool bottom_dock_animating = panel_layout_.tickBottomDockAnimation();
+        if (bottom_dock_animating) {
+            if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                     "bottom_dock_anim");
+            }
+        }
         panel_layout_.enforceWidthConstraints(show_main_panel_, ui_hidden_, screen);
         viewport_layout_ = panel_layout_.computeViewportLayout(
             show_main_panel_, ui_hidden_, window_states_["python_console"], screen);
@@ -8078,7 +8118,7 @@ namespace lfs::vis::gui {
         const bool bottom_dock_active_tab_changed =
             bottom_dock_active_before_input != panel_layout_.getBottomDockActiveTab();
         const bool bottom_dock_requires_live_layout =
-            ui_layout_changed || panel_layout_resize_active ||
+            ui_layout_changed || panel_layout_resize_active || bottom_dock_animating ||
             bottom_dock_registry_needs_animation || sequencer_ui_.needsAnimationFrame() ||
             bottom_dock_input_activity || rml_bottom_dock_.needsAnimationFrame() ||
             bottom_dock_active_tab_changed;
@@ -10365,6 +10405,8 @@ namespace lfs::vis::gui {
             return true;
         if (rightDockRendered() && rml_right_panel_.needsAnimationFrame())
             return true;
+        if (panel_layout_.isBottomDockAnimating())
+            return true;
         if (rml_bottom_dock_.needsAnimationFrame())
             return true;
         if (rml_status_bar_.animationFrameDue(now))
@@ -10423,6 +10465,7 @@ namespace lfs::vis::gui {
                 result += ',';
             result += right_panel_demand;
         }
+        add(panel_layout_.isBottomDockAnimating(), "bottom_dock_anim");
         if (const auto bottom_dock_demand = rml_bottom_dock_.animationDemandDescription();
             !bottom_dock_demand.empty()) {
             if (!result.empty())

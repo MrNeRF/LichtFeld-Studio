@@ -36,6 +36,7 @@
 #include "operator/operator_registry.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "python/python_runtime.hpp"
+#include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_request_builder.hpp"
@@ -2173,6 +2174,17 @@ namespace lfs::vis {
 
         if (gui_consumed && !is_mcp_runtime_action && !owned_release)
             return;
+
+        if ((action == input::ACTION_PRESS || action == input::ACTION_REPEAT) &&
+            !is_mcp_runtime_action &&
+            !wants_text_input &&
+            !lfs::python::has_keyboard_capture_request() &&
+            !lfs::python::is_plugin_preload_blocking_python() &&
+            lfs::python::bridge().dispatch_key_event &&
+            lfs::python::bridge().dispatch_key_event(
+                logical_key, physical_key, mods, action == input::ACTION_REPEAT)) {
+            return;
+        }
 
         // Physical movement wins over a different logical shortcut. The printed
         // character is not dispatched. Press and repeat arm the key; release

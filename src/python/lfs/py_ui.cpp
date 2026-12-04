@@ -823,10 +823,14 @@ namespace lfs::python {
             HOME = 519,
             END = 520,
             F = 551,
+            B = 547,
+            E = 550,
             I = 554,
             M = 558,
+            O = 560,
             R = 563,
             T = 565,
+            X = 569,
             KEY_1 = 537,
             MINUS = 598,
             EQUAL = 602,
@@ -856,11 +860,15 @@ namespace lfs::python {
             case PyKey::DOWN: return SDL_SCANCODE_DOWN;
             case PyKey::HOME: return SDL_SCANCODE_HOME;
             case PyKey::END: return SDL_SCANCODE_END;
+            case PyKey::B: return SDL_SCANCODE_B;
+            case PyKey::E: return SDL_SCANCODE_E;
             case PyKey::F: return SDL_SCANCODE_F;
             case PyKey::I: return SDL_SCANCODE_I;
             case PyKey::M: return SDL_SCANCODE_M;
+            case PyKey::O: return SDL_SCANCODE_O;
             case PyKey::R: return SDL_SCANCODE_R;
             case PyKey::T: return SDL_SCANCODE_T;
+            case PyKey::X: return SDL_SCANCODE_X;
             case PyKey::KEY_1: return SDL_SCANCODE_1;
             case PyKey::MINUS: return SDL_SCANCODE_MINUS;
             case PyKey::EQUAL: return SDL_SCANCODE_EQUALS;
@@ -3882,11 +3890,15 @@ namespace lfs::python {
             .value("DOWN", PyKey::DOWN)
             .value("HOME", PyKey::HOME)
             .value("END", PyKey::END)
+            .value("B", PyKey::B)
+            .value("E", PyKey::E)
             .value("F", PyKey::F)
             .value("I", PyKey::I)
             .value("M", PyKey::M)
+            .value("O", PyKey::O)
             .value("R", PyKey::R)
             .value("T", PyKey::T)
+            .value("X", PyKey::X)
             .value("_1", PyKey::KEY_1)
             .value("MINUS", PyKey::MINUS)
             .value("EQUAL", PyKey::EQUAL)
@@ -6843,12 +6855,19 @@ namespace lfs::python {
         if (const auto& enqueue_cb = get_modal_enqueue_callback())
             PyModalRegistry::instance().set_enqueue_callback(enqueue_cb);
         bridge.shutdown_ui_resources = []() { shutdown_dynamic_textures(); };
+        bridge.tick_ui_callbacks = []() { PyTickCallbackRegistry::instance().invoke_all(); };
+        bridge.dispatch_key_event = [](const int logical_key, const int physical_key,
+                                       const int mods, const bool repeat) {
+            return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
+        };
         bridge.cleanup = []() {
             auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
             if (!observer.is_none())
                 observer.attr("shutdown")();
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
+            PyTickCallbackRegistry::instance().clear_all();
+            PyKeyHandlerRegistry::instance().clear_all();
             PyMenuRegistry::instance().unregister_all();
             PyViewportDrawRegistry::instance().clear_all();
             PyGizmoRegistry::instance().unregister_all();

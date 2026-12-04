@@ -78,7 +78,7 @@ namespace lfs::vis::input {
             publishKeymapNotice(lfs::ErrorCode::InvalidArgument, std::move(message));
         }
 
-        constexpr int PROFILE_VERSION = 41; // Image preview segmentation commands.
+        constexpr int PROFILE_VERSION = 42; // Capture Studio workflow commands.
 
         [[nodiscard]] std::optional<Binding> parseStoredBinding(const nlohmann::json& value);
         [[nodiscard]] std::string triggerIdentity(const Binding& binding);
@@ -139,7 +139,7 @@ namespace lfs::vis::input {
 
         static_assert(kLatestHistoricalProfileVersion == PROFILE_VERSION - 1,
                       "Snapshot the previous keymap defaults before bumping PROFILE_VERSION");
-        constexpr Action LAST_ACTION = Action::TOGGLE_BOTTOM_DOCK;
+        constexpr Action LAST_ACTION = Action::CAPTURE_EXCLUDE_SPAN;
         constexpr int REMOVED_TOOL_MODE_2 = 2;
         constexpr int REMOVED_ACTION_39 = 39;
         constexpr int REMOVED_ACTION_66 = 66;
@@ -1315,7 +1315,8 @@ namespace lfs::vis::input {
                  (def.action == Action::ASSET_GALLERY_PRIMARY ||
                   def.action == Action::ASSET_GALLERY_COPY_LINK ||
                   def.action == Action::ASSET_REFRESH)) ||
-                (version < 41 && def.mode == ToolMode::IMAGE_PREVIEW);
+                (version < 41 && def.mode == ToolMode::IMAGE_PREVIEW) ||
+                (version < 42 && def.mode == ToolMode::CAPTURE);
             if (!should_add) {
                 continue;
             }
@@ -2144,6 +2145,12 @@ namespace lfs::vis::input {
         profile.bindings.push_back({ToolMode::IMAGE_PREVIEW, KeyTrigger{KEY_ENTER}, Action::IMAGE_PREVIEW_GENERATE, "Generate Mask"});
         profile.bindings.push_back({ToolMode::IMAGE_PREVIEW, MouseButtonTrigger{MouseButton::RIGHT}, Action::IMAGE_PREVIEW_REMOVE_POINT, "Remove Control Point at Cursor"});
 
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_T}, Action::CAPTURE_TOGGLE_TIMELINE, "Toggle Capture Timeline"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_M}, Action::CAPTURE_TOGGLE_MASK_OVERLAY, "Toggle Mask Overlay"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_B}, Action::CAPTURE_MASK_BRUSH, "Mask Brush"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_E}, Action::CAPTURE_MASK_ERASE, "Mask Erase"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_X}, Action::CAPTURE_EXCLUDE_SPAN, "Exclude Span"});
+
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_F5}, Action::EDITOR_RUN, "Run Document"});
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_ENTER, MODIFIER_CTRL}, Action::EDITOR_RUN, "Run Document"});
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_KP_ENTER, MODIFIER_CTRL}, Action::EDITOR_RUN, "Run Document"});
@@ -2286,6 +2293,11 @@ namespace lfs::vis::input {
         case Action::IMAGE_PREVIEW_DELETE: return "Remove Control Point or Box";
         case Action::IMAGE_PREVIEW_GENERATE: return "Generate Mask";
         case Action::IMAGE_PREVIEW_REMOVE_POINT: return "Remove Control Point at Cursor";
+        case Action::CAPTURE_TOGGLE_TIMELINE: return "Toggle Capture Timeline";
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY: return "Toggle Mask Overlay";
+        case Action::CAPTURE_MASK_BRUSH: return "Mask Brush";
+        case Action::CAPTURE_MASK_ERASE: return "Mask Erase";
+        case Action::CAPTURE_EXCLUDE_SPAN: return "Exclude Span";
         case Action::PIE_MENU: return "Pie Menu";
         case Action::HISTOGRAM_ZOOM_MARKED: return "Zoom Histogram at Cursor";
         case Action::NEXT_SIDEBAR_CATEGORY: return "Next Sidebar Category";
@@ -2403,6 +2415,11 @@ namespace lfs::vis::input {
         case Action::IMAGE_PREVIEW_DELETE: return "image_preview_delete";
         case Action::IMAGE_PREVIEW_GENERATE: return "image_preview_generate";
         case Action::IMAGE_PREVIEW_REMOVE_POINT: return "image_preview_remove_point";
+        case Action::CAPTURE_TOGGLE_TIMELINE: return "capture_toggle_timeline";
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY: return "capture_toggle_mask_overlay";
+        case Action::CAPTURE_MASK_BRUSH: return "capture_mask_brush";
+        case Action::CAPTURE_MASK_ERASE: return "capture_mask_erase";
+        case Action::CAPTURE_EXCLUDE_SPAN: return "capture_exclude_span";
         case Action::PIE_MENU: return "pie_menu";
         case Action::HISTOGRAM_ZOOM_MARKED: return "histogram_zoom_marked";
         case Action::NEXT_SIDEBAR_CATEGORY: return "next_sidebar_category";
@@ -2462,6 +2479,7 @@ namespace lfs::vis::input {
             {ToolMode::VR, "vr", "VR"},
             {ToolMode::EDITOR, "editor", "Editor"},
             {ToolMode::IMAGE_PREVIEW, "image_preview", "Image Preview"},
+            {ToolMode::CAPTURE, "capture", "Capture"},
         };
     } // namespace
 
@@ -3233,6 +3251,11 @@ namespace lfs::vis::input {
             return d_ui_key;
         case Action::IMAGE_PREVIEW_DELETE:
         case Action::IMAGE_PREVIEW_GENERATE:
+        case Action::CAPTURE_TOGGLE_TIMELINE:
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY:
+        case Action::CAPTURE_MASK_BRUSH:
+        case Action::CAPTURE_MASK_ERASE:
+        case Action::CAPTURE_EXCLUDE_SPAN:
             return d_preview_key;
         case Action::IMAGE_PREVIEW_REMOVE_POINT:
             return d_preview_mouse;
