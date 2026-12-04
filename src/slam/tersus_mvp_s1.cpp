@@ -8,6 +8,7 @@
 #include <Eigen/SVD>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <io/tersus_capture_io.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -117,6 +118,24 @@ namespace lfs::slam {
                                          "' on " + role + " topic '" + it->second.topic + "' (expected ros1)");
             }
         }
+
+        uint64_t computeFolderBytes(const std::filesystem::path& root) noexcept {
+            std::error_code ec;
+            uint64_t total = 0;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                     root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                if (entry.is_regular_file(ec)) {
+                    const auto sz = entry.file_size(ec);
+                    if (!ec)
+                        total += sz;
+                }
+            }
+            return total;
+        }
     } // namespace
 
     rig::LensCalibration TersusCameraCalibration::toRigLensCalibration() const {
@@ -168,6 +187,22 @@ namespace lfs::slam {
         cap.calibration_path = resolved->calibration_path;
         cap.device_info_path = resolved->device_info_path;
 
+        {
+            std::error_code ec;
+            const auto meta_p = cap.root_dir / "metadata.yaml";
+            if (lfs::core::native_fs::is_regular_file(meta_p, ec))
+                cap.metadata_yaml_path = meta_p;
+            const auto pcd_p = cap.root_dir / "Preview.pcd";
+            if (lfs::core::native_fs::is_regular_file(pcd_p, ec))
+                cap.preview_cloud_path = pcd_p;
+            const auto jpg_p = cap.root_dir / "Preview.jpg";
+            if (lfs::core::native_fs::is_regular_file(jpg_p, ec))
+                cap.preview_image_path = jpg_p;
+            const auto odom_p = cap.root_dir / "odom-realtime.csv";
+            if (lfs::core::native_fs::is_regular_file(odom_p, ec))
+                cap.odometry_path = odom_p;
+        }
+
         if (!cap.device_info_path.empty()) {
             std::ifstream dev_in(lfs::core::native_fs::native_path(cap.device_info_path));
             if (dev_in) {
@@ -175,6 +210,8 @@ namespace lfs::slam {
                 if (!dj.is_discarded()) {
                     cap.model = dj.value("model", cap.model);
                     cap.serial_number = dj.value("SN", std::string{});
+                    if (dj.contains("versions") && dj.at("versions").is_object())
+                        cap.firmware = dj.at("versions").value("firmware", std::string{});
                 }
             }
         }
@@ -194,6 +231,12 @@ namespace lfs::slam {
 
         if (cj.contains("imu") && cj.at("imu").is_array() && !cj.at("imu").empty()) {
             const auto& imu0 = cj.at("imu").at(0);
+            if (imu0.contains("is_calibrated")) {
+                if (imu0.at("is_calibrated").is_boolean())
+                    cap.imu_calibrated = imu0.at("is_calibrated").get<bool>();
+                else if (imu0.at("is_calibrated").is_number())
+                    cap.imu_calibrated = imu0.at("is_calibrated").get<int>() != 0;
+            }
             if (imu0.contains("lidar_to_imu_transform")) {
                 const auto& xform = imu0.at("lidar_to_imu_transform");
                 cap.R_imu_lidar = readMat3(xform.at("rotation"));
@@ -279,6 +322,14 @@ namespace lfs::slam {
         const bool has_lidar = ch_lidar.has_value() && (!has_stats || lidar_count > 0);
         const bool ready = has_lidar && has_imu && !cap.cameras.empty();
 
+        const io::TersusMetadataYaml yaml_meta =
+            !cap.metadata_yaml_path.empty() ? io::loadTersusMetadataYaml(cap.metadata_yaml_path) : io::TersusMetadataYaml{};
+        const io::TersusOdometry odom =
+            !cap.odometry_path.empty() ? io::loadTersusOdometry(cap.odometry_path, summary.start_time_ns) : io::TersusOdometry{};
+        json at_rest_json = json::array();
+        for (const auto& [t0, t1] : odom.at_rest_spans)
+            at_rest_json.push_back({t0, t1});
+
         RecordingMetadata meta;
         meta.source = cap.root_dir;
         auto& report = meta.report;
@@ -286,9 +337,23 @@ namespace lfs::slam {
             {"requested_vendor", cameraVendorName(vendor)},
             {"vendor", "tersus_mvp_s1"},
             {"product", "Tersus " + cap.model + (cap.serial_number.empty() ? "" : (" (" + cap.serial_number + ")"))},
+            {"model", cap.model},
+            {"serial_number", cap.serial_number},
+            {"firmware", cap.firmware},
+            {"calibration_time", cap.calibration_time},
+            {"imu_calibrated", cap.imu_calibrated},
+            {"capture_time", yaml_meta.start_time},
+            {"rtk_fixed_ratio", yaml_meta.rtk_fixed_ratio},
             {"input_kind", "lidar_rig_mcap"},
             {"mcap_path", core::path_to_utf8(cap.mcap_path)},
+            {"mcap_start_ns", summary.start_time_ns},
             {"calibration_path", core::path_to_utf8(cap.calibration_path)},
+            {"preview_cloud_path", cap.preview_cloud_path.empty() ? std::string{} : core::path_to_utf8(cap.preview_cloud_path)},
+            {"preview_image_path", cap.preview_image_path.empty() ? std::string{} : core::path_to_utf8(cap.preview_image_path)},
+            {"odometry_path", cap.odometry_path.empty() ? std::string{} : core::path_to_utf8(cap.odometry_path)},
+            {"path_length_m", odom.path_length_m},
+            {"at_rest_spans", std::move(at_rest_json)},
+            {"folder_bytes", computeFolderBytes(cap.root_dir)},
             {"has_lidar", has_lidar},
             {"has_imu", has_imu},
             {"lidar_scans", lidar_count},

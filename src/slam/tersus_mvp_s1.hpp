@@ -46,9 +46,15 @@ namespace lfs::slam {
         std::filesystem::path mcap_path;
         std::filesystem::path calibration_path;
         std::filesystem::path device_info_path;
+        std::filesystem::path metadata_yaml_path;
+        std::filesystem::path preview_cloud_path;
+        std::filesystem::path preview_image_path;
+        std::filesystem::path odometry_path;
         std::string model = "MVP-S1";
         std::string serial_number;
+        std::string firmware;
         std::string calibration_time;
+        bool imu_calibrated = false;
 
         // LiDAR-to-IMU transform: p_imu = R_imu_lidar * p_lidar + t_imu_lidar.
         Eigen::Matrix3d R_imu_lidar = Eigen::Matrix3d::Identity();

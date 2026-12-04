@@ -37,7 +37,10 @@ add_library(lfs_slam STATIC
     engine/initializer.cpp
     engine/slam_engine.cpp
     tracker.cpp
+    capture_mask.cpp
     capture_motion.cpp
+    capture_ops.cpp
+    capture_source.cpp
     colmap_export.cpp
     session.cpp
     preview.cpp

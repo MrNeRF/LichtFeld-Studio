@@ -11,9 +11,11 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <io/capture_range.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <slam/capture_mask.hpp>
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
@@ -33,6 +35,45 @@ namespace lfs::slam {
                                                     On };
     SurfaceConsolidationMode surfaceConsolidationModeFromString(std::string_view value);
     const char* surfaceConsolidationModeName(SurfaceConsolidationMode value);
+
+    enum class SlamPhase : uint8_t {
+        Idle = 0,
+        Opening = 1,
+        Initializing = 2,
+        Tracking = 3,
+        LoopClosure = 4,
+        Refining = 5,
+        Colorizing = 6,
+        Finished = 7,
+        Stopped = 8,
+        Error = 9,
+    };
+    inline const char* slamPhaseName(const SlamPhase phase) noexcept {
+        switch (phase) {
+        case SlamPhase::Idle:
+            return "idle";
+        case SlamPhase::Opening:
+            return "opening";
+        case SlamPhase::Initializing:
+            return "initializing";
+        case SlamPhase::Tracking:
+            return "tracking";
+        case SlamPhase::LoopClosure:
+            return "loop_closure";
+        case SlamPhase::Refining:
+            return "refining";
+        case SlamPhase::Colorizing:
+            return "colorizing";
+        case SlamPhase::Finished:
+            return "finished";
+        case SlamPhase::Stopped:
+            return "stopped";
+        case SlamPhase::Error:
+            return "error";
+        }
+        return "idle";
+    }
+
     struct Options {
         std::filesystem::path video;
         std::filesystem::path calibration;
@@ -69,11 +110,13 @@ namespace lfs::slam {
         std::string depth_calibration = "scale";    // affine: z' = a*z+b. scale: z' = a*z, b = 0.
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;
-        double sparse_publish_interval = 0.1; // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
-        double rig_display_interval_s = 0.5;  // Periodic rig display sample interval.
-        int rig_face_size = 512;              // Rectified cubemap face extent for dual-fisheye depth & export.
-        size_t maximum_frames = 0;            // Optional frame limit; zero means the entire source.
-        double start_timestamp = 0;           // Original source time; zero starts at the beginning.
+        double sparse_publish_interval = 0.1;                 // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
+        double rig_display_interval_s = 0.5;                  // Periodic rig display sample interval.
+        int rig_face_size = 512;                              // Rectified cubemap face extent for dual-fisheye depth & export.
+        size_t maximum_frames = 0;                            // Optional frame limit; zero means the entire source.
+        double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
+        io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
 
@@ -413,14 +456,19 @@ namespace lfs::slam {
         uint64_t depth_completed_ns = 0;
         double depth_source_timestamp = 0, depth_work_source_timestamp = 0;
         bool running = false, paused = false;
+        SlamPhase phase = SlamPhase::Idle;
         double startup_progress = 0.0;
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
         size_t frames = 0, tracked_frames = 0, lost_frames = 0, features = 0, inliers = 0, keyframes = 0, map_points = 0;
+        size_t masked_keypoints_rejected = 0;
+        size_t masked_keypoints_in_mask = 0;
         size_t orientation_samples = 0, orientation_predictions = 0;
         size_t acceleration_predictions = 0;
         double timestamp = 0, duration = 0, rmse = 0, processing_ms = 0;
+        double lidar_rmse_m = 0;
+        double reprojection_median_px = 0;
         double feature_ms = 0, tracking_ms = 0, publish_ms = 0;
         double decode_ms = 0, conversion_ms = 0, map_lock_wait_ms = 0, jpeg_ms = 0;
         double jpeg_ms_median = 0, jpeg_ms_mean = 0, jpeg_ms_p95 = 0;

@@ -261,10 +261,16 @@ namespace lfs::slam::lidar {
 
     struct CapturedCameraFrame {
         size_t pair_index = 0;
+        uint64_t source_frame_index = 0;
         size_t lens_index = 0;
         uint64_t timestamp_ns = 0;
         std::filesystem::path staged_jpg_path;
         PreviewImageBuffer preview;
+
+        // Per-frame unified low-resolution validity mask (fisheye + rim + static paint + per-frame paint/SAM2).
+        std::vector<uint8_t> unified_lowres_mask;
+        int unified_mask_w = 0;
+        int unified_mask_h = 0;
 
         // Visual-LiDAR BA feature storage (cleared immediately after BA completes).
         std::vector<Eigen::Vector2d> kp_xy;
@@ -273,6 +279,7 @@ namespace lfs::slam::lidar {
 
     struct CapturedRigPair {
         size_t pair_index = 0;
+        uint64_t source_pair_index = 0;
         uint64_t timestamp_ns = 0;
         Eigen::Matrix3d R_WI_lidar = Eigen::Matrix3d::Identity();
         Eigen::Vector3d p_WI_lidar = Eigen::Vector3d::Zero();

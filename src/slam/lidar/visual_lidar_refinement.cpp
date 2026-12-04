@@ -454,7 +454,8 @@ namespace lfs::slam::lidar {
         const std::array<int, 2>& mask_w,
         const std::array<int, 2>& mask_h,
         const LioParams& params,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const CaptureMaskSpec* capture_masks) {
         VisualRefinementStats stats;
         if (rig_pairs.size() < 4 || cam_frames.size() < 4 || cap.cameras.size() < 2)
             return stats;
@@ -532,26 +533,46 @@ namespace lfs::slam::lidar {
 
                     const double sx = double(cam.width) / double(dw);
                     const double sy = double(cam.height) / double(dh);
-                    const auto& lmask = lowres_masks[cf.lens_index];
-                    const int mw = mask_w[cf.lens_index];
-                    const int mh = mask_h[cf.lens_index];
+                    const bool has_frame_lowres = !cf.unified_lowres_mask.empty() &&
+                                                  cf.unified_mask_w > 0 && cf.unified_mask_h > 0;
+                    const auto& lmask = has_frame_lowres ? cf.unified_lowres_mask : lowres_masks[cf.lens_index];
+                    const int mw = has_frame_lowres ? cf.unified_mask_w : mask_w[cf.lens_index];
+                    const int mh = has_frame_lowres ? cf.unified_mask_h : mask_h[cf.lens_index];
 
                     std::vector<size_t> kept;
                     kept.reserve(raw_kps.size());
                     for (size_t k = 0; k < raw_kps.size(); ++k) {
                         const double u = double(raw_kps[k].pt.x) * sx;
                         const double v = double(raw_kps[k].pt.y) * sy;
-                        if (!lmask.empty() && mw > 0 && mh > 0) {
+                        const double u_norm = u / double(cam.width);
+                        const double v_norm = v / double(cam.height);
+                        bool masked_out = false;
+                        if (capture_masks) {
+                            if (!capture_masks->isPixelValid(
+                                    cf.lens_index, cf.source_frame_index, u_norm, v_norm,
+                                    lmask.empty() ? nullptr : lmask.data(), mw, mh, 2)) {
+                                masked_out = true;
+                            }
+                        } else if (!lmask.empty() && mw > 0 && mh > 0) {
                             const int mx = std::clamp(int(u * double(mw) / double(cam.width)), 0, mw - 1);
                             const int my = std::clamp(int(v * double(mh) / double(cam.height)), 0, mh - 1);
                             if (lmask[size_t(my) * size_t(mw) + size_t(mx)] == 0)
-                                continue;
+                                masked_out = true;
+                        }
+                        if (masked_out) {
+                            ++stats.masked_keypoints_rejected;
+                            continue;
                         }
                         Eigen::Vector3d ray;
                         if (!unprojectFisheyeRay(rcal, u, v, ray))
                             continue;
                         if (std::acos(std::clamp(ray.z(), -1.0, 1.0)) > 1.48)
                             continue;
+                        if (capture_masks &&
+                            !capture_masks->isPixelValid(cf.lens_index, cf.source_frame_index, u_norm, v_norm,
+                                                         lmask.empty() ? nullptr : lmask.data(), mw, mh, 0)) {
+                            ++stats.masked_keypoints_in_mask;
+                        }
                         kept.push_back(k);
                     }
 
@@ -961,6 +982,8 @@ namespace lfs::slam::lidar {
         // 5. Run LiDAR-anchored Schur-complement fisheye BA.
         auto ba_stats = optimizeVisualLidarBa(rig_pairs, cap.cameras, tracks, stop);
         ba_stats.optimal_dt_ms = stats.optimal_dt_ms;
+        ba_stats.masked_keypoints_rejected = stats.masked_keypoints_rejected;
+        ba_stats.masked_keypoints_in_mask = stats.masked_keypoints_in_mask;
 
         const double elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
         LOG_INFO("LiDAR-Visual BA complete in {:.2f}s: {} tracks ({} obs), "

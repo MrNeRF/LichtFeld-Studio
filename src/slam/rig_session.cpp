@@ -1896,10 +1896,32 @@ namespace lfs::slam {
         auto& p = *impl_;
         if (p.options.maximum_frames && p.prepared_pairs >= p.options.maximum_frames)
             return false;
-        if (!p.video->next(prepared.frame, p.next_time))
-            return false;
+        while (true) {
+            if (!p.video->next(prepared.frame, p.next_time))
+                return false;
+            p.next_time = prepared.frame.timestamp + 1.0 / p.options.target_fps - 0.001;
+            if (!p.options.range.isDefault(p.duration)) {
+                if (p.options.range.out_time > 0.0 && prepared.frame.timestamp > p.options.range.out_time + 1e-3)
+                    return false;
+                if (!p.options.range.isTimeKept(prepared.frame.timestamp, 1e-3))
+                    continue;
+            }
+            break;
+        }
+        if (p.options.capture_masks && p.options.capture_masks->hasExternalMasks()) {
+            for (unsigned lens = 0; lens < 2; ++lens) {
+                auto& cam = prepared.frame.cameras[lens];
+                if (!cam.rgb.is_valid() || cam.rgb.ndim() < 2)
+                    continue;
+                const int mh = static_cast<int>(cam.rgb.shape()[0]);
+                const int mw = static_cast<int>(cam.rgb.shape()[1]);
+                if (p.options.capture_masks->hasExternalMasksForLens(lens)) {
+                    cam.mask = p.options.capture_masks->composeNativeValidMask(
+                        lens, prepared.frame.pair_index, mw, mh, cam.mask);
+                }
+            }
+        }
         prepared.timing.decoded_ns = now_ns();
-        p.next_time = prepared.frame.timestamp + 1.0 / p.options.target_fps - 0.001;
         ++p.prepared_pairs;
         return true;
     }
