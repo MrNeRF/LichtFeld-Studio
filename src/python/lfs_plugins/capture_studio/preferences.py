@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from _lfs_path_io import Path
+from _lfs_path_io import Path, logical_path
 from typing import Any
 
 from ..persisted_settings import load_object, write_object
@@ -50,15 +50,15 @@ def set_use_legacy_windows(enabled: bool) -> None:
 
 
 def recent_captures() -> list[str]:
-    return [p for p in read_preferences().get("recent_captures", []) if os.path.exists(p)]
+    return [p for p in read_preferences().get("recent_captures", []) if Path(p).exists()]
 
 
 def record_recent_capture(path: str) -> None:
-    norm = os.path.abspath(str(path).strip())
+    norm = os.path.abspath(logical_path(str(path).strip()))
     if not norm:
         return
     prefs = read_preferences()
-    items = [p for p in prefs.get("recent_captures", []) if os.path.abspath(p) != norm]
+    items = [p for p in prefs.get("recent_captures", []) if os.path.abspath(logical_path(p)) != norm]
     items.insert(0, norm)
     prefs["recent_captures"] = items[:MAX_RECENT_CAPTURES]
     _save_preferences(prefs)
