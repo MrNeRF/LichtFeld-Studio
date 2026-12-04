@@ -2473,7 +2473,6 @@ body {
     padding: 3dp;
     box-sizing: border-box;
     border-width: 1dp;
-    border-radius: 9dp;
     z-index: 4;
     pointer-events: auto;
 }
@@ -2486,7 +2485,6 @@ body {
     height: 24dp;
     flex-shrink: 0;
     margin-right: 2dp;
-    border-radius: 5dp;
     cursor: pointer;
 }
 #ply-source-transport button img { width: 16dp; height: 16dp; }
@@ -2502,7 +2500,6 @@ body {
     margin: 0 2dp;
     padding: 0 5dp;
     border-width: 1dp;
-    border-radius: 5dp;
     white-space: nowrap;
 }
 #ply-source-transport .ply-transport-field input {

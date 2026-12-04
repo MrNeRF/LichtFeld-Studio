@@ -11,10 +11,12 @@
 #include "ipc/view_context.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/render_pass.hpp"
+#include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/visualizer.hpp"
 #include <SDL3/SDL_keycode.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <nlohmann/json.hpp>
@@ -886,22 +888,27 @@ namespace {
         void SetUp() override {
             clock_.time = 1.0;
             MenuBarTitleTest::SetUp();
+            context_->ActivateTheme(lfs::vis::currentThemeId(), true);
             lfs::vis::gui::rml_theme::applyTheme(document_, resource("menubar.rcss"),
                                                  resource("menubar.theme.rcss"));
             context_->Update();
         }
         void expectImmediateSelection(Rml::Element* button) {
             ASSERT_NE(button, nullptr);
-            const auto plain = button->GetProperty("background-color")->ToString();
+            const auto fill = [button] {
+                return std::array{button->GetProperty("background-color")->ToString(),
+                                  button->GetProperty("decorator")->ToString()};
+            };
+            const auto plain = fill();
             for (bool selected : {true, true, false, false, true, false}) {
                 SCOPED_TRACE(::testing::Message() << button->GetId() << " selected=" << selected);
                 button->SetClass("selected", selected);
                 context_->Update();
-                const auto immediate = button->GetProperty("background-color")->ToString();
-                // A cached menu must already have its final color on the change frame.
+                const auto immediate = fill();
+                // A cached menu must already have its final fill on the change frame.
                 clock_.time += 1.0;
                 context_->Update();
-                const auto settled = button->GetProperty("background-color")->ToString();
+                const auto settled = fill();
                 EXPECT_EQ(immediate, settled);
                 if (selected)
                     EXPECT_NE(settled, plain);

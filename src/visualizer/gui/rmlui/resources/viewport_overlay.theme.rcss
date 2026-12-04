@@ -789,11 +789,13 @@
 .side-dock-toggle:active { background-color: @{alpha(overlay.icon,0.20)}; }
 
 #ply-source-transport {
+    border-radius: 9dp;
     @{viewport.toolbar_glass_decor};
     border-color: @{border};
     color: @{text};
     box-shadow: @{viewport.toolbar_shadow};
 }
+#ply-source-transport button { border-radius: 5dp; }
 #ply-source-transport button:hover { background-color: @{toolbar.background}; }
 #ply-source-reverse.active,
 #ply-source-repeat.active { background-color: @{primary}; }
@@ -803,6 +805,7 @@
 #ply-source-frame sliderbar { background-color: @{text}; border-radius: 5dp; }
 
 #ply-source-transport .ply-transport-field {
+    border-radius: 5dp;
     background-color: @{toolbar.background};
     border-color: @{border};
 }

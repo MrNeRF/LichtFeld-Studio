@@ -88,7 +88,8 @@ namespace {
         const auto encoded = encode_temporal_splat_payload(canonical, input);
         ASSERT_TRUE(encoded);
         EXPECT_EQ(encoded->at(6), std::byte{temporal_splat_extended_version});
-        EXPECT_EQ(encoded->at(temporal_splat_header_bytes), std::byte{4});
+        // SPLT v3 uses mask 2 for fractional clip boundaries.
+        EXPECT_EQ(encoded->at(temporal_splat_header_bytes), std::byte{2});
         const auto decoded = parse_temporal_splat_payload(*encoded);
         ASSERT_TRUE(decoded);
         const auto output = decoded->playback().timeline;
