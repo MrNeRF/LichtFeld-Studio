@@ -40,6 +40,7 @@ namespace lfs::vis::cap {
     bool isTransformableNodeType(const core::NodeType type) {
         return type == core::NodeType::DATASET ||
                type == core::NodeType::GROUP ||
+               type == core::NodeType::PLY_SEQUENCE ||
                type == core::NodeType::SPLAT ||
                type == core::NodeType::POINTCLOUD ||
                type == core::NodeType::CROPBOX ||
@@ -924,6 +925,8 @@ namespace lfs::vis::cap {
                     ? core::SplatData::ShNLayout::Canonical
                     : core::SplatData::ShNLayout::Swizzled);
             transformed.set_active_sh_degree(model.get_active_sh_degree());
+            transformed.temporal_rows = model.temporal_rows;
+            transformed.temporal_time_range = model.temporal_time_range;
 
             core::transform(transformed, transform);
 
@@ -955,6 +958,7 @@ namespace lfs::vis::cap {
                     return result;
             }
 
+            model.temporal_rows = std::move(transformed.temporal_rows);
             model.set_scene_scale(transformed.get_scene_scale());
         } catch (const std::exception& exc) {
             // LFS-CENSUS-OK(empty-catch): bake exceptions are converted to a typed error.
@@ -1403,6 +1407,18 @@ namespace lfs::vis::cap {
                 continue;
             }
 
+            if (node->type == core::NodeType::PLY_SEQUENCE) {
+                if (is_identity_transform(node->local_transform.get()) || node->children.empty())
+                    continue;
+                for (const auto child_id : node->children) {
+                    if (scene.isNodeEffectivelyLocked(child_id))
+                        return std::unexpected("Cannot bake a PLY sequence transform while it contains locked frames");
+                }
+                if (std::ranges::find(bake_names, name) == bake_names.end())
+                    bake_names.push_back(name);
+                continue;
+            }
+
             if (!has_bakeable_payload(*node))
                 continue;
 
@@ -1433,6 +1449,24 @@ namespace lfs::vis::cap {
             return depth(lhs) < depth(rhs);
         });
 
+        // Container transforms are pushed down before their children are baked.
+        // Validate temporal payloads first so a mixed selection cannot be applied partially.
+        for (const auto& name : bake_names) {
+            const auto* node = scene.getNode(name);
+            if (!node->model || !node->model->has_temporal_motion())
+                continue;
+            glm::mat4 transform = node->local_transform.get();
+            for (auto parent_id = node->parent_id; parent_id != core::NULL_NODE;) {
+                const auto* parent = scene.getNodeById(parent_id);
+                if (!parent || std::ranges::find(bake_names, parent->name) == bake_names.end())
+                    break;
+                transform = parent->local_transform.get() * transform;
+                parent_id = parent->parent_id;
+            }
+            if (!core::supports_temporal_splat_transform(transform))
+                return std::unexpected("Cannot bake non-uniform or reflected scale into temporal motion: " + name);
+        }
+
         if (bake_names.empty())
             return std::unexpected("No bakeable node transforms selected");
 
@@ -1454,6 +1488,13 @@ namespace lfs::vis::cap {
                 // Children are baked in later iterations, after their local transforms include this one.
                 preserve_child_world_transforms(scene_manager, *node, local_transform);
                 scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+                continue;
+            }
+            if (node->type == core::NodeType::PLY_SEQUENCE) {
+                // Keep streamed frames lazy: move the transform into their scene nodes.
+                preserve_child_world_transforms(scene_manager, *node, local_transform);
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+                ++baked_count;
                 continue;
             }
             if (node->model) {

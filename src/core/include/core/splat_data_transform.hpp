@@ -26,6 +26,9 @@ namespace lfs::core {
     struct PointCloud;
     struct CropPolygonData;
 
+    // Temporal motion can absorb a translation, rotation, and positive uniform scale.
+    [[nodiscard]] LFS_CORE_API bool supports_temporal_splat_transform(const glm::mat4& transform_matrix);
+
     /**
      * @brief Apply a transformation matrix to SplatData
      * @param splat_data The splat data to transform (modified in-place)
