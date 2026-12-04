@@ -176,8 +176,10 @@ class CaptureRailPanel(Panel):
         b("handed_off", lambda: st().handoff_phase == "handed_off")
         b("export_note", self._export_note)
 
-        b("has_error", lambda: bool(st().error))
-        b("error_text", lambda: st().error)
+        b("has_error", lambda: bool(st().error) or st().frame_preview_failed)
+        b("error_text", lambda: st().error or (
+            lf.ui.tr("image_preview.load_failed") if st().frame_preview_failed else ""
+        ))
 
         events = {
             "stage1": lambda: st().open_stage(1),
