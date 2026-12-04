@@ -122,6 +122,7 @@ class CaptureTimelinePanel(Panel):
 
     def on_unmount(self, doc):
         s = studio_mod.get()
+        self._finish_drag(s, commit=False)
         if s.timeline_doc is doc:
             s.timeline_doc = None
             s.timeline_handle = None
@@ -146,6 +147,7 @@ class CaptureTimelinePanel(Panel):
             if nxt >= s.range_out:
                 self._playing = False
             s.seek(min(nxt, s.range_out))
+        self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
         self._update_lanes(doc, s)
@@ -476,7 +478,7 @@ class CaptureTimelinePanel(Panel):
 
     def _on_well_down(self, lens: int, event):
         s = studio_mod.get()
-        if s.timeline_mode != "mask" or s.slam_phase != "ready":
+        if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
         uv = self._well_norm(lens, event)
         if uv is None:
@@ -484,10 +486,10 @@ class CaptureTimelinePanel(Panel):
         u, v = uv
         btn = int(event.get_parameter("button", "0"))
         if s.mask_tool in ("paint", "erase"):
-            self._drag = ("brush", lens)
+            self._drag = ("brush", lens, (s.source, s.frame))
             s.brush_start(lens, u, v)
         elif s.mask_tool == "box":
-            self._drag = ("box", lens, u, v, u, v)
+            self._drag = ("box", lens, u, v, u, v, (s.source, s.frame))
             s.wells_rev += 1
             s.touch(rail=False)
         else:
@@ -507,6 +509,8 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         s = studio_mod.get()
+        if self._cancel_stale_mask_drag(s):
+            return
         kind = self._drag[0]
         if kind == "scrub":
             t, _, _ = self._lane_time(event)
@@ -526,20 +530,37 @@ class CaptureTimelinePanel(Panel):
             lens, u0, v0 = self._drag[1], self._drag[2], self._drag[3]
             uv = self._well_norm(lens, event)
             if uv is not None:
-                self._drag = ("box", lens, u0, v0, uv[0], uv[1])
+                self._drag = ("box", lens, u0, v0, uv[0], uv[1], self._drag[-1])
                 s.wells_rev += 1
                 lf.ui.request_redraw()
 
     def _on_up(self, _event):
+        s = studio_mod.get()
+        if not self._cancel_stale_mask_drag(s):
+            self._finish_drag(s, commit=True)
+
+    def _cancel_stale_mask_drag(self, s):
+        if self._drag is None or self._drag[0] not in ("brush", "box"):
+            return False
+        source, frame = self._drag[-1]
+        if (source is s.source and frame == s.frame == s.displayed[0]
+                and s.timeline_mode == "mask" and s.stage == 3 and s.slam_phase == "ready"):
+            return False
+        self._finish_drag(s, commit=False)
+        return True
+
+    def _finish_drag(self, s, *, commit):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
-        s = studio_mod.get()
         if drag[0] == "brush":
-            s.brush_end()
+            if drag[-1][0] is s.source:
+                s.brush_end()
         elif drag[0] == "box":
-            _, lens, u0, v0, u1, v1 = drag
-            s.mask_box(lens, u0, v0, u1, v1)
+            s.wells_rev += 1
+            if commit:
+                s.mask_box(*drag[1:6])
+            lf.ui.request_redraw()
 
     def _toggle_play(self):
         self._playing = not self._playing

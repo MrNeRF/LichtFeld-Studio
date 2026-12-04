@@ -124,6 +124,7 @@ class CaptureStudio(SlamHandoffMixin):
         self.preview_point_count = 0
         self.playhead = 0.0
         self.frame = 0
+        self.frame_preview_failed = False
         self.displayed: tuple[int, lf.Tensor | None, lf.Tensor | None] = (-1, None, None)
 
         # Canonical CaptureRange
@@ -597,6 +598,9 @@ class CaptureStudio(SlamHandoffMixin):
         if source is None or self.frame_count <= 0:
             return
         idx = max(0, min(self.frame_count - 1, int(idx)))
+        if self.frame_preview_failed:
+            self.frame_preview_failed = False
+            self.touch()
         with self._frame_lock:
             self._pending_frame = (source, idx)
             if self._frame_worker_busy:
@@ -617,10 +621,10 @@ class CaptureStudio(SlamHandoffMixin):
             try:
                 img0 = src.read_preview(0, idx, mk.PREVIEW_PX)
                 img1 = src.read_preview(1, idx, mk.PREVIEW_PX) if src.lens_count > 1 else None
-                with self._frame_lock:
-                    self._ready_frame = (src, idx, img0, img1)
             except Exception:
-                pass
+                img0, img1 = None, None
+            with self._frame_lock:
+                self._ready_frame = (src, idx, img0, img1)
 
     def _poll_frame_decode(self) -> bool:
         with self._frame_lock:
@@ -628,13 +632,20 @@ class CaptureStudio(SlamHandoffMixin):
         if ready is None:
             return False
         source, index, left, right = ready
-        if source is not self.source or left is None:
+        if source is not self.source:
             return False
+        if left is None:
+            if index != self.frame or self.frame_preview_failed:
+                return False
+            self.frame_preview_failed = True
+            return True
         # Range scrubbing can display the latest decoded image while the
         # playhead moves. Mask controls require the exact selected frame.
         if self.stage == 3 and index != self.frame:
             return False
         self.displayed = (index, left, right)
+        if index == self.frame:
+            self.frame_preview_failed = False
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
@@ -651,6 +662,8 @@ class CaptureStudio(SlamHandoffMixin):
             if self.stage == 3:
                 self._update_coverage()
                 self.wells_rev += 1
+        elif self.frame_preview_failed:
+            self.request_frame_decode(idx)
         self.touch(rail=False)
 
     def step(self, delta: int) -> None:
