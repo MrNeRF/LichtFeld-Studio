@@ -491,10 +491,10 @@ namespace {
         broken.packets[1].bytes = {0x1a, 6, 0x0a, 4, 0x10, 1, 0x10, 2};
         const auto repeated = interpretDjiMetadata(broken);
         require(repeated && (*repeated)[1].camera_timestamp == 2, "last singular scalar wins");
-        broken.packets[1].bytes = {0x1a, 4, 0x12, 2, 0x4a, 0, 0x7a, 3, 0xff, 0xff, 0xff};
+        broken.packets[1].bytes = {0x1a, 6, 0x12, 4, 0x4a, 0, 0x52, 0, 0x7a, 3, 0xff, 0xff, 0xff};
         const auto unknown = interpretDjiMetadata(broken);
-        require(unknown && !(*unknown)[1].quaternion_wxyz && !(*unknown)[1].iso,
-                "empty attitude stays absent and unknown fields are ignored");
+        require(unknown && !(*unknown)[1].quaternion_wxyz && !(*unknown)[1].accelerometer_xyz && !(*unknown)[1].iso,
+                "empty Action sensor messages stay absent and unknown fields are ignored");
         auto timed = broken;
         timed.packets.resize(4);
         for (std::size_t i = 1; i < timed.packets.size(); ++i)
