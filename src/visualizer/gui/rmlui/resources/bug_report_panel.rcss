@@ -89,7 +89,6 @@
 }
 
 .bugreport-radio-option:hover {
-    background-color: rgba(137, 180, 250, 24);
 }
 
 .bugreport-radio-option span {
@@ -178,7 +177,6 @@
 .bugreport-counter.over-limit,
 .bugreport-error,
 .bugreport-error-detail {
-    color: #e06c75;
 }
 
 .bugreport-checkbox {
