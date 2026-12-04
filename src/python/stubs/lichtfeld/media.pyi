@@ -733,7 +733,7 @@ class MediaDescription:
 
     def dji_metadata_json(self) -> str:
         """
-        Interpret collected DJI Action 4/5 djmd packets. Returns one sample per packet, with camera timestamps in microseconds since power-up.
+        Interpret collected djmd packets from supported DJI cameras. Returns one sample per packet, with camera timestamps in microseconds since power-up.
         """
 
     def dji_frame_metadata(self) -> DjiFrameMetadata:

@@ -2042,6 +2042,19 @@ class IngestCLI(unittest.TestCase):
         path.write_bytes(original.replace(b"dvtm_ac204.proto", b"dvtm_ac203.proto"))
         action4, _ = self.invoke("probe", path, "--timed-stream", "0", "--dji-metadata")
         self.assertEqual(action4["media"]["dji_metadata"], interpreted["media"]["dji_metadata"])
+        for schema, version in (
+            (b"dvtm_oq101.proto", b"2.0.5"),
+            (b"dvtm_oq101.proto", b"2.0.7"),
+            (b"dvtm_OQ102.proto", b"2.1.6"),
+        ):
+            with self.subTest(schema=schema, version=version):
+                path.write_bytes(original.replace(b"dvtm_ac204.proto", schema, 1).replace(b"\x1a\x052.0.1", b"\x1a\x05" + version, 1))
+                decoded, _ = self.invoke("probe", path, "--timed-stream", "0", "--dji-metadata")
+                expected = samples
+                if schema == b"dvtm_OQ102.proto":
+                    expected = [dict(sample, quaternion_wxyz=None, accelerometer_xyz=None, gps_status=None) for sample in samples]
+                self.assertEqual(decoded["media"]["dji_metadata"]["samples"], expected)
+
         path.write_bytes(original.replace(b"dvtm_ac204.proto", b"dvtm_XXXXX.proto"))
         rejected, _ = self.invoke("probe", path, "--timed-stream", "0", "--dji-metadata", code=3)
         self.assertEqual(rejected["error"]["code"], "Unsupported")
