@@ -1499,8 +1499,7 @@ namespace lfs::vis::cap {
         };
 
         std::optional<op::TransactionGuard> transaction;
-        if ((!bake_names.empty() && !sequence_names.empty()) ||
-            (!dataset_transform_names.empty() && (!bake_names.empty() || !sequence_names.empty())))
+        if (!bake_names.empty() || (!dataset_transform_names.empty() && !sequence_names.empty()))
             transaction.emplace(std::string(undo_label));
 
         if (!dataset_transform_names.empty())
@@ -1547,13 +1546,9 @@ namespace lfs::vis::cap {
             }
             if (node->model) {
                 if (auto result = bakeSplatTransformPreservingStorage(*node->model, local_transform); !result) {
-                    if (transaction) {
-                        // Undo baked payloads before undoing the container transforms.
-                        record_bake_history();
-                        transaction->rollback();
-                    } else {
-                        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-                    }
+                    // Undo baked payloads before undoing any container transforms.
+                    record_bake_history();
+                    transaction->rollback();
                     return std::unexpected(std::string(result.error().user_message()));
                 }
             } else if (node->point_cloud) {

@@ -3,10 +3,12 @@
 """Native history coverage for numeric transform preview gestures."""
 
 import os
+import struct
 from pathlib import Path
 
 import pytest
 
+from runtime_test_app import isolated_app
 from test_render_capture_camera import _capture
 from test_render_on_demand_idle import _tool
 
@@ -77,6 +79,47 @@ print("NUMERIC_HISTORY_PASS")
     assert "NUMERIC_HISTORY_PASS" in str(result), result
 
 
+def _write_temporal_fixture(path):
+    properties = (
+        "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
+        "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
+        "time_seconds", "log_duration", "is_static", "anchor_x", "anchor_y", "anchor_z",
+        *(f"zeta_{term}_{component}_{axis}"
+          for term in ("base", "c0", "c1", "c2") for component in ("r", "t") for axis in "xyz"),
+    )
+    header = ["ply", "format binary_little_endian 1.0", "comment lichtfeld_time_range 0 2", "element vertex 25"]
+    header += [f"property float {name}" for name in properties]
+    header += ["end_header", ""]
+    row = struct.Struct(f"<{len(properties)}f")
+    with path.open("wb") as file:
+        file.write("\n".join(header).encode("ascii"))
+        for y in range(-2, 3):
+            for x in range(-2, 3):
+                file.write(row.pack(
+                    .25 * x, .19 * y, .06 * x, 1.5, .6, -.5, 2.,
+                    -2.2, -2.6, -2.8, 1., 0., 0., 0.,
+                    .25, 0., 0., 0., 0., 0.,
+                    0., 0., 0., .3, .7, .1,
+                    *([0.] * 18),
+                ))
+
+
+@pytest.fixture
+def temporal_apply_input(tmp_path):
+    endpoint = os.environ.get("LFS_TEST_MCP_ENDPOINT")
+    asset = os.environ.get("LFS_TEST_TEMPORAL_TRANSFORM_ASSET")
+    path = Path(asset).resolve(strict=True) if asset else tmp_path / "animated.ply"
+    if not asset:
+        _write_temporal_fixture(path)
+    if endpoint:
+        yield endpoint, path
+        return
+    if not os.environ.get("LFS_EXECUTABLE"):
+        pytest.skip("requires a built GUI or an isolated MCP endpoint")
+    with isolated_app(tmp_path) as isolated_endpoint:
+        yield isolated_endpoint, path
+
+
 @pytest.mark.parametrize("space", [0, 1], ids=["local", "world"])
 @pytest.mark.parametrize(
     "tool,group,values,retains_node_transform",
@@ -88,15 +131,12 @@ print("NUMERIC_HISTORY_PASS")
     ],
     ids=["translate-x", "rotate-x-90", "uniform-scale", "scale-x"],
 )
-def test_apply_numeric_transform_to_temporal_splat(space, tool, group, values, retains_node_transform):
-    endpoint = os.environ.get("LFS_TEST_MCP_ENDPOINT")
-    fixture = os.environ.get("LFS_TEST_TEMPORAL_TRANSFORM_ASSET")
-    if not endpoint or not fixture:
-        pytest.skip("requires an isolated MCP app and a temporal splat fixture")
-
+def test_apply_numeric_transform_to_temporal_splat(
+    temporal_apply_input, space, tool, group, values, retains_node_transform,
+):
     from PIL import ImageChops, ImageStat
 
-    path = Path(fixture).resolve(strict=True)
+    endpoint, path = temporal_apply_input
     # The runner owns one empty application per case and disposes it on exit.
     existing = _tool(endpoint, "scene.list_nodes")["nodes"]
     assert not any(node["gaussian_count"] for node in existing), "use a fresh app for each case"

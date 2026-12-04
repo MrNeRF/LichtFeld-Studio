@@ -728,6 +728,29 @@ namespace {
         EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
     }
 
+    TEST_F(SceneGraphRegression, BakeSelectedSplatsRollsBackOnLaterPayloadFailure) {
+        auto& scene = manager_->getScene();
+        const auto first = scene.addSplat("first", make_cpu_splat(2, 0.0f));
+        const auto second = scene.addSplat("second", make_cpu_splat(2, 1.0f));
+        ASSERT_NE(first, lfs::core::NULL_NODE);
+        ASSERT_NE(second, lfs::core::NULL_NODE);
+        scene.getMutableNode("second")->model->rotation_raw() =
+            Tensor::zeros({2, 5}, Device::CPU, DataType::Float32);
+        const auto first_means = scene.getNodeById(first)->model->means_raw().to_vector();
+        const auto second_means = scene.getNodeById(second)->model->means_raw().to_vector();
+        const auto matrix = glm::rotate(glm::mat4(1), 0.5f, glm::vec3(1, 0, 0));
+        scene.setNodeTransform(first, matrix);
+        scene.setNodeTransform(second, matrix);
+
+        EXPECT_FALSE(lfs::vis::cap::bakeNodeTransforms(*manager_, {"first", "second"}));
+        EXPECT_EQ(scene.getNodeTransform(first), matrix);
+        EXPECT_EQ(scene.getNodeTransform(second), matrix);
+        EXPECT_EQ(scene.getNodeById(first)->model->means_raw().to_vector(), first_means);
+        EXPECT_EQ(scene.getNodeById(second)->model->means_raw().to_vector(), second_means);
+        EXPECT_FALSE(scene.getNodeById(first)->payload_diverged);
+        EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+    }
+
     TEST_F(SceneGraphRegression, BakeTransformUndoRestoresMeans) {
         auto& scene = manager_->getScene();
         const NodeId node_id = scene.addSplat("bake", make_cpu_splat(2, 1.0f));
