@@ -482,6 +482,17 @@ def set_bottom_dock_active_tab(panel_id: str) -> None:
 def is_bottom_dock_collapsed() -> bool:
     """Return whether the bottom dock is collapsed."""
 
+def set_bottom_dock_collapsed(collapsed: bool) -> None:
+    """Collapse or expand the bottom dock."""
+
+def get_bottom_dock_height() -> float:
+    """Get the bottom dock height in logical pixels."""
+
+def set_bottom_dock_height(height: float, animate_ms: int = 0) -> None:
+    """
+    Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.
+    """
+
 def activate_bottom_dock_tab(panel_id: str) -> None:
     """Activate a bottom-dock panel and reopen the dock if it is collapsed."""
 
@@ -956,6 +967,23 @@ def invoke_hooks(panel: str, section: str, prepend: bool = False) -> None:
 
 def hook(panel: str, section: str, position: str = 'append') -> object:
     """Decorator to register a UI hook for a panel section"""
+
+def add_tick_callback(callback: object) -> None:
+    """Register a callback invoked once per GUI frame on the UI thread."""
+
+def remove_tick_callback(callback: object) -> None:
+    """Unregister a per-frame UI tick callback."""
+
+def on_tick(callback: object) -> object:
+    """Decorator to register a per-frame UI tick callback."""
+
+def add_key_handler(callback: object) -> None:
+    """
+    Register a UI key press handler (logical_key, physical_key, mods, repeat) -> bool.
+    """
+
+def remove_key_handler(callback: object) -> None:
+    """Unregister a UI key press handler."""
 
 class MenuLocation(enum.Enum):
     FILE = 0
@@ -2177,15 +2205,23 @@ class Key(enum.Enum):
 
     END = 520
 
+    B = 547
+
+    E = 550
+
     F = 551
 
     I = 554
 
     M = 558
 
+    O = 560
+
     R = 563
 
     T = 565
+
+    X = 569
 
     _1 = 537
 

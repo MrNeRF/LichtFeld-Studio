@@ -117,8 +117,12 @@ namespace lfs::vis::gui {
             return;
         }
 
-        if (rml_manager_)
+        if (rml_manager_) {
             rml_manager_->releaseCachedVulkanContext(direct_cache_);
+            if (rml_context_)
+                rml_manager_->deactivateInput(rml_context_);
+        }
+        blurFocus();
         visible_ = false;
         wants_input_ = false;
         wants_keyboard_ = false;

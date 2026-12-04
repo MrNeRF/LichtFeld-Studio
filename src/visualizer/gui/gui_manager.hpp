@@ -165,6 +165,8 @@ namespace lfs::vis {
             [[nodiscard]] bool isSequencerVisible() const { return !ui_hidden_ && panel_layout_.isShowSequencer(); }
             void focusMainPanelTab(std::string panel_id) { revealPanel(panel_id); }
             void activateBottomDockTab(const std::string& id) { revealPanel(id, PanelSpace::BottomDock); }
+            void setBottomDockCollapsed(bool collapsed);
+            void setBottomDockHeight(float height, int animate_ms = 0);
             [[nodiscard]] GlobalContextMenu& globalContextMenu() { return *global_context_menu_; }
 
             // State queries

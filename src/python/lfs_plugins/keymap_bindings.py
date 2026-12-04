@@ -22,9 +22,17 @@ class KeymapBindingsSection:
         lf.keymap.ToolMode.VR,
         lf.keymap.ToolMode.EDITOR,
         lf.keymap.ToolMode.IMAGE_PREVIEW,
+        lf.keymap.ToolMode.CAPTURE,
     ]
 
     BINDING_SECTIONS = {
+        "capture": [
+            lf.keymap.Action.CAPTURE_TOGGLE_TIMELINE,
+            lf.keymap.Action.CAPTURE_TOGGLE_MASK_OVERLAY,
+            lf.keymap.Action.CAPTURE_MASK_BRUSH,
+            lf.keymap.Action.CAPTURE_MASK_ERASE,
+            lf.keymap.Action.CAPTURE_EXCLUDE_SPAN,
+        ],
         "image_preview": [lf.keymap.Action.IMAGE_PREVIEW_DELETE, lf.keymap.Action.IMAGE_PREVIEW_GENERATE,
                           lf.keymap.Action.IMAGE_PREVIEW_REMOVE_POINT],
         "editor": [lf.keymap.Action.EDITOR_TOGGLE_KIND, lf.keymap.Action.EDITOR_RUN, lf.keymap.Action.EDITOR_STOP],
@@ -553,6 +561,8 @@ class KeymapBindingsSection:
         tr = lf.ui.tr
         rows = []
 
+        if mode == lf.keymap.ToolMode.CAPTURE:
+            self._append_binding_section(rows, tr("input_settings.mode.capture"), self.BINDING_SECTIONS["capture"], mode)
         if mode == lf.keymap.ToolMode.IMAGE_PREVIEW:
             self._append_binding_section(rows, tr("input_settings.mode.image_preview"), self.BINDING_SECTIONS["image_preview"], mode)
         if mode == lf.keymap.ToolMode.EDITOR:

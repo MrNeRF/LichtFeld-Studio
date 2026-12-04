@@ -50,6 +50,7 @@ v37 e8ed4816389d1b8e5b205e88802730e15db587ae
 v38 d939cd94f9200bec5b867fa250342ded1e512ba6
 v39 3152c3f4709a92873ceb5a674ff937817b1f9a4e
 v40 c729b57caa0127449222aa8c85d8b16ebdd7241d
+v41 b6d4e57b991f61430a381a25acd782dd4579a789
 '''
 SOURCES = dict(row.split() for row in SOURCE_ROWS.splitlines() if row.strip())
 VERSION_OVERRIDES = {"v30": 30}  # v30 changed storage only; defaults match v29_master.

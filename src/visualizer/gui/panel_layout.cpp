@@ -5,6 +5,7 @@
 #include "gui/panel_layout.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "gui/gui_focus_state.hpp"
 #include "gui/panels/python_console_panel.hpp"
 #include "python/python_runtime.hpp"
 #include "visualizer/app_store.hpp"
@@ -115,8 +116,20 @@ namespace lfs::vis::gui {
 
     void PanelLayoutManager::setSideDockCollapsed(const lfs::core::SideDock side, const bool collapsed) {
         if (side == lfs::core::SideDock::Bottom) {
+            const bool was_collapsed = bottom_dock_collapsed_;
             bottom_dock_collapsed_ = collapsed;
             bottom_dock_hovering_edge_ = bottom_dock_resizing_ = false;
+            if (collapsed && !was_collapsed) {
+                bottom_dock_animating_ = false;
+                // Release keyboard/pointer capture held by any bottom-dock panel before hiding it.
+                auto& reg = PanelRegistry::instance();
+                for (const auto& id : reg.get_panel_names(PanelSpace::BottomDock)) {
+                    if (auto panel = reg.get_panel_instance(id))
+                        panel->suspendInput();
+                }
+                guiFocusState().want_capture_keyboard = false;
+                guiFocusState().want_text_input = false;
+            }
             return;
         }
         const bool right = side == lfs::core::SideDock::Right;
@@ -128,6 +141,42 @@ namespace lfs::vis::gui {
             if (collapsed)
                 left_dock_visible_ = false;
         }
+    }
+
+    void PanelLayoutManager::setBottomDockHeight(const float height, const int animate_ms) {
+        if (!std::isfinite(height) || height <= 0.0f)
+            return;
+        const float target = std::max(BOTTOM_DOCK_MIN_HEIGHT, height);
+        if (animate_ms <= 0 || std::abs(target - bottom_dock_height_) < 0.5f) {
+            bottom_dock_height_ = target;
+            bottom_dock_animating_ = false;
+            lfs::python::request_redraw();
+            return;
+        }
+        bottom_dock_anim_start_h_ = bottom_dock_height_;
+        bottom_dock_anim_target_h_ = target;
+        bottom_dock_anim_duration_ms_ = std::clamp(animate_ms, 1, 2000);
+        bottom_dock_anim_start_tp_ = std::chrono::steady_clock::now();
+        bottom_dock_animating_ = true;
+        lfs::python::request_redraw();
+    }
+
+    bool PanelLayoutManager::tickBottomDockAnimation() {
+        if (!bottom_dock_animating_)
+            return false;
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bottom_dock_anim_start_tp_)
+                .count();
+        const double t = std::clamp(elapsed_ms / double(std::max(1, bottom_dock_anim_duration_ms_)), 0.0, 1.0);
+        const double inv = 1.0 - t;
+        const double eased = 1.0 - inv * inv * inv; // cubic ease-out
+        bottom_dock_height_ = static_cast<float>(
+            bottom_dock_anim_start_h_ + (bottom_dock_anim_target_h_ - bottom_dock_anim_start_h_) * eased);
+        if (t >= 1.0) {
+            bottom_dock_height_ = bottom_dock_anim_target_h_;
+            bottom_dock_animating_ = false;
+        }
+        return true;
     }
 
     void PanelLayoutManager::setLeftDockWidth(const float width) {
