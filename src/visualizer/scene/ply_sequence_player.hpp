@@ -132,6 +132,7 @@ namespace lfs::vis {
         [[nodiscard]] std::pair<size_t, size_t> prefetchWindow(size_t limit) const;
         void markFailed(size_t frame, std::optional<double> load_ms = std::nullopt);
         void markCancelled(const PlyStreamResult& result);
+        void adoptRestoredFrame(size_t frame);
         void markResident(const PlyStreamResult& result);
         void markEvicted(size_t frame);
         void recordDisplay(size_t requested, std::optional<size_t> displayed);

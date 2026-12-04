@@ -401,6 +401,17 @@ namespace lfs::vis {
         last_load_ms_ = result.load_ms;
     }
 
+    void PlySequencePlayer::adoptRestoredFrame(const size_t frame) {
+        {
+            std::lock_guard lock(mutex_);
+            setFrameState(frame, PlyStreamFrameState::Resident);
+            failed_frames_.erase(frame);
+            std::erase(requests_, frame);
+        }
+        if (std::ranges::find(resident_frames_, frame) == resident_frames_.end())
+            resident_frames_.push_back(frame);
+    }
+
     void PlySequencePlayer::markResident(const PlyStreamResult& result) {
         std::lock_guard lock(mutex_);
         setFrameState(result.frame_index, PlyStreamFrameState::Resident);
@@ -742,6 +753,12 @@ namespace lfs::vis {
             }
             const auto* frame_node = scene.getNodeById(*resolved_node);
             assert(frame_node);
+            // History may have restored an edited payload while this read was in flight.
+            if (frame_node->model && frame_node->payload_diverged) {
+                adoptRestoredFrame(result.frame_index);
+                continue;
+            }
+
             const std::string node_name = frame_node->name;
             if (!result.model) {
                 if (result.cancelled) {
@@ -880,12 +897,21 @@ namespace lfs::vis {
             return;
 
         const size_t requested_frame = *frame_index;
+        auto& scene = scene_manager.getScene();
+        if (std::ranges::find(resident_frames_, requested_frame) == resident_frames_.end()) {
+            const auto& frame = sequence.frames[requested_frame];
+            if (const auto resolved = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name)) {
+                if (const auto* node = scene.getNodeById(*resolved);
+                    node && node->model && node->payload_diverged) {
+                    adoptRestoredFrame(requested_frame);
+                }
+            }
+        }
         requestWindow(requested_frame, sequence.frames.size(), loop, exporting, playing);
         const auto display_frame = selectDisplayFrame(requested_frame, sequence.frames.size(), playing, loop);
         recordDisplay(requested_frame, display_frame);
         if (!display_frame)
             return;
-        auto& scene = scene_manager.getScene();
         const auto evict_excess = [&] {
             if (resident_frames_.size() <= residentFrameLimit())
                 return;

@@ -3012,6 +3012,23 @@ namespace lfs::vis {
         EXPECT_NE(scene.getNode("frame_1")->model, nullptr);
     }
 
+    TEST_F(SequencerFrameIntegrityTest, InFlightDecodeDoesNotReplaceRestoredEditedFrame) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        unload(viewer, 64);
+        auto& scene = viewer.getSceneManager()->getScene();
+        EXPECT_FALSE(scene.swapNodeModel("frame_64", lfs::test::licht::make_splat(2)));
+        scene.markPayloadDiverged(scene.getNode("frame_64")->id);
+        const auto* restored = scene.getNode("frame_64")->model.get();
+        ASSERT_NE(restored, nullptr);
+
+        stream(viewer, 64);
+        EXPECT_TRUE(isLoaded(viewer, 64));
+        EXPECT_EQ(scene.getNode("frame_64")->model.get(), restored);
+        EXPECT_EQ(scene.getNode("frame_64")->model->size(), 2u);
+        EXPECT_TRUE(scene.getNode("frame_64")->payload_diverged);
+    }
+
     TEST_F(SequencerFrameIntegrityTest, RenamedEditedFramesAreProtectedByUuid) {
         VisualizerImpl viewer(options());
         populate(viewer);
