@@ -109,3 +109,35 @@ def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
     assert state["polls"] == 2
     assert bridge.busy is False
     assert bridge.phase == "idle"
+
+
+def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    fake_lf, _ = _install_fake_lf([])
+    monkeypatch.setitem(sys.modules, "lichtfeld", fake_lf)
+
+    from _lfs_path_io import Path as IoPath
+    from _lfs_path_io import native_path
+    from lfs_plugins.capture_studio import preferences, studio
+
+    monkeypatch.setattr(studio, "lf", fake_lf)
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(settings))
+    capture = IoPath(tmp_path).joinpath(*(["capture_" + "x" * 50] * 6), "測試")
+    capture.mkdir(parents=True)
+    missing = capture / "missing"
+    controller = Mock(session=None, status={}, _jobs={})
+
+    studio.CaptureStudio.open(controller, str(missing))
+    controller.pool.submit.assert_not_called()
+    assert preferences.recent_captures() == []
+
+    studio.CaptureStudio.open(controller, native_path(capture))
+    controller.pool.submit.assert_called_once()
+    assert controller.capture_path == str(capture)
+    assert preferences.recent_captures() == [str(capture)]
+
+    preferences.record_recent_capture(str(missing))
+    assert preferences.recent_captures() == [str(capture)]

@@ -33,7 +33,7 @@ namespace lfs::io {
 
     TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path) {
         TersusMetadataYaml out;
-        std::ifstream in(core::native_fs::native_path(path));
+        std::ifstream in(lfs::core::native_fs::native_path(path));
         if (!in)
             return out;
         std::string line;
@@ -90,7 +90,7 @@ namespace lfs::io {
                                       const double at_rest_speed_mps,
                                       const double at_rest_min_s) {
         TersusOdometry out;
-        std::ifstream in(core::native_fs::native_path(csv_path));
+        std::ifstream in(lfs::core::native_fs::native_path(csv_path));
         if (!in)
             return out;
 

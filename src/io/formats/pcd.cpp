@@ -35,7 +35,7 @@ namespace lfs::io {
         int keep_every,
         const std::array<float, 9>& R) {
         keep_every = std::max(1, keep_every);
-        std::ifstream in(core::native_fs::native_path(path), std::ios::binary);
+        std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!in)
             throw std::runtime_error("Cannot open PCD file: " + core::path_to_utf8(path));
 

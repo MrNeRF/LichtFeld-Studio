@@ -397,7 +397,7 @@ namespace lfs::slam {
             const auto& paths = impl_->image_seq->tracks[lens].image_paths;
             if (frame_index >= paths.size())
                 return {};
-            std::ifstream in(core::native_fs::native_path(paths[frame_index]), std::ios::binary | std::ios::ate);
+            std::ifstream in(lfs::core::native_fs::native_path(paths[frame_index]), std::ios::binary | std::ios::ate);
             if (!in)
                 return {};
             const auto sz = in.tellg();
@@ -733,7 +733,7 @@ namespace lfs::slam {
                                        : std::format("frame_{:06}{}", fi, want_png ? ".png" : ".jpg");
                 const auto out_path = output_dir / fname;
                 if (!want_png && impl_->kind == CaptureSourceKind::TersusMcap) {
-                    std::ofstream out(core::native_fs::native_path(out_path), std::ios::binary);
+                    std::ofstream out(lfs::core::native_fs::native_path(out_path), std::ios::binary);
                     if (!out)
                         throw std::runtime_error("Cannot write exported frame: " + core::path_to_utf8(out_path));
                     out.write(reinterpret_cast<const char*>(encoded.data()),
@@ -971,7 +971,7 @@ namespace lfs::slam {
                         if (bytes.empty())
                             throw std::runtime_error("Failed reading MCAP frame " + std::to_string(src_idx));
                         img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
-                        std::ofstream out(core::native_fs::native_path(img_path), std::ios::binary);
+                        std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
                         if (!out)
                             throw std::runtime_error("Cannot stage frame for SAM 2 tracking: " +
                                                      core::path_to_utf8(img_path));
@@ -986,7 +986,7 @@ namespace lfs::slam {
                     } else if (source->kind() == CaptureSourceKind::ImageFolder) {
                         const auto bytes = source->readEncoded(req.lens, src_idx);
                         img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
-                        std::ofstream out(core::native_fs::native_path(img_path), std::ios::binary);
+                        std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
                         out.write(reinterpret_cast<const char*>(bytes.data()),
                                   static_cast<std::streamsize>(bytes.size()));
                         if (fw <= 0 || fh <= 0) {

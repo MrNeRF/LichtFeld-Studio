@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
+from pathlib import PurePath
 from urllib.parse import quote
 
 import lichtfeld as lf
@@ -314,7 +314,7 @@ class CaptureRailPanel(Panel):
         s = studio_mod.get()
         if not s.capture_path:
             return ""
-        return Path(s.capture_path).name or s.capture_path
+        return PurePath(s.capture_path).name or s.capture_path
 
     @staticmethod
     def _dev_product() -> str:
@@ -407,7 +407,7 @@ class CaptureRailPanel(Panel):
         s = studio_mod.get()
         if not s.capture_path:
             return ""
-        name = Path(s.capture_path).name
+        name = PurePath(s.capture_path).name
         if s.odometry:
             return f"{name} · {s.odometry['path_length_m']:.0f} m"
         return name

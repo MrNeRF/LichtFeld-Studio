@@ -122,7 +122,7 @@ namespace lfs::slam {
         uint64_t computeFolderBytes(const std::filesystem::path& root) noexcept {
             std::error_code ec;
             uint64_t total = 0;
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(
+            for (const auto& entry : lfs::core::native_fs::recursive_directory_iterator(
                      root, std::filesystem::directory_options::skip_permission_denied, ec)) {
                 if (ec) {
                     ec.clear();

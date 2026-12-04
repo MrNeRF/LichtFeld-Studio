@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from _lfs_path_io import Path, logical_path
 from typing import Any
 
 import lichtfeld as lf
@@ -277,8 +277,8 @@ class CaptureStudio(SlamHandoffMixin):
             self.stop_slam()
         self.ensure_hooks()
         self.close_capture()
-        norm = os.path.abspath(str(path))
-        if not os.path.exists(norm):
+        norm = os.path.abspath(logical_path(str(path)))
+        if not Path(norm).exists():
             self.error = lf.ui.tr("capture.err_not_found").format(path=norm)
             self.status[1] = "error"
             self.touch()
