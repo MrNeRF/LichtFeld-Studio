@@ -825,58 +825,181 @@ namespace lfs::python {
         return node_id;
     }
 
+    namespace {
+
+        bool mesh_needs_tangents(const core::MeshData& mesh) {
+            if (mesh.has_tangents() || !mesh.has_texcoords())
+                return false;
+            return std::any_of(mesh.materials.begin(), mesh.materials.end(),
+                               [](const core::Material& mat) { return mat.has_normal_texture(); });
+        }
+
+        int32_t commit_added_mesh(core::Scene* scene,
+                                  const std::string& name,
+                                  std::shared_ptr<core::MeshData> mesh,
+                                  const int32_t parent) {
+            std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+            if (auto* const scene_manager = get_scene_manager()) {
+                history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+            }
+
+            const int32_t node_id = scene->addMesh(name, std::move(mesh), parent);
+            if (node_id == core::NULL_NODE) {
+                return core::NULL_NODE;
+            }
+
+            if (auto* const scene_manager = get_scene_manager()) {
+                ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
+                const auto* const added = scene->getNodeById(node_id);
+                const std::string added_name = added ? added->name : name;
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Mesh",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
+
+            return node_id;
+        }
+
+    } // namespace
+
     int32_t PyScene::add_mesh(const std::string& name,
                               const PyTensor& vertices,
                               const PyTensor& indices,
                               std::optional<PyTensor> colors,
                               std::optional<PyTensor> normals,
-                              const int32_t parent) {
-        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
-            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-        }
-
+                              const int32_t parent,
+                              std::optional<PyTensor> texcoords,
+                              std::optional<PyTensor> tangents,
+                              std::optional<core::Material> material,
+                              std::optional<PyTensor> albedo_tex,
+                              std::optional<PyTensor> normal_tex,
+                              std::optional<PyTensor> metallic_roughness_tex) {
         const auto& verts = vertices.tensor();
         const auto& idx = indices.tensor();
-        assert(verts.shape().rank() == 2 && verts.shape()[1] == 3);
-        assert(idx.shape().rank() == 2 && idx.shape()[1] == 3);
+        if (!verts.is_valid() || verts.ndim() != 2 || verts.shape()[1] != 3)
+            throw nb::value_error("vertices must have shape [V, 3]");
+        if (!idx.is_valid() || idx.ndim() != 2 || idx.shape()[1] != 3)
+            throw nb::value_error("indices must have shape [F, 3]");
 
         auto mesh = std::make_shared<core::MeshData>(
             verts.to(core::DataType::Float32).to(core::Device::CPU),
             idx.to(core::DataType::Int32).to(core::Device::CPU));
 
-        if (colors && colors->tensor().is_valid()) {
+        if (colors && colors->tensor().is_valid() && colors->tensor().numel() > 0) {
             const auto& c = colors->tensor();
             if (c.ndim() != 2 || c.size(0) != verts.size(0) || c.size(1) != 4)
                 throw nb::value_error("colors must have shape [N, 4] matching vertices");
             mesh->colors = c.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        if (normals && normals->tensor().is_valid()) {
+        if (normals && normals->tensor().is_valid() && normals->tensor().numel() > 0) {
             const auto& n = normals->tensor();
-            assert(n.shape().rank() == 2 && n.shape()[1] == 3 && n.shape()[0] == verts.shape()[0]);
+            if (n.ndim() != 2 || n.size(0) != verts.size(0) || n.size(1) != 3)
+                throw nb::value_error("normals must have shape [N, 3] matching vertices");
             mesh->normals = n.to(core::DataType::Float32).to(core::Device::CPU);
         } else {
             mesh->compute_normals();
         }
 
-        const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
-        if (node_id == core::NULL_NODE) {
-            return core::NULL_NODE;
+        if (texcoords && texcoords->tensor().is_valid() && texcoords->tensor().numel() > 0) {
+            const auto& uv = texcoords->tensor();
+            if (uv.ndim() != 2 || uv.size(0) != verts.size(0) || uv.size(1) != 2)
+                throw nb::value_error("texcoords must have shape [N, 2] matching vertices");
+            mesh->texcoords = uv.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        if (auto* const scene_manager = get_scene_manager()) {
-            ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            const auto* const added = scene_->getNodeById(node_id);
-            const std::string added_name = added ? added->name : name;
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Mesh",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+        if (tangents && tangents->tensor().is_valid() && tangents->tensor().numel() > 0) {
+            const auto& t = tangents->tensor();
+            if (t.ndim() != 2 || t.size(0) != verts.size(0) || t.size(1) != 4)
+                throw nb::value_error("tangents must have shape [N, 4] matching vertices");
+            mesh->tangents = t.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        return node_id;
+        const bool has_albedo = albedo_tex && albedo_tex->tensor().is_valid() && albedo_tex->tensor().numel() > 0;
+        const bool has_normal = normal_tex && normal_tex->tensor().is_valid() && normal_tex->tensor().numel() > 0;
+        const bool has_mr =
+            metallic_roughness_tex && metallic_roughness_tex->tensor().is_valid() &&
+            metallic_roughness_tex->tensor().numel() > 0;
+
+        if (material || has_albedo || has_normal || has_mr) {
+            core::Material mat = material.value_or(core::Material{});
+            if (has_albedo) {
+                mesh->texture_images.push_back(tensor_to_texture_image(albedo_tex->tensor(), "albedo_tex"));
+                mat.albedo_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.albedo_tex != 0) {
+                throw nb::value_error("material.albedo_tex requires passing albedo_tex tensor or using MeshData");
+            }
+            if (has_normal) {
+                mesh->texture_images.push_back(tensor_to_texture_image(normal_tex->tensor(), "normal_tex"));
+                mat.normal_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.normal_tex != 0) {
+                throw nb::value_error("material.normal_tex requires passing normal_tex tensor or using MeshData");
+            }
+            if (has_mr) {
+                mesh->texture_images.push_back(
+                    tensor_to_texture_image(metallic_roughness_tex->tensor(), "metallic_roughness_tex"));
+                mat.metallic_roughness_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.metallic_roughness_tex != 0) {
+                throw nb::value_error(
+                    "material.metallic_roughness_tex requires passing metallic_roughness_tex tensor or using MeshData");
+            }
+            mesh->materials.push_back(std::move(mat));
+            validate_mesh_pbr_metadata(*mesh);
+        }
+
+        if (mesh_needs_tangents(*mesh)) {
+            mesh->compute_tangents();
+        }
+
+        return commit_added_mesh(scene_, name, std::move(mesh), parent);
+    }
+
+    int32_t PyScene::add_mesh_data(const std::string& name,
+                                   const PyMeshData& mesh_data,
+                                   const int32_t parent) {
+        const auto& src = *mesh_data.data();
+        src.validate_indices();
+        validate_mesh_pbr_metadata(src);
+
+        auto mesh = std::make_shared<core::MeshData>(
+            src.vertices.to(core::DataType::Float32).to(core::Device::CPU).clone(),
+            src.indices.to(core::DataType::Int32).to(core::Device::CPU).clone());
+
+        const int64_t nv = mesh->vertex_count();
+        if (src.has_colors()) {
+            if (src.colors.ndim() != 2 || src.colors.shape()[0] != nv || src.colors.shape()[1] != 4)
+                throw nb::value_error("MeshData colors must have shape [V, 4]");
+            mesh->colors = src.colors.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+        if (src.has_normals()) {
+            if (src.normals.ndim() != 2 || src.normals.shape()[0] != nv || src.normals.shape()[1] != 3)
+                throw nb::value_error("MeshData normals must have shape [V, 3]");
+            mesh->normals = src.normals.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        } else {
+            mesh->compute_normals();
+        }
+        if (src.has_texcoords()) {
+            if (src.texcoords.ndim() != 2 || src.texcoords.shape()[0] != nv || src.texcoords.shape()[1] != 2)
+                throw nb::value_error("MeshData texcoords must have shape [V, 2]");
+            mesh->texcoords = src.texcoords.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+        if (src.has_tangents()) {
+            if (src.tangents.ndim() != 2 || src.tangents.shape()[0] != nv || src.tangents.shape()[1] != 4)
+                throw nb::value_error("MeshData tangents must have shape [V, 4]");
+            mesh->tangents = src.tangents.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+
+        mesh->materials = src.materials;
+        mesh->submeshes = src.submeshes;
+        mesh->texture_images = src.texture_images;
+
+        if (mesh_needs_tangents(*mesh)) {
+            mesh->compute_tangents();
+        }
+
+        return commit_added_mesh(scene_, name, std::move(mesh), parent);
     }
 
     int32_t PyScene::add_camera_group(const std::string& name, const int32_t parent, const size_t camera_count) {
@@ -1831,7 +1954,13 @@ namespace lfs::python {
             .def_prop_ro("vertex_count", &PyMeshInfo::vertex_count)
             .def_prop_ro("face_count", &PyMeshInfo::face_count)
             .def_prop_ro("has_normals", &PyMeshInfo::has_normals)
-            .def_prop_ro("has_texcoords", &PyMeshInfo::has_texcoords);
+            .def_prop_ro("has_tangents", &PyMeshInfo::has_tangents)
+            .def_prop_ro("has_texcoords", &PyMeshInfo::has_texcoords)
+            .def_prop_ro("has_colors", &PyMeshInfo::has_colors)
+            .def_prop_ro("material_count", &PyMeshInfo::material_count)
+            .def_prop_ro("submesh_count", &PyMeshInfo::submesh_count)
+            .def_prop_ro("texture_count", &PyMeshInfo::texture_count)
+            .def("mesh_data", &PyMeshInfo::mesh_data, "Access the underlying MeshData object");
 
         nb::class_<PyKeyframeData>(m, "KeyframeData")
             .def_ro("keyframe_index", &PyKeyframeData::keyframe_index)
@@ -2100,6 +2229,11 @@ Returns:
                  nb::arg("colors"),
                  nb::arg("parent") = core::NULL_NODE,
                  "Add a point cloud node from [N,3] positions and uint8 or float32 colors; other color dtypes raise ValueError")
+            .def("add_mesh", &PyScene::add_mesh_data,
+                 nb::arg("name"),
+                 nb::arg("mesh_data"),
+                 nb::arg("parent") = core::NULL_NODE,
+                 "Add a mesh node from a MeshData object (preserving materials, submeshes, textures, UVs, and tangents; auto-computes missing normals and normal-map tangents)")
             .def("add_mesh", &PyScene::add_mesh,
                  nb::arg("name"),
                  nb::arg("vertices"),
@@ -2107,7 +2241,13 @@ Returns:
                  nb::arg("colors") = nb::none(),
                  nb::arg("normals") = nb::none(),
                  nb::arg("parent") = core::NULL_NODE,
-                 "Add a mesh node from [V,3] vertices, [F,3] face indices, optional [V,4] colors and [V,3] normals; invalid color shapes raise ValueError")
+                 nb::arg("texcoords") = nb::none(),
+                 nb::arg("tangents") = nb::none(),
+                 nb::arg("material") = nb::none(),
+                 nb::arg("albedo_tex") = nb::none(),
+                 nb::arg("normal_tex") = nb::none(),
+                 nb::arg("metallic_roughness_tex") = nb::none(),
+                 "Add a mesh node from [V,3] vertices, [F,3] face indices, and optional vertex attributes, PBR material, and [H,W,C] tensor textures; invalid shapes or material texture references raise ValueError")
             .def("add_camera_group", &PyScene::add_camera_group,
                  nb::arg("name"),
                  nb::arg("parent"),

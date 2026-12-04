@@ -8,6 +8,7 @@ import numpy
 from numpy.typing import NDArray
 
 import lichtfeld
+import lichtfeld.mesh
 
 
 class SplatData:
@@ -198,7 +199,25 @@ class MeshInfo:
     def has_normals(self) -> bool: ...
 
     @property
+    def has_tangents(self) -> bool: ...
+
+    @property
     def has_texcoords(self) -> bool: ...
+
+    @property
+    def has_colors(self) -> bool: ...
+
+    @property
+    def material_count(self) -> int: ...
+
+    @property
+    def submesh_count(self) -> int: ...
+
+    @property
+    def texture_count(self) -> int: ...
+
+    def mesh_data(self) -> lichtfeld.mesh.MeshData:
+        """Access the underlying MeshData object"""
 
 class KeyframeData:
     @property
@@ -635,9 +654,16 @@ class Scene:
         Add a point cloud node from [N,3] positions and uint8 or float32 colors; other color dtypes raise ValueError
         """
 
-    def add_mesh(self, name: str, vertices: lichtfeld.Tensor, indices: lichtfeld.Tensor, colors: lichtfeld.Tensor | None = None, normals: lichtfeld.Tensor | None = None, parent: int = -1) -> int:
+    @overload
+    def add_mesh(self, name: str, mesh_data: lichtfeld.mesh.MeshData, parent: int = -1) -> int:
         """
-        Add a mesh node from [V,3] vertices, [F,3] face indices, optional [V,4] colors and [V,3] normals; invalid color shapes raise ValueError
+        Add a mesh node from a MeshData object (preserving materials, submeshes, textures, UVs, and tangents; auto-computes missing normals and normal-map tangents)
+        """
+
+    @overload
+    def add_mesh(self, name: str, vertices: lichtfeld.Tensor, indices: lichtfeld.Tensor, colors: lichtfeld.Tensor | None = None, normals: lichtfeld.Tensor | None = None, parent: int = -1, texcoords: lichtfeld.Tensor | None = None, tangents: lichtfeld.Tensor | None = None, material: lichtfeld.mesh.Material | None = None, albedo_tex: lichtfeld.Tensor | None = None, normal_tex: lichtfeld.Tensor | None = None, metallic_roughness_tex: lichtfeld.Tensor | None = None) -> int:
+        """
+        Add a mesh node from [V,3] vertices, [F,3] face indices, and optional vertex attributes, PBR material, and [H,W,C] tensor textures; invalid shapes or material texture references raise ValueError
         """
 
     def add_camera_group(self, name: str, parent: int, camera_count: int) -> int:

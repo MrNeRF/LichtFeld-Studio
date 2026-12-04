@@ -16,6 +16,7 @@ namespace lfs::mcp {
         bool enable_tools = true;
         bool enable_resources = true;
         bool enable_logging = true;
+        std::string instructions;
     };
 
     class LFS_MCP_API McpServer {
@@ -39,6 +40,7 @@ namespace lfs::mcp {
 
         std::atomic<bool> initialized_{false};
         McpCapabilities capabilities_;
+        std::string instructions_;
     };
 
 } // namespace lfs::mcp

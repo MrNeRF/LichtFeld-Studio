@@ -320,3 +320,84 @@ TEST_F(MeshDataTest, DeviceCopyGetsItsOwnId) {
     EXPECT_EQ(copy.vertex_count(), mesh.vertex_count());
     EXPECT_NE(copy.id(), mesh.id()) << "a separate MeshData needs its own cache slot";
 }
+
+TEST_F(MeshDataTest, ComputeTangentsProducesOrthonormalRightHandedBasis) {
+    auto mesh = make_quad();
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f},
+        {4, 2}, Device::CPU);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_normals());
+    ASSERT_TRUE(mesh.has_tangents());
+    ASSERT_EQ(mesh.tangents.shape()[0], 4u);
+    ASSERT_EQ(mesh.tangents.shape()[1], 4u);
+
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_NEAR(tacc(i, 0), 1.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 1), 0.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 2), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(tacc(i, 3), 1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsDetectsFlippedUvHandedness) {
+    auto mesh = make_quad();
+    // Flip V relative to +Y so bitangent points along -Y -> handedness w = -1.
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        {4, 2}, Device::CPU);
+
+    mesh.compute_tangents();
+
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_NEAR(tacc(i, 0), 1.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 1), 0.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 2), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(tacc(i, 3), -1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsRequiresTexcoords) {
+    auto mesh = make_triangle();
+    EXPECT_THROW(mesh.compute_tangents(), std::invalid_argument);
+}
+
+TEST_F(MeshDataTest, ComputeTangentsHandlesDegenerateUvsSafely) {
+    auto mesh = make_triangle();
+    mesh.texcoords = Tensor::zeros({3, 2}, Device::CPU, DataType::Float32);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_tangents());
+    auto nacc = mesh.normals.accessor<float, 2>();
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 3; ++i) {
+        const float tx = tacc(i, 0), ty = tacc(i, 1), tz = tacc(i, 2);
+        const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
+        const float dot = tx * nacc(i, 0) + ty * nacc(i, 1) + tz * nacc(i, 2);
+        EXPECT_NEAR(len, 1.0f, 1e-5f);
+        EXPECT_NEAR(dot, 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(std::abs(tacc(i, 3)), 1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsOnGPUMesh) {
+    auto mesh = make_quad();
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f},
+        {4, 2}, Device::CPU);
+    mesh = mesh.to(Device::GPU);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_tangents());
+    EXPECT_EQ(mesh.tangents.device(), Device::GPU);
+    auto cpu_t = mesh.tangents.to(Device::CPU);
+    auto tacc = cpu_t.accessor<float, 2>();
+    EXPECT_NEAR(tacc(0, 0), 1.0f, 1e-5f);
+    EXPECT_FLOAT_EQ(tacc(0, 3), 1.0f);
+}

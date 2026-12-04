@@ -160,6 +160,10 @@ namespace lfs::mcp {
         server["version"] = result.server_info.version;
         j["serverInfo"] = server;
 
+        if (!result.instructions.empty()) {
+            j["instructions"] = result.instructions;
+        }
+
         return j;
     }
 

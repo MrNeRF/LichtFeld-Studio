@@ -87,6 +87,7 @@ namespace lfs::mcp {
         std::string protocol_version = "2024-11-05";
         McpCapabilities capabilities;
         McpServerInfo server_info;
+        std::string instructions;
     };
 
     struct McpToolInputSchema {
