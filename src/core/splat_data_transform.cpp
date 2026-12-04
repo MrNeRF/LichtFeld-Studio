@@ -335,7 +335,12 @@ namespace lfs::core {
 
     } // namespace
 
-    static bool decompose_similarity(const glm::mat4& transform_matrix, glm::mat3& rot_mat, glm::vec3& scale) {
+    // Parent and child transforms are composed in float32. Allow the resulting
+    // rounding error for temporal motion while keeping the static affine cutoff.
+    constexpr float TEMPORAL_SIMILARITY_TOLERANCE = 1e-5f;
+
+    static bool decompose_similarity(const glm::mat4& transform_matrix, glm::mat3& rot_mat,
+                                     glm::vec3& scale, const float tolerance) {
         rot_mat = glm::mat3(transform_matrix);
         for (int i = 0; i < 3; ++i) {
             scale[i] = glm::length(rot_mat[i]);
@@ -346,17 +351,17 @@ namespace lfs::core {
 
         const float largest_scale = std::max({scale.x, scale.y, scale.z});
         return largest_scale > 0.0f && glm::determinant(rot_mat) > 0.0f &&
-               std::abs(scale.x - scale.y) <= 1e-6f * largest_scale &&
-               std::abs(scale.x - scale.z) <= 1e-6f * largest_scale &&
-               std::abs(glm::dot(rot_mat[0], rot_mat[1])) <= 1e-6f &&
-               std::abs(glm::dot(rot_mat[0], rot_mat[2])) <= 1e-6f &&
-               std::abs(glm::dot(rot_mat[1], rot_mat[2])) <= 1e-6f;
+               std::abs(scale.x - scale.y) <= tolerance * largest_scale &&
+               std::abs(scale.x - scale.z) <= tolerance * largest_scale &&
+               std::abs(glm::dot(rot_mat[0], rot_mat[1])) <= tolerance &&
+               std::abs(glm::dot(rot_mat[0], rot_mat[2])) <= tolerance &&
+               std::abs(glm::dot(rot_mat[1], rot_mat[2])) <= tolerance;
     }
 
     bool supports_temporal_splat_transform(const glm::mat4& transform_matrix) {
         glm::mat3 rotation;
         glm::vec3 scale;
-        return decompose_similarity(transform_matrix, rotation, scale);
+        return decompose_similarity(transform_matrix, rotation, scale, TEMPORAL_SIMILARITY_TOLERANCE);
     }
 
     SplatData& transform(SplatData& splat_data, const glm::mat4& transform_matrix) {
@@ -386,7 +391,8 @@ namespace lfs::core {
 
         glm::mat3 rot_mat;
         glm::vec3 scale;
-        const bool similarity = decompose_similarity(transform_matrix, rot_mat, scale);
+        const float tolerance = splat_data.has_temporal_motion() ? TEMPORAL_SIMILARITY_TOLERANCE : 1e-6f;
+        const bool similarity = decompose_similarity(transform_matrix, rot_mat, scale, tolerance);
         const glm::quat rotation_quat = glm::quat_cast(rot_mat);
         const bool has_rotation = has_significant_rotation(rotation_quat);
 

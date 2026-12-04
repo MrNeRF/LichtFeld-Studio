@@ -7,6 +7,7 @@
 #include "core/scene.hpp"
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "gui/scene_graph_context_actions.hpp"
 #include "operation/undo_entry.hpp"
@@ -564,6 +565,30 @@ namespace {
         ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
         EXPECT_EQ(scene.getNodeByUuid(uuid)->local_transform.get(), glm::mat4(1));
         EXPECT_NE(*scene.getNodeByUuid(uuid)->model->temporal_rows, *rows);
+    }
+
+    TEST_F(SceneGraphRegression, BakeTemporalTransformToleratesFloat32SimilarityDrift) {
+        auto& scene = manager_->getScene();
+        auto model = make_cpu_splat(2, 0.0f);
+        model->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+        model->temporal_rows = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(2);
+        const auto node = scene.addSplat("temporal", std::move(model));
+        ASSERT_NE(node, lfs::core::NULL_NODE);
+
+        auto transform = glm::rotate(glm::mat4(1), .6f, glm::vec3(0, 1, 0));
+        transform[0] *= 2.0f;
+        transform[1] *= 2.0f * (1.0f + 4e-6f);
+        transform[2] *= 2.0f;
+        EXPECT_TRUE(lfs::core::supports_temporal_splat_transform(transform));
+        scene.setNodeTransform(node, transform);
+        EXPECT_TRUE(lfs::vis::cap::bakeNodeTransforms(*manager_, {"temporal"}));
+        EXPECT_EQ(scene.getNodeTransform(node), glm::mat4(1));
+
+        transform[1] *= 1.0f + 1e-4f;
+        EXPECT_FALSE(lfs::core::supports_temporal_splat_transform(transform));
+        scene.setNodeTransform(node, transform);
+        EXPECT_FALSE(lfs::vis::cap::bakeNodeTransforms(*manager_, {"temporal"}));
+        EXPECT_EQ(scene.getNodeTransform(node), transform);
     }
 
     TEST_F(SceneGraphRegression, BakeSequenceHistoryLeavesStreamedFrameStateAlone) {
