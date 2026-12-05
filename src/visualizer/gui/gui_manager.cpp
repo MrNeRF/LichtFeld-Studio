@@ -10500,7 +10500,7 @@ namespace lfs::vis::gui {
             .active_main_tab = panel_layout_.getActiveTab(),
             .ui_visible = !ui_hidden_,
             .right_panel_visible = rightDockRendered(),
-            .bottom_dock_visible = panel_layout_.isBottomDockVisible(),
+            .bottom_dock_visible = panel_layout_.isBottomDockExpanded(),
             .left_dock_visible = panel_layout_.isLeftDockVisible(),
         };
     }

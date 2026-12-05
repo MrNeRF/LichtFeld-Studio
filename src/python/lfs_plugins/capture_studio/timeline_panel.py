@@ -47,6 +47,7 @@ class CaptureTimelinePanel(Panel):
         self._film_job = None
         self._renderer = None
         self._axis_key = None
+        self._playhead_left = None
         self._inset_key = None
 
     def on_bind_model(self, ctx):
@@ -107,6 +108,9 @@ class CaptureTimelinePanel(Panel):
         self._layout_key = None
         self._lane_keys = {}
         self._well_key = [None, None]
+        media = doc.get_element_by_id("cs-media")
+        if media is not None:
+            media.add_event_listener("animationend", lambda _e: self._request_update())
         hit = doc.get_element_by_id("cs-hit")
         if hit is not None:
             hit.add_event_listener("mousedown", self._on_lane_down)
@@ -123,6 +127,7 @@ class CaptureTimelinePanel(Panel):
                 img.add_event_listener("mousemove", lambda e, lens=lens: self._on_well_hover(lens, e))
                 img.add_event_listener("mouseout", lambda _e: studio_mod.get().set_brush_cursor(None, 0.0, 0.0))
         self._axis_key = None
+        self._playhead_left = None
 
     def on_unmount(self, doc):
         s = studio_mod.get()
@@ -141,6 +146,10 @@ class CaptureTimelinePanel(Panel):
         self._handle = None
         self._doc = None
 
+    def _request_update(self):
+        if self._handle is not None:
+            self._handle.request_update()
+
     def on_update(self, doc):
         s = studio_mod.get()
         if self._playing and s.frame_count > 0:
@@ -151,6 +160,8 @@ class CaptureTimelinePanel(Panel):
             if nxt >= s.range_out:
                 self._playing = False
             s.seek(min(nxt, s.range_out))
+            if self._playing:
+                self._request_update()
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
@@ -158,9 +169,7 @@ class CaptureTimelinePanel(Panel):
         self._update_inset(doc, s)
         self._update_axis(doc, s)
         self._update_playhead(doc, s)
-        if s.dirty and self._handle is not None:
-            self._handle.dirty_all()
-        return True
+        return False
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -210,6 +219,7 @@ class CaptureTimelinePanel(Panel):
             if well is not None:
                 well.set_property("height", f"{wells_h:.0f}px")
         self._lane_keys = {}
+        self._request_update()
 
     def _well_image(self, s, lens: int):
         mode = s.timeline_mode
@@ -312,7 +322,7 @@ class CaptureTimelinePanel(Panel):
             return [(i, src.read_preview(0, i, 160)) for i in idxs]
 
         self._film_job = s.pool.submit(_work)
-        self._film_job.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
 
     def _set_tex(self, doc, key_name: str, el_id: str, tensor: lf.Tensor) -> None:
@@ -378,10 +388,13 @@ class CaptureTimelinePanel(Panel):
         if el is None or tex_el is None:
             return
         show = bool(s.suggestion_accepted and s.suggestion is not None and s.timeline_mode == "range" and s.stage == 2)
+        display = "block" if show else "none"
+        if el.get_property("display") != display:
+            el.set_property("display", display)
+            if show:
+                self._request_update()
         if not show:
-            el.set_property("display", "none")
             return
-        el.set_property("display", "block")
         w, h = int(tex_el.absolute_width), int(tex_el.absolute_height)
         if w < 16 or h < 8:
             return
@@ -430,7 +443,10 @@ class CaptureTimelinePanel(Panel):
             else s.playhead
         )
         frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
-        ph.set_property("left", f"{frac * w:.1f}px")
+        left = f"{frac * w:.1f}px"
+        if left != self._playhead_left:
+            ph.set_property("left", left)
+            self._playhead_left = left
 
     # ------------------------------------------------------------------ Mouse interactions
     def _lane_time(self, event) -> tuple[float, float, float]:
@@ -550,7 +566,7 @@ class CaptureTimelinePanel(Panel):
             if uv is not None:
                 self._drag = ("box", lens, u0, v0, uv[0], uv[1], self._drag[-1])
                 s.wells_rev += 1
-                lf.ui.request_redraw()
+                self._request_update()
 
     def _on_up(self, _event):
         s = studio_mod.get()
@@ -578,7 +594,7 @@ class CaptureTimelinePanel(Panel):
             s.wells_rev += 1
             if commit:
                 s.mask_box(*drag[1:6])
-            lf.ui.request_redraw()
+            self._request_update()
 
     def _toggle_play(self):
         self._playing = not self._playing
