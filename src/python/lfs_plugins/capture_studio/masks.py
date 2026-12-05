@@ -45,10 +45,11 @@ def valid_to_masked(valid_mask: Any, out_h: int, out_w: int) -> lf.Tensor | None
 
 
 def stamp_segment(mask: lf.Tensor, p0: tuple[float, float], p1: tuple[float, float],
-                  radius_px: float, value: bool, clip_valid: lf.Tensor | None = None) -> None:
+                  radius_fraction: float, value: bool, clip_valid: lf.Tensor | None = None) -> None:
+    h, w = mask.shape
     lf.capture.stamp_brush_segment(
-        mask, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]),
-        float(radius_px), bool(value), clip_valid,
+        mask, p0[0] * w, p0[1] * h, p1[0] * w, p1[1] * h,
+        radius_fraction * max(h, w), value, clip_valid,
     )
 
 
