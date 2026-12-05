@@ -141,3 +141,42 @@ def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
 
     preferences.record_recent_capture(str(missing))
     assert preferences.recent_captures() == [str(capture)]
+
+
+def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture_studio import masks, studio
+
+    submit = Mock(return_value=7)
+    ui = types.SimpleNamespace(sam_preview_submit=submit)
+    monkeypatch.setattr(masks, "lf", types.SimpleNamespace(io=lf.io, ui=ui))
+    bridge = masks.SamBridge(str(tmp_path))
+    left = lf.Tensor.full([48, 64, 3], 40, device="cpu", dtype="uint8")
+    right = lf.Tensor.full([48, 64, 3], 160, device="cpu", dtype="uint8")
+    source = types.SimpleNamespace(kind="video", read_encoded=Mock(return_value=b""))
+    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller.source = source
+    controller.displayed = (3, left, right)
+    controller.sam = bridge
+    controller.sam_points = {(1, 3): [(0.5, 0.5, True)]}
+    controller.sam_boxes = {}
+    controller.wells_rev = 0
+    controller.touch = Mock()
+    controller.post = lambda callback: callback()
+
+    controller._submit_sam_preview(1, 4)
+    submit.assert_not_called()
+    controller._submit_sam_preview(1, 3)
+
+    source.read_encoded.assert_not_called()
+    submit.assert_called_once()
+    path = Path(submit.call_args.kwargs["path"])
+    assert submit.call_args.kwargs["size_bytes"] == path.stat().st_size > 0
+    assert path.suffix == ".png"
+    # Capture requires at least two images to open a sequence.
+    path.with_name("lens1_frame00004.png").write_bytes(path.read_bytes())
+    staged = lf.capture.open(str(tmp_path)).read_preview(0, 0, 64)
+    assert tuple(staged.shape) == (48, 64, 3)
+    assert staged[24, 32, 0].item() == 160
+    assert bridge.key == (1, 3)
