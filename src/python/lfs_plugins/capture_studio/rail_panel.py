@@ -273,9 +273,7 @@ class CaptureRailPanel(Panel):
                     el.set_property("decorator", f"image({src} cover center)")
                 else:
                     el.remove_property("decorator")
-        if s.dirty and self._handle is not None:
-            self._handle.dirty_all()
-        return True
+        return False
 
     def _build_shelf(self, doc, rows):
         el = doc.get_element_by_id("cs-shelf")
