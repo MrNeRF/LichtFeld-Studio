@@ -342,6 +342,7 @@ namespace lfs::python {
             .def("frame_times", &slam::CaptureSource::frameTimes, nb::arg("lens") = size_t(0))
             .def("nearest_frame", &slam::CaptureSource::nearestFrame, nb::arg("lens"), nb::arg("time_s"))
             .def("capture_time", &slam::CaptureSource::captureTime, nb::arg("raw_timestamp_ns"))
+            .def("image_frame_path", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index) { return core::path_to_utf8(s.imageFramePath(lens, frame_index)); }, nb::arg("lens"), nb::arg("frame_index"), "Original path for an image-folder frame, or an empty string.")
             .def("read_encoded", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index) {
                     std::vector<uint8_t> data;
                     {

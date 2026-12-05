@@ -151,6 +151,9 @@ namespace lfs::slam {
         [[nodiscard]] double captureTime(uint64_t raw_timestamp_ns) const noexcept;
         [[nodiscard]] uint64_t startTimeNs() const noexcept;
 
+        // Original path for an image-folder frame. Empty for other sources or invalid indices.
+        [[nodiscard]] std::filesystem::path imageFramePath(size_t lens, size_t frame_index) const;
+
         // Returns encoded JPEG/image bytes for random-access MCAP and image-folder frames (empty for decoded-only video).
         [[nodiscard]] std::vector<uint8_t> readEncoded(size_t lens, size_t frame_index) const;
 

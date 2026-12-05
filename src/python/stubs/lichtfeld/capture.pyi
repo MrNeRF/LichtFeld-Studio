@@ -237,6 +237,9 @@ class CaptureSource:
 
     def capture_time(self, raw_timestamp_ns: int) -> float: ...
 
+    def image_frame_path(self, lens: int, frame_index: int) -> str:
+        """Original path for an image-folder frame, or an empty string."""
+
     def read_encoded(self, lens: int, frame_index: int) -> bytes: ...
 
     def read_preview(self, lens: int, frame_index: int, max_dim: int = 364) -> object: ...
