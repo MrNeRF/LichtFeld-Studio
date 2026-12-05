@@ -601,7 +601,7 @@ class PreferencesPanel(Panel):
             "mask_overlay_colors",
             [
                 {"index": str(index), "label": lf.ui.tr(f"preferences.mask_overlay_color_{color}")}
-                for index, (color, _value) in enumerate(mask_overlay_preferences.COLORS)
+                for index, color in enumerate(mask_overlay_preferences.COLORS)
             ],
         )
         self._handle.update_record_list(
@@ -775,11 +775,7 @@ class PreferencesPanel(Panel):
 
     @staticmethod
     def _mask_overlay_color_index():
-        current = mask_overlay_preferences.get_color()
-        for index, (color, _value) in enumerate(mask_overlay_preferences.COLORS):
-            if color == current:
-                return str(index)
-        return "0"
+        return str(mask_overlay_preferences.COLORS.index(mask_overlay_preferences.get_color()))
 
     def _set_mask_overlay_color_index(self, value):
         try:
@@ -787,7 +783,7 @@ class PreferencesPanel(Panel):
         except (TypeError, ValueError):
             return
         if 0 <= index < len(mask_overlay_preferences.COLORS):
-            mask_overlay_preferences.set_color(mask_overlay_preferences.COLORS[index][0])
+            mask_overlay_preferences.set_color(mask_overlay_preferences.COLORS[index])
             self._refresh_selection()
 
     def _scale_index(self):

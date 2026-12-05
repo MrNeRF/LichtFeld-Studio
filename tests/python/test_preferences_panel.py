@@ -519,7 +519,7 @@ def test_mask_overlay_color_select_and_appearance_reset(preferences_panel_module
         monkeypatch.setattr(module.lf.ui, name, lambda *_args: None, raising=False)
     from lfs_plugins import mask_overlay_preferences as prefs
     panel = module.PreferencesPanel()
-    red = str([color for color, _ in prefs.COLORS].index("red"))
+    red = str(prefs.COLORS.index("red"))
 
     assert panel._mask_overlay_color_index() == "0"
     panel._set_mask_overlay_color_index(red)

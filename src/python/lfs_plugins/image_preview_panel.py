@@ -1091,20 +1091,19 @@ class ImagePreviewPanel(Panel):
         return max(512, (int(target) + 255) // 256 * 256)
 
     def _sync_mask_overlay_color(self, doc):
-        # Preferences can change the color while the preview is open.
-        color = mask_overlay_preferences.image_color()
+        # Preferences can change the color while the preview is open. A class on
+        # #main-area picks the color for the mask overlay, the SAM overlay and
+        # the filmstrip masks; with no class the theme's accent applies.
+        area = doc.get_element_by_id("main-area") if doc else None
+        if area is None:
+            return
+        color = mask_overlay_preferences.get_color()
         if color == self._mask_overlay_color:
             return
+        for known in mask_overlay_preferences.COLORS:
+            if known != mask_overlay_preferences.DEFAULT:
+                area.set_class(mask_overlay_preferences.css_class(known), known == color)
         self._mask_overlay_color = color
-        # An empty color keeps the theme's accent from the stylesheet.
-        for element_id in ("mask-overlay", "sam-overlay"):
-            element = doc.get_element_by_id(element_id) if doc else None
-            if not element:
-                continue
-            if self._mask_overlay_color:
-                element.set_property("image-color", self._mask_overlay_color)
-            else:
-                element.remove_property("image-color")
 
     def _set_decorator(self, element, cache_key: str, decorator: str):
         if not element:
@@ -1350,7 +1349,7 @@ class ImagePreviewPanel(Panel):
                tuple(i < len(self._mask_paths) and self._mask_paths[i] is not None for i in range(lo, hi)),
                self._mask_inverted,
                self._refresh_revision, self._sam_sequence_revision if self._sam_sequence else None,
-               self._mask_editor.enabled, self._mask_editor.show_proposal, self._mask_overlay_color)
+               self._mask_editor.enabled, self._mask_editor.show_proposal)
         if key == self._filmstrip_range:
             if self._ensure_selection_visible and count:
                 # The unchanged model has had a chance to lay out its spacers.
@@ -1386,7 +1385,6 @@ class ImagePreviewPanel(Panel):
             records.append({"index": i, "label": f"{i + 1:,}" + badge, "name": name,
                             "selected": i == self._current_index,
                             "mask_decorator": mask_decorator,
-                            "mask_color": self._mask_overlay_color or "",
                             "has_mask": i < len(self._mask_paths) and self._mask_paths[i] is not None,
                             "mask_inverted": self._mask_inverted,
                             "decorator": f"image({self._make_preview_url(path, uid, thumb_px)} contain)"})

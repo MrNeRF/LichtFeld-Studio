@@ -70,6 +70,43 @@
     image-color: @{alpha(primary,0.45)};
 }
 
+/* Preferences > Appearance > Mask color. Alpha is 0-255 in RCSS (115 = 45%). */
+#main-area.mask-color-red #mask-overlay,
+#main-area.mask-color-red #sam-overlay,
+#main-area.mask-color-red .thumb-mask {
+    image-color: rgba(255, 40, 40, 115);
+}
+
+#main-area.mask-color-green #mask-overlay,
+#main-area.mask-color-green #sam-overlay,
+#main-area.mask-color-green .thumb-mask {
+    image-color: rgba(40, 220, 70, 115);
+}
+
+#main-area.mask-color-blue #mask-overlay,
+#main-area.mask-color-blue #sam-overlay,
+#main-area.mask-color-blue .thumb-mask {
+    image-color: rgba(40, 110, 255, 115);
+}
+
+#main-area.mask-color-yellow #mask-overlay,
+#main-area.mask-color-yellow #sam-overlay,
+#main-area.mask-color-yellow .thumb-mask {
+    image-color: rgba(255, 220, 0, 115);
+}
+
+#main-area.mask-color-magenta #mask-overlay,
+#main-area.mask-color-magenta #sam-overlay,
+#main-area.mask-color-magenta .thumb-mask {
+    image-color: rgba(255, 40, 220, 115);
+}
+
+#main-area.mask-color-cyan #mask-overlay,
+#main-area.mask-color-cyan #sam-overlay,
+#main-area.mask-color-cyan .thumb-mask {
+    image-color: rgba(0, 220, 255, 115);
+}
+
 #no-image-text,
 .sidebar-header-label-ip,
 .section-label-ip,

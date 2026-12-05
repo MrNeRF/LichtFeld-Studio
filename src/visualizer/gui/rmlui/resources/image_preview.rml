@@ -72,8 +72,7 @@
                 data-attr-title="thumb.name"
                 data-attr-data-index="thumb.index"
                 data-style-decorator="thumb.decorator">
-          <span class="thumb-mask" data-style-decorator="thumb.mask_decorator"
-                data-style-image-color="thumb.mask_color"></span>
+          <span class="thumb-mask" data-style-decorator="thumb.mask_decorator"></span>
           <span class="thumb-index">{{ thumb.label }}</span>
           <img class="thumb-mask-icon" sprite="icon-mask"
                data-if="thumb.has_mask"
