@@ -222,15 +222,22 @@ class SamBridge:
         self,
         lens: int,
         frame_idx: int,
-        encoded_bytes: bytes,
+        image: bytes | lf.Tensor,
         points: list[tuple[float, float, bool]],
         box: tuple[float, float, float, float] | None,
         out_shape: tuple[int, int],
     ) -> int:
         os.makedirs(self.work_dir, exist_ok=True)
-        img_path = os.path.join(self.work_dir, f"lens{lens}_frame{frame_idx:05d}.jpg")
-        with open(img_path, "wb") as fh:
-            fh.write(encoded_bytes)
+        frame_name = f"lens{lens}_frame{frame_idx:05d}"
+        if isinstance(image, bytes):
+            if not image:
+                raise ValueError(lf.ui.tr("image_preview.load_failed"))
+            img_path = os.path.join(self.work_dir, frame_name + ".jpg")
+            with open(img_path, "wb") as fh:
+                fh.write(image)
+        else:
+            img_path = os.path.join(self.work_dir, frame_name + ".png")
+            lf.io.save_image(img_path, image.to("float32") / 255.0, include_provenance=False)
         st = os.stat(img_path)
         self._closing = False
         self._close_pending = False

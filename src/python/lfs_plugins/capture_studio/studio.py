@@ -1039,14 +1039,23 @@ class CaptureStudio(SlamHandoffMixin):
         key = (lens, frame_idx)
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
-        encoded = bytes(self.source.read_encoded(lens, frame_idx))
+        source = self.source
+        if source.kind == "video":
+            displayed_idx, *frames = self.displayed
+            image = frames[lens]
+            if displayed_idx != frame_idx or image is None:
+                return
+        else:
+            image = bytes(source.read_encoded(lens, frame_idx))
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
 
         def _submit():
+            if self.source is not source:
+                return
             try:
-                self.sam.submit(lens, frame_idx, encoded, pts, box, out_shape)
+                self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
             except Exception as error:
                 self.sam.phase = "error"
                 self.sam.error = str(error)
