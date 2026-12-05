@@ -511,6 +511,30 @@ def test_language_selection_does_not_reload_active_language(preferences_panel_mo
     assert state.set_language_calls == []
 
 
+def test_mask_overlay_color_select_and_appearance_reset(preferences_panel_module, tmp_path, monkeypatch):
+    module, _state = preferences_panel_module
+    for name in ("set_theme", "set_progress_bar_style", "set_viewport_chrome_style",
+                 "set_viewport_toolbar_position", "set_ui_scale", "set_scene_reconstruction",
+                 "reset_scene_reconstruction_preferences"):
+        monkeypatch.setattr(module.lf.ui, name, lambda *_args: None, raising=False)
+    from lfs_plugins import mask_overlay_preferences as prefs
+    panel = module.PreferencesPanel()
+    red = str(prefs.COLORS.index("red"))
+
+    assert panel._mask_overlay_color_index() == "0"
+    panel._set_mask_overlay_color_index(red)
+
+    assert panel._mask_overlay_color_index() == red
+    saved = json.loads((tmp_path / "image_preview.json").read_text(encoding="utf-8"))
+    assert saved["mask_overlay_color"] == "red"
+
+    panel._set_mask_overlay_color_index("99")
+    assert prefs.get_color() == "red"
+
+    panel._reset_section("appearance")
+    assert prefs.get_color() == "theme"
+
+
 def test_project_manager_preferences_round_trip_and_reset(preferences_panel_module):
     module, state = preferences_panel_module
     panel = module.PreferencesPanel()
