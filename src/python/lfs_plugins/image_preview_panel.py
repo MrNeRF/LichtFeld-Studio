@@ -19,6 +19,7 @@ from .preview_geometry import (FILMSTRIP_WIDTH_DP, clamp_filmstrip_width, thumbn
                                visible_thumbnail_range, view_to_source, source_to_view)
 from .preview_metadata import PreviewMetadata, SourceChangedError
 from .preview_masking import FrameMaskEditor, MaskApply
+from . import mask_overlay_preferences
 from .bert_tokenizer import BertTokenizer
 from .default_reset import LabelDefaultReset
 from .ui import RuntimeState
@@ -122,6 +123,7 @@ class ImagePreviewPanel(Panel):
         self._sam_direction_options = None
         self._sam_syncing_selection = False
         self._mask_inverted = False
+        self._mask_overlay_color = None
         self._metadata = PreviewMetadata()
         self._metadata_required = False
         self._metadata_validated = set()
@@ -268,6 +270,7 @@ class ImagePreviewPanel(Panel):
         self._sam_semantic_ui_state = None
         self._layout_show_info = None
         self._layout_show_filmstrip = None
+        self._mask_overlay_color = None
         self._reset_preview()
         self._displayed_index = -1
         self._preview_state = "loading" if self._image_paths else "empty"
@@ -406,6 +409,7 @@ class ImagePreviewPanel(Panel):
                 and (not self._mask_editor.enabled or self._mask_editor.tool == "pan")):
             lf.ui.set_mouse_cursor_hand()
 
+        self._sync_mask_overlay_color(doc)
         self._update_filmstrip(doc, bool(self._image_paths))
 
         current_params = self._get_training_params()
@@ -1086,6 +1090,22 @@ class ImagePreviewPanel(Panel):
         target = min(source_max, source_max * layout["scale"] * layout["dp_ratio"] * 1.25)
         return max(512, (int(target) + 255) // 256 * 256)
 
+    def _sync_mask_overlay_color(self, doc):
+        # Preferences can change the color while the preview is open.
+        color = mask_overlay_preferences.image_color()
+        if color == self._mask_overlay_color:
+            return
+        self._mask_overlay_color = color
+        # An empty color keeps the theme's accent from the stylesheet.
+        for element_id in ("mask-overlay", "sam-overlay"):
+            element = doc.get_element_by_id(element_id) if doc else None
+            if not element:
+                continue
+            if self._mask_overlay_color:
+                element.set_property("image-color", self._mask_overlay_color)
+            else:
+                element.remove_property("image-color")
+
     def _set_decorator(self, element, cache_key: str, decorator: str):
         if not element:
             self._decorator_cache.pop(cache_key, None)
@@ -1330,7 +1350,7 @@ class ImagePreviewPanel(Panel):
                tuple(i < len(self._mask_paths) and self._mask_paths[i] is not None for i in range(lo, hi)),
                self._mask_inverted,
                self._refresh_revision, self._sam_sequence_revision if self._sam_sequence else None,
-               self._mask_editor.enabled, self._mask_editor.show_proposal)
+               self._mask_editor.enabled, self._mask_editor.show_proposal, self._mask_overlay_color)
         if key == self._filmstrip_range:
             if self._ensure_selection_visible and count:
                 # The unchanged model has had a chance to lay out its spacers.
@@ -1366,6 +1386,7 @@ class ImagePreviewPanel(Panel):
             records.append({"index": i, "label": f"{i + 1:,}" + badge, "name": name,
                             "selected": i == self._current_index,
                             "mask_decorator": mask_decorator,
+                            "mask_color": self._mask_overlay_color or "",
                             "has_mask": i < len(self._mask_paths) and self._mask_paths[i] is not None,
                             "mask_inverted": self._mask_inverted,
                             "decorator": f"image({self._make_preview_url(path, uid, thumb_px)} contain)"})
