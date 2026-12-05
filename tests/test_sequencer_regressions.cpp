@@ -429,6 +429,50 @@ namespace {
         EXPECT_EQ(controller.timeline().realKeyframeCount(), 2u);
     }
 
+    TEST_F(SequencerHistoryRegressionTest, MovingTheLastKeyframePastTheEndExtendsTheClip) {
+        lfs::vis::VisualizerImpl viewer(options());
+        auto& controller = viewer.getGuiManager()->sequencerUI().controller();
+        auto& history = lfs::vis::op::undoHistory();
+        controller.addKeyframe(makeKeyframe(0.0f));
+        const auto id = controller.addKeyframe(makeKeyframe(1.0f));
+        controller.setLoopMode(LoopMode::LOOP);
+        ASSERT_FLOAT_EQ(controller.clipDuration(), 30.0f);
+
+        ASSERT_TRUE(controller.setKeyframeTimeById(id, 42.0f));
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 42.0f);
+        EXPECT_FLOAT_EQ(controller.timeline().keyframes().back().time, 42.0f);
+        ASSERT_TRUE(history.undo().success);
+        EXPECT_FLOAT_EQ(controller.timeline().getKeyframeById(id)->time, 1.0f);
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 30.0f);
+        EXPECT_FLOAT_EQ(controller.timeline().keyframes().back().time, 30.0f);
+        ASSERT_TRUE(history.redo().success);
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 42.0f);
+
+        // A drag only grows the clip on release, to where the keyframe ends up.
+        for (const float time : {50.0f, 60.0f, 45.0f}) {
+            ASSERT_TRUE(controller.previewKeyframeTimeById(id, time));
+            EXPECT_FLOAT_EQ(controller.clipDuration(), 42.0f);
+        }
+        ASSERT_TRUE(controller.commitKeyframeTimeById(id));
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 45.0f);
+        ASSERT_TRUE(history.undo().success);
+        EXPECT_FLOAT_EQ(controller.timeline().getKeyframeById(id)->time, 42.0f);
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 42.0f);
+    }
+
+    TEST_F(SequencerHistoryRegressionTest, KeyframeTimeUndoKeepsALaterDurationEdit) {
+        lfs::vis::VisualizerImpl viewer(options());
+        auto& controller = viewer.getGuiManager()->sequencerUI().controller();
+        auto& history = lfs::vis::op::undoHistory();
+        controller.addKeyframe(makeKeyframe(0.0f));
+        const auto id = controller.addKeyframe(makeKeyframe(1.0f));
+        ASSERT_TRUE(controller.setKeyframeTimeById(id, 42.0f));
+        controller.setClipDuration(60.0f);
+        ASSERT_TRUE(history.undo().success);
+        EXPECT_FLOAT_EQ(controller.timeline().getKeyframeById(id)->time, 1.0f);
+        EXPECT_FLOAT_EQ(controller.clipDuration(), 60.0f);
+    }
+
     TEST_F(SequencerHistoryRegressionTest, KeyframeTimeNoOpsDoNotRecordHistory) {
         lfs::vis::VisualizerImpl viewer(options());
         auto& controller = viewer.getGuiManager()->sequencerUI().controller();

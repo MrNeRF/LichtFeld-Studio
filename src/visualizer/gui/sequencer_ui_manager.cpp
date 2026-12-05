@@ -277,22 +277,28 @@ namespace lfs::vis::gui {
         class KeyframeTimeUndoEntry final : public op::UndoEntry {
         public:
             KeyframeTimeUndoEntry(SequencerController& controller, std::weak_ptr<void> lifetime,
-                                  const sequencer::KeyframeId id, const float before, const float after)
-                : controller_(controller), lifetime_(std::move(lifetime)), generation_(controller.timelineGeneration()), id_(id), before_(before), after_(after) {}
+                                  const sequencer::KeyframeId id, const float before, const float after,
+                                  const float duration_before, const float duration_after)
+                : controller_(controller), lifetime_(std::move(lifetime)), generation_(controller.timelineGeneration()), id_(id), before_(before), after_(after), duration_before_(duration_before), duration_after_(duration_after) {}
 
-            void undo() override { apply(after_, before_); }
-            void redo() override { apply(before_, after_); }
+            void undo() override { apply(after_, before_, duration_after_, duration_before_); }
+            void redo() override { apply(before_, after_, duration_before_, duration_after_); }
             [[nodiscard]] std::string name() const override { return "Edit Keyframe Time"; }
             [[nodiscard]] size_t estimatedBytes() const override { return sizeof(*this); }
 
         private:
-            void apply(const float expected, const float desired) {
+            void apply(const float expected, const float desired,
+                       const float expected_duration, const float desired_duration) {
                 if (lifetime_.expired() || controller_.timelineGeneration() != generation_)
                     throw op::HistoryStaleEntryError("Sequencer timeline is no longer available");
                 const auto* keyframe = controller_.timeline().getKeyframeById(id_);
                 if (!keyframe || keyframe->is_loop_point || keyframe->time != expected)
                     throw op::HistoryStaleEntryError("Keyframe time changed since the recorded edit");
+                // Leave a duration the user changed after this edit alone.
+                const bool restore_duration = controller_.clipDuration() == expected_duration;
                 controller_.setKeyframeTimeById(id_, desired);
+                if (restore_duration && controller_.clipDuration() != desired_duration)
+                    controller_.setClipDuration(desired_duration);
                 lfs::core::events::state::KeyframeListChanged{
                     .count = controller_.timeline().realKeyframeCount()}
                     .emit();
@@ -304,6 +310,8 @@ namespace lfs::vis::gui {
             sequencer::KeyframeId id_;
             float before_;
             float after_;
+            float duration_before_;
+            float duration_after_;
         };
 
         class KeyframeEasingUndoEntry final : public op::UndoEntry {
@@ -421,10 +429,11 @@ namespace lfs::vis::gui {
                                                                        std::nullopt, duration_before, "Delete Keyframe"));
         });
         controller_.setKeyframeTimeCommitCallback([this](const sequencer::KeyframeId id,
-                                                         const float before, const float after) {
+                                                         const float before, const float after,
+                                                         const float duration_before, const float duration_after) {
             if (!op::undoHistory().isPlaybackActive())
                 op::undoHistory().push(std::make_unique<KeyframeTimeUndoEntry>(
-                    controller_, history_lifetime_, id, before, after));
+                    controller_, history_lifetime_, id, before, after, duration_before, duration_after));
         });
         controller_.setKeyframeEasingChangedCallback([this](const sequencer::Keyframe& before, const sequencer::EasingType after) {
             auto& history = op::undoHistory();
