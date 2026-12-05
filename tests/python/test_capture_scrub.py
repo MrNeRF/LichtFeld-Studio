@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 
-@pytest.mark.parametrize("gesture", ["box", "brush"])
-def test_mask_gesture_does_not_follow_the_playhead(gesture):
+@pytest.fixture
+def capture_timeline():
     package = ModuleType("_capture_gesture_test")
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
     modules = {
@@ -22,7 +22,12 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture):
         "lichtfeld": SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None)),
     }
     with patch.dict(sys.modules, modules):
-        module = importlib.import_module(f"{package.__name__}.capture_studio.timeline_panel")
+        return importlib.import_module(f"{package.__name__}.capture_studio.timeline_panel")
+
+
+@pytest.mark.parametrize("gesture", ["box", "brush"])
+def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
+    module = capture_timeline
 
     studio = SimpleNamespace(
         source=object(), frame=1, displayed=(1, "frame", None), stage=3,
@@ -129,3 +134,68 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
         assert studio._poll_frame_decode()
         assert studio.frame_preview_failed
         assert studio.displayed == (0, "current", None)
+
+
+@pytest.mark.parametrize(("scale", "expected_width"), [(1.0, 800), (1.5, 625), (2.0, 720)])
+def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, expected_width):
+    capture_timeline.lf.ui.get_ui_scale = lambda: scale
+    panel = capture_timeline.CaptureTimelinePanel()
+    dock = SimpleNamespace(absolute_width=1150, absolute_height=420)
+    media = Mock()
+    doc = SimpleNamespace(get_element_by_id={"cs-dock": dock, "cs-media": media}.get)
+    studio = SimpleNamespace(lens_count=1, timeline_mode="match", displayed=(0, None, None))
+
+    panel._layout(doc, studio)
+
+    media.set_property.assert_called_once_with("width", f"{expected_width}px")
+
+
+def test_capture_single_mask_preview_maps_pointer_once(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    image = SimpleNamespace(absolute_left=20, absolute_top=40, absolute_width=300, absolute_height=200)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-img-0": image}.get)
+    panel._well_aspect = [2.0, 1.0]
+    capture_timeline.studio_mod.get = lambda: SimpleNamespace(
+        timeline_mode="mask", displayed=(0, None, None), frame=0,
+    )
+    hit = Mock(get_parameter={"mouse_x": "245", "mouse_y": "140"}.get)
+    label = Mock(get_parameter={"mouse_x": "245", "mouse_y": "55"}.get)
+
+    assert panel._well_norm(0, hit) == (0.75, 0.5)
+    assert panel._well_norm(0, label) is None
+
+
+@pytest.mark.parametrize(
+    ("first_shape", "h", "w", "expected_shape"),
+    [
+        ((120, 160), 480, 640, (480, 640)),
+        ((360, 640), 640, 360, (640, 360)),
+        ((480, 640), 360, 640, (360, 640)),
+        ((480, 640), 240, 320, (480, 640)),
+    ],
+)
+def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_shape, h, w, expected_shape):
+    from lfs_plugins.capture_studio.studio import CaptureStudio
+
+    studio = CaptureStudio.__new__(CaptureStudio)
+    studio.brush_px = 16.0
+    studio.static_paint = [None, None]
+    studio.paint_scope, studio.mask_tool, studio.mask_presets = "static", "paint", {"circle": False}
+    studio.displayed = (0, lf.Tensor.zeros([*first_shape, 3], device="cpu", dtype="uint8"), None)
+    studio._stamp(0, (0.25, 0.5), (0.25, 0.5))
+
+    studio.displayed = (1, lf.Tensor.zeros([h, w, 3], device="cpu", dtype="uint8"), None)
+    studio._stamp(0, (0.75, 0.5), (0.75, 0.5))
+    result = studio.static_paint[0].numpy()
+    assert result.shape == expected_shape
+    h, w = result.shape
+    assert result[h // 2, w // 4] and result[h // 2, 3 * w // 4]
+    # The new stroke is round in the new preview, even when the aspect changes.
+    x = 3 * w // 4
+    y = h // 2
+    assert (result[y, x:].astype(bool).sum() == result[y:, x].astype(bool).sum())
+
+    studio.mask_tool = "erase"
+    studio._stamp(0, (0.75, 0.5), (0.75, 0.5))
+    result = studio.static_paint[0].numpy()
+    assert result[y, w // 4] and not result[y, x]

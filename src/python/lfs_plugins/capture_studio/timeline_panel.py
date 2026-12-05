@@ -175,7 +175,7 @@ class CaptureTimelinePanel(Panel):
             float(frame.shape[1]) / max(1, int(frame.shape[0])) if frame is not None else 1.0
             for frame in s.displayed[1:1 + wells_n]
         )
-        scale = lf.ui.get_ui_scale()
+        scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
         has_footer = _show_well_footer(s)
         key = (int(W), int(H), s.timeline_mode, wells_n, aspects, scale, has_footer)
         if key == self._layout_key:
@@ -189,8 +189,8 @@ class CaptureTimelinePanel(Panel):
             width = min(W * 0.56, wells_n * max(aspects) * max(1.0, well_h - chrome_h) + gap)
             wells_h = well_h
         else:
-            lanes_w = 340
-            width = max(360, W - lanes_w - 10)
+            lanes_w = 340 * scale
+            width = max(360 * scale, W - lanes_w - 10 * scale)
             well_w = (width - gap) / wells_n
             wells_h = min(well_h, well_w / MATCH_ASPECT + chrome_h)
         if first:
