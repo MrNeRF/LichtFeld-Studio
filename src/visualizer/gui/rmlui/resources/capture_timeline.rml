@@ -9,14 +9,14 @@
     <div id="cs-media" class="cs-media">
       <div class="cs-wells">
         <div id="cs-well-0" class="cs-well">
-          <div id="cs-img-0" class="cs-well-img"></div>
           <span class="cs-well-label">{{lens0_label}}</span>
+          <div id="cs-img-0" class="cs-well-img"></div>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
         </div>
         <div id="cs-well-1" class="cs-well" data-if="show_second_well">
-          <div id="cs-img-1" class="cs-well-img"></div>
           <span class="cs-well-label">{{lens1_label}}</span>
+          <div id="cs-img-1" class="cs-well-img"></div>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
         </div>

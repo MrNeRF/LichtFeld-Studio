@@ -42,6 +42,7 @@ from .handoff import (
 )
 
 STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
+FRAME_PREVIEW_MAX_DIM = 640
 
 
 class CaptureStudio(SlamHandoffMixin):
@@ -610,8 +611,8 @@ class CaptureStudio(SlamHandoffMixin):
     @staticmethod
     def _decode_frame_preview(source, index):
         try:
-            left = source.read_preview(0, index, mk.PREVIEW_PX)
-            right = source.read_preview(1, index, mk.PREVIEW_PX) if source.lens_count > 1 else None
+            left = source.read_preview(0, index, FRAME_PREVIEW_MAX_DIM)
+            right = source.read_preview(1, index, FRAME_PREVIEW_MAX_DIM) if source.lens_count > 1 else None
             return left, right
         except Exception:
             return None, None
