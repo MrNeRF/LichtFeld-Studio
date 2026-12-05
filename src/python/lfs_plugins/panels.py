@@ -88,12 +88,12 @@ PANEL_SPECS = {
     "capture_rail": _PanelSpec(
         "lfs_plugins.capture_studio.rail_panel", "CaptureRailPanel", "lfs.capture_rail",
         "Capture", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
-        (360, 0), options=(), update_policy="interval", update_interval_ms=60,
+        (360, 0), options=(),
     ),
     "capture_timeline": _PanelSpec(
         "lfs_plugins.capture_studio.timeline_panel", "CaptureTimelinePanel", "lfs.capture_timeline",
         "Capture Timeline", "BOTTOM_DOCK", 25, "rmlui/capture_timeline.rml", "FILL",
-        (1100, 280), update_policy="interval", update_interval_ms=33,
+        (1100, 280),
     ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",

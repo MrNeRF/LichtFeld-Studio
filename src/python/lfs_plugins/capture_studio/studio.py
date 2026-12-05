@@ -226,10 +226,8 @@ class CaptureStudio(SlamHandoffMixin):
         self.handoff_t = 0.0
         self.settle: dict[str, Any] | None = None
         self.final_bounds = None
-        self.dirty = True
 
     def touch(self, rail: bool = True, timeline: bool = True) -> None:
-        self.dirty = True
         if rail and self.rail_handle is not None:
             self.rail_handle.dirty_all()
         if timeline and self.timeline_handle is not None:
@@ -546,6 +544,7 @@ class CaptureStudio(SlamHandoffMixin):
         if sam.busy:
             self.sam = sam
         self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc = handles
+        self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
     def open_stage(self, n: int) -> None:
@@ -890,7 +889,7 @@ class CaptureStudio(SlamHandoffMixin):
     def set_brush_px(self, px: float) -> None:
         self.brush_px = float(max(4.0, min(48.0, px)))
         self.wells_rev += 1
-        self.touch(timeline=False)
+        self.touch()
 
     def clear_paint(self) -> None:
         if self.paint_scope == "static":
@@ -989,7 +988,8 @@ class CaptureStudio(SlamHandoffMixin):
         self._last_cursor = now
         self.brush_cursor = None if lens is None else (lens, u, v)
         self.wells_rev += 1
-        lf.ui.request_redraw()
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
 
     def toggle_preset(self, name: str) -> None:
         if name not in self.mask_presets:
@@ -1008,7 +1008,7 @@ class CaptureStudio(SlamHandoffMixin):
     def set_mask_alpha(self, value: float) -> None:
         self.mask_alpha = float(max(0.0, min(1.0, value)))
         self.wells_rev += 1
-        self.touch(rail=False)
+        self.touch()
 
     def mask_click(self, lens: int, x: float, y: float, positive: bool = True) -> None:
         if self.source is None or self.slam_phase != "ready":
@@ -1073,12 +1073,12 @@ class CaptureStudio(SlamHandoffMixin):
                 st = job.status()
                 prev_completed = self.mask_range_status.get("completed", -1)
                 prev_done = self.mask_range_status.get("done", False)
+                changed |= st != self.mask_range_status
                 self.mask_range_status = st
                 if st.get("completed", 0) != prev_completed or st.get("done", False) != prev_done:
                     self._update_coverage()
                     self.wells_rev += 1
                     self.lanes_rev += 1
-                    changed = True
                 if st.get("done", False):
                     self._active_range_job_lens = None
                     if st.get("error"):

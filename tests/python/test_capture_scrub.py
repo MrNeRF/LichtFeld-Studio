@@ -36,8 +36,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         touch=Mock(),
     )
     module.studio_mod.get = lambda: studio
-    panel = module.CaptureTimelinePanel.__new__(module.CaptureTimelinePanel)
-    panel._drag = None
+    panel = module.CaptureTimelinePanel()
     panel._well_norm = Mock(return_value=(0.2, 0.3))
     panel._on_well_down(0, Mock(get_parameter=Mock(return_value="0")))
     panel._well_norm.return_value = (0.5, 0.6)
@@ -206,3 +205,38 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     studio._stamp(0, (0.75, 0.5), (0.75, 0.5))
     result = studio.static_paint[0].numpy()
     assert result[y, w // 4] and not result[y, x]
+
+
+def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    panel._renderer = Mock()
+    panel._handle = Mock()
+    playhead = Mock()
+    inset = Mock(get_property=Mock(return_value="none"))
+    doc = SimpleNamespace(get_element_by_id={
+        "cs-playhead": playhead,
+        "cs-texcol": SimpleNamespace(absolute_width=200),
+        "cs-inset": inset,
+        "cs-inset-tex": SimpleNamespace(absolute_width=0, absolute_height=0),
+    }.get)
+    studio = SimpleNamespace(
+        timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
+    )
+    capture_timeline.studio_mod.get = lambda: studio
+
+    assert not panel.on_update(doc)
+    assert not panel.on_update(doc)
+    playhead.set_property.assert_called_once_with("left", "0.0px")
+    inset.set_property.assert_not_called()
+
+    studio.playhead = 5.0
+    assert not panel.on_update(doc)
+    playhead.set_property.assert_called_with("left", "100.0px")
+    assert playhead.set_property.call_count == 2
+
+    assert not panel._handle.request_update.called
+    studio.timeline_mode, studio.stage = "range", 2
+    studio.suggestion_accepted, studio.suggestion = True, (1.0, 3.0)
+    assert not panel.on_update(doc)
+    inset.set_property.assert_called_once_with("display", "block")
+    panel._handle.request_update.assert_called_once_with()
