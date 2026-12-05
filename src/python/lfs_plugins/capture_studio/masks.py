@@ -85,6 +85,7 @@ def compose_mask_well(
         error_rgb=[float(error_rgb[0]), float(error_rgb[1]), float(error_rgb[2])],
         warning_rgb=[float(warning_rgb[0]), float(warning_rgb[1]), float(warning_rgb[2])],
         show_overlay=bool(show_overlay),
+        show_training_view=False,
         points=[(float(x), float(y), bool(p)) for (x, y, p) in points],
         box=[float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None,
         cursor=(float(cursor[0]), float(cursor[1]), float(cursor[2]), str(cursor[3])) if cursor is not None else None,

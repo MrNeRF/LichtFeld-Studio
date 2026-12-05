@@ -287,10 +287,10 @@ namespace lfs::slam {
         const core::Tensor pnt = toCpuU8Mask2D(paint_masked);
         const core::Tensor st = toCpuU8Mask2D(static_masked);
 
-        auto out = core::Tensor::empty({size_t(h), size_t(w * 2), size_t(3)}, core::Device::CPU, core::DataType::UInt8);
+        const int out_w = style.show_training_view ? w * 2 : w;
+        auto out = core::Tensor::empty({size_t(h), size_t(out_w), size_t(3)}, core::Device::CPU, core::DataType::UInt8);
         const uint8_t* fptr = frame.ptr<uint8_t>();
         uint8_t* optr = out.ptr<uint8_t>();
-        const int out_w = w * 2;
         const float a = std::clamp(style.alpha, 0.0f, 1.0f);
 
         std::vector<uint8_t> occ_grid(size_t(h) * w, 0);
@@ -341,6 +341,8 @@ namespace lfs::slam {
                 optr[l_off + 1] = static_cast<uint8_t>(std::clamp(std::lround(lg), 0L, 255L));
                 optr[l_off + 2] = static_cast<uint8_t>(std::clamp(std::lround(lb), 0L, 255L));
 
+                if (!style.show_training_view)
+                    continue;
                 const bool keep = in_c && !is_occ && !is_sam && !is_pnt;
                 const size_t r_off = (static_cast<size_t>(y) * out_w + (x + w)) * 3;
                 if (keep) {
@@ -435,7 +437,7 @@ namespace lfs::slam {
         if (cursor.has_value()) {
             const float r = cursor->radius_px;
             const int ri = int(std::ceil(r + 3.0f));
-            for (const int off_x : {0, w}) {
+            for (int off_x = 0; off_x < out_w; off_x += w) {
                 const float cx = cursor->u * w + float(off_x);
                 const float cy = cursor->v * h;
                 const int y0 = std::max(0, int(cy) - ri);

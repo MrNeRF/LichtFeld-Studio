@@ -323,9 +323,9 @@ def combine_paint_masked_u8(h: int, w: int, static_masked: lichtfeld.Tensor | No
 def mask_coverage(h: int, w: int, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None) -> dict:
     """Compute per-layer masked fraction inside the valid lens area."""
 
-def compose_mask_well(frame_rgb: lichtfeld.Tensor, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None, static_masked: lichtfeld.Tensor | None = None, alpha: float = 0.550000011920929, error_rgb: Sequence[float] = [235.0, 82.0, 72.0], warning_rgb: Sequence[float] = [240.0, 178.0, 64.0], show_overlay: bool = True, points: Sequence[tuple[float, float, bool]] = [], box: Sequence[float] | None = None, cursor: tuple[float, float, float, str] | None = None) -> lichtfeld.Tensor:
+def compose_mask_well(frame_rgb: lichtfeld.Tensor, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None, static_masked: lichtfeld.Tensor | None = None, alpha: float = 0.550000011920929, error_rgb: Sequence[float] = [235.0, 82.0, 72.0], warning_rgb: Sequence[float] = [240.0, 178.0, 64.0], show_overlay: bool = True, points: Sequence[tuple[float, float, bool]] = [], box: Sequence[float] | None = None, cursor: tuple[float, float, float, str] | None = None, show_training_view: bool = True) -> lichtfeld.Tensor:
     """
-    Compose side-by-side [Frame + mask | Training view] uint8 RGB monitor tensor.
+    Compose a uint8 RGB editing preview, optionally followed by the training view.
     """
 
 def render_filmstrip_lane(tiles: Sequence[lichtfeld.Tensor | None], w: int, h: int, is_fisheye: bool, bg_rgb: Sequence[int], dim_cols: Sequence[int] = [], dim_amount: float = 0.6800000071525574) -> lichtfeld.Tensor:

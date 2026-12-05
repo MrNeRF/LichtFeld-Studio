@@ -27,6 +27,7 @@ namespace lfs::slam {
         std::array<float, 3> error_rgb{235.0f, 82.0f, 72.0f};
         std::array<float, 3> warning_rgb{240.0f, 178.0f, 64.0f};
         bool show_overlay = true;
+        bool show_training_view = true;
     };
 
     struct CaptureMaskCursor {

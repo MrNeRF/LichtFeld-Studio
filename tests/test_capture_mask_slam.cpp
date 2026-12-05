@@ -118,6 +118,27 @@ namespace {
         EXPECT_EQ(snap.masked_keypoints_in_mask, 0u);
     }
 
+    TEST(CaptureMaskSlamTest, SingleMaskPreviewPreservesTheEditingView) {
+        constexpr size_t width = 32;
+        constexpr size_t height = 24;
+        const auto frame = lfs::core::Tensor::zeros({height, width, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto paint = lfs::core::Tensor::zeros({height, width}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        stampBrushSegment(paint, 14.0, 12.0, 18.0, 12.0, 4.0, true);
+        const CaptureMaskCursor cursor{0.5f, 0.5f, 4.0f};
+        CaptureMaskWellStyle style;
+        const auto split = composeMaskWell(frame, {}, {}, {}, paint, {}, style, {}, {}, cursor);
+        style.show_training_view = false;
+        const auto single = composeMaskWell(frame, {}, {}, {}, paint, {}, style, {}, {}, cursor);
+
+        ASSERT_EQ(split.shape()[1], 2 * width);
+        ASSERT_EQ(single.shape()[1], width);
+        for (size_t y = 0; y < height; ++y) {
+            const auto* expected = split.ptr<uint8_t>() + y * 2 * width * 3;
+            const auto* actual = single.ptr<uint8_t>() + y * width * 3;
+            EXPECT_TRUE(std::equal(actual, actual + width * 3, expected));
+        }
+    }
+
     TEST(CaptureMaskSlamTest, CaptureOpsBrushCombineCoverageAndRibbon) {
         auto paint = lfs::core::Tensor::zeros({64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
         EXPECT_FALSE(maskAnyNonzeroU8(paint));
