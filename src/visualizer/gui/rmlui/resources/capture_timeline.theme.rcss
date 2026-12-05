@@ -1,6 +1,6 @@
 /* Capture Timeline: palette-dependent roles using LichtFeld theme tokens. */
 .cs-well { background-color: @{background}; border-radius: @{radius.surface}dp; border-width: 1dp; border-color: @{border}; }
-.cs-well-label, .cs-well-foot { color: @{text}; background-color: @{alpha(background,0.80)}; border-radius: @{radius.control}dp; }
+.cs-well-label, .cs-well-foot { color: @{text}; }
 .cs-well-empty { color: @{text_dim}; }
 .cs-legend { color: @{text_dim}; }
 .cs-time, .cs-tv, .cs-state { color: @{text}; }

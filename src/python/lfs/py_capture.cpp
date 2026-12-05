@@ -189,7 +189,8 @@ namespace lfs::python {
                         throw std::out_of_range("lens index must be 0 or 1");
                     spec.static_lens_valid_mask[lens] = slam::normalizeBinaryMaskU8(mask.tensor());
                 },
-                nb::arg("lens"), nb::arg("mask"))
+                nb::arg("lens"), nb::arg("mask"),
+                "Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "clear_static_lens_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens) {
@@ -209,7 +210,8 @@ namespace lfs::python {
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
-                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"))
+                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"),
+                "Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "set_frame_mask_path",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index,
@@ -237,7 +239,8 @@ namespace lfs::python {
                     if (job)
                         job->populateMaskSpec(spec);
                 },
-                nb::arg("job"))
+                nb::arg("job"),
+                "Copy all tracked per-frame preview masks and native mask paths from a CaptureMaskRangeJob.")
             .def_prop_ro("has_external_masks", &slam::CaptureMaskSpec::hasExternalMasks)
             .def(
                 "frame_mask_count",
@@ -398,7 +401,8 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 return slam::CaptureSource::open(p, vendor);
             },
-            nb::arg("path"), nb::arg("camera_vendor") = "auto");
+            nb::arg("path"), nb::arg("camera_vendor") = "auto",
+            "Open a capture directory, MCAP recording, video, or image folder as a unified CaptureSource.");
 
         m.def("mask_range", &launchMaskRange, nb::arg("source"), nb::arg("range"), nb::arg("lens") = size_t(0),
               nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{},
@@ -406,7 +410,8 @@ namespace lfs::python {
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
               nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
-              nb::arg("cache_dir") = "");
+              nb::arg("cache_dir") = "",
+              "Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.");
 
         m.def(
             "load_binary_pcd",
@@ -418,14 +423,16 @@ namespace lfs::python {
                 }
                 return nb::make_tuple(PyTensor(std::move(cloud.positions)), PyTensor(std::move(cloud.colors)));
             },
-            nb::arg("path"), nb::arg("keep_every") = 1);
+            nb::arg("path"), nb::arg("keep_every") = 1,
+            "Load a binary PCD point cloud (x y z rgb) into LichtFeld dataset-frame positions and RGB colors.");
 
         m.def(
             "build_fisheye_circle_mask",
             [](const int width, const int height, const double cx, const double cy, const double radius_fraction) {
                 return PyTensor(slam::buildFisheyeCircleMask(width, height, cx, cy, radius_fraction));
             },
-            nb::arg("width"), nb::arg("height"), nb::arg("cx"), nb::arg("cy"), nb::arg("radius_fraction") = 0.455);
+            nb::arg("width"), nb::arg("height"), nb::arg("cx"), nb::arg("cy"), nb::arg("radius_fraction") = 0.455,
+            "Build a binary CPU uint8 [height, width] circular fisheye valid-pixel mask (255=valid, 0=masked).");
 
         m.def(
             "tensor_from_bytes",
@@ -440,14 +447,16 @@ namespace lfs::python {
                     std::memcpy(t.ptr<uint8_t>(), data.c_str(), total);
                 return PyTensor(std::move(t));
             },
-            nb::arg("data"), nb::arg("shape"));
+            nb::arg("data"), nb::arg("shape"),
+            "Create a CPU uint8 Tensor by copying raw bytes into the given shape.");
 
         m.def(
             "mask_any_nonzero",
             [](const std::optional<PyTensor>& mask) {
                 return mask.has_value() && slam::maskAnyNonzeroU8(mask->tensor());
             },
-            nb::arg("mask"));
+            nb::arg("mask"),
+            "Return True if a uint8 mask tensor contains any nonzero byte.");
 
         m.def(
             "point_cloud_bounds",
@@ -462,14 +471,16 @@ namespace lfs::python {
                 const auto& [lo, hi] = *bounds;
                 return nb::make_tuple(nb::make_tuple(lo[0], lo[1], lo[2]), nb::make_tuple(hi[0], hi[1], hi[2]));
             },
-            nb::arg("means"), nb::arg("lo_pct") = 2.0, nb::arg("hi_pct") = 98.0);
+            nb::arg("means"), nb::arg("lo_pct") = 2.0, nb::arg("hi_pct") = 98.0,
+            "Compute robust percentile 3D bounds of a finite [N, 3] point cloud tensor.");
 
         m.def(
             "desaturate_rgb_u8",
             [](const PyTensor& rgb, const double saturation) {
                 return PyTensor(slam::desaturateRgbU8(rgb.tensor(), saturation));
             },
-            nb::arg("rgb"), nb::arg("saturation") = 0.78);
+            nb::arg("rgb"), nb::arg("saturation") = 0.78,
+            "Return a desaturated copy of a [N, 3] uint8 RGB tensor.");
 
         m.def(
             "build_path_ribbon",
@@ -481,7 +492,8 @@ namespace lfs::python {
                     return nb::none();
                 return nb::make_tuple(PyTensor(std::move(ribbon->first)), PyTensor(std::move(ribbon->second)));
             },
-            nb::arg("positions"), nb::arg("rgb"), nb::arg("max_points") = size_t(40000));
+            nb::arg("positions"), nb::arg("rgb"), nb::arg("max_points") = size_t(40000),
+            "Densify a 3D trajectory polyline into point-cloud position and RGB tensors.");
 
         m.def(
             "estimate_rim_occluders",
@@ -498,21 +510,24 @@ namespace lfs::python {
                     out.append(masks[l].is_valid() ? nb::cast(PyTensor(std::move(masks[l]))) : nb::none());
                 return out;
             },
-            nb::arg("source"), nb::arg("max_dim") = 364, nb::arg("num_samples") = 20);
+            nb::arg("source"), nb::arg("max_dim") = 364, nb::arg("num_samples") = 20,
+            "Estimate persistent near-black rim occluder masks for up to 2 lenses in a single MCAP pass.");
 
         m.def(
             "overlay_to_masked_u8",
             [](const PyTensor& overlay, const int out_h, const int out_w) {
                 return PyTensor(slam::overlayToMaskedU8(overlay.tensor(), out_h, out_w));
             },
-            nb::arg("overlay"), nb::arg("out_h"), nb::arg("out_w"));
+            nb::arg("overlay"), nb::arg("out_h"), nb::arg("out_w"),
+            "Convert a SAM preview overlay tensor to uint8 [out_h, out_w] (255=masked, 0=clear).");
 
         m.def(
             "valid_to_masked_u8",
             [](const PyTensor& valid_mask, const int out_h, const int out_w) {
                 return PyTensor(slam::validToMaskedU8(valid_mask.tensor(), out_h, out_w));
             },
-            nb::arg("valid_mask"), nb::arg("out_h"), nb::arg("out_w"));
+            nb::arg("valid_mask"), nb::arg("out_h"), nb::arg("out_w"),
+            "Invert a valid-pixel mask (255=valid, 0=masked) into a masked-pixel tensor (255=masked).");
 
         m.def(
             "stamp_brush_segment",
@@ -521,7 +536,8 @@ namespace lfs::python {
                 slam::stampBrushSegment(mask.tensor(), x0, y0, x1, y1, radius_px, value, optTensor(clip_valid));
             },
             nb::arg("mask"), nb::arg("x0"), nb::arg("y0"), nb::arg("x1"), nb::arg("y1"),
-            nb::arg("radius_px"), nb::arg("value"), nb::arg("clip_valid") = std::nullopt);
+            nb::arg("radius_px"), nb::arg("value"), nb::arg("clip_valid") = std::nullopt,
+            "Paint (value=True -> 255) or erase (value=False -> 0) a continuous brush stroke onto a CPU uint8 mask.");
 
         m.def(
             "combine_masks_to_valid_u8",
@@ -533,7 +549,8 @@ namespace lfs::python {
             },
             nb::arg("h"), nb::arg("w"), nb::arg("static_masked") = std::nullopt,
             nb::arg("frame_add") = std::nullopt, nb::arg("frame_erase") = std::nullopt,
-            nb::arg("sam_masked") = std::nullopt);
+            nb::arg("sam_masked") = std::nullopt,
+            "Combine masked layers (255=masked) into a valid-pixel tensor (255=valid, 0=masked).");
 
         m.def(
             "combine_paint_masked_u8",
@@ -545,7 +562,8 @@ namespace lfs::python {
                 return res.is_valid() ? nb::cast(PyTensor(std::move(res))) : nb::none();
             },
             nb::arg("h"), nb::arg("w"), nb::arg("static_masked") = std::nullopt,
-            nb::arg("frame_add") = std::nullopt, nb::arg("frame_erase") = std::nullopt);
+            nb::arg("frame_add") = std::nullopt, nb::arg("frame_erase") = std::nullopt,
+            "Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).");
 
         m.def(
             "mask_coverage",
@@ -563,7 +581,8 @@ namespace lfs::python {
             },
             nb::arg("h"), nb::arg("w"), nb::arg("circle_valid") = std::nullopt,
             nb::arg("occluder_masked") = std::nullopt, nb::arg("sam_masked") = std::nullopt,
-            nb::arg("paint_masked") = std::nullopt);
+            nb::arg("paint_masked") = std::nullopt,
+            "Compute per-layer masked fraction inside the valid lens area.");
 
         m.def(
             "compose_mask_well",
@@ -579,8 +598,9 @@ namespace lfs::python {
                const bool show_overlay,
                const std::vector<std::tuple<float, float, bool>>& points,
                const std::optional<std::array<float, 4>>& box,
-               const std::optional<std::tuple<float, float, float, std::string>>& cursor) {
-                slam::CaptureMaskWellStyle style{alpha, error_rgb, warning_rgb, show_overlay};
+               const std::optional<std::tuple<float, float, float, std::string>>& cursor,
+               const bool show_training_view) {
+                slam::CaptureMaskWellStyle style{alpha, error_rgb, warning_rgb, show_overlay, show_training_view};
                 std::optional<slam::CaptureMaskCursor> cur;
                 if (cursor) {
                     const auto& [u, v, r, mode] = *cursor;
@@ -599,7 +619,9 @@ namespace lfs::python {
             nb::arg("warning_rgb") = std::array<float, 3>{240.0f, 178.0f, 64.0f},
             nb::arg("show_overlay") = true,
             nb::arg("points") = std::vector<std::tuple<float, float, bool>>{},
-            nb::arg("box") = std::nullopt, nb::arg("cursor") = std::nullopt);
+            nb::arg("box") = std::nullopt, nb::arg("cursor") = std::nullopt,
+            nb::arg("show_training_view") = true,
+            "Compose a uint8 RGB editing preview, optionally followed by the training view.");
 
         m.def(
             "render_filmstrip_lane",
@@ -617,7 +639,8 @@ namespace lfs::python {
                 return PyTensor(slam::renderFilmstripLane(raw_tiles, w, h, is_fisheye, bg_rgb, dim_cols, dim_amount));
             },
             nb::arg("tiles"), nb::arg("w"), nb::arg("h"), nb::arg("is_fisheye"), nb::arg("bg_rgb"),
-            nb::arg("dim_cols") = std::vector<uint8_t>{}, nb::arg("dim_amount") = 0.68f);
+            nb::arg("dim_cols") = std::vector<uint8_t>{}, nb::arg("dim_amount") = 0.68f,
+            "Render a filmstrip timeline lane RGBA uint8 tensor from preview frame tensors.");
     }
 
 } // namespace lfs::python

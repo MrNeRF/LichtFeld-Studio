@@ -42,6 +42,7 @@ from .handoff import (
 )
 
 STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
+MONO_FRAME_PREVIEW_MAX_DIM = 640
 
 
 class CaptureStudio(SlamHandoffMixin):
@@ -610,8 +611,10 @@ class CaptureStudio(SlamHandoffMixin):
     @staticmethod
     def _decode_frame_preview(source, index):
         try:
-            left = source.read_preview(0, index, mk.PREVIEW_PX)
-            right = source.read_preview(1, index, mk.PREVIEW_PX) if source.lens_count > 1 else None
+            dual_lens = source.lens_count > 1
+            max_dim = mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM
+            left = source.read_preview(0, index, max_dim)
+            right = source.read_preview(1, index, max_dim) if dual_lens else None
             return left, right
         except Exception:
             return None, None
@@ -798,6 +801,14 @@ class CaptureStudio(SlamHandoffMixin):
             return int(c.shape[0]), int(c.shape[1])
         return (mk.PREVIEW_PX, mk.PREVIEW_PX)
 
+    def brush_preview_radius(self, lens: int) -> float:
+        # Brush size is expressed in pixels at the original preview resolution.
+        extent = max(self._lens_shape(lens))
+        return self._brush_radius_fraction(extent) * extent
+
+    def _brush_radius_fraction(self, extent: int) -> float:
+        return self.brush_px / max(1, min(extent, mk.PREVIEW_PX))
+
     def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         if not self.mask_presets.get("operator", True):
             return None
@@ -912,35 +923,31 @@ class CaptureStudio(SlamHandoffMixin):
     def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float]) -> None:
         h, w = self._lens_shape(lens)
         clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
+        radius = self._brush_radius_fraction(max(h, w))
         erase = self.mask_tool == "erase"
         if self.paint_scope == "static":
-            buf = self.static_paint[lens]
-            if buf is None or int(buf.shape[0]) != h or int(buf.shape[1]) != w:
-                buf = mk.zero_mask(h, w)
-                self.static_paint[lens] = buf
-            mk.stamp_segment(buf, p0, p1, self.brush_px, not erase, clip)
+            buf = mk.paint_buffer_for_frame(self.static_paint[lens], h, w)
+            self.static_paint[lens] = buf
+            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
         else:
             key = (lens, self.frame)
             if erase:
                 if key in self.frame_add:
-                    mk.stamp_segment(self.frame_add[key], p0, p1, self.brush_px, False, clip)
-                ebuf = self.frame_erase.get(key)
-                if ebuf is None or int(ebuf.shape[0]) != h or int(ebuf.shape[1]) != w:
-                    ebuf = mk.zero_mask(h, w)
-                    self.frame_erase[key] = ebuf
-                mk.stamp_segment(ebuf, p0, p1, self.brush_px, True, clip)
+                    self.frame_add[key] = mk.paint_buffer_for_frame(self.frame_add[key], h, w)
+                    mk.stamp_segment(self.frame_add[key], p0, p1, radius, False, clip)
+                ebuf = mk.paint_buffer_for_frame(self.frame_erase.get(key), h, w)
+                self.frame_erase[key] = ebuf
+                mk.stamp_segment(ebuf, p0, p1, radius, True, clip)
             else:
-                abuf = self.frame_add.get(key)
-                if abuf is None or int(abuf.shape[0]) != h or int(abuf.shape[1]) != w:
-                    abuf = mk.zero_mask(h, w)
-                    self.frame_add[key] = abuf
-                mk.stamp_segment(abuf, p0, p1, self.brush_px, True, clip)
+                abuf = mk.paint_buffer_for_frame(self.frame_add.get(key), h, w)
+                self.frame_add[key] = abuf
+                mk.stamp_segment(abuf, p0, p1, radius, True, clip)
                 if key in self.frame_erase:
-                    mk.stamp_segment(self.frame_erase[key], p0, p1, self.brush_px, False, clip)
+                    self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
+                    mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
     def brush_start(self, lens: int, u: float, v: float) -> None:
-        h, w = self._lens_shape(lens)
-        p = (u * w, v * h)
+        p = (u, v)
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
         self.brush_cursor = (lens, u, v)
@@ -950,8 +957,7 @@ class CaptureStudio(SlamHandoffMixin):
         if self._stroke is None:
             return
         slens, last = self._stroke
-        h, w = self._lens_shape(slens)
-        p = (u * w, v * h)
+        p = (u, v)
         self._stamp(slens, last, p)
         self._stroke = (slens, p)
         self.brush_cursor = (slens, u, v)
