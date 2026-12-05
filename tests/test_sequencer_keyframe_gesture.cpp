@@ -29,10 +29,13 @@ namespace lfs::vis {
             ASSERT_FLOAT_EQ(controller_.timeline().clipDuration(), 10.f);
             panel_.cached_panel_width_ = width_;
             panel_.cached_total_height_ = 200.f * scale_;
-            controller_.setKeyframeTimeCommitCallback([this](auto, float before, float after) {
+            controller_.setKeyframeTimeCommitCallback([this](auto, float before, float after,
+                                                             float duration_before, float duration_after) {
                 ++commits_;
                 committed_before_ = before;
                 committed_after_ = after;
+                committed_duration_before_ = duration_before;
+                committed_duration_after_ = duration_after;
             });
             core::events::cmd::SequencerSelectKeyframe::when([this](const auto& event) {
                 EXPECT_TRUE(controller_.selectKeyframe(event.keyframe_index));
@@ -68,6 +71,8 @@ namespace lfs::vis {
         int visits_ = 0;
         float committed_before_ = 0.f;
         float committed_after_ = 0.f;
+        float committed_duration_before_ = 0.f;
+        float committed_duration_after_ = 0.f;
     };
 
     TEST_P(SequencerKeyframeGestureTest, ClickingOffCenterAndSmallJitterNeverRetimesOrCommits) {
@@ -101,6 +106,26 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(committed_before_, 2.13f);
         EXPECT_NEAR(committed_after_, 2.13f + .4f * scale_, .00001f);
         EXPECT_EQ(visits_, 0);
+    }
+
+    TEST_P(SequencerKeyframeGestureTest, DraggingTheLastKeyframePastTheEndExtendsTheClipOnRelease) {
+        ui_.snap_to_grid = false;
+        auto last = sequencer::INVALID_KEYFRAME_ID;
+        for (const auto& keyframe : controller_.timeline().keyframes())
+            if (!keyframe.is_loop_point && keyframe.time == 8.f)
+                last = keyframe.id;
+        ASSERT_NE(last, sequencer::INVALID_KEYFRAME_ID);
+        input(x(8.f), true, true);
+        input(x(12.f), false, true);
+        // The visible range follows the clip duration, so it must not change mid-drag.
+        EXPECT_FLOAT_EQ(controller_.timeline().clipDuration(), 10.f);
+        input(x(12.f), false, false);
+        const float released = controller_.timeline().getKeyframeById(last)->time;
+        EXPECT_GT(released, 10.f);
+        EXPECT_FLOAT_EQ(controller_.timeline().clipDuration(), released);
+        EXPECT_EQ(commits_, 1);
+        EXPECT_FLOAT_EQ(committed_duration_before_, 10.f);
+        EXPECT_FLOAT_EQ(committed_duration_after_, released);
     }
 
     TEST_P(SequencerKeyframeGestureTest, PanningDuringDragKeepsTheGrabPointUnderThePointer) {

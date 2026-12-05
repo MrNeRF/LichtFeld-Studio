@@ -115,7 +115,8 @@ namespace lfs::vis {
         [[nodiscard]] uint64_t timelineRevision() const { return timeline_revision_; }
         [[nodiscard]] uint64_t selectionRevision() const { return selection_revision_; }
         [[nodiscard]] uint64_t timelineGeneration() const { return timeline_generation_; }
-        using KeyframeTimeCommitCallback = std::function<void(sequencer::KeyframeId, float, float)>;
+        // Arguments: keyframe, time before, time after, clip duration before, clip duration after.
+        using KeyframeTimeCommitCallback = std::function<void(sequencer::KeyframeId, float, float, float, float)>;
         void setKeyframeTimeCommitCallback(KeyframeTimeCommitCallback callback) {
             keyframe_time_commit_callback_ = std::move(callback);
         }
@@ -234,6 +235,7 @@ namespace lfs::vis {
         bool adoptTimeline(sequencer::Timeline loaded);
         void rebuildLoopKeyframe();
         void removeLoopKeyframe();
+        void extendClipToLastKeyframe();
         void markTimelineChanged();
         void markSelectionChanged();
 

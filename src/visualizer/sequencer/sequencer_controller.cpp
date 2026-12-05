@@ -382,6 +382,13 @@ namespace lfs::vis {
         }
     }
 
+    void SequencerController::extendClipToLastKeyframe() {
+        // Adding a keyframe past the end already extends the clip; moving one
+        // there should too, or playback and export stop before reaching it.
+        if (timeline_.realEndTime() > timeline_.clipDuration())
+            timeline_.setClipDuration(timeline_.realEndTime());
+    }
+
     void SequencerController::rebuildLoopKeyframe() {
         removeLoopKeyframe();
 
@@ -497,14 +504,17 @@ namespace lfs::vis {
             return false;
 
         const float time_before = keyframe->time;
+        const float duration_before = clipDuration();
         pending_keyframe_time_edit_.reset();
         removeLoopKeyframe();
         const bool changed = timeline_.setKeyframeTimeById(id, new_time, true);
+        if (changed)
+            extendClipToLastKeyframe();
         rebuildLoopKeyframe();
         if (changed)
             markTimelineChanged();
         if (changed && time_before != new_time && keyframe_time_commit_callback_)
-            keyframe_time_commit_callback_(id, time_before, new_time);
+            keyframe_time_commit_callback_(id, time_before, new_time, duration_before, clipDuration());
         return changed;
     }
 
@@ -537,13 +547,18 @@ namespace lfs::vis {
             return false;
 
         const float time_after = keyframe->time;
+        const float duration_before = clipDuration();
         const auto edit = std::exchange(pending_keyframe_time_edit_, std::nullopt);
         const bool committed_edit = edit && edit->id == id && edit->revision == timeline_revision_;
         timeline_.sortKeyframes();
+        // Grow the clip on release rather than during the drag: the visible
+        // range follows the clip duration, so growing it under the pointer
+        // would keep pushing the keyframe further out.
+        extendClipToLastKeyframe();
         rebuildLoopKeyframe();
         markTimelineChanged();
         if (committed_edit && edit->time_before != time_after && keyframe_time_commit_callback_)
-            keyframe_time_commit_callback_(id, edit->time_before, time_after);
+            keyframe_time_commit_callback_(id, edit->time_before, time_after, duration_before, clipDuration());
         return true;
     }
 
