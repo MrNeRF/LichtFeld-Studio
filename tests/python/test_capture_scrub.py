@@ -136,18 +136,25 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
         assert studio.displayed == (0, "current", None)
 
 
-@pytest.mark.parametrize(("scale", "expected_width"), [(1.0, 800), (1.5, 625), (2.0, 720)])
-def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, expected_width):
+@pytest.mark.parametrize(
+    ("scale", "dock_width", "expected_width"),
+    [(1.0, 1150, 800), (1.5, 1150, 625), (2.0, 1150, 581), (1.5, 500, 249), (2.0, 350, 170)],
+)
+def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, dock_width, expected_width):
     capture_timeline.lf.ui.get_ui_scale = lambda: scale
     panel = capture_timeline.CaptureTimelinePanel()
-    dock = SimpleNamespace(absolute_width=1150, absolute_height=420)
+    dock = SimpleNamespace(absolute_width=1600, absolute_height=420)
     media = Mock()
     doc = SimpleNamespace(get_element_by_id={"cs-dock": dock, "cs-media": media}.get)
     studio = SimpleNamespace(lens_count=1, timeline_mode="match", displayed=(0, None, None))
 
     panel._layout(doc, studio)
+    media.reset_mock()
+    dock.absolute_width = dock_width
+    panel._layout(doc, studio)
 
     media.set_property.assert_called_once_with("width", f"{expected_width}px")
+    media.animate.assert_called_once_with("width", f"{expected_width}px", 0.0, start_value=f"{expected_width}px")
 
 
 def test_capture_single_mask_preview_maps_pointer_once(capture_timeline):

@@ -190,13 +190,21 @@ class CaptureTimelinePanel(Panel):
             wells_h = well_h
         else:
             lanes_w = 340 * scale
-            width = max(360 * scale, W - lanes_w - 10 * scale)
-            well_w = (width - gap) / wells_n
+            media_min = 360 * scale
+            available = W - 10 * scale
+            # Share a narrow dock in the same proportion as the preferred widths.
+            width = max(available - lanes_w, available * media_min / (media_min + lanes_w))
+            well_w = max(0.0, width - gap) / wells_n
             wells_h = min(well_h, well_w / MATCH_ASPECT + chrome_h)
+        width_px = f"{width:.0f}px"
         if first:
-            media.set_property("width", f"{width:.0f}px")
+            media.set_property("width", width_px)
+        elif s.timeline_mode == "match":
+            # Replace any in-flight width animation from range or mask mode.
+            media.animate("width", width_px, 0.0, start_value=width_px)
+            media.set_property("width", width_px)
         else:
-            media.animate("width", f"{width:.0f}px", 0.24, "cubic-out")
+            media.animate("width", width_px, 0.24, "cubic-out")
         for lens in range(2):
             well = doc.get_element_by_id(f"cs-well-{lens}")
             if well is not None:
