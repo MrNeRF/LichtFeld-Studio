@@ -115,9 +115,9 @@ namespace lfs::slam {
                 const auto dir_sidecar = video / "rig.json";
                 const auto sibling_sidecar = recordingRigSidecar(video);
                 if (lfs::core::native_fs::is_regular_file(dir_sidecar, dir_ec))
-                    report["rig_calibration_path"] = dir_sidecar.string();
+                    report["rig_calibration_path"] = core::path_to_utf8(dir_sidecar);
                 else if (lfs::core::native_fs::is_regular_file(sibling_sidecar, dir_ec))
-                    report["rig_calibration_path"] = sibling_sidecar.string();
+                    report["rig_calibration_path"] = core::path_to_utf8(sibling_sidecar);
                 report["self_calibration_supported"] = true;
                 report["tracking_calibration_ready"] = true;
                 report["status"] = "Synchronized dual-camera image sequence ready (automatic rig self-calibration enabled).";

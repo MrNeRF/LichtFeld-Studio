@@ -4,6 +4,7 @@
 #include "recording_metadata.hpp"
 #include <Eigen/LU>
 #include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -176,7 +177,7 @@ namespace lfs::slam {
                     p.name = profile.field_name;
                     p.role = "lens_" + std::to_string(i);
                     p.lens_index = static_cast<unsigned>(i);
-                    p.source = metadata.source.string() + "#maker." + profile.field_name;
+                    p.source = core::path_to_utf8(metadata.source) + "#maker." + profile.field_name;
                     p.raw_geometry = {{"canvas_width", lens.width}, {"canvas_height", lens.height}, {"fx", lens.fx}, {"fy", lens.fy}, {"cx", lens.cx}, {"cy", lens.cy}, {"yaw_pitch_roll", {lens.yaw, lens.pitch, lens.roll}}, {"translation", {lens.tx, lens.ty, lens.tz}}, {"lens_type", lens.lens_type}, {"protobuf_field", profile.protobuf_field}, {"translation_units_verified", false}};
                     auto& c = p.calibration;
                     c.model = rig::LensModel::Insta360Unified;
@@ -207,7 +208,7 @@ namespace lfs::slam {
                 p.lens_index = lens.schema_slot % 2 == 0 ? 1 : 0;
                 p.role = lens.kind.ends_with("_master") ? "master" : lens.kind.ends_with("_slave") ? "slave"
                                                                                                    : "unknown";
-                p.source = metadata.source.string() + "#CAM" + std::to_string(stream.metadata_stream_index) + "." + lens.kind;
+                p.source = core::path_to_utf8(metadata.source) + "#CAM" + std::to_string(stream.metadata_stream_index) + "." + lens.kind;
                 p.raw_geometry = {{"schema_slot", lens.schema_slot}, {"lens_model", lens.lens_model}, {"yaw_pitch_roll", {lens.yaw, lens.pitch, lens.roll}}, {"has_camera_rotation", lens.cam_extri_q.present}, {"camera_rotation_wxyz", {lens.cam_extri_q.w, lens.cam_extri_q.x, lens.cam_extri_q.y, lens.cam_extri_q.z}}, {"camera_rotation_direction", lens.cam_extri_q.direction}, {"distortion_present", lens.distortion_present}, {"occlusion_pt_x", lens.occlusion_pt_x}, {"occlusion_pt_y", lens.occlusion_pt_y}};
                 auto& c = p.calibration;
                 c.model = rig::LensModel::ThetaPolynomial5Tangential;
@@ -437,7 +438,7 @@ namespace lfs::slam {
         auto& report = metadata.report;
         const auto sidecar = recordingRigSidecar(metadata.source);
         if (lfs::core::native_fs::is_regular_file(sidecar))
-            report["rig_calibration_path"] = sidecar.string();
+            report["rig_calibration_path"] = core::path_to_utf8(sidecar);
         const auto profiles = recordingLensProfiles(metadata);
         report["lens_calibration_profiles"] = json::array();
         report["lenses"] = json::array();
@@ -482,7 +483,7 @@ namespace lfs::slam {
                 : c.model == Calibration::Model::Fisheye          ? "OPENCV_FISHEYE"
                 : c.model == Calibration::Model::RadialTangential ? "OPENCV"
                                                                   : "PINHOLE";
-            report["lenses"].push_back({{"profile_id", "single:active"}, {"profile_name", "active"}, {"source", metadata.source.string()}, {"stream_index", tracks[0].at("stream_index")}, {"role", "single"}, {"model", proj}, {"width", c.width}, {"height", c.height}, {"camera_matrix", {{c.fx, 0.0, c.cx}, {0.0, c.fy, c.cy}, {0.0, 0.0, 1.0}}}, {"distortion_k1_k2_k3_k4", c.k}, {"assignment_verified", true}, {"centered_principal_point", c.centered_principal_point}, {"status", c.source}});
+            report["lenses"].push_back({{"profile_id", "single:active"}, {"profile_name", "active"}, {"source", core::path_to_utf8(metadata.source)}, {"stream_index", tracks[0].at("stream_index")}, {"role", "single"}, {"model", proj}, {"width", c.width}, {"height", c.height}, {"camera_matrix", {{c.fx, 0.0, c.cx}, {0.0, c.fy, c.cy}, {0.0, 0.0, 1.0}}}, {"distortion_k1_k2_k3_k4", c.k}, {"assignment_verified", true}, {"centered_principal_point", c.centered_principal_point}, {"status", c.source}});
         }
         RecordingLensProfile osmo_master, osmo_slave;
         if (tracks.size() == 2 && selectBestOsmoProfilePair(metadata, osmo_master, osmo_slave)) {
@@ -504,6 +505,6 @@ namespace lfs::slam {
             }
         }
         report["has_per_lens_calibration"] = !profiles.empty() || metadata.tracking_calibration.has_value();
-        report["lens_calibration_source"] = metadata.source.string();
+        report["lens_calibration_source"] = core::path_to_utf8(metadata.source);
     }
 } // namespace lfs::slam

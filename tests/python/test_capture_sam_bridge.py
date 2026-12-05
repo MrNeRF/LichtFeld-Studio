@@ -245,3 +245,21 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     assert Path(request["path"]).samefile(original)
     assert request["size_bytes"] == original.stat().st_size
     assert not list(work_dir.iterdir())
+
+
+def test_capture_opens_image_folder_with_unicode_name(lf, tmp_path):
+    folder = tmp_path / "cattura_\u00e8"
+    folder.mkdir()
+    frame = folder / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(frame), pixels, include_provenance=False)
+    (folder / "frame_001.png").write_bytes(frame.read_bytes())
+
+    source = lf.capture.open(str(folder))
+
+    assert source.kind == "image_folder"
+    assert source.frame_count(0) == 2
+    metadata = source.metadata()
+    assert Path(metadata["lens_calibration_source"]).samefile(folder)
+    assert Path(metadata["lenses"][0]["source"]).samefile(folder)
+    assert tuple(source.read_preview(0, 0, 64).shape) == (48, 64, 3)
