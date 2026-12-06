@@ -529,6 +529,14 @@ namespace {
         avata_packet = recorded_packet;
         avata_packet[15] = 0x59; // Latitude becomes 102.5 degrees.
         reject_avata("coordinates out of range");
+        avata_packet = recorded_packet;
+        avata_packet[25] = 0xc0; // Longitude becomes -73728 degrees.
+        reject_avata("coordinates out of range");
+
+        avata_packet = {0x1a, 6, 0x22, 4, 0x22, 2, 0x0a, 0};
+        const auto empty_position = interpretDjiMetadata(avata);
+        require(empty_position && !(*empty_position)[1].gps_position,
+                "an empty Avata coordinate message does not report a position");
         avata_packet = {0x1a, 8, 0x22, 6, 0x22, 4, 0x0a, 2, 0x11, 0};
         reject_avata("Truncated");
         avata_packet = {0x1a, 20, 0x22, 18, 0x22, 16, 0x0a, 14, 0x15, 0, 0, 0, 0, 0x19, 0, 0, 0, 0, 0, 0, 0, 0};
