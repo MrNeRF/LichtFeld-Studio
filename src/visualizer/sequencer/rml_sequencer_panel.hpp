@@ -311,6 +311,8 @@ namespace lfs::vis {
         DurationEditListener duration_listener_;
         RevealEditListener reveal_listener_;
         bool reveal_selected_ = false;
+        bool syncing_reveal_controls_ = false;
+        std::string reveal_shader_options_rml_;
         bool ply_sequence_selected_ = false;
         int reveal_drag_edge_ = 0;
         float reveal_drag_origin_x_ = 0.0f;

@@ -3,10 +3,15 @@
 
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/events.hpp"
+#include "core/scene.hpp"
+#include "gui/rmlui/elements/viewport_select.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "sequencer/rml_sequencer_panel.hpp"
+#include "shaders/shader_service.hpp"
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/Elements/ElementFormControlSelect.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include <string>
 
 namespace lfs::vis {
@@ -46,6 +51,13 @@ namespace lfs::vis {
         float x(float time) const { return (time - panel_.pan_offset_) * width_ * panel_.zoom_level_ / 10.f; }
         void zoomTimeline() { panel_.zoom_level_ = 2.f; }
         bool editingTime() const { return panel_.editing_keyframe_time_; }
+        Rml::EventListener& revealListener() { return panel_.reveal_listener_; }
+        struct ScopedPanelDocument {
+            RmlSequencerPanel& panel;
+            ScopedPanelDocument(RmlSequencerPanel& p, Rml::ElementDocument* doc) : panel(p) { panel.document_ = doc; }
+            ~ScopedPanelDocument() { panel.document_ = nullptr; }
+        };
+        ScopedPanelDocument bindPanelDocument(Rml::ElementDocument* doc) { return {panel_, doc}; }
         float time() const { return controller_.timeline().getKeyframeById(key_)->time; }
         void input(float mouse_x, bool clicked, bool down, bool ctrl = false, float wheel = 0.f) {
             PanelInputState state;
@@ -188,6 +200,202 @@ namespace lfs::vis {
         EXPECT_EQ(visits_, 4);
         EXPECT_FLOAT_EQ(time(), 2.13f);
         EXPECT_EQ(commits_, 0);
+    }
+
+    namespace {
+        class StubRevealLinker final : public shaders::HostLinker {
+        public:
+            Result<shaders::LinkedHost> link(std::span<const shaders::EffectSource>, const std::string& host,
+                                             shaders::CompileDiagnostics&) override {
+                shaders::LinkedHost linked;
+                linked.program.label = host;
+                return linked;
+            }
+        };
+
+        struct RevealSelectTestEnv {
+            class SystemInterface final : public Rml::SystemInterface {
+                bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
+                    if (type == Rml::Log::LT_ASSERT)
+                        ADD_FAILURE() << message;
+                    return true;
+                }
+            } system_interface;
+
+            class Renderer final : public Rml::RenderInterface {
+                Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex>, Rml::Span<const int>) override { return 1; }
+                void RenderGeometry(Rml::CompiledGeometryHandle, Rml::Vector2f, Rml::TextureHandle) override {}
+                void ReleaseGeometry(Rml::CompiledGeometryHandle) override {}
+                Rml::TextureHandle LoadTexture(Rml::Vector2i&, const Rml::String&) override { return 0; }
+                Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte>, Rml::Vector2i) override { return 1; }
+                void ReleaseTexture(Rml::TextureHandle) override {}
+                void EnableScissorRegion(bool) override {}
+                void SetScissorRegion(Rml::Rectanglei) override {}
+            } renderer;
+
+            Rml::ElementInstancerGeneric<gui::ViewportSelect> select_instancer;
+            Rml::Context* context = nullptr;
+            Rml::ElementDocument* document = nullptr;
+            Rml::EventListener* listener = nullptr;
+            SequencerController* controller = nullptr;
+
+            RevealSelectTestEnv(SequencerController& c, Rml::EventListener& l, const float scale)
+                : listener(&l), controller(&c) {
+                Rml::SetSystemInterface(&system_interface);
+                EXPECT_TRUE(Rml::Initialise());
+                Rml::Factory::RegisterElementInstancer("select", &select_instancer);
+                context = Rml::CreateContext("reveal-gesture", {static_cast<int>(1000.f * scale), static_cast<int>(200.f * scale)}, &renderer);
+                EXPECT_NE(context, nullptr);
+                if (!context)
+                    return;
+                context->SetDensityIndependentPixelRatio(scale);
+                document = context->LoadDocumentFromMemory(
+                    "<rml><head><style>"
+                    "body { width: 100%; height: 100%; }"
+                    ".hidden { display: none; }"
+                    "#reveal-strip { position: absolute; left: 0dp; top: 30dp; width: 1000dp; height: 40dp; }"
+                    "#reveal-settings { position: absolute; left: 0dp; top: 120dp; width: 400dp; height: 30dp; }"
+                    "</style></head><body>"
+                    "<div id='reveal-strip'/>"
+                    "<div id='reveal-settings' class='hidden'>"
+                    "<input id='reveal-start' type='text'/>"
+                    "<input id='reveal-end' type='text'/>"
+                    "<input id='reveal-softness' type='text'/>"
+                    "<select id='reveal-shader' class='hidden'/>"
+                    "</div></body></rml>");
+                EXPECT_NE(document, nullptr);
+                if (!document)
+                    return;
+                document->Show();
+                context->Update();
+                if (auto* select = document->GetElementById("reveal-shader"))
+                    select->AddEventListener(Rml::EventId::Change, listener);
+                for (const char* id : {"reveal-start", "reveal-end", "reveal-softness"}) {
+                    if (auto* el = document->GetElementById(id)) {
+                        el->AddEventListener(Rml::EventId::Change, listener);
+                        el->AddEventListener(Rml::EventId::Blur, listener);
+                    }
+                }
+            }
+
+            ~RevealSelectTestEnv() {
+                if (document && listener) {
+                    if (auto* select = document->GetElementById("reveal-shader"))
+                        select->RemoveEventListener(Rml::EventId::Change, listener);
+                    for (const char* id : {"reveal-start", "reveal-end", "reveal-softness"}) {
+                        if (auto* el = document->GetElementById(id)) {
+                            el->RemoveEventListener(Rml::EventId::Change, listener);
+                            el->RemoveEventListener(Rml::EventId::Blur, listener);
+                        }
+                    }
+                }
+                if (controller)
+                    controller->setShaderService(nullptr);
+                if (context)
+                    Rml::RemoveContext("reveal-gesture");
+                Rml::Shutdown();
+                Rml::SetSystemInterface(nullptr);
+            }
+        };
+
+        constexpr const char* kIssue4250ShaderSource =
+            "import lfs;\n"
+            "\n"
+            "LfsElement effect(LfsElement e, LfsContext ctx) {\n"
+            "    e.opacity *= ctx.progress;\n"
+            "    return e;\n"
+            "}\n";
+    } // namespace
+
+    TEST_P(SequencerKeyframeGestureTest, DraggingCustomRevealShaderDoesNotRecurseOrRejectClip) {
+        core::Scene scene;
+        shaders::ShaderService shader_service(
+            scene, [] { return std::make_unique<StubRevealLinker>(); }, [] {});
+        controller_.setShaderService(&shader_service);
+
+        const auto created = shader_service.command(
+            shaders::SetShaderSource{std::nullopt, kIssue4250ShaderSource, "untitled shader", std::nullopt});
+        ASSERT_TRUE(created.has_value()) << created.error().user_message();
+        const core::Uuid shader_id = *created;
+
+        int reveal_commits = 0;
+        controller_.setRevealCommitCallback([&](auto, auto, float, float) { ++reveal_commits; });
+
+        const sequencer::RevealClip initial_clip{0.0f, 3.0f, 0.1f, sequencer::RevealEffect::Custom, shader_id};
+        ASSERT_TRUE(controller_.setRevealClip(initial_clip, false, false).has_value());
+
+        RevealSelectTestEnv env(controller_, revealListener(), scale_);
+        ASSERT_NE(env.document, nullptr);
+        const auto bound_doc = bindPanelDocument(env.document);
+
+        const float press_x = x(1.5f);
+        input(press_x, true, true);
+        env.context->Update();
+        for (int step = 1; step <= 4; ++step) {
+            input(press_x + (x(2.5f) - press_x) * (static_cast<float>(step) / 4.0f), false, true);
+            env.context->Update();
+        }
+        EXPECT_EQ(reveal_commits, 0);
+        input(x(2.5f), false, false);
+        env.context->Update();
+
+        ASSERT_TRUE(controller_.timeline().revealClip().has_value());
+        const auto& moved = *controller_.timeline().revealClip();
+        EXPECT_EQ(moved.effect, sequencer::RevealEffect::Custom);
+        EXPECT_EQ(moved.shader_id, shader_id);
+        EXPECT_NEAR(moved.start, 1.0f, 1e-3f);
+        EXPECT_NEAR(moved.end, 4.0f, 1e-3f);
+        EXPECT_EQ(reveal_commits, 1);
+
+        auto* select = dynamic_cast<Rml::ElementFormControlSelect*>(env.document->GetElementById("reveal-shader"));
+        ASSERT_NE(select, nullptr);
+        EXPECT_EQ(select->GetNumOptions(), 1);
+        EXPECT_EQ(select->GetSelection(), 0);
+        EXPECT_EQ(select->GetValue(), shader_id.to_string());
+    }
+
+    TEST_P(SequencerKeyframeGestureTest, SelectingDifferentCustomRevealShaderUpdatesBindingOnce) {
+        core::Scene scene;
+        shaders::ShaderService shader_service(
+            scene, [] { return std::make_unique<StubRevealLinker>(); }, [] {});
+        controller_.setShaderService(&shader_service);
+
+        const auto shader_a = shader_service.command(
+            shaders::SetShaderSource{std::nullopt, kIssue4250ShaderSource, "shader a", std::nullopt});
+        const auto shader_b = shader_service.command(
+            shaders::SetShaderSource{std::nullopt, kIssue4250ShaderSource, "shader b", std::nullopt});
+        ASSERT_TRUE(shader_a.has_value()) << shader_a.error().user_message();
+        ASSERT_TRUE(shader_b.has_value()) << shader_b.error().user_message();
+
+        int reveal_commits = 0;
+        controller_.setRevealCommitCallback([&](auto, auto, float, float) { ++reveal_commits; });
+
+        const sequencer::RevealClip initial_clip{0.0f, 3.0f, 0.1f, sequencer::RevealEffect::Custom, *shader_a};
+        ASSERT_TRUE(controller_.setRevealClip(initial_clip, false, false).has_value());
+
+        RevealSelectTestEnv env(controller_, revealListener(), scale_);
+        ASSERT_NE(env.document, nullptr);
+        const auto bound_doc = bindPanelDocument(env.document);
+
+        input(x(1.5f), true, true);
+        input(x(1.5f), false, false);
+        env.context->Update();
+        EXPECT_EQ(reveal_commits, 0);
+
+        auto* select = dynamic_cast<Rml::ElementFormControlSelect*>(env.document->GetElementById("reveal-shader"));
+        ASSERT_NE(select, nullptr);
+        ASSERT_EQ(select->GetNumOptions(), 2);
+        EXPECT_EQ(select->GetValue(), shader_a->to_string());
+
+        select->SetValue(shader_b->to_string());
+        env.context->Update();
+
+        ASSERT_TRUE(controller_.timeline().revealClip().has_value());
+        EXPECT_EQ(controller_.timeline().revealClip()->shader_id, *shader_b);
+        EXPECT_EQ(shader_service.boundAsset({shaders::ShaderSlot::Kind::Reveal, {}}), *shader_b);
+        EXPECT_EQ(select->GetNumOptions(), 2);
+        EXPECT_EQ(select->GetValue(), shader_b->to_string());
+        EXPECT_EQ(reveal_commits, 1);
     }
 
     INSTANTIATE_TEST_SUITE_P(Scale, SequencerKeyframeGestureTest, testing::Values(1.f, 2.f));
