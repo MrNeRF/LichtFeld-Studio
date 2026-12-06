@@ -382,6 +382,13 @@ namespace lfs::slam {
         return double(raw_timestamp_ns - impl_->start_time_ns) * 1e-9;
     }
 
+    std::filesystem::path CaptureSource::imageFramePath(const size_t lens, const size_t frame_index) const {
+        if (!impl_->image_seq || lens >= impl_->image_seq->tracks.size())
+            return {};
+        const auto& paths = impl_->image_seq->tracks[lens].image_paths;
+        return frame_index < paths.size() ? paths[frame_index] : std::filesystem::path{};
+    }
+
     std::vector<uint8_t> CaptureSource::readEncoded(const size_t lens, const size_t frame_index) const {
         if (impl_->kind == CaptureSourceKind::TersusMcap) {
             if (!impl_->mcap_reader || lens >= impl_->mcap_channels.size())
@@ -391,13 +398,8 @@ namespace lfs::slam {
                 return {};
             return std::move(img.data);
         }
-        if (impl_->kind == CaptureSourceKind::ImageFolder && impl_->image_seq) {
-            if (lens >= impl_->image_seq->tracks.size())
-                return {};
-            const auto& paths = impl_->image_seq->tracks[lens].image_paths;
-            if (frame_index >= paths.size())
-                return {};
-            std::ifstream in(lfs::core::native_fs::native_path(paths[frame_index]), std::ios::binary | std::ios::ate);
+        if (const auto path = imageFramePath(lens, frame_index); !path.empty()) {
+            std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
             if (!in)
                 return {};
             const auto sz = in.tellg();
@@ -440,13 +442,8 @@ namespace lfs::slam {
             return out;
         }
 
-        if (impl_->kind == CaptureSourceKind::ImageFolder && impl_->image_seq) {
-            if (lens >= impl_->image_seq->tracks.size())
-                return {};
-            const auto& paths = impl_->image_seq->tracks[lens].image_paths;
-            if (frame_index >= paths.size())
-                return {};
-            auto [ptr, w, h, c] = core::load_image_dct_preview(paths[frame_index], dim);
+        if (const auto path = imageFramePath(lens, frame_index); !path.empty()) {
+            auto [ptr, w, h, c] = core::load_image_dct_preview(path, dim);
             if (!ptr || w <= 0 || h <= 0 || c < 3) {
                 if (ptr)
                     core::free_image(ptr);
@@ -984,11 +981,9 @@ namespace lfs::slam {
                             fh = ph;
                         }
                     } else if (source->kind() == CaptureSourceKind::ImageFolder) {
-                        const auto bytes = source->readEncoded(req.lens, src_idx);
-                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
-                        std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
-                        out.write(reinterpret_cast<const char*>(bytes.data()),
-                                  static_cast<std::streamsize>(bytes.size()));
+                        img_path = source->imageFramePath(req.lens, src_idx);
+                        if (img_path.empty())
+                            throw std::runtime_error("Missing image path for frame " + std::to_string(src_idx));
                         if (fw <= 0 || fh <= 0) {
                             const auto [pw, ph, pc] = core::probe_image_info(img_path);
                             (void)pc;

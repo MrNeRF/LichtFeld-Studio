@@ -208,3 +208,40 @@ def test_queued_video_sam_preview_is_discarded_after_source_change():
     callback()
 
     controller.sam.submit.assert_not_called()
+
+
+def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture_studio import masks, studio
+
+    folder = tmp_path / "capture_images"
+    folder.mkdir()
+    original = folder / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(original), pixels, include_provenance=False)
+    (folder / "frame_001.png").write_bytes(original.read_bytes())
+    source = lf.capture.open(str(folder))
+    assert source.image_frame_path(0, 2) == ""
+    assert source.image_frame_path(1, 0) == ""
+
+    submit = Mock(return_value=7)
+    monkeypatch.setattr(masks, "lf", types.SimpleNamespace(ui=types.SimpleNamespace(sam_preview_submit=submit)))
+    work_dir = tmp_path / "sam"
+    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller.source = source
+    controller.displayed = (0, source.read_preview(0, 0, 64), None)
+    controller.sam = masks.SamBridge(str(work_dir))
+    controller.sam_points = {(0, 0): [(0.5, 0.5, True)]}
+    controller.sam_boxes = {}
+    controller.wells_rev = 0
+    controller.touch = Mock()
+    controller.post = lambda callback: callback()
+
+    controller._submit_sam_preview(0, 0)
+
+    submit.assert_called_once()
+    request = submit.call_args.kwargs
+    assert Path(request["path"]).samefile(original)
+    assert request["size_bytes"] == original.stat().st_size
+    assert not list(work_dir.iterdir())

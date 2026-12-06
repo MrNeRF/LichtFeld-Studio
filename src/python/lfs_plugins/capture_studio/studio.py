@@ -1045,6 +1045,8 @@ class CaptureStudio(SlamHandoffMixin):
             image = frames[lens]
             if displayed_idx != frame_idx or image is None:
                 return
+        elif source.kind == "image_folder":
+            image = source.image_frame_path(lens, frame_idx)
         else:
             image = bytes(source.read_encoded(lens, frame_idx))
         out_shape = self._lens_shape(lens)
