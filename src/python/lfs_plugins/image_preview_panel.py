@@ -479,6 +479,9 @@ class ImagePreviewPanel(Panel):
         self._reactive_unsubscribers = [
             RuntimeState.scene_generation.subscribe(self._on_scene_generation_changed),
             RuntimeState.language_generation.subscribe(lambda _value: self._mark_dirty()),
+            # The panel only updates when dirty, so a color picked in
+            # Preferences would not show until something else changed.
+            mask_overlay_preferences.subscribe(self._mark_dirty),
         ]
 
     def _on_scene_generation_changed(self, _value):

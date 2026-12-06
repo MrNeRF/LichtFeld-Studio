@@ -100,3 +100,37 @@ def test_preview_applies_the_color_once_a_document_exists(panel_modules, prefs):
     panel._sync_mask_overlay_color(_DocumentStub({"main-area": area}))
 
     assert area.classes == {"mask-color-red"}
+
+
+def test_set_color_notifies_listeners_until_they_unsubscribe(prefs):
+    calls = []
+    unsubscribe = prefs.subscribe(lambda: calls.append(prefs.get_color()))
+    try:
+        prefs.set_color("green")
+        prefs.set_color("theme")
+    finally:
+        unsubscribe()
+    prefs.set_color("blue")
+
+    assert calls == ["green", "theme"]
+
+
+def test_open_preview_is_marked_dirty_when_the_color_changes(panel_modules, prefs):
+    module, _ = panel_modules
+    panel = module.ImagePreviewPanel()
+    panel._subscribe_reactive_state()
+    try:
+        panel._dirty = False
+        prefs.set_color("magenta")
+        assert panel._dirty
+
+        # Resetting Appearance in Preferences goes through set_color() too.
+        panel._dirty = False
+        prefs.set_color(prefs.DEFAULT)
+        assert panel._dirty
+    finally:
+        panel._unsubscribe_reactive_state()
+
+    panel._dirty = False
+    prefs.set_color("red")
+    assert not panel._dirty

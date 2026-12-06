@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import os
+from typing import Callable
+
 from _lfs_path_io import Path
 
 from .persisted_settings import load_object, write_object
@@ -15,6 +17,7 @@ COLORS = ("theme", "red", "green", "blue", "yellow", "magenta", "cyan")
 DEFAULT = "theme"
 _KEY = "mask_overlay_color"
 _cached: tuple[Path, str] | None = None
+_listeners: list[Callable[[], None]] = []
 
 
 def _settings_path() -> Path:
@@ -44,6 +47,19 @@ def set_color(color: str) -> None:
     data[_KEY] = color
     write_object(path, data, damaged=damaged, backup_category="image-preview")
     _cached = (path, color)
+    for listener in tuple(_listeners):
+        listener()
+
+
+def subscribe(listener: Callable[[], None]) -> Callable[[], None]:
+    """Call `listener` after every set_color(); returns the unsubscribe function."""
+    _listeners.append(listener)
+
+    def unsubscribe() -> None:
+        if listener in _listeners:
+            _listeners.remove(listener)
+
+    return unsubscribe
 
 
 def css_class(color: str) -> str:
