@@ -1200,6 +1200,14 @@ GPS status. Omitted scalar fields in decoded messages default to zero.
 Optional values are populated for supported data present in the packet.
 Empty attitude and acceleration messages are omitted across supported profiles.
 
+The `dvtm_AVATA360.proto` version `02.00.11` profile also reports recorded
+latitude and longitude in degrees as `gps_position` when both coordinates
+are present. The JSON
+includes `gps_position.absolute_altitude_mm` and `relative_altitude_mm`
+only when the corresponding scalar is recorded. The absolute altitude
+uses the camera's vertical reference, which is unverified. The
+interpretation does not infer a GPS fix status.
+
 ```sh
 media-ingest probe action.mp4 --timed-stream 0 --dji-metadata
 ```

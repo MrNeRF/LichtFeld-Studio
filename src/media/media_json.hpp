@@ -349,7 +349,16 @@ namespace lfs::media::json_detail {
         }
     }
     inline json djiSample(const DjiSample& sample) {
-        return {{"sequence", sample.sequence}, {"camera_timestamp", sample.camera_timestamp}, {"iso", optional(sample.iso)}, {"exposure_time_ratio", optional(sample.exposure_time_ratio)}, {"white_balance_cct", optional(sample.white_balance_cct)}, {"quaternion_wxyz", optional(sample.quaternion_wxyz)}, {"accelerometer_xyz", optional(sample.accelerometer_xyz)}, {"gps_status", optional(sample.gps_status)}};
+        json result = {{"sequence", sample.sequence}, {"camera_timestamp", sample.camera_timestamp}, {"iso", optional(sample.iso)}, {"exposure_time_ratio", optional(sample.exposure_time_ratio)}, {"white_balance_cct", optional(sample.white_balance_cct)}, {"quaternion_wxyz", optional(sample.quaternion_wxyz)}, {"accelerometer_xyz", optional(sample.accelerometer_xyz)}, {"gps_status", optional(sample.gps_status)}};
+        if (sample.gps_position) {
+            const auto& position = *sample.gps_position;
+            result["gps_position"] = {{"latitude_deg", position.latitude_deg}, {"longitude_deg", position.longitude_deg}};
+            if (position.absolute_altitude_mm)
+                result["gps_position"]["absolute_altitude_mm"] = *position.absolute_altitude_mm;
+        }
+        if (sample.relative_altitude_mm)
+            result["relative_altitude_mm"] = *sample.relative_altitude_mm;
+        return result;
     }
     inline json djiMetadata(const std::vector<DjiSample>& samples) {
         json result{{"samples", json::array()}};
