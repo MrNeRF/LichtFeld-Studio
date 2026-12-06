@@ -405,6 +405,12 @@
             </select>
           </div>
           <div class="preferences-row">
+            <span class="preferences-label">@tr:preferences.mask_overlay_color</span>
+            <select class="preferences-select" data-value="mask_overlay_color_idx">
+              <option data-for="color : mask_overlay_colors" data-attr-value="color.index">{{ color.label }}</option>
+            </select>
+          </div>
+          <div class="preferences-row">
             <span class="preferences-label">@tr:menu.view.ui_scale</span>
             <select class="preferences-select" data-value="scale_idx">
               <option data-for="scale : scales" data-attr-value="scale.index">{{ scale.label }}</option>

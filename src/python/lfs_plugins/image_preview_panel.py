@@ -19,6 +19,7 @@ from .preview_geometry import (FILMSTRIP_WIDTH_DP, clamp_filmstrip_width, thumbn
                                visible_thumbnail_range, view_to_source, source_to_view)
 from .preview_metadata import PreviewMetadata, SourceChangedError
 from .preview_masking import FrameMaskEditor, MaskApply
+from . import mask_overlay_preferences
 from .bert_tokenizer import BertTokenizer
 from .default_reset import LabelDefaultReset
 from .ui import RuntimeState
@@ -122,6 +123,7 @@ class ImagePreviewPanel(Panel):
         self._sam_direction_options = None
         self._sam_syncing_selection = False
         self._mask_inverted = False
+        self._mask_overlay_color = None
         self._metadata = PreviewMetadata()
         self._metadata_required = False
         self._metadata_validated = set()
@@ -268,6 +270,7 @@ class ImagePreviewPanel(Panel):
         self._sam_semantic_ui_state = None
         self._layout_show_info = None
         self._layout_show_filmstrip = None
+        self._mask_overlay_color = None
         self._reset_preview()
         self._displayed_index = -1
         self._preview_state = "loading" if self._image_paths else "empty"
@@ -406,6 +409,7 @@ class ImagePreviewPanel(Panel):
                 and (not self._mask_editor.enabled or self._mask_editor.tool == "pan")):
             lf.ui.set_mouse_cursor_hand()
 
+        self._sync_mask_overlay_color(doc)
         self._update_filmstrip(doc, bool(self._image_paths))
 
         current_params = self._get_training_params()
@@ -475,6 +479,9 @@ class ImagePreviewPanel(Panel):
         self._reactive_unsubscribers = [
             RuntimeState.scene_generation.subscribe(self._on_scene_generation_changed),
             RuntimeState.language_generation.subscribe(lambda _value: self._mark_dirty()),
+            # The panel only updates when dirty, so a color picked in
+            # Preferences would not show until something else changed.
+            mask_overlay_preferences.subscribe(self._mark_dirty),
         ]
 
     def _on_scene_generation_changed(self, _value):
@@ -1085,6 +1092,21 @@ class ImagePreviewPanel(Panel):
         source_max = max(layout["width"], layout["height"])
         target = min(source_max, source_max * layout["scale"] * layout["dp_ratio"] * 1.25)
         return max(512, (int(target) + 255) // 256 * 256)
+
+    def _sync_mask_overlay_color(self, doc):
+        # Preferences can change the color while the preview is open. A class on
+        # #main-area picks the color for the mask overlay, the SAM overlay and
+        # the filmstrip masks; with no class the theme's accent applies.
+        area = doc.get_element_by_id("main-area") if doc else None
+        if area is None:
+            return
+        color = mask_overlay_preferences.get_color()
+        if color == self._mask_overlay_color:
+            return
+        for known in mask_overlay_preferences.COLORS:
+            if known != mask_overlay_preferences.DEFAULT:
+                area.set_class(mask_overlay_preferences.css_class(known), known == color)
+        self._mask_overlay_color = color
 
     def _set_decorator(self, element, cache_key: str, decorator: str):
         if not element:
