@@ -72,3 +72,8 @@
 .ep-model-header .ep-section-title {
     background-color: transparent;
 }
+
+@keyframes ep-pulse {
+    from { background-color: @{primary}; }
+    to   { background-color: @{alpha(primary,0.55)}; }
+}
