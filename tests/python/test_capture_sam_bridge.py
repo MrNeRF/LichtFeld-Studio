@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 def _install_fake_lf(phases: list[str], fail_first_close: bool = False):
     state = {
@@ -245,3 +247,48 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     assert Path(request["path"]).samefile(original)
     assert request["size_bytes"] == original.stat().st_size
     assert not list(work_dir.iterdir())
+
+
+def test_capture_opens_image_folder_with_unicode_name(lf, tmp_path):
+    folder = tmp_path / "cattura_\u00e8"
+    folder.mkdir()
+    frame = folder / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(frame), pixels, include_provenance=False)
+    (folder / "frame_001.png").write_bytes(frame.read_bytes())
+
+    source = lf.capture.open(str(folder))
+
+    assert source.kind == "image_folder"
+    assert source.frame_count(0) == 2
+    metadata = source.metadata()
+    assert Path(metadata["lens_calibration_source"]).samefile(folder)
+    assert Path(metadata["lenses"][0]["source"]).samefile(folder)
+    assert tuple(source.read_preview(0, 0, 64).shape) == (48, 64, 3)
+
+
+@pytest.mark.parametrize("sidecar_location", ["inside", "sibling"])
+def test_capture_reports_unicode_rig_sidecar_path(lf, tmp_path, sidecar_location):
+    folder = tmp_path / "cattura_\u00e8"
+    left = folder / "images" / "cam0"
+    right = folder / "images" / "cam1"
+    left.mkdir(parents=True)
+    right.mkdir(parents=True)
+
+    frame = left / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(frame), pixels, include_provenance=False)
+    encoded = frame.read_bytes()
+    (left / "frame_001.png").write_bytes(encoded)
+    (right / "frame_000.png").write_bytes(encoded)
+    (right / "frame_001.png").write_bytes(encoded)
+
+    sidecar = folder / "rig.json" if sidecar_location == "inside" else folder.with_suffix(".rig.json")
+    sidecar.write_text("{}", encoding="utf-8")
+
+    source = lf.capture.open(str(folder))
+
+    assert source.frame_count(0) == source.frame_count(1) == 2
+    metadata = source.metadata()
+    assert metadata["input_kind"] == "dual_image_sequence"
+    assert Path(metadata["rig_calibration_path"]).samefile(sidecar)
