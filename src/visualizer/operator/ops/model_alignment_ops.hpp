@@ -79,6 +79,7 @@ namespace lfs::vis::op {
         };
         const PreviewFeedback& feedback() const { return feedback_; }
         const std::vector<size_t>& pairColorSlots() const { return pair_edit_.colors; }
+        [[nodiscard]] size_t nextPointColorSlot() const;
         static bool canBegin(const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         bool begin(Viewport&, const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         void end();

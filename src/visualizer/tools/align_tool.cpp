@@ -104,8 +104,7 @@ namespace lfs::vis::tools {
     }
 
     namespace {
-        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
-                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
+        lfs::rendering::OverlayColor alignmentPairColor(const size_t slot) {
             using lfs::rendering::OverlayColor;
             static constexpr std::array pair_colors{
                 OverlayColor{0.30f, 0.79f, 1.00f, 1.0f}, // cyan
@@ -120,6 +119,11 @@ namespace lfs::vis::tools {
                 OverlayColor{0.96f, 0.57f, 0.94f, 1.0f}, // magenta
             };
 
+            return pair_colors[slot % pair_colors.size()];
+        }
+
+        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
             const auto& points = alignment.pointState().getPickedPoints();
             const auto selected = alignment.pointState().getSelectedPoint();
             const auto& slots = alignment.pairColorSlots();
@@ -128,7 +132,7 @@ namespace lfs::vis::tools {
                 if (splitViewPanelIndex(panel) != side)
                     continue;
                 const auto pair = i / 2;
-                const auto color = pair_colors[(pair < slots.size() ? slots[pair] : pair) % pair_colors.size()];
+                const auto color = alignmentPairColor(pair < slots.size() ? slots[pair] : pair);
                 drawPointMarker(overlay, projection, points[i], selected && *selected / 2 == static_cast<int>(pair),
                                 color, label_size, std::to_string(pair + 1), true);
             }
@@ -327,7 +331,8 @@ namespace lfs::vis::tools {
                         const auto& info = frame.panel.info;
                         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
                             *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
-                        drawPointPickPreview(*overlay, frame.panel, *point, SPHERE_COLOR, label_size,
+                        drawPointPickPreview(*overlay, frame.panel, *point,
+                                             alignmentPairColor(operation.nextPointColorSlot()), label_size,
                                              std::to_string(count / 2 + 1));
                     }
                 }

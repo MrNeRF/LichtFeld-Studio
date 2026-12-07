@@ -1387,9 +1387,12 @@ namespace lfs::vis::op {
             return operators().dispatchModalEvent({.type = ModalEvent::Type::ACTION,
                                                    .data = ActionEvent{.action = input::Action::UNDO}});
         };
+        const auto first_preview_slot = active->nextPointColorSlot();
         ASSERT_TRUE(sample({0, 0, 0}, SplitViewPanelId::Right));
         EXPECT_TRUE(active->pendingPairOnRight());
+        EXPECT_EQ(active->nextPointColorSlot(), first_preview_slot);
         ASSERT_TRUE(sample({1, 0, 0}, SplitViewPanelId::Left));
+        EXPECT_EQ(active->pairColorSlots().back(), first_preview_slot);
         EXPECT_EQ(active->pointState().getPickedPoints().front(), glm::vec3(1, 0, 0));
         EXPECT_FALSE(undoHistory().canUndo());
         EXPECT_FALSE(operators().poll(BuiltinOp::Undo));
@@ -1402,8 +1405,11 @@ namespace lfs::vis::op {
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
         EXPECT_TRUE(active->pointState().getPickedPoints().empty());
         for (auto point : {glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0, 1, 0)}) {
+            const auto preview_slot = active->nextPointColorSlot();
             ASSERT_TRUE(sample(point * 2.0f, SplitViewPanelId::Left));
+            EXPECT_EQ(active->nextPointColorSlot(), preview_slot);
             ASSERT_TRUE(sample(point, SplitViewPanelId::Right));
+            EXPECT_EQ(active->pairColorSlots().back(), preview_slot);
         }
         const auto points = active->pointState().getPickedPoints();
         const auto colors = active->pairColorSlots();
@@ -1416,6 +1422,7 @@ namespace lfs::vis::op {
         EXPECT_EQ(operators().dispatchModalEvent({}), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(active->pointState().getPickedPoints().size(), 4u);
         EXPECT_EQ(active->pairColorSlots(), (std::vector<size_t>{colors[0], colors[2]}));
+        EXPECT_EQ(active->nextPointColorSlot(), colors[1]);
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(active->pointState().getPickedPoints(), points);
         EXPECT_EQ(active->pairColorSlots(), colors);
