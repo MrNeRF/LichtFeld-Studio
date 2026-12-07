@@ -7,6 +7,7 @@
 #include "input/sdl_coordinate_utils.hpp"
 #include "operator/operator_registry.hpp"
 #include "operator/ops/align_ops.hpp"
+#include "operator/ops/point_pick_operator.hpp"
 #include "operator/ops/scale_distance_ops.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
@@ -303,7 +304,7 @@ namespace lfs::vis::tools {
             return std::nullopt;
         const auto& registry = op::operators();
         std::optional<glm::vec3> point;
-        if (const auto* picker = dynamic_cast<const op::PointPickOperator*>(registry.activeCppModal(tool))) {
+        if (const auto picker = std::dynamic_pointer_cast<const op::PointPickOperator>(registry.activeCppModal(tool))) {
             point = picker->previewPoint(frame.mouse_pos);
         } else if (!registry.hasModalOperator()) {
             // These operators become modal on the first press. Sample the first

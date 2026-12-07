@@ -2358,7 +2358,7 @@ namespace lfs::vis {
             const VkRect2D rect{{min.x, min.y}, {static_cast<uint32_t>(max.x - min.x), static_cast<uint32_t>(max.y - min.y)}};
             surfaceHoverPass(params).recordSurfaceHover(record.cmd, rect, *depth, params.frame_slot,
                                                         {.center = hover.center * params.framebuffer_scale,
-                                                         .radius = hover.radius * params.framebuffer_scale.x,
+                                                         .radius = hover.radius * params.framebuffer_scale,
                                                          .view_depth = hover.view_depth,
                                                          .color = hover.color});
         }

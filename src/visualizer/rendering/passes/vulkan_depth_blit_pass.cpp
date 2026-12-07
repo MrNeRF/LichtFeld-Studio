@@ -34,11 +34,11 @@ namespace lfs::vis {
             float params[4]; // near, far, is_view_depth, flip_y
             float uv_scale[2];
             float uv_clamp_max[2];
-            float hover[4]; // framebuffer center, radius, picked linear depth
+            float hover[4]; // framebuffer center and radii
             float hover_color[4];
-            float hover_center_uv[2];
+            float hover_center_uv_depth[4]; // center UV, picked linear depth, padding
         };
-        static_assert(sizeof(DepthBlitPush) == 72);
+        static_assert(sizeof(DepthBlitPush) == 80);
 
         [[nodiscard]] const char* waitOutcomeLabel(const lfs::rendering::WaitOutcome outcome) noexcept {
             using lfs::rendering::WaitOutcome;
@@ -609,6 +609,9 @@ namespace lfs::vis {
                 blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+                blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
                 const VkResult hover_result = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &hover_pipeline);
                 if (hover_result != VK_SUCCESS) {
                     LOG_WARN("Point-pick surface highlight pipeline unavailable: {}", vkResultToString(hover_result));
@@ -1039,10 +1042,11 @@ namespace lfs::vis {
             if (hover) {
                 push.hover[0] = hover->center.x;
                 push.hover[1] = hover->center.y;
-                push.hover[2] = hover->radius;
-                push.hover[3] = hover->view_depth;
-                push.hover_center_uv[0] = (hover->center.x - vp.x) / vp.width;
-                push.hover_center_uv[1] = (hover->center.y - vp.y) / vp.height;
+                push.hover[2] = hover->radius.x;
+                push.hover[3] = hover->radius.y;
+                push.hover_center_uv_depth[0] = (hover->center.x - vp.x) / vp.width;
+                push.hover_center_uv_depth[1] = (hover->center.y - vp.y) / vp.height;
+                push.hover_center_uv_depth[2] = hover->view_depth;
                 for (int i = 0; i < 4; ++i)
                     push.hover_color[i] = hover->color[i];
             }

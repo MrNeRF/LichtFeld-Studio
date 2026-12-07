@@ -140,6 +140,8 @@ namespace lfs::vis {
         manager->selectNodes({"moving", "reference"});
         EXPECT_EQ(op::operators().invoke(op::BuiltinOp::ModelAlignment).status, op::OperatorResult::RUNNING_MODAL);
         ASSERT_TRUE(op::operators().isModal(op::BuiltinOp::ModelAlignment));
+        const auto pinned = op::operators().activeCppModal(op::BuiltinOp::ModelAlignment);
+        ASSERT_NE(pinned, nullptr);
         ASSERT_NE(op::ModelAlignmentOperator::active(), nullptr);
         EXPECT_EQ(op::ModelAlignmentOperator::active()->session()->nodes[0], scene.getNode("reference")->uuid);
         manager->selectNodes({"reference"});
@@ -151,6 +153,8 @@ namespace lfs::vis {
         scene.setNodeVisibility("moving", false);
         tool->update(context);
         EXPECT_FALSE(op::operators().isModal(op::BuiltinOp::ModelAlignment));
+        EXPECT_EQ(op::operators().activeCppModal(op::BuiltinOp::ModelAlignment), nullptr);
+        EXPECT_EQ(pinned->descriptor().builtin_id, op::BuiltinOp::ModelAlignment);
         EXPECT_EQ(op::ModelAlignmentOperator::active(), nullptr);
         EXPECT_FALSE(renderer->independentPanelOverrides());
     }

@@ -17,7 +17,7 @@ namespace lfs::vis {
     class VulkanContext;
     struct VulkanSurfaceHover {
         glm::vec2 center;
-        float radius;
+        glm::vec2 radius;
         float view_depth;
         glm::vec4 color;
     };

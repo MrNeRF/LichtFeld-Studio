@@ -12,9 +12,9 @@ layout(push_constant) uniform Push {
     vec4 params; // x = near, y = far, z = is_view_depth (1) vs ndc (0), w = flip_y
     vec2 uv_scale;
     vec2 uv_clamp_max;
-    vec4 hover; // framebuffer center, radius, picked linear depth
+    vec4 hover; // framebuffer center and radii
     vec4 hover_color;
-    vec2 hover_center_uv;
+    vec4 hover_center_uv_depth;
 } pc;
 
 float view_depth_to_ndc(float z) {
@@ -32,16 +32,17 @@ float sample_depth(vec2 uv) {
 
 void main() {
     float d = sample_depth(TexCoord);
-    if (pc.hover.z > 0.0) {
+    if (all(greaterThan(pc.hover.zw, vec2(0.0)))) {
         if (!(d > 0.0 && d < 1e9))
             discard;
         // A superseded depth image or a mismatched panel must not paint an unrelated surface.
-        float center_depth = sample_depth(pc.hover_center_uv);
+        float center_depth = sample_depth(pc.hover_center_uv_depth.xy);
+        float picked_depth = pc.hover_center_uv_depth.z;
         if (!(center_depth > 0.0 && center_depth < 1e9) ||
-            abs(center_depth - pc.hover.w) > 0.01 * pc.hover.w)
+            abs(center_depth - picked_depth) > 0.01 * picked_depth)
             discard;
-        float radial = 1.0 - smoothstep(0.0, pc.hover.z, distance(gl_FragCoord.xy, pc.hover.xy));
-        float relative_gap = abs(d - pc.hover.w) / pc.hover.w;
+        float radial = 1.0 - smoothstep(0.0, 1.0, length((gl_FragCoord.xy - pc.hover.xy) / pc.hover.zw));
+        float relative_gap = abs(d - picked_depth) / picked_depth;
         float surface = 1.0 - smoothstep(0.01, 0.04, relative_gap);
         gl_FragDepth = gl_FragCoord.z;
         FragColor = vec4(pc.hover_color.rgb, pc.hover_color.a * radial * surface);

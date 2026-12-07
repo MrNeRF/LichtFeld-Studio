@@ -499,9 +499,9 @@ namespace lfs::vis::op {
         return ModalState::IDLE;
     }
 
-    const Operator* OperatorRegistry::activeCppModal(const BuiltinOp op) const {
+    std::shared_ptr<const Operator> OperatorRegistry::activeCppModal(const BuiltinOp op) const {
         std::scoped_lock lock(mutex_);
-        return active_modal_builtin_.load(std::memory_order_acquire) == op ? active_modal_.get() : nullptr;
+        return active_modal_builtin_.load(std::memory_order_acquire) == op ? active_modal_ : nullptr;
     }
 
     std::string OperatorRegistry::activeModalId() const {
