@@ -266,6 +266,30 @@ namespace lfs::vis::tools {
         }
     }
 
+    bool pointPickHoverAvailable(const PointPickOverlayFrame& frame) {
+        if (!frame.has_panel || frame.over_gui)
+            return false;
+        const auto* controller = InputController::instance();
+        if (!controller || !controller->isCameraNavigating())
+            return true;
+        if (!controller->isCameraDragging())
+            lfs::python::request_redraw_after(1.0 / 60.0);
+        return false;
+    }
+
+    void drawPointPickPreview(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                              const glm::vec3& point, const lfs::rendering::OverlayColor& color,
+                              const float label_size, const std::string_view label) {
+        const auto screen = projectToScreenChecked(projection, point);
+        if (!screen.valid)
+            return;
+        const float radius = markerScreenRadius(point, projection);
+        overlay.addCircleFilled(screen.pos, radius, toOverlay(color, 0.6f), 32);
+        overlay.addCircle(screen.pos, radius, toOverlay(theme().palette.text, 0.6f), 32, 1.5f);
+        const auto size = overlay.measureText(label, label_size);
+        overlay.addText(screen.pos - 0.5f * size, label, toOverlay(theme().palette.text, 0.7f), label_size);
+    }
+
     std::optional<glm::vec3> drawPointPickHover(lfs::rendering::ScreenOverlayRenderer& overlay,
                                                 RenderingManager* rendering_manager,
                                                 const PointPickOverlayFrame& frame,
@@ -276,23 +300,19 @@ namespace lfs::vis::tools {
         const auto& t = theme();
         overlay.addCircle(mouse_pos, 5.0f, toOverlay(color, 0.8f), 16, 2.0f);
         std::optional<float> hover_depth;
-        const auto* controller = InputController::instance();
-        const bool navigating = controller && controller->isCameraNavigating();
-        if (sample_hover && navigating && !controller->isCameraDragging())
-            lfs::python::request_redraw_after(1.0 / 60.0);
-        if (sample_hover && rendering_manager && !navigating) {
+        if (sample_hover && point_count < max_points && rendering_manager && pointPickHoverAvailable(frame)) {
             const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
             const int depth_x = static_cast<int>(render_point.x);
             const int depth_y = static_cast<int>(render_point.y);
             const float depth = rendering_manager->getSurfaceDepthAtPixel(
                 depth_x, depth_y, {panel_proj.info.render_width, panel_proj.info.render_height},
-                frame.has_panel ? std::optional<SplitViewPanelId>(panel_proj.info.panel) : std::nullopt);
+                panel_proj.info.panel);
             if (depth > 0.0f && depth < 1e9f) {
                 hover_depth = depth;
             }
         }
 
-        if (hover_depth && point_count < max_points) {
+        if (hover_depth) {
             const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
             const glm::vec3 preview_point = panel_proj.viewport.unprojectPixel(
                 render_point.x,
@@ -302,16 +322,8 @@ namespace lfs::vis::tools {
                 panel_proj.orthographic,
                 panel_proj.ortho_scale);
             if (Viewport::isValidWorldPosition(preview_point)) {
-                const glm::vec2 screen_pos = projectToScreen(panel_proj, preview_point);
-                const float screen_radius = markerScreenRadius(preview_point, panel_proj);
-
-                overlay.addCircleFilled(screen_pos, screen_radius, toOverlay(color, 0.6f), 32);
-                overlay.addCircle(screen_pos, screen_radius, toOverlay(t.palette.text, 0.6f), 32, 1.5f);
-
-                const char label[2] = {static_cast<char>('1' + static_cast<char>(point_count)), '\0'};
-                overlay.addText({screen_pos.x - 4.0f, screen_pos.y - 6.0f},
-                                label, toOverlay(t.palette.text, 0.7f), label_size);
-
+                drawPointPickPreview(overlay, panel_proj, preview_point, color, label_size,
+                                     std::to_string(point_count + 1));
                 return preview_point;
             }
         }

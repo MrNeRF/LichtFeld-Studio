@@ -321,6 +321,16 @@ namespace lfs::vis::tools {
                     drawAlignmentPairs(*overlay, projection, *op::ModelAlignmentOperator::active(), panel, label_size);
                 }
                 const auto count = picked_points.size();
+                if (pointPickHoverAvailable(frame)) {
+                    const auto& operation = *op::ModelAlignmentOperator::active();
+                    if (const auto point = operation.previewPoint(frame.mouse_pos)) {
+                        const auto& info = frame.panel.info;
+                        const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                            *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                        drawPointPickPreview(*overlay, frame.panel, *point, SPHERE_COLOR, label_size,
+                                             std::to_string(count / 2 + 1));
+                    }
+                }
                 const auto next = count % 2 && !pending_right ? SplitViewPanelId::Right : SplitViewPanelId::Left;
                 auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
                 projection.info.height -= role_label_space;
