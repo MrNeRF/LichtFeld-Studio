@@ -922,6 +922,9 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversFocalPrincipalAndDistort
     EXPECT_NEAR(rc.cy, gt_cal.cy, 1.2);
     EXPECT_NEAR(rc.k[0], gt_cal.k[0], 0.008);
     EXPECT_NEAR(rc.k[1], gt_cal.k[1], 0.015);
+    // BA refinement must preserve mono_initial_cameras_ so subsequent clips from the same camera reuse index 0.
+    EXPECT_EQ(refined_cam.addMonoCalibration(init_cal), 0u);
+    EXPECT_EQ(refined_cam.monoCameraCount(), 1u);
 
     double max_rot_err_deg = 0.0;
     for (int i = 0; i < kPoses; ++i) {
@@ -1720,4 +1723,81 @@ TEST(NativeSlamOptimizer, DistPriorFixesScaleWithoutOverconstrainingFocalRecover
 
     run_case(20); // Dense Schur path (n_var <= 40)
     run_case(48); // Sparse Schur path (n_var > 40)
+}
+
+TEST(NativeSlamEngine, MultiClipCameraModelReusesRefinedMonoCalibrationAndSeparatesHeterogeneous) {
+    Calibration initial = makePinhole(1920, 1080, 837.1);
+    CameraModel model = CameraModel::fromMono(initial);
+    ASSERT_EQ(model.monoCameraCount(), 1u);
+
+    // Simulate early global BA refining camera 0's focal length and adding radial distortion.
+    Calibration refined = initial;
+    refined.model = Calibration::Model::RadialTangential;
+    refined.fx = refined.fy = 815.8;
+    refined.k = {-0.057, 0.009, 0.0, 0.0};
+    model.setMonoCalibration(refined, 0);
+
+    // Clips 1..4 from the same camera model start with the unrefined initial calibration;
+    // CameraModel must recognize they match mono_initial_cameras_[0] and reuse camera 0.
+    EXPECT_EQ(model.addMonoCalibration(initial), 0u);
+    EXPECT_EQ(model.addMonoCalibration(refined), 0u);
+    EXPECT_EQ(model.monoCameraCount(), 1u);
+    EXPECT_NEAR(model.monoCalibration(0).fx, 815.8, 1e-6);
+
+    // A genuinely different camera (different resolution or intrinsics) gets its own camera index.
+    Calibration other = makePinhole(1280, 720, 620.0);
+    EXPECT_EQ(model.addMonoCalibration(other), 1u);
+    EXPECT_EQ(model.monoCameraCount(), 2u);
+    EXPECT_EQ(model.addMonoCalibration(other), 1u);
+    EXPECT_EQ(model.monoCameraCount(), 2u);
+    EXPECT_NEAR(model.monoCalibration(0).fx, 815.8, 1e-6);
+    EXPECT_NEAR(model.monoCalibration(1).fx, 620.0, 1e-6);
+    EXPECT_EQ(model.width(0), 1920);
+    EXPECT_EQ(model.width(1), 1280);
+}
+
+TEST(NativeSlamEngine, BeginNewClipResetsContinuityAndPreservesMap) {
+    const Calibration cal0 = makePinhole(1280, 720, 900.0);
+    const Calibration cal1 = makePinhole(1920, 1080, 1150.0);
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    std::stop_source stop;
+    SlamEngine engine(CameraModel::fromMono(cal0), cfg, stop.get_token());
+
+    // Empty-map clip transition reuses calibration 0 and keeps map empty.
+    EXPECT_EQ(engine.beginNewClip(1, &cal0), 0u);
+    EXPECT_EQ(engine.map().numKeyframes(), 0u);
+
+    // Populate a keyframe and landmark belonging to clip 0.
+    uint32_t kf_id = 0;
+    {
+        std::unique_lock lk(engine.map().mutex);
+        auto kf = std::make_shared<Keyframe>();
+        kf->clip_id = 0;
+        kf->mono_camera_index = 0;
+        kf->timestamp = 1.0;
+        kf->pose_cw = SE3{};
+        auto added_kf = engine.map().addKeyframe(std::move(kf));
+        kf_id = added_kf->id;
+        (void)engine.map().createLandmark(Eigen::Vector3d(0.0, 0.0, 3.0), kf_id, {0.5f, 0.5f, 0.5f});
+    }
+
+    // Transition to clip 2 with a distinct camera calibration: map must be preserved and cam index 1 registered.
+    EXPECT_EQ(engine.beginNewClip(2, &cal1), 1u);
+    EXPECT_EQ(engine.camera().monoCameraCount(), 2u);
+    EXPECT_EQ(engine.map().numKeyframes(), 1u);
+    EXPECT_EQ(engine.map().numLandmarks(), 1u);
+    ASSERT_NE(engine.map().getKeyframe(kf_id), nullptr);
+    EXPECT_EQ(engine.map().getKeyframe(kf_id)->clip_id, 0u);
+
+    // CaptureMotion::resetForClip clears previous clip's anchor & resets qualification for the new clip.
+    CaptureMotion cm(/*enabled=*/true, nullptr, nullptr);
+    const glm::dquat q0(1.0, 0.0, 0.0, 0.0);
+    const auto f0 = cm.frame(0.0, q0, std::nullopt, false, false);
+    cm.observe(f0, Eigen::Matrix3d::Identity(), true);
+    cm.resetForClip(10.0);
+    EXPECT_FALSE(cm.diagnostics().value("rotation_qualified", true));
+    const auto f1 = cm.frame(10.5, q0, std::nullopt, false, false);
+    EXPECT_FALSE(f1.rotation_enabled);
 }

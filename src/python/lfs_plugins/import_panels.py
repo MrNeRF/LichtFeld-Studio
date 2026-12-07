@@ -935,7 +935,7 @@ class NewProjectPanel(_ImportDialogPanel):
             elif source_kind == "splat":
                 lf.load_file(path=source_path, is_dataset=False, discard_changes=True)
             elif source_kind == "slam":
-                from .capture_studio import open_capture, use_legacy_windows
+                from .capture import open_capture, use_legacy_windows
 
                 resolved = self._resolve_slam_capture_path(source_path) or source_path
                 if use_legacy_windows():

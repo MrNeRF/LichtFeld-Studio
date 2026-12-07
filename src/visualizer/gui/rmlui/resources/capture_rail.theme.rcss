@@ -1,4 +1,4 @@
-/* Capture Studio stage rail: palette-dependent roles using LichtFeld theme tokens. */
+/* Capture stage rail: palette-dependent roles using LichtFeld theme tokens. */
 .cs-rail-title { color: @{text}; }
 .cs-rail-flow, .cs-card-sum, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
 .cs-pill-k, .cs-note, .cs-k, .cs-step-v, .cs-slam-msg, .cs-engine, .cs-result-dim { color: @{text_dim}; }
@@ -25,6 +25,11 @@
 .cs-drop-title { color: @{text}; }
 .cs-shelf-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
 .cs-shelf-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-clip-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
+.cs-clip-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-clip-idx { color: @{text_dim}; border-color: @{border}; border-radius: @{radius.round}dp; }
+.cs-clip-name { color: @{text}; }
+.cs-clip-meta { color: @{text_dim}; }
 .cs-shelf-thumb, .cs-device-thumb { border-radius: @{radius.control}dp; border-color: @{border}; }
 .cs-shelf-name, .cs-device-name, .cs-facts, .cs-device-product { color: @{text}; }
 

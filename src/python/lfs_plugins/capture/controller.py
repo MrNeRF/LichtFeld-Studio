@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Capture Studio controller: unified Source -> Range -> Mask -> SLAM -> Train workflow."""
+"""Capture controller: unified Source -> Range -> Mask -> SLAM -> Train workflow."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,13 +45,26 @@ from .handoff import (
 
 STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
+_NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
 
-class CaptureStudio(SlamHandoffMixin):
-    """Unified Capture Studio state machine driving rail, timeline dock, and HUD."""
+def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
+    parts: list[tuple[int, Any]] = []
+    for tok in _NATURAL_TOKEN_RE.split(path.lower()):
+        if not tok:
+            continue
+        if tok.isdigit():
+            parts.append((0, int(tok)))
+        else:
+            parts.append((1, tok))
+    return parts
+
+
+class CaptureController(SlamHandoffMixin):
+    """Unified Capture state machine driving rail, timeline dock, and HUD."""
 
     def __init__(self):
-        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture-studio")
+        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
         self._frame_lock = threading.Lock()
@@ -103,6 +118,8 @@ class CaptureStudio(SlamHandoffMixin):
             self._ready_frame = None
         self.capture_path = ""
         self.resolved_slam_path = ""
+        self.video_paths: list[str] = []
+        self.clips: list[dict[str, Any]] = []
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
@@ -201,7 +218,6 @@ class CaptureStudio(SlamHandoffMixin):
         self.render_mode_set = False
         self.voxel_unit = None
         self.peak: dict[str, int] = {}
-        self.shown: dict[str, Any] = {}
         self.show_visuals = False
         self.visual_opts = {
             "scan_wavefront": True,
@@ -269,24 +285,109 @@ class CaptureStudio(SlamHandoffMixin):
             self.open(path)
 
     def pick_file(self) -> None:
-        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
-        path = picker()
-        if path:
-            self.open(path)
+        from . import pick_capture_paths
 
-    def open(self, path: str, *, initial_stage: int = 1, auto_start: bool = False,
+        picked = pick_capture_paths()
+        if not picked:
+            return
+        self.open(picked if len(picked) > 1 else picked[0])
+
+    def add_videos(self) -> None:
+        if self.slam_phase != "ready" or self.source_kind != "video":
+            return
+        from . import pick_capture_paths
+
+        picked = pick_capture_paths()
+        if not picked:
+            return
+        existing = list(self.video_paths) if self.video_paths else ([self.capture_path] if self.capture_path else [])
+        seen = {os.path.abspath(logical_path(p)) for p in existing}
+        added: list[str] = []
+        for raw in picked:
+            norm = os.path.abspath(logical_path(raw))
+            if Path(norm).suffix.lower() == ".mcap":
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                added.append(norm)
+        if not added:
+            return
+        merged = existing + added
+        self.open(merged if len(merged) > 1 else merged[0])
+
+    def remove_video(self, index: int) -> None:
+        if self.slam_phase != "ready" or len(self.video_paths) <= 1:
+            return
+        idx = int(index)
+        if not (0 <= idx < len(self.video_paths)):
+            return
+        remaining = [p for i, p in enumerate(self.video_paths) if i != idx]
+        if not remaining:
+            return
+        self.open(remaining if len(remaining) > 1 else remaining[0])
+
+    def active_clip_index(self) -> int:
+        if len(self.clips) <= 1:
+            return 0
+        if self.source is not None and hasattr(self.source, "clip_index_for_frame"):
+            try:
+                ci = int(self.source.clip_index_for_frame(int(self.frame)))
+                return max(0, min(ci, len(self.clips) - 1))
+            except Exception:
+                pass
+        for i, clip in enumerate(self.clips):
+            start = int(clip.get("start_frame", 0))
+            count = int(clip.get("frame_count", 0))
+            if self.frame < start + count:
+                return i
+        return len(self.clips) - 1
+
+    def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "") -> None:
         if self.session is not None and self.snap.get("running"):
             self.stop_slam()
         self.ensure_hooks()
         self.close_capture()
-        norm = os.path.abspath(logical_path(str(path)))
-        if not Path(norm).exists():
+
+        multi_paths: list[str] = []
+        if isinstance(path, (list, tuple)):
+            raw_list = [str(p) for p in path if str(p).strip()]
+            if not raw_list:
+                return
+            if len(raw_list) == 1:
+                norm = os.path.abspath(logical_path(raw_list[0]))
+            else:
+                seen_multi: set[str] = set()
+                for item in raw_list:
+                    n = os.path.abspath(logical_path(item))
+                    if not Path(n).exists():
+                        self.error = lf.ui.tr("capture.err_not_found").format(path=n)
+                        self.status[1] = "error"
+                        self.touch()
+                        return
+                    if Path(n).suffix.lower() == ".mcap":
+                        continue
+                    if n not in seen_multi:
+                        seen_multi.add(n)
+                        multi_paths.append(n)
+                if not multi_paths:
+                    norm = os.path.abspath(logical_path(raw_list[0]))
+                elif len(multi_paths) == 1:
+                    norm = multi_paths[0]
+                    multi_paths = []
+                else:
+                    norm = multi_paths[0]
+        else:
+            norm = os.path.abspath(logical_path(str(path)))
+
+        if not multi_paths and not Path(norm).exists():
             self.error = lf.ui.tr("capture.err_not_found").format(path=norm)
             self.status[1] = "error"
             self.touch()
             return
+
         self.capture_path = norm
+        self.video_paths = list(multi_paths)
         self._cli_output_path = str(output_path or "")
         self._auto_start_after_load = bool(auto_start)
         self._initial_stage_after_load = int(max(1, min(4, initial_stage)))
@@ -295,7 +396,8 @@ class CaptureStudio(SlamHandoffMixin):
         self.loading = True
         self.timeline_visible = True
         self.timeline_mode = "range"
-        prefs.record_recent_capture(norm)
+        if not multi_paths:
+            prefs.record_recent_capture(norm)
 
         try:
             lf.ui.set_main_panel_active_tab("lfs.capture_rail")
@@ -309,10 +411,12 @@ class CaptureStudio(SlamHandoffMixin):
             pass
 
         def _open_job():
-            src = lf.capture.open(norm)
+            src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             times = [float(t) for t in src.frame_times(0)]
+            vpaths = list(getattr(src, "video_paths", []) or multi_paths)
+            clips = list(src.clips()) if hasattr(src, "clips") else []
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
@@ -320,16 +424,17 @@ class CaptureStudio(SlamHandoffMixin):
                 odo["positions_dataset"] = [tuple(map(float, p)) for p in odo.get("positions_dataset", [])]
             first = self._decode_frame_preview(src, 0)
             resolved = norm
-            try:
-                resolved = lf.slam.resolve_capture_path(norm) or norm
-            except Exception:
-                pass
+            if not multi_paths:
+                try:
+                    resolved = lf.slam.resolve_capture_path(norm) or norm
+                except Exception:
+                    pass
             rep = {}
             try:
-                rep = lf.slam.inspect_recording(resolved) or {}
+                rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
             except Exception:
                 pass
-            return src, meta, lenses, times, odo, first, resolved, rep
+            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -377,11 +482,13 @@ class CaptureStudio(SlamHandoffMixin):
         if job is not None and job.done():
             self._jobs.pop("open")
             try:
-                src, meta, lenses, times, odo, first, resolved, rep = job.result()
+                src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = job.result()
                 self.source = src
                 self.source_kind = str(src.kind).split(".")[-1].lower()
                 self.metadata = meta
                 self.lenses = lenses
+                self.video_paths = vpaths
+                self.clips = clips
                 self.lens_count = max(1, int(src.lens_count))
                 self.is_fisheye = any(bool(l.get("is_fisheye", False)) for l in lenses)
                 self.frame_count = int(src.frame_count(0))
@@ -1339,6 +1446,8 @@ class CaptureStudio(SlamHandoffMixin):
         s = self.snap
         return {
             "capture": self.capture_path,
+            "video_paths": list(self.video_paths),
+            "clip_count": len(self.clips),
             "source_kind": self.source_kind,
             "stage": self.stage,
             "status": dict(self.status),
@@ -1387,11 +1496,11 @@ class CaptureStudio(SlamHandoffMixin):
         }
 
 
-_STUDIO: CaptureStudio | None = None
+_CONTROLLER: CaptureController | None = None
 
 
-def get() -> CaptureStudio:
-    global _STUDIO
-    if _STUDIO is None:
-        _STUDIO = CaptureStudio()
-    return _STUDIO
+def get() -> CaptureController:
+    global _CONTROLLER
+    if _CONTROLLER is None:
+        _CONTROLLER = CaptureController()
+    return _CONTROLLER

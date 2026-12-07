@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Viewport camera director, formatting, and geometry helpers for Capture Studio."""
+"""Viewport camera director, formatting, and geometry helpers for Capture."""
 
 from __future__ import annotations
 
@@ -79,12 +79,12 @@ def _work_root() -> str:
     root = os.environ.get("LFS_RESOLVED_CACHE_DIR") or os.environ.get("LFS_HOME")
     if root:
         d = (
-            os.path.join(root, "cache", "capture_studio")
+            os.path.join(root, "cache", "capture")
             if root == os.environ.get("LFS_HOME")
-            else os.path.join(root, "capture_studio")
+            else os.path.join(root, "capture")
         )
     else:
-        d = os.path.join(tempfile.gettempdir(), "lichtfeld_capture_studio")
+        d = os.path.join(tempfile.gettempdir(), "lichtfeld_capture")
     os.makedirs(d, exist_ok=True)
     return d
 

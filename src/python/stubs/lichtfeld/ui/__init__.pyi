@@ -2167,6 +2167,11 @@ def open_slam_capture_file_dialog() -> str:
     Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
     """
 
+def open_slam_capture_files_dialog() -> list[str]:
+    """
+    Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.
+    """
+
 def open_new_project_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.

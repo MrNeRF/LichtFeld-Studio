@@ -446,9 +446,12 @@ namespace lfs::slam::engine {
 
     void SlamMap::recordTrackedPose(const uint64_t frame_id, const double timestamp,
                                     const uint32_t ref_kf_id, const SE3& pose_cw,
-                                    const bool starts_segment) {
+                                    const bool starts_segment, const uint32_t clip_id,
+                                    const uint8_t mono_camera_index) {
         TrackedPoseRecord rec;
         rec.frame_id = frame_id;
+        rec.clip_id = clip_id;
+        rec.mono_camera_index = mono_camera_index;
         rec.timestamp = timestamp;
         rec.ref_kf_id = ref_kf_id;
         rec.cached_pose_cw = pose_cw;

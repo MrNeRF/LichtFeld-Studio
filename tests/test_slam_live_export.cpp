@@ -1103,3 +1103,263 @@ TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReproject
 
     fs::remove_all(root);
 }
+
+TEST(SlamCapturePath, DiscoversFlatAndSubdirAndWrapperMultiVideoFolders) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_multi_video_discover_test";
+    fs::remove_all(root);
+
+    // 1. Flat folder of 5 videos: natural sort order (1, 2, 3, 4, 10) & resolve returns folder.
+    const auto flat = root / "flat";
+    fs::create_directories(flat);
+    for (const char* name : {"clip_10.mp4", "clip_2.mp4", "clip_1.mp4", "clip_3.mp4", "clip_4.mp4", ".hidden.mp4"})
+        std::ofstream(flat / name, std::ios::binary) << "ftypmp42";
+    const auto flat_found = lfs::core::discover_slam_video_files(flat);
+    ASSERT_EQ(flat_found.size(), 5u);
+    EXPECT_EQ(flat_found[0].filename(), "clip_1.mp4");
+    EXPECT_EQ(flat_found[1].filename(), "clip_2.mp4");
+    EXPECT_EQ(flat_found[2].filename(), "clip_3.mp4");
+    EXPECT_EQ(flat_found[3].filename(), "clip_4.mp4");
+    EXPECT_EQ(flat_found[4].filename(), "clip_10.mp4");
+    const auto flat_resolved = lfs::core::resolve_slam_capture_path(flat);
+    ASSERT_TRUE(flat_resolved.has_value());
+    EXPECT_EQ(*flat_resolved, flat);
+
+    // 2. Immediate camera/clip subdirectories (video_0..4/*.MP4) + ignored auxiliary output dir.
+    const auto sub = root / "cave_videos";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = sub / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(sub / "output");
+    std::ofstream(sub / "output" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    const auto sub_found = lfs::core::discover_slam_video_files(sub);
+    ASSERT_EQ(sub_found.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(sub_found[i].filename(), std::format("DJI_{:04d}.MP4", i + 1));
+    const auto sub_resolved = lfs::core::resolve_slam_capture_path(sub);
+    ASSERT_TRUE(sub_resolved.has_value());
+    EXPECT_EQ(*sub_resolved, sub);
+
+    // 3. Wrapper folder (wrapper/videos/video_0..4/*.MP4) with sibling images/ and splat_out/flythrough.mp4.
+    const auto wrapper = root / "cave_wrapper";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = wrapper / "videos" / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(wrapper / "splat_out");
+    std::ofstream(wrapper / "splat_out" / "flythrough.mp4", std::ios::binary) << "ftypmp42";
+    fs::create_directories(wrapper / "images");
+    std::ofstream(wrapper / "images" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(wrapper / "images" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    const auto wrap_found = lfs::core::discover_slam_video_files(wrapper);
+    ASSERT_EQ(wrap_found.size(), 5u);
+    const auto wrap_resolved = lfs::core::resolve_slam_capture_path(wrapper);
+    ASSERT_TRUE(wrap_resolved.has_value());
+    EXPECT_EQ(*wrap_resolved, wrapper);
+
+    // 4. Rig .insv files take priority over .mp4 proxy files in the same folder.
+    const auto rig = root / "rig_mixed";
+    fs::create_directories(rig);
+    std::ofstream(rig / "VID_2.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "VID_1.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "proxy_1.mp4", std::ios::binary) << "ftypmp42";
+    const auto rig_found = lfs::core::discover_slam_video_files(rig);
+    ASSERT_EQ(rig_found.size(), 2u);
+    EXPECT_EQ(rig_found[0].filename(), "VID_1.insv");
+    EXPECT_EQ(rig_found[1].filename(), "VID_2.insv");
+
+    // 5. Training datasets (COLMAP / transforms) and MCAP folders are never claimed.
+    const auto colmap = root / "colmap_with_videos";
+    fs::create_directories(colmap / "sparse" / "0");
+    std::ofstream(colmap / "sparse" / "0" / "cameras.bin", std::ios::binary) << "x";
+    std::ofstream(colmap / "a.mp4", std::ios::binary) << "x";
+    std::ofstream(colmap / "b.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(colmap).empty());
+    EXPECT_FALSE(lfs::core::resolve_slam_capture_path(colmap).has_value());
+
+    const auto mcap = root / "mcap_with_videos";
+    fs::create_directories(mcap / "data");
+    std::ofstream(mcap / "data" / "scan.mcap", std::ios::binary) << "x";
+    std::ofstream(mcap / "a.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(mcap).empty());
+
+    // 6. Dual image-sequence directory with a stray video in a subfolder is NOT hijacked as a video capture.
+    const auto img_seq = root / "dual_img_seq";
+    fs::create_directories(img_seq / "left");
+    fs::create_directories(img_seq / "right");
+    fs::create_directories(img_seq / "misc");
+    std::ofstream(img_seq / "left" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "left" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "misc" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(img_seq).empty());
+    const auto seq_resolved = lfs::core::resolve_slam_capture_path(img_seq);
+    ASSERT_TRUE(seq_resolved.has_value());
+    EXPECT_EQ(*seq_resolved, img_seq);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_multi_video_test";
+    fs::remove_all(root);
+    const auto src_dir = root / "src";
+    const auto out_dir = root / "out";
+    fs::create_directories(src_dir);
+
+    auto img0 = lfs::core::Tensor::zeros({60, 80, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img0.ptr<uint8_t>()[0] = 200;
+    auto img1 = lfs::core::Tensor::zeros({60, 100, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img1.ptr<uint8_t>()[1] = 220;
+    fs::create_directories(src_dir / "c0");
+    fs::create_directories(src_dir / "c1");
+    // Deliberately use identical basenames across clips to verify clipXX_ disambiguation.
+    const auto img0_path = src_dir / "c0" / "frame_000001.png";
+    const auto img1_path = src_dir / "c1" / "frame_000001.png";
+    lfs::core::save_image_u8(img0_path, img0);
+    lfs::core::save_image_u8(img1_path, img1);
+
+    Snapshot state;
+    state.video_count = 2;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4"};
+    state.image_width = 80;
+    state.image_height = 60;
+    state.fx = 70.0;
+    state.fy = 70.0;
+    state.cx = 40.0;
+    state.cy = 30.0;
+    state.display_rotation = 0;
+
+    CameraSample c0;
+    c0.id = 1;
+    c0.source_video_index = 0;
+    c0.source_video_path = src_dir / "clip0.mp4";
+    c0.source_display_rotation = 0;
+    c0.image_width = 80;
+    c0.image_height = 60;
+    c0.image_path = img0_path;
+    c0.source_image_path = img0_path;
+    c0.colmap_width = 80;
+    c0.colmap_height = 60;
+    c0.colmap_model_id = 4; // OPENCV
+    c0.colmap_params = {70.0, 72.0, 41.0, 29.0, 0.02, -0.01, 0.001, -0.002};
+    c0.center = glm::dvec3(0.0, 0.0, 0.0);
+    c0.rotation = glm::dmat3(1.0);
+
+    CameraSample c1;
+    c1.id = 2;
+    c1.source_video_index = 1;
+    c1.source_video_path = src_dir / "clip1.mp4";
+    c1.source_display_rotation = 90; // 100x60 sensor rotated 90 CW -> 60x100 upright!
+    c1.image_width = 100;
+    c1.image_height = 60;
+    c1.image_path = img1_path;
+    c1.source_image_path = img1_path;
+    c1.colmap_width = 100;
+    c1.colmap_height = 60;
+    c1.colmap_model_id = 5; // OPENCV_FISHEYE
+    c1.colmap_params = {58.0, 60.0, 51.0, 28.0, -0.04, 0.015, -0.002, 0.0005};
+    c1.center = glm::dvec3(0.6, -0.1, 0.2);
+    c1.rotation = glm::mat3_cast(glm::normalize(glm::dquat(0.95, 0.08, -0.18, 0.22)));
+
+    // Clip 2: single-focal SIMPLE_RADIAL (model_id=2, [f, cx, cy, k]) rotated 90 CW must preserve f and k!
+    CameraSample c2 = c1;
+    c2.id = 3;
+    c2.source_video_index = 2;
+    c2.source_video_path = src_dir / "clip2.mp4";
+    c2.colmap_model_id = 2; // SIMPLE_RADIAL: [f, cx, cy, k]
+    c2.colmap_params = {64.0, 51.0, 28.0, -0.025};
+    c2.center = glm::dvec3(1.1, 0.05, -0.15);
+
+    state.video_count = 3;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4", src_dir / "clip2.mp4"};
+    state.cameras = {c0, c1, c2};
+    exportColmapDataset(state, out_dir, 100);
+
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip00_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip01_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip02_frame_000001.png"));
+
+    auto [d0, w0, h0, ch0] = lfs::core::load_image(out_dir / "images" / "clip00_frame_000001.png");
+    ASSERT_NE(d0, nullptr);
+    EXPECT_EQ(w0, 80);
+    EXPECT_EQ(h0, 60);
+    lfs::core::free_image(d0);
+
+    auto [d1, w1, h1, ch1] = lfs::core::load_image(out_dir / "images" / "clip01_frame_000001.png");
+    ASSERT_NE(d1, nullptr);
+    EXPECT_EQ(w1, 60);  // rotated 90 CW from 100x60
+    EXPECT_EQ(h1, 100);
+    lfs::core::free_image(d1);
+
+    auto read_pod = []<typename T>(std::istream& in) {
+        T v{};
+        in.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    };
+
+    std::ifstream cams_in(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ASSERT_TRUE(cams_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 3u);
+    // Camera 1: OPENCV 80x60
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 1u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 4);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 80u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    double p0[8]{};
+    cams_in.read(reinterpret_cast<char*>(p0), sizeof(p0));
+    EXPECT_NEAR(p0[0], 70.0, 1e-9);
+    // Camera 2: OPENCV_FISHEYE 60x100 (rotated 90 CW -> fx/fy swapped, cx'=H-cy, cy'=cx)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 2u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 5);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p1[8]{};
+    cams_in.read(reinterpret_cast<char*>(p1), sizeof(p1));
+    EXPECT_NEAR(p1[0], 60.0, 1e-9);
+    EXPECT_NEAR(p1[1], 58.0, 1e-9);
+    EXPECT_NEAR(p1[2], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p1[3], 51.0, 1e-9);
+    // Camera 3: SIMPLE_RADIAL 60x100 (rotated 90 CW -> f untouched, cx'=H-cy, cy'=cx, k untouched)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 3u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 2);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p2[4]{};
+    cams_in.read(reinterpret_cast<char*>(p2), sizeof(p2));
+    EXPECT_NEAR(p2[0], 64.0, 1e-9);
+    EXPECT_NEAR(p2[1], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p2[2], 51.0, 1e-9);
+    EXPECT_NEAR(p2[3], -0.025, 1e-9);
+    EXPECT_EQ(cams_in.peek(), std::char_traits<char>::eof());
+
+    std::ifstream imgs_in(out_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+    ASSERT_TRUE(imgs_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(imgs_in), 3u);
+    std::vector<std::pair<uint32_t, std::string>> exported_images;
+    for (int i = 0; i < 3; ++i) {
+        (void)read_pod.operator()<uint32_t>(imgs_in); // image_id
+        double q[4]{}, t[3]{};
+        imgs_in.read(reinterpret_cast<char*>(q), sizeof(q));
+        imgs_in.read(reinterpret_cast<char*>(t), sizeof(t));
+        const uint32_t cam_id = read_pod.operator()<uint32_t>(imgs_in);
+        std::string name;
+        char ch = 0;
+        while (imgs_in.get(ch) && ch != '\0')
+            name.push_back(ch);
+        const uint64_t n2d = read_pod.operator()<uint64_t>(imgs_in);
+        imgs_in.seekg(static_cast<std::streamoff>(n2d * (2 * sizeof(double) + sizeof(uint64_t))), std::ios::cur);
+        exported_images.emplace_back(cam_id, name);
+    }
+    EXPECT_EQ(exported_images[0], std::make_pair(1u, std::string("clip00_frame_000001.png")));
+    EXPECT_EQ(exported_images[1], std::make_pair(2u, std::string("clip01_frame_000001.png")));
+    EXPECT_EQ(exported_images[2], std::make_pair(3u, std::string("clip02_frame_000001.png")));
+
+    fs::remove_all(root);
+}

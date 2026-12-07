@@ -23,6 +23,7 @@
 #include "core/provenance.hpp"
 #include "core/scene.hpp"
 #include "core/session_breadcrumb.hpp"
+#include "core/slam_capture_path.hpp"
 #include "core/tensor.hpp"
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -1088,6 +1089,15 @@ namespace lfs::app {
             HeadlessRunCoordinator coordinator;
             lfs::slam::Options slam_options;
             slam_options.video = capture_path;
+            if (lfs::core::native_fs::is_directory(capture_path)) {
+                const auto discovered = lfs::core::discover_slam_video_files(capture_path);
+                if (discovered.size() >= 2) {
+                    LOG_INFO("Starting multi-video SLAM on {} videos from {}",
+                             discovered.size(), lfs::core::path_to_utf8(capture_path));
+                    slam_options.videos = discovered;
+                    slam_options.video = discovered.front();
+                }
+            }
             lfs::slam::Session session;
             session.start(slam_options);
 

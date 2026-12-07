@@ -57,6 +57,8 @@ namespace lfs::slam {
         Tracker& operator=(const Tracker&) = delete;
 
         std::shared_ptr<PreparedSlamFeatures> prepare(const VideoFrame& frame);
+        uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr,
+                             double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr);
         void process(const VideoFrame& frame, Snapshot& state,
                      const std::shared_ptr<PreparedSlamFeatures>& prepared = {});
         void finish(Snapshot& state, const std::function<void()>& publish,

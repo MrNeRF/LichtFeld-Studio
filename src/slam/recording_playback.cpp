@@ -136,7 +136,14 @@ namespace lfs::slam {
                     input_timeline = input->timeline;
                     current = {};
                     try {
-                        const auto metadata = readRecordingMetadata(input->path, input->vendor, stop);
+                        std::filesystem::path playback_path = input->path;
+                        std::error_code dir_ec;
+                        if (lfs::core::native_fs::is_directory(playback_path, dir_ec)) {
+                            const auto discovered = lfs::core::discover_slam_video_files(playback_path);
+                            if (!discovered.empty())
+                                playback_path = discovered.front();
+                        }
+                        const auto metadata = readRecordingMetadata(playback_path, input->vendor, stop);
                         const auto& tracks = metadata.report.at("video_tracks");
                         const bool dual_image_sequence =
                             metadata.report.value("input_kind", "") == "dual_image_sequence";
@@ -156,14 +163,14 @@ namespace lfs::slam {
                         decode.preview_max_width = input->width;
                         if (tracks.size() == 1) {
                             decode.video_stream_index = current.stream_indices[0];
-                            video = std::make_unique<Video>(input->path, input->width, stop, decode);
+                            video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
                             RigVideoOptions options;
                             options.processing_width_per_camera = input->width;
                             options.decoding = decode;
                             for (size_t i = 0; i < 2; ++i) {
-                                options.cameras[i].path = input->path;
+                                options.cameras[i].path = playback_path;
                                 options.cameras[i].video_stream_index = current.stream_indices[i];
                                 // Metadata has already been inspected. Display only needs the
                                 // original container clocks; it never consumes IMU data.

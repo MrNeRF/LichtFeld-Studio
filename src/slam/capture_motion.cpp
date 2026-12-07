@@ -76,6 +76,71 @@ namespace lfs::slam {
         source_status_ = "Checking raw gyro axes and timing against visual motion";
     }
 
+    void CaptureMotion::resetForClip(double time_offset, const RecordingMetadata* metadata,
+                                     const rig::RigFrontendOptions* rig) {
+        anchor_.reset();
+        anchor_rotation_ = Eigen::Matrix3d::Identity();
+        if (!requested_)
+            return;
+        if (!rig)
+            return;
+        source_.reset();
+        qualified_ = false;
+        errors_.clear();
+        duration_ = 0.0;
+        rotation_ = 0.0;
+        rotation_square_ = 0.0;
+        error_square_ = 0.0;
+        median_error_ = 0.0;
+        p95_error_ = 0.0;
+        qualified_at_ = -1.0;
+        rejected_intervals_ = 0;
+        source_status_ = "No qualified raw IMU profile for this camera";
+        if (!metadata || !metadata->insta360)
+            return;
+        const auto& capture = *metadata->insta360;
+        if (!capture.maker || capture.maker->camera_type != "Antigravity A1" ||
+            capture.maker->is_raw_gyro != true || !capture.maker->first_frame_timestamp_raw ||
+            !capture.imu.timestamp_units_verified_by_public_parser || !capture.imu.scale_units_verified_by_public_parser ||
+            !capture.imu.accelerometer_range_g || !capture.imu.gyroscope_range_deg_per_second ||
+            capture.imu.samples.size() < 2)
+            return;
+
+        std::vector<engine::ImuSample> samples;
+        samples.reserve(capture.imu.samples.size());
+        const double first_frame = *capture.maker->first_frame_timestamp_raw * 1e-6;
+        std::vector<double> gyro_differences, acceleration_differences;
+        for (const auto& raw : capture.imu.samples) {
+            engine::ImuSample sample;
+            sample.time = (raw.timestamp_seconds - first_frame) + time_offset;
+            for (int axis = 0; axis < 3; ++axis) {
+                sample.angular_velocity[axis] = raw.gyroscope_deg_per_second[axis] * kDegToRad;
+                sample.acceleration[axis] = raw.accelerometer_g[axis] * 9.80665;
+            }
+            if (!samples.empty() && sample.time - samples.back().time < 0.002) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    gyro_differences.push_back(std::abs(sample.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                    acceleration_differences.push_back(std::abs(sample.acceleration[axis] - samples.back().acceleration[axis]));
+                }
+            }
+            samples.push_back(sample);
+        }
+        if (gyro_differences.empty())
+            return;
+        const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_differences), 0.5) / 0.9538725524);
+        const double acceleration_noise = std::max(0.01, quantile(std::move(acceleration_differences), 0.5) / 0.9538725524);
+        Eigen::Matrix3d lens_from_imu;
+        lens_from_imu << 1, 0, 0,
+            0, 0, 1,
+            0, -1, 0;
+        source_ = std::make_shared<engine::ImuMeasurements>(
+            std::move(samples),
+            rig->cameras[0].R_sr.transpose() * lens_from_imu,
+            gyro_noise, acceleration_noise, 0.01,
+            "A1 raw IMU; first_frame_timestamp_us; lens0=[X,Z,-Y]");
+        source_status_ = "Checking raw gyro axes and timing against visual motion";
+    }
+
     engine::FrameMotion CaptureMotion::frame(double time, const std::optional<glm::dquat>& attitude,
                                              const std::optional<glm::dvec3>& position_enu,
                                              bool attitude_is_gimbal,

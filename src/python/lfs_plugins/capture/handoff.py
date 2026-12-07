@@ -31,7 +31,7 @@ DOCK_HEIGHT_MATCH = 290.0
 
 
 class SlamHandoffMixin:
-    """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureStudio."""
+    """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureController."""
 
     # ------------------------------------------------------------------ Stage 4: SLAM
     def start_slam(self) -> None:
@@ -51,13 +51,17 @@ class SlamHandoffMixin:
         except Exception:
             pass
 
+        vpaths = list(getattr(self, "video_paths", []) or [])
         slam_target = self.resolved_slam_path or self.capture_path
-        self.session.start(
-            slam_target,
-            save_camera_images=True,
-            capture_range=self.capture_range,
-            capture_masks=mask_spec,
-        )
+        start_kwargs: dict[str, Any] = {
+            "save_camera_images": True,
+            "capture_range": self.capture_range,
+            "capture_masks": mask_spec,
+        }
+        if len(vpaths) > 1:
+            start_kwargs["videos"] = vpaths
+            slam_target = vpaths[0]
+        self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
         self.slam_t0 = time.monotonic()
         self.slam_revision = -1
@@ -394,7 +398,9 @@ class SlamHandoffMixin:
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
             if params and params.has_params():
                 is_lidar = bool(
-                    float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+                    self.source_kind in ("lidar_rig_mcap", "tersus_mcap")
+                    or float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+                    or int((self.report or {}).get("lidar_scans", 0) or 0) > 0
                     or (getattr(self, "info", None) or {}).get("has_lidar", False)
                 )
                 if hasattr(params, "apply_training_profile"):
@@ -450,6 +456,11 @@ class SlamHandoffMixin:
             if base.startswith("rig_"):
                 try:
                     pair = int(base.split("_")[1])
+                except (IndexError, ValueError):
+                    pair = None
+            elif base.startswith("clip") and "_rig_" in base:
+                try:
+                    pair = int(base.split("_rig_", 1)[1].split("_")[0])
                 except (IndexError, ValueError):
                     pair = None
             if pair is not None and 0 <= pair < self.frame_count and pair not in kept:
@@ -550,4 +561,4 @@ class SlamHandoffMixin:
                 params.iterations = target_iters
             self.handoff_counts["iterations"] = int(params.iterations)
         except Exception as exc:
-            lf.log.warn(f"CaptureStudio: failed to set iteration budget ({target_iters}): {exc}")
+            lf.log.warn(f"Capture: failed to set iteration budget ({target_iters}): {exc}")

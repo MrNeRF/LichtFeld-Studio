@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Persisted preferences and recent capture list for Capture Studio."""
+"""Persisted preferences and recent capture list for Capture."""
 
 from __future__ import annotations
 
@@ -16,27 +16,49 @@ MAX_RECENT_CAPTURES = 12
 def _settings_path() -> Path:
     root = os.environ.get("LFS_RESOLVED_DATA_DIR") or os.environ.get("LFS_HOME")
     if root:
+        return Path(root) / "capture.json"
+    return Path.home() / ".lichtfeld" / "capture.json"
+
+
+def _legacy_settings_path() -> Path:
+    root = os.environ.get("LFS_RESOLVED_DATA_DIR") or os.environ.get("LFS_HOME")
+    if root:
         return Path(root) / "capture_studio.json"
     return Path.home() / ".lichtfeld" / "capture_studio.json"
 
 
 def read_preferences() -> dict[str, Any]:
     path = _settings_path()
-    data, _ = load_object(path)
+    migrated = False
+    if not path.exists():
+        legacy = _legacy_settings_path()
+        if legacy.exists():
+            data, _ = load_object(legacy)
+            migrated = True
+        else:
+            data = {}
+    else:
+        data, _ = load_object(path)
     recent = [
         str(p) for p in data.get("recent_captures", [])
         if isinstance(p, str) and p.strip()
     ]
-    return {
+    result = {
         "use_legacy_windows": bool(data.get("use_legacy_windows", False)),
         "recent_captures": recent[:MAX_RECENT_CAPTURES],
     }
+    if migrated:
+        try:
+            write_object(path, result, damaged=False, backup_category="capture")
+        except Exception:
+            pass
+    return result
 
 
 def _save_preferences(values: dict[str, Any]) -> None:
     path = _settings_path()
     _, damaged = load_object(path)
-    write_object(path, values, damaged=damaged, backup_category="capture-studio")
+    write_object(path, values, damaged=damaged, backup_category="capture")
 
 
 def use_legacy_windows() -> bool:

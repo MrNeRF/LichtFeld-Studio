@@ -312,6 +312,35 @@ namespace lfs::python {
             .def_prop_ro("path", [](const slam::CaptureSource& s) { return core::path_to_utf8(s.path()); })
             .def_prop_ro("duration", &slam::CaptureSource::duration)
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
+            .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
+            .def_prop_ro("video_paths", [](const slam::CaptureSource& s) {
+                std::vector<std::string> out;
+                const auto paths = s.videoPaths();
+                out.reserve(paths.size());
+                for (const auto& p : paths)
+                    out.push_back(core::path_to_utf8(p));
+                return out;
+            })
+            .def("clips", [](const slam::CaptureSource& s) {
+                nb::list out;
+                for (const auto& c : s.clips()) {
+                    nb::dict d;
+                    d["path"] = core::path_to_utf8(c.path);
+                    d["display_name"] = c.display_name;
+                    d["start_time"] = c.start_time;
+                    d["duration"] = c.duration;
+                    d["start_frame"] = c.start_frame;
+                    d["frame_count"] = c.frame_count;
+                    d["width"] = c.width;
+                    d["height"] = c.height;
+                    d["fps"] = c.fps;
+                    d["size_bytes"] = c.size_bytes;
+                    out.append(d);
+                }
+                return out;
+            })
+            .def("clip_index_for_frame", &slam::CaptureSource::clipIndexForFrame, nb::arg("frame_index"))
+            .def("clip_index_for_time", &slam::CaptureSource::clipIndexForTime, nb::arg("time_s"))
             .def_prop_ro("start_time_ns", &slam::CaptureSource::startTimeNs)
             .def_prop_ro("has_preview_point_cloud", &slam::CaptureSource::hasPreviewPointCloud)
             .def_prop_ro("preview_point_cloud_path", [](const slam::CaptureSource& s) {
@@ -403,7 +432,21 @@ namespace lfs::python {
                 return slam::CaptureSource::open(p, vendor);
             },
             nb::arg("path"), nb::arg("camera_vendor") = "auto",
-            "Open a capture directory, MCAP recording, video, or image folder as a unified CaptureSource.");
+            "Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.");
+
+        m.def(
+            "open",
+            [](const std::vector<std::string>& paths, const std::string& camera_vendor) {
+                std::vector<std::filesystem::path> fs_paths;
+                fs_paths.reserve(paths.size());
+                for (const auto& s : paths)
+                    fs_paths.push_back(core::utf8_to_path(s));
+                const auto vendor = slam::cameraVendorFromString(camera_vendor);
+                nb::gil_scoped_release release;
+                return slam::CaptureSource::open(fs_paths, vendor);
+            },
+            nb::arg("paths"), nb::arg("camera_vendor") = "auto",
+            "Open multiple videos together as one unified multi-video CaptureSource.");
 
         m.def("mask_range", &launchMaskRange, nb::arg("source"), nb::arg("range"), nb::arg("lens") = size_t(0),
               nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{},

@@ -22,7 +22,7 @@ def capture_timeline():
         "lichtfeld": SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None)),
     }
     with patch.dict(sys.modules, modules):
-        return importlib.import_module(f"{package.__name__}.capture_studio.timeline_panel")
+        return importlib.import_module(f"{package.__name__}.capture.timeline_panel")
 
 
 @pytest.mark.parametrize("gesture", ["box", "brush"])
@@ -35,7 +35,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
         touch=Mock(),
     )
-    module.studio_mod.get = lambda: studio
+    module.controller_mod.get = lambda: studio
     panel = module.CaptureTimelinePanel()
     panel._well_norm = Mock(return_value=(0.2, 0.3))
     panel._on_well_down(0, Mock(get_parameter=Mock(return_value="0")))
@@ -64,9 +64,9 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
     fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None))
     with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
-        module = importlib.import_module(f"{package.__name__}.capture_studio.studio")
+        module = importlib.import_module(f"{package.__name__}.capture.controller")
 
-    studio = module.CaptureStudio.__new__(module.CaptureStudio)
+    studio = module.CaptureController.__new__(module.CaptureController)
     studio._frame_lock = threading.Lock()
     studio._scrub_pool = Mock()
     studio._frame_worker_busy = False
@@ -161,7 +161,7 @@ def test_capture_single_mask_preview_maps_pointer_once(capture_timeline):
     image = SimpleNamespace(absolute_left=20, absolute_top=40, absolute_width=300, absolute_height=200)
     panel._doc = SimpleNamespace(get_element_by_id={"cs-img-0": image}.get)
     panel._well_aspect = [2.0, 1.0]
-    capture_timeline.studio_mod.get = lambda: SimpleNamespace(
+    capture_timeline.controller_mod.get = lambda: SimpleNamespace(
         timeline_mode="mask", displayed=(0, None, None), frame=0,
     )
     hit = Mock(get_parameter={"mouse_x": "245", "mouse_y": "140"}.get)
@@ -181,9 +181,9 @@ def test_capture_single_mask_preview_maps_pointer_once(capture_timeline):
     ],
 )
 def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_shape, h, w, expected_shape):
-    from lfs_plugins.capture_studio.studio import CaptureStudio
+    from lfs_plugins.capture.controller import CaptureController
 
-    studio = CaptureStudio.__new__(CaptureStudio)
+    studio = CaptureController.__new__(CaptureController)
     studio.brush_px = 16.0
     studio.static_paint = [None, None]
     studio.paint_scope, studio.mask_tool, studio.mask_presets = "static", "paint", {"circle": False}
@@ -222,7 +222,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     studio = SimpleNamespace(
         timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
     )
-    capture_timeline.studio_mod.get = lambda: studio
+    capture_timeline.controller_mod.get = lambda: studio
 
     assert not panel.on_update(doc)
     assert not panel.on_update(doc)

@@ -258,7 +258,7 @@ class PreferencesPanel(Panel):
                    self._set_mask_overlay_color_index)
         model.bind("native_floating_windows", lf.ui.get_native_floating_windows,
                    lambda value: lf.ui.set_native_floating_windows(bool(value)))
-        from .capture_studio import preferences as capture_prefs
+        from .capture import preferences as capture_prefs
         model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
                    lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
@@ -1987,7 +1987,7 @@ class PreferencesPanel(Panel):
         elif section == "interface":
             lf.ui.clear_startup_sidebar()
             lf.ui.set_native_floating_windows(False)
-            from .capture_studio import preferences as capture_prefs
+            from .capture import preferences as capture_prefs
             capture_prefs.set_use_legacy_windows(False)
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)

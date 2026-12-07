@@ -1787,9 +1787,11 @@ namespace lfs::slam::engine {
                 c.k[0] = 0.0;
                 c.k[1] = 0.0;
                 c.model = Calibration::Model::Pinhole;
-                active_cam = CameraModel::fromMono(c);
+                active_cam.setMonoCalibration(c, 0);
             }
-            *refined_camera = active_cam;
+            if (refined_camera->monoCameraCount() == 0)
+                *refined_camera = camera;
+            refined_camera->setMonoCalibration(c, 0);
         }
 
         stats.final_cost = current_cost;

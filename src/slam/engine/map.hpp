@@ -74,10 +74,16 @@ namespace lfs::slam::engine {
 
     struct FrameData {
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
+        double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        int display_rotation = 0;
+        int source_image_width = 0, source_image_height = 0;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors; // observations.size() * 128 quantized RootSIFT
         std::array<SpatialGrid, 2> grids;
@@ -113,10 +119,16 @@ namespace lfs::slam::engine {
     struct Keyframe {
         uint32_t id = 0;
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
+        double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        int display_rotation = 0;
+        int source_image_width = 0, source_image_height = 0;
         SE3 pose_cw;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
@@ -158,6 +170,8 @@ namespace lfs::slam::engine {
 
     struct TrackedPoseRecord {
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
         uint32_t ref_kf_id = 0;
         SE3 rel_pose_from_ref; // T_cw = rel_pose_from_ref * T_ref_cw
@@ -211,7 +225,8 @@ namespace lfs::slam::engine {
                               LinkOrigin origin, float sigma_a, float sigma_b);
 
         void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
-                               const SE3& pose_cw, bool starts_segment);
+                               const SE3& pose_cw, bool starts_segment, uint32_t clip_id = 0,
+                               uint8_t mono_camera_index = 0);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
 
         void bumpGeometryVersion() { ++geometry_version; }

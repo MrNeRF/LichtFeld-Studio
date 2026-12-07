@@ -30,6 +30,10 @@ namespace lfs::slam {
         bool features_prepared = false;
         bool cross_lens_matches_ready = false;
         rig::CrossLensSiftMatches cross_lens_matches;
+        bool starts_new_clip = false;
+        uint32_t clip_id = 0;
+        double clip_time_offset = 0.0;
+        std::shared_ptr<const RecordingMetadata> clip_metadata;
     };
     // Owns the synchronized reader, calibrated frontend and one shared rig map.
     // Session owns thread lifetime, pause, cancellation and publication.

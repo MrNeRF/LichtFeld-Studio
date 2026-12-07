@@ -14,6 +14,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 #include <slam/capture_mask.hpp>
 #include <slam/session.hpp>
 
@@ -90,20 +91,54 @@ namespace lfs::python {
             "Read embedded vendor calibration and sensor metadata without decoding video.");
 
         module.def(
+            "inspect_recording",
+            [](const std::vector<std::string>& videos, const std::string& vendor) {
+                std::vector<std::filesystem::path> paths;
+                paths.reserve(videos.size());
+                for (const auto& v : videos)
+                    paths.push_back(core::utf8_to_path(v));
+                std::string report;
+                {
+                    nb::gil_scoped_release release;
+                    report = slam::inspectMultiVideoMetadata(paths, slam::cameraVendorFromString(vendor));
+                }
+                return nb::module_::import_("json").attr("loads")(report);
+            },
+            nb::arg("videos"), nb::arg("vendor") = "auto",
+            "Read combined calibration and metadata across multiple videos without decoding video.");
+
+        module.def(
+            "discover_video_files",
+            [](const std::string& path) -> std::vector<std::string> {
+                std::vector<std::filesystem::path> discovered;
+                {
+                    nb::gil_scoped_release release;
+                    discovered = core::discover_slam_video_files(core::utf8_to_path(path));
+                }
+                std::vector<std::string> out;
+                out.reserve(discovered.size());
+                for (const auto& p : discovered)
+                    out.push_back(core::path_to_utf8(p));
+                return out;
+            },
+            nb::arg("path"),
+            "Discover naturally ordered SLAM video files from a file or folder (including camera/clip subdirectories).");
+
+        module.def(
             "resolve_capture_path",
             [](const std::string& path) -> std::string {
                 const auto resolved = core::resolve_slam_capture_path(core::utf8_to_path(path));
                 return resolved ? core::path_to_utf8(*resolved) : std::string{};
             },
             nb::arg("path"),
-            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, or image sequence) without matching training datasets.");
+            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
 
         nb::class_<slam::Session>(module, "Session")
             .def(nb::init<>())
             .def(
                 "start",
                 [](slam::Session& session,
-                   const std::string& video,
+                   const nb::object& video,
                    const std::string& calibration,
                    int width,
                    double fps,
@@ -140,7 +175,8 @@ namespace lfs::python {
                    const std::string& surface_consolidation,
                    int rig_face_size,
                    std::optional<io::CaptureRange> capture_range,
-                   std::shared_ptr<slam::CaptureMaskSpec> capture_masks) {
+                   std::shared_ptr<slam::CaptureMaskSpec> capture_masks,
+                   const std::vector<std::string>& videos) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -149,7 +185,41 @@ namespace lfs::python {
                             "final_drain_budget_seconds must be finite and nonnegative (0 is unbounded)");
 
                     slam::Options options;
-                    options.video = core::utf8_to_path(video);
+                    if (!videos.empty()) {
+                        options.videos.reserve(videos.size());
+                        for (const auto& v : videos) {
+                            if (!v.empty())
+                                options.videos.push_back(core::utf8_to_path(v));
+                        }
+                    }
+                    if (nb::isinstance<nb::str>(video)) {
+                        options.video = core::utf8_to_path(nb::cast<std::string>(video));
+                    } else if (nb::hasattr(video, "__fspath__")) {
+                        options.video = core::utf8_to_path(nb::cast<std::string>(video.attr("__fspath__")()));
+                    } else if (!video.is_none()) {
+                        std::vector<std::string> seq;
+                        if (nb::isinstance<nb::list>(video) || nb::isinstance<nb::tuple>(video)) {
+                            for (const auto& item : video) {
+                                if (nb::isinstance<nb::str>(item))
+                                    seq.push_back(nb::cast<std::string>(item));
+                                else if (nb::hasattr(item, "__fspath__"))
+                                    seq.push_back(nb::cast<std::string>(item.attr("__fspath__")()));
+                                else
+                                    throw nb::type_error("video sequence elements must be path strings or os.PathLike");
+                            }
+                        } else {
+                            throw nb::type_error("video must be a path string, os.PathLike, or sequence of paths");
+                        }
+                        if (options.videos.empty()) {
+                            options.videos.reserve(seq.size());
+                            for (const auto& v : seq) {
+                                if (!v.empty())
+                                    options.videos.push_back(core::utf8_to_path(v));
+                            }
+                        }
+                    }
+                    if (!options.videos.empty())
+                        options.video = options.videos.front();
                     options.calibration = core::utf8_to_path(calibration);
                     options.camera_vendor = slam::cameraVendorFromString(camera_vendor);
                     options.start_timestamp = start_time;
@@ -236,7 +306,8 @@ namespace lfs::python {
                 nb::arg("surface_consolidation") = "on",
                 nb::arg("rig_face_size") = 512,
                 nb::arg("capture_range") = std::nullopt,
-                nb::arg("capture_masks") = nullptr)
+                nb::arg("capture_masks") = nullptr,
+                nb::arg("videos") = std::vector<std::string>{})
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -288,6 +359,14 @@ namespace lfs::python {
                     result["sample_revision"] = s->keyframe_samples ? s->keyframe_samples->revision : 0;
                     result["covisibility_revision"] = s->covisibility_revision;
                     result["lens_count"] = s->lens_count;
+                    result["video_count"] = s->video_count;
+                    result["active_video_index"] = s->active_video_index;
+                    {
+                        nb::list vpaths;
+                        for (const auto& vp : s->source_video_paths)
+                            vpaths.append(core::path_to_utf8(vp));
+                        result["source_video_paths"] = std::move(vpaths);
+                    }
                     result["pair_skew_ns"] = s->pair_skew_ns;
                     result["source_pts"] = nb::make_tuple(s->source_pts[0], s->source_pts[1]);
                     result["lens_inliers"] = nb::make_tuple(s->lens_inliers[0], s->lens_inliers[1]);

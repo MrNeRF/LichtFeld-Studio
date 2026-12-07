@@ -266,4 +266,8 @@ namespace lfs::python {
                                                   bool auto_start,
                                                   const std::filesystem::path& output_path = {});
 
+    LFS_PYTHON_RUNTIME_API bool open_slam_capture(const std::vector<std::filesystem::path>& paths,
+                                                  bool auto_start,
+                                                  const std::filesystem::path& output_path = {});
+
 } // namespace lfs::python

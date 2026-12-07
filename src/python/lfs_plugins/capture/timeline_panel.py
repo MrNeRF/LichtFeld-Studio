@@ -10,9 +10,9 @@ import lichtfeld as lf
 
 from ..panels import panel_class
 from ..types import Panel
+from . import controller as controller_mod
 from . import lanes as lanes_mod
 from . import masks as mk
-from . import studio as studio_mod
 
 MODEL = "capture_timeline"
 MATCH_ASPECT = 964.0 / 360.0
@@ -43,7 +43,7 @@ class CaptureTimelinePanel(Panel):
         self._play_last = 0.0
         self._film = None
         self._film_n = 0
-        self._film_src_path = ""
+        self._film_source = None
         self._film_job = None
         self._renderer = None
         self._axis_key = None
@@ -54,7 +54,7 @@ class CaptureTimelinePanel(Panel):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
-        st = studio_mod.get
+        st = controller_mod.get
         b = model.bind_func
 
         b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
@@ -72,8 +72,8 @@ class CaptureTimelinePanel(Panel):
         b("slam_state", self._slam_state)
         b("play_glyph", lambda: "❚❚" if self._playing else "▶")
         b("time_text", self._time_text)
-        b("in_text", lambda: studio_mod.fmt_clock(st().range_in))
-        b("out_text", lambda: studio_mod.fmt_clock(st().range_out))
+        b("in_text", lambda: controller_mod.fmt_clock(st().range_in))
+        b("out_text", lambda: controller_mod.fmt_clock(st().range_out))
         b("show_inout", lambda: st().timeline_mode == "range" and st().frame_count > 0 and not (st().suggestion is not None and not st().suggestion_accepted and st().stage == 2))
         b("show_kept", lambda: st().timeline_mode != "match" and st().frame_count > 0)
         b("kept_text", self._kept_text)
@@ -100,11 +100,11 @@ class CaptureTimelinePanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
-        s = studio_mod.get()
+        s = controller_mod.get()
         s.ensure_hooks()
         s.timeline_doc = doc
         s.timeline_handle = self._handle
-        doc.add_event_listener("keydown", lambda ev: studio_mod.get().on_rml_key(ev))
+        doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
         self._layout_key = None
         self._lane_keys = {}
         self._well_key = [None, None]
@@ -118,19 +118,19 @@ class CaptureTimelinePanel(Panel):
         if dock is not None:
             dock.add_event_listener("mousemove", self._on_move)
             dock.add_event_listener("mouseup", self._on_up)
-            dock.add_event_listener("mouseover", lambda _e: setattr(studio_mod.get(), "_pointer_in_timeline", True))
-            dock.add_event_listener("mouseout", lambda _e: setattr(studio_mod.get(), "_pointer_in_timeline", False))
+            dock.add_event_listener("mouseover", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", True))
+            dock.add_event_listener("mouseout", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", False))
         for lens in range(2):
             img = doc.get_element_by_id(f"cs-img-{lens}")
             if img is not None:
                 img.add_event_listener("mousedown", lambda e, lens=lens: self._on_well_down(lens, e))
                 img.add_event_listener("mousemove", lambda e, lens=lens: self._on_well_hover(lens, e))
-                img.add_event_listener("mouseout", lambda _e: studio_mod.get().set_brush_cursor(None, 0.0, 0.0))
+                img.add_event_listener("mouseout", lambda _e: controller_mod.get().set_brush_cursor(None, 0.0, 0.0))
         self._axis_key = None
         self._playhead_left = None
 
     def on_unmount(self, doc):
-        s = studio_mod.get()
+        s = controller_mod.get()
         self._finish_drag(s, commit=False)
         if s.timeline_doc is doc:
             s.timeline_doc = None
@@ -151,7 +151,7 @@ class CaptureTimelinePanel(Panel):
             self._handle.request_update()
 
     def on_update(self, doc):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if self._playing and s.frame_count > 0:
             now = time.monotonic()
             dt = min(0.1, now - self._play_last)
@@ -239,8 +239,8 @@ class CaptureTimelinePanel(Panel):
             elif (lens, idx) in s.sam_boxes:
                 box = s.sam_boxes[(lens, idx)]
             pal = s.palette()
-            error_rgb = studio_mod._rgb255(pal["error"])
-            warning_rgb = studio_mod._rgb255(pal["warning"])
+            error_rgb = controller_mod._rgb255(pal["error"])
+            warning_rgb = controller_mod._rgb255(pal["warning"])
             key = ("mask", s.source, idx, lens, s.wells_rev, box, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None, aspect
@@ -297,11 +297,12 @@ class CaptureTimelinePanel(Panel):
     def _ensure_film(self, s, n: int):
         if s.source is None or s.frame_count <= 0:
             return None
-        if self._film_src_path != s.capture_path:
+        if self._film_source is not s.source:
             self._film = None
             self._film_n = 0
             self._film_job = None
-            self._film_src_path = s.capture_path
+            self._film_source = s.source
+            self._lane_keys.clear()
         if self._film is not None and self._film_n == n:
             return self._film
         if self._film_job is not None:
@@ -425,7 +426,7 @@ class CaptureTimelinePanel(Panel):
             frac = min(1.0, t / max(1e-6, s.duration))
             x = int(round(frac * (w - 36))) + 64
             html.append(f'<span class="cs-tick" style="left:{x}px;"></span>')
-            html.append(f'<span class="cs-tick-l" style="left:{x + 3}px;">{studio_mod.fmt_clock(t, False)}</span>')
+            html.append(f'<span class="cs-tick-l" style="left:{x + 3}px;">{controller_mod.fmt_clock(t, False)}</span>')
             t += step
         axis.set_inner_rml("".join(html))
 
@@ -453,7 +454,7 @@ class CaptureTimelinePanel(Panel):
         hit = self._doc.get_element_by_id("cs-hit") if self._doc else None
         if hit is None:
             return 0.0, 0.0, 1.0
-        s = studio_mod.get()
+        s = controller_mod.get()
         mx = float(event.get_parameter("mouse_x", "0"))
         my = float(event.get_parameter("mouse_y", "0"))
         x0 = float(hit.absolute_left)
@@ -462,7 +463,7 @@ class CaptureTimelinePanel(Panel):
         return frac * s.duration, my, w
 
     def _on_lane_down(self, event):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.frame_count <= 0 or s.timeline_mode == "match":
             return
         t, my, w = self._lane_time(event)
@@ -504,14 +505,14 @@ class CaptureTimelinePanel(Panel):
         v = (my - ry) / max(1.0, rh)
         if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
             return None
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "mask":
             if s.displayed[0] != s.frame:
                 return None
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
     def _on_well_down(self, lens: int, event):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
         uv = self._well_norm(lens, event)
@@ -530,7 +531,7 @@ class CaptureTimelinePanel(Panel):
             s.mask_click(lens, u, v, positive=(btn == 0))
 
     def _on_well_hover(self, lens: int, event):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode != "mask":
             return
         uv = self._well_norm(lens, event)
@@ -542,7 +543,7 @@ class CaptureTimelinePanel(Panel):
     def _on_move(self, event):
         if self._drag is None:
             return
-        s = studio_mod.get()
+        s = controller_mod.get()
         if self._cancel_stale_mask_drag(s):
             return
         kind = self._drag[0]
@@ -569,7 +570,7 @@ class CaptureTimelinePanel(Panel):
                 self._request_update()
 
     def _on_up(self, _event):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not self._cancel_stale_mask_drag(s):
             self._finish_drag(s, commit=True)
 
@@ -599,12 +600,12 @@ class CaptureTimelinePanel(Panel):
     def _toggle_play(self):
         self._playing = not self._playing
         self._play_last = time.monotonic()
-        studio_mod.get().touch(rail=False)
+        controller_mod.get().touch(rail=False)
 
     # ------------------------------------------------------------------ Text helpers
     @staticmethod
     def _lens_label(lens: int) -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match":
             if s.lens_count > 1:
                 return f"Lens {lens + 1} · Reference KF | Live Frame (Feature Matching)"
@@ -613,16 +614,20 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _lens_foot(lens: int) -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "mask":
             if lens < len(s.coverage):
                 return f"{100.0 * s.coverage[lens]['masked']:.1f}% masked"
             return ""
+        clips = getattr(s, "clips", ()) or ()
+        if len(clips) > 1:
+            ci = s.active_clip_index()
+            return f"Video {ci + 1}/{len(clips)} · Frame {s.frame + 1} / {s.frame_count}"
         return f"Frame {s.frame + 1} / {s.frame_count}"
 
     @staticmethod
     def _legend_left() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match":
             return "Green: mapped points · Yellow: candidate features"
         if s.timeline_mode == "mask":
@@ -631,7 +636,7 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _legend_right() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match":
             rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
             return f"Masked rejected: {rej:,}" if rej > 0 else "T = Toggle timeline"
@@ -639,57 +644,59 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _slam_state() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.slam_phase == "done":
             return "Tracking done"
         return str(s.snap.get("state") or "Starting")
 
     @staticmethod
     def _time_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match" and s.session is not None:
             t = float(s.snap.get("timestamp", 0.0) or 0.0)
-            return f"{studio_mod.fmt_clock(t, False)} / {studio_mod.fmt_clock(s.duration, False)}"
-        return f"{studio_mod.fmt_clock(s.playhead)} / {studio_mod.fmt_clock(s.duration)}"
+            return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
+        return f"{controller_mod.fmt_clock(s.playhead)} / {controller_mod.fmt_clock(s.duration)}"
 
     @staticmethod
     def _kept_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         kept = s.kept_count() if s.frame_count else 0
         return f"{kept}/{s.frame_count} kept"
 
     @staticmethod
     def _chip_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
-        return f"At rest {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)} · Exclude"
+        return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)} · Exclude"
 
     @staticmethod
     def _right_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match":
             snap = s.snap
             kf = int(snap.get("keyframes", 0) or 0)
             loops = int(snap.get("loop_closures", 0) or 0)
-            s.shown["kf"] = kf
-            s.shown["loops"] = loops
             _label, val = s.fit_chip()
+            vc = max(int(snap.get("video_count", 0) or 0), len(getattr(s, "video_paths", ()) or ()))
+            if vc > 1:
+                vi = int(snap.get("active_video_index", 0) or 0)
+                return f"Video {min(vi + 1, vc)}/{vc} · KF {kf} · Loops {loops} · {val}"
             return f"KF {kf} · Loops {loops} · {val}"
         return ""
 
     @staticmethod
     def _inset_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
-        return f"Excluded at-rest tail · {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+        return f"Excluded at-rest tail · {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
 
     @staticmethod
     def _status_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.timeline_mode == "match":
             return str(s.snap.get("message") or "")
         if s.timeline_mode == "mask":
@@ -697,4 +704,9 @@ class CaptureTimelinePanel(Panel):
             if tracked > 0:
                 return f"Unified mask stack active ({tracked} tracked SAM 2 frames) — applied during SLAM & 3DGS export"
             return "Unified masks (lens circle + rim + paint + SAM 2) are applied during SLAM tracking and 3DGS export."
+        clips = getattr(s, "clips", ()) or ()
+        if len(clips) > 1:
+            ci = s.active_clip_index()
+            cname = clips[ci].get("display_name") or clips[ci].get("path") or ""
+            return f"Video {ci + 1}/{len(clips)}: {cname}"
         return f"Source: {s.capture_path}"

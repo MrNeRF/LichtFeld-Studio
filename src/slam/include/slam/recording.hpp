@@ -6,6 +6,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lfs::slam {
     enum class CameraVendor { Auto,
@@ -19,4 +20,7 @@ namespace lfs::slam {
     std::string inspectRecordingMetadata(const std::filesystem::path& video,
                                          CameraVendor vendor = CameraVendor::Auto,
                                          std::stop_token stop = {});
+    std::string inspectMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
+                                          CameraVendor vendor = CameraVendor::Auto,
+                                          std::stop_token stop = {});
 } // namespace lfs::slam

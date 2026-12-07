@@ -76,6 +76,7 @@ namespace lfs::slam {
 
     struct Options {
         std::filesystem::path video;
+        std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
         std::filesystem::path camera_image_directory;               // Persistent GUI camera images; empty for headless tracking.
         std::filesystem::path depth_weights;                        // MoGe-3 .lfw weights for monocular and dual-fisheye rig depth.
@@ -236,6 +237,11 @@ namespace lfs::slam {
         std::filesystem::path depth_fusion_image_path;
         std::filesystem::path source_image_path; // Original native file on disk for image sequences.
         std::filesystem::path source_mask_path;  // Original native mask file on disk for image sequences.
+        uint32_t source_video_index = 0;         // Clip index for multi-video captures.
+        std::filesystem::path source_video_path; // Per-sample native video path for multi-video captures.
+        double source_local_timestamp = -1.0;    // Per-clip local presentation timestamp (seconds; < 0 if unset).
+        int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.
+        int source_image_width = 0, source_image_height = 0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
         int video_stream_index = -1;
         int image_width = 0, image_height = 0;
@@ -549,6 +555,9 @@ namespace lfs::slam {
         int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
+        std::vector<std::filesystem::path> source_video_paths;
+        size_t active_video_index = 0;
+        size_t video_count = 1;
         std::string source_color_matrix = "legacy";
         double fx = 0, fy = 0, cx = 0, cy = 0;
         core::Tensor preview; // Immutable CPU uint8 HWC RGB, owned by this snapshot.
