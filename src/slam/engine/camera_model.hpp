@@ -7,10 +7,12 @@
 #include "rig_frontend.hpp"
 
 #include <Eigen/Core>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace lfs::slam::engine {
 
@@ -26,6 +28,10 @@ namespace lfs::slam::engine {
             m.is_rig_ = false;
             m.sensor_count_ = 1;
             m.mono_ = cal;
+            m.mono_cameras_.reserve(255);
+            m.mono_initial_cameras_.reserve(255);
+            m.mono_cameras_.push_back(cal);
+            m.mono_initial_cameras_.push_back(cal);
             m.width_[0] = cal.width;
             m.height_[0] = cal.height;
             m.focal_[0] = 0.5 * (cal.fx + cal.fy);
@@ -35,6 +41,66 @@ namespace lfs::slam::engine {
             m.sensor_active_[0] = true;
             m.sensor_active_[1] = false;
             return m;
+        }
+
+        // Registers a monocular calibration for multi-video captures.
+        // Matches against both current (possibly BA-refined) and initial calibrations so
+        // identical cameras in a multi-video rig share one camera model and refined intrinsics.
+        uint8_t addMonoCalibration(const Calibration& cal) {
+            if (is_rig_)
+                return 0;
+            auto approx = [](const double a, const double b) {
+                return std::abs(a - b) <= 1e-4 * std::max(1.0, std::max(std::abs(a), std::abs(b)));
+            };
+            auto matches = [&](const Calibration& existing) {
+                return existing.model == cal.model && existing.width == cal.width &&
+                       existing.height == cal.height && approx(existing.fx, cal.fx) &&
+                       approx(existing.fy, cal.fy) && approx(existing.cx, cal.cx) &&
+                       approx(existing.cy, cal.cy) && approx(existing.p1, cal.p1) &&
+                       approx(existing.p2, cal.p2) && approx(existing.k[0], cal.k[0]) &&
+                       approx(existing.k[1], cal.k[1]) && approx(existing.k[2], cal.k[2]) &&
+                       approx(existing.k[3], cal.k[3]);
+            };
+            for (size_t i = 0; i < mono_cameras_.size(); ++i) {
+                if (matches(mono_cameras_[i]) ||
+                    (i < mono_initial_cameras_.size() && matches(mono_initial_cameras_[i]))) {
+                    return static_cast<uint8_t>(i);
+                }
+            }
+            if (mono_cameras_.size() >= 255)
+                throw std::runtime_error("Multi-video SLAM supports at most 255 distinct monocular camera models");
+            if (mono_cameras_.capacity() < 255) {
+                mono_cameras_.reserve(255);
+                mono_initial_cameras_.reserve(255);
+            }
+            mono_cameras_.push_back(cal);
+            mono_initial_cameras_.push_back(cal);
+            if (mono_cameras_.size() == 1) {
+                mono_ = cal;
+                width_[0] = cal.width;
+                height_[0] = cal.height;
+                focal_[0] = 0.5 * (cal.fx + cal.fy);
+            }
+            return static_cast<uint8_t>(mono_cameras_.size() - 1);
+        }
+
+        void setMonoCalibration(const Calibration& cal, unsigned s = 0) {
+            if (is_rig_)
+                return;
+            if (s == 0 && mono_cameras_.empty()) {
+                mono_cameras_.reserve(255);
+                mono_initial_cameras_.reserve(255);
+                mono_cameras_.push_back(cal);
+                mono_initial_cameras_.push_back(cal);
+            } else if (s < mono_cameras_.size()) {
+                mono_cameras_[s] = cal;
+            }
+            if (s == 0) {
+                mono_ = cal;
+                width_[0] = cal.width;
+                height_[0] = cal.height;
+                focal_[0] = 0.5 * (cal.fx + cal.fy);
+            }
         }
 
         static CameraModel fromRig(const rig::RigFrontendOptions& rig_opts) {
@@ -59,26 +125,49 @@ namespace lfs::slam::engine {
 
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
-        [[nodiscard]] bool usesSensor(unsigned s) const { return s < sensor_count_ && sensor_active_[s]; }
-        [[nodiscard]] int width(unsigned s = 0) const { return width_[s]; }
-        [[nodiscard]] int height(unsigned s = 0) const { return height_[s]; }
-        [[nodiscard]] double focal(unsigned s = 0) const { return focal_[s]; }
-        [[nodiscard]] const Eigen::Matrix3d& R_sr(unsigned s) const { return R_sr_[s]; }
-        [[nodiscard]] const Eigen::Vector3d& t_sr(unsigned s) const { return t_sr_[s]; }
-        [[nodiscard]] const Eigen::Vector3d& sensorOriginInRig(unsigned s) const { return sensor_origin_in_rig_[s]; }
-        [[nodiscard]] const Calibration& monoCalibration() const { return mono_; }
+        [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_cameras_.size(); }
+        [[nodiscard]] bool usesSensor(unsigned s) const {
+            return is_rig_ ? (s < sensor_count_ && sensor_active_[s]) : (s < mono_cameras_.size());
+        }
+        [[nodiscard]] int width(unsigned s = 0) const {
+            return is_rig_ ? width_[s] : monoCalibration(s).width;
+        }
+        [[nodiscard]] int height(unsigned s = 0) const {
+            return is_rig_ ? height_[s] : monoCalibration(s).height;
+        }
+        [[nodiscard]] double focal(unsigned s = 0) const {
+            if (is_rig_)
+                return focal_[s];
+            const auto& c = monoCalibration(s);
+            return 0.5 * (c.fx + c.fy);
+        }
+        [[nodiscard]] const Eigen::Matrix3d& R_sr(unsigned s) const { return R_sr_[is_rig_ ? s : 0u]; }
+        [[nodiscard]] const Eigen::Vector3d& t_sr(unsigned s) const { return t_sr_[is_rig_ ? s : 0u]; }
+        [[nodiscard]] const Eigen::Vector3d& sensorOriginInRig(unsigned s) const {
+            return sensor_origin_in_rig_[is_rig_ ? s : 0u];
+        }
+        [[nodiscard]] const Calibration& monoCalibration(unsigned s = 0) const {
+            if (s < mono_cameras_.size())
+                return mono_cameras_[s];
+            return mono_;
+        }
         [[nodiscard]] const rig::RigFrontendOptions& rigOptions() const { return rig_; }
-        [[nodiscard]] bool isFisheye() const { return is_rig_ || mono_.model == Calibration::Model::Fisheye; }
+        [[nodiscard]] bool isFisheye(unsigned s = 0) const {
+            return is_rig_ || monoCalibration(s).model == Calibration::Model::Fisheye;
+        }
 
         // Minimum cosine of bearing angle to consider a point in front of sensor.
-        [[nodiscard]] double minViewingCosine() const { return is_rig_ ? -0.35 : (mono_.model == Calibration::Model::Fisheye ? 0.05 : 0.15); }
+        [[nodiscard]] double minViewingCosine(unsigned s = 0) const {
+            return is_rig_ ? -0.35 : (monoCalibration(s).model == Calibration::Model::Fisheye ? 0.05 : 0.15);
+        }
 
         // Unproject pixel in sensor s to unit bearing vector in sensor s frame.
         [[nodiscard]] std::optional<Eigen::Vector3d> unprojectSensor(unsigned s, const Eigen::Vector2d& pixel) const {
             if (!usesSensor(s))
                 return std::nullopt;
             if (!is_rig_) {
-                const auto b = mono_.bearing({pixel.x(), pixel.y()});
+                const auto& cal = monoCalibration(s);
+                const auto b = cal.bearing({pixel.x(), pixel.y()});
                 if (!b)
                     return std::nullopt;
                 Eigen::Vector3d out(b->x, b->y, b->z);
@@ -96,7 +185,7 @@ namespace lfs::slam::engine {
             const auto b = unprojectSensor(s, pixel);
             if (!b)
                 return std::nullopt;
-            return (R_sr_[s].transpose() * (*b)).normalized();
+            return is_rig_ ? (R_sr_[s].transpose() * (*b)).normalized() : *b;
         }
 
         // Project 3D point in rig frame into sensor s pixel coordinates.
@@ -114,40 +203,41 @@ namespace lfs::slam::engine {
             if (!p_s.allFinite())
                 return false;
             if (!is_rig_) {
+                const Calibration& cal = monoCalibration(s);
                 if (p_s.z() <= 1e-6)
                     return false;
                 const double inv_z = 1.0 / p_s.z();
                 double dx = p_s.x() * inv_z;
                 double dy = p_s.y() * inv_z;
                 const double r2 = dx * dx + dy * dy;
-                if (mono_.model == Calibration::Model::Fisheye) {
+                if (cal.model == Calibration::Model::Fisheye) {
                     if (r2 > 1e-16) {
                         const double r = std::sqrt(r2);
                         const double theta = std::atan(r);
                         if (theta > 1.54)
                             return false;
                         const double t2 = theta * theta;
-                        const double td = theta * (1.0 + t2 * (mono_.k[0] + t2 * (mono_.k[1] + t2 * (mono_.k[2] + t2 * mono_.k[3]))));
+                        const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
                         const double scale = td / r;
                         dx *= scale;
                         dy *= scale;
                     }
-                } else if (mono_.model == Calibration::Model::RadialTangential) {
+                } else if (cal.model == Calibration::Model::RadialTangential) {
                     if (r2 > 16.0)
                         return false;
-                    const double radial = 1.0 + r2 * (mono_.k[0] + r2 * (mono_.k[1] + r2 * mono_.k[2]));
-                    const double tx = 2.0 * mono_.p1 * dx * dy + mono_.p2 * (r2 + 2.0 * dx * dx);
-                    const double ty = mono_.p1 * (r2 + 2.0 * dy * dy) + 2.0 * mono_.p2 * dx * dy;
+                    const double radial = 1.0 + r2 * (cal.k[0] + r2 * (cal.k[1] + r2 * cal.k[2]));
+                    const double tx = 2.0 * cal.p1 * dx * dy + cal.p2 * (r2 + 2.0 * dx * dx);
+                    const double ty = cal.p1 * (r2 + 2.0 * dy * dy) + 2.0 * cal.p2 * dx * dy;
                     dx = dx * radial + tx;
                     dy = dy * radial + ty;
                 }
-                uv.x() = dx * mono_.fx + mono_.cx;
-                uv.y() = dy * mono_.fy + mono_.cy;
+                uv.x() = dx * cal.fx + cal.cx;
+                uv.y() = dy * cal.fy + cal.cy;
                 if (!uv.allFinite())
                     return false;
                 if (check_bounds) {
-                    return uv.x() >= margin && uv.x() <= double(width_[0]) - 1.0 - margin &&
-                           uv.y() >= margin && uv.y() <= double(height_[0]) - 1.0 - margin;
+                    return uv.x() >= margin && uv.x() <= double(cal.width) - 1.0 - margin &&
+                           uv.y() >= margin && uv.y() <= double(cal.height) - 1.0 - margin;
                 }
                 return true;
             }
@@ -188,6 +278,7 @@ namespace lfs::slam::engine {
             if (!p_s.allFinite())
                 return false;
             if (!is_rig_) {
+                const Calibration& cal = monoCalibration(s);
                 if (p_s.z() <= 1e-6)
                     return false;
                 const double x = p_s.x(), y = p_s.y(), z = p_s.z();
@@ -201,67 +292,67 @@ namespace lfs::slam::engine {
                 J_ab << inv_z, 0.0, -x * inv_z2,
                     0.0, inv_z, -y * inv_z2;
 
-                if (mono_.model == Calibration::Model::Pinhole) {
-                    uv.x() = mono_.fx * a + mono_.cx;
-                    uv.y() = mono_.fy * b + mono_.cy;
-                    J_s.row(0) = mono_.fx * J_ab.row(0);
-                    J_s.row(1) = mono_.fy * J_ab.row(1);
-                } else if (mono_.model == Calibration::Model::Fisheye) {
+                if (cal.model == Calibration::Model::Pinhole) {
+                    uv.x() = cal.fx * a + cal.cx;
+                    uv.y() = cal.fy * b + cal.cy;
+                    J_s.row(0) = cal.fx * J_ab.row(0);
+                    J_s.row(1) = cal.fy * J_ab.row(1);
+                } else if (cal.model == Calibration::Model::Fisheye) {
                     const double r2 = a * a + b * b;
                     if (r2 < 1e-14) {
-                        uv.x() = mono_.fx * a + mono_.cx;
-                        uv.y() = mono_.fy * b + mono_.cy;
-                        J_s.row(0) = mono_.fx * J_ab.row(0);
-                        J_s.row(1) = mono_.fy * J_ab.row(1);
+                        uv.x() = cal.fx * a + cal.cx;
+                        uv.y() = cal.fy * b + cal.cy;
+                        J_s.row(0) = cal.fx * J_ab.row(0);
+                        J_s.row(1) = cal.fy * J_ab.row(1);
                     } else {
                         const double r = std::sqrt(r2);
                         const double theta = std::atan(r);
                         if (theta > 1.54)
                             return false;
                         const double t2 = theta * theta;
-                        const double td = theta * (1.0 + t2 * (mono_.k[0] + t2 * (mono_.k[1] + t2 * (mono_.k[2] + t2 * mono_.k[3]))));
-                        const double dtd_dtheta = 1.0 + t2 * (3.0 * mono_.k[0] + t2 * (5.0 * mono_.k[1] + t2 * (7.0 * mono_.k[2] + t2 * 9.0 * mono_.k[3])));
+                        const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                        const double dtd_dtheta = 1.0 + t2 * (3.0 * cal.k[0] + t2 * (5.0 * cal.k[1] + t2 * (7.0 * cal.k[2] + t2 * 9.0 * cal.k[3])));
                         const double dtheta_dr = 1.0 / (1.0 + r2);
                         const double scale = td / r;
                         const double dscale_dr = (dtd_dtheta * dtheta_dr * r - td) / r2;
                         const double c = dscale_dr / r;
-                        uv.x() = mono_.fx * (scale * a) + mono_.cx;
-                        uv.y() = mono_.fy * (scale * b) + mono_.cy;
+                        uv.x() = cal.fx * (scale * a) + cal.cx;
+                        uv.y() = cal.fy * (scale * b) + cal.cy;
                         Eigen::Matrix2d J_dist;
                         J_dist(0, 0) = scale + c * a * a;
                         J_dist(0, 1) = c * a * b;
                         J_dist(1, 0) = c * a * b;
                         J_dist(1, 1) = scale + c * b * b;
                         Eigen::Matrix<double, 2, 3> J_d = J_dist * J_ab;
-                        J_s.row(0) = mono_.fx * J_d.row(0);
-                        J_s.row(1) = mono_.fy * J_d.row(1);
+                        J_s.row(0) = cal.fx * J_d.row(0);
+                        J_s.row(1) = cal.fy * J_d.row(1);
                     }
                 } else { // RadialTangential
                     const double r2 = a * a + b * b;
                     if (r2 > 16.0)
                         return false;
-                    const double k1 = mono_.k[0], k2 = mono_.k[1], k3 = mono_.k[2];
-                    const double p1 = mono_.p1, p2 = mono_.p2;
+                    const double k1 = cal.k[0], k2 = cal.k[1], k3 = cal.k[2];
+                    const double p1 = cal.p1, p2 = cal.p2;
                     const double radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
                     const double dradial_dr2 = k1 + r2 * (2.0 * k2 + 3.0 * r2 * k3);
                     const double dx = a * radial + 2.0 * p1 * a * b + p2 * (r2 + 2.0 * a * a);
                     const double dy = b * radial + p1 * (r2 + 2.0 * b * b) + 2.0 * p2 * a * b;
-                    uv.x() = mono_.fx * dx + mono_.cx;
-                    uv.y() = mono_.fy * dy + mono_.cy;
+                    uv.x() = cal.fx * dx + cal.cx;
+                    uv.y() = cal.fy * dy + cal.cy;
                     Eigen::Matrix2d J_dist;
                     J_dist(0, 0) = radial + 2.0 * a * a * dradial_dr2 + 2.0 * p1 * b + 6.0 * p2 * a;
                     J_dist(0, 1) = 2.0 * a * b * dradial_dr2 + 2.0 * p1 * a + 2.0 * p2 * b;
                     J_dist(1, 0) = 2.0 * a * b * dradial_dr2 + 2.0 * p1 * a + 2.0 * p2 * b;
                     J_dist(1, 1) = radial + 2.0 * b * b * dradial_dr2 + 6.0 * p1 * b + 2.0 * p2 * a;
                     Eigen::Matrix<double, 2, 3> J_d = J_dist * J_ab;
-                    J_s.row(0) = mono_.fx * J_d.row(0);
-                    J_s.row(1) = mono_.fy * J_d.row(1);
+                    J_s.row(0) = cal.fx * J_d.row(0);
+                    J_s.row(1) = cal.fy * J_d.row(1);
                 }
                 if (!uv.allFinite() || !J_s.allFinite())
                     return false;
                 if (check_bounds) {
-                    return uv.x() >= 0.0 && uv.x() <= double(width_[0]) - 1.0 &&
-                           uv.y() >= 0.0 && uv.y() <= double(height_[0]) - 1.0;
+                    return uv.x() >= 0.0 && uv.x() <= double(cal.width) - 1.0 &&
+                           uv.y() >= 0.0 && uv.y() <= double(cal.height) - 1.0;
                 }
                 return true;
             }
@@ -335,6 +426,8 @@ namespace lfs::slam::engine {
         bool is_rig_ = false;
         unsigned sensor_count_ = 1;
         Calibration mono_;
+        std::vector<Calibration> mono_cameras_;
+        std::vector<Calibration> mono_initial_cameras_;
         rig::RigFrontendOptions rig_;
         std::array<int, 2> width_{0, 0};
         std::array<int, 2> height_{0, 0};

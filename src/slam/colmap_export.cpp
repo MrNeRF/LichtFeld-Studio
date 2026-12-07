@@ -54,6 +54,7 @@ namespace lfs::slam {
             std::array<double, 4> qvec{};
             std::array<double, 3> tvec{};
             std::string name;
+            std::filesystem::path source_video_path;
             std::filesystem::path source_image_path;
             std::filesystem::path staged_path;
             std::filesystem::path source_mask_path;
@@ -323,7 +324,32 @@ namespace lfs::slam {
             std::error_code ec;
             return lfs::core::native_fs::is_regular_file(p, ec);
         };
-        const bool have_source_video_file = file_exists(state.source_video_path);
+        const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
+        struct ResolvedSampleVideo {
+            std::filesystem::path path;
+            bool is_per_clip = false;
+        };
+        const auto resolve_sample_video = [&](const CameraSample& c) -> ResolvedSampleVideo {
+            if (!c.source_video_path.empty())
+                return {c.source_video_path, true};
+            if (c.source_video_index < state.source_video_paths.size() &&
+                !state.source_video_paths[c.source_video_index].empty())
+                return {state.source_video_paths[c.source_video_index], true};
+            if (multi_video)
+                return {{}, false};
+            return {state.source_video_path, false};
+        };
+        std::unordered_map<std::string, bool> file_exists_cache;
+        const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
+            if (p.empty())
+                return false;
+            const std::string key = core::path_to_utf8(p);
+            if (const auto it = file_exists_cache.find(key); it != file_exists_cache.end())
+                return it->second;
+            const bool exists = file_exists(p);
+            file_exists_cache.emplace(key, exists);
+            return exists;
+        };
         const auto display_cameras = state.displayCameras();
 
         std::vector<const CameraSample*> candidates;
@@ -334,7 +360,8 @@ namespace lfs::slam {
                 if (is_live(c.id))
                     continue;
                 if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
-                    (file_exists(c.source_image_path) || file_exists(c.image_path) || have_source_video_file)) {
+                    (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
+                     file_exists_cached(resolve_sample_video(c).path))) {
                     candidates.push_back(&c);
                 }
             }
@@ -342,7 +369,7 @@ namespace lfs::slam {
                 // Backward-compatible fallback for synthetic/legacy rectified snapshots without native lens models.
                 candidates.clear();
                 for (const auto& c : state.depth_cameras) {
-                    if (c.depth_rectified && file_exists(c.image_path))
+                    if (c.depth_rectified && file_exists_cached(c.image_path))
                         candidates.push_back(&c);
                 }
             }
@@ -354,13 +381,13 @@ namespace lfs::slam {
             for (const auto& c : display_cameras) {
                 if (is_live(c.id))
                     continue;
-                if (file_exists(c.source_image_path) || file_exists(c.image_path) || have_source_video_file)
+                if (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
+                    file_exists_cached(resolve_sample_video(c).path))
                     candidates.push_back(&c);
             }
         }
 
         const glm::dmat3 R_align = state.outputAlignment();
-        const int mono_cw_turns = state.lens_count != 2 ? normalizedClockwiseTurns(state.display_rotation) : 0;
         std::map<ColmapCameraKey, uint32_t> camera_ids;
         std::vector<io::ColmapBinaryCameraRecord> cameras;
         std::vector<ColmapImage> images;
@@ -371,33 +398,76 @@ namespace lfs::slam {
             if (!matrixFinite(sample->rotation) || !vectorFinite(sample->center))
                 continue;
 
+            const auto resolved_video = resolve_sample_video(*sample);
+            const std::filesystem::path& sample_video_path = resolved_video.path;
+            const bool sample_have_video = file_exists_cached(sample_video_path);
             int width = 0;
             int height = 0;
             int sensor_width = 0;
             int sensor_height = 0;
-            const int sample_cw_turns = (!sample->depth_rectified && state.lens_count != 2) ? mono_cw_turns : 0;
+            const int sample_disp_rot =
+                sample->source_display_rotation >= 0 ? sample->source_display_rotation : state.display_rotation;
+            const int sample_cw_turns =
+                (!sample->depth_rectified && state.lens_count != 2) ? normalizedClockwiseTurns(sample_disp_rot) : 0;
             ColmapCameraKey key;
             if (sample->colmap_model_id > 0 && !sample->colmap_params.empty() &&
                 sample->colmap_width > 0 && sample->colmap_height > 0) {
                 width = sensor_width = sample->colmap_width;
                 height = sensor_height = sample->colmap_height;
                 key.model_id = sample->colmap_model_id;
+                key.params = sample->colmap_params;
+                if (sample_cw_turns > 0) {
+                    const bool single_focal =
+                        key.model_id == 0 || key.model_id == 2 || key.model_id == 3 ||
+                        key.model_id == 8 || key.model_id == 9;
+                    const bool dual_focal =
+                        key.model_id == 1 || key.model_id == 4 || key.model_id == 5 ||
+                        key.model_id == 6 || key.model_id == 7 || key.model_id == 10;
+                    const bool has_tangential_67 =
+                        (key.model_id == 4 || key.model_id == 6 || key.model_id == 10) && key.params.size() >= 8;
+                    if (single_focal && key.params.size() >= 3) {
+                        for (int turn = 0; turn < sample_cw_turns; ++turn) {
+                            const double old_cx = key.params[1];
+                            key.params[1] = double(height) - key.params[2];
+                            key.params[2] = old_cx;
+                            std::swap(width, height);
+                        }
+                    } else if (dual_focal && key.params.size() >= 4) {
+                        for (int turn = 0; turn < sample_cw_turns; ++turn) {
+                            const double old_cx = key.params[2];
+                            key.params[2] = double(height) - key.params[3];
+                            key.params[3] = old_cx;
+                            std::swap(key.params[0], key.params[1]);
+                            std::swap(width, height);
+                            if (has_tangential_67) {
+                                const double old_p1 = key.params[6];
+                                key.params[6] = key.params[7];
+                                key.params[7] = -old_p1;
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                }
                 key.width = static_cast<uint64_t>(width);
                 key.height = static_cast<uint64_t>(height);
-                key.params = sample->colmap_params;
             } else {
                 const int base_w = sample->image_width > 0 ? sample->image_width : state.image_width;
                 const int base_h = sample->image_height > 0 ? sample->image_height : state.image_height;
                 if (base_w <= 0 || base_h <= 0)
                     continue;
 
+                const int sample_src_w =
+                    sample->source_image_width > 0 ? sample->source_image_width : state.source_image_width;
+                const int sample_src_h =
+                    sample->source_image_height > 0 ? sample->source_image_height : state.source_image_height;
                 const bool upgrade_mono_native =
                     !sample->depth_rectified &&
-                    (have_source_video_file || file_exists(sample->source_image_path)) &&
-                    state.source_image_width > 0 && state.source_image_height > 0 &&
-                    (state.source_image_width > base_w || state.source_image_height > base_h);
-                width = sensor_width = upgrade_mono_native ? state.source_image_width : base_w;
-                height = sensor_height = upgrade_mono_native ? state.source_image_height : base_h;
+                    (sample_have_video || file_exists(sample->source_image_path)) &&
+                    sample_src_w > 0 && sample_src_h > 0 &&
+                    (sample_src_w > base_w || sample_src_h > base_h);
+                width = sensor_width = upgrade_mono_native ? sample_src_w : base_w;
+                height = sensor_height = upgrade_mono_native ? sample_src_h : base_h;
 
                 double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
                 int intr_w = base_w, intr_h = base_h;
@@ -476,13 +546,23 @@ namespace lfs::slam {
                 std::string ext = ".jpg";
                 if (!sample->source_image_path.empty() && sample->source_image_path.has_extension())
                     ext = core::path_to_utf8(sample->source_image_path.extension());
-                filename = std::format("rig_{:012}_lens{}{}", sample->pair_index, sample->lens_index + 1, ext);
+                filename = multi_video
+                               ? std::format("clip{:02}_rig_{:012}_lens{}{}",
+                                             sample->source_video_index, sample->pair_index, sample->lens_index + 1, ext)
+                               : std::format("rig_{:012}_lens{}{}", sample->pair_index, sample->lens_index + 1, ext);
             } else if (!sample->image_path.empty()) {
                 filename = core::path_to_utf8(sample->image_path.filename());
             } else if (!sample->source_image_path.empty()) {
                 filename = core::path_to_utf8(sample->source_image_path.filename());
             } else {
-                filename = std::format("frame_{:012}.jpg", sample->id);
+                filename = multi_video
+                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, sample->id)
+                               : std::format("frame_{:012}.jpg", sample->id);
+            }
+            if (multi_video && !filename.empty()) {
+                const std::string clip_prefix = std::format("clip{:02}_", sample->source_video_index);
+                if (!filename.starts_with(clip_prefix))
+                    filename = clip_prefix + filename;
             }
             if (filename.empty() || !seen_names.insert(filename).second)
                 continue;
@@ -512,11 +592,15 @@ namespace lfs::slam {
             img.qvec = {q.w, q.x, q.y, q.z};
             img.tvec = {t_w2c.x, t_w2c.y, t_w2c.z};
             img.name = filename;
+            img.source_video_path = sample_video_path;
             img.source_image_path = sample->source_image_path;
             img.staged_path = sample->image_path;
             img.source_mask_path = sample->source_mask_path;
             img.source_pts = sample->source_pts;
-            img.timestamp = sample->timestamp;
+            img.timestamp =
+                (resolved_video.is_per_clip && sample->source_local_timestamp >= 0.0)
+                    ? sample->source_local_timestamp
+                    : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
             img.rotate_cw_turns = sample_cw_turns;
             if (sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
@@ -553,8 +637,14 @@ namespace lfs::slam {
         lfs::core::native_fs::create_directories(images_dir);
         lfs::core::native_fs::create_directories(sparse_dir);
 
-        // Stage original native files directly, or queue video frames for exact native-resolution extraction.
-        std::map<int, std::vector<size_t>> video_extract_by_stream;
+        // Stage original native files directly, or queue video frames for exact native-resolution extraction
+        // grouped by (source video file, video stream index) so multi-video SLAM extracts every clip's native frames.
+        struct VideoExtractGroup {
+            std::filesystem::path video_path;
+            int stream_index = -1;
+            std::vector<size_t> indices;
+        };
+        std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
         std::vector<uint8_t> image_materialized(images.size(), 0);
         for (size_t idx = 0; idx < images.size(); ++idx) {
             const auto& img = images[idx];
@@ -568,9 +658,10 @@ namespace lfs::slam {
                 continue;
             }
             const auto& cam = cameras[img.camera_id - 1];
+            const bool sample_have_video = file_exists(img.source_video_path);
             bool staged_is_native = false;
             if (file_exists(img.staged_path)) {
-                if (!have_source_video_file) {
+                if (!sample_have_video) {
                     staged_is_native = true;
                 } else if (!img.rotate_cw_turns) {
                     try {
@@ -590,26 +681,33 @@ namespace lfs::slam {
                 else
                     stageImageFile(img.staged_path, dest);
                 image_materialized[idx] = 1;
-            } else if (have_source_video_file) {
-                video_extract_by_stream[img.video_stream_index].push_back(idx);
+            } else if (sample_have_video) {
+                const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
+                auto& group = video_extract_groups[group_key];
+                if (group.video_path.empty()) {
+                    group.video_path = img.source_video_path;
+                    group.stream_index = img.video_stream_index;
+                }
+                group.indices.push_back(idx);
             }
         }
 
-        if (!video_extract_by_stream.empty()) {
+        if (!video_extract_groups.empty()) {
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
             BoundedJpegWriter writer(4, 8, 95);
-            for (const auto& [stream_idx, indices] : video_extract_by_stream) {
+            for (const auto& [group_key, group] : video_extract_groups) {
+                (void)group_key;
                 std::vector<NativeFrameRequest> reqs;
-                reqs.reserve(indices.size());
-                for (const size_t idx : indices) {
+                reqs.reserve(group.indices.size());
+                for (const size_t idx : group.indices) {
                     reqs.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
                 }
                 const std::optional<int> stream_opt =
-                    stream_idx >= 0 ? std::optional<int>(stream_idx) : std::nullopt;
+                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
                 LOG_INFO("COLMAP export: extracting {} native-resolution frame(s) from stream {} of '{}'",
-                         reqs.size(), stream_idx, core::path_to_utf8(state.source_video_path.filename()));
+                         reqs.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
                 extractNativeVideoFrames(
-                    state.source_video_path, stream_opt, cm, std::move(reqs),
+                    group.video_path, stream_opt, cm, std::move(reqs),
                     [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
                         const size_t idx = size_t(user_id);
                         if (idx >= images.size() || !rgb_cpu.is_valid())

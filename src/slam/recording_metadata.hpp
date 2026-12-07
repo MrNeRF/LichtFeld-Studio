@@ -8,6 +8,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
+#include <vector>
 
 namespace lfs::slam {
     struct RecordingMetadata {
@@ -21,4 +22,6 @@ namespace lfs::slam {
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});
+    RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
+                                             CameraVendor vendor, std::stop_token stop = {});
 } // namespace lfs::slam

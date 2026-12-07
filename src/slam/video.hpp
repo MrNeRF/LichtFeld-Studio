@@ -153,6 +153,11 @@ namespace lfs::slam {
         // Original on-disk paths when decoded from an image sequence directory.
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        // Multi-video provenance (populated when streaming N >= 1 video clips).
+        uint32_t source_video_index = 0;
+        std::filesystem::path source_video_path;
+        double source_local_timestamp = 0.0;
+        int source_image_width = 0, source_image_height = 0;
         // A small pageable CPU image for preview/thumbnail consumers.  On a
         // hardware frame rgb remains CUDA-resident and only this image is
         // read back.

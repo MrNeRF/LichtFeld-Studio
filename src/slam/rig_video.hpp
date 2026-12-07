@@ -78,6 +78,10 @@ namespace lfs::slam {
         // The later presentation timestamp is the pair's availability time.
         // Original per-camera timestamps remain available for pose refinement.
         double timestamp = 0;
+        // Multi-video provenance (populated when streaming N >= 1 dual-fisheye clips).
+        uint32_t source_video_index = 0;
+        std::filesystem::path source_video_path;
+        double source_local_timestamp = 0.0;
     };
 
     struct RigVideoDiagnostics {

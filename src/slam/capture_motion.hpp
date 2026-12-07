@@ -21,6 +21,8 @@ namespace lfs::slam {
     public:
         CaptureMotion(bool enabled, const RecordingMetadata* metadata = nullptr,
                       const rig::RigFrontendOptions* rig = nullptr);
+        void resetForClip(double time_offset, const RecordingMetadata* metadata = nullptr,
+                          const rig::RigFrontendOptions* rig = nullptr);
         engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
                                   const std::optional<glm::dvec3>& position_enu = {},
                                   bool attitude_is_gimbal = false,

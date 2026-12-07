@@ -42,6 +42,20 @@ namespace lfs::slam {
         bool is_fisheye = false;
     };
 
+    struct CaptureClipInfo {
+        std::filesystem::path path;
+        std::string display_name;
+        double start_time = 0.0;
+        double duration = 0.0;
+        size_t start_frame = 0;
+        size_t frame_count = 0;
+        int width = 0;
+        int height = 0;
+        double fps = 30.0;
+        uint64_t size_bytes = 0;
+        std::vector<int> stream_indices;
+    };
+
     struct CaptureOdometryData {
         std::vector<double> times_s;
         std::vector<std::array<double, 3>> positions_world;
@@ -133,6 +147,8 @@ namespace lfs::slam {
     public:
         static std::shared_ptr<CaptureSource> open(const std::filesystem::path& path,
                                                    CameraVendor vendor = CameraVendor::Auto);
+        static std::shared_ptr<CaptureSource> open(const std::vector<std::filesystem::path>& paths,
+                                                   CameraVendor vendor = CameraVendor::Auto);
         ~CaptureSource();
         CaptureSource(const CaptureSource&) = delete;
         CaptureSource& operator=(const CaptureSource&) = delete;
@@ -143,6 +159,11 @@ namespace lfs::slam {
         [[nodiscard]] double duration() const noexcept;
         [[nodiscard]] size_t lensCount() const noexcept;
         [[nodiscard]] const std::vector<CaptureLensInfo>& lenses() const noexcept;
+        [[nodiscard]] size_t clipCount() const noexcept;
+        [[nodiscard]] const std::vector<CaptureClipInfo>& clips() const noexcept;
+        [[nodiscard]] std::vector<std::filesystem::path> videoPaths() const;
+        [[nodiscard]] size_t clipIndexForFrame(size_t frame_index) const noexcept;
+        [[nodiscard]] size_t clipIndexForTime(double time_s) const noexcept;
 
         [[nodiscard]] size_t frameCount(size_t lens = 0) const noexcept;
         [[nodiscard]] double frameTime(size_t lens, size_t frame_index) const noexcept;

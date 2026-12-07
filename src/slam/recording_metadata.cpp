@@ -80,6 +80,15 @@ namespace lfs::slam {
         if (lfs::core::native_fs::is_directory(video, dir_ec)) {
             if (stop.stop_requested())
                 throw std::runtime_error("Camera metadata inspection cancelled");
+            const auto multi_videos = lfs::core::discover_slam_video_files(video);
+            if (multi_videos.size() == 1)
+                return readRecordingMetadata(multi_videos.front(), vendor, stop);
+            if (multi_videos.size() >= 2) {
+                auto result = readMultiVideoMetadata(multi_videos, vendor, stop);
+                result.source = video;
+                result.report["source_directory"] = core::path_to_utf8(video);
+                return result;
+            }
             const auto seq = discoverImageSequence(video);
             RecordingMetadata result;
             result.source = video;
@@ -377,7 +386,111 @@ namespace lfs::slam {
         return result;
     }
 
+    RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
+                                             const CameraVendor vendor, const std::stop_token stop) {
+        using nlohmann::json;
+        cameraVendorName(vendor);
+        if (videos.empty())
+            throw std::invalid_argument("Choose at least one video file");
+        if (videos.size() == 1)
+            return readRecordingMetadata(videos.front(), vendor, stop);
+
+        std::vector<RecordingMetadata> per_clip;
+        per_clip.reserve(videos.size());
+        size_t expected_tracks = 0;
+        double total_duration = 0.0;
+        bool all_ready = true;
+        json clips_json = json::array();
+        json video_paths_json = json::array();
+
+        for (size_t i = 0; i < videos.size(); ++i) {
+            if (stop.stop_requested())
+                throw std::runtime_error("Camera metadata inspection cancelled");
+            auto clip = readRecordingMetadata(videos[i], vendor, stop);
+            const auto& tracks = clip.report.contains("video_tracks") && clip.report["video_tracks"].is_array()
+                                     ? clip.report["video_tracks"]
+                                     : json::array();
+            const size_t track_count = tracks.size();
+            if (track_count != 1 && track_count != 2) {
+                throw std::runtime_error(
+                    "Multi-video SLAM requires 1-track or 2-track camera videos (unsupported track count in '" +
+                    core::path_to_utf8(videos[i].filename()) + "')");
+            }
+            if (i == 0) {
+                expected_tracks = track_count;
+            } else if (track_count != expected_tracks) {
+                throw std::runtime_error(
+                    "Cannot mix single-camera videos and dual-fisheye rig recordings in one SLAM session");
+            }
+
+            const auto& t0 = tracks[0];
+            const int width = t0.value("width", 0);
+            const int height = t0.value("height", 0);
+            double fps = 0.0;
+            if (t0.contains("average_frame_rate") && t0["average_frame_rate"].is_array() &&
+                t0["average_frame_rate"].size() == 2) {
+                const double num = t0["average_frame_rate"][0].get<double>();
+                const double den = t0["average_frame_rate"][1].get<double>();
+                if (den > 0.0 && num > 0.0)
+                    fps = num / den;
+            }
+            const double clip_duration = std::max(
+                0.0, t0.value("duration_seconds", 0.0) > 0.0
+                         ? t0.value("duration_seconds", 0.0)
+                         : clip.report.value("duration_seconds", 0.0));
+            const size_t clip_frame_count = t0.value("frame_count", size_t(0));
+            json clip_streams = json::array();
+            for (const auto& tr : tracks)
+                clip_streams.push_back(tr.value("stream_index", -1));
+            total_duration += clip_duration;
+            all_ready = all_ready && clip.report.value("tracking_calibration_ready", false);
+
+            const std::string utf8_path = core::path_to_utf8(videos[i]);
+            video_paths_json.push_back(utf8_path);
+            clips_json.push_back({{"index", i},
+                                  {"path", utf8_path},
+                                  {"filename", core::path_to_utf8(videos[i].filename())},
+                                  {"width", width},
+                                  {"height", height},
+                                  {"fps", fps},
+                                  {"duration_seconds", clip_duration},
+                                  {"frame_count", clip_frame_count},
+                                  {"stream_indices", std::move(clip_streams)},
+                                  {"track_count", track_count},
+                                  {"vendor", clip.report.value("vendor", std::string("unknown"))},
+                                  {"product", clip.report.value("product", std::string())}});
+            per_clip.push_back(std::move(clip));
+        }
+
+        RecordingMetadata result = std::move(per_clip.front());
+        result.source = videos.front();
+        auto& report = result.report;
+        report["input_kind"] = expected_tracks == 2 ? "multi_video_rig" : "multi_video";
+        report["video_count"] = videos.size();
+        report["video_paths"] = std::move(video_paths_json);
+        report["clips"] = std::move(clips_json);
+        report["duration_seconds"] = total_duration;
+        if (report.contains("video_tracks") && report["video_tracks"].is_array()) {
+            for (auto& track : report["video_tracks"]) {
+                if (track.is_object())
+                    track["duration_seconds"] = total_duration;
+            }
+        }
+        report["tracking_calibration_ready"] = all_ready;
+        const std::string base_status = report.value("status", std::string());
+        report["status"] = std::to_string(videos.size()) + " videos (" +
+                           (expected_tracks == 2 ? "dual-fisheye rig" : "camera") +
+                           ") ready for unified SLAM" +
+                           (base_status.empty() ? "" : ": " + base_status);
+        return result;
+    }
+
     std::string inspectRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor, const std::stop_token stop) {
         return readRecordingMetadata(video, vendor, stop).report.dump();
+    }
+
+    std::string inspectMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
+                                          const CameraVendor vendor, const std::stop_token stop) {
+        return readMultiVideoMetadata(videos, vendor, stop).report.dump();
     }
 } // namespace lfs::slam
