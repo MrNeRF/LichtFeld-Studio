@@ -141,8 +141,19 @@ namespace fast_lfs::rasterization {
         float erank_reg_weight = 0.0f;
         float dc_reg_weight = 0.0f;
         float sh_rest_reg_weight = 0.0f;
+        bool sh_rest_band_weighted = false;
         float vis_opacity_entropy_reg_weight = 0.0f;
         float sky_nullspace_reg_weight = 0.0f;
+        const bool* sky_nullspace_exclude_mask = nullptr;
+        int sky_nullspace_exclude_mask_n = 0;
+        const uint8_t* sky_fg_render_mask = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr;
+        int sky_mask_w = 0;
+        int sky_mask_h = 0;
+        int sky_mask_x_offset = 0;
+        int sky_mask_y_offset = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
         const float* sky_sh_coeffs = nullptr;
         int sky_sh_degree = 3;
         float sky_up_x = 0.0f;
@@ -158,6 +169,10 @@ namespace fast_lfs::rasterization {
         float* blend_peak = nullptr;
         // The scale, rank and flatten regularizers skip splats that did not contribute to the view.
         bool reg_rendered_only = false;
+        // When true, depth and normal loss gradients flow strictly through primitive values
+        // (depth -> 3D mean z, normal -> rotation) without touching alpha, transmittance,
+        // opacity, conic, 2D mean, or camera pose gradients (fog-safe geometry supervision).
+        bool value_only_geometry_grad = false;
         // Optional persistent device scalars (caller zeros). Filled by preprocess_backward
         // via block-reduce + atomicAdd so the trainer can skip loss-only reg kernels.
         float* scale_reg_loss_out = nullptr;

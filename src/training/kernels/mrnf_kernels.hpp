@@ -117,7 +117,9 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr,
         const float* rendered_count = nullptr,
-        const float* reach = nullptr);
+        const float* reach = nullptr,
+        bool opaque_preserving = false,
+        bool scale_decay_rendered_only = false);
 
     /**
      * Compute percentile-based bounding box on GPU.

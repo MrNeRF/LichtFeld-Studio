@@ -150,7 +150,8 @@ bool fast_lfs::rasterization::backward(
                         width,
                         height,
                         grid.x,
-                        color_variance);
+                        color_variance,
+                        fused_adam.value_only_geometry_grad);
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.blend_backward");
             };
         auto launch_blend_backward_subtile =
@@ -290,7 +291,9 @@ bool fast_lfs::rasterization::backward(
         check_cuda_with_fastgs_status(cudaGetLastError(), "blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
         sync_fastgs_phase_if_requested("blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
-        if (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr &&
+        if (((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+             (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
+             (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr)) &&
             grad_depth_helper != nullptr && alpha != nullptr) {
             kernels::backward::zconc_backward_cu<<<static_cast<uint>(n_tiles) * 4u, 64u, 0, stream>>>(
                 per_tile_buffers.instance_ranges,
@@ -302,9 +305,21 @@ bool fast_lfs::rasterization::backward(
                 per_primitive_buffers.depths,
                 depth_coherence.depth_map,
                 alpha,
+                depth_coherence.lidar_depth_map,
+                depth_coherence.lidar_solid_depth_map,
+                depth_coherence.lidar_solid_band_mask,
+                depth_coherence.lidar_solid_band_mask_n,
                 grad_depth_helper,
+                grad_opacity_helper,
                 primitive_touched,
                 depth_coherence.weight,
+                depth_coherence.lidar_los_weight,
+                depth_coherence.lidar_solid_weight,
+                depth_coherence.lidar_depth_is_radial,
+                depth_coherence.lidar_ray_fx,
+                depth_coherence.lidar_ray_fy,
+                depth_coherence.lidar_ray_cx,
+                depth_coherence.lidar_ray_cy,
                 static_cast<uint>(width),
                 static_cast<uint>(height),
                 grid.x);
@@ -392,6 +407,7 @@ bool fast_lfs::rasterization::backward(
                 sh_adam.beta2 = fused_adam.beta2;
                 sh_adam.eps = fused_adam.eps;
                 sh_adam.sh_rest_reg_weight = fused_adam.sh_rest_reg_weight;
+                sh_adam.sh_rest_band_weighted = fused_adam.sh_rest_band_weighted;
                 sh_adam.sh_rest_reg_loss_out = fused_adam.sh_rest_reg_loss_out;
                 sh_adam.has_sh0 = fused_adam.sh0.param != nullptr;
 
@@ -468,6 +484,16 @@ bool fast_lfs::rasterization::backward(
                 geom_adam.inv_hw = inv_hw;
                 geom_adam.vis_opacity_entropy_reg_weight = fused_adam.vis_opacity_entropy_reg_weight;
                 geom_adam.sky_nullspace_reg_weight = fused_adam.sky_nullspace_reg_weight;
+                geom_adam.sky_nullspace_exclude_mask = fused_adam.sky_nullspace_exclude_mask;
+                geom_adam.sky_nullspace_exclude_mask_n = fused_adam.sky_nullspace_exclude_mask_n;
+                geom_adam.sky_fg_render_mask = fused_adam.sky_fg_render_mask;
+                geom_adam.sky_fg_bwd_mask = fused_adam.sky_fg_bwd_mask;
+                geom_adam.sky_mask_w = fused_adam.sky_mask_w;
+                geom_adam.sky_mask_h = fused_adam.sky_mask_h;
+                geom_adam.sky_mask_x_offset = fused_adam.sky_mask_x_offset;
+                geom_adam.sky_mask_y_offset = fused_adam.sky_mask_y_offset;
+                geom_adam.splat_zone_flags = fused_adam.splat_zone_flags;
+                geom_adam.splat_zone_flags_n = fused_adam.splat_zone_flags_n;
                 geom_adam.sky_sh_coeffs = fused_adam.sky_sh_coeffs;
                 geom_adam.sky_sh_degree = fused_adam.sky_sh_degree;
                 geom_adam.sky_up_x = fused_adam.sky_up_x;
@@ -561,6 +587,8 @@ bool fast_lfs::rasterization::backward(
                 invis_adam.mean_step_median_extent = fused_adam.mean_step_median_extent;
                 invis_adam.mean_step_far_mask = fused_adam.mean_step_far_mask;
                 invis_adam.mean_step_far_mask_n = fused_adam.mean_step_far_mask_n;
+                invis_adam.splat_zone_flags = fused_adam.splat_zone_flags;
+                invis_adam.splat_zone_flags_n = fused_adam.splat_zone_flags_n;
                 invis_adam.mrnf_noise = fused_adam.mrnf_noise;
 
                 auto launch_invis = [&]<int ACTIVE_SH_BASES>() {
@@ -650,6 +678,8 @@ bool fast_lfs::rasterization::backward(
                                        fused_adam.sh_rest_reg_weight <= 0.0f &&
                                        fused_adam.vis_opacity_entropy_reg_weight <= 0.0f &&
                                        fused_adam.sky_nullspace_reg_weight <= 0.0f &&
+                                       fused_adam.splat_zone_flags == nullptr &&
+                                       fused_adam.sky_fg_render_mask == nullptr &&
                                        fused_adam.flatten_reg_weight <= 0.0f &&
                                        !fused_adam.scale_reg_log &&
                                        !fused_adam.per_splat_mean_step &&
@@ -735,6 +765,7 @@ void fast_lfs::rasterization::flush_lazy_adam(
         sh_adam.beta2 = fused_adam.beta2;
         sh_adam.eps = fused_adam.eps;
         sh_adam.sh_rest_reg_weight = fused_adam.sh_rest_reg_weight;
+        sh_adam.sh_rest_band_weighted = fused_adam.sh_rest_band_weighted;
 
         const bool shN_is_q16 =
             sh_adam.shN.sh_value_bits == 16 &&

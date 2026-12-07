@@ -45,6 +45,23 @@ namespace fast_lfs::rasterization {
     struct DepthCoherenceLoss {
         const float* depth_map = nullptr;
         float weight = 0.0f;
+        // Optional LiDAR depth map [H, W] (0 where invalid): when valid at a pixel,
+        // replaces the 4-neighbor jump-gated rendered depth target with the 5-tap min LiDAR
+        // camera-z depth and adds a direct line-of-sight opacity penalty for splats in front of LiDAR.
+        // When `lidar_depth_is_radial` is true (e.g. undistorted fisheye cube-face subviews where
+        // the LiDAR projector writes radial Euclidean distance), each sampled depth is converted
+        // back to camera z-depth via `z = r / sqrt(1 + ((x+0.5-cx)/fx)^2 + ((y+0.5-cy)/fy)^2)`.
+        const float* lidar_depth_map = nullptr;
+        float lidar_los_weight = 0.0f;
+        const float* lidar_solid_depth_map = nullptr;
+        float lidar_solid_weight = 0.0f;
+        const bool* lidar_solid_band_mask = nullptr;
+        int lidar_solid_band_mask_n = 0;
+        bool lidar_depth_is_radial = false;
+        float lidar_ray_fx = 0.0f;
+        float lidar_ray_fy = 0.0f;
+        float lidar_ray_cx = 0.0f;
+        float lidar_ray_cy = 0.0f;
     };
 } // namespace fast_lfs::rasterization
 
