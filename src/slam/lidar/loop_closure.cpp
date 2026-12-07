@@ -324,4 +324,182 @@ namespace lfs::slam::lidar {
         p_io = dR * p_io + dt;
     }
 
+    KeyframeDenseAccumulator::KeyframeDenseAccumulator(
+        const double near_voxel_m,
+        const double far_voxel_m,
+        const size_t max_active_voxels,
+        const size_t max_flushed_pts,
+        const double far_preserve_range_m)
+        : inv_near_voxel_(near_voxel_m > 1e-4 ? (1.0 / near_voxel_m) : 25.0),
+          inv_far_voxel_(far_voxel_m > 1e-4 ? (1.0 / far_voxel_m) : 12.5),
+          max_near_active_(std::max<size_t>(1, (max_active_voxels * 7) / 10)),
+          max_far_active_(std::max<size_t>(1, max_active_voxels - max_near_active_)),
+          max_flushed_pts_(std::max<size_t>(1, max_flushed_pts)),
+          far_preserve_range_m_(std::max(0.0, far_preserve_range_m)) {
+        near_voxels_.reserve(std::min<size_t>(max_near_active_, 49152));
+        far_voxels_.reserve(std::min<size_t>(max_far_active_, 16384));
+    }
+
+    void KeyframeDenseAccumulator::reset(const Eigen::Matrix3d& kf_R_WI, const Eigen::Vector3d& kf_p_WI) {
+        near_voxels_.clear();
+        far_voxels_.clear();
+        kf_R_WI_ = kf_R_WI;
+        kf_p_WI_ = kf_p_WI;
+        last_scan_t_ns_ = 0;
+        active_ = true;
+    }
+
+    void KeyframeDenseAccumulator::accumulate(
+        const std::vector<Eigen::Vector3d>& scan_imu,
+        const Eigen::Matrix3d& scan_R_WI,
+        const Eigen::Vector3d& scan_p_WI,
+        const uint64_t scan_t_ns) {
+        if (!active_ || scan_imu.empty())
+            return;
+        if (scan_t_ns > last_scan_t_ns_)
+            last_scan_t_ns_ = scan_t_ns;
+
+        const Eigen::Matrix3d R_kf_scan = kf_R_WI_.transpose() * scan_R_WI;
+        const Eigen::Vector3d t_kf_scan = kf_R_WI_.transpose() * (scan_p_WI - kf_p_WI_);
+
+        for (const auto& pb : scan_imu) {
+            if (!pb.allFinite())
+                continue;
+            const double r2 = pb.squaredNorm();
+            if (!(r2 > 1e-8))
+                continue;
+            const double range = std::sqrt(r2);
+            const Eigen::Vector3d p_kf = R_kf_scan * pb + t_kf_scan;
+            const bool is_far = (range >= far_preserve_range_m_);
+            auto& target_map = is_far ? far_voxels_ : near_voxels_;
+            const double inv_v = is_far ? inv_far_voxel_ : inv_near_voxel_;
+            const size_t cap = is_far ? max_far_active_ : max_near_active_;
+
+            const uint64_t key = voxelKeyFor(p_kf, inv_v);
+            auto it = target_map.find(key);
+            if (it == target_map.end()) {
+                if (target_map.size() >= cap)
+                    continue;
+                it = target_map.emplace(key, LocalVoxel{}).first;
+            }
+            auto& v = it->second;
+            v.pos_sum += p_kf.cast<float>();
+            v.view_sum += (R_kf_scan * (-pb / range)).cast<float>();
+            const float range_f = static_cast<float>(range);
+            if (range_f < v.min_range)
+                v.min_range = range_f;
+            ++v.count;
+        }
+    }
+
+    void KeyframeDenseAccumulator::flushTo(LidarKeyframe& kf, const VoxelSurfelMap* surfel_map) {
+        if (!active_)
+            return;
+        if (last_scan_t_ns_ > kf.end_t_ns)
+            kf.end_t_ns = last_scan_t_ns_;
+        if (kf.end_t_ns < kf.t_ns)
+            kf.end_t_ns = kf.t_ns;
+
+        if (near_voxels_.empty() && far_voxels_.empty()) {
+            active_ = false;
+            return;
+        }
+
+        std::vector<const LocalVoxel*> near_list;
+        std::vector<const LocalVoxel*> far_list;
+        near_list.reserve(near_voxels_.size());
+        far_list.reserve(far_voxels_.size());
+        for (const auto& [key, v] : near_voxels_) {
+            (void)key;
+            if (v.count > 0)
+                near_list.push_back(&v);
+        }
+        for (const auto& [key, v] : far_voxels_) {
+            (void)key;
+            if (v.count > 0)
+                far_list.push_back(&v);
+        }
+
+        // Guarantee neither tier starves the other when capped: if total exceeds max_flushed_pts_,
+        // far keeps up to 45% (all of far if smaller) and near gets the remaining >= 55%.
+        size_t keep_far = far_list.size();
+        size_t keep_near = near_list.size();
+        if (keep_far + keep_near > max_flushed_pts_) {
+            const size_t max_far = std::max<size_t>(1, (max_flushed_pts_ * 45) / 100);
+            keep_far = std::min(far_list.size(), max_far);
+            keep_near = std::min(near_list.size(), max_flushed_pts_ - keep_far);
+            if (keep_far + keep_near < max_flushed_pts_) {
+                keep_far = std::min(far_list.size(), max_flushed_pts_ - keep_near);
+            }
+        }
+
+        const size_t total_keep = keep_far + keep_near;
+        kf.scan_imu_dense.clear();
+        kf.scan_imu_nrm.clear();
+        kf.scan_imu_is_far.clear();
+        kf.scan_imu_dense.reserve(total_keep);
+        kf.scan_imu_nrm.reserve(total_keep);
+        kf.scan_imu_is_far.reserve(total_keep);
+
+        const Eigen::Matrix3d R_IW = kf.R_WI.transpose();
+        auto emitVoxel = [&](const LocalVoxel& v, const uint8_t is_far_flag) {
+            const float inv_c = 1.0f / static_cast<float>(std::max<uint32_t>(1, v.count));
+            const Eigen::Vector3f p_kf = v.pos_sum * inv_c;
+            kf.scan_imu_dense.push_back(p_kf);
+            kf.scan_imu_is_far.push_back(is_far_flag);
+
+            const Eigen::Vector3f view_dir =
+                v.view_sum.squaredNorm() > 1e-8f
+                    ? Eigen::Vector3f(v.view_sum.normalized())
+                    : (p_kf.squaredNorm() > 1e-8f ? Eigen::Vector3f(-p_kf.normalized())
+                                                  : Eigen::Vector3f::UnitZ());
+            if (surfel_map != nullptr) {
+                const Eigen::Vector3d pw = kf.R_WI * p_kf.cast<double>() + kf.p_WI;
+                Eigen::Vector3d c_pln, n_pln;
+                if (surfel_map->findNearestPlane(pw, 0.45 * 0.45, c_pln, n_pln)) {
+                    Eigen::Vector3f n_kf = (R_IW * n_pln).cast<float>();
+                    if (n_kf.dot(view_dir) < 0.0f)
+                        n_kf = -n_kf;
+                    const float nn = n_kf.norm();
+                    if (nn > 1e-6f) {
+                        kf.scan_imu_nrm.push_back(n_kf / nn);
+                        return;
+                    }
+                }
+            }
+            kf.scan_imu_nrm.push_back(view_dir);
+        };
+
+        auto emitList = [&](const std::vector<const LocalVoxel*>& list, const size_t keep, const uint8_t is_far_flag) {
+            if (keep == 0 || list.empty())
+                return;
+            if (list.size() <= keep) {
+                for (const LocalVoxel* vp : list)
+                    emitVoxel(*vp, is_far_flag);
+            } else {
+                for (size_t k = 0; k < keep; ++k) {
+                    const size_t idx = std::min(
+                        list.size() - 1,
+                        static_cast<size_t>((static_cast<double>(k) * static_cast<double>(list.size())) /
+                                            static_cast<double>(keep)));
+                    emitVoxel(*list[idx], is_far_flag);
+                }
+            }
+        };
+
+        emitList(near_list, keep_near, 0);
+        emitList(far_list, keep_far, 1);
+
+        near_voxels_.clear();
+        far_voxels_.clear();
+        active_ = false;
+    }
+
+    void KeyframeDenseAccumulator::release() {
+        std::unordered_map<uint64_t, LocalVoxel, VoxelKeyHash>().swap(near_voxels_);
+        std::unordered_map<uint64_t, LocalVoxel, VoxelKeyHash>().swap(far_voxels_);
+        active_ = false;
+        last_scan_t_ns_ = 0;
+    }
+
 } // namespace lfs::slam::lidar

@@ -11,12 +11,14 @@
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <core/point_cloud.hpp>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <glm/gtc/quaternion.hpp>
+#include <io/colmap_writer.hpp>
+#include <io/exporter.hpp>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -29,11 +31,6 @@
 
 namespace lfs::slam {
     namespace {
-        template <typename T>
-        void writePod(std::ofstream& stream, const T& value) {
-            stream.write(reinterpret_cast<const char*>(&value), sizeof(T));
-        }
-
         struct ColmapCameraKey {
             int32_t model_id = 1;
             uint64_t width = 0;
@@ -49,14 +46,6 @@ namespace lfs::slam {
                     return height < other.height;
                 return params < other.params;
             }
-        };
-
-        struct ColmapCamera {
-            uint32_t id = 0;
-            int32_t model_id = 1;
-            uint64_t width = 0;
-            uint64_t height = 0;
-            std::vector<double> params;
         };
 
         struct ColmapImage {
@@ -93,39 +82,40 @@ namespace lfs::slam {
             }
         }
 
-        void writePoints3DPly(const std::filesystem::path& path,
-                              const std::vector<ColmapPoint3D>& points,
-                              const bool include_normals) {
-            std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
-            if (!out)
-                throw std::runtime_error("Cannot open " + core::path_to_utf8(path));
-            std::string header = "ply\nformat binary_little_endian 1.0\n";
-            header += std::format("element vertex {}\n", points.size());
-            header += "property float x\nproperty float y\nproperty float z\n";
+        void savePointCloudPly(const std::filesystem::path& path,
+                               const std::vector<ColmapPoint3D>& points,
+                               const bool include_normals) {
+            const size_t n = points.size();
+            auto means = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+            auto colors = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::UInt8);
+            core::Tensor normals;
             if (include_normals)
-                header += "property float nx\nproperty float ny\nproperty float nz\n";
-            header += "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
-            out.write(header.data(), static_cast<std::streamsize>(header.size()));
-            for (const auto& pt : points) {
-                const float xyz[3] = {
-                    static_cast<float>(pt.xyz[0]),
-                    static_cast<float>(pt.xyz[1]),
-                    static_cast<float>(pt.xyz[2]),
-                };
-                out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
-                if (include_normals) {
-                    const float nrm[3] = {
-                        pt.has_normal ? pt.normal[0] : 0.0f,
-                        pt.has_normal ? pt.normal[1] : 0.0f,
-                        pt.has_normal ? pt.normal[2] : 0.0f,
-                    };
-                    out.write(reinterpret_cast<const char*>(nrm), sizeof(nrm));
+                normals = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+
+            float* m_ptr = means.ptr<float>();
+            uint8_t* c_ptr = colors.ptr<uint8_t>();
+            float* n_ptr = include_normals ? normals.ptr<float>() : nullptr;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& pt = points[i];
+                m_ptr[3 * i + 0] = static_cast<float>(pt.xyz[0]);
+                m_ptr[3 * i + 1] = static_cast<float>(pt.xyz[1]);
+                m_ptr[3 * i + 2] = static_cast<float>(pt.xyz[2]);
+                c_ptr[3 * i + 0] = pt.rgb[0];
+                c_ptr[3 * i + 1] = pt.rgb[1];
+                c_ptr[3 * i + 2] = pt.rgb[2];
+                if (n_ptr) {
+                    n_ptr[3 * i + 0] = pt.has_normal ? pt.normal[0] : 0.0f;
+                    n_ptr[3 * i + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
+                    n_ptr[3 * i + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
                 }
-                out.write(reinterpret_cast<const char*>(pt.rgb.data()), 3);
             }
-            out.close();
-            if (!out)
-                throw std::runtime_error("Cannot write " + core::path_to_utf8(path));
+
+            core::PointCloud pc(std::move(means), std::move(colors));
+            if (include_normals)
+                pc.normals = std::move(normals);
+            const auto res = io::save_ply(pc, io::PlySaveOptions{.output_path = path, .binary = true});
+            if (!res)
+                throw std::runtime_error(res.error().format());
         }
 
         bool matrixFinite(const glm::dmat3& m) {
@@ -159,65 +149,6 @@ namespace lfs::slam {
                                                      core::path_to_utf8(source),
                                                      core::path_to_utf8(destination),
                                                      ec.message()));
-        }
-
-        void writeCamerasBinary(const std::filesystem::path& path, const std::vector<ColmapCamera>& cameras) {
-            std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
-            if (!out)
-                throw std::runtime_error("Cannot open " + core::path_to_utf8(path));
-            writePod<uint64_t>(out, static_cast<uint64_t>(cameras.size()));
-            for (const auto& cam : cameras) {
-                writePod<uint32_t>(out, cam.id);
-                writePod<int32_t>(out, cam.model_id);
-                writePod<uint64_t>(out, cam.width);
-                writePod<uint64_t>(out, cam.height);
-                for (const double p : cam.params)
-                    writePod<double>(out, p);
-            }
-            out.close();
-            if (!out)
-                throw std::runtime_error("Cannot write " + core::path_to_utf8(path));
-        }
-
-        void writeImagesBinary(const std::filesystem::path& path, const std::vector<ColmapImage>& images) {
-            std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
-            if (!out)
-                throw std::runtime_error("Cannot open " + core::path_to_utf8(path));
-            writePod<uint64_t>(out, static_cast<uint64_t>(images.size()));
-            for (const auto& img : images) {
-                writePod<uint32_t>(out, img.id);
-                for (const double q : img.qvec)
-                    writePod<double>(out, q);
-                for (const double t : img.tvec)
-                    writePod<double>(out, t);
-                writePod<uint32_t>(out, img.camera_id);
-                out.write(img.name.c_str(), static_cast<std::streamsize>(img.name.size() + 1));
-                writePod<uint64_t>(out, 0);
-            }
-            out.close();
-            if (!out)
-                throw std::runtime_error("Cannot write " + core::path_to_utf8(path));
-        }
-
-        void writePoints3DBinary(const std::filesystem::path& path, const std::vector<ColmapPoint3D>& points) {
-            std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
-            if (!out)
-                throw std::runtime_error("Cannot open " + core::path_to_utf8(path));
-            writePod<uint64_t>(out, static_cast<uint64_t>(points.size()));
-            for (const auto& pt : points) {
-                writePod<uint64_t>(out, pt.id);
-                writePod<double>(out, pt.xyz[0]);
-                writePod<double>(out, pt.xyz[1]);
-                writePod<double>(out, pt.xyz[2]);
-                writePod<uint8_t>(out, pt.rgb[0]);
-                writePod<uint8_t>(out, pt.rgb[1]);
-                writePod<uint8_t>(out, pt.rgb[2]);
-                writePod<double>(out, 0.0);
-                writePod<uint64_t>(out, 0);
-            }
-            out.close();
-            if (!out)
-                throw std::runtime_error("Cannot write " + core::path_to_utf8(path));
         }
         struct BoundedJpegWriter {
             struct Job {
@@ -431,7 +362,7 @@ namespace lfs::slam {
         const glm::dmat3 R_align = state.outputAlignment();
         const int mono_cw_turns = state.lens_count != 2 ? normalizedClockwiseTurns(state.display_rotation) : 0;
         std::map<ColmapCameraKey, uint32_t> camera_ids;
-        std::vector<ColmapCamera> cameras;
+        std::vector<io::ColmapBinaryCameraRecord> cameras;
         std::vector<ColmapImage> images;
         std::unordered_set<std::string> seen_names;
         images.reserve(candidates.size());
@@ -572,7 +503,7 @@ namespace lfs::slam {
 
             auto [it, inserted] = camera_ids.emplace(key, static_cast<uint32_t>(cameras.size() + 1));
             if (inserted) {
-                cameras.push_back(ColmapCamera{it->second, key.model_id, key.width, key.height, key.params});
+                cameras.push_back(io::ColmapBinaryCameraRecord{it->second, key.model_id, key.width, key.height, key.params});
             }
 
             ColmapImage img;
@@ -974,11 +905,92 @@ namespace lfs::slam {
             }
         }
 
-        writeCamerasBinary(sparse_dir / "cameras.bin", cameras);
-        writeImagesBinary(sparse_dir / "images.bin", images);
-        writePoints3DBinary(sparse_dir / "points3D.bin", exported_points);
+        if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
+            throw std::runtime_error(res.error().format());
+
+        std::vector<io::ColmapBinaryImageRecord> image_records;
+        image_records.reserve(images.size());
+        for (const auto& img : images) {
+            image_records.push_back(io::ColmapBinaryImageRecord{
+                .image_id = img.id,
+                .camera_id = img.camera_id,
+                .qvec = img.qvec,
+                .tvec = img.tvec,
+                .name = img.name,
+            });
+        }
+        if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
+            throw std::runtime_error(res.error().format());
+
+        std::vector<io::ColmapBinaryPoint3DRecord> point_records;
+        point_records.reserve(exported_points.size());
+        for (const auto& pt : exported_points) {
+            point_records.push_back(io::ColmapBinaryPoint3DRecord{
+                .point3D_id = pt.id,
+                .xyz = pt.xyz,
+                .rgb = pt.rgb,
+                .error = 0.0,
+            });
+        }
+        if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
+            throw std::runtime_error(res.error().format());
+
         if (!exported_points.empty() && exported_any_normals) {
-            writePoints3DPly(sparse_dir / "points3D.ply", exported_points, true);
+            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, true);
+        }
+
+        // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
+        // keeps points3D.bin/ply 100% LiDAR-only while giving --profile lidar 6..120m visual anchors.
+        if (use_depth && state.visual_points.is_valid() && state.visual_points.ndim() == 2 &&
+            state.visual_points.shape()[1] == 3 && state.visual_points.shape()[0] > 0 &&
+            state.visual_points.dtype() == core::DataType::Float32) {
+            // Build 0.25m spatial set of exported LiDAR points so sidecar only holds non-LiDAR landmarks.
+            auto pack_key = [](const double x, const double y, const double z) -> uint64_t {
+                const int64_t ix = static_cast<int64_t>(std::floor(x * 4.0));
+                const int64_t iy = static_cast<int64_t>(std::floor(y * 4.0));
+                const int64_t iz = static_cast<int64_t>(std::floor(z * 4.0));
+                const uint64_t ux = static_cast<uint64_t>(ix + (1LL << 20)) & 0x1FFFFFULL;
+                const uint64_t uy = static_cast<uint64_t>(iy + (1LL << 20)) & 0x1FFFFFULL;
+                const uint64_t uz = static_cast<uint64_t>(iz + (1LL << 20)) & 0x1FFFFFULL;
+                return (ux << 42) | (uy << 21) | uz;
+            };
+            std::unordered_set<uint64_t> lidar_voxels;
+            lidar_voxels.reserve(exported_points.size() / 2);
+            for (const auto& pt : exported_points) {
+                lidar_voxels.insert(pack_key(pt.xyz[0], pt.xyz[1], pt.xyz[2]));
+            }
+            const auto vpts_cpu = state.visual_points.cpu().contiguous();
+            const size_t vn = vpts_cpu.shape()[0];
+            const float* vp = vpts_cpu.ptr<float>();
+            const bool have_vc = state.visual_colors.is_valid() && state.visual_colors.ndim() == 2 &&
+                                 state.visual_colors.shape()[0] == vn && state.visual_colors.shape()[1] == 3;
+            const auto vcols_cpu = have_vc ? state.visual_colors.cpu().contiguous() : core::Tensor{};
+            const uint8_t* vc_u8 = (have_vc && vcols_cpu.dtype() == core::DataType::UInt8) ? vcols_cpu.ptr<uint8_t>() : nullptr;
+            std::vector<ColmapPoint3D> visual_exported;
+            visual_exported.reserve(vn);
+            for (size_t k = 0; k < vn; ++k) {
+                const float rx = vp[3 * k + 0];
+                const float ry = vp[3 * k + 1];
+                const float rz = vp[3 * k + 2];
+                if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                    continue;
+                const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                if (!vectorFinite(p_out))
+                    continue;
+                if (lidar_voxels.contains(pack_key(p_out.x, p_out.y, p_out.z)))
+                    continue;
+                ColmapPoint3D pt;
+                pt.id = static_cast<uint64_t>(visual_exported.size() + 1);
+                pt.xyz = {p_out.x, p_out.y, p_out.z};
+                if (vc_u8) {
+                    pt.rgb = {vc_u8[3 * k + 0], vc_u8[3 * k + 1], vc_u8[3 * k + 2]};
+                }
+                visual_exported.push_back(pt);
+            }
+            if (!visual_exported.empty()) {
+                savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false);
+                LOG_INFO("COLMAP export: wrote {} Zone-B visual landmarks to points3D_visual.ply", visual_exported.size());
+            }
         }
     }
 } // namespace lfs::slam

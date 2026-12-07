@@ -42,6 +42,7 @@ namespace lfs::slam::lidar {
         double keyframe_dense_voxel_m = 0.04;
         double keyframe_icp_voxel_m = 0.20;
         double final_cloud_voxel_m = 0.035;
+        double far_cloud_voxel_m = 0.08;
         double keyframe_dist_m = 1.5;
         double keyframe_rot_rad = 0.35;
         double imu_init_max_gyro_std_rad_s = 0.12;
@@ -55,10 +56,12 @@ namespace lfs::slam::lidar {
         int preview_max_dim = 364;
         size_t max_surfel_voxels = 400'000;
         size_t max_live_dense_voxels = 1'500'000;
-        size_t max_final_dense_voxels = 2'000'000;
+        size_t max_final_dense_voxels = 3'500'000;
         size_t max_pending_cam_frames = 128;
         size_t max_pending_cam_bytes = 128ULL * 1024ULL * 1024ULL;
-        size_t max_keyframe_dense_pts = 12'000;
+        size_t max_keyframe_dense_pts = 48'000;
+        size_t max_active_kf_voxels = 120'000;
+        double far_preserve_range_m = 8.0;
         size_t max_sync_queued_scans = 64;
     };
 
@@ -274,6 +277,7 @@ namespace lfs::slam::lidar {
 
         // Visual-LiDAR BA feature storage (cleared immediately after BA completes).
         std::vector<Eigen::Vector2d> kp_xy;
+        std::vector<std::array<uint8_t, 3>> kp_rgb;
         DescriptorMatrix descriptors;
     };
 

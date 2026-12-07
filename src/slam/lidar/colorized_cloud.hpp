@@ -3,6 +3,7 @@
 #pragma once
 
 #include "lidar/lio_types.hpp"
+#include "lidar/voxel_surfel_map.hpp"
 
 #include <core/tensor.hpp>
 #include <slam/session.hpp>
@@ -48,6 +49,13 @@ namespace lfs::slam::lidar {
     // Exports bounded voxel cloud to Snapshot depth + lightweight sparse point tensors in dataset frame.
     void exportVoxelCloudToSnapshot(
         const std::unordered_map<uint64_t, ColorVoxel>& dense_voxels,
+        const Eigen::Matrix3d& R_DW,
+        Snapshot& state);
+
+    // Exports two-tier (near fine + true-far coarse) hashed voxel clouds to Snapshot without merging copies.
+    void exportVoxelCloudsToSnapshot(
+        const std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash>& near_voxels,
+        const std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash>& far_voxels,
         const Eigen::Matrix3d& R_DW,
         Snapshot& state);
 

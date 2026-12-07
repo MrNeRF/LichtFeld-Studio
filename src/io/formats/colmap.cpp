@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "colmap.hpp"
+#include "io/colmap_writer.hpp"
 #include "core/assert.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
@@ -4386,41 +4387,59 @@ namespace lfs::io {
                        std::format("Failed to close COLMAP output '{}'", lfs::core::path_to_utf8(path)));
     }
 
-    void write_cameras_binary_file(const fs::path& path,
-                                   const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+    Result<void> write_colmap_cameras_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryCameraRecord> cameras) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(cameras.size()));
-        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
-            const auto& camera = cameras.at(camera_id);
-            write_pod<uint32_t>(stream, camera_id);
+        for (const auto& camera : cameras) {
+            write_pod<uint32_t>(stream, camera.camera_id);
             write_pod<int32_t>(stream, camera.model_id);
-            write_pod<uint64_t>(stream, static_cast<uint64_t>(camera.width));
-            write_pod<uint64_t>(stream, static_cast<uint64_t>(camera.height));
-            for (const float param : camera.params) {
-                write_pod<double>(stream, static_cast<double>(param));
+            write_pod<uint64_t>(stream, camera.width);
+            write_pod<uint64_t>(stream, camera.height);
+            for (const double param : camera.params) {
+                write_pod<double>(stream, param);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
     }
 
-    void write_images_binary_file(const fs::path& path, const std::vector<ImageData>& images) {
+    Result<void> write_colmap_images_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryImageRecord> images) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(images.size()));
         for (const auto& image : images) {
             write_pod<uint32_t>(stream, image.image_id);
-            for (const float value : image.qvec) {
-                write_pod<double>(stream, static_cast<double>(value));
+            for (const double value : image.qvec) {
+                write_pod<double>(stream, value);
             }
-            for (const float value : image.tvec) {
-                write_pod<double>(stream, static_cast<double>(value));
+            for (const double value : image.tvec) {
+                write_pod<double>(stream, value);
             }
             write_pod<uint32_t>(stream, image.camera_id);
             stream.write(image.name.c_str(), static_cast<std::streamsize>(image.name.size() + 1));
@@ -4431,13 +4450,29 @@ namespace lfs::io {
                 write_pod<uint64_t>(stream, point.point3D_id);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
     }
 
-    void write_points3D_binary_file(const fs::path& path, const std::vector<Point3DData>& points) {
+    Result<void> write_colmap_points3D_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(points.size()));
@@ -4446,9 +4481,9 @@ namespace lfs::io {
             write_pod<double>(stream, point.xyz[0]);
             write_pod<double>(stream, point.xyz[1]);
             write_pod<double>(stream, point.xyz[2]);
-            write_pod<uint8_t>(stream, point.color[0]);
-            write_pod<uint8_t>(stream, point.color[1]);
-            write_pod<uint8_t>(stream, point.color[2]);
+            write_pod<uint8_t>(stream, point.rgb[0]);
+            write_pod<uint8_t>(stream, point.rgb[1]);
+            write_pod<uint8_t>(stream, point.rgb[2]);
             write_pod<double>(stream, point.error);
             write_pod<uint64_t>(stream, static_cast<uint64_t>(point.track.size()));
             for (const auto& track : point.track) {
@@ -4456,7 +4491,84 @@ namespace lfs::io {
                 write_pod<uint32_t>(stream, track.point2D_idx);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
+    }
+
+    void write_cameras_binary_file(const fs::path& path,
+                                   const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+        std::vector<ColmapBinaryCameraRecord> records;
+        records.reserve(cameras.size());
+        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
+            const auto& camera = cameras.at(camera_id);
+            ColmapBinaryCameraRecord rec;
+            rec.camera_id = camera_id;
+            rec.model_id = camera.model_id;
+            rec.width = static_cast<uint64_t>(camera.width);
+            rec.height = static_cast<uint64_t>(camera.height);
+            rec.params.reserve(camera.params.size());
+            for (const float param : camera.params) {
+                rec.params.push_back(static_cast<double>(param));
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_cameras_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
+    }
+
+    void write_images_binary_file(const fs::path& path, const std::vector<ImageData>& images) {
+        std::vector<ColmapBinaryImageRecord> records;
+        records.reserve(images.size());
+        for (const auto& image : images) {
+            ColmapBinaryImageRecord rec;
+            rec.image_id = image.image_id;
+            rec.camera_id = image.camera_id;
+            for (size_t i = 0; i < 4 && i < image.qvec.size(); ++i)
+                rec.qvec[i] = static_cast<double>(image.qvec[i]);
+            for (size_t i = 0; i < 3 && i < image.tvec.size(); ++i)
+                rec.tvec[i] = static_cast<double>(image.tvec[i]);
+            rec.name = image.name;
+            rec.points2D.reserve(image.points2D.size());
+            for (const auto& pt : image.points2D) {
+                rec.points2D.push_back({pt.x, pt.y, pt.point3D_id});
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_images_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
+    }
+
+    void write_points3D_binary_file(const fs::path& path, const std::vector<Point3DData>& points) {
+        std::vector<ColmapBinaryPoint3DRecord> records;
+        records.reserve(points.size());
+        for (const auto& point : points) {
+            ColmapBinaryPoint3DRecord rec;
+            rec.point3D_id = point.point3D_id;
+            rec.xyz = {point.xyz[0], point.xyz[1], point.xyz[2]};
+            rec.rgb = {point.color[0], point.color[1], point.color[2]};
+            rec.error = point.error;
+            rec.track.reserve(point.track.size());
+            for (const auto& t : point.track) {
+                rec.track.push_back({t.image_id, t.point2D_idx});
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_points3D_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
     }
 
     void write_cameras_text_file(const fs::path& path,
