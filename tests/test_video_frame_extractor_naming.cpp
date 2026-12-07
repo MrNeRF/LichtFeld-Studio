@@ -498,6 +498,12 @@ namespace lfs::gui {
         }
         static int estimated(const VideoExtractorDialog& dialog) { return dialog.calculateEstimatedFrames(); }
 
+        static bool previewPending(const VideoExtractorDialog& dialog) {
+            return dialog.player_->hasPendingPreviewUpdate();
+        }
+        static bool dragging(const VideoExtractorDialog& dialog) {
+            return dialog.timeline_drag_target_ != VideoExtractorDialog::TimelineDragTarget::None;
+        }
         static void timeline(VideoExtractorDialog& dialog) { dialog.syncTimeline(); }
         static void click(VideoExtractorDialog& dialog, const std::string& id) { dialog.handleClick(id); }
         static void dragTrim(VideoExtractorDialog& dialog, bool end, float fraction) {
@@ -884,7 +890,10 @@ namespace {
         settle();
         const double pixel = timelinePixel(), end = Access::end(*dialog);
 
-        doubleClickTimeline(2.0);
+        pressTimeline(2.0);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        pressTimeline(2.0);
+        EXPECT_FALSE(Access::previewPending(*dialog));
         doubleClickTimeline(4.0);
         auto kept = Access::segments(*dialog);
         ASSERT_EQ(kept.size(), 3u);
@@ -972,6 +981,30 @@ namespace {
         Access::click(*dialog, "btn-play");
         EXPECT_TRUE(Access::playing(*dialog));
         EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog).front().start, 1.0 / 30.0);
+    }
+
+    TEST_F(VideoExtractorFpsInputTest, CancelledTimelineDragSettlesThePreview) {
+        TempDir temp("timeline_cancel");
+        const auto source = temp.path / "source.mp4";
+        ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 185, 0, 30, 1));
+        ASSERT_TRUE(dialog->openVideoPath(source));
+        settle();
+
+        moveOverTimeline(2.0);
+        context->ProcessMouseButtonDown(0, 0);
+        moveOverTimeline(3.0);
+        ASSERT_TRUE(Access::dragging(*dialog));
+        context->ProcessMouseButtonCancel(0, 0);
+        EXPECT_FALSE(Access::dragging(*dialog));
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        EXPECT_NEAR(Access::now(*dialog), 3.0, 1.0 / 15.0);
+
+        pressTimeline(4.0);
+        ASSERT_TRUE(Access::previewPending(*dialog));
+        const double requested = Access::playhead(*dialog);
+        Access::click(*dialog, "btn-play");
+        EXPECT_TRUE(Access::playing(*dialog));
+        EXPECT_DOUBLE_EQ(Access::playhead(*dialog), requested);
     }
 
     TEST_F(VideoExtractorFpsInputTest, ShortVideoTrimButtonsKeepAValidRange) {

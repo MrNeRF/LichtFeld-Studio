@@ -1683,6 +1683,7 @@ namespace lfs::gui {
         if (auto* const body = document_->GetElementById("body")) {
             body->AddEventListener(Rml::EventId::Mousemove, &listener_);
             body->AddEventListener(Rml::EventId::Mouseup, &listener_);
+            body->AddEventListener(Rml::EventId::Mouseout, &listener_);
         }
     }
 
@@ -1798,11 +1799,13 @@ namespace lfs::gui {
     void VideoExtractorDialog::syncVideoPreview() {
         bool changed = setCachedText(rotation_value_el_, std::format("{}°", rotation_deg_));
         if (player_->isOpen()) {
-            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::Playhead)
-                timeline_seek_time_.reset();
             if (player_->update(0.0))
                 texture_needs_update_ = true;
-            skipCutWhilePlaying();
+            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::Playhead &&
+                !player_->hasPendingPreviewUpdate()) {
+                timeline_seek_time_.reset();
+                skipCutWhilePlaying();
+            }
             if (texture_needs_update_)
                 changed |= updatePreviewTexture();
         }
@@ -2287,6 +2290,7 @@ namespace lfs::gui {
         if (event_id == Rml::EventId::Mousedown ||
             event_id == Rml::EventId::Mousemove ||
             event_id == Rml::EventId::Mouseup ||
+            event_id == Rml::EventId::Mouseout ||
             event_id == Rml::EventId::Dblclick) {
             handleTimelineEvent(event);
             return;
@@ -2349,9 +2353,11 @@ namespace lfs::gui {
             markContentDirty();
         } else if (id == "btn-play" && player_->isOpen()) {
             const double playhead = playheadTime();
-            timeline_seek_time_.reset();
-            if (!player_->isPlaying() && !trim_end_is_auto_ && playhead >= segments_.back().end)
+            if (!player_->isPlaying() && !trim_end_is_auto_ && playhead >= segments_.back().end) {
+                timeline_seek_time_.reset();
                 player_->seek(segments_.front().start);
+                texture_needs_update_ = true;
+            }
             player_->togglePlayPause();
             markContentDirty();
         } else if (id == "btn-step-forward" && player_->isOpen()) {
@@ -2608,15 +2614,13 @@ namespace lfs::gui {
                 }
 
             // The press propagates: RmlUi pairs only propagated presses into a double click.
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead) {
-                timeline_seek_time_ = time;
-                markContentDirty();
-            }
         } else if (type == Rml::EventId::Dblclick && event.GetCurrentElement() == timeline_el_) {
             timeline_drag_target_ = TimelineDragTarget::None;
             const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
-            seekFromTimeline(mouse_x, false);
-            splitOrJoinSegments(timelineTime(mouse_x));
+            const double time = timelineTime(mouse_x);
+            if (timeline_seek_time_ != time)
+                seekFromTimeline(mouse_x, false);
+            splitOrJoinSegments(time);
             event.StopPropagation();
         } else if (type == Rml::EventId::Mousemove &&
                    timeline_drag_target_ != TimelineDragTarget::None) {
@@ -2626,8 +2630,9 @@ namespace lfs::gui {
             else
                 setTrimFromTimeline(timeline_drag_target_, mouse_x);
             event.StopPropagation();
-        } else if (type == Rml::EventId::Mouseup && event.GetParameter<int>("button", 0) == 0 &&
-                   timeline_drag_target_ != TimelineDragTarget::None) {
+        } else if (timeline_drag_target_ != TimelineDragTarget::None &&
+                   ((type == Rml::EventId::Mouseup && event.GetParameter<int>("button", 0) == 0) ||
+                    (type == Rml::EventId::Mouseout && event.GetParameter<bool>("cancelled", false)))) {
             if (timeline_drag_target_ == TimelineDragTarget::Playhead)
                 seekFromTimeline(event.GetParameter<float>("mouse_x", 0.0f), false);
             timeline_drag_target_ = TimelineDragTarget::None;
