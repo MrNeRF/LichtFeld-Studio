@@ -206,6 +206,9 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     player.seek(17.0 / player.fps());
     const double next = player.currentTime();
     ASSERT_GT(next, expected);
+    player.seek(15.0 / player.fps());
+    const double previous = player.currentTime();
+    ASSERT_LT(previous, expected);
     player.seek(0.0);
 
     for (int i = 1; i < 16; ++i)
@@ -231,6 +234,13 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     EXPECT_DOUBLE_EQ(player.currentTime(), next);
     EXPECT_EQ(player.width(), full_width);
 
+    player.seekPreview(target, false);
+    player.stepBackward();
+    settleSeek();
+    EXPECT_FALSE(player.hasPendingPreviewUpdate());
+    EXPECT_DOUBLE_EQ(player.currentTime(), previous);
+    EXPECT_EQ(player.width(), full_width);
+
     player.seek(0.0);
     player.togglePlayPause();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -245,6 +255,13 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     EXPECT_FALSE(player.isPlaying());
     EXPECT_GT(player.currentTime(), before_step);
     EXPECT_EQ(player.width(), full_width);
+
+    player.seekPreview(target, false);
+    player.stepBackward();
+    ASSERT_TRUE(player.hasPendingPreviewUpdate());
     player.close();
+    EXPECT_FALSE(player.hasPendingPreviewUpdate());
+    EXPECT_FALSE(player.open(dir / "missing.avi"));
+    EXPECT_FALSE(player.hasPendingPreviewUpdate());
     std::filesystem::remove_all(dir);
 }

@@ -964,6 +964,14 @@ namespace {
         Access::skipCut(*dialog);
         EXPECT_TRUE(Access::playing(*dialog));
         EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog)[1].start, 1.0 / 30.0);
+
+        dragTimeline(Access::end(*dialog) - 2 * timelinePixel(), 5.25);
+        pressTimeline(5.8);
+        ASSERT_GT(Access::playhead(*dialog), Access::end(*dialog));
+        ASSERT_LT(Access::now(*dialog), Access::end(*dialog));
+        Access::click(*dialog, "btn-play");
+        EXPECT_TRUE(Access::playing(*dialog));
+        EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog).front().start, 1.0 / 30.0);
     }
 
     TEST_F(VideoExtractorFpsInputTest, ShortVideoTrimButtonsKeepAValidRange) {

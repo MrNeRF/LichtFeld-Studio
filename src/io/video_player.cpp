@@ -339,7 +339,7 @@ namespace lfs::io {
             seek_approximate_ = false;
             seek_in_progress_ = false;
             preview_seek_pending_ = false;
-            preview_step_pending_ = false;
+            pending_step_ = PreviewStep::None;
             scrub_exact_target_.reset();
             resetDecoderPumpState();
             const DecodeResult first_frame_result = decodeNextFrame();
@@ -392,6 +392,8 @@ namespace lfs::io {
 
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
+                preview_seek_pending_ = false;
+                pending_step_ = PreviewStep::None;
                 while (!frame_queue_.empty()) {
                     frame_queue_.pop();
                 }
@@ -467,7 +469,7 @@ namespace lfs::io {
             {
                 std::lock_guard lock(queue_mutex_);
                 seek_approximate_ = false;
-                preview_step_pending_ = false;
+                pending_step_ = PreviewStep::None;
                 is_playing_ = true;
                 playback_start_time_ = -1;
             }
@@ -539,7 +541,7 @@ namespace lfs::io {
                 if (!approximate || !seek_approximate_)
                     frame_queue_ = {};
                 preview_seek_pending_ = interactive;
-                preview_step_pending_ = false;
+                pending_step_ = PreviewStep::None;
                 seek_target_ = timestamp;
                 seek_approximate_ = approximate;
                 seek_requested_.store(true);
@@ -574,19 +576,27 @@ namespace lfs::io {
 
             std::unique_lock<std::mutex> lock(queue_mutex_);
             seek_approximate_ = false;
-            preview_step_pending_ = true;
+            pending_step_ = PreviewStep::Forward;
             if (!preview_seek_pending_)
                 presentPendingStep(lock);
             queue_cv_.notify_all();
         }
 
         bool presentPendingStep(std::unique_lock<std::mutex>& lock) {
-            if (frame_queue_.empty()) {
-                if (eof_reached_ || decode_failed_)
-                    preview_step_pending_ = false;
+            if (pending_step_ == PreviewStep::Backward) {
+                pending_step_ = PreviewStep::None;
+                if (!decode_failed_) {
+                    lock.unlock();
+                    seekPreviousFrame(true);
+                }
                 return false;
             }
-            preview_step_pending_ = false;
+            if (frame_queue_.empty()) {
+                if (eof_reached_ || decode_failed_)
+                    pending_step_ = PreviewStep::None;
+                return false;
+            }
+            pending_step_ = PreviewStep::None;
             auto frame = std::move(frame_queue_.front());
             frame_queue_.pop();
             if (frame.width * frame.height < width_ * height_) {
@@ -604,13 +614,24 @@ namespace lfs::io {
                 return;
             }
             pause();
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (preview_seek_pending_) {
+                    pending_step_ = PreviewStep::Backward;
+                    return;
+                }
+            }
+            seekPreviousFrame(false);
+        }
+
+        void seekPreviousFrame(const bool interactive) {
             const int64_t target = std::max<int64_t>(0, current_frame_ - 1);
-            seekFrame(target);
+            seek(static_cast<double>(target) / fps_, interactive);
         }
 
         [[nodiscard]] bool hasPendingPreviewUpdate() const {
             std::lock_guard lock(queue_mutex_);
-            return preview_seek_pending_ || preview_step_pending_;
+            return preview_seek_pending_ || pending_step_ != PreviewStep::None;
         }
 
         bool update(double /*current_wall_time*/) {
@@ -635,7 +656,7 @@ namespace lfs::io {
                     return false;
                 queue_cv_.notify_all();
             }
-            if (preview_step_pending_)
+            if (pending_step_ != PreviewStep::None)
                 return presentPendingStep(lock);
             if (!is_playing_)
                 return false;
@@ -1185,7 +1206,10 @@ namespace lfs::io {
         bool seek_approximate_ = false;
         bool seek_in_progress_ = false;
         bool preview_seek_pending_ = false;
-        bool preview_step_pending_ = false;
+        enum class PreviewStep { None,
+                                 Forward,
+                                 Backward };
+        PreviewStep pending_step_ = PreviewStep::None;
         std::mutex error_mutex_;
         std::string last_error_;
     };

@@ -2348,8 +2348,9 @@ namespace lfs::gui {
             texture_needs_update_ = true;
             markContentDirty();
         } else if (id == "btn-play" && player_->isOpen()) {
+            const double playhead = playheadTime();
             timeline_seek_time_.reset();
-            if (!player_->isPlaying() && !trim_end_is_auto_ && player_->currentTime() >= segments_.back().end)
+            if (!player_->isPlaying() && !trim_end_is_auto_ && playhead >= segments_.back().end)
                 player_->seek(segments_.front().start);
             player_->togglePlayPause();
             markContentDirty();
