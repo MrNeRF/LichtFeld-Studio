@@ -107,6 +107,46 @@ namespace lfs::training {
                                    float dedup_spacing = 0.10f,
                                    cudaStream_t stream = nullptr);
 
+        // Builds the compact LiDAR Solid Field (LSF) extending the existing fine surfel hash:
+        // classifies each fine voxel as SOLID (planar/corner/vault masonry) vs POROUS/THIN
+        // (foliage, iron gate bars, spokes) via 5x5x5 coplanar tangent-isotropy + multi-view
+        // ray pass-through rejection, and constructs a 0.50m planar bridge hash for safe
+        // near-zone LiDAR shadow-dropout bridging.
+        size_t build_solid_field(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                 cudaStream_t stream = nullptr,
+                                 int max_views = 160,
+                                 int max_sweep_dim = 960);
+
+        // Accumulates per-voxel sky-see-through evidence for candidate transient dynamic LiDAR
+        // voxels (voxels with measured static LiDAR behind them in >=3 views that project onto
+        // pure smooth sky matching the exposure-adjusted SH3 skybox above the horizon).
+        void accumulate_transient_sky_evidence(const core::Camera& cam,
+                                               int width,
+                                               int height,
+                                               const std::array<float, 3>& up_axis,
+                                               const core::Tensor& photo_chw,
+                                               const core::Tensor& sky_sh_coeffs,
+                                               int sky_sh_degree,
+                                               const float* exposure_ev_ptr,
+                                               const core::Tensor& mask,
+                                               const core::Tensor& lidar_depth,
+                                               cudaStream_t stream = nullptr,
+                                               int tile_x_offset = 0,
+                                               int tile_y_offset = 0);
+
+        // Marks transient dynamic LiDAR voxels (moving vehicles/pedestrians baked into points3D)
+        // as kSolidTransient, revokes their raw subvoxel immunity, excludes their points from
+        // future depth/solid projection, and rebuilds the bridge hash. Returns total transient voxels.
+        size_t finalize_transient_voxels(cudaStream_t stream = nullptr);
+
+        // Evaluates the analytic signed distance phi(x) of the LiDAR Solid Field at query points
+        // `points` ([Q, 3] CUDA float32), writing signed distance to `phi_out` ([Q] float32) and
+        // validity mask to `valid_out` ([Q] uint8: 1 if within 3x3x3 SOLID voxel neighborhood).
+        bool query_solid_phi(const core::Tensor& points,
+                             core::Tensor& phi_out,
+                             core::Tensor& valid_out,
+                             cudaStream_t stream = nullptr) const;
+
         // Hard-enforces the laser-anchored GPU 3D LiDAR occupancy support shell, endpoint-checked
         // tangent scale clamping, GPU LidarSurfelField surface/normal-cone projection, optional
         // planarity-gated flatness enforcement, and camera-corridor clear bubbles:
@@ -174,6 +214,28 @@ namespace lfs::training {
         [[nodiscard]] static int scaled_max_splat_px(int base_max_splat_px, float f_eff) noexcept;
         [[nodiscard]] static int scaled_erosion_px(float f_eff) noexcept;
 
+        // Deterministic multi-view GPU free-space carving sweep across `cameras` plus
+        // optional virtual raised equirectangular LiDAR poses (+1.5m / +3.0m along `up_axis`).
+        // Also detects hidden-behind-LiDAR floaters (occluded >= 3, open == 0, surface == 0),
+        // prunes low-opacity Zone-B outer haze (< 0.15), and halves major-axis lobes overhanging
+        // into empty space when `scaling_raw` and `rotations_raw` are provided.
+        size_t sweep_freespace_floaters(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                        const core::Tensor& means,
+                                        core::Tensor& raw_opacities,
+                                        const core::Tensor& frozen_mask,
+                                        const core::Tensor& deleted_mask,
+                                        int max_views = 240,
+                                        int max_sweep_dim = 384,
+                                        int min_violations = 3,
+                                        float logit_penalty = 16.0f,
+                                        cudaStream_t stream = nullptr,
+                                        core::Tensor* scaling_raw = nullptr,
+                                        const core::Tensor* rotations_raw = nullptr,
+                                        std::array<float, 3> up_axis = {0.0f, -1.0f, 0.0f},
+                                        bool enable_virtual_raised = false);
+
+        void reset_freespace_counters(cudaStream_t stream = nullptr);
+
         // Builds a per-view [H, W] UInt8 foreground-vs-sky mask for BackgroundSH training:
         //   255 = solid foreground (below horizontal plane OR inside closed angle-free LiDAR
         //         disc coverage) -> composited over random RGB background & zero skybox grad,
@@ -188,6 +250,26 @@ namespace lfs::training {
                                        int tile_x_offset = 0,
                                        int tile_y_offset = 0);
 
+        // Projects per-view 4-class LiDAR Solid Field labels (SOLID_CLEAN / SOLID_BEHIND_POROUS /
+        // POROUS / OPEN):
+        // - `fg_render_mask_out` [H, W] UInt8: 255 on SOLID/below-horizon, 254 on enclosed solid
+        //   dropout holes (kept_share=1 in BackgroundSH), 0 on POROUS/OPEN (renders skybox).
+        // - `fg_sky_bwd_mask_out` [H, W] UInt8: 255 on SOLID/POROUS/below-horizon (skybox grad=0),
+        //   0 ONLY on OPEN sky.
+        // - `behind_porous_mask_out` [H, W] UInt8: 255 on SOLID_BEHIND_POROUS (zero kept_bg to black).
+        // - `solid_depth_out` [H, W] Float32: eroded interior SOLID depth (0 elsewhere) for L_solid.
+        bool project_solid_labels(const core::Camera& cam,
+                                  int width,
+                                  int height,
+                                  const std::array<float, 3>& up_axis,
+                                  core::Tensor& fg_render_mask_out,
+                                  core::Tensor& fg_sky_bwd_mask_out,
+                                  core::Tensor& behind_porous_mask_out,
+                                  core::Tensor& solid_depth_out,
+                                  cudaStream_t stream = nullptr,
+                                  int tile_x_offset = 0,
+                                  int tile_y_offset = 0);
+
         // Adds `gamma * (1 - alpha)` into [H, W] float32 `error_map` wherever `solid_depth > 0.25f`
         // or `fg_render_mask == 254` (enclosed solid dropout hole) so MRNF grows into dark/black-bg holes.
         static void add_solid_hole_error_boost(const core::Tensor& rendered_alpha,
@@ -201,6 +283,7 @@ namespace lfs::training {
         void build_support_shell(cudaStream_t stream,
                                  const core::Tensor& linearity,
                                  const core::Tensor& major_axis);
+        void rebuild_bridge_hash(cudaStream_t stream);
         void ensure_work_buffers(int width, int height, cudaStream_t stream);
         void ensure_sweep_buffers(int width, int height, cudaStream_t stream);
         void ensure_freespace_buffers(size_t num_splats, cudaStream_t stream);

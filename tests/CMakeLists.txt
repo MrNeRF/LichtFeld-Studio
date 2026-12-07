@@ -866,6 +866,7 @@ set(TEST_FILES
     test_checkpoint_resume.cpp
     test_evaluation_split.cpp
     test_component_config_serialization.cpp
+    test_lidar_flat_profile.cpp
     test_training_snapshot_service.cpp
     test_atomic_output.cpp
     test_geometry_payload.cpp
@@ -1399,6 +1400,15 @@ add_test(NAME POPSpaContracts COMMAND popspa_tests
     "--gtest_filter=*POPSpa*:PopScore*:CheckpointSparsityRoundTripTest.*:CheckpointVersionTest.*:TrainingParameters*"
 )
 set_tests_properties(POPSpaContracts PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "fast;gpu"
+    TIMEOUT 180
+)
+
+add_test(NAME LidarFlatProfileContracts COMMAND lichtfeld_tests
+    "--gtest_filter=LidarFlatProfileTest.*:TrainingParameters*:ComponentConfigSerialization*:MRNFStrategyTest.*"
+)
+set_tests_properties(LidarFlatProfileContracts PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     LABELS "fast;gpu"
     TIMEOUT 180
