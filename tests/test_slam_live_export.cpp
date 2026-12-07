@@ -1294,7 +1294,7 @@ TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
 
     auto [d1, w1, h1, ch1] = lfs::core::load_image(out_dir / "images" / "clip01_frame_000001.png");
     ASSERT_NE(d1, nullptr);
-    EXPECT_EQ(w1, 60);  // rotated 90 CW from 100x60
+    EXPECT_EQ(w1, 60); // rotated 90 CW from 100x60
     EXPECT_EQ(h1, 100);
     lfs::core::free_image(d1);
 

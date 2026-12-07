@@ -33,12 +33,12 @@
 #include <cmath>
 #include <cstring>
 #include <format>
-#include <unordered_set>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace lfs::slam {
     using namespace lfs::io;
