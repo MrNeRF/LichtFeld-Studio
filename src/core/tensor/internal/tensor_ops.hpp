@@ -5,6 +5,7 @@
 
 #include "core/export.hpp"
 #include "tensor_functors.hpp"
+#include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -25,6 +26,13 @@ namespace lfs::core {
 // Only include in CUDA compilation units - C++ files will link to .cu implementations
 #ifdef __CUDACC__
 #include "tensor_generic_ops.cuh"
+#ifndef LFS_TENSOR_OPS_INSTANTIATION_TU
+namespace lfs::core::tensor_ops {
+#define LFS_TENSOR_GENERIC_OP_DECL extern template
+#include "tensor_generic_op_instantiations.inl"
+#undef LFS_TENSOR_GENERIC_OP_DECL
+} // namespace lfs::core::tensor_ops
+#endif
 #include <cfloat>
 #define CUDA_INFINITY FLT_MAX
 #else
@@ -240,6 +248,13 @@ namespace lfs::core::tensor_ops {
 // Only include in CUDA compilation units - C++ files will link to .cu implementations
 #ifdef __CUDACC__
 #include "tensor_broadcast_ops.cuh"
+#ifndef LFS_TENSOR_BROADCAST_OPS_INSTANTIATION_TU
+namespace lfs::core::tensor_ops {
+#define LFS_TENSOR_BROADCAST_OP_DECL extern template
+#include "tensor_broadcast_op_instantiations.inl"
+#undef LFS_TENSOR_BROADCAST_OP_DECL
+} // namespace lfs::core::tensor_ops
+#endif
 #else
 // Forward declaration for C++ files - implementation in tensor_broadcast_ops.cu
 namespace lfs::core::tensor_ops {
