@@ -88,9 +88,14 @@ def _open_dataset_import_checked(path: str) -> None:
         return
     resolved_capture = _resolve_slam_capture(path)
     if resolved_capture:
-        from .slam_panel import open_video
+        from .capture import open_capture, use_legacy_windows
 
-        open_video(resolved_capture)
+        if use_legacy_windows():
+            from .slam_panel import open_video
+
+            open_video(resolved_capture)
+        else:
+            open_capture(resolved_capture)
         return
     raise _ImportRejected(
         "dataset format was not recognized",
@@ -335,22 +340,24 @@ class ImportDatasetOperator(Operator):
 
 class ImportSlamCaptureOperator(Operator):
     label = "menu.file.video_or_mcap"
-    description = "Import a video (.mp4, .insv, .osv) or .mcap capture into Capture Studio"
+    description = "Import video(s) (.mp4, .insv, .osv) or an .mcap capture into Capture"
 
     def execute(self, context) -> set:
-        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
-        path = picker()
-        if path:
-            from .capture_studio import open_capture, use_legacy_windows
+        from .capture import open_capture, pick_capture_paths, use_legacy_windows
 
-            if use_legacy_windows():
-                from .slam_panel import open_video
+        picked = pick_capture_paths()
+        if not picked:
+            return {"FINISHED"}
+        target = picked if len(picked) > 1 else picked[0]
+        label_path = picked[0]
+        if use_legacy_windows():
+            from .slam_panel import open_video
 
-                if not _run_import(path, lambda: open_video(path)):
-                    return {"CANCELLED"}
-            else:
-                if not _run_import(path, lambda: open_capture(path)):
-                    return {"CANCELLED"}
+            if not _run_import(label_path, lambda: open_video(target)):
+                return {"CANCELLED"}
+        else:
+            if not _run_import(label_path, lambda: open_capture(target)):
+                return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -460,10 +467,10 @@ class Mesh2SplatOperator(Operator):
 
 class ExtractVideoFramesOperator(Operator):
     label = "menu.file.extract_video_frames"
-    description = "Extract frames from a video or capture in Capture Studio"
+    description = "Extract frames from a video or capture in Capture"
 
     def execute(self, context) -> set:
-        from .capture_studio import open_for_extraction, use_legacy_windows
+        from .capture import open_for_extraction, use_legacy_windows
 
         if use_legacy_windows():
             lf.ui.set_panel_enabled("native.video_extractor", True)
@@ -477,7 +484,7 @@ class CameraTrackingOperator(Operator):
     description = "Track a calibrated capture with a live camera and map preview"
 
     def execute(self, context) -> set:
-        from .capture_studio import open_capture, use_legacy_windows
+        from .capture import open_capture, use_legacy_windows
 
         if use_legacy_windows():
             lf.ui.set_panel_enabled("lfs.slam", True)

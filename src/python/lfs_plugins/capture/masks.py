@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Unified masking helpers for Capture Studio (pure lf.Tensor + lf.capture C++ ops, zero numpy)."""
+"""Unified masking helpers for Capture (pure lf.Tensor + lf.capture C++ ops, zero numpy)."""
 
 from __future__ import annotations
 

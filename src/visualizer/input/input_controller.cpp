@@ -3446,6 +3446,30 @@ namespace lfs::vis {
                 cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
+        } else if (paths.size() >= 2) {
+            std::vector<std::filesystem::path> video_paths;
+            video_paths.reserve(paths.size());
+            bool all_slam_videos = true;
+            for (const auto& path_str : paths) {
+                const std::filesystem::path dropped = lfs::core::utf8_to_path(path_str);
+                std::error_code dir_ec;
+                if (lfs::core::native_fs::is_directory(dropped, dir_ec)) {
+                    all_slam_videos = false;
+                    break;
+                }
+                if (!lfs::core::is_slam_video_file_extension(lfs::core::path_to_utf8(dropped.extension()))) {
+                    all_slam_videos = false;
+                    break;
+                }
+                video_paths.push_back(dropped);
+            }
+            if (all_slam_videos && video_paths.size() >= 2) {
+                std::sort(video_paths.begin(), video_paths.end(), lfs::core::natural_path_less);
+                const auto first = video_paths.front();
+                LOG_INFO("Opening {} videos in multi-video SLAM via drag-and-drop", video_paths.size());
+                cmd::OpenSlamCapture{.path = first, .paths = std::move(video_paths)}.emit();
+                return;
+            }
         }
 
         for (const auto& path_str : paths) {

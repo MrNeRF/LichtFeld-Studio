@@ -3813,6 +3813,20 @@ namespace lfs::python {
             "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
 
         m.def(
+            "open_slam_capture_files_dialog",
+            []() -> std::vector<std::string> {
+                const auto results = lfs::vis::gui::OpenSlamCaptureFilesDialog();
+                std::vector<std::string> out;
+                out.reserve(results.size());
+                for (const auto& p : results) {
+                    if (!p.empty())
+                        out.push_back(lfs::core::path_to_utf8(p));
+                }
+                return out;
+            },
+            "Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.");
+
+        m.def(
             "open_new_project_file_dialog",
             [](const std::string& start_dir) -> std::string {
                 auto result = lfs::vis::gui::OpenNewProjectFileDialog(

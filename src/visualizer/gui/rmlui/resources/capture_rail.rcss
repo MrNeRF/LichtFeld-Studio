@@ -1,4 +1,4 @@
-/* Capture Studio stage rail: layout only. Colours live in capture_rail.theme.rcss. */
+/* Capture stage rail: layout only. Colours live in capture_rail.theme.rcss. */
 body { width: 100%; height: 100%; }
 #content-wrap { overflow: hidden auto; height: 100%; }
 #content { padding: 6dp 8dp 10dp 6dp; box-sizing: border-box; }
@@ -37,6 +37,13 @@ body { width: 100%; height: 100%; }
 .cs-shelf-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .cs-shelf-name { font-size: 11.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-shelf-meta { font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-clips { display: flex; flex-direction: column; gap: 3dp; max-height: 140dp; overflow: hidden auto; }
+.cs-clip-row { display: flex; flex-direction: row; align-items: center; gap: 6dp; padding: 3dp 5dp; border-width: 1dp; cursor: pointer; }
+.cs-clip-idx { display: block; width: 16dp; height: 16dp; line-height: 16dp; text-align: center; font-size: 9.5dp; font-weight: 600; flex-shrink: 0; border-width: 1dp; }
+.cs-clip-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
+.cs-clip-name { font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-clip-meta { font-size: 9.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-clip-rm { width: 18dp; height: 18dp; line-height: 16dp; padding: 0; font-size: 11dp; flex-shrink: 0; text-align: center; }
 
 .cs-device { display: flex; flex-direction: row; gap: 8dp; align-items: center; }
 .cs-device-thumb { width: 52dp; height: 52dp; flex-shrink: 0; border-width: 1dp; }

@@ -9785,9 +9785,17 @@ namespace lfs::vis::gui {
                 if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
                     return;
             }
-            if (!lfs::python::open_slam_capture(e.path, e.auto_start)) {
-                LOG_WARN("Failed to open dropped capture in Camera Tracking: {}",
-                         lfs::core::path_to_utf8(e.path));
+            const bool ok = e.paths.size() > 1
+                                ? lfs::python::open_slam_capture(e.paths, e.auto_start)
+                                : lfs::python::open_slam_capture(e.path, e.auto_start);
+            if (!ok) {
+                if (e.paths.size() > 1) {
+                    LOG_WARN("Failed to open {} dropped capture files in Capture (first: {})",
+                             e.paths.size(), lfs::core::path_to_utf8(e.paths.front()));
+                } else {
+                    LOG_WARN("Failed to open dropped capture in Capture: {}",
+                             lfs::core::path_to_utf8(e.path));
+                }
             }
         });
 

@@ -7,7 +7,7 @@
   <div class="cs-rail">
 
     <div class="cs-rail-head">
-      <span class="cs-rail-title">@tr:capture.studio_title</span>
+      <span class="cs-rail-title">@tr:capture.panel_title</span>
       <span class="cs-spacer"></span>
       <span class="cs-rail-flow">{{flow_text}}</span>
     </div>
@@ -28,7 +28,7 @@
             <span class="cs-drop-hint">@tr:capture.drop_hint</span>
             <div class="cs-btn-row cs-drop-actions">
               <button class="btn btn--primary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
-              <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_file</button>
+              <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_files</button>
             </div>
           </div>
           <span class="cs-section-label" data-if="has_recent">@tr:capture.recent_captures</span>
@@ -58,11 +58,14 @@
             <div class="cs-kv"><span class="cs-k">@tr:capture.fact_disk</span><span class="cs-v">{{fact_size}}</span></div>
           </div>
           <span class="cs-facts">{{facts}}</span>
+          <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
+          <div id="cs-clips" class="cs-clips" data-if="has_multi_video"></div>
           <span class="cs-note">{{source_note}}</span>
           <div class="cs-btn-row">
             <button class="btn btn--secondary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
-            <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_file</button>
+            <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_files</button>
           </div>
+          <button class="btn btn--secondary cs-full" data-if="has_video_capture" data-event-click="add_videos">@tr:capture.add_videos</button>
           <button class="btn btn--primary cs-primary" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
         </div>
       </div>

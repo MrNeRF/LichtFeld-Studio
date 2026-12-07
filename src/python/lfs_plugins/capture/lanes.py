@@ -273,6 +273,13 @@ class LaneRenderer:
             for x in (x_in, x_out):
                 self._fill_rect(buf, w, h, x - 1, 0, x + 2, h, self.text, 1.0)
                 self._fill_rect(buf, w, h, x - 3, mid - 3, x + 4, mid + 3, self.text, 1.0)
+        clips = getattr(studio, "clips", ()) or ()
+        if len(clips) > 1:
+            for clip in clips[1:]:
+                ct = float(clip.get("start_time", 0.0))
+                if t0 < ct < t1:
+                    cx = self._x(ct, d, w, t0)
+                    self._fill_rect(buf, w, h, cx, 0, min(w, cx + 1), h, self.text_dim, 0.75)
         return buf
 
     def range_lane(self, studio, w: int, h: int, show_handles: bool = True, view=None) -> lf.Tensor:
@@ -304,6 +311,13 @@ class LaneRenderer:
         for t in sorted(set(round(float(t), 1) for t in studio.loop_marks)):
             x = self._x(t, d, w)
             self._fill_rect(buf, w, h, x, 2, min(w, x + 2), max(3, mid), self.success, 1.0)
+        clips = getattr(studio, "clips", ()) or ()
+        if len(clips) > 1:
+            for clip in clips[1:]:
+                ct = float(clip.get("start_time", 0.0))
+                if 0.0 < ct < d:
+                    cx = self._x(ct, d, w)
+                    self._fill_rect(buf, w, h, cx, 0, min(w, cx + 1), h, self.border, 0.85)
         if ts > 0.0 and studio.slam_phase in ("starting", "running"):
             x = self._x(ts, d, w)
             self._fill_rect(buf, w, h, max(0, x - 1), 0, x + 1, h, self.text, 1.0)

@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Quiet 2-line viewport HUD for Capture Studio (lfs.capture_hud)."""
+"""Quiet 2-line viewport HUD for Capture (lfs.capture_hud)."""
 
 from __future__ import annotations
 
 import lichtfeld as lf
 
-from . import studio as studio_mod
+from . import controller as controller_mod
 
 
 def _rgba(c, a: float = 1.0) -> tuple[float, float, float, float]:
@@ -23,11 +23,11 @@ class CaptureHudOverlay(lf.ui.Panel):
 
     @classmethod
     def poll(cls, context) -> bool:
-        s = studio_mod.get()
+        s = controller_mod.get()
         return bool(s.capture_path) and s.handoff_phase not in ("loading", "settling", "handed_off")
 
     def draw(self, ui):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.capture_path or s.handoff_phase in ("loading", "settling", "handed_off"):
             return
         pal = s.palette()
@@ -82,25 +82,33 @@ class CaptureHudOverlay(lf.ui.Panel):
             if s.loading:
                 return "Reading capture...", ""
             kept = s.kept_count() if s.frame_count else 0
-            return f"{studio_mod.STAGES[s.stage - 1]}  |  {kept} / {s.frame_count} kept", s.mask_summary()
+            clips = getattr(s, "clips", ()) or ()
+            clip_tag = f"  |  {len(clips)} videos" if len(clips) > 1 else ""
+            return f"{controller_mod.STAGES[s.stage - 1]}{clip_tag}  |  {kept} / {s.frame_count} kept", s.mask_summary()
 
         state = "Tracking done" if s.slam_phase == "done" else str(snap.get("state") or "Starting")
         dur = float(snap.get("duration", s.duration) or s.duration)
         ts = float(snap.get("timestamp", 0.0) or 0.0)
-        clock = f"{studio_mod.fmt_clock(ts, False)} / {studio_mod.fmt_clock(dur, False)}"
+        clock = f"{controller_mod.fmt_clock(ts, False)} / {controller_mod.fmt_clock(dur, False)}"
+        video_count = max(int(snap.get("video_count", 0) or 0), len(getattr(s, "video_paths", ()) or ()))
+        vid_idx = int(snap.get("active_video_index", 0) or 0)
+        vid_tag = f"  |  Video {min(vid_idx + 1, video_count)}/{video_count}" if video_count > 1 else ""
         label, value = s.fit_chip()
         pts = int(snap.get("map_points", 0) or 0)
         s.peak["cloud"] = pts = max(pts, int(s.peak.get("cloud", 0)))
         cloud = f"{pts / 1e6:.2f} M" if pts >= 1e6 else f"{pts / 1e3:.0f}k"
-        kf = int(s.shown.get("kf", snap.get("keyframes", 0) or 0))
-        loops = int(s.shown.get("loops", snap.get("loop_closures", 0) or 0))
+        kf = int(snap.get("keyframes", 0) or 0)
+        loops = int(snap.get("loop_closures", 0) or 0)
+        is_lidar = s.source_kind in ("lidar_rig_mcap", "tersus_mcap") or float(snap.get("lidar_rmse_m", 0.0) or 0.0) > 0.0
         if s.slam_phase == "done":
             kept = s.kept_count() if s.frame_count else kf
             return (
-                f"{state}   {clock}",
+                f"{state}{vid_tag}   {clock}",
                 f"{kept} kept  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}",
             )
         if s.slam_phase == "finishing":
-            return f"{state}   {clock}", f"KF {kf}  |  Loops {loops}  |  Cloud {cloud}  |  visual-LiDAR BA"
+            ba_label = "visual-LiDAR BA" if is_lidar else "global BA"
+            return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  Loops {loops}  |  Cloud {cloud}  |  {ba_label}"
         ms = float(snap.get("processing_ms", 0.0) or 0.0)
-        return f"{state}   {clock}", f"KF {kf}  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}  |  {ms:.0f} ms/scan"
+        unit = "ms/scan" if is_lidar else "ms/frame"
+        return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}  |  {ms:.0f} {unit}"

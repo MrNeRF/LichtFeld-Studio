@@ -2488,11 +2488,11 @@ def _lfs_format_code(code, comment_preamble):
         if (!Py_IsInitialized())
             return;
         const GilAcquire gil;
-        if (auto* cap_mod = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.capture_studio")) {
+        if (auto* cap_mod = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.capture")) {
             auto* res = PyObject_CallMethod(cap_mod, "reset_for_new_project", nullptr);
             if (!res) {
                 PyErr_Print();
-                LOG_ERROR("Failed to reset Capture Studio for the new project");
+                LOG_ERROR("Failed to reset Capture for the new project");
             }
             Py_XDECREF(res);
         }
@@ -2510,6 +2510,14 @@ def _lfs_format_code(code, comment_preamble):
     bool open_slam_capture(const std::filesystem::path& path,
                            const bool auto_start,
                            const std::filesystem::path& output_path) {
+        return open_slam_capture(std::vector<std::filesystem::path>{path}, auto_start, output_path);
+    }
+
+    bool open_slam_capture(const std::vector<std::filesystem::path>& paths,
+                           const bool auto_start,
+                           const std::filesystem::path& output_path) {
+        if (paths.empty())
+            return false;
         if (const auto init = ensure_initialized(); !init) {
             LOG_ERROR("Cannot open SLAM capture: Python initialization failed");
             return false;
@@ -2517,8 +2525,24 @@ def _lfs_format_code(code, comment_preamble):
         ensure_builtin_ui_registered();
         const GilAcquire gil;
 
+        auto make_path_arg = [&]() -> PyObject* {
+            if (paths.size() == 1) {
+                const std::string path_utf8 = lfs::core::path_to_utf8(paths.front());
+                return PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size()));
+            }
+            PyObject* list = PyList_New(static_cast<Py_ssize_t>(paths.size()));
+            for (size_t i = 0; i < paths.size(); ++i) {
+                const std::string utf8 = lfs::core::path_to_utf8(paths[i]);
+                PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i),
+                                PyUnicode_FromStringAndSize(utf8.data(), static_cast<Py_ssize_t>(utf8.size())));
+            }
+            return list;
+        };
+        const std::string label_utf8 = lfs::core::path_to_utf8(paths.front());
+        const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
+
         bool use_legacy = false;
-        if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture_studio")) {
+        if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
             if (PyObject* pref_fn = PyObject_GetAttrString(cap_mod, "use_legacy_windows")) {
                 if (PyCallable_Check(pref_fn)) {
                     PyObject* pref_res = PyObject_CallNoArgs(pref_fn);
@@ -2538,10 +2562,8 @@ def _lfs_format_code(code, comment_preamble):
                 PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
                 Py_DECREF(cap_mod);
                 if (open_fn && PyCallable_Check(open_fn)) {
-                    const std::string path_utf8 = lfs::core::path_to_utf8(path);
-                    const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
                     PyObject* py_args = PyTuple_New(3);
-                    PyTuple_SET_ITEM(py_args, 0, PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size())));
+                    PyTuple_SET_ITEM(py_args, 0, make_path_arg());
                     PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
                     PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
                     PyObject* py_res = PyObject_CallObject(open_fn, py_args);
@@ -2549,7 +2571,7 @@ def _lfs_format_code(code, comment_preamble):
                     Py_DECREF(open_fn);
                     if (!py_res) {
                         PyErr_Print();
-                        LOG_ERROR("Failed to open capture '{}' in Capture Studio", path_utf8);
+                        LOG_ERROR("Failed to open capture '{}' in Capture", label_utf8);
                         return false;
                     }
                     Py_DECREF(py_res);
@@ -2579,10 +2601,8 @@ def _lfs_format_code(code, comment_preamble):
             return false;
         }
 
-        const std::string path_utf8 = lfs::core::path_to_utf8(path);
-        const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
         PyObject* py_args = PyTuple_New(3);
-        PyTuple_SET_ITEM(py_args, 0, PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size())));
+        PyTuple_SET_ITEM(py_args, 0, make_path_arg());
         PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
         PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
 
@@ -2591,7 +2611,7 @@ def _lfs_format_code(code, comment_preamble):
         Py_DECREF(open_fn);
         if (!py_res) {
             PyErr_Print();
-            LOG_ERROR("Failed to open SLAM capture '{}' in Camera Tracking panel", path_utf8);
+            LOG_ERROR("Failed to open SLAM capture '{}' in Camera Tracking panel", label_utf8);
             return false;
         }
         Py_DECREF(py_res);
