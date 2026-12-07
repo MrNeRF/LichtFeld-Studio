@@ -599,7 +599,7 @@ namespace lfs::vis {
             pi.pDynamicState = &dynamic;
             pi.layout = pipeline_layout;
 
-            VkResult r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &pipeline);
+            const VkResult r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &pipeline);
             if (r == VK_SUCCESS) {
                 depth.depthTestEnable = VK_FALSE;
                 depth.depthWriteEnable = VK_FALSE;
@@ -609,7 +609,10 @@ namespace lfs::vis {
                 blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
-                r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &hover_pipeline);
+                const VkResult hover_result = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &hover_pipeline);
+                if (hover_result != VK_SUCCESS) {
+                    LOG_WARN("Point-pick surface highlight pipeline unavailable: {}", vkResultToString(hover_result));
+                }
             }
             vkDestroyShaderModule(device, vert, nullptr);
             vkDestroyShaderModule(device, frag, nullptr);

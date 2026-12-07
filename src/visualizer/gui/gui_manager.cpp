@@ -8978,6 +8978,8 @@ namespace lfs::vis::gui {
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
+                    drawn_pointer_in_viewport_ = !guiFocusState().want_capture_mouse &&
+                                                 isPositionInViewport(input.mouse_x, input.mouse_y);
                     drawn_viewport_gizmo_hover_ = gizmo_manager_.viewportGizmoPress()
                                                       ? -1
                                                       : gizmo_manager_.viewportGizmoHover(input.mouse_x, input.mouse_y);
@@ -10087,7 +10089,8 @@ namespace lfs::vis::gui {
 
         // Point picking draws directly in the viewport overlay. Keep it current
         // on idle pointer motion, including when the pointer leaves the viewport.
-        if (viewer_) {
+        if (viewer_ && (drawn_pointer_in_viewport_ ||
+                        (!guiFocusState().want_capture_mouse && isPositionInViewport(mouse_x, mouse_y)))) {
             if (const auto* alignment = op::modelAlignmentSession()) {
                 if (!alignment->preview)
                     return true;

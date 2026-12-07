@@ -108,6 +108,12 @@ namespace lfs::vis {
         op::ModelAlignmentOperator alignment;
         ASSERT_TRUE(alignment.begin(viewer.getViewport(), scene, *scene.getNode("Fixed"), *scene.getNode("Moving")));
         EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        constexpr glm::vec2 outside(1200.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = false;
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
         alignment.setPreview(glm::mat4(1.0f));
         EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
         alignment.end();
