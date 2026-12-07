@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "colmap.hpp"
-#include "io/colmap_writer.hpp"
 #include "core/assert.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
@@ -11,6 +10,7 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "io/atomic_output.hpp"
+#include "io/colmap_writer.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loaders/invalid_dataset_cameras.hpp"
 #include "io/loaders/loader_utils.hpp"

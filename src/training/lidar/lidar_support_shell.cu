@@ -37,7 +37,6 @@ namespace lfs::training {
             voxel_hash_insert(table, table_mask, pack_voxel_key(cx, cy, cz), nullptr);
         }
 
-
         __global__ void build_lidar_voxel_hash_kernel(
             const float* __restrict__ positions,
             const size_t num_points,
@@ -84,7 +83,6 @@ namespace lfs::training {
                 payload_idx[slot] = -1;
             }
         }
-
 
         __global__ void accumulate_surfel_field_kernel(
             const float* __restrict__ positions,
@@ -1936,7 +1934,6 @@ namespace lfs::training {
                 });
         }
 
-
     } // namespace
 
     namespace lidar_detail {
@@ -2305,7 +2302,6 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-
     size_t LidarPriorProjector::add_visual_support_points(const core::Tensor& points, cudaStream_t stream) {
         if (!points.is_valid() || points.ndim() != 2 || points.shape()[1] != 3 || points.shape()[0] == 0) {
             return visual_point_count_;
@@ -2347,7 +2343,6 @@ namespace lfs::training {
                  visual_point_count_, cap, 1.0f / inv_v);
         return visual_point_count_;
     }
-
 
     size_t LidarPriorProjector::set_camera_corridor(std::span<const std::shared_ptr<core::Camera>> cameras,
                                                     const float safety_fraction,
@@ -2719,6 +2714,5 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
         return static_cast<size_t>(std::max<int32_t>(0, count_host));
     }
-
 
 } // namespace lfs::training

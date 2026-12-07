@@ -94,7 +94,6 @@ namespace lfs::training {
             normal_weights[i] = nw;
         }
 
-
         __global__ void build_ray_lut_and_clear_kernel(
             const ProjectorCameraParams cam,
             float4* __restrict__ ray_lut,
@@ -548,7 +547,6 @@ namespace lfs::training {
             fg_mask_out[idx] = (elev_sin <= -0.02f) ? 255u : 0u;
         }
 
-
         __global__ void build_solid_only_sky_mask_kernel(
             const float* __restrict__ solid_depth,
             const uint8_t* __restrict__ fg_render_mask,
@@ -564,7 +562,6 @@ namespace lfs::training {
             const bool enclosed_hole = (fg_render_mask != nullptr && fg_render_mask[idx] == 254u);
             out_mask[idx] = (solid_clean || enclosed_hole) ? 255u : 0u;
         }
-
 
         __global__ void add_solid_hole_error_boost_kernel(
             const float* __restrict__ alpha,
@@ -622,7 +619,6 @@ namespace lfs::training {
                 max_depth_out[idx] = (mbits == 0u) ? 0.0f : __uint_as_float(mbits);
             }
         }
-
 
     } // namespace
 
@@ -728,7 +724,6 @@ namespace lfs::training {
         return true;
     }
 
-
     void LidarPriorProjector::ensure_sweep_buffers(const int width, const int height, const cudaStream_t stream) {
         if (sweep_w_ == width && sweep_h_ == height && sweep_ray_lut_.is_valid()) {
             return;
@@ -749,7 +744,6 @@ namespace lfs::training {
         sweep_w_ = width;
         sweep_h_ = height;
     }
-
 
     void LidarPriorProjector::ensure_work_buffers(const int width, const int height, const cudaStream_t stream) {
         if (scratch_w_ == width && scratch_h_ == height && ray_lut_.is_valid()) {
@@ -786,7 +780,6 @@ namespace lfs::training {
         scratch_h_ = height;
     }
 
-
     void LidarPriorProjector::ensure_freespace_buffers(const size_t num_splats, const cudaStream_t stream) {
         if (fs_violations_.is_valid() && fs_violations_.numel() == num_splats &&
             fs_occluded_.is_valid() && fs_occluded_.numel() == num_splats &&
@@ -812,7 +805,6 @@ namespace lfs::training {
             fs_count_dev_.set_stream(stream);
         }
     }
-
 
     bool LidarPriorProjector::project(const core::Camera& cam,
                                       const int width,
@@ -1044,7 +1036,6 @@ namespace lfs::training {
         return true;
     }
 
-
     void LidarPriorProjector::build_solid_only_sky_mask(const core::Tensor& solid_depth,
                                                         const core::Tensor& fg_render_mask,
                                                         const core::Tensor& behind_porous_mask,
@@ -1090,7 +1081,6 @@ namespace lfs::training {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_only_sky_mask");
     }
 
-
     void LidarPriorProjector::add_solid_hole_error_boost(const core::Tensor& rendered_alpha,
                                                          const core::Tensor& solid_depth,
                                                          const core::Tensor& fg_render_mask,
@@ -1133,6 +1123,5 @@ namespace lfs::training {
             alpha_2d.ptr<float>(), sd_ptr, fg_ptr, error_map.ptr<float>(), num_pixels, gamma);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_hole_error_boost");
     }
-
 
 } // namespace lfs::training

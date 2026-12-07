@@ -245,13 +245,27 @@ namespace {
         // 5: (inf, 0, 0)      -> non-finite -> PRUNE
         // 6: (12, 1, -1)      -> inside, soft-deleted beforehand -> DROPPED by without_splats_outside_skybox
         const std::vector<float> means = {
-            10.0f, 0.0f, 0.0f,
-            35.0f, 0.0f, 0.0f,
-            35.1f, 0.0f, 0.0f,
-            -100.0f, 50.0f, 200.0f,
-            nan_v, 0.0f, 0.0f,
-            inf_v, 0.0f, 0.0f,
-            12.0f, 1.0f, -1.0f,
+            10.0f,
+            0.0f,
+            0.0f,
+            35.0f,
+            0.0f,
+            0.0f,
+            35.1f,
+            0.0f,
+            0.0f,
+            -100.0f,
+            50.0f,
+            200.0f,
+            nan_v,
+            0.0f,
+            0.0f,
+            inf_v,
+            0.0f,
+            0.0f,
+            12.0f,
+            1.0f,
+            -1.0f,
         };
         std::vector<float> rot(N * 4, 0.0f);
         for (size_t i = 0; i < N; ++i)
