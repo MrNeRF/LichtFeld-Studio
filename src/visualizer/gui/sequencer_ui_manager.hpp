@@ -119,6 +119,9 @@ namespace lfs::vis {
             [[nodiscard]] float timelineZoom() const;
             [[nodiscard]] float timelinePan() const;
             void setTimelineView(float zoom, float pan);
+            // Opens the export dialog on the next panel frame, as the Export button does.
+            // Returns false while visible temporal splats block video export.
+            bool requestExportSettings();
 
         private:
             friend class SequencerExportWorkflowTest;
@@ -261,6 +264,7 @@ namespace lfs::vis {
             bool last_equirectangular_ = false;
             PlySequencePlayer ply_player_;
             bool append_ply_sequence_request_ = false;
+            bool export_settings_request_ = false;
             bool restore_primary_ply_stream_ = false;
             void presentAppendedPlySources();
             std::chrono::steady_clock::time_point pip_last_render_time_ = std::chrono::steady_clock::now();

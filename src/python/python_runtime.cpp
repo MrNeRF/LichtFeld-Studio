@@ -61,6 +61,7 @@ namespace lfs::python {
         // Sequencer callbacks
         IsSequencerVisibleCallback g_is_sequencer_visible_cb = nullptr;
         SetSequencerVisibleCallback g_set_sequencer_visible_cb = nullptr;
+        ShowSequencerExportCallback g_show_sequencer_export_cb = nullptr;
 
         // Overlay state callbacks
         IsDragHoveringCallback g_is_drag_hovering_cb = nullptr;
@@ -555,6 +556,14 @@ namespace lfs::python {
     void set_sequencer_visible(bool visible) {
         if (g_set_sequencer_visible_cb)
             g_set_sequencer_visible_cb(visible);
+    }
+
+    void set_show_sequencer_export_callback(ShowSequencerExportCallback cb) {
+        g_show_sequencer_export_cb = cb;
+    }
+
+    bool show_sequencer_export() {
+        return g_show_sequencer_export_cb ? g_show_sequencer_export_cb() : false;
     }
 
     void set_overlay_callbacks(IsDragHoveringCallback drag_cb,

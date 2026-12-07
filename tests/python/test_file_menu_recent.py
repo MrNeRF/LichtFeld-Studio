@@ -35,12 +35,13 @@ def test_file_menu_groups_preserve_existing_operators(monkeypatch):
         "tr:menu.tools.gallery", "tr:menu.file.project_maintenance",
     ]
     exports = submenus["tr:menu.file.export_menu"]
-    assert [item["operator_id"].split(".")[-1] for item in exports] == [
+    assert [item["operator_id"].split(".")[-1] for item in exports if "operator_id" in item] == [
         "ExportOperator", "CollisionOperator", "ExportConfigOperator",
     ]
     assert [item["label"] for item in exports] == [
         "tr:menu.file.export_scene",
         "tr:menu.file.export_collision",
+        "tr:menu.file.export_video",
         "tr:menu.file.configuration",
     ]
     maintenance = submenus["tr:menu.file.project_maintenance"]
@@ -51,6 +52,25 @@ def test_file_menu_groups_preserve_existing_operators(monkeypatch):
     assert [item["label"] for item in submenus["tr:menu.tools.gallery"]] == [
         "tr:menu.file.open_gallery", "tr:menu.file.publish_to_gallery", "tr:menu.tools.gallery_transfers",
     ]
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_file_menu_export_video_opens_sequencer_export(monkeypatch, available):
+    module = _load_file_menu(monkeypatch)
+    calls = []
+
+    def show_sequencer_export():
+        calls.append(True)
+        return available
+
+    monkeypatch.setattr(module.lf.ui, "show_sequencer_export", show_sequencer_export, raising=False)
+    video = next(item for item in _export_items(module) if item.get("label") == "tr:menu.file.export_video")
+    video["callback"]()
+    assert calls == [True]
+    expected = [] if available else [(
+        "tr:menu.file.export_menu", "tr:scene.temporal_operation_unavailable", "warning",
+    )]
+    assert module.lf.message_dialogs == expected
 
 
 def _load_file_menu(monkeypatch, recent_paths=()):
@@ -1340,11 +1360,11 @@ def _export_items(file_menu):
 
 
 def test_file_export_menu_lists_scene_before_collision(monkeypatch):
-    """Scene comes first in File > Export, then Collision, then Configuration."""
+    """Scene comes first in File > Export, then Collision, Video and Configuration."""
     module = _load_file_menu(monkeypatch)
     exports = _export_items(module)
-    assert [item["operator_id"].split(".")[-1] for item in exports] == [
-        "ExportOperator", "CollisionOperator", "ExportConfigOperator",
+    assert [item.get("operator_id", item["label"]).split(".")[-1] for item in exports] == [
+        "ExportOperator", "CollisionOperator", "export_video", "ExportConfigOperator",
     ]
 
 

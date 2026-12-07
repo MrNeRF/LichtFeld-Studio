@@ -678,6 +678,15 @@ def _can_publish_scene() -> bool:
     return _project_has_path() or bool(getattr(lf, "has_scene", lambda: False)())
 
 
+def _export_video() -> None:
+    if not lf.ui.show_sequencer_export():
+        lf.ui.message_dialog(
+            lf.ui.tr("menu.file.export_menu"),
+            lf.ui.tr("scene.temporal_operation_unavailable"),
+            "warning",
+        )
+
+
 def _can_export_collision() -> bool:
     state = getattr(lf, "get_collision_state", lambda: {})() or {}
     return bool(state.get("has_collision"))
@@ -1034,6 +1043,7 @@ class FileMenu:
                     label=lf.ui.tr("menu.file.export_collision"),
                     enabled=_can_export_collision(),
                 ),
+                menu_action(lf.ui.tr("menu.file.export_video"), _export_video),
                 menu_operator(ExportConfigOperator, label=lf.ui.tr("menu.file.configuration")),
             ]),
             menu_submenu(

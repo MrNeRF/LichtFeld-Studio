@@ -429,6 +429,11 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API bool is_sequencer_visible();
     LFS_PYTHON_RUNTIME_API void set_sequencer_visible(bool visible);
 
+    // Opens the sequencer's video export dialog; false when export is unavailable.
+    using ShowSequencerExportCallback = bool (*)();
+    LFS_PYTHON_RUNTIME_API void set_show_sequencer_export_callback(ShowSequencerExportCallback cb);
+    LFS_PYTHON_RUNTIME_API bool show_sequencer_export();
+
     // Overlay state callbacks for Python overlay panels
     struct OverlayExportState {
         std::string commit_uuid;
