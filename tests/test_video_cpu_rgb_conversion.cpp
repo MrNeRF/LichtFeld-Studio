@@ -203,6 +203,9 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     player.seek(target);
     const double expected = player.currentTime();
     ASSERT_GT(expected, 0);
+    player.seek(17.0 / player.fps());
+    const double next = player.currentTime();
+    ASSERT_GT(next, expected);
     player.seek(0.0);
 
     for (int i = 1; i < 16; ++i)
@@ -210,16 +213,23 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     player.seekPreview(target, false);
     const auto settleSeek = [&] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (player.hasPendingPreviewSeek() && std::chrono::steady_clock::now() < deadline) {
+        while (player.hasPendingPreviewUpdate() && std::chrono::steady_clock::now() < deadline) {
             player.update(0.0);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     };
     settleSeek();
 
-    EXPECT_FALSE(player.hasPendingPreviewSeek());
+    EXPECT_FALSE(player.hasPendingPreviewUpdate());
     EXPECT_FALSE(player.isPlaying());
     EXPECT_DOUBLE_EQ(player.currentTime(), expected);
+
+    player.seekPreview(target, false);
+    player.stepForward();
+    settleSeek();
+    EXPECT_FALSE(player.hasPendingPreviewUpdate());
+    EXPECT_DOUBLE_EQ(player.currentTime(), next);
+    EXPECT_EQ(player.width(), full_width);
 
     player.seek(0.0);
     player.togglePlayPause();
@@ -230,12 +240,7 @@ TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhileP
     }
     ASSERT_LT(player.width(), full_width);
     const double before_step = player.currentTime();
-    const auto step_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (player.currentTime() == before_step && !player.hasPendingPreviewSeek() &&
-           std::chrono::steady_clock::now() < step_deadline) {
-        player.stepForward();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    player.stepForward();
     settleSeek();
     EXPECT_FALSE(player.isPlaying());
     EXPECT_GT(player.currentTime(), before_step);

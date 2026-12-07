@@ -48,7 +48,7 @@ namespace lfs::gui {
         constexpr std::array<float, 4> SCALE_VALUES{0.25f, 0.5f, 0.75f, 1.0f};
         constexpr float MIN_TRIM_SECONDS = 0.1f;
         // A dragged segment edge catches the playhead or a neighbouring edge this close.
-        constexpr float SNAP_PIXELS = 8.0f;
+        constexpr float TRIM_SNAP_DP = 8.0f;
         constexpr int MAX_TIMELINE_MARKERS = 180;
 
         [[nodiscard]] std::string outputDirectoryKey(std::string name) {
@@ -2664,7 +2664,8 @@ namespace lfs::gui {
                                      ? (i > 0 ? segments_[i - 1].end : 0.0)
                                      : (i + 1 < segments_.size() ? segments_[i + 1].start : player_->duration());
         const double pressed = timelineTime(mouse_x);
-        double time = pressed, nearest = SNAP_PIXELS / width * std::max(player_->duration(), 0.001);
+        const float dp = document_->GetContext()->GetDensityIndependentPixelRatio();
+        double time = pressed, nearest = TRIM_SNAP_DP * dp / width * std::max(player_->duration(), 0.001);
         for (const double anchor : {playheadTime(), neighbour})
             if (const double distance = std::abs(pressed - anchor); distance <= nearest) {
                 nearest = distance;
@@ -3207,7 +3208,7 @@ namespace lfs::gui {
         return extracting_.load() ||
                extraction_status_dirty_.load() ||
                timeline_drag_target_ != TimelineDragTarget::None ||
-               (player_ && (player_->isPlaying() || player_->hasPendingPreviewSeek()));
+               (player_ && (player_->isPlaying() || player_->hasPendingPreviewUpdate()));
     }
 
     double VideoExtractorDialog::trimDuration() const {

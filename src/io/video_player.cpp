@@ -339,6 +339,7 @@ namespace lfs::io {
             seek_approximate_ = false;
             seek_in_progress_ = false;
             preview_seek_pending_ = false;
+            preview_step_pending_ = false;
             scrub_exact_target_.reset();
             resetDecoderPumpState();
             const DecodeResult first_frame_result = decodeNextFrame();
@@ -466,6 +467,7 @@ namespace lfs::io {
             {
                 std::lock_guard lock(queue_mutex_);
                 seek_approximate_ = false;
+                preview_step_pending_ = false;
                 is_playing_ = true;
                 playback_start_time_ = -1;
             }
@@ -537,6 +539,7 @@ namespace lfs::io {
                 if (!approximate || !seek_approximate_)
                     frame_queue_ = {};
                 preview_seek_pending_ = interactive;
+                preview_step_pending_ = false;
                 seek_target_ = timestamp;
                 seek_approximate_ = approximate;
                 seek_requested_.store(true);
@@ -571,18 +574,29 @@ namespace lfs::io {
 
             std::unique_lock<std::mutex> lock(queue_mutex_);
             seek_approximate_ = false;
-            if (!frame_queue_.empty()) {
-                auto frame = std::move(frame_queue_.front());
-                frame_queue_.pop();
-                if (frame.width * frame.height < width_ * height_) {
-                    lock.unlock();
-                    seekTimestamp(frame.raw_timestamp, true);
-                    return;
-                }
-                displayFrame(std::move(frame));
-            }
-            lock.unlock();
+            preview_step_pending_ = true;
+            if (!preview_seek_pending_)
+                presentPendingStep(lock);
             queue_cv_.notify_all();
+        }
+
+        bool presentPendingStep(std::unique_lock<std::mutex>& lock) {
+            if (frame_queue_.empty()) {
+                if (eof_reached_ || decode_failed_)
+                    preview_step_pending_ = false;
+                return false;
+            }
+            preview_step_pending_ = false;
+            auto frame = std::move(frame_queue_.front());
+            frame_queue_.pop();
+            if (frame.width * frame.height < width_ * height_) {
+                lock.unlock();
+                seekTimestamp(frame.raw_timestamp, true);
+                return false;
+            }
+            displayFrame(std::move(frame));
+            queue_cv_.notify_all();
+            return true;
         }
 
         void stepBackward() {
@@ -594,9 +608,9 @@ namespace lfs::io {
             seekFrame(target);
         }
 
-        [[nodiscard]] bool hasPendingPreviewSeek() const {
+        [[nodiscard]] bool hasPendingPreviewUpdate() const {
             std::lock_guard lock(queue_mutex_);
-            return preview_seek_pending_;
+            return preview_seek_pending_ || preview_step_pending_;
         }
 
         bool update(double /*current_wall_time*/) {
@@ -621,6 +635,8 @@ namespace lfs::io {
                     return false;
                 queue_cv_.notify_all();
             }
+            if (preview_step_pending_)
+                return presentPendingStep(lock);
             if (!is_playing_)
                 return false;
 
@@ -1169,6 +1185,7 @@ namespace lfs::io {
         bool seek_approximate_ = false;
         bool seek_in_progress_ = false;
         bool preview_seek_pending_ = false;
+        bool preview_step_pending_ = false;
         std::mutex error_mutex_;
         std::string last_error_;
     };
@@ -1185,7 +1202,7 @@ namespace lfs::io {
 
     void VideoPlayer::seek(const double seconds) { impl_->seek(seconds); }
     void VideoPlayer::seekPreview(const double seconds, const bool approximate) { impl_->seek(seconds, true, approximate); }
-    bool VideoPlayer::hasPendingPreviewSeek() const { return impl_->hasPendingPreviewSeek(); }
+    bool VideoPlayer::hasPendingPreviewUpdate() const { return impl_->hasPendingPreviewUpdate(); }
     bool VideoPlayer::rerenderCurrentFrame() { return impl_->rerenderCurrentFrame(); }
     void VideoPlayer::stepForward() { impl_->stepForward(); }
     void VideoPlayer::stepBackward() { impl_->stepBackward(); }
