@@ -16,8 +16,9 @@ namespace lfs::training::losses {
             return;
         }
         if (allocated_h == H && allocated_w == W &&
-            photometric_weight.is_valid() && grad_alpha.is_valid() &&
-            loss_scalar.is_valid() && reduce_temp.is_valid()) {
+            photometric_weight.is_valid() &&
+            grad_alpha.is_valid() && loss_scalar.is_valid() &&
+            reduce_temp.is_valid()) {
             return;
         }
         photometric_weight = lfs::core::Tensor::empty(
@@ -28,6 +29,9 @@ namespace lfs::training::losses {
             {1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
         reduce_temp = lfs::core::Tensor::empty(
             {1024}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        // Re-allocate censored buffers lazily only if censored clipping is actually invoked.
+        censored_weight = {};
+        censored_loss_scalar = {};
         allocated_h = H;
         allocated_w = W;
     }
@@ -234,6 +238,114 @@ namespace lfs::training::losses {
         return MaskOpacityPenalty{
             .loss = ws.loss_scalar,
             .grad_alpha = ws.grad_alpha};
+    }
+
+    lfs::core::Tensor apply_censored_clipping_weight(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& base_weight,
+        const lfs::core::Tensor& gt_image) {
+        LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] == 3,
+                       "censored clipping weight expects [3,H,W] GT image");
+        LFS_ASSERT_MSG(gt_image.device() == lfs::core::Device::CUDA, "GT image must be CUDA");
+        const size_t H = gt_image.shape()[1];
+        const size_t W = gt_image.shape()[2];
+        ws.ensure_size(H, W);
+        if (!ws.censored_weight.is_valid() || ws.censored_weight.shape()[0] != H ||
+            ws.censored_weight.shape()[1] != W) {
+            ws.censored_weight = lfs::core::Tensor::empty(
+                {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        }
+
+        const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
+        lfs::core::Tensor base_contig;
+        const float* base_f32 = nullptr;
+        const uint8_t* base_u8 = nullptr;
+        if (base_weight.is_valid() && base_weight.numel() > 0) {
+            LFS_ASSERT_MSG(base_weight.ndim() == 2 && base_weight.shape()[0] == H && base_weight.shape()[1] == W,
+                           "base_weight shape must match GT spatial dimensions");
+            base_contig = base_weight.is_contiguous() ? base_weight : base_weight.contiguous();
+            if (base_contig.dtype() == lfs::core::DataType::Float32) {
+                base_f32 = base_contig.ptr<float>();
+            } else {
+                LFS_ASSERT_MSG(base_contig.dtype() == lfs::core::DataType::UInt8 ||
+                                   base_contig.dtype() == lfs::core::DataType::Bool,
+                               "base_weight dtype must be Float32, UInt8, or Bool");
+                base_u8 = base_contig.ptr<uint8_t>();
+            }
+        }
+
+        if (gt_contig.dtype() == lfs::core::DataType::UInt8) {
+            lfs::training::kernels::launch_apply_censored_clipping_weight_u8(
+                base_f32, base_u8, gt_contig.ptr<uint8_t>(), ws.censored_weight.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W));
+        } else {
+            LFS_ASSERT_MSG(gt_contig.dtype() == lfs::core::DataType::Float32,
+                           "GT image dtype must be Float32 or UInt8");
+            lfs::training::kernels::launch_apply_censored_clipping_weight_f32(
+                base_f32, base_u8, gt_contig.ptr<float>(), ws.censored_weight.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W));
+        }
+        return ws.censored_weight;
+    }
+
+    lfs::core::Tensor add_censored_clipping_hinge(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& corrected,
+        const lfs::core::Tensor& gt_image,
+        const lfs::core::Tensor& base_weight,
+        lfs::core::Tensor& grad_corrected,
+        const float weight) {
+        LFS_ASSERT_MSG(corrected.is_valid() && corrected.ndim() == 3 && corrected.shape()[0] == 3,
+                       "censored clipping hinge expects [3,H,W] corrected image");
+        LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.shape() == corrected.shape(),
+                       "GT image shape must match corrected image");
+        LFS_ASSERT_MSG(grad_corrected.is_valid() && grad_corrected.shape() == corrected.shape() &&
+                           grad_corrected.is_contiguous() &&
+                           grad_corrected.dtype() == lfs::core::DataType::Float32,
+                       "grad_corrected must be contiguous [3,H,W] Float32");
+        LFS_ASSERT_MSG(std::isfinite(weight) && weight >= 0.0f, "hinge weight must be finite >= 0");
+
+        const size_t H = corrected.shape()[1];
+        const size_t W = corrected.shape()[2];
+        ws.ensure_size(H, W);
+        if (!ws.censored_loss_scalar.is_valid()) {
+            ws.censored_loss_scalar = lfs::core::Tensor::empty(
+                {1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        }
+
+        const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
+        const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
+        lfs::core::Tensor base_contig;
+        const float* base_f32 = nullptr;
+        const uint8_t* base_u8 = nullptr;
+        if (base_weight.is_valid() && base_weight.numel() > 0) {
+            LFS_ASSERT_MSG(base_weight.ndim() == 2 && base_weight.shape()[0] == H && base_weight.shape()[1] == W,
+                           "base_weight shape must match image spatial dimensions");
+            base_contig = base_weight.is_contiguous() ? base_weight : base_weight.contiguous();
+            if (base_contig.dtype() == lfs::core::DataType::Float32) {
+                base_f32 = base_contig.ptr<float>();
+            } else {
+                LFS_ASSERT_MSG(base_contig.dtype() == lfs::core::DataType::UInt8 ||
+                                   base_contig.dtype() == lfs::core::DataType::Bool,
+                               "base_weight dtype must be Float32, UInt8, or Bool");
+                base_u8 = base_contig.ptr<uint8_t>();
+            }
+        }
+
+        if (gt_contig.dtype() == lfs::core::DataType::UInt8) {
+            lfs::training::kernels::launch_add_censored_clipping_hinge_u8(
+                corr_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), base_f32, base_u8,
+                grad_corrected.ptr<float>(), ws.reduce_temp.ptr<float>(), ws.censored_loss_scalar.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W), weight);
+        } else {
+            LFS_ASSERT_MSG(gt_contig.dtype() == lfs::core::DataType::Float32,
+                           "GT image dtype must be Float32 or UInt8");
+            lfs::training::kernels::launch_add_censored_clipping_hinge_f32(
+                corr_contig.ptr<float>(), gt_contig.ptr<float>(), base_f32, base_u8,
+                grad_corrected.ptr<float>(), ws.reduce_temp.ptr<float>(), ws.censored_loss_scalar.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W), weight);
+        }
+        return ws.censored_loss_scalar;
     }
 
 } // namespace lfs::training::losses

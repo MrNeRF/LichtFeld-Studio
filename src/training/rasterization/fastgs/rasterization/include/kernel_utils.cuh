@@ -893,6 +893,12 @@ namespace fast_lfs::rasterization::kernels {
         }
     };
 
+    // Spherical Dirichlet energy band weights l(l+1)/2 for canonical sequential
+    // cell_lin = coeff * 3 + rgb: l=1 (0..8) -> 1x, l=2 (9..23) -> 3x, l=3 (24..44) -> 6x.
+    __device__ __forceinline__ float sh_rest_band_weight(const uint cell_lin) {
+        return (cell_lin < 9u) ? 1.0f : ((cell_lin < 24u) ? 3.0f : 6.0f);
+    }
+
     // L2 pull of one shN-rest coefficient toward zero: adds its gradient to grad (unless the
     // colour gate blocks the channel) and returns its loss term.
     template <int ACTIVE_SH_BASES>
@@ -906,7 +912,8 @@ namespace fast_lfs::rasterization::kernels {
         constexpr uint kCoefficientCount = (ACTIVE_SH_BASES - 1u) * 3u;
         if (fused_adam.sh_rest_reg_weight <= 0.0f || cell_lin >= kCoefficientCount || n_primitives <= 0)
             return 0.0f;
-        const float reg_scale = fused_adam.sh_rest_reg_weight /
+        const float band_w = fused_adam.sh_rest_band_weighted ? sh_rest_band_weight(cell_lin) : 1.0f;
+        const float reg_scale = (fused_adam.sh_rest_reg_weight * band_w) /
                                 (static_cast<float>(n_primitives) * static_cast<float>(kCoefficientCount));
         if (colour_reg_mask & (1u << (cell_lin % 3u)))
             grad += 2.0f * reg_scale * value;
@@ -1886,6 +1893,7 @@ namespace fast_lfs::rasterization::kernels {
         float reg_scale;
         float bc2_sqrt_rcp;
         uint n_value_cells;
+        uint band_weighted;
     };
 
     // Fused single-read SH-rest view-direction backward + single-pass 8-bit joint Adam
@@ -2032,7 +2040,8 @@ namespace fast_lfs::rasterization::kernels {
                     float m_prev = (v_prev == 0.0f) ? 0.0f
                                                     : u_old * (sqrt_g2 + lfs::training::joint_adam::kEpsDevice);
 
-                    const float reg_scale = meta.reg_scale;
+                    const float band_w = (meta.band_weighted != 0u) ? sh_rest_band_weight(cell_lin) : 1.0f;
+                    const float reg_scale = meta.reg_scale * band_w;
                     const float bc2 = meta.bc2_sqrt_rcp;
                     const bool reg_on = (reg_scale > 0.0f) && ((flags & (1u << rgb)) != 0u);
                     if (lazy_decay1 < 1.0f) {
@@ -2170,6 +2179,7 @@ namespace fast_lfs::rasterization::kernels {
         const uint bidx,
         const uint sh_layout_slots,
         const float sh_rest_reg_weight,
+        const bool sh_rest_band_weighted,
         const float eps,
         const LazyAdamFactors& lazy,
         const float* __restrict__ s_sqrt_g2_lut) {
@@ -2280,7 +2290,8 @@ namespace fast_lfs::rasterization::kernels {
                                                 : (c == 2u)   ? pc_nonq16.z
                                                               : pc_nonq16.w;
                 }
-                const float g_reg_miss = (reg_scale > 0.0f) ? (2.0f * reg_scale * pci) : 0.0f;
+                const float band_w = sh_rest_band_weighted ? sh_rest_band_weight(cell_lin) : 1.0f;
+                const float g_reg_miss = (reg_scale > 0.0f) ? (2.0f * reg_scale * band_w * pci) : 0.0f;
                 const float sqrt_g2 = s_sqrt_g2_lut[s_q_in];
                 float v_prev = sqrt_g2 * sqrt_g2;
                 if (v_prev == 0.0f && g_reg_miss == 0.0f)

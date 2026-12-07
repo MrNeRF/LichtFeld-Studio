@@ -8,6 +8,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <gtest/gtest.h>
+#include <limits>
 
 namespace {
 
@@ -127,6 +128,238 @@ namespace {
             }
         }
         EXPECT_EQ(bg_count, 1);
+    }
+
+    TEST(SkyboxShellTest, UpperHemisphereFilterOmitsLowerCapAndHonorsMinRadius) {
+        auto sky = make_skybox(false);
+        sky.up_axis = {0.0f, 0.0f, 1.0f};
+        auto ref = make_ref_model();
+        lfs::core::SkyboxShellOptions opts{
+            .subdivisions = 4,
+            .min_elevation_sin = -0.02f,
+            .min_auto_radius = 150.0f};
+        auto shell = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), opts);
+        ASSERT_NE(shell, nullptr);
+        EXPECT_GT(shell->size(), 1000u);
+        EXPECT_LT(shell->size(), 1600u);
+
+        const auto means = shell->means().cpu().contiguous();
+        const float* m = means.ptr<float>();
+        const auto ref_means = ref->means().cpu().contiguous();
+        const float* rm = ref_means.ptr<float>();
+        glm::vec3 center(0.0f);
+        for (size_t i = 0; i < ref->size(); ++i)
+            center += glm::vec3(rm[i * 3], rm[i * 3 + 1], rm[i * 3 + 2]);
+        center /= static_cast<float>(ref->size());
+
+        for (size_t i = 0; i < shell->size(); ++i) {
+            const glm::vec3 rel = glm::vec3(m[i * 3], m[i * 3 + 1], m[i * 3 + 2]) - center;
+            const float dist = glm::length(rel);
+            EXPECT_GE(dist, 149.0f);
+            const glm::vec3 u = rel / dist;
+            EXPECT_GE(u.z, -0.021f);
+        }
+    }
+
+    TEST(SkyboxShellTest, LidarShellOptionsProduceValidUpperHemisphereAndUnitQuaternions) {
+        auto sky = make_skybox(false);
+        sky.up_axis = {0.0f, -1.0f, 0.0f};
+        auto ref = make_ref_model();
+
+        const auto opts = lfs::core::make_lidar_skybox_shell_options();
+        EXPECT_EQ(opts.subdivisions, 5);
+        EXPECT_FLOAT_EQ(opts.min_elevation_sin, 0.0f);
+        auto shell = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), opts);
+        ASSERT_NE(shell, nullptr);
+        EXPECT_GT(shell->size(), 4500u);
+        EXPECT_LT(shell->size(), 6000u);
+        EXPECT_EQ(shell->get_max_sh_degree(), 3);
+        EXPECT_GE(shell->shN().numel(), shell->size() * 45u);
+
+        const auto q_cpu = shell->rotation_raw().cpu().contiguous();
+        const float* qp = q_cpu.ptr<float>();
+        size_t zero_q = 0, nan_q = 0;
+        for (size_t i = 0; i < shell->size(); ++i) {
+            const float q0 = qp[i * 4 + 0], q1 = qp[i * 4 + 1], q2 = qp[i * 4 + 2], q3 = qp[i * 4 + 3];
+            const float n2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+            if (!std::isfinite(n2))
+                ++nan_q;
+            else if (n2 < 1e-12f)
+                ++zero_q;
+        }
+        EXPECT_EQ(zero_q, 0u);
+        EXPECT_EQ(nan_q, 0u);
+    }
+
+    TEST(SkyboxShellTest, ComputeBoundsFromShellRecoversFullSphereAndHemisphere) {
+        // Full sphere (SfM default) with off-origin center.
+        const auto sfm_sky = make_skybox(false);
+        auto ref = make_ref_model();
+        lfs::core::SkyboxShellOptions full_opts{
+            .subdivisions = 3,
+            .radius = 85.0f,
+            .center = {12.5f, -7.25f, 3.75f},
+            .auto_center = false,
+        };
+        auto full_shell = lfs::core::build_skybox_shell_splat_data(sfm_sky, ref.get(), full_opts);
+        ASSERT_NE(full_shell, nullptr);
+        const auto full_fit = lfs::core::compute_skybox_shell_bounds_from_shell(*full_shell);
+        ASSERT_TRUE(full_fit.has_value());
+        EXPECT_NEAR(full_fit->center[0], 12.5f, 1e-2f);
+        EXPECT_NEAR(full_fit->center[1], -7.25f, 1e-2f);
+        EXPECT_NEAR(full_fit->center[2], 3.75f, 1e-2f);
+        EXPECT_NEAR(full_fit->radius, 85.0f, 1e-2f);
+
+        // Upper hemisphere (LiDAR dome) with off-origin center — centroid != sphere center.
+        auto lidar_sky = make_skybox(false);
+        lidar_sky.up_axis = {0.0f, -1.0f, 0.0f};
+        lfs::core::SkyboxShellOptions hemi_opts = lfs::core::make_lidar_skybox_shell_options();
+        hemi_opts.subdivisions = 4;
+        hemi_opts.radius = 240.0f;
+        hemi_opts.center = {-18.0f, 5.5f, 42.0f};
+        hemi_opts.auto_center = false;
+        auto hemi_shell = lfs::core::build_skybox_shell_splat_data(lidar_sky, ref.get(), hemi_opts);
+        ASSERT_NE(hemi_shell, nullptr);
+        const auto hemi_fit = lfs::core::compute_skybox_shell_bounds_from_shell(*hemi_shell);
+        ASSERT_TRUE(hemi_fit.has_value());
+        EXPECT_NEAR(hemi_fit->center[0], -18.0f, 5e-2f);
+        EXPECT_NEAR(hemi_fit->center[1], 5.5f, 5e-2f);
+        EXPECT_NEAR(hemi_fit->center[2], 42.0f, 5e-2f);
+        EXPECT_NEAR(hemi_fit->radius, 240.0f, 5e-2f);
+
+        // Non-spherical small cloud must be rejected.
+        EXPECT_FALSE(lfs::core::compute_skybox_shell_bounds_from_shell(*ref).has_value());
+    }
+
+    TEST(SkyboxShellTest, WithoutSplatsOutsideSkyboxPrunesOutliersNonFiniteAndHonorsTransform) {
+        using namespace lfs::core;
+        constexpr size_t N = 7;
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+        // Sphere centered at (10, 0, 0), radius = 25.0:
+        // 0: (10, 0, 0)       -> inside (dist 0) -> KEEP
+        // 1: (35, 0, 0)       -> exact boundary (dist 25) -> KEEP (<= r^2)
+        // 2: (35.1, 0, 0)     -> outside (dist 25.1) -> PRUNE
+        // 3: (-100, 50, 200)  -> far outlier -> PRUNE
+        // 4: (nan, 0, 0)      -> non-finite -> PRUNE
+        // 5: (inf, 0, 0)      -> non-finite -> PRUNE
+        // 6: (12, 1, -1)      -> inside, soft-deleted beforehand -> DROPPED by without_splats_outside_skybox
+        const std::vector<float> means = {
+            10.0f, 0.0f, 0.0f,
+            35.0f, 0.0f, 0.0f,
+            35.1f, 0.0f, 0.0f,
+            -100.0f, 50.0f, 200.0f,
+            nan_v, 0.0f, 0.0f,
+            inf_v, 0.0f, 0.0f,
+            12.0f, 1.0f, -1.0f,
+        };
+        std::vector<float> rot(N * 4, 0.0f);
+        for (size_t i = 0; i < N; ++i)
+            rot[i * 4] = 1.0f;
+        SplatData model(
+            0, Tensor::from_vector(means, {N, 3}, Device::CUDA), Tensor::zeros({N, 1, 3}, Device::CUDA),
+            Tensor::empty({N, 0, 3}, Device::CUDA), Tensor::full({N, 3}, -3.0f, Device::CUDA),
+            Tensor::from_vector(rot, {N, 4}, Device::CUDA), Tensor::zeros({N, 1}, Device::CUDA), 5.0f,
+            SplatData::ShNLayout::Canonical);
+        model.soft_delete(Tensor::from_vector(
+            std::vector<bool>{false, false, false, false, false, false, true}, {N}, Device::CUDA));
+
+        const SkyboxShellBounds bounds{.center = {10.0f, 0.0f, 0.0f}, .radius = 25.0f};
+        const auto mask = skybox_outside_mask(model, bounds).cpu();
+        const bool* mp = mask.ptr<bool>();
+        EXPECT_FALSE(mp[0]);
+        EXPECT_FALSE(mp[1]);
+        EXPECT_TRUE(mp[2]);
+        EXPECT_TRUE(mp[3]);
+        EXPECT_TRUE(mp[4]);
+        EXPECT_TRUE(mp[5]);
+        EXPECT_FALSE(mp[6]); // already soft-deleted rows are excluded from outside mask
+
+        const auto pruned = without_splats_outside_skybox(model, bounds);
+        ASSERT_TRUE(pruned.has_value());
+        EXPECT_EQ(pruned->size(), 2u);
+        const auto kept_m = pruned->means().cpu().contiguous();
+        EXPECT_FLOAT_EQ(kept_m.ptr<float>()[0], 10.0f);
+        EXPECT_FLOAT_EQ(kept_m.ptr<float>()[3], 35.0f);
+
+        // With all remaining splats already inside, returns std::nullopt (no-op).
+        EXPECT_FALSE(without_splats_outside_skybox(*pruned, bounds).has_value());
+
+        // Never deletes all remaining live splats when a huge transform puts every point outside.
+        const glm::mat4 far_shift = glm::translate(glm::mat4{1.0f}, glm::vec3{500.0f, 0.0f, 0.0f});
+        EXPECT_FALSE(without_splats_outside_skybox(*pruned, bounds, far_shift).has_value());
+
+        // Divergent transform that shifts only row 1 outside while keeping row 0 inside:
+        const glm::mat4 small_shift = glm::translate(glm::mat4{1.0f}, glm::vec3{2.0f, 0.0f, 0.0f});
+        const auto shifted_pruned = without_splats_outside_skybox(*pruned, bounds, small_shift);
+        ASSERT_TRUE(shifted_pruned.has_value());
+        EXPECT_EQ(shifted_pruned->size(), 1u);
+        EXPECT_FLOAT_EQ(shifted_pruned->means().cpu().ptr<float>()[0], 10.0f);
+    }
+
+    TEST(SkyboxShellTest, UpsertSkyboxBackgroundNodePreservesAnchorModelAndPinsBounds) {
+        using namespace lfs::core;
+        // Build an SfM-like model: 2500 core splats near origin + 2 far outliers (<0.1% tail)
+        // that lie outside the p99.5/p99.9 auto-fit skybox dome.
+        constexpr size_t kCore = 2500;
+        constexpr size_t kOutliers = 2;
+        constexpr size_t N = kCore + kOutliers;
+        std::vector<float> means(N * 3, 0.0f);
+        std::vector<float> rot(N * 4, 0.0f);
+        for (size_t i = 0; i < kCore; ++i) {
+            const float a = static_cast<float>(i) * 0.105f;
+            means[i * 3 + 0] = 2.0f * std::cos(a);
+            means[i * 3 + 1] = 0.5f * std::sin(a);
+            means[i * 3 + 2] = 2.0f * std::sin(a);
+            rot[i * 4] = 1.0f;
+        }
+        for (size_t i = 0; i < kOutliers; ++i) {
+            const size_t idx = kCore + i;
+            means[idx * 3 + 0] = 500.0f + static_cast<float>(i) * 50.0f;
+            means[idx * 3 + 1] = 0.0f;
+            means[idx * 3 + 2] = 0.0f;
+            rot[idx * 4] = 1.0f;
+        }
+        auto model = std::make_unique<SplatData>(
+            3, Tensor::from_vector(means, {N, 3}, Device::CUDA), Tensor::zeros({N, 1, 3}, Device::CUDA),
+            Tensor::zeros({N, 15, 3}, Device::CUDA), Tensor::full({N, 3}, -4.0f, Device::CUDA),
+            Tensor::from_vector(rot, {N, 4}, Device::CUDA), Tensor::zeros({N, 1}, Device::CUDA), 5.0f,
+            SplatData::ShNLayout::Canonical);
+
+        const auto sfm_sky = make_skybox(false);
+        const SkyboxShellOptions sfm_opts{.subdivisions = 3};
+        const auto expected_bounds = compute_skybox_shell_bounds(model.get(), sfm_opts, &sfm_sky);
+        ASSERT_LT(expected_bounds.radius, 400.0f);
+
+        Scene scene;
+        const auto model_id = scene.addSplat("Model", std::move(model));
+        ASSERT_NE(model_id, NULL_NODE);
+        scene.setTrainingModelNode(model_id);
+
+        const auto bg_id = upsert_skybox_background_node(scene, sfm_sky, sfm_opts);
+        ASSERT_NE(bg_id, NULL_NODE);
+
+        // Upsert must NOT silently mutate the anchor model (preserves resumable user-stopped runs).
+        const auto* anchor = scene.getNodeById(model_id);
+        ASSERT_NE(anchor, nullptr);
+        ASSERT_NE(anchor->model, nullptr);
+        EXPECT_EQ(anchor->model->size(), N);
+        EXPECT_EQ(anchor->model->visible_count(), N);
+
+        // Explicit pruning via without_splats_outside_skybox drops exactly the 2 far outliers.
+        const auto pruned = without_splats_outside_skybox(*anchor->model, expected_bounds);
+        ASSERT_TRUE(pruned.has_value());
+        EXPECT_EQ(pruned->size(), kCore);
+
+        // Verify pinned snapshot bounds prevent radius drift if recomputed after pruning.
+        auto pinned_sky = sfm_sky;
+        pinned_sky.shell_center = expected_bounds.center;
+        pinned_sky.shell_radius = expected_bounds.radius;
+        const auto pinned_bounds = compute_skybox_shell_bounds(&(*pruned), sfm_opts, &pinned_sky);
+        EXPECT_FLOAT_EQ(pinned_bounds.center[0], expected_bounds.center[0]);
+        EXPECT_FLOAT_EQ(pinned_bounds.center[1], expected_bounds.center[1]);
+        EXPECT_FLOAT_EQ(pinned_bounds.center[2], expected_bounds.center[2]);
+        EXPECT_FLOAT_EQ(pinned_bounds.radius, expected_bounds.radius);
     }
 
 } // namespace

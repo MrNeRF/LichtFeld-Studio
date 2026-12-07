@@ -80,6 +80,11 @@ namespace lfs::python {
 
     std::any resolve_optimization_builtin_default(const PropertyMeta& meta, const OptimizationParameters& active) {
         auto source = OptimizationParameters::defaults_for_strategy(active.strategy);
+        if (meta.id != "training_profile" &&
+            core::param::canonical_training_profile_name(active.training_profile) ==
+                core::param::kTrainingProfileLidar) {
+            source.apply_training_profile(core::param::kTrainingProfileLidar);
+        }
         // Capacity-dependent defaults follow the current capacity, not edited rates.
         if (meta.id != "max_cap")
             source.max_cap = active.max_cap;
@@ -402,6 +407,37 @@ namespace lfs::python {
                 get_default_params() = core::param::OptimizationParameters::defaults_for_strategy(canonical_strategy);
             }
         }
+
+        void set_active_training_profile(const std::string_view profile) {
+            const auto canonical = core::param::canonical_training_profile_name(profile);
+            if (canonical.empty())
+                throw std::invalid_argument("training_profile must be 'sfm' or 'lidar'");
+            if (const auto meta = PropertyRegistry::instance().get_property("optimization", "training_profile");
+                meta && meta->needs_restart()) {
+                if (const auto* tm = get_trainer_manager()) {
+                    const auto* current_params = get_parameter_manager()
+                                                     ? &get_parameter_manager()->getActiveParams()
+                                                     : &get_default_params();
+                    const std::any current_val = current_params->training_profile;
+                    const std::any new_val = std::string(canonical);
+                    if (!tm->canChangeProperty(*meta, current_val, new_val)) {
+                        throw std::invalid_argument(
+                            LOCF("training.reset_before_param_change", core::prop::property_display_name(*meta)));
+                    }
+                }
+            }
+            modify_params([target = std::string(canonical)](auto& p) {
+                auto candidate = p;
+                candidate.apply_training_profile(target);
+                if (const auto error = candidate.validate(); !error.empty())
+                    throw std::invalid_argument(error);
+                if (const auto* tm = get_trainer_manager()) {
+                    if (auto error = tm->validateTemporalOptimizationEdit(candidate); !error.empty())
+                        throw std::invalid_argument(error);
+                }
+                p = std::move(candidate);
+            });
+        }
     } // namespace
 
     bool PyOptimizationParams::has_params() const {
@@ -509,6 +545,10 @@ namespace lfs::python {
             set_active_strategy(nb::cast<std::string>(value));
             const std::any new_value = params().strategy;
             PropertyRegistry::instance().notify("optimization", prop_id, old_value, new_value);
+            return;
+        }
+        if (prop_id == "training_profile") {
+            set_active_training_profile(nb::cast<std::string>(value));
             return;
         }
 
@@ -665,7 +705,18 @@ namespace lfs::python {
             throw std::runtime_error("Property is read-only: " + prop_id);
         }
 
-        const auto default_source = copy_optimization_default_source();
+        if (prop_id == "training_profile") {
+            set_active_training_profile(core::param::kTrainingProfileSfm);
+            return;
+        }
+
+        auto default_source = copy_optimization_default_source();
+        if (core::param::canonical_training_profile_name(params().training_profile) ==
+                core::param::kTrainingProfileLidar &&
+            core::param::canonical_training_profile_name(default_source.training_profile) !=
+                core::param::kTrainingProfileLidar) {
+            default_source.apply_training_profile(core::param::kTrainingProfileLidar);
+        }
         std::any default_val = resolve_optimization_default(*meta, default_source);
         if (is_mrnf_strategy(default_source.strategy) &&
             (prop_id == "grow_fraction" || prop_id == "shs_lr")) {
@@ -1330,8 +1381,17 @@ namespace lfs::python {
             .def_prop_rw("use_alpha_as_mask", [](PyOptimizationParams& self) { return self.params().use_alpha_as_mask; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_alpha_as_mask = v; }); }, "Use alpha channel from RGBA images as mask source")
             .def_prop_rw("use_depth_loss", [](PyOptimizationParams& self) { return self.params().use_depth_loss; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_depth_loss = v; }); }, "Load depth maps and use depth-map supervision during training")
             .def_prop_rw("depth_loss_weight", [](PyOptimizationParams& self) { return self.params().depth_loss_weight; }, [](PyOptimizationParams& self, float v) { self.set("depth_loss_weight", nb::cast(v)); }, "Weight for depth-map supervision")
-            .def_prop_rw("depth_loss_mode", [](PyOptimizationParams& self) { return self.params().depth_loss_mode; }, [](PyOptimizationParams&, const std::string& v) { modify_params([v](auto& p) { p.depth_loss_mode = v; }); }, "Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', or 'ssi-depth'")
+            .def_prop_rw("depth_loss_mode", [](PyOptimizationParams& self) { return self.params().depth_loss_mode; }, [](PyOptimizationParams&, const std::string& v) { modify_params([v](auto& p) { p.depth_loss_mode = v; }); }, "Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', 'ssi-depth', or 'metric'")
             .def_prop_rw("depth_auto_generate", [](PyOptimizationParams& self) { return self.params().depth_auto_generate; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.depth_auto_generate = v; }); }, "Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder")
+            .def_prop_rw("training_profile", [](PyOptimizationParams& self) { return self.params().training_profile; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, "Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)")
+            .def("apply_training_profile", [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, nb::arg("profile"), "Apply a named training profile ('sfm' or 'lidar')")
+            .def_prop_rw("flat_init", [](PyOptimizationParams& self) { return self.params().flat_init; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.flat_init = v; }); }, "Initialize Gaussians as flat surfels aligned to point cloud surface normals")
+            .def_prop_rw("flat_init_ratio", [](PyOptimizationParams& self) { return self.params().flat_init_ratio; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_ratio", nb::cast(v)); }, "Initial normal-to-tangent thickness ratio when flat_init is enabled")
+            .def_prop_rw("flat_init_tangent_scale", [](PyOptimizationParams& self) { return self.params().flat_init_tangent_scale; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_tangent_scale", nb::cast(v)); }, "Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled")
+            .def_prop_rw("max_flatness_ratio", [](PyOptimizationParams& self) { return self.params().max_flatness_ratio; }, [](PyOptimizationParams& self, float v) { self.set("max_flatness_ratio", nb::cast(v)); }, "Hard cap on s_min/s_mid flatness ratio enforced during training (0 disables)")
+            .def_prop_rw("use_lidar_priors", [](PyOptimizationParams& self) { return self.params().use_lidar_priors; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_lidar_priors = v; }); }, "Project metric depth and surface normal priors on GPU directly from the seed LiDAR point cloud")
+            .def_prop_rw("lidar_solid_field", [](PyOptimizationParams& self) { return self.params().lidar_solid_field; }, [](PyOptimizationParams& self, bool v) { self.set("lidar_solid_field", nb::cast(v)); }, "Enable LiDAR Solid Field (analytic TSDF, foreground/sky labels, planar gap bridging)")
+            .def_prop_rw("lidar_solid_opacity", [](PyOptimizationParams& self) { return self.params().lidar_solid_opacity; }, [](PyOptimizationParams& self, float v) { self.set("lidar_solid_opacity", nb::cast(v)); }, "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)")
             .def_prop_rw("use_normal_loss", [](PyOptimizationParams& self) { return self.params().use_normal_loss; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_normal_loss = v; }); }, "Load normal maps and use normal-map supervision during training")
             .def_prop_rw("normal_auto_generate", [](PyOptimizationParams& self) { return self.params().normal_auto_generate; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.normal_auto_generate = v; }); }, "Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution")
             .def_prop_rw("normal_loss_weight", [](PyOptimizationParams& self) { return self.params().normal_loss_weight; }, [](PyOptimizationParams& self, float v) { self.set("normal_loss_weight", nb::cast(v)); }, "Weight for prior normal supervision")

@@ -393,6 +393,15 @@ class SlamHandoffMixin:
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
             if params and params.has_params():
+                is_lidar = bool(
+                    float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+                    or (getattr(self, "info", None) or {}).get("has_lidar", False)
+                )
+                if hasattr(params, "apply_training_profile"):
+                    if is_lidar:
+                        params.apply_training_profile("lidar")
+                    elif getattr(params, "training_profile", "sfm") == "lidar":
+                        params.apply_training_profile("sfm")
                 params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
                 params.gut = False
                 params.undistort = True
@@ -519,11 +528,26 @@ class SlamHandoffMixin:
         params = lf.optimization_params()
         if not params or not params.has_params():
             return
+        is_lidar_profile = (
+            getattr(params, "training_profile", "sfm") == "lidar"
+            or bool(getattr(params, "use_lidar_priors", False))
+        )
+        active_cams = max(
+            0,
+            int(self.handoff_counts.get("cameras", 0)) - int(self.handoff_counts.get("disabled", 0)),
+        )
+        # Wide-FOV LiDAR fisheye rigs split into ~5 pinhole views per photo; scale iterations for large
+        # LiDAR captures so every view receives enough draws (~9-10 draws/view, capped at 90k).
+        if is_lidar_profile and active_cams > 0:
+            scaled_iters = ((active_cams * 45 + 4999) // 5000) * 5000
+            target_iters = min(90000, max(TRAIN_ITERATIONS, scaled_iters))
+        else:
+            target_iters = TRAIN_ITERATIONS
         try:
             if hasattr(params, "set_scaled_iterations"):
-                params.set_scaled_iterations(TRAIN_ITERATIONS)
+                params.set_scaled_iterations(target_iters)
             else:
-                params.iterations = TRAIN_ITERATIONS
+                params.iterations = target_iters
             self.handoff_counts["iterations"] = int(params.iterations)
-        except Exception:
-            pass
+        except Exception as exc:
+            lf.log.warn(f"CaptureStudio: failed to set iteration budget ({target_iters}): {exc}")

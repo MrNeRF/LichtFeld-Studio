@@ -4,11 +4,13 @@
 
 #include "core/environment.hpp"
 #include "core/scene.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/tensor.hpp"
 #include "gui/gallery_scene_publication.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/sogs.hpp"
 #include "io/formats/spz.hpp"
+#include "io/loader.hpp"
 #include "io/project_document.hpp"
 #include "licht_test_support.hpp"
 #include "project/session_state.hpp"
@@ -1068,4 +1070,208 @@ TEST(GalleryProjectExportTest, MissingAndExternalPayloadsGiveSpecificFallbackErr
         }
         EXPECT_FALSE(std::filesystem::exists(temporary.path / "refused.scene"));
     }
+}
+
+TEST(GalleryScenePublicationTest, MergesModelAndSkyboxBackgroundIntoSingleFileAcrossAllFormats) {
+    TemporaryDirectory temporary;
+    const auto shared_transform = glm::translate(glm::mat4{1.0f}, glm::vec3{1.5f, -2.0f, 3.25f});
+    auto loader = lfs::io::Loader::create();
+
+    for (const auto& [format, expected_kind] : std::vector<std::pair<ExportFormat, std::string>>{
+             {ExportFormat::GALLERY_SCENE, "ply"},
+             {ExportFormat::GALLERY_SOG, "sog"},
+             {ExportFormat::GALLERY_SSOG, "ssog"},
+             {ExportFormat::GALLERY_SPZ, "spz"}}) {
+        auto model_snap = cpu_snapshot(shared_transform);
+        Scene::SplatSnapshot bg_snap;
+        bg_snap.data = std::shared_ptr<SplatData>(make_splat(5).release());
+        bg_snap.world_transform = shared_transform;
+        bg_snap.row_count = static_cast<std::size_t>(bg_snap.data->size());
+        bg_snap.active_sh_degree = bg_snap.data->get_active_sh_degree();
+
+        auto request = base_request(temporary.path / ("merged-" + expected_kind + ".scene"), format);
+        request.nodes.push_back(GalleryScenePublishNode{
+            .snapshot = std::move(model_snap),
+            .name = "Trained Model",
+            // Even if the model carries a reusable single-node asset, merging with Background must re-encode.
+            .encoded = owned_asset(expected_kind, unique_encoded_bytes(0x44), fixed_uuid(60)),
+        });
+        request.nodes.push_back(GalleryScenePublishNode{
+            .snapshot = std::move(bg_snap),
+            .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+            .encoded = std::nullopt,
+        });
+
+        writeGalleryScenePublication(request, {}, {});
+
+        const auto published = read_published_node(request.path);
+        EXPECT_EQ(published.source_kind, expected_kind);
+        EXPECT_EQ(published.sidecar, "0." + expected_kind);
+        EXPECT_EQ(published.publication_count, 13u);
+        EXPECT_FALSE(std::filesystem::exists(request.path / ("1." + expected_kind)));
+
+        std::array<float, 16> expected_transform{};
+        std::memcpy(expected_transform.data(), &shared_transform[0][0], sizeof(expected_transform));
+        EXPECT_EQ(published.local_transform, expected_transform);
+
+        auto document = require_result_ptr(ProjectDocument::open(request.path / "project.licht"));
+        const auto graph_nodes = require_result(document->scene_graph().nodes());
+        ASSERT_EQ(graph_nodes.size(), 1u);
+        EXPECT_EQ(graph_nodes.front().name, "Trained Model");
+
+        const auto loaded = loader->load(request.path / published.sidecar);
+        ASSERT_TRUE(loaded.has_value()) << expected_kind << ": " << loaded.error().message;
+        const auto* splat = std::get_if<std::shared_ptr<SplatData>>(&loaded->data);
+        ASSERT_NE(splat, nullptr);
+        ASSERT_NE(*splat, nullptr);
+        EXPECT_EQ((*splat)->size(), 13u) << expected_kind;
+    }
+}
+
+TEST(GalleryScenePublicationTest, MergesDivergentTransformsAndSoftDeletesWithBackground) {
+    TemporaryDirectory temporary;
+    auto model_snap = cpu_snapshot(glm::translate(glm::mat4{1.0f}, glm::vec3{10.0f, 0.0f, 0.0f}));
+    lfs::core::Tensor del = lfs::core::Tensor::zeros_bool({8}, model_snap.data->means().device());
+    del.slice(0, 0, 2).copy_from(lfs::core::Tensor::ones_bool({2}, model_snap.data->means().device()));
+    model_snap.data->soft_delete(del);
+
+    Scene::SplatSnapshot bg_snap;
+    bg_snap.data = std::shared_ptr<SplatData>(make_splat(4).release());
+    bg_snap.world_transform = glm::translate(glm::mat4{1.0f}, glm::vec3{-5.0f, 0.0f, 0.0f});
+    bg_snap.row_count = static_cast<std::size_t>(bg_snap.data->size());
+    bg_snap.active_sh_degree = bg_snap.data->get_active_sh_degree();
+
+    auto request = base_request(temporary.path / "divergent-bg.scene", ExportFormat::GALLERY_SCENE);
+    // Put Background first to verify primary non-background naming is still preserved.
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(bg_snap),
+        .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+    });
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(model_snap),
+        .name = "Trained Model",
+    });
+
+    writeGalleryScenePublication(request, {}, {});
+
+    const auto published = read_published_node(request.path);
+    EXPECT_EQ(published.source_kind, "ply");
+    EXPECT_EQ(published.publication_count, 10u);
+    std::array<float, 16> identity{};
+    const glm::mat4 eye{1.0f};
+    std::memcpy(identity.data(), &eye[0][0], sizeof(identity));
+    EXPECT_EQ(published.local_transform, identity);
+
+    auto document = require_result_ptr(ProjectDocument::open(request.path / "project.licht"));
+    const auto graph_nodes = require_result(document->scene_graph().nodes());
+    ASSERT_EQ(graph_nodes.size(), 1u);
+    EXPECT_EQ(graph_nodes.front().name, "Trained Model");
+}
+
+TEST(GalleryProjectExportTest, SavedProjectWithSkyboxBackgroundPublishesAsSingleMergedFile) {
+    TemporaryDirectory temporary;
+    const auto source_path = temporary.path / "with_bg.licht";
+    std::filesystem::copy_file(portable_fixture("multi"), source_path);
+    {
+        auto source = require_result(ProjectDocument::open(source_path));
+        auto records = require_result(source.scene_graph().nodes());
+        ASSERT_EQ(records.size(), 2u);
+        records[0].name = "Model";
+        records[1].name = std::string(lfs::core::kSkyboxBackgroundNodeName);
+        require_status(source.edit_scene_graph().upsert_node(records[0]));
+        require_status(source.edit_scene_graph().upsert_node(records[1]));
+        (void)require_result(source.save(source_path));
+    }
+
+    GalleryScenePublishRequest publication;
+    std::string commit;
+    prepareGalleryProjectPublication(
+        {source_path, temporary.path / "saved-bg-ssog.scene", ExportFormat::GALLERY_SSOG, ""},
+        publication, commit);
+    ASSERT_EQ(publication.nodes.size(), 2u);
+
+    writeGalleryScenePublication(publication, {}, {});
+    const auto published = read_published_node(publication.path);
+    EXPECT_EQ(published.source_kind, "ssog");
+    EXPECT_EQ(published.sidecar, "0.ssog");
+    EXPECT_GT(published.publication_count, 0u);
+    EXPECT_FALSE(std::filesystem::exists(publication.path / "1.ssog"));
+
+    auto document = require_result_ptr(ProjectDocument::open(publication.path / "project.licht"));
+    const auto graph_nodes = require_result(document->scene_graph().nodes());
+    ASSERT_EQ(graph_nodes.size(), 1u);
+    EXPECT_EQ(graph_nodes.front().name, "Model");
+}
+
+TEST(GalleryScenePublicationTest, MergesModelAndRealSkyboxShellPruningSplatsOutsideDome) {
+    TemporaryDirectory temporary;
+    // Model has 6 splats inside a radius-40 sphere and 3 far outliers at dist > 200.
+    constexpr std::size_t kInBounds = 6;
+    constexpr std::size_t kOutliers = 3;
+    constexpr std::size_t N = kInBounds + kOutliers;
+    std::vector<float> means(N * 3, 0.0f);
+    std::vector<float> rots(N * 4, 0.0f);
+    for (std::size_t i = 0; i < kInBounds; ++i) {
+        means[i * 3 + 0] = static_cast<float>(i) * 1.5f;
+        means[i * 3 + 1] = 0.0f;
+        means[i * 3 + 2] = 0.0f;
+        rots[i * 4] = 1.0f;
+    }
+    for (std::size_t i = 0; i < kOutliers; ++i) {
+        const std::size_t idx = kInBounds + i;
+        means[idx * 3 + 0] = 250.0f + static_cast<float>(i) * 30.0f;
+        rots[idx * 4] = 1.0f;
+    }
+    auto model_splat = std::make_shared<SplatData>(
+        3, lfs::core::Tensor::from_vector(means, {N, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 1, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 15, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::full({N, 3}, -3.0f, lfs::core::Device::CPU),
+        lfs::core::Tensor::from_vector(rots, {N, 4}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 1}, lfs::core::Device::CPU), 10.0f,
+        SplatData::ShNLayout::Canonical);
+
+    lfs::core::SkyboxSHSnapshot sky{.degree = 3, .revision = 1u};
+    constexpr float kShC0 = 0.28209479177387814f;
+    sky.coeffs[0] = (0.55f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    sky.coeffs[1] = (0.68f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    sky.coeffs[2] = (0.85f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    auto bg_splat = lfs::core::build_skybox_shell_splat_data(
+        sky, nullptr,
+        lfs::core::SkyboxShellOptions{
+            .subdivisions = 3,
+            .radius = 40.0f,
+            .center = {0.0f, 0.0f, 0.0f},
+            .auto_center = false,
+            .device = lfs::core::Device::CPU,
+        });
+    ASSERT_NE(bg_splat, nullptr);
+    const std::size_t bg_count = bg_splat->size();
+
+    Scene::SplatSnapshot model_snap;
+    model_snap.data = model_splat;
+    model_snap.world_transform = glm::mat4{1.0f};
+    model_snap.row_count = model_splat->size();
+    model_snap.active_sh_degree = model_splat->get_active_sh_degree();
+
+    Scene::SplatSnapshot bg_snap;
+    bg_snap.data = std::shared_ptr<SplatData>(bg_splat.release());
+    bg_snap.world_transform = glm::mat4{1.0f};
+    bg_snap.row_count = bg_count;
+    bg_snap.active_sh_degree = bg_snap.data->get_active_sh_degree();
+
+    auto request = base_request(temporary.path / "skybox-pruned.scene", ExportFormat::GALLERY_SCENE);
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(model_snap),
+        .name = "SfM Model",
+    });
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(bg_snap),
+        .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+    });
+
+    writeGalleryScenePublication(request, {}, {});
+
+    const auto published = read_published_node(request.path);
+    EXPECT_EQ(published.publication_count, kInBounds + bg_count);
 }

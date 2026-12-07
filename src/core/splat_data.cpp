@@ -3139,6 +3139,24 @@ namespace lfs::core {
                 LOG_DEBUG("Computing and filling values...");
             }
 
+            const auto apply_flat_init = [&](Tensor& means_t, Tensor& scaling_t, Tensor& rotation_t) {
+                if (!params.optimization.flat_init || params.optimization.random) {
+                    return;
+                }
+                cuda::init_flat_surfel_rotations_and_scales(
+                    means_t, pcd.normals, scaling_t, rotation_t,
+                    params.optimization.flat_init_ratio,
+                    params.optimization.flat_init_tangent_scale,
+                    1e-4f,
+                    /*geometry_adaptive=*/params.optimization.use_lidar_priors);
+                LOG_INFO("Flat surfel init applied to {} splats (normals={}, ratio={:.3f}, tangent_mult={:.2f}, adaptive={})",
+                         num_points,
+                         pcd.normals.is_valid() && pcd.normals.size(0) == num_points ? "pointcloud" : "knn_pca",
+                         params.optimization.flat_init_ratio,
+                         params.optimization.flat_init_tangent_scale,
+                         params.optimization.use_lidar_priors);
+            };
+
             if (capacity > 0) {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
@@ -3161,6 +3179,7 @@ namespace lfs::core {
 
                 rotation_.zero_();
                 rotation_.slice(1, 0, 1).fill_(1.0f);
+                apply_flat_init(means_, scaling_, rotation_);
 
                 const float init_opacity = std::clamp(params.optimization.init_opacity, 1e-7f, 1.0f - 1e-7f);
                 opacity_.fill_(std::log(init_opacity / (1.0f - init_opacity)));
@@ -3198,6 +3217,7 @@ namespace lfs::core {
 
                 auto rotation_temp = Tensor::zeros({num_points, 4}, Device::CUDA);
                 rotation_temp.slice(1, 0, 1).fill_(1.0f);
+                apply_flat_init(means_temp, scaling_temp, rotation_temp);
 
                 const float init_opacity = std::clamp(params.optimization.init_opacity, 1e-7f, 1.0f - 1e-7f);
                 auto opacity_temp = Tensor::full({num_points, 1},

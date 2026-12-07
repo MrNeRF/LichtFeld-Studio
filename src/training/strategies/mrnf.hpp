@@ -143,6 +143,11 @@ namespace lfs::training {
             int backward_iter, bool allow_noise, void* stream, FastGSFusedMrnfHooks& out) override;
         void commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& prepared, void* stream) override;
         lfs::core::Tensor blend_peak_scratch(int iter) override;
+        void set_raw_support_mask(lfs::core::Tensor mask) override { _raw_support_mask = std::move(mask); }
+        void set_flat_class_mask(lfs::core::Tensor mask) override { _flat_class_mask = std::move(mask); }
+        size_t append_external_zone_b_seeds(const std::vector<float>& means,
+                                            const std::vector<float>& colors,
+                                            const std::vector<float>& log_scales) override;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -207,6 +212,10 @@ namespace lfs::training {
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
+        [[nodiscard]] bool surfel_mode() const noexcept {
+            return _params && _params->use_lidar_priors &&
+                   _params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f;
+        }
         void fold_need_into_refine_weights();
         [[nodiscard]] int exchange_warmup_windows() const;
         [[nodiscard]] size_t exchange_quota(int iter, size_t active, size_t freed) const;
@@ -224,6 +233,8 @@ namespace lfs::training {
 
         // Retire quota and keep covered (mrnf_retire.cpp).
         [[nodiscard]] bool peak_rows_on() const;
+        [[nodiscard]] double peak_half_life_steps() const;
+        [[nodiscard]] int min_retire_iter() const;
         // Sizes the peak rows to the model (new rows zero), or drops them without peak rows.
         void ensure_peak_rows();
         // The retire start and the peak rows: version 4 sections end with them, the trailing state holds them since.
@@ -276,7 +287,7 @@ namespace lfs::training {
         void reset_edge_accumulator();
         void start_blob_seeding();
         void cancel_blob_seeding();
-        void append_blob_seeds(BlobSeeds seeds);
+        size_t append_blob_seeds(BlobSeeds seeds);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
         void refresh_camera_hull();
         void refresh_far_field_mask(size_t n);
@@ -370,6 +381,8 @@ namespace lfs::training {
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
+        lfs::core::Tensor _raw_support_mask;                                    // [N] bool raw LiDAR sub-voxel mask
+        lfs::core::Tensor _flat_class_mask;                                     // [N] bool planar SOLID surfel mask
 
         DensifyNScratch _densify_n_scratch;
         lfs::core::Tensor _refine_counts_dev;

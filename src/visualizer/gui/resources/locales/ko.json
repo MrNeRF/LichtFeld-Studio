@@ -939,7 +939,15 @@
       "invert_masks": "마스크 의미를 반전합니다. 흑백 마스크에서 마스크 영역이 반대 색으로 표시되어 있을 때 사용합니다.",
       "use_alpha_as_mask": "image transparency 를 training mask 로 사용합니다. RGBA images 에 이미 mask 가 들어 있고 separate mask files 가 필요 없을 때 사용합니다.",
       "steps_scaler": "step-based training settings 를 함께 scaling 합니다. Auto mode 는 활성 training image 당 약 100 iterations 를 사용하며, 최소 30,000 iterations 입니다. 시간 데이터 세트에서 자동 모드는 서로 다른 활성 촬영 시점마다 100회씩, 전체 최소 6,000회 반복합니다.",
-      "densify_vram": "VRAM이 부족해지기 전까지 밀도화가 얼마나 더 늘어날 수 있는지를 리파인마다 측정합니다. 막대는 현재 가우시안 수와 들어갈 수 있는 최대 수를 비교합니다. 학습 단계와 리파인을 위해 항상 일부 VRAM을 비워 둡니다."
+      "densify_vram": "VRAM이 부족해지기 전까지 밀도화가 얼마나 더 늘어날 수 있는지를 리파인마다 측정합니다. 막대는 현재 가우시안 수와 들어갈 수 있는 최대 수를 비교합니다. 학습 단계와 리파인을 위해 항상 일부 VRAM을 비워 둡니다.",
+      "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
+      "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
+      "lidar_solid_opacity": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables).",
+      "max_flatness_ratio": "Hard upper bound on s_min / s_mid enforced after optimization and refinement steps to keep Gaussians flat along surfaces (0 disables).",
+      "flat_init": "Initializes Gaussians as flat surfels aligned to point-cloud surface normals (or GPU kNN PCA normals if unoriented).",
+      "flat_init_ratio": "Initial normal-to-tangent thickness ratio when Flat Surfel Init is enabled.",
+      "flat_init_tangent_scale": "Tangent disk radius multiplier relative to local kNN point spacing when Flat Surfel Init is enabled."
     },
     "section.masking": "마스크 설정",
     "section.thresholds": "임계값",
@@ -973,7 +981,13 @@
     "distorted_warning.title": "왜곡된 이미지 감지됨",
     "distorted_warning.message": "왜곡된 이미지가 감지되었습니다. 왜곡이 있는 카메라로 학습하려면 왜곡 보정 또는 GUT를 활성화하세요.",
     "distorted_warning.btn_undistort": "왜곡 보정",
-    "distorted_warning.btn_gut": "GUT"
+    "distorted_warning.btn_gut": "GUT",
+    "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
+    "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
+    "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "options.depth_loss.metric": "Metric (meters)",
+    "options.training_profile.sfm": "SfM",
+    "options.training_profile.lidar": "LiDAR"
   },
   "rendering": "렌더링",
   "scene": {
@@ -2206,7 +2220,15 @@
     "prune_opacity": "불투명도 가지치기:",
     "ppisp_settings": "PPISP 설정",
     "ppisp_enable_controller": "컨트롤러 활성화:",
-    "disabled": "비활성화됨"
+    "disabled": "비활성화됨",
+    "training_profile": "Profile:",
+    "use_lidar_priors": "  LiDAR GPU Priors:",
+    "lidar_solid_field": "  LiDAR Solid Field:",
+    "lidar_solid_opacity": "  LiDAR Solid Opacity:",
+    "max_flatness_ratio": "  Max Flatness Ratio:",
+    "flat_init": "Flat Surfel Init:",
+    "flat_init_ratio": "  Flat Init Ratio:",
+    "flat_init_tangent_scale": "  Tangent Scale:"
   },
   "image_preview": {
     "resize_thumbnails": "드래그하여 썸네일 크기 조정, 두 번 클릭하여 초기화",

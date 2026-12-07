@@ -21,6 +21,7 @@
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
@@ -30,6 +31,7 @@
 #include "kernels/gradient_residual.hpp"
 #include "kernels/thin_structure.hpp"
 #include "lfs/kernels/ssim.cuh"
+#include "lidar_prior_projector.hpp"
 #include "losses/mask_loss.hpp"
 #include "losses/photometric_loss.hpp"
 #include "metrics/metrics.hpp"
@@ -649,7 +651,7 @@ namespace lfs::training {
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
 
         BackgroundSH& ensure_skybox();
-        void publish_skybox_snapshot();
+        void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
@@ -803,6 +805,13 @@ namespace lfs::training {
             AdamOptimizer& optimizer);
         // Removes the splats outside the training crop box (inside it when inverse).
         [[nodiscard]] lfs::Status crop_to_training_cropbox();
+        // Removes splats lying outside the materialized skybox shell sphere (for both LiDAR and SfM).
+        [[nodiscard]] lfs::Status prune_outside_skybox(int terminal_iteration);
+        void initialize_lidar_priors(bool want_depth_priors, bool want_normal_priors);
+        void clear_lidar_buffers();
+        size_t enforce_lidar_support_shell(
+            const lfs::core::param::OptimizationParameters& step_params,
+            bool readback_count = false);
         // Whether the camera stands inside the crop box (host pose, no device read).
         [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;
@@ -854,6 +863,7 @@ namespace lfs::training {
                                             HoldoutAppearanceCache* cache = nullptr) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
+        [[nodiscard]] int ppisp_frame_uid(const lfs::core::Camera& cam) const;
         void log_eval_appearance() const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
@@ -1198,6 +1208,16 @@ namespace lfs::training {
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;
+        std::unique_ptr<LidarPriorProjector> lidar_prior_projector_;
+        bool lidar_priors_active_ = false;
+        int last_freespace_sweep_iter_ = 0;
+        core::Tensor lidar_depth_buffer_;
+        core::Tensor lidar_normal_buffer_;
+        core::Tensor lidar_fg_mask_;
+        core::Tensor lidar_fg_bwd_mask_;
+        core::Tensor lidar_behind_porous_mask_;
+        core::Tensor lidar_solid_only_mask_;
+        core::Tensor lidar_solid_depth_buffer_;
 
         // Pre-allocated SSIM-map workspace for densification error maps.
         lfs::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;

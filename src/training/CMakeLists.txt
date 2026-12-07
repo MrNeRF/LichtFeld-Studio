@@ -140,6 +140,10 @@ set(TRAINING_NEW_SOURCES
         training_cropbox_mask.cpp
         trainer.cpp
         trainer_popspa.cpp
+        lidar/lidar_prior_projection.cu
+        lidar/lidar_solid_field.cu
+        lidar/lidar_support_shell.cu
+        lidar/lidar_freespace_carving.cu
         noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp

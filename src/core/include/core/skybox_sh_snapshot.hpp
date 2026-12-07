@@ -59,6 +59,8 @@ namespace lfs::core {
         std::uint64_t revision = 0;
         std::array<float, 3 * kSkyboxShMaxCoeffs> coeffs{}; // [K, 3] row-major, K = (degree + 1)^2 <= 16
         std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};    // Unit scene up axis in training data world space
+        std::array<float, 3> shell_center{0.0f, 0.0f, 0.0f};
+        float shell_radius = 0.0f; // > 0 pins the materialized shell sphere (matches finalized pruning bounds)
     };
 
     // Host/device evaluation of raw SH skybox coeffs [K, 3] in training data world space, rectified at 0.

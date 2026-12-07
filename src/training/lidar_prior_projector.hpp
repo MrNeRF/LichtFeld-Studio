@@ -1,0 +1,407 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/camera.hpp"
+#include "core/tensor.hpp"
+#include <array>
+#include <cstddef>
+#include <cuda_runtime.h>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace lfs::training {
+
+    struct LidarPriorProjectorConfig {
+        float radius_scale = 1.05f;
+        float min_radius = 0.018f;
+        float max_radius = 0.25f;
+        float min_depth = 0.30f;
+        float max_depth = 60.0f;
+        float min_view_cos = 0.22f;
+        int max_splat_px = 14;
+        // Planarity gating on normal supervision (Demantke 2D planarity gate + flatness score from kNN PCA).
+        // Points below min_planarity (e.g. dense foliage/bushes/branches) still contribute metric depth
+        // but zero normal supervision. Set min_planarity <= 0 to disable planarity gating.
+        float min_planarity = 0.65f;
+        float full_planarity = 0.85f;
+    };
+
+    struct ShellAdamParam {
+        uint8_t* packed = nullptr;
+        float* bounds = nullptr;
+        int joint_bits = 0;
+        size_t num_rows = 0;
+    };
+
+    struct ShellAdamState {
+        ShellAdamParam means;
+        ShellAdamParam scaling;
+        ShellAdamParam rotation;
+        ShellAdamParam opacity;
+    };
+
+    // GPU ray-plane z-buffered surfel projector that synthesizes per-view metric LiDAR
+    // depth maps ([H, W] float32, meters; 0 = uncovered) and OpenCV camera-space unit
+    // normal maps ([3, H, W] float32, camera-facing; 0 = uncovered) directly from a
+    // seed LiDAR point cloud (positions + optional normals).
+    class LidarPriorProjector {
+    public:
+        using Config = LidarPriorProjectorConfig;
+
+        LidarPriorProjector() = default;
+
+        // Initializes GPU surfel buffers from the seed point cloud. Local kNN PCA computes
+        // clean geometric normals and local planarity; when `normals` is provided, its sign
+        // orients the PCA normals toward the LiDAR viewpoint.
+        bool initialize(const core::Tensor& means,
+                        const core::Tensor& normals,
+                        const Config& config = Config{});
+
+        [[nodiscard]] bool valid() const noexcept { return count_ > 0; }
+        [[nodiscard]] size_t point_count() const noexcept { return count_; }
+        [[nodiscard]] bool has_oriented_normals() const noexcept { return oriented_normals_; }
+        [[nodiscard]] float median_depth_floor() const noexcept { return default_depth_floor_; }
+
+        // Projects the LiDAR surfel cloud into `cam` at render size (width, height),
+        // writing metric depth to `depth_out` ([H, W] CUDA float32) and camera-facing
+        // unit normals to `normal_out` ([3, H, W] CUDA float32).
+        // Returns true if projection executed; uncovered pixels are 0.
+        bool project(const core::Camera& cam,
+                     int width,
+                     int height,
+                     core::Tensor& depth_out,
+                     core::Tensor& normal_out,
+                     cudaStream_t stream = nullptr,
+                     int tile_x_offset = 0,
+                     int tile_y_offset = 0);
+
+        // Projects front-most metric LiDAR depth only ([H, W] CUDA float32; 0 = uncovered)
+        // using a fast single-pass Z-buffer splat (used by multi-view free-space sweeps).
+        // When `max_near_splat_radius > 0`, near points (d <= `near_max_dist`) are capped to
+        // `max_near_splat_radius` so thin bar gaps stay open during pass-through detection;
+        // when `max_depth_out` is non-null, also records per-pixel farthest LiDAR depth.
+        bool project_depth_only(const core::Camera& cam,
+                                int width,
+                                int height,
+                                core::Tensor& depth_out,
+                                cudaStream_t stream = nullptr,
+                                int tile_x_offset = 0,
+                                int tile_y_offset = 0,
+                                float max_near_splat_radius = 0.0f,
+                                float near_max_dist = 0.0f,
+                                core::Tensor* max_depth_out = nullptr,
+                                float radius_mult = 0.50f);
+
+        // Builds LiDAR-verified clear corridor bubbles around training camera centers AND
+        // anchors for the 2-level (near/far) 3D LiDAR occupancy support shell.
+        // For each deduplicated camera center C_k, computes nearest LiDAR surface distance d_k
+        // and sets bubble radius r_k = min(max_radius, safety_fraction * d_k) when
+        // d_k >= min_lidar_distance (otherwise inactive). Guaranteed not to touch LiDAR surfaces.
+        size_t set_camera_corridor(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                   float safety_fraction = 0.70f,
+                                   float max_radius = 0.80f,
+                                   float min_lidar_distance = 0.25f,
+                                   float dedup_spacing = 0.10f,
+                                   cudaStream_t stream = nullptr);
+
+        // Builds the compact LiDAR Solid Field (LSF) extending the existing fine surfel hash:
+        // classifies each fine voxel as SOLID (planar/corner/vault masonry) vs POROUS/THIN
+        // (foliage, iron gate bars, spokes) via 5x5x5 coplanar tangent-isotropy + multi-view
+        // ray pass-through rejection, and constructs a 0.50m planar bridge hash for safe
+        // near-zone LiDAR shadow-dropout bridging.
+        size_t build_solid_field(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                 cudaStream_t stream = nullptr,
+                                 int max_views = 160,
+                                 int max_sweep_dim = 960);
+
+        // Accumulates per-voxel sky-see-through evidence for candidate transient dynamic LiDAR
+        // voxels (voxels with measured static LiDAR behind them in >=3 views that project onto
+        // pure smooth sky matching the exposure-adjusted SH3 skybox above the horizon).
+        void accumulate_transient_sky_evidence(const core::Camera& cam,
+                                               int width,
+                                               int height,
+                                               const std::array<float, 3>& up_axis,
+                                               const core::Tensor& photo_chw,
+                                               const core::Tensor& sky_sh_coeffs,
+                                               int sky_sh_degree,
+                                               const float* exposure_ev_ptr,
+                                               const core::Tensor& mask,
+                                               const core::Tensor& lidar_depth,
+                                               cudaStream_t stream = nullptr,
+                                               int tile_x_offset = 0,
+                                               int tile_y_offset = 0);
+
+        // Marks transient dynamic LiDAR voxels (moving vehicles/pedestrians baked into points3D)
+        // as kSolidTransient, revokes their raw subvoxel immunity, excludes their points from
+        // future depth/solid projection, and rebuilds the bridge hash. Returns total transient voxels.
+        size_t finalize_transient_voxels(cudaStream_t stream = nullptr);
+
+        // Evaluates the analytic signed distance phi(x) of the LiDAR Solid Field at query points
+        // `points` ([Q, 3] CUDA float32), writing signed distance to `phi_out` ([Q] float32) and
+        // validity mask to `valid_out` ([Q] uint8: 1 if within 3x3x3 SOLID voxel neighborhood).
+        bool query_solid_phi(const core::Tensor& points,
+                             core::Tensor& phi_out,
+                             core::Tensor& valid_out,
+                             cudaStream_t stream = nullptr) const;
+
+        // Hard-enforces the laser-anchored GPU 3D LiDAR occupancy support shell, endpoint-checked
+        // tangent scale clamping, GPU LidarSurfelField surface/normal-cone projection, optional
+        // planarity-gated flatness enforcement, and camera-corridor clear bubbles:
+        // - Any Gaussian inside a LiDAR-verified camera bubble or outside the LiDAR support shell
+        //   (fine Euclidean shell in near-field <= 6m, coarse Euclidean shell beyond 6m) is hard-killed
+        //   (`raw_op = -10`). Only when `allow_distant_sky` is true (no active skybox) are points beyond
+        //   the scene bounding sphere preserved for a splat sky dome.
+        // - Any Gaussian whose `±2.5σ` visible extent protrudes outside the LiDAR shell has its
+        //   protruding scale clamped cleanly back inside the shell (both near-field and mid/far-field).
+        // - When `project_surface` is true, planar near-field surfels (coherence-weighted planarity
+        //   >= 0.65) have their normal offset clamped to the denoised laser plane band and their
+        //   thin-axis normal clamped inside a planarity-adaptive cone around the local LiDAR normal.
+        // - When `max_flatness_ratio` is in (0, 1), planar surfels are flattened to `max_flatness_ratio`
+        //   while non-planar regions (foliage, carvings) keep a relaxed ratio so 3D detail stays crisp.
+        // - Pass `readback_count = false` on hot periodic training calls for zero-sync GPU execution.
+        size_t enforce_support_shell(core::Tensor& means,
+                                     core::Tensor& raw_opacities,
+                                     core::Tensor& scaling_raw,
+                                     core::Tensor& rotations_raw,
+                                     const core::Tensor& frozen_mask,
+                                     const core::Tensor& deleted_mask,
+                                     bool allow_distant_sky = false,
+                                     cudaStream_t stream = nullptr,
+                                     bool project_surface = true,
+                                     bool readback_count = false,
+                                     const ShellAdamState& adam_state = {},
+                                     float max_flatness_ratio = 0.0f,
+                                     std::array<float, 3> up_axis = {0.0f, 0.0f, 0.0f});
+
+        // Registers verified 3D visual-only Zone-B support points (from SLAM visual landmarks)
+        // into the separate 0.25m visual support hash.
+        // Never touches the LiDAR fine/coarse/solid/bridge hashes or depth/normal supervision.
+        size_t add_visual_support_points(const core::Tensor& points, cudaStream_t stream = nullptr);
+
+        // Builds a per-view [H, W] UInt8 forward skybox keep mask strictly for verified solid
+        // interiors without porous foreground in front (solid_depth > 0.25m && behind_porous == 0)
+        // plus enclosed solid dropout holes (fg_render == 254, e.g. dark fresco vaults).
+        // Leaves 100% of porous foliage, iron bars, hedges, boundary rims, and far below-horizon
+        // street ends at 0 so they composite smoothly over the skybox without random-noise static.
+        static void build_solid_only_sky_mask(const core::Tensor& solid_depth,
+                                              const core::Tensor& fg_render_mask,
+                                              const core::Tensor& behind_porous_mask,
+                                              core::Tensor& out_mask,
+                                              cudaStream_t stream = nullptr);
+
+        [[nodiscard]] bool has_support_shell() const noexcept { return fine_hash_mask_ > 0; }
+        [[nodiscard]] size_t visual_support_point_count() const noexcept { return visual_point_count_; }
+        [[nodiscard]] bool has_solid_field() const noexcept {
+            return fine_solid_.is_valid() && num_fine_surfels_ > 0;
+        }
+        [[nodiscard]] size_t fine_surfel_count() const noexcept { return num_fine_surfels_; }
+        [[nodiscard]] size_t coarse_surfel_count() const noexcept { return num_coarse_surfels_; }
+        [[nodiscard]] size_t bridge_surfel_count() const noexcept { return num_bridge_surfels_; }
+        [[nodiscard]] size_t voxel_hash_overflow_count() const noexcept { return voxel_hash_overflow_count_; }
+        [[nodiscard]] float fine_voxel_size() const noexcept { return fine_voxel_size_; }
+        [[nodiscard]] float coarse_voxel_size() const noexcept { return coarse_voxel_size_; }
+        [[nodiscard]] const core::Tensor& lidar_core_mask() const noexcept { return lidar_core_mask_; }
+        [[nodiscard]] const core::Tensor& raw_support_mask() const noexcept { return raw_support_mask_; }
+        [[nodiscard]] const core::Tensor& solid_band_mask() const noexcept { return solid_band_mask_; }
+        [[nodiscard]] const core::Tensor& bridge_candidate_mask() const noexcept { return bridge_candidate_mask_; }
+        [[nodiscard]] const core::Tensor& flat_class_mask() const noexcept { return flat_class_mask_; }
+        [[nodiscard]] const core::Tensor& zone_b_supported_mask() const noexcept { return zone_b_supported_mask_; }
+        [[nodiscard]] const core::Tensor& splat_zone_flags() const noexcept { return splat_zone_flags_; }
+        [[nodiscard]] const core::Tensor& point_solid_mask() const noexcept { return point_solid_; }
+        [[nodiscard]] static int scaled_max_splat_px(int base_max_splat_px, float f_eff) noexcept;
+        [[nodiscard]] static int scaled_erosion_px(float f_eff) noexcept;
+
+        // Deterministic multi-view GPU free-space carving sweep across `cameras` plus
+        // optional virtual raised equirectangular LiDAR poses (+1.5m / +3.0m along `up_axis`).
+        // Also detects hidden-behind-LiDAR floaters (occluded >= 3, open == 0, surface == 0),
+        // prunes low-opacity Zone-B outer haze (< 0.15), and halves major-axis lobes overhanging
+        // into empty space when `scaling_raw` and `rotations_raw` are provided.
+        size_t sweep_freespace_floaters(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                        const core::Tensor& means,
+                                        core::Tensor& raw_opacities,
+                                        const core::Tensor& frozen_mask,
+                                        const core::Tensor& deleted_mask,
+                                        int max_views = 240,
+                                        int max_sweep_dim = 384,
+                                        int min_violations = 3,
+                                        float logit_penalty = 16.0f,
+                                        cudaStream_t stream = nullptr,
+                                        core::Tensor* scaling_raw = nullptr,
+                                        const core::Tensor* rotations_raw = nullptr,
+                                        std::array<float, 3> up_axis = {0.0f, -1.0f, 0.0f},
+                                        bool enable_virtual_raised = false);
+
+        void reset_freespace_counters(cudaStream_t stream = nullptr);
+
+        // Builds a per-view [H, W] UInt8 foreground-vs-sky mask for BackgroundSH training:
+        //   255 = solid foreground (below horizontal plane OR inside closed angle-free LiDAR
+        //         disc coverage) -> composited over random RGB background & zero skybox grad,
+        //         forcing watertight alpha -> 1 on all walls, roads, curbs, and facades.
+        //     0 = open sky (above horizon and outside LiDAR coverage) -> trains & renders skybox.
+        bool build_foreground_sky_mask(const core::Camera& cam,
+                                       int width,
+                                       int height,
+                                       const std::array<float, 3>& up_axis,
+                                       core::Tensor& fg_mask_out,
+                                       cudaStream_t stream = nullptr,
+                                       int tile_x_offset = 0,
+                                       int tile_y_offset = 0);
+
+        // Projects per-view 4-class LiDAR Solid Field labels (SOLID_CLEAN / SOLID_BEHIND_POROUS /
+        // POROUS / OPEN):
+        // - `fg_render_mask_out` [H, W] UInt8: 255 on SOLID/below-horizon, 254 on enclosed solid
+        //   dropout holes (kept_share=1 in BackgroundSH), 0 on POROUS/OPEN (renders skybox).
+        // - `fg_sky_bwd_mask_out` [H, W] UInt8: 255 on SOLID/POROUS/below-horizon (skybox grad=0),
+        //   0 ONLY on OPEN sky.
+        // - `behind_porous_mask_out` [H, W] UInt8: 255 on SOLID_BEHIND_POROUS (zero kept_bg to black).
+        // - `solid_depth_out` [H, W] Float32: eroded interior SOLID depth (0 elsewhere) for L_solid.
+        bool project_solid_labels(const core::Camera& cam,
+                                  int width,
+                                  int height,
+                                  const std::array<float, 3>& up_axis,
+                                  core::Tensor& fg_render_mask_out,
+                                  core::Tensor& fg_sky_bwd_mask_out,
+                                  core::Tensor& behind_porous_mask_out,
+                                  core::Tensor& solid_depth_out,
+                                  cudaStream_t stream = nullptr,
+                                  int tile_x_offset = 0,
+                                  int tile_y_offset = 0);
+
+        // Adds `gamma * (1 - alpha)` into [H, W] float32 `error_map` wherever `solid_depth > 0.25f`
+        // or `fg_render_mask == 254` (enclosed solid dropout hole) so MRNF grows into dark/black-bg holes.
+        static void add_solid_hole_error_boost(const core::Tensor& rendered_alpha,
+                                               const core::Tensor& solid_depth,
+                                               const core::Tensor& fg_render_mask,
+                                               core::Tensor& error_map,
+                                               float gamma = 0.25f,
+                                               cudaStream_t stream = nullptr);
+
+    private:
+        void build_support_shell(cudaStream_t stream,
+                                 const core::Tensor& linearity,
+                                 const core::Tensor& major_axis);
+        void rebuild_bridge_hash(cudaStream_t stream);
+        void ensure_work_buffers(int width, int height, cudaStream_t stream);
+        void ensure_sweep_buffers(int width, int height, cudaStream_t stream);
+        void ensure_freespace_buffers(size_t num_splats, cudaStream_t stream);
+
+        Config config_{};
+        size_t count_ = 0;
+        bool oriented_normals_ = false;
+        float default_depth_floor_ = 0.25f;
+
+        core::Tensor positions_;      // [M, 3] CUDA float32
+        core::Tensor normals_;        // [M, 3] CUDA float32 (unit length, or 0 if invalid)
+        core::Tensor planarity_;      // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
+        core::Tensor normal_weights_; // [M]    CUDA float32 ([0, 1] planarity confidence)
+        core::Tensor radii_;          // [M]    CUDA float32 (world-space surfel disk radius)
+
+        // 2-level GPU 3D LiDAR occupancy hash grid (near fine shell + mid/far coarse shell)
+        // plus compacted GPU LidarSurfelField payloads indexed by occupied voxel slots.
+        core::Tensor fine_voxel_keys_;          // [fine_cap]         int64 (reinterpreted uint64 keys)
+        core::Tensor fine_voxel_payload_idx_;   // [fine_cap]         int32 (-1 = empty, else [0, num_fine_surfels_))
+        core::Tensor fine_surfel_pos_;          // [num_fine_surfels_ * 4] float32 (cx, cy, cz, mean_spacing)
+        core::Tensor fine_surfel_nrm_;          // [num_fine_surfels_ * 4] float32 (nx, ny, nz, coh_planarity)
+        core::Tensor fine_surfel_line_;         // [num_fine_surfels_ * 4] float32 (dir.xyz, r_perp; w=0 if non-linear)
+        core::Tensor fine_subvoxel_mask_;       // [num_fine_surfels_]     int64 (reinterpreted uint64 4x4x4 raw-point bits)
+        core::Tensor fine_keys_by_vid_;         // [num_fine_surfels_]     int64 (packed voxel key per fine vid)
+        core::Tensor fine_solid_;               // [num_fine_surfels_]     uint8 (0=porous, 1=+planar, 2=-planar, 3=corner, 4=transient)
+        core::Tensor fine_has_behind_;          // [num_fine_surfels_]     uint8 (1 if >=3 views have static LiDAR behind voxel)
+        core::Tensor fine_sky_vis_cnt_;         // [num_fine_surfels_]     int32 (above-horizon unoccluded views)
+        core::Tensor fine_sky_see_through_cnt_; // [num_fine_surfels_]     int32 (views seeing uniform sky through voxel)
+        core::Tensor point_solid_;              // [count_]                uint8 (per-point solid state from fine hash)
+        core::Tensor coarse_voxel_keys_;        // [coarse_cap]       int64 (reinterpreted uint64 keys)
+        core::Tensor coarse_voxel_payload_idx_; // [coarse_cap]       int32 (-1 = empty, else [0, num_coarse_surfels_))
+        core::Tensor coarse_surfel_pos_;        // [num_coarse_surfels_ * 4] float32 (cx, cy, cz, mean_spacing)
+        core::Tensor coarse_surfel_nrm_;        // [num_coarse_surfels_ * 4] float32 (nx, ny, nz, coh_planarity)
+        core::Tensor bridge_voxel_keys_;        // [bridge_cap]       int64 (0.50m planar solid bridge hash)
+        core::Tensor bridge_voxel_payload_idx_; // [bridge_cap]       int32 (-1 = empty, else [0, num_bridge_surfels_))
+        core::Tensor bridge_surfel_pos_;        // [num_bridge_surfels_ * 4] float32 (cx, cy, cz, mean_spacing)
+        core::Tensor bridge_surfel_nrm_;        // [num_bridge_surfels_ * 4] float32 (nx, ny, nz, coh_planarity)
+        // Visual-only Zone-B support hash (0.25m voxels from SLAM visual landmarks & in-trainer seeder;
+        // completely separate from measured LiDAR shells/depth/normals).
+        core::Tensor visual_points_;     // [visual_point_count_, 3] float32
+        core::Tensor visual_voxel_keys_; // [visual_cap]       int64 (reinterpreted uint64 keys)
+        size_t visual_point_count_ = 0;
+        size_t visual_hash_mask_ = 0;
+        size_t fine_hash_mask_ = 0;
+        size_t num_fine_surfels_ = 0;
+        size_t num_solid_surfels_ = 0;
+        size_t num_transient_surfels_ = 0;
+        size_t coarse_hash_mask_ = 0;
+        size_t num_coarse_surfels_ = 0;
+        size_t bridge_hash_mask_ = 0;
+        size_t num_bridge_surfels_ = 0;
+        size_t voxel_hash_overflow_count_ = 0;
+        float fine_voxel_size_ = 0.05f;
+        float coarse_voxel_size_ = 0.25f;
+        float bridge_voxel_size_ = 0.50f;
+        float near_field_radius_ = 6.0f;
+        float mid_field_radius_ = 12.0f;
+        float zone_b_ang_cap_ = 0.0075f;
+        float shell_center_[3]{0.0f, 0.0f, 0.0f};
+        float shell_far_sky_r2_ = 0.0f;
+
+        // LiDAR-verified camera-corridor clear bubbles: [K, 4] float32 (cx, cy, cz, r^2),
+        // plus coarse 1m-spaced camera anchors [Ka, 3] for fast near/far shell dispatch.
+        core::Tensor corridor_spheres_;
+        size_t corridor_count_ = 0;
+        core::Tensor near_cam_anchors_;
+        std::vector<float> near_cam_anchors_host_;
+        size_t near_cam_count_ = 0;
+
+        // Per-splat shell classification masks updated by enforce_support_shell:
+        // - lidar_core_mask_: true for live Zone-A (LiDAR-covered) splats; gates sky_nullspace_reg
+        //   strictly to Zone B so pale LiDAR walls never punch holes.
+        // - raw_support_mask_: true for live splats on own 4x4x4 raw LiDAR sub-voxel; gates MRNF
+        //   keep_covered exemption so off-surface blobs are never protected.
+        core::Tensor lidar_core_mask_;       // [N] bool
+        core::Tensor raw_support_mask_;      // [N] bool
+        core::Tensor solid_band_mask_;       // [N] bool (measured fine SOLID surfels only)
+        core::Tensor bridge_candidate_mask_; // [N] bool (near-zone planar dropout bridge surfels)
+        core::Tensor flat_class_mask_;       // [N] bool (planar SOLID surfels eligible for 0.08 flatness & surfel split)
+        core::Tensor zone_b_supported_mask_; // [N] bool (live Zone-B splats anchored by visual support hash)
+        core::Tensor splat_zone_flags_;      // [N] uint8 (bits 0-1: zone cls 0=Asolid,1=Aporous,2=Bsupp,3=Bunsupp; bits 2-7: step_q)
+
+        // Reusable per-frame GPU scratch buffers (resized lazily to H*W).
+        int scratch_w_ = 0;
+        int scratch_h_ = 0;
+        core::Tensor ray_lut_;             // [H * W * 4] float32 (dx, dy, dz, valid)
+        core::Tensor zbuf_u32_;            // [H * W]     int32 (reinterpreted as uint32 float bits)
+        core::Tensor zbuf_porous_u32_;     // [H * W]     int32 (reinterpreted as uint32 float bits)
+        core::Tensor zbuf_porous_far_u32_; // [H * W]     int32 (atomicMax planar porous depth behind bars)
+        core::Tensor solid_min_h_;         // [H * W]     float32 (separable solid-depth erosion min)
+        core::Tensor solid_max_h_;         // [H * W]     float32 (separable solid-depth erosion max)
+        core::Tensor accum_w_;             // [H * W]     float32
+        core::Tensor accum_depth_;         // [H * W]     float32
+        core::Tensor accum_nrm_w_;         // [H * W]     float32
+        core::Tensor accum_nrm_;           // [3 * H * W] float32
+        core::Tensor fg_cov_raw_;          // [H * W]     uint8
+        core::Tensor fg_cov_dil_;          // [H * W]     uint8
+        core::Tensor visual_barrier_u8_;   // [H * W]     uint8
+
+        // Compact scratch buffers for depth-only free-space sweeps.
+        int sweep_w_ = 0;
+        int sweep_h_ = 0;
+        core::Tensor sweep_ray_lut_;      // [sH * sW * 4] float32
+        core::Tensor sweep_zbuf_u32_;     // [sH * sW]     int32
+        core::Tensor sweep_zbuf_max_u32_; // [sH * sW]     int32
+        core::Tensor sweep_depth_;        // [sH, sW]      float32
+        core::Tensor sweep_max_depth_;    // [sH, sW]      float32
+
+        // Per-Gaussian free-space carving counters (resized lazily to N splats).
+        core::Tensor fs_violations_;      // [N] int32
+        core::Tensor fs_surface_hit_;     // [N] int32
+        core::Tensor fs_occluded_;        // [N] int32
+        core::Tensor fs_open_;            // [N] int32
+        core::Tensor fs_virt_violations_; // [N] int32
+        core::Tensor fs_lobe_violations_; // [N] int32
+        core::Tensor fs_count_dev_;       // [1] int32
+        core::Tensor virt_w2c_dev_;       // [12] float32 reusable virtual pose transform
+        uint32_t sweep_iter_count_ = 0;
+    };
+
+} // namespace lfs::training

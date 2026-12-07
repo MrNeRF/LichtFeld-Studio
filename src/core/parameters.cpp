@@ -443,6 +443,14 @@ namespace lfs::core {
                         LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
                     }
                 }
+                if (skip_missing && json.contains("training_profile") && json.at("training_profile").is_string()) {
+                    const auto profile = json.at("training_profile").get<std::string>();
+                    if (const auto canonical = canonical_training_profile_name(profile); !canonical.empty()) {
+                        params.apply_training_profile(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_profile '{}' in override JSON, ignoring", profile);
+                    }
+                }
                 if (const auto removed = json.find("background_improvements");
                     removed != json.end() && removed->is_boolean() && removed->get<bool>()) {
                     LOG_WARN("Ignoring background_improvements: the option was removed and MRNF trains with its default profile");
@@ -497,6 +505,13 @@ namespace lfs::core {
                         "pipeline auto-detects whether the prior stores depth or disparity",
                         params.depth_loss_mode);
                     params.depth_loss_mode = "ssi";
+                }
+                if (params.depth_loss_mode == "ssi-depth" &&
+                    json.contains("depth_loss_mode_v2") && json.at("depth_loss_mode_v2").is_string()) {
+                    const auto v2 = json.at("depth_loss_mode_v2").get<std::string>();
+                    if (!v2.empty()) {
+                        params.depth_loss_mode = v2;
+                    }
                 }
             }
 
@@ -961,6 +976,13 @@ namespace lfs::core {
             const auto canonical_strategy = canonical_strategy_name(strategy);
             opt_json["strategy"] = canonical_strategy.empty() ? strategy : std::string(canonical_strategy);
 
+            // Older builds validate depth_loss_mode against {"ssi", "ssi-disparity", "ssi-depth"};
+            // store a compatible fallback in depth_loss_mode and preserve "metric" in depth_loss_mode_v2.
+            if (depth_loss_mode == "metric") {
+                opt_json["depth_loss_mode"] = "ssi-depth";
+                opt_json["depth_loss_mode_v2"] = "metric";
+            }
+
             // Residue not represented by scalar registry properties.
             opt_json["image_count_scaler"] = image_count_scaler;
             opt_json["image_count_scaler_total"] = steps_scaler;
@@ -1151,6 +1173,7 @@ namespace lfs::core {
                 std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
                 std::pair{"depth_coherence_reg", depth_coherence_reg},
+                std::pair{"lidar_solid_opacity", lidar_solid_opacity},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
@@ -1217,8 +1240,17 @@ namespace lfs::core {
             }
             if (ppisp_freeze_from_sidecar && !use_ppisp)
                 return "PPISP sidecar freeze requires PPISP enabled";
-            if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" && depth_loss_mode != "ssi-depth")
-                return "depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'";
+            if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" &&
+                depth_loss_mode != "ssi-depth" && depth_loss_mode != "metric")
+                return "depth_loss_mode must be 'ssi', 'ssi-disparity', 'ssi-depth', or 'metric'";
+            if (!is_valid_training_profile_name(training_profile))
+                return std::format("training_profile must be 'sfm' or 'lidar' (got '{}')", training_profile);
+            if (!std::isfinite(flat_init_ratio) || flat_init_ratio <= 0.0f || flat_init_ratio > 1.0f)
+                return std::format("flat_init_ratio must be in (0, 1] (got {})", flat_init_ratio);
+            if (!std::isfinite(flat_init_tangent_scale) || flat_init_tangent_scale <= 0.0f)
+                return std::format("flat_init_tangent_scale must be positive (got {})", flat_init_tangent_scale);
+            if (!std::isfinite(max_flatness_ratio) || max_flatness_ratio < 0.0f || max_flatness_ratio >= 1.0f)
+                return std::format("max_flatness_ratio must be in [0, 1) (got {})", max_flatness_ratio);
             if (normal_loss_space != NormalLossSpace::Auto &&
                 normal_loss_space != NormalLossSpace::CameraOpenCV &&
                 normal_loss_space != NormalLossSpace::CameraOpenGL &&
@@ -1557,6 +1589,113 @@ namespace lfs::core {
             return mrnf_defaults();
         }
 
+        OptimizationParameters OptimizationParameters::lidar_defaults(const std::string_view strategy) {
+            auto p = defaults_for_strategy(strategy);
+            p.apply_training_profile(kTrainingProfileLidar);
+            return p;
+        }
+
+        void OptimizationParameters::apply_training_profile(const std::string_view profile) {
+            const auto canonical = canonical_training_profile_name(profile);
+            const auto base = defaults_for_strategy(strategy);
+            const bool is_mrnf = canonical_strategy_name(strategy) == kStrategyMRNF;
+            const float active_scale =
+                (std::isfinite(steps_scaler) && steps_scaler > 0.0f) ? steps_scaler : 1.0f;
+            const auto scale_step = [active_scale](const size_t value, const size_t minimum) -> size_t {
+                if (active_scale == 1.0f)
+                    return std::max(value, minimum);
+                const float product = static_cast<float>(value) * active_scale;
+                if (!std::isfinite(product) || product <= 0.0f)
+                    return minimum;
+                if (product >= 0x1p63f)
+                    return std::numeric_limits<size_t>::max();
+                return std::max(static_cast<size_t>(std::llround(product)), minimum);
+            };
+            if (canonical == kTrainingProfileLidar) {
+                training_profile = std::string(kTrainingProfileLidar);
+                gut = false;
+                undistort = true;
+                bg_mode = BackgroundMode::Skybox;
+                flat_init = true;
+                flat_init_ratio = 0.04f;
+                flat_init_tangent_scale = 1.0f;
+                max_flatness_ratio = 0.08f;
+                init_opacity = 0.60f;
+                opacity_decay = 0.0025f;
+                scale_decay = 0.0012f;
+                means_noise_weight = 0.0f;
+                means_lr = 2.10e-5f;
+                means_lr_end = 2.0e-7f;
+                rotation_lr = 0.00145f;
+                sh_degree = 3;
+                sh_rest_reg = 0.375f;
+                vis_opacity_entropy_reg = 0.95f;
+                sky_nullspace_reg = 0.08f;
+                depth_coherence_reg = 0.06f;
+                lidar_solid_field = true;
+                lidar_solid_opacity = 0.40f;
+                sh_degree_interval = scale_step(1000, 1);
+                grow_fraction = is_mrnf ? -1.0f : base.grow_fraction;
+                thin_structure_weight = 0.75f;
+                start_refine = scale_step(0, 0);
+                use_lidar_priors = true;
+                use_depth_loss = true;
+                depth_loss_mode = "metric";
+                depth_loss_weight = 0.10f;
+                depth_auto_generate = false;
+                use_normal_loss = true;
+                normal_auto_generate = false;
+                normal_loss_weight = 0.015f;
+                normal_consistency_weight = 0.002f;
+                normal_flatten_weight = 0.0f;
+                normal_start_fraction = 0.05f;
+                normal_end_fraction = 1.0f;
+                normal_loss_space = NormalLossSpace::CameraOpenCV;
+                use_exposure_correction = true;
+            } else {
+                training_profile = std::string(kTrainingProfileSfm);
+                gut = base.gut;
+                undistort = base.undistort;
+                bg_mode = base.bg_mode;
+                flat_init = base.flat_init;
+                flat_init_ratio = base.flat_init_ratio;
+                flat_init_tangent_scale = base.flat_init_tangent_scale;
+                max_flatness_ratio = base.max_flatness_ratio;
+                init_opacity = base.init_opacity;
+                opacity_decay = base.opacity_decay;
+                scale_decay = base.scale_decay;
+                means_noise_weight = base.means_noise_weight;
+                means_lr = base.means_lr;
+                means_lr_end = base.means_lr_end;
+                rotation_lr = base.rotation_lr;
+                sh_degree = base.sh_degree;
+                sh_rest_reg = base.sh_rest_reg;
+                vis_opacity_entropy_reg = base.vis_opacity_entropy_reg;
+                sky_nullspace_reg = base.sky_nullspace_reg;
+                depth_coherence_reg = base.depth_coherence_reg;
+                lidar_solid_field = base.lidar_solid_field;
+                lidar_solid_opacity = base.lidar_solid_opacity;
+                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
+                grow_fraction = base.grow_fraction;
+                thin_structure_weight = base.thin_structure_weight;
+                start_refine = scale_step(base.start_refine, 0);
+                use_lidar_priors = base.use_lidar_priors;
+                use_depth_loss = base.use_depth_loss;
+                depth_loss_mode = base.depth_loss_mode;
+                depth_loss_weight = base.depth_loss_weight;
+                depth_auto_generate = base.depth_auto_generate;
+                use_normal_loss = base.use_normal_loss;
+                normal_auto_generate = base.normal_auto_generate;
+                normal_loss_weight = base.normal_loss_weight;
+                normal_consistency_weight = base.normal_consistency_weight;
+                normal_flatten_weight = base.normal_flatten_weight;
+                normal_start_fraction = base.normal_start_fraction;
+                normal_end_fraction = base.normal_end_fraction;
+                normal_loss_space = base.normal_loss_space;
+                use_exposure_correction = base.use_exposure_correction;
+            }
+        }
+
         namespace {
             // The strategy's defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
@@ -1567,6 +1706,14 @@ namespace lfs::core {
                         params = OptimizationParameters::defaults_for_strategy(canonical);
                     } else {
                         LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
+                    }
+                }
+                if (json.contains("training_profile") && json.at("training_profile").is_string()) {
+                    const auto profile = json.at("training_profile").get<std::string>();
+                    if (const auto canonical = canonical_training_profile_name(profile); !canonical.empty()) {
+                        params.apply_training_profile(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_profile '{}' in JSON, using default", profile);
                     }
                 }
                 apply_optimization_json_overlay(params, json, false);

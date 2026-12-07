@@ -316,6 +316,42 @@ EXPECTED_NUMBER_ROWS = {
         1.0,
         False,
     ),
+    "flat_init_ratio": (
+        "training_params.flat_init_ratio",
+        "training.tooltip.flat_init_ratio",
+        3,
+        0.01,
+        0.001,
+        1.0,
+        False,
+    ),
+    "flat_init_tangent_scale": (
+        "training_params.flat_init_tangent_scale",
+        "training.tooltip.flat_init_tangent_scale",
+        2,
+        0.05,
+        0.1,
+        4.0,
+        False,
+    ),
+    "max_flatness_ratio": (
+        "training_params.max_flatness_ratio",
+        "training.tooltip.max_flatness_ratio",
+        3,
+        0.01,
+        0.0,
+        0.99,
+        False,
+    ),
+    "lidar_solid_opacity": (
+        "training_params.lidar_solid_opacity",
+        "training.tooltip.lidar_solid_opacity",
+        3,
+        0.05,
+        0.0,
+        10.0,
+        False,
+    ),
     "init_num_pts": (
         "training.init.num_points",
         "training.tooltip.num_points",
@@ -564,6 +600,14 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.use_depth_loss",
         "training.tooltip.use_depth_loss",
     ),
+    "use_lidar_priors": (
+        "training_params.use_lidar_priors",
+        "training.tooltip.use_lidar_priors",
+    ),
+    "lidar_solid_field": (
+        "training_params.lidar_solid_field",
+        "training.tooltip.lidar_solid_field",
+    ),
     "depth_auto_generate": (
         "training_params.depth_auto_generate",
         "training.tooltip.depth_auto_generate",
@@ -575,6 +619,10 @@ EXPECTED_CHECKBOX_ROWS = {
     "normal_auto_generate": (
         "training_params.normal_auto_generate",
         "training.tooltip.normal_auto_generate",
+    ),
+    "flat_init": (
+        "training_params.flat_init",
+        "training.tooltip.flat_init",
     ),
     "enable_sparsity": (
         "training_params.sparsity",
@@ -742,13 +790,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 87
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 87
+    assert len(property_view.MIGRATED_PROP_IDS) == 94
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 94
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 119
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 126
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -765,6 +813,7 @@ def test_auto_advanced_roster_and_exclusions_follow_declaration_order(lf):
         "lambda_dssim",
         "init_opacity",
         "depth_loss_mode",
+        "training_profile",
         "strategy",
         "ppisp_controller_activation_step",
         "bg_modulation",

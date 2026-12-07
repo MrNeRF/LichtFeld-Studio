@@ -23,6 +23,7 @@ namespace lfs::slam::lidar {
     struct VisualTrack {
         Eigen::Vector3d X = Eigen::Vector3d::Zero();
         std::vector<VisualTrackObs> obs;
+        std::array<uint8_t, 3> rgb{128, 128, 128};
         bool active = true;
     };
 
@@ -40,6 +41,9 @@ namespace lfs::slam::lidar {
         std::array<Eigen::Vector3d, 2> refined_t_cam_imu{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
         size_t masked_keypoints_rejected = 0;
         size_t masked_keypoints_in_mask = 0;
+        // BA-refined far-field visual landmarks (world Z-up frame) for optional Zone-B sidecar export.
+        std::vector<Eigen::Vector3f> visual_points;
+        std::vector<std::array<uint8_t, 3>> visual_colors;
     };
 
     // Pure CPU LiDAR-anchored Schur-complement fisheye bundle adjuster for a stereo camera rig.

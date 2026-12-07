@@ -3832,6 +3832,7 @@ namespace lfs::vis {
         std::unique_ptr<lfs::training::PPISP> ppisp;
         std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
+        bool early_stop_skybox_use_lidar = false;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
         const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
@@ -3856,6 +3857,7 @@ namespace lfs::vis {
             if (trainer && !trainer_was_finished &&
                 trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 early_stop_skybox = trainer->skybox_snapshot();
+                early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
             }
         }
 
@@ -3953,24 +3955,72 @@ namespace lfs::vis {
         }
 
         // If the user switched to edit mode before training completed (e.g. from a paused skybox run),
-        // materialize the learned skybox as the separate Background shell node so it is not lost.
+        // materialize the learned skybox as the separate Background shell node so it is not lost,
+        // and prune any model splats outside the skybox sphere (for both LiDAR and SfM).
         if (!has_preserved_background && early_stop_skybox &&
             lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
-            if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get())) {
-                const auto splat_allocator = makeViewerSplatTensorAllocator();
-                if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
-                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
-                        LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+            try {
+                lfs::core::SkyboxShellOptions shell_opts =
+                    early_stop_skybox_use_lidar
+                        ? lfs::core::make_lidar_skybox_shell_options()
+                        : lfs::core::SkyboxShellOptions{};
+                const auto bounds = lfs::core::compute_skybox_shell_bounds(
+                    splat_data.get(), shell_opts, early_stop_skybox.get());
+                shell_opts.center = bounds.center;
+                shell_opts.radius = bounds.radius;
+                shell_opts.auto_center = false;
+                if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), shell_opts)) {
+                    const auto splat_allocator = makeViewerSplatTensorAllocator();
+                    try {
+                        if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, bounds)) {
+                            *splat_data = std::move(*inside);
+                            if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
+                                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
+                                    LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
                     }
+                    if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
+                        if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
+                            LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+                        }
+                    }
+                    preserved_extra_splats.push_back({
+                        .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+                        .model = std::move(bg_shell),
+                        .world_transform = old_model_world,
+                        .visible = true,
+                        .locked = false,
+                    });
+                    has_preserved_background = true;
                 }
-                preserved_extra_splats.push_back({
-                    .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
-                    .model = std::move(bg_shell),
-                    .world_transform = old_model_world,
-                    .visible = true,
-                    .locked = false,
-                });
-                has_preserved_background = true;
+            } catch (const std::exception& e) {
+                LOG_ERROR("Edit mode skipped skybox shell materialization: {}", e.what());
+            }
+        } else if (has_preserved_background) {
+            for (const auto& extra : preserved_extra_splats) {
+                if (extra.name == lfs::core::kSkyboxBackgroundNodeName && extra.model) {
+                    try {
+                        if (const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*extra.model)) {
+                            const glm::mat4 model_to_bg = glm::inverse(extra.world_transform) * old_model_world;
+                            if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, *bounds, model_to_bg)) {
+                                *splat_data = std::move(*inside);
+                                const auto splat_allocator = makeViewerSplatTensorAllocator();
+                                if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
+                                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
+                                        LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                    }
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
+                    }
+                    break;
+                }
             }
         }
 

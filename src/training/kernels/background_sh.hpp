@@ -26,13 +26,16 @@ namespace lfs::training::kernels {
     struct BackgroundShMask {
         const float* mask_f32 = nullptr;
         const uint8_t* mask_u8 = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr; // optional [H, W] UInt8: 0 = verified open sky, != 0 = FG/HOLD
         bool segment_and_ignore = false;
     };
 
     inline constexpr int kBackgroundShFloorSamples = 64;
-    // Lower-hemisphere cap (el < -20 deg) slice inside the 64-point Fibonacci sphere (z_43 = -0.3594 = sin(-21.1 deg)).
-    inline constexpr int kBackgroundShLowerCapStart = 43;
-    inline constexpr int kBackgroundShLowerCapCount = kBackgroundShFloorSamples - kBackgroundShLowerCapStart;
+    // Lower-hemisphere cap (el < -20 deg) slice inside the 64-point Fibonacci sphere:
+    // build_sphere_floor_basis generates z_m = -1 + (2m + 1) / 64 along +up, so m in [0, 21)
+    // spans z in [-0.9844, -0.3594] (sin(-21.1 deg)).
+    inline constexpr int kBackgroundShLowerCapStart = 0;
+    inline constexpr int kBackgroundShLowerCapCount = 21;
 
     struct BackgroundShAdam {
         float lr_dc = 0.0f;

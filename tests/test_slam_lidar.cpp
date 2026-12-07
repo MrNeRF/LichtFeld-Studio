@@ -887,3 +887,124 @@ TEST(VisualLidarBaTest, RecoversExtrinsicPerturbationAndReducesReprojectionError
     const Eigen::Matrix3d R10_true = true_cams[1].R_cam_imu * true_cams[0].R_cam_imu.transpose();
     EXPECT_LT(engine::logSO3(R10_est * R10_true.transpose()).norm(), 0.0015);
 }
+
+TEST(LidarDenseAccumulationTest, MultiScanKeyframeAccumulatorPreservesFarPointsAndWarpsRigidly) {
+    // Accumulate 5 intermediate 10 Hz scans (offset along +X within 1.2 m of KF 0) into one
+    // keyframe local IMU frame, including both near (<10 m) and far (15-55 m) returns.
+    const Eigen::Matrix3d kf_R = engine::expSO3(Eigen::Vector3d(0.02, -0.01, 0.15));
+    const Eigen::Vector3d kf_p(1.0, -0.5, 0.2);
+
+    VoxelSurfelMap surfel_map(0.40, 20, 0.10, 10000);
+    // Insert a planar wall at world X = 3.0 m (normal -X) so flushTo computes plane normals.
+    std::vector<Eigen::Vector3d> wall_world;
+    for (int iy = -10; iy <= 10; ++iy) {
+        for (int iz = -10; iz <= 10; ++iz) {
+            wall_world.emplace_back(3.0, -0.5 + 0.05 * double(iy), 0.2 + 0.05 * double(iz));
+        }
+    }
+    surfel_map.insert(wall_world);
+    surfel_map.finalizePlanes();
+
+    // Small flush cap (60 pts) with 8 m far-preserve threshold to verify neither tier starves the other.
+    KeyframeDenseAccumulator acc(/*near_voxel_m=*/0.04, /*far_voxel_m=*/0.08,
+                                 /*max_active_voxels=*/4096,
+                                 /*max_flushed_pts=*/60, /*far_preserve_range_m=*/8.0);
+    acc.reset(kf_R, kf_p);
+
+    std::vector<Eigen::Vector3d> expected_far_world;
+    for (int s = 0; s < 5; ++s) {
+        const Eigen::Matrix3d scan_R = engine::orthonormalizeSO3(kf_R * engine::expSO3(Eigen::Vector3d(0.0, 0.0, 0.02 * double(s))));
+        const Eigen::Vector3d scan_p = kf_p + kf_R * Eigen::Vector3d(0.25 * double(s), 0.0, 0.0);
+        std::vector<Eigen::Vector3d> scan_imu;
+        // 30 unique near returns per scan (150 total near voxels > 60 cap!).
+        for (int j = 0; j < 30; ++j) {
+            scan_imu.emplace_back(2.0, -1.5 + 0.12 * double(j), -0.6 + 0.12 * double(s));
+        }
+        // 4 unique far returns per scan at 18..52 m (20 total far voxels -> all 20 MUST survive flush!).
+        for (int f = 0; f < 4; ++f) {
+            const Eigen::Vector3d pb(18.0 + 10.0 * double(f), -4.0 + 1.5 * double(s), 2.0 + 0.8 * double(f));
+            scan_imu.push_back(pb);
+            expected_far_world.push_back(scan_R * pb + scan_p);
+        }
+        acc.accumulate(scan_imu, scan_R, scan_p, 1'000'000'000ULL + uint64_t(s) * 100'000'000ULL);
+    }
+    EXPECT_GT(acc.voxelCount(), 100u);
+
+    LidarKeyframe kf;
+    kf.id = 0;
+    kf.t_ns = 1'000'000'000ULL;
+    kf.end_t_ns = kf.t_ns;
+    kf.R_WI = kf_R;
+    kf.p_WI = kf_p;
+    acc.flushTo(kf, &surfel_map);
+
+    EXPECT_EQ(kf.end_t_ns, 1'400'000'000ULL);
+    EXPECT_EQ(kf.scan_imu_dense.size(), 60u);
+    EXPECT_EQ(kf.scan_imu_nrm.size(), 60u);
+    EXPECT_EQ(kf.scan_imu_is_far.size(), 60u);
+    EXPECT_FALSE(acc.active());
+
+    // Every single far return from all 5 scans must survive flush and match its world coordinate!
+    for (const auto& exp_pw : expected_far_world) {
+        double best_err = 1e9;
+        for (const auto& p_kf : kf.scan_imu_dense) {
+            const Eigen::Vector3d got_pw = kf.R_WI * p_kf.cast<double>() + kf.p_WI;
+            best_err = std::min(best_err, (got_pw - exp_pw).norm());
+        }
+        EXPECT_LT(best_err, 1e-3);
+    }
+
+    // Verify rigid SE(3) loop-closure correction warps all intermediate-scan points cleanly together.
+    const Eigen::Matrix3d dR = engine::expSO3(Eigen::Vector3d(0.05, -0.03, 0.12));
+    const Eigen::Vector3d dt(0.4, -0.3, 0.2);
+    const Eigen::Matrix3d kf_R_opt = engine::orthonormalizeSO3(dR * kf.R_WI);
+    const Eigen::Vector3d kf_p_opt = dR * kf.p_WI + dt;
+    for (const auto& exp_pw : expected_far_world) {
+        const Eigen::Vector3d exp_warped = dR * exp_pw + dt;
+        double best_err = 1e9;
+        for (const auto& p_kf : kf.scan_imu_dense) {
+            const Eigen::Vector3d got_warped = kf_R_opt * p_kf.cast<double>() + kf_p_opt;
+            best_err = std::min(best_err, (got_warped - exp_warped).norm());
+        }
+        EXPECT_LT(best_err, 1e-3);
+    }
+
+    acc.release();
+    EXPECT_EQ(acc.voxelCount(), 0u);
+}
+
+TEST(LidarDenseAccumulationTest, SampleColorFromImageSupportsUpTo65MetersAndKeepsLiveBudgetLean) {
+    // Verify colorization works out to max_range_m (65 m), rejecting > 65 m and < 0.4 m.
+    PreviewImageBuffer img;
+    img.width = 64;
+    img.height = 64;
+    img.rgb.assign(64 * 64 * 3, 200);
+    TersusCameraCalibration cam;
+    cam.width = 1000;
+    cam.height = 1000;
+    cam.fx = 320.0;
+    cam.fy = 320.0;
+    cam.cx = 500.0;
+    cam.cy = 500.0;
+    cam.theta_max = 1.65;
+
+    Eigen::Vector3f rgb;
+    float w45 = 0.0f, w60 = 0.0f, w_bad = 0.0f;
+    EXPECT_TRUE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 45.0), nullptr, 0, 0, rgb, w45));
+    EXPECT_NEAR(rgb.x(), 200.0f / 255.0f, 1e-3f);
+    EXPECT_GT(w45, 0.0f);
+    EXPECT_TRUE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 60.0), nullptr, 0, 0, rgb, w60));
+    EXPECT_GT(w60, 0.0f);
+    EXPECT_LT(w60, w45);
+    EXPECT_FALSE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 66.0), nullptr, 0, 0, rgb, w_bad));
+    EXPECT_FALSE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 0.2), nullptr, 0, 0, rgb, w_bad));
+
+    // Live viewport budgets must remain lightweight while dense final cloud budget is raised cleanly.
+    const LioParams params;
+    EXPECT_DOUBLE_EQ(params.live_voxel_m, 0.08);
+    EXPECT_EQ(params.max_live_dense_voxels, 1'500'000u);
+    EXPECT_EQ(params.max_final_dense_voxels, 3'500'000u);
+    EXPECT_EQ(params.max_keyframe_dense_pts, 48'000u);
+    EXPECT_DOUBLE_EQ(params.far_cloud_voxel_m, 0.08);
+    EXPECT_DOUBLE_EQ(params.far_preserve_range_m, 8.0);
+}

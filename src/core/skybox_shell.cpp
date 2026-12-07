@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/skybox_shell.hpp"
+#include "core/logger.hpp"
 #include "core/scene.hpp"
+#include "core/splat_data_transform.hpp"
 
 #include <algorithm>
 #include <array>
@@ -171,14 +173,34 @@ namespace lfs::core {
                 }
             }
             if (out_radius <= 0.0f) {
+                const float min_r = std::clamp(options.min_auto_radius, kMinAutoRadius, kMaxAutoRadius);
                 for (size_t i = 0; i < pts.size(); ++i)
                     buf[i] = glm::length(pts[i] - out_center);
                 const float p995 = percentile(buf, 0.995);
                 const float p999 = percentile(buf, 0.999);
                 const float raw_radius = std::max({p995 * 2.5f, p999 * 1.35f,
-                                                   std::max(ref->get_scene_scale(), 0.0f) * 5.0f, kMinAutoRadius});
-                out_radius = std::clamp(raw_radius, kMinAutoRadius, kMaxAutoRadius);
+                                                   std::max(ref->get_scene_scale(), 0.0f) * 5.0f, min_r});
+                out_radius = std::clamp(raw_radius, min_r, kMaxAutoRadius);
             }
+        }
+
+        [[nodiscard]] glm::vec3 normalized_up_axis(const std::array<float, 3>& raw_up) noexcept {
+            const glm::dvec3 v(raw_up[0], raw_up[1], raw_up[2]);
+            const double len = glm::length(v);
+            if (std::isfinite(len) && len > 1e-8)
+                return glm::vec3(v / len);
+            return glm::vec3(0.0f, -1.0f, 0.0f);
+        }
+
+        [[nodiscard]] bool is_identity_transform(const glm::mat4& m) noexcept {
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    const float expected = (c == r) ? 1.0f : 0.0f;
+                    if (std::abs(m[c][r] - expected) > 1e-6f)
+                        return false;
+                }
+            }
+            return true;
         }
 
     } // namespace
@@ -198,18 +220,245 @@ namespace lfs::core {
         return false;
     }
 
+    SkyboxShellBounds compute_skybox_shell_bounds(
+        const SplatData* reference_model,
+        const SkyboxShellOptions& options,
+        const SkyboxSHSnapshot* snapshot) {
+        if (options.radius <= 0.0f && snapshot &&
+            std::isfinite(snapshot->shell_radius) && snapshot->shell_radius > 0.0f &&
+            std::isfinite(snapshot->shell_center[0]) &&
+            std::isfinite(snapshot->shell_center[1]) &&
+            std::isfinite(snapshot->shell_center[2])) {
+            return SkyboxShellBounds{
+                .center = snapshot->shell_center,
+                .radius = snapshot->shell_radius,
+            };
+        }
+        glm::vec3 center(0.0f);
+        float radius = 0.0f;
+        compute_reference_bounds(reference_model, options, center, radius);
+        return SkyboxShellBounds{
+            .center = {center.x, center.y, center.z},
+            .radius = radius,
+        };
+    }
+
+    std::optional<SkyboxShellBounds> compute_skybox_shell_bounds_from_shell(const SplatData& skybox_shell) {
+        if (skybox_shell.size() < 12 || !skybox_shell.means().is_valid())
+            return std::nullopt;
+
+        const Tensor means_cpu = skybox_shell.means().device() == Device::CPU
+                                     ? skybox_shell.means().contiguous()
+                                     : skybox_shell.means().cpu().contiguous();
+        const size_t n = static_cast<size_t>(means_cpu.shape()[0]);
+        const float* ptr = means_cpu.ptr<float>();
+        Tensor deleted_cpu;
+        const bool* deleted_ptr = nullptr;
+        if (skybox_shell.has_deleted_mask()) {
+            deleted_cpu = skybox_shell.deleted().device() == Device::CPU
+                              ? skybox_shell.deleted().contiguous()
+                              : skybox_shell.deleted().cpu().contiguous();
+            if (deleted_cpu.numel() >= n && deleted_cpu.dtype() == DataType::Bool)
+                deleted_ptr = deleted_cpu.ptr<bool>();
+        }
+
+        const size_t stride = std::max<size_t>(1, n / kMaxBoundsSamples);
+        std::vector<glm::dvec3> pts;
+        pts.reserve((n + stride - 1) / stride);
+        glm::dvec3 mean_pt(0.0);
+        for (size_t i = 0; i < n; i += stride) {
+            if (deleted_ptr && deleted_ptr[i])
+                continue;
+            const glm::dvec3 p(ptr[i * 3 + 0], ptr[i * 3 + 1], ptr[i * 3 + 2]);
+            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                pts.push_back(p);
+                mean_pt += p;
+            }
+        }
+        if (pts.size() < 12)
+            return std::nullopt;
+        mean_pt /= static_cast<double>(pts.size());
+
+        // Algebraic least-squares sphere fit in centroid-shifted coordinates q = p - mean_pt:
+        //   2 * d . q + w = |q|^2, where d = center - mean_pt and w = R^2 - |d|^2.
+        // Recovers exact (center, radius) for both full geodesic spheres and upper hemispheres.
+        double A[4][4]{};
+        double b[4]{};
+        for (const auto& p : pts) {
+            const glm::dvec3 q = p - mean_pt;
+            const double q2 = glm::dot(q, q);
+            const double row[4] = {2.0 * q.x, 2.0 * q.y, 2.0 * q.z, 1.0};
+            for (int r = 0; r < 4; ++r) {
+                b[r] += row[r] * q2;
+                for (int c = r; c < 4; ++c)
+                    A[r][c] += row[r] * row[c];
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < r; ++c)
+                A[r][c] = A[c][r];
+        }
+
+        // Gaussian elimination with partial pivoting.
+        for (int p = 0; p < 4; ++p) {
+            int best = p;
+            double best_abs = std::abs(A[p][p]);
+            for (int r = p + 1; r < 4; ++r) {
+                const double v = std::abs(A[r][p]);
+                if (v > best_abs) {
+                    best_abs = v;
+                    best = r;
+                }
+            }
+            if (!std::isfinite(best_abs) || best_abs <= 1e-10)
+                return std::nullopt;
+            if (best != p) {
+                for (int c = p; c < 4; ++c)
+                    std::swap(A[p][c], A[best][c]);
+                std::swap(b[p], b[best]);
+            }
+            const double inv_piv = 1.0 / A[p][p];
+            for (int r = p + 1; r < 4; ++r) {
+                const double f = A[r][p] * inv_piv;
+                for (int c = p; c < 4; ++c)
+                    A[r][c] -= f * A[p][c];
+                b[r] -= f * b[p];
+            }
+        }
+        double x[4]{};
+        for (int r = 3; r >= 0; --r) {
+            double s = b[r];
+            for (int c = r + 1; c < 4; ++c)
+                s -= A[r][c] * x[c];
+            x[r] = s / A[r][r];
+            if (!std::isfinite(x[r]))
+                return std::nullopt;
+        }
+
+        const glm::dvec3 center = mean_pt + glm::dvec3(x[0], x[1], x[2]);
+        const double r2 = x[3] + x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+        if (!std::isfinite(r2) || r2 <= 1e-6)
+            return std::nullopt;
+
+        std::vector<double> dists(pts.size());
+        for (size_t i = 0; i < pts.size(); ++i)
+            dists[i] = glm::length(pts[i] - center);
+        const size_t mid = dists.size() / 2;
+        std::nth_element(dists.begin(), dists.begin() + static_cast<std::ptrdiff_t>(mid), dists.end());
+        const double radius = dists[mid];
+        if (!std::isfinite(radius) || radius <= 1e-3)
+            return std::nullopt;
+
+        // Verify the points actually lie on a spherical shell (rejects arbitrary non-spherical splats).
+        std::vector<double> rel_errs(pts.size());
+        for (size_t i = 0; i < pts.size(); ++i)
+            rel_errs[i] = std::abs(dists[i] - radius) / radius;
+        const size_t q90 = static_cast<size_t>(std::floor(0.90 * static_cast<double>(rel_errs.size() - 1)));
+        std::nth_element(rel_errs.begin(), rel_errs.begin() + static_cast<std::ptrdiff_t>(q90), rel_errs.end());
+        if (rel_errs[q90] > 0.02)
+            return std::nullopt;
+
+        return SkyboxShellBounds{
+            .center = {static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z)},
+            .radius = static_cast<float>(radius),
+        };
+    }
+
+    Tensor skybox_outside_mask(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox) {
+        const auto& means = model.means();
+        if (!means.is_valid() || means.ndim() != 2 || means.shape()[0] == 0 || means.shape()[1] < 3 ||
+            !std::isfinite(bounds.radius) || bounds.radius <= 0.0f ||
+            !std::isfinite(bounds.center[0]) || !std::isfinite(bounds.center[1]) ||
+            !std::isfinite(bounds.center[2])) {
+            return {};
+        }
+
+        const size_t n = static_cast<size_t>(means.shape()[0]);
+        const Device device = means.device();
+        Tensor pos = means;
+        if (!is_identity_transform(model_to_skybox)) {
+            const auto t_mat = Tensor::from_vector(
+                {model_to_skybox[0][0], model_to_skybox[1][0], model_to_skybox[2][0], model_to_skybox[3][0],
+                 model_to_skybox[0][1], model_to_skybox[1][1], model_to_skybox[2][1], model_to_skybox[3][1],
+                 model_to_skybox[0][2], model_to_skybox[1][2], model_to_skybox[2][2], model_to_skybox[3][2],
+                 model_to_skybox[0][3], model_to_skybox[1][3], model_to_skybox[2][3], model_to_skybox[3][3]},
+                {4, 4}, device);
+            const auto ones = Tensor::ones({n, 1}, device);
+            pos = t_mat.mm(means.slice(1, 0, 3).cat(ones, 1).t()).t();
+        }
+
+        const auto dx = pos.slice(1, 0, 1).squeeze(1) - bounds.center[0];
+        const auto dy = pos.slice(1, 1, 2).squeeze(1) - bounds.center[1];
+        const auto dz = pos.slice(1, 2, 3).squeeze(1) - bounds.center[2];
+        const auto dist_sq = dx * dx + dy * dy + dz * dz;
+        // !(dist_sq <= r^2) marks both points strictly outside radius and any NaN/Inf coordinates.
+        const float r2 = bounds.radius * bounds.radius;
+        auto outside = (dist_sq <= r2).logical_not();
+
+        if (model.has_deleted_mask() && model.deleted().ndim() == 1 &&
+            static_cast<size_t>(model.deleted().numel()) == n &&
+            model.deleted().dtype() == DataType::Bool) {
+            Tensor del = model.deleted().device() == device ? model.deleted() : model.deleted().to(device);
+            outside = outside.logical_and(del.logical_not());
+        }
+        return outside.contiguous();
+    }
+
+    std::optional<SplatData> without_splats_outside_skybox(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox) {
+        const auto outside = skybox_outside_mask(model, bounds, model_to_skybox);
+        if (!outside.is_valid())
+            return std::nullopt;
+        const size_t outside_count = outside.count_nonzero();
+        if (outside_count == 0)
+            return std::nullopt;
+        const size_t visible = model.visible_count();
+        if (outside_count >= visible) {
+            LOG_WARN("Skybox prune skipped: all {} visible splats lie outside skybox radius {:.1f}",
+                     visible, bounds.radius);
+            return std::nullopt;
+        }
+        auto keep = outside.logical_not();
+        if (model.has_deleted_mask() && model.deleted().ndim() == 1 &&
+            static_cast<size_t>(model.deleted().numel()) == static_cast<size_t>(model.size()) &&
+            model.deleted().dtype() == DataType::Bool) {
+            Tensor del = model.deleted().device() == keep.device()
+                             ? model.deleted()
+                             : model.deleted().to(keep.device());
+            keep = keep.logical_and(del.logical_not());
+        }
+        LOG_INFO("Pruned {} splats outside skybox sphere (radius={:.1f})", outside_count, bounds.radius);
+        return extract_by_mask(model, keep);
+    }
+
     std::unique_ptr<SplatData> build_skybox_shell_splat_data(
         const SkyboxSHSnapshot& snapshot, const SplatData* reference_model, const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))
             return nullptr;
         const auto mesh = build_unit_icosphere(options.subdivisions);
-        const size_t n = mesh.vertices.size();
+        const glm::vec3 up = normalized_up_axis(snapshot.up_axis);
+        std::vector<glm::vec3> vertices;
+        if (options.min_elevation_sin > -1.0f) {
+            vertices.reserve(mesh.vertices.size());
+            for (const auto& v : mesh.vertices) {
+                if (glm::dot(v, up) >= options.min_elevation_sin)
+                    vertices.push_back(v);
+            }
+        } else {
+            vertices = mesh.vertices;
+        }
+        const size_t n = vertices.size();
         if (n == 0)
             return nullptr;
 
-        glm::vec3 center(0.0f);
-        float radius = 0.0f;
-        compute_reference_bounds(reference_model, options, center, radius);
+        const SkyboxShellBounds bounds = compute_skybox_shell_bounds(reference_model, options, &snapshot);
+        const glm::vec3 center(bounds.center[0], bounds.center[1], bounds.center[2]);
+        const float radius = bounds.radius;
 
         const float sigma_t = std::max(std::max(options.overlap_scale, 0.25f) * radius * mesh.mean_edge_length, 1e-4f);
         const float sigma_n = std::max(std::clamp(options.normal_thickness, 1e-3f, 1.0f) * sigma_t, 1e-5f);
@@ -226,15 +475,17 @@ namespace lfs::core {
         std::vector<float> opacity_vec(n, raw_opacity);
 
         for (size_t i = 0; i < n; ++i) {
-            const glm::vec3 u = mesh.vertices[i];
+            const glm::vec3 u = vertices[i];
             const glm::vec3 p = center + radius * u;
             means_vec[i * 3 + 0] = p.x;
             means_vec[i * 3 + 1] = p.y;
             means_vec[i * 3 + 2] = p.z;
 
             const auto rgb = eval_skybox_sh_rgb(snapshot, u.x, u.y, u.z);
-            for (int c = 0; c < 3; ++c)
-                sh0_vec[i * 3 + c] = (std::max(rgb[c], 0.0f) - kSkyboxShColorOffset) / kShC0;
+            for (int c = 0; c < 3; ++c) {
+                const float cv = (std::isfinite(rgb[c]) && rgb[c] > 0.0f) ? rgb[c] : 0.0f;
+                sh0_vec[i * 3 + c] = (cv - kSkyboxShColorOffset) / kShC0;
+            }
 
             scaling_vec[i * 3 + 0] = log_st;
             scaling_vec[i * 3 + 1] = log_st;
@@ -279,11 +530,17 @@ namespace lfs::core {
         if (!anchor || !anchor->model)
             return NULL_NODE;
 
-        auto shell = build_skybox_shell_splat_data(snapshot, anchor->model.get(), options);
+        const NodeId parent_id = anchor->parent_id;
+        const SkyboxShellBounds bounds = compute_skybox_shell_bounds(anchor->model.get(), options, &snapshot);
+        SkyboxShellOptions pinned_opts = options;
+        pinned_opts.center = bounds.center;
+        pinned_opts.radius = bounds.radius;
+        pinned_opts.auto_center = false;
+
+        auto shell = build_skybox_shell_splat_data(snapshot, anchor->model.get(), pinned_opts);
         if (!shell)
             return NULL_NODE;
 
-        const NodeId parent_id = anchor->parent_id;
         bool visible = true;
         bool locked = false;
         glm::mat4 transform = anchor->local_transform.get();
