@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -356,7 +357,7 @@ namespace lfs::training {
             const double v_thresh = std::max(0.45, median_value(val_samples));
             const double r_orb_safe = std::max(r_orb, 1e-8);
 
-            // Stage 1: fast upper-hemisphere parallax sky presence gate.
+            // Stage 1: fast upper-hemisphere parallax sky diagnostic summary (Stage 2 decides open vs closed).
             double s1_omega = 0.0;
             int s1_bins = 0;
             for (size_t b = 0; b < kParallaxBins; ++b) {
@@ -381,16 +382,16 @@ namespace lfs::training {
 
             result.summary.stage1_bins = s1_bins;
             result.summary.stage1_sky_fraction = static_cast<float>(s1_omega / tot_omega);
-            if (s1_omega / tot_omega < 0.004) {
-                set_closed_scene();
-                return result;
-            }
 
-            // Stage 2: occlusion-robust MAD-trimmed consensus per upper-hemisphere bin.
+            // Stage 2: occlusion-robust bright-cluster MAD consensus per upper-hemisphere bin.
+            // Runs even when Stage 1's untrimmed variance is inflated by partial roof/arcade/tree
+            // occlusion (e.g. courtyards and tree-lined streets), while still requiring bright,
+            // smooth, low-variance, wide-baseline consensus so closed interiors stay locked black.
             std::array<double, kParallaxBins> p_sky{};
             std::array<glm::dvec3, kParallaxBins> tr_mu{};
             int n_s2 = 0;
             std::vector<double> ch_vals;
+            std::vector<size_t> bright_idx;
             std::vector<size_t> inliers;
             constexpr double kInvSqrt3 = 0.5773502691896258;
 
@@ -398,20 +399,28 @@ namespace lfs::training {
                 const auto& recs = stage2_records[b];
                 if (recs.size() < 4)
                     continue;
+                bright_idx.clear();
+                for (size_t i = 0; i < recs.size(); ++i) {
+                    const auto& c = recs[i].rgb;
+                    if (std::max({c.r, c.g, c.b}) > v_thresh)
+                        bright_idx.push_back(i);
+                }
+                if (bright_idx.size() < 4)
+                    continue;
                 glm::dvec3 med(0.0);
                 for (int c = 0; c < 3; ++c) {
-                    ch_vals.resize(recs.size());
-                    for (size_t i = 0; i < recs.size(); ++i)
-                        ch_vals[i] = recs[i].rgb[c];
+                    ch_vals.resize(bright_idx.size());
+                    for (size_t i = 0; i < bright_idx.size(); ++i)
+                        ch_vals[i] = recs[bright_idx[i]].rgb[c];
                     med[c] = median_value(ch_vals);
                 }
                 inliers.clear();
-                for (size_t i = 0; i < recs.size(); ++i) {
+                for (const size_t i : bright_idx) {
                     if (glm::length(glm::dvec3(recs[i].rgb) - med) * kInvSqrt3 < 0.08)
                         inliers.push_back(i);
                 }
                 const size_t ni = inliers.size();
-                if (ni < 4 || static_cast<double>(ni) / static_cast<double>(std::max(cam_cnt[b], 1)) < 0.35)
+                if (ni < 4 || static_cast<double>(ni) / static_cast<double>(std::max(cam_cnt[b], 1)) < 0.25)
                     continue;
 
                 const double inv_ni = 1.0 / static_cast<double>(ni);
@@ -544,6 +553,9 @@ namespace lfs::training {
 
         [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            const int model = camera.is_undistort_prepared()
+                                  ? sky::kModelPinhole
+                                  : static_cast<int>(camera.camera_model_type());
             return {.world_to_camera = camera.world_view_transform_ptr(),
                     .fx = fx,
                     .fy = fy,
@@ -551,35 +563,48 @@ namespace lfs::training {
                     .cy = cy,
                     .width = camera.image_width(),
                     .height = camera.image_height(),
-                    .model = static_cast<int>(camera.camera_model_type())};
+                    .model = model};
         }
 
         [[nodiscard]] kernels::BackgroundShMask sky_mask(const BackgroundSHMask* mask, const size_t height,
                                                          const size_t width, Tensor& contiguous,
+                                                         Tensor& fg_bwd_contiguous,
                                                          const cudaStream_t stream) {
-            if (!mask || !mask->mask.is_valid() || mask->mask.numel() == 0)
+            if (!mask)
                 return {};
-            const auto& m = mask->mask;
-            const bool shape_matches =
-                (m.ndim() == 2 && m.shape() == lfs::core::TensorShape{height, width}) ||
-                (m.ndim() == 3 && m.shape() == lfs::core::TensorShape{1, height, width});
-            if (!shape_matches) {
-                static std::atomic<bool> warned{false};
-                if (!warned.exchange(true, std::memory_order_relaxed))
-                    LOG_WARN("Sky background: mask shape does not match {}x{} render; using the sky everywhere",
-                             width, height);
-                return {};
-            }
-            LFS_ASSERT_MSG(m.device() == Device::CUDA, "sky mask must reside on CUDA");
-            LFS_ASSERT_MSG(m.dtype() == DataType::Float32 || m.dtype() == DataType::UInt8,
-                           "sky mask must have Float32 or UInt8 dtype");
-            contiguous = m.is_contiguous() ? m : m.contiguous();
-            contiguous.sync_to_stream(stream);
             kernels::BackgroundShMask result{.segment_and_ignore = mask->segment_and_ignore};
-            if (contiguous.dtype() == DataType::Float32)
-                result.mask_f32 = contiguous.ptr<float>();
-            else
-                result.mask_u8 = contiguous.ptr<uint8_t>();
+            if (mask->mask.is_valid() && mask->mask.numel() > 0) {
+                const auto& m = mask->mask;
+                const bool shape_matches =
+                    (m.ndim() == 2 && m.shape() == lfs::core::TensorShape{height, width}) ||
+                    (m.ndim() == 3 && m.shape() == lfs::core::TensorShape{1, height, width});
+                if (!shape_matches) {
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true, std::memory_order_relaxed))
+                        LOG_WARN("Sky background: mask shape does not match {}x{} render; using the sky everywhere",
+                                 width, height);
+                } else {
+                    LFS_ASSERT_MSG(m.device() == Device::CUDA, "sky mask must reside on CUDA");
+                    LFS_ASSERT_MSG(m.dtype() == DataType::Float32 || m.dtype() == DataType::UInt8,
+                                   "sky mask must have Float32 or UInt8 dtype");
+                    contiguous = m.is_contiguous() ? m : m.contiguous();
+                    contiguous.sync_to_stream(stream);
+                    if (contiguous.dtype() == DataType::Float32)
+                        result.mask_f32 = contiguous.ptr<float>();
+                    else
+                        result.mask_u8 = contiguous.ptr<uint8_t>();
+                }
+            }
+            if (mask->sky_fg_bwd_mask.is_valid() && mask->sky_fg_bwd_mask.numel() > 0) {
+                const auto& fg = mask->sky_fg_bwd_mask;
+                if (fg.device() == Device::CUDA && fg.dtype() == DataType::UInt8 &&
+                    ((fg.ndim() == 2 && fg.shape() == lfs::core::TensorShape{height, width}) ||
+                     (fg.ndim() == 3 && fg.shape() == lfs::core::TensorShape{1, height, width}))) {
+                    fg_bwd_contiguous = fg.is_contiguous() ? fg : fg.contiguous();
+                    fg_bwd_contiguous.sync_to_stream(stream);
+                    result.sky_fg_bwd_mask = fg_bwd_contiguous.ptr<uint8_t>();
+                }
+            }
             return result;
         }
 
@@ -674,32 +699,69 @@ namespace lfs::training {
             int ref_width = 0, ref_height = 0, model = 0;
         };
 
+        std::unordered_set<int> seen_photographs;
         std::vector<CameraJob> jobs;
         jobs.reserve(cameras.size());
         for (const auto& cam : cameras) {
             if (!cam || !cam->has_image() || cam->image_path().empty() || !lfs::core::native_fs::exists(cam->image_path()))
                 continue;
-            const int ref_w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
-            const int ref_h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
-            if (ref_w <= 0 || ref_h <= 0)
+            const bool has_undistort_src = cam->is_undistort_prepared() &&
+                                           cam->undistort_params().src_width > 0 &&
+                                           cam->undistort_params().src_height > 0;
+            const bool is_split_view = has_undistort_src && lfs::core::is_view(cam->undistort_params());
+            if (is_split_view && !seen_photographs.insert(cam->photograph_uid()).second)
                 continue;
+
             const auto r_vec = cam->R().cpu().contiguous().to_vector();
             const auto t_vec = cam->T().cpu().contiguous().to_vector();
             if (r_vec.size() != 9 || t_vec.size() != 3)
                 continue;
 
-            CameraJob job{.image_path = cam->image_path(),
-                          .fx = cam->focal_x(),
-                          .fy = cam->focal_y(),
-                          .cx = cam->center_x(),
-                          .cy = cam->center_y(),
-                          .ref_width = ref_w,
-                          .ref_height = ref_h,
-                          .model = static_cast<int>(cam->camera_model_type())};
+            std::array<double, 9> r_view{};
             for (size_t i = 0; i < 9; ++i)
-                job.r_w2c[i] = static_cast<double>(r_vec[i]);
+                r_view[i] = static_cast<double>(r_vec[i]);
+
+            CameraJob job{.image_path = cam->image_path()};
+            // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
             for (int j = 0; j < 3; ++j)
-                job.cam_center[j] = -(job.r_w2c[j] * t_vec[0] + job.r_w2c[3 + j] * t_vec[1] + job.r_w2c[6 + j] * t_vec[2]);
+                job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
+
+            if (has_undistort_src) {
+                const auto& up = cam->undistort_params();
+                job.fx = static_cast<double>(up.src_fx);
+                job.fy = static_cast<double>(up.src_fy);
+                job.cx = static_cast<double>(up.src_cx);
+                job.cy = static_cast<double>(up.src_cy);
+                job.ref_width = up.src_width;
+                job.ref_height = up.src_height;
+                job.model = static_cast<int>(up.model_type);
+                if (is_split_view) {
+                    // Undo make_pinhole_view's rotation: R_view = V^T * R_src => R_src = V * R_view.
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            job.r_w2c[static_cast<size_t>(r * 3 + c)] =
+                                static_cast<double>(up.view_rotation[r * 3 + 0]) * r_view[0 * 3 + c] +
+                                static_cast<double>(up.view_rotation[r * 3 + 1]) * r_view[1 * 3 + c] +
+                                static_cast<double>(up.view_rotation[r * 3 + 2]) * r_view[2 * 3 + c];
+                        }
+                    }
+                } else {
+                    job.r_w2c = r_view;
+                }
+            } else {
+                const int ref_w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+                const int ref_h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
+                if (ref_w <= 0 || ref_h <= 0)
+                    continue;
+                job.fx = cam->focal_x();
+                job.fy = cam->focal_y();
+                job.cx = cam->center_x();
+                job.cy = cam->center_y();
+                job.ref_width = ref_w;
+                job.ref_height = ref_h;
+                job.model = static_cast<int>(cam->camera_model_type());
+                job.r_w2c = r_view;
+            }
             jobs.push_back(std::move(job));
         }
 
@@ -773,8 +835,8 @@ namespace lfs::training {
         camera.world_view_transform().sync_to_stream(stream);
         values_.sync_to_stream(stream);
 
-        Tensor mask_storage;
-        const auto kernel_mask = sky_mask(mask, height, width, mask_storage, stream);
+        Tensor mask_storage, fg_bwd_storage;
+        const auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
         Tensor kept;
         if (kernel_mask.mask_f32 || kernel_mask.mask_u8) {
             LFS_ASSERT_MSG(kept_background.is_valid() && kept_background.device() == Device::CUDA &&
@@ -803,13 +865,13 @@ namespace lfs::training {
                            alpha.dtype() == DataType::Float32 && alpha_shape_ok,
                        "sky backward needs a CUDA [1, H, W] or [H, W] Float32 alpha of the render");
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        make_home(grad_, stream);
         camera.world_view_transform().sync_to_stream(stream);
-        values_.sync_to_stream(stream);
         const Tensor grad_in = contiguous_on(grad_image, stream);
         const Tensor alpha_in = contiguous_on(alpha, stream);
-        Tensor mask_storage;
-        const auto kernel_mask = sky_mask(mask, height, width, mask_storage, stream);
+        Tensor mask_storage, fg_bwd_storage;
+        const auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
+        make_home(grad_, stream);
+        values_.sync_to_stream(stream);
         kernels::launch_background_sh_backward(values_.ptr<float>(), degree_, view, kernel_mask,
                                                grad_in.ptr<float>(), alpha_in.ptr<float>(), grad_.ptr<float>(),
                                                !closed_black_, stream);
@@ -817,6 +879,7 @@ namespace lfs::training {
 
     void BackgroundSH::step() {
         ++step_;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         const double bc1 = 1.0 - std::pow(static_cast<double>(config_.beta1), static_cast<double>(step_));
         const double bc2 = 1.0 - std::pow(static_cast<double>(config_.beta2), static_cast<double>(step_));
         const kernels::BackgroundShAdam adam{
@@ -833,7 +896,6 @@ namespace lfs::training {
             .floor_min = config_.floor_min,
             .lambda_lower_soft = closed_black_ ? 0.0f : config_.lambda_lower_soft,
             .lower_target = config_.lower_target};
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         make_home(values_, stream);
         make_home(grad_, stream);
         if (c_init_.is_valid())

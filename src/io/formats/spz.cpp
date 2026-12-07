@@ -788,6 +788,19 @@ namespace lfs::io {
         glm::dvec3 glb_half_extent{0.0};
         if (options.glb) {
             glb_center = recenter_for_glb(cloud, pack_options, glb_half_extent);
+        } else {
+            // Keep default fractionalBits=12 (<= +/-2048m) for normal scenes, but reduce
+            // precision gracefully when large-extent scenes (e.g., merged skybox shells)
+            // exceed the signed 24-bit fixed-point range.
+            double max_abs = 0.0;
+            for (const float coord : cloud.positions) {
+                if (std::isfinite(coord))
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(coord)));
+            }
+            if (max_abs > 2000.0) {
+                pack_options.fractionalBits = static_cast<uint8_t>(
+                    std::clamp(std::floor(std::log2(8300000.0 / max_abs)), 0.0, 12.0));
+            }
         }
 
 #ifdef SPZ_BUILD_EXTENSIONS

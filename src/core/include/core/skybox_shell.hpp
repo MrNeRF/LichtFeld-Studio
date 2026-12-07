@@ -9,7 +9,9 @@
 #include "core/splat_data.hpp"
 
 #include <array>
+#include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace lfs::core {
@@ -19,21 +21,73 @@ namespace lfs::core {
 
     inline constexpr std::string_view kSkyboxBackgroundNodeName = "Background";
 
+    struct SkyboxShellBounds {
+        std::array<float, 3> center{0.0f, 0.0f, 0.0f};
+        float radius = 0.0f;
+
+        [[nodiscard]] bool valid() const noexcept {
+            return radius > 0.0f;
+        }
+    };
+
     struct SkyboxShellOptions {
         int subdivisions = 5; // Icosphere subdivisions (5 -> 10,242 splats, ~2.1 deg spacing)
         float radius = 0.0f;  // <= 0 auto-fits outside the reference model and inside the far plane
         std::array<float, 3> center{0.0f, 0.0f, 0.0f};
-        bool auto_center = true;        // Derive shell center from reference_model when available
-        int max_sh_degree = 3;          // SH degree of the generated SplatData (shN stays zero)
-        float overlap_scale = 1.15f;    // Tangent disc sigma in multiples of mean icosphere edge length
-        float normal_thickness = 0.05f; // Radial thickness as a fraction of tangent sigma
-        float opacity = 0.90f;          // Soft-opaque discs for crack-free, seam-free 4pi blending
-        Device device = Device::CUDA;   // Target tensor device
+        bool auto_center = true;         // Derive shell center from reference_model when available
+        int max_sh_degree = 3;           // SH degree of the generated SplatData (shN stays zero)
+        float overlap_scale = 1.15f;     // Tangent disc sigma in multiples of mean icosphere edge length
+        float normal_thickness = 0.05f;  // Radial thickness as a fraction of tangent sigma
+        float opacity = 0.90f;           // Soft-opaque discs for crack-free, seam-free 4pi blending
+        float min_elevation_sin = -1.0f; // Keep vertices with dot(u, up_axis) >= min_elevation_sin (-1 = full 4pi)
+        float min_auto_radius = 25.0f;   // Minimum auto-fit shell radius when radius <= 0
+        Device device = Device::CUDA;    // Target tensor device
     };
+
+    // Returns standard LiDAR skybox shell options (upper-hemisphere dome).
+    [[nodiscard]] inline SkyboxShellOptions make_lidar_skybox_shell_options() noexcept {
+        SkyboxShellOptions opts{};
+        opts.subdivisions = 5;
+        opts.overlap_scale = 0.85f;
+        opts.normal_thickness = 0.03f;
+        opts.opacity = 0.99f;
+        opts.min_elevation_sin = 0.0f;
+        opts.min_auto_radius = 220.0f;
+        return opts;
+    }
 
     // Returns true when the learned skybox produces non-zero radiance anywhere on the sphere.
     // Closed-scene black locks evaluate to false so no background shell node is created.
     [[nodiscard]] LFS_CORE_API bool skybox_snapshot_is_non_black(const SkyboxSHSnapshot& snapshot) noexcept;
+
+    // Computes the enclosing skybox sphere (center, radius) for `reference_model` using the same
+    // rules as `build_skybox_shell_splat_data`. If `snapshot` is non-null and carries pinned bounds
+    // (`snapshot->shell_radius > 0`) while `options.radius <= 0`, returns those exact bounds.
+    [[nodiscard]] LFS_CORE_API SkyboxShellBounds compute_skybox_shell_bounds(
+        const SplatData* reference_model,
+        const SkyboxShellOptions& options = {},
+        const SkyboxSHSnapshot* snapshot = nullptr);
+
+    // Recovers the enclosing sphere (center, radius) from an existing spherical or hemispherical
+    // skybox shell SplatData via least-squares sphere fitting. Returns std::nullopt if the splats
+    // do not form a valid spherical shell (e.g., < 12 vertices or high radial residual).
+    [[nodiscard]] LFS_CORE_API std::optional<SkyboxShellBounds> compute_skybox_shell_bounds_from_shell(
+        const SplatData& skybox_shell);
+
+    // Returns a [N] Bool mask on `model.means().device()` marking every live (non-deleted) Gaussian
+    // whose center lies strictly outside `bounds` (or is non-finite). `model_to_skybox` maps model
+    // local coordinates into the skybox sphere's coordinate frame.
+    [[nodiscard]] LFS_CORE_API Tensor skybox_outside_mask(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox = glm::mat4{1.0f});
+
+    // Returns a copy of `model` with all Gaussians outside `bounds` (and soft-deleted rows) removed,
+    // or std::nullopt if no live Gaussian lies outside `bounds` (or pruning would remove all splats).
+    [[nodiscard]] LFS_CORE_API std::optional<SplatData> without_splats_outside_skybox(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox = glm::mat4{1.0f});
 
     // Generates a spherical geodesic Gaussian shell around the scene colored analytically from the
     // learned SH skybox. Returns nullptr when the skybox is black or invalid.
@@ -44,8 +98,8 @@ namespace lfs::core {
 
     // Upserts a separate sibling SPLAT node named kSkyboxBackgroundNodeName ("Background")
     // next to the training model (or first non-background SPLAT node), matching its parent
-    // and local transform. Returns NULL_NODE when the skybox is black or the scene has no
-    // reference splat model.
+    // and local transform. Does not mutate the anchor model so paused/resumable sessions
+    // keep all splats intact. Returns NULL_NODE when the skybox is black or no reference exists.
     [[nodiscard]] LFS_CORE_API NodeId upsert_skybox_background_node(
         Scene& scene,
         const SkyboxSHSnapshot& snapshot,

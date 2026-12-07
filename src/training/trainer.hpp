@@ -21,6 +21,7 @@
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
@@ -649,7 +650,8 @@ namespace lfs::training {
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
 
         BackgroundSH& ensure_skybox();
-        void publish_skybox_snapshot();
+        void publish_skybox_snapshot(
+            const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
@@ -803,6 +805,8 @@ namespace lfs::training {
             AdamOptimizer& optimizer);
         // Removes the splats outside the training crop box (inside it when inverse).
         [[nodiscard]] lfs::Status crop_to_training_cropbox();
+        // Removes splats outside the learned skybox shell sphere at training completion.
+        [[nodiscard]] lfs::Status prune_outside_skybox(int terminal_iteration);
         // Whether the camera stands inside the crop box (host pose, no device read).
         [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;

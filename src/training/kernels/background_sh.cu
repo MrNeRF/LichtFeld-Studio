@@ -222,7 +222,9 @@ namespace lfs::training::kernels {
                         if (deficit > 0.0f)
                             floor_sum = fmaf(-deficit, ym[k], floor_sum);
                     }
-                    if (adam.lambda_lower_soft > 0.0f && m >= kBackgroundShLowerCapStart) {
+                    if (adam.lambda_lower_soft > 0.0f &&
+                        m >= kBackgroundShLowerCapStart &&
+                        m < kBackgroundShLowerCapStart + kBackgroundShLowerCapCount) {
                         lower_sum = fmaf(raw - adam.lower_target, ym[k], lower_sum);
                     }
                 }
