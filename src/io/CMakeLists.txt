@@ -276,6 +276,7 @@ add_library(lfs_io STATIC
         formats/tersus_capture_io.cpp
         formats/ply.hpp
         formats/ply.cpp
+        include/io/colmap_writer.hpp
         formats/colmap.hpp
         formats/colmap.cpp
         formats/transforms.hpp

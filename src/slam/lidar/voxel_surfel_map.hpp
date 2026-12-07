@@ -28,6 +28,16 @@ namespace lfs::slam::lidar {
             static_cast<int64_t>(std::floor(p.z() * inv_leaf)));
     }
 
+    // SplitMix64 mixer so hash-table iteration never traverses spatially clustered strips.
+    struct VoxelKeyHash {
+        [[nodiscard]] size_t operator()(uint64_t x) const noexcept {
+            x += 0x9e3779b97f4a7c15ULL;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            return static_cast<size_t>(x ^ (x >> 31));
+        }
+    };
+
     // Centroid voxel downsampling with finite-point guard.
     [[nodiscard]] std::vector<Eigen::Vector3d> voxelDownsample(
         const std::vector<Eigen::Vector3d>& pts,

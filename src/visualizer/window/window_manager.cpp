@@ -710,10 +710,18 @@ namespace lfs::vis {
             return false;
         }
 
-        borderless_restore_pos_ = {target.x, target.y};
-        borderless_restore_size_ = {target.width, target.height};
-        updateWindowSize("reset-persistent-window-state", ResizeIntent::Exact);
-        wakeEventLoop();
+        if (target.x == SDL_WINDOWPOS_CENTERED || target.y == SDL_WINDOWPOS_CENTERED) {
+            saveBorderlessRestoreGeometry();
+            borderless_restore_size_ = {target.width, target.height};
+        } else {
+            borderless_restore_pos_ = {target.x, target.y};
+            borderless_restore_size_ = {target.width, target.height};
+        }
+        if (!maximizeBorderless("reset-persistent-window-state", false)) {
+            updateWindowSize("reset-persistent-window-state", ResizeIntent::Exact);
+            wakeEventLoop();
+            return false;
+        }
         return true;
     }
 
@@ -858,6 +866,8 @@ namespace lfs::vis {
                 window_size_ = {target.width, target.height};
             }
         }
+        if (!initial_window_state_)
+            maximizeBorderless("initial-window-state", true);
 
         int fb_w = 0;
         int fb_h = 0;
@@ -1945,16 +1955,18 @@ namespace lfs::vis {
         maximizeBorderless(reason, !restored_sdl_maximize);
     }
 
-    void WindowManager::maximizeBorderless(const char* const reason, const bool save_restore_geometry) {
+    bool WindowManager::maximizeBorderless(const char* const reason, const bool save_restore_geometry) {
         if (!window_ || is_fullscreen_)
-            return;
+            return false;
 
         // Wayland owns top-level placement and maximize/restore geometry.
         // Applying work-area bounds ourselves cannot replace a native maximize.
         if (is_wayland_) {
-            if (!SDL_MaximizeWindow(window_))
+            if (!SDL_MaximizeWindow(window_)) {
                 LOG_WARN("Failed to maximize Wayland window: {}", SDL_GetError());
-            return;
+                return false;
+            }
+            return true;
         }
 
         if (save_restore_geometry) {
@@ -1963,7 +1975,7 @@ namespace lfs::vis {
 
         if (isSdlMaximized() && !SDL_RestoreWindow(window_)) {
             LOG_WARN("Failed to restore SDL-maximized window before borderless maximize: {}", SDL_GetError());
-            return;
+            return false;
         }
 
         const SDL_DisplayID display_id = SDL_GetDisplayForWindow(window_);
@@ -1977,12 +1989,12 @@ namespace lfs::vis {
             LOG_WARN("Failed to query display work area for borderless maximize: {}", SDL_GetError());
             if (!SDL_MaximizeWindow(window_)) {
                 LOG_WARN("Failed to maximize window: {}", SDL_GetError());
-                return;
+                return false;
             }
             is_borderless_maximized_ = false;
             updateWindowSize(reason, ResizeIntent::Exact);
             wakeEventLoop();
-            return;
+            return true;
         }
 
         // Borderless windows are not constrained by the native non-client area.
@@ -1999,12 +2011,13 @@ namespace lfs::vis {
                      target_bounds.x,
                      target_bounds.y,
                      SDL_GetError());
-            return;
+            return false;
         }
 
         is_borderless_maximized_ = true;
         updateWindowSize(reason, ResizeIntent::Exact);
         wakeEventLoop();
+        return true;
     }
 
     void WindowManager::restoreMaximized(const char* const reason) {

@@ -390,6 +390,23 @@ def test_window_geometry_persists_and_reset_keeps_preferences_open(native_client
     assert native_client.call("ui_panel_describe", panel_id="lfs.preferences")["panel"]["enabled"]
 
 
+def test_reset_maximizes_main_window(native_client):
+    work_area = wintypes.RECT()
+    assert native_client.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work_area), 0)
+    expected = (work_area.left, work_area.top, work_area.right, work_area.bottom)
+    main = next(window for window in native_client.windows()
+                if window["title"].startswith("LichtFeld Studio"))
+    assert native_client.user32.SetWindowPos(main["hwnd"], 0, 0, 0, 640, 480, 0x0016)
+    native_client.python("print('NATIVE_WINDOWS_TEST:null')")
+    assert any(window["hwnd"] == main["hwnd"] and window["rect"] != expected
+               for window in native_client.windows())
+    result = native_client.python("import lichtfeld as lf, json\nerror=lf.ui.reset_window_state()\nprint('NATIVE_WINDOWS_TEST:'+json.dumps({'error':error}))")
+    assert not result["error"]
+    native_client.until(lambda: any(window["hwnd"] == main["hwnd"]
+                                    and window["rect"] == expected
+                                    for window in native_client.windows()))
+
+
 def test_confirmation_stays_a_popup_and_preserves_callback(native_client):
     native_client.open("lfs.preferences")
     windows_before = {window["hwnd"] for window in native_client.windows()}

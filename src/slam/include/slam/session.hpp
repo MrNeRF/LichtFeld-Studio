@@ -509,6 +509,7 @@ namespace lfs::slam {
         std::array<double, 2> tangential_distortion{};
         core::Tensor points, colors;                            // Immutable CPU float32 [N,3] world points and RGB.
         core::Tensor depth_points, depth_colors, depth_normals; // Inferred surface samples, separate from tracking landmarks.
+        core::Tensor visual_points, visual_colors;              // BA-refined far-field visual landmarks (Zone-B sidecar).
         size_t depth_point_count = 0, depth_views = 0, depth_total = 0, depth_accepted = 0;
         bool fusion_rebuilt = false;
         double fusion_rebuild_seconds = 0;
