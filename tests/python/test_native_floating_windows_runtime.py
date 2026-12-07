@@ -397,11 +397,12 @@ def test_reset_maximizes_main_window(native_client):
     main = next(window for window in native_client.windows()
                 if window["title"].startswith("LichtFeld Studio"))
     assert native_client.user32.SetWindowPos(main["hwnd"], 0, 0, 0, 640, 480, 0x0016)
-    native_client.until(lambda: any(window["hwnd"] == main["hwnd"] and window["rect"] != expected
-                                    for window in native_client.windows()))
+    native_client.python("print('NATIVE_WINDOWS_TEST:null')")
+    assert any(window["hwnd"] == main["hwnd"] and window["rect"] != expected
+               for window in native_client.windows())
     result = native_client.python("import lichtfeld as lf, json\nerror=lf.ui.reset_window_state()\nprint('NATIVE_WINDOWS_TEST:'+json.dumps({'error':error}))")
     assert not result["error"]
-    native_client.until(lambda: any(window["title"].startswith("LichtFeld Studio")
+    native_client.until(lambda: any(window["hwnd"] == main["hwnd"]
                                     and window["rect"] == expected
                                     for window in native_client.windows()))
 
