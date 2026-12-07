@@ -651,9 +651,13 @@ namespace lfs::training {
 
         cancel_blob_seeding();
         // A point cloud that already fills the capacity leaves no room for seeds, so skip capturing views for them.
-        if (!_temporal_motion && n > 0 &&
-            (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap}))
+        // Also disable DoG BlobSeeder in LiDAR surfel mode: multi-view DoG peaks on sky/clouds/distant vehicles
+        // produce floating bokeh blobs and puffballs when registered as Zone-B support; verified SLAM landmarks
+        // (points3D_visual.ply) and native MRNF growth handle Zone-B cleanly.
+        if (!_temporal_motion && !surfel_mode() && n > 0 &&
+            (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap})) {
             _blob_seeder = std::make_unique<BlobSeeder>(_splat_data->means());
+        }
     }
 
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
@@ -786,8 +790,8 @@ namespace lfs::training {
 
         float inv_peak_scale = 1.0f;
         if (do_peak) {
-            constexpr double kPeakHalfLifeSteps = 800.0;
-            _blend_peak_scale *= std::pow(0.5, 1.0 / kPeakHalfLifeSteps);
+            const double half_life = peak_half_life_steps();
+            _blend_peak_scale *= std::pow(0.5, 1.0 / half_life);
             if (_blend_peak_scale < 1e-3) {
                 flush_blend_peak_scale();
             }
@@ -878,14 +882,14 @@ namespace lfs::training {
 
         // The decayed scale is only committed once the sparse backward consumed the fold.
         // A flush keeps the represented peaks unchanged, so it may run ahead of the commit.
-        constexpr double kPeakHalfLifeSteps = 800.0;
+        const double half_life = peak_half_life_steps();
         double next_scale = _blend_peak_scale;
         float inv_peak_scale = 1.0f;
         if (do_peak) {
-            next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / kPeakHalfLifeSteps);
+            next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / half_life);
             if (next_scale < 1e-3) {
                 flush_blend_peak_scale();
-                next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / kPeakHalfLifeSteps);
+                next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / half_life);
             }
             inv_peak_scale = static_cast<float>(1.0 / next_scale);
         }
@@ -1283,6 +1287,18 @@ namespace lfs::training {
                                               .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
                                               .logical_and(_renders >= MRNF_GHOST_MIN_RENDERS);
                 prune_mask = prune_mask.logical_or(dead_ghost);
+                // In LiDAR surfel mode, NEVER prune LiDAR-supported / solid-band surfels via
+                // _renders <= 0 (on large multi-thousand-view captures, newly relocated surfels on
+                // rarely-sampled vaults, cornices, and poles start with _renders == 0). Only at the
+                // final refine (stop_refine), prune non-supported rows that were never rendered once.
+                if (surfel_mode() &&
+                    iter == static_cast<int>(_params->stop_refine) &&
+                    iter > static_cast<int>(_params->grow_until_iter) &&
+                    _raw_support_mask.is_valid() && _raw_support_mask.numel() == n) {
+                    const Tensor never_rendered_unsupported =
+                        (_renders <= 0.0f).logical_and(_raw_support_mask.logical_not());
+                    prune_mask = prune_mask.logical_or(never_rendered_unsupported);
+                }
             } else if (iter == static_cast<int>(_params->iterations) &&
                        iter > static_cast<int>(_params->stop_refine)) {
                 prune_mask = prune_mask.logical_or(raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD);
@@ -1401,8 +1417,7 @@ namespace lfs::training {
         } else if (_blob_seeds.valid()) {
             if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
-                append_blob_seeds(_blob_seeds.get());
-                blob_seeds_appended = true;
+                blob_seeds_appended = (append_blob_seeds(_blob_seeds.get()) > 0);
             }
         } else if (_blob_seeder && (_blob_seeder->budget_exhausted() ||
                                     iter > static_cast<int>(_views ? _views->size() : 0))) {
@@ -1988,6 +2003,11 @@ namespace lfs::training {
             // The LAS kernel only needs linear shN to copy child rows. shN itself is unchanged
             // for the parent rows, so keep the resident swizzled buffer in place and gather the
             // selected child rows below.
+            const bool has_flat_mask =
+                surfel_mode() && _flat_class_mask.is_valid() &&
+                _flat_class_mask.device() == lfs::core::Device::CUDA &&
+                _flat_class_mask.dtype() == lfs::core::DataType::Bool &&
+                _flat_class_mask.numel() == static_cast<size_t>(_splat_data->size());
             kernels::launch_long_axis_split_gaussians_inplace(
                 _splat_data->means().ptr<float>(),
                 _splat_data->rotation_raw().ptr<float>(),
@@ -2005,7 +2025,10 @@ namespace lfs::training {
                 static_cast<int>(count),
                 0,
                 nullptr,
-                conserve_axis_scale);
+                conserve_axis_scale,
+                surfel_mode(),
+                has_flat_mask ? _flat_class_mask.ptr<bool>() : nullptr,
+                has_flat_mask ? _flat_class_mask.numel() : 0);
 
             if (use_shN) {
                 lfs::training::sh_value::gather_shN_to_canonical(
@@ -2462,6 +2485,14 @@ namespace lfs::training {
             ensure_peak_rows(); // rows appended by this refine start within the grace: factor 1
             reach = covered_factor();
         }
+        // In LiDAR surfel mode, use standard MRNF decay so stale/over-opaque surfels recycle
+        // cleanly instead of freezing at op ~ 0.99 via (1 - op)^2 attenuation, while preserving
+        // legacy opaque-preserving decay for non-LiDAR runs with manual --max-flatness-ratio.
+        const bool opaque_preserving_decay =
+            _params && !surfel_mode() &&
+            (_params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f);
+        const bool scale_decay_rendered_only =
+            surfel_mode() && _params->opacity_decay_rendered_only && !_params->gut;
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2472,7 +2503,9 @@ namespace lfs::training {
             train_t,
             n, nullptr,
             _params->opacity_decay_rendered_only && !_params->gut ? _rendered_count.ptr<float>() : nullptr,
-            reach.is_valid() ? reach.ptr<float>() : nullptr);
+            reach.is_valid() ? reach.ptr<float>() : nullptr,
+            opaque_preserving_decay,
+            scale_decay_rendered_only);
     }
 
     void MRNF::enforce_max_cap() {
@@ -2820,17 +2853,31 @@ namespace lfs::training {
         _blob_seeds = {};
     }
 
-    void MRNF::append_blob_seeds(BlobSeeds seeds) {
+    size_t MRNF::append_external_zone_b_seeds(const std::vector<float>& means,
+                                              const std::vector<float>& colors,
+                                              const std::vector<float>& log_scales) {
+        BlobSeeds seeds;
+        seeds.means = means;
+        seeds.colors = colors;
+        seeds.log_scales = log_scales;
+        return append_blob_seeds(std::move(seeds));
+    }
+
+    size_t MRNF::append_blob_seeds(BlobSeeds seeds) {
         using namespace lfs::core;
         LOG_TIMER("MRNF::append_blob_seeds");
-        const size_t budget = _params->max_cap > 0
-                                  ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
-                                             static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
-                                  : seeds.size();
+        size_t budget = _params->max_cap > 0
+                            ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
+                                       static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
+                            : seeds.size();
+        if (surfel_mode()) {
+            constexpr size_t kMaxZoneBSeeds = 5000;
+            budget = std::min(budget, kMaxZoneBSeeds);
+        }
         const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
                                                   _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
         if (count == 0) {
-            return;
+            return 0;
         }
 
         std::vector<float> means(seeds.means.begin(), seeds.means.begin() + static_cast<std::ptrdiff_t>(count * 3));
@@ -2860,8 +2907,9 @@ namespace lfs::training {
         const size_t append_start = count - static_cast<size_t>(remaining_after_fill);
         append_child_rows(pos, rot, scl, sh0_t, shN, opa, append_start, count, &shn_batch);
         shn_batch.flush();
-        LOG_INFO("MRNF: added {} blob seeds", count);
+        LOG_INFO("MRNF: added {} blob seeds{}", count, surfel_mode() ? " (Zone-B visual)" : "");
         LFS_COUNTER_ADD("strategy.mrnf.blob_seed", count);
+        return count;
     }
 
     void MRNF::compute_bounds() {

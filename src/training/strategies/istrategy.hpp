@@ -129,6 +129,18 @@ namespace lfs::training {
         virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
         // FastGS: the scale, rank and flatten regularizers skip splats that did not contribute to the view.
         virtual bool regularize_rendered_only() const { return false; }
+        // Optional per-splat raw LiDAR sub-voxel support mask [N] bool: when provided in LiDAR surfel
+        // mode, restricts keep-covered protection strictly to raw-LiDAR-supported splats.
+        virtual void set_raw_support_mask(lfs::core::Tensor /*mask*/) {}
+        // Optional per-splat planar-surfel mask [N] bool: when provided in LiDAR surfel mode,
+        // restricts coverage-conserving 2D surfel splitting to planar SOLID surfaces while
+        // porous structures (bars, foliage) and Zone-B distant geometry use MRNF native 3D splits.
+        virtual void set_flat_class_mask(lfs::core::Tensor /*mask*/) {}
+        // Appends external Zone-B visual seed points (e.g. from sparse/0/points3D_visual.ply) using
+        // the strategy's own allocator & optimizer-row invariants. Returns count added.
+        virtual size_t append_external_zone_b_seeds(const std::vector<float>& /*means*/,
+                                                    const std::vector<float>& /*colors*/,
+                                                    const std::vector<float>& /*log_scales*/) { return 0; }
     };
 
     class TemporalMotionState;

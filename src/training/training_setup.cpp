@@ -5,6 +5,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 
 #include "training_setup.hpp"
+#include "components/background_sh.hpp"
 #include "components/temporal_capture.hpp"
 #include "components/temporal_motion_state.hpp"
 #include "core/cuda/sh_layout.cuh"
@@ -1960,7 +1961,8 @@ namespace lfs::training {
             LOG_INFO("Created training model with {} gaussians", model->size());
         }
         auto install = makeGraphInstall(context, std::move(model));
-        install.keep_initial_point_cloud = evalMaskNeedsInitialPoints(params);
+        install.keep_initial_point_cloud =
+            evalMaskNeedsInitialPoints(params) || params.optimization.use_lidar_priors;
         return std::optional<TrainingModelGraphInstall>{std::move(install)};
     }
 
@@ -2547,12 +2549,43 @@ namespace lfs::training {
             stamp.strategy = params.optimization.strategy;
         }
 
+        std::unique_ptr<lfs::core::SplatData> skybox_shell;
+        std::optional<lfs::core::SplatData> skybox_pruned_model;
+        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (const auto skybox = trainer.skybox_snapshot();
+                skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
+                try {
+                    lfs::core::SkyboxShellOptions shell_opts =
+                        params.optimization.use_lidar_priors
+                            ? lfs::core::make_lidar_skybox_shell_options()
+                            : lfs::core::SkyboxShellOptions{};
+                    const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, shell_opts, skybox.get());
+                    shell_opts.center = bounds.center;
+                    shell_opts.radius = bounds.radius;
+                    shell_opts.auto_center = false;
+                    skybox_shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model, shell_opts);
+                    if (skybox_shell) {
+                        try {
+                            skybox_pruned_model = lfs::core::without_splats_outside_skybox(model, bounds);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("Final export keeps unpruned splats outside skybox: {}", e.what());
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Failed to prepare skybox background for export; continuing with model export: {}", e.what());
+                    skybox_shell.reset();
+                    skybox_pruned_model.reset();
+                }
+            }
+        }
+        const auto& export_model = skybox_pruned_model ? *skybox_pruned_model : model;
+
         std::string failed;
         for (const auto format : params.export_formats) {
             const std::filesystem::path path = out_dir / (stem + final_export_extension(format));
             const std::string file = lfs::core::path_to_utf8(path);
             try {
-                if (const auto result = save_final_splat(model, path, format, stamp, params); !result) {
+                if (const auto result = save_final_splat(export_model, path, format, stamp, params); !result) {
                     LOG_ERROR("Failed to export final splat to {}: {}", file, result.error().message);
                     failed += failed.empty() ? file : ", " + file;
                     continue;
@@ -2563,28 +2596,23 @@ namespace lfs::training {
                 failed += failed.empty() ? file : ", " + file;
             }
         }
-        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-            if (const auto skybox = trainer.skybox_snapshot();
-                skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
-                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model)) {
-                    const std::string bg_stem = params.dataset.output_name.empty()
-                                                    ? std::format("background_{}", trainer.get_current_iteration())
-                                                    : params.dataset.output_stem() + "_background";
-                    for (const auto format : params.export_formats) {
-                        const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
-                        const std::string bg_file = lfs::core::path_to_utf8(bg_path);
-                        try {
-                            if (const auto result = save_final_splat(*shell, bg_path, format, stamp, params); !result) {
-                                LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, result.error().message);
-                                failed += failed.empty() ? bg_file : ", " + bg_file;
-                                continue;
-                            }
-                            LOG_INFO("Exported skybox background: {}", bg_file);
-                        } catch (const std::exception& e) {
-                            LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, e.what());
-                            failed += failed.empty() ? bg_file : ", " + bg_file;
-                        }
+        if (skybox_shell) {
+            const std::string bg_stem = params.dataset.output_name.empty()
+                                            ? std::format("background_{}", trainer.get_current_iteration())
+                                            : params.dataset.output_stem() + "_background";
+            for (const auto format : params.export_formats) {
+                const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
+                const std::string bg_file = lfs::core::path_to_utf8(bg_path);
+                try {
+                    if (const auto result = save_final_splat(*skybox_shell, bg_path, format, stamp, params); !result) {
+                        LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, result.error().message);
+                        failed += failed.empty() ? bg_file : ", " + bg_file;
+                        continue;
                     }
+                    LOG_INFO("Exported skybox background: {}", bg_file);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, e.what());
+                    failed += failed.empty() ? bg_file : ", " + bg_file;
                 }
             }
         }

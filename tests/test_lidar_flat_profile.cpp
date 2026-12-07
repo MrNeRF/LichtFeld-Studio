@@ -571,6 +571,150 @@ namespace {
         EXPECT_GT(rot_full, 1e-4f);
     }
 
+    TEST(LidarFlatProfileTest, ParametersAliasesValidationAndRoundtrip) {
+        EXPECT_EQ(param::canonical_training_profile_name("lidar"), "lidar");
+        EXPECT_EQ(param::canonical_training_profile_name("tersus"), "lidar");
+        EXPECT_EQ(param::canonical_training_profile_name("lidar-flat"), "lidar");
+        EXPECT_EQ(param::canonical_training_profile_name("sfm"), "sfm");
+        EXPECT_EQ(param::canonical_training_profile_name("default"), "sfm");
+        EXPECT_EQ(param::canonical_training_profile_name("standard"), "sfm");
+        EXPECT_FALSE(param::is_valid_training_profile_name("unknown_profile"));
+
+        const auto base_defaults = param::OptimizationParameters::mrnf_defaults();
+        const auto lidar = param::OptimizationParameters::lidar_defaults();
+        EXPECT_EQ(lidar.training_profile, "lidar");
+        EXPECT_FALSE(lidar.gut);
+        EXPECT_TRUE(lidar.undistort);
+        EXPECT_TRUE(lidar.flat_init);
+        EXPECT_GT(lidar.max_flatness_ratio, 0.0f);
+        EXPECT_LT(lidar.max_flatness_ratio, 1.0f);
+        EXPECT_FLOAT_EQ(lidar.means_noise_weight, 0.0f);
+        EXPECT_LT(lidar.means_lr, base_defaults.means_lr);
+        EXPECT_LT(lidar.rotation_lr, base_defaults.rotation_lr);
+        EXPECT_EQ(lidar.sh_degree, 3);
+        EXPECT_EQ(lidar.sh_degree_interval, 1000u);
+        EXPECT_FLOAT_EQ(lidar.sh_rest_reg, 0.375f);
+        EXPECT_FLOAT_EQ(lidar.vis_opacity_entropy_reg, 0.95f);
+        EXPECT_FLOAT_EQ(lidar.depth_coherence_reg, 0.06f);
+        EXPECT_FLOAT_EQ(lidar.grow_fraction, -1.0f);
+        EXPECT_FLOAT_EQ(lidar.thin_structure_weight, 0.75f);
+        EXPECT_TRUE(lidar.use_lidar_priors);
+        EXPECT_TRUE(lidar.lidar_solid_field);
+        EXPECT_FLOAT_EQ(lidar.lidar_solid_opacity, 0.40f);
+        EXPECT_TRUE(lidar.use_depth_loss);
+        EXPECT_EQ(lidar.depth_loss_mode, "metric");
+        EXPECT_TRUE(lidar.use_normal_loss);
+        EXPECT_EQ(lidar.bg_mode, param::BackgroundMode::Skybox);
+        EXPECT_FLOAT_EQ(lidar.sky_nullspace_reg, 0.08f);
+        EXPECT_TRUE(lidar.validate().empty()) << lidar.validate();
+
+        const auto json = lidar.to_json();
+        EXPECT_EQ(json.at("depth_loss_mode"), "ssi-depth");
+        EXPECT_EQ(json.at("depth_loss_mode_v2"), "metric");
+        EXPECT_EQ(json.at("lidar_solid_field"), true);
+        EXPECT_NEAR(json.at("lidar_solid_opacity").get<float>(), 0.40f, 1e-6f);
+        const auto restored = param::OptimizationParameters::from_json(json);
+        EXPECT_EQ(restored.training_profile, "lidar");
+        EXPECT_EQ(restored.flat_init, lidar.flat_init);
+        EXPECT_FLOAT_EQ(restored.flat_init_ratio, lidar.flat_init_ratio);
+        EXPECT_FLOAT_EQ(restored.max_flatness_ratio, lidar.max_flatness_ratio);
+        EXPECT_FLOAT_EQ(restored.means_noise_weight, 0.0f);
+        EXPECT_FLOAT_EQ(restored.means_lr, lidar.means_lr);
+        EXPECT_EQ(restored.use_lidar_priors, lidar.use_lidar_priors);
+        EXPECT_TRUE(restored.lidar_solid_field);
+        EXPECT_FLOAT_EQ(restored.lidar_solid_opacity, 0.40f);
+        EXPECT_FLOAT_EQ(restored.thin_structure_weight, 0.75f);
+        EXPECT_EQ(restored.depth_loss_mode, "metric");
+        EXPECT_EQ(restored.bg_mode, param::BackgroundMode::Skybox);
+        EXPECT_FLOAT_EQ(restored.sky_nullspace_reg, 0.08f);
+
+        // If an older build resaves depth_loss_mode as "ssi" while retaining stale depth_loss_mode_v2,
+        // from_json must honor "ssi" instead of overriding it back to "metric".
+        auto resaved = json;
+        resaved["depth_loss_mode"] = "ssi";
+        const auto resaved_restored = param::OptimizationParameters::from_json(resaved);
+        EXPECT_EQ(resaved_restored.depth_loss_mode, "ssi");
+
+        // Switching back to sfm/default restores defaults cleanly.
+        auto toggled = lidar;
+        toggled.apply_training_profile("default");
+        EXPECT_EQ(toggled.training_profile, "sfm");
+        EXPECT_EQ(toggled.undistort, base_defaults.undistort);
+        EXPECT_FALSE(toggled.flat_init);
+        EXPECT_FALSE(toggled.use_lidar_priors);
+        EXPECT_EQ(toggled.bg_mode, base_defaults.bg_mode);
+        EXPECT_FLOAT_EQ(toggled.sky_nullspace_reg, base_defaults.sky_nullspace_reg);
+        EXPECT_FLOAT_EQ(toggled.max_flatness_ratio, 0.0f);
+        EXPECT_FLOAT_EQ(toggled.means_noise_weight, base_defaults.means_noise_weight);
+        EXPECT_FLOAT_EQ(toggled.means_lr, base_defaults.means_lr);
+        EXPECT_FLOAT_EQ(toggled.rotation_lr, base_defaults.rotation_lr);
+        EXPECT_EQ(toggled.sh_degree, base_defaults.sh_degree);
+        EXPECT_EQ(toggled.sh_degree_interval, base_defaults.sh_degree_interval);
+        EXPECT_FLOAT_EQ(toggled.sh_rest_reg, base_defaults.sh_rest_reg);
+        EXPECT_FLOAT_EQ(toggled.vis_opacity_entropy_reg, base_defaults.vis_opacity_entropy_reg);
+        EXPECT_FLOAT_EQ(toggled.depth_coherence_reg, base_defaults.depth_coherence_reg);
+        EXPECT_FLOAT_EQ(toggled.grow_fraction, base_defaults.grow_fraction);
+        EXPECT_FLOAT_EQ(toggled.thin_structure_weight, base_defaults.thin_structure_weight);
+        EXPECT_FALSE(toggled.lidar_solid_field);
+        EXPECT_FLOAT_EQ(toggled.lidar_solid_opacity, 0.0f);
+
+        // Invalid edge values fail validation.
+        auto bad = lidar;
+        bad.flat_init_ratio = 0.0f;
+        EXPECT_FALSE(bad.validate().empty());
+        bad = lidar;
+        bad.max_flatness_ratio = 1.0f;
+        EXPECT_FALSE(bad.validate().empty());
+        bad = lidar;
+        bad.training_profile = "bogus";
+        EXPECT_FALSE(bad.validate().empty());
+
+        // LiDAR profile must produce valid settings for EVERY strategy (MRNF, MCMC, IGS+).
+        for (const std::string_view strat : {param::kStrategyMRNF, param::kStrategyMCMC, param::kStrategyIGSPlus}) {
+            const auto strat_lidar = param::OptimizationParameters::lidar_defaults(strat);
+            EXPECT_TRUE(strat_lidar.validate().empty()) << strat << ": " << strat_lidar.validate();
+            EXPECT_EQ(strat_lidar.training_profile, "lidar");
+            if (strat != param::kStrategyMRNF) {
+                EXPECT_GE(strat_lidar.grow_fraction, 0.0f) << strat;
+            }
+            auto reverted = strat_lidar;
+            reverted.apply_training_profile("sfm");
+            EXPECT_TRUE(reverted.validate().empty()) << strat << " sfm: " << reverted.validate();
+            EXPECT_EQ(reverted.training_profile, "sfm");
+        }
+
+        // Disabled lidar_solid_field / lidar_solid_opacity under LiDAR profile must survive JSON round-trip.
+        auto disabled_solid = lidar;
+        disabled_solid.lidar_solid_field = false;
+        disabled_solid.lidar_solid_opacity = 0.0f;
+        const auto disabled_restored = param::OptimizationParameters::from_json(disabled_solid.to_json());
+        EXPECT_EQ(disabled_restored.training_profile, "lidar");
+        EXPECT_FALSE(disabled_restored.lidar_solid_field);
+        EXPECT_FLOAT_EQ(disabled_restored.lidar_solid_opacity, 0.0f);
+
+        // Explicit training overrides with training_profile="lidar" apply full profile while preserving
+        // explicit per-field overrides (e.g. --resume ckpt --profile lidar --iterations 12345).
+        param::TrainingParameters resume_target;
+        resume_target.optimization = param::OptimizationParameters::mrnf_defaults();
+        param::ExplicitTrainingOverrides resume_ov;
+        resume_ov.optimization_json = R"({"training_profile":"lidar","iterations":12345,"lidar_solid_field":false})";
+        param::apply_explicit_training_overrides(resume_target, resume_ov);
+        EXPECT_EQ(resume_target.optimization.training_profile, "lidar");
+        EXPECT_TRUE(resume_target.optimization.use_lidar_priors);
+        EXPECT_TRUE(resume_target.optimization.flat_init);
+        EXPECT_EQ(resume_target.optimization.iterations, 12345u);
+        EXPECT_FALSE(resume_target.optimization.lidar_solid_field);
+
+        // Switching profile while steps_scaler != 1.0 preserves scaled sh_degree_interval / start_refine.
+        auto scaled_opt = param::OptimizationParameters::mcmc_defaults();
+        scaled_opt.steps_scaler = 2.0f;
+        scaled_opt.apply_training_profile("lidar");
+        EXPECT_EQ(scaled_opt.sh_degree_interval, 2000u);
+        scaled_opt.apply_training_profile("sfm");
+        EXPECT_EQ(scaled_opt.start_refine, param::OptimizationParameters::mcmc_defaults().start_refine * 2u);
+        EXPECT_EQ(scaled_opt.sh_degree_interval, param::OptimizationParameters::mcmc_defaults().sh_degree_interval * 2u);
+    }
+
     TEST(LidarFlatProfileTest, MrnfOpaquePreservingDecayProtectsSolidAndDecaysFloaters) {
         const auto logit = [](float p) { return std::log(p / (1.0f - p)); };
         const auto sigmoid = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
@@ -1233,6 +1377,10 @@ namespace {
         EXPECT_DOUBLE_EQ(cfg.color_lr_scale, 1.0);
         EXPECT_EQ(cfg.warmup_steps, 500);
         EXPECT_DOUBLE_EQ(cfg.final_lr_factor, 0.01);
+
+        const auto mrnf = param::OptimizationParameters::mrnf_defaults();
+        EXPECT_FALSE(mrnf.use_lidar_priors);
+        EXPECT_EQ(mrnf.training_profile, "sfm");
 
         // Default masked runs must not eagerly allocate censored_weight / censored_loss_scalar.
         losses::MaskPreprocessWorkspace ws;
@@ -2323,6 +2471,22 @@ namespace {
         EXPECT_LE(op_end.ptr<float>()[1], -9.5f); // open archway fake bridge KILLED
     }
 
+    TEST(LidarFlatProfileTest, SolidFieldProfileDefaultsAndDefaultProfileIsolation) {
+        using namespace lfs::core::param;
+        const auto def = OptimizationParameters::mrnf_defaults();
+        EXPECT_FALSE(def.lidar_solid_field);
+        EXPECT_EQ(def.lidar_solid_opacity, 0.0f);
+
+        const auto lidar = OptimizationParameters::lidar_defaults(kStrategyMRNF);
+        EXPECT_TRUE(lidar.lidar_solid_field);
+        EXPECT_NEAR(lidar.lidar_solid_opacity, 0.40f, 1e-6f);
+
+        auto reverted = lidar;
+        reverted.apply_training_profile(kTrainingProfileDefault);
+        EXPECT_FALSE(reverted.lidar_solid_field);
+        EXPECT_EQ(reverted.lidar_solid_opacity, 0.0f);
+    }
+
     TEST(LidarFlatProfileTest, V6LinearBarPorousDiscCapAndLineEnvelope) {
         // Vertical 1D wrought-iron bar at x=0, z=2.5m (y in [-1.0, 1.0]) + SOLID back wall at z=5.0m.
         // Verify:
@@ -3108,7 +3272,26 @@ namespace {
     }
 
     TEST(LidarFlatProfileTest, V8kPorousCap3DSplitAndSolidOnlySkyMaskAndBeyondLockdown) {
-        // 1) At splat cap (conserve_axis_scale > 0), non-planar/porous rows perform true 3D split
+        // 1) Profile isolation: --profile lidar has v8k defaults; --profile default stays untouched.
+        lfs::core::param::OptimizationParameters lidar_p;
+        lidar_p.apply_training_profile("lidar");
+        EXPECT_FLOAT_EQ(lidar_p.init_opacity, 0.60f);
+        EXPECT_FLOAT_EQ(lidar_p.opacity_decay, 0.0025f);
+        EXPECT_FLOAT_EQ(lidar_p.scale_decay, 0.0012f);
+        EXPECT_FLOAT_EQ(lidar_p.depth_loss_weight, 0.10f);
+        EXPECT_FLOAT_EQ(lidar_p.normal_loss_weight, 0.015f);
+        EXPECT_FLOAT_EQ(lidar_p.normal_consistency_weight, 0.002f);
+        EXPECT_FLOAT_EQ(lidar_p.depth_coherence_reg, 0.06f);
+        EXPECT_EQ(lidar_p.start_refine, 0);
+        EXPECT_EQ(lidar_p.sh_degree, 3);
+
+        lfs::core::param::OptimizationParameters def_p;
+        def_p.apply_training_profile("default");
+        EXPECT_FALSE(def_p.use_lidar_priors);
+        EXPECT_FALSE(def_p.flat_init);
+        EXPECT_FLOAT_EQ(def_p.max_flatness_ratio, 0.0f);
+
+        // 2) At splat cap (conserve_axis_scale > 0), non-planar/porous rows perform true 3D split
         //    (0.60, 0.85, 0.85) with equal coverage-conserving opacity while planar rows keep thin axis * 1.00.
         Tensor split_pos = Tensor::from_vector({0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, {2, 3}, Device::CUDA);
         Tensor split_rot = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 4}, Device::CUDA);

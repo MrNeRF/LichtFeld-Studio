@@ -3832,6 +3832,7 @@ namespace lfs::vis {
         std::unique_ptr<lfs::training::PPISP> ppisp;
         std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
+        bool early_stop_skybox_use_lidar = false;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
         const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
@@ -3856,6 +3857,7 @@ namespace lfs::vis {
             if (trainer && !trainer_was_finished &&
                 trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 early_stop_skybox = trainer->skybox_snapshot();
+                early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
             }
         }
 
@@ -3958,7 +3960,10 @@ namespace lfs::vis {
         if (!has_preserved_background && early_stop_skybox &&
             lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
             try {
-                lfs::core::SkyboxShellOptions shell_opts{};
+                lfs::core::SkyboxShellOptions shell_opts =
+                    early_stop_skybox_use_lidar
+                        ? lfs::core::make_lidar_skybox_shell_options()
+                        : lfs::core::SkyboxShellOptions{};
                 const auto bounds = lfs::core::compute_skybox_shell_bounds(
                     splat_data.get(), shell_opts, early_stop_skybox.get());
                 shell_opts.center = bounds.center;
