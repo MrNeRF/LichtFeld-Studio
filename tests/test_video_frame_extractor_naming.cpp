@@ -486,9 +486,24 @@ namespace lfs::gui {
         }
         static bool playing(const VideoExtractorDialog& dialog) { return dialog.player_->isPlaying(); }
         static double now(const VideoExtractorDialog& dialog) { return dialog.player_->currentTime(); }
-        static void skipCut(VideoExtractorDialog& dialog) { dialog.skipCutWhilePlaying(); }
+        static double playhead(const VideoExtractorDialog& dialog) { return dialog.playheadTime(); }
+        static void updatePreview(VideoExtractorDialog& dialog) { dialog.syncVideoPreview(); }
+        static bool waitForPreview(VideoExtractorDialog& dialog) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (dialog.player_->hasPendingPreviewUpdate() && std::chrono::steady_clock::now() < deadline) {
+                dialog.player_->update(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return !dialog.player_->hasPendingPreviewUpdate();
+        }
         static int estimated(const VideoExtractorDialog& dialog) { return dialog.calculateEstimatedFrames(); }
 
+        static bool previewPending(const VideoExtractorDialog& dialog) {
+            return dialog.player_->hasPendingPreviewUpdate();
+        }
+        static bool dragging(const VideoExtractorDialog& dialog) {
+            return dialog.timeline_drag_target_ != VideoExtractorDialog::TimelineDragTarget::None;
+        }
         static void timeline(VideoExtractorDialog& dialog) { dialog.syncTimeline(); }
         static void click(VideoExtractorDialog& dialog, const std::string& id) { dialog.handleClick(id); }
         static void dragTrim(VideoExtractorDialog& dialog, bool end, float fraction) {
@@ -875,7 +890,14 @@ namespace {
         settle();
         const double pixel = timelinePixel(), end = Access::end(*dialog);
 
-        doubleClickTimeline(2.0);
+        pressTimeline(2.0);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        // Deliver the second click's event without depending on the decode time.
+        Rml::Dictionary event;
+        event["mouse_x"] = static_cast<float>(std::lround(Access::timelineX(*dialog, 2.0)));
+        document->GetElementById("timeline")->DispatchEvent(Rml::EventId::Dblclick, event);
+        EXPECT_FALSE(Access::previewPending(*dialog));
+        settle();
         doubleClickTimeline(4.0);
         auto kept = Access::segments(*dialog);
         ASSERT_EQ(kept.size(), 3u);
@@ -904,6 +926,14 @@ namespace {
         ASSERT_EQ(kept.size(), 2u);
         EXPECT_NEAR(kept[1].start, 4.0, 2 * pixel);
         EXPECT_EQ(kept[1].end, end);
+
+        pressTimeline(5.57);
+        const double requested = Access::playhead(*dialog);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        const double shown = Access::now(*dialog);
+        ASSERT_GT(shown, requested);
+        Access::click(*dialog, "btn-trim-end-set");
+        EXPECT_DOUBLE_EQ(Access::end(*dialog), shown);
     }
 
     // Catches a dragged edge passing its neighbour or missing the playhead: dragged through RmlUi, an edge catches the
@@ -922,7 +952,7 @@ namespace {
         doubleClickTimeline(4.0);
         removeSegmentUnder(3.0);
         pressTimeline(3.0);
-        const double playhead = Access::now(*dialog);
+        const double playhead = Access::playhead(*dialog);
         ASSERT_NEAR(playhead, 3.0, 2 * pixel + 1.0 / 30.0);
 
         dragTimeline(Access::segments(*dialog)[0].end, playhead - 3 * pixel);
@@ -950,10 +980,71 @@ namespace {
         EXPECT_EQ(Access::estimated(*dialog), 5);
 
         pressTimeline(3.5);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
         Access::play(*dialog);
-        Access::skipCut(*dialog);
+        moveOverTimeline(3.75);
+        context->ProcessMouseButtonDown(0, 0);
+        ASSERT_TRUE(Access::dragging(*dialog));
+        Access::updatePreview(*dialog);
         EXPECT_TRUE(Access::playing(*dialog));
         EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog)[1].start, 1.0 / 30.0);
+        context->ProcessMouseButtonCancel(0, 0);
+
+        dragTimeline(Access::end(*dialog) - 2 * timelinePixel(), 5.25);
+        pressTimeline(5.8);
+        ASSERT_GT(Access::playhead(*dialog), Access::end(*dialog));
+        ASSERT_LT(Access::now(*dialog), Access::end(*dialog));
+        Access::click(*dialog, "btn-play");
+        EXPECT_TRUE(Access::playing(*dialog));
+        EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog).front().start, 1.0 / 30.0);
+    }
+
+    TEST_F(VideoExtractorFpsInputTest, CancelledTimelineDragSettlesThePreview) {
+        TempDir temp("timeline_cancel");
+        const auto source = temp.path / "source.mp4";
+        ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 185, 0, 30, 1));
+        ASSERT_TRUE(dialog->openVideoPath(source));
+        settle();
+
+        moveOverTimeline(2.0);
+        context->ProcessMouseButtonDown(0, 0);
+        moveOverTimeline(3.0);
+        ASSERT_TRUE(Access::dragging(*dialog));
+        context->ProcessMouseButtonCancel(0, 0);
+        EXPECT_FALSE(Access::dragging(*dialog));
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        EXPECT_NEAR(Access::now(*dialog), 3.0, 1.0 / 15.0);
+
+        const double settled = Access::now(*dialog);
+        moveOverTimeline(2.0);
+        context->ProcessMouseButtonDown(0, 0);
+        context->ProcessMouseButtonCancel(0, 0);
+        EXPECT_FALSE(Access::dragging(*dialog));
+        EXPECT_FALSE(Access::previewPending(*dialog));
+        EXPECT_DOUBLE_EQ(Access::now(*dialog), settled);
+
+        auto* const body = document->GetElementById("body");
+        Rml::Dictionary cancellation;
+        cancellation["cancelled"] = true;
+        for (const bool outside : {false, true}) {
+            if (outside)
+                cancellation["mouse_x"] = 10000.0f;
+            moveOverTimeline(1.0);
+            context->ProcessMouseButtonDown(0, 0);
+            moveOverTimeline(2.0);
+            body->DispatchEvent(Rml::EventId::Mouseout, cancellation);
+            context->ProcessMouseButtonCancel(0, 0);
+            EXPECT_FALSE(Access::dragging(*dialog));
+            ASSERT_TRUE(Access::waitForPreview(*dialog));
+            EXPECT_NEAR(Access::now(*dialog), 2.0, 1.0 / 15.0);
+        }
+
+        pressTimeline(4.0);
+        ASSERT_TRUE(Access::previewPending(*dialog));
+        const double requested = Access::playhead(*dialog);
+        Access::click(*dialog, "btn-play");
+        EXPECT_TRUE(Access::playing(*dialog));
+        EXPECT_DOUBLE_EQ(Access::playhead(*dialog), requested);
     }
 
     TEST_F(VideoExtractorFpsInputTest, ShortVideoTrimButtonsKeepAValidRange) {

@@ -130,6 +130,7 @@ namespace lfs::io::video {
             const auto* const dovi = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data.data);
             if (dovi->dv_profile > 0) {
                 metadata.has_dolby_vision = true;
+                metadata.dolby_vision_single_layer = dovi->bl_present_flag && !dovi->el_present_flag && dovi->rpu_present_flag;
                 metadata.hdr_format = detectDolbyVisionFormat(parameters->color_trc, dovi->dv_profile,
                                                               dovi->dv_bl_signal_compatibility_id);
             }

@@ -28,6 +28,8 @@ namespace lfs::io {
         bool isPlaying() const;
 
         void seek(double seconds);
+        void seekPreview(double seconds, bool approximate);
+        [[nodiscard]] bool hasPendingPreviewUpdate() const;
         bool rerenderCurrentFrame();
         void stepForward();
         void stepBackward();

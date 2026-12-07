@@ -30,6 +30,7 @@ extern "C" {
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 
@@ -39,7 +40,6 @@ namespace lfs::io {
 
         constexpr size_t FRAME_QUEUE_SIZE = 16;
         constexpr int MAX_PREVIEW_HEIGHT = 720;
-        constexpr size_t MIN_BUFFERED_FRAMES = 4;
         constexpr int MAX_SW_DECODE_THREADS = 8;
 
         [[nodiscard]] double monotonicSeconds() {
@@ -161,7 +161,7 @@ namespace lfs::io {
 
         ~Impl() { close(); }
 
-        bool open(const std::filesystem::path& path) {
+        bool open(const std::filesystem::path& path, const bool allow_dolby_nvdec = true) {
             close();
             clearError();
 
@@ -208,17 +208,24 @@ namespace lfs::io {
             if (is_hdr_ && source_range_ == AVCOL_RANGE_UNSPECIFIED)
                 source_range_ = AVCOL_RANGE_MPEG;
 
-            const char* hw_decoder_name = getHwDecoderName(codec_id);
+            // The native HEVC parser preserves RPU side data while NVDEC decodes
+            // the base layer. CUVID's parser does not provide that contract.
+            const bool native_dolby_nvdec = allow_dolby_nvdec && codec_id == AV_CODEC_ID_HEVC &&
+                                            hdr_format_ == HdrFormat::DOLBY_VISION_HLG &&
+                                            metadata.dolby_vision_single_layer;
+            const char* hw_decoder_name = native_dolby_nvdec ? "hevc"
+                                          : has_dolby_vision ? nullptr
+                                                             : getHwDecoderName(codec_id);
             const AVCodec* codec = nullptr;
 
-            // NVDEC cuvid does not reliably preserve Dolby Vision RPU side data.
-            if (hw_decoder_name && !has_dolby_vision) {
+            if (hw_decoder_name) {
                 codec = avcodec_find_decoder_by_name(hw_decoder_name);
                 if (codec &&
                     av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0) ==
                         0) {
                     using_hw_decode_ = true;
-                    LOG_INFO("VideoPlayer: NVDEC decoder: {}", hw_decoder_name);
+                    LOG_INFO("VideoPlayer: NVDEC decoder: {}{}", hw_decoder_name,
+                             native_dolby_nvdec ? " (native Dolby Vision parser)" : "");
                 } else {
                     codec = nullptr;
                 }
@@ -328,8 +335,21 @@ namespace lfs::io {
             }
             display_buffer_.resize(frame_size_);
 
+            seek_requested_ = false;
+            seek_approximate_ = false;
+            seek_in_progress_ = false;
+            preview_seek_pending_ = false;
+            pending_step_ = PreviewStep::None;
+            scrub_exact_target_.reset();
             resetDecoderPumpState();
             const DecodeResult first_frame_result = decodeNextFrame();
+            if (native_dolby_nvdec && using_hw_decode_ &&
+                (first_frame_result != DecodeResult::Frame || frame_->format != AV_PIX_FMT_CUDA ||
+                 !av_frame_get_side_data(sw_frame_, AV_FRAME_DATA_DOVI_RPU_BUFFER) ||
+                 !av_frame_get_side_data(sw_frame_, AV_FRAME_DATA_DOVI_METADATA))) {
+                LOG_WARN("VideoPlayer: native Dolby Vision NVDEC preview unavailable; retrying with software decoding");
+                return open(path, false);
+            }
             if (first_frame_result == DecodeResult::Frame) {
                 display_buffer_ = std::move(decoded_frame_.data);
                 display_channels_ = decoded_frame_.channels;
@@ -372,6 +392,8 @@ namespace lfs::io {
 
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
+                preview_seek_pending_ = false;
+                pending_step_ = PreviewStep::None;
                 while (!frame_queue_.empty()) {
                     frame_queue_.pop();
                 }
@@ -445,30 +467,33 @@ namespace lfs::io {
             }
 
             {
-                std::unique_lock<std::mutex> lock(queue_mutex_);
-                queue_cv_.wait_for(lock, std::chrono::milliseconds(100), [this] {
-                    return frame_queue_.size() >= MIN_BUFFERED_FRAMES || eof_reached_ ||
-                           stop_decode_thread_;
-                });
+                std::lock_guard lock(queue_mutex_);
+                seek_approximate_ = false;
+                pending_step_ = PreviewStep::None;
+                is_playing_ = true;
+                playback_start_time_ = -1;
             }
-
-            is_playing_ = true;
-            playback_start_time_ = -1;
+            queue_cv_.notify_all();
         }
 
         void pause() { is_playing_ = false; }
 
+        void pauseAndRestorePreview() {
+            pause();
+            if (current_raw_timestamp_ != AV_NOPTS_VALUE && display_width_ * display_height_ < width_ * height_)
+                seekTimestamp(current_raw_timestamp_, true);
+        }
+
         void togglePlayPause() {
-            if (is_playing_) {
-                pause();
-            } else {
+            if (is_playing_)
+                pauseAndRestorePreview();
+            else
                 play();
-            }
         }
 
         [[nodiscard]] bool isPlaying() const { return is_playing_; }
 
-        void seek(double seconds) {
+        void seek(double seconds, const bool interactive = false, const bool approximate = false) {
             if (!is_open_) {
                 return;
             }
@@ -489,7 +514,7 @@ namespace lfs::io {
                         static_cast<long double>(std::numeric_limits<int64_t>::max())
                     ? std::numeric_limits<int64_t>::max()
                     : static_cast<int64_t>(timestamp_value);
-            seekTimestamp(timestamp);
+            seekTimestamp(timestamp, interactive, approximate);
         }
 
         bool rerenderCurrentFrame() {
@@ -505,26 +530,31 @@ namespace lfs::io {
             return rendered;
         }
 
-        void seekTimestamp(const int64_t timestamp) {
+        void seekTimestamp(const int64_t timestamp, const bool interactive = false, const bool approximate = false) {
             if (!is_open_)
                 return;
 
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
-                while (!frame_queue_.empty()) {
-                    frame_queue_.pop();
-                }
-                seek_target_.store(timestamp);
+                // Keep a finished scrub frame available to the UI while the
+                // decoder works on the next position. Drop normal play-ahead.
+                if (!approximate || !seek_approximate_)
+                    frame_queue_ = {};
+                preview_seek_pending_ = interactive;
+                pending_step_ = PreviewStep::None;
+                seek_target_ = timestamp;
+                seek_approximate_ = approximate;
                 seek_requested_.store(true);
-                decode_failed_.store(false);
             }
             queue_cv_.notify_all();
+            if (interactive)
+                return;
 
             {
                 std::unique_lock<std::mutex> lock(queue_mutex_);
                 queue_cv_.wait(lock, [this] {
                     return stop_decode_thread_ ||
-                           (!seek_requested_ &&
+                           (!seek_requested_ && !seek_in_progress_ &&
                             (!frame_queue_.empty() || eof_reached_ || decode_failed_));
                 });
 
@@ -545,14 +575,38 @@ namespace lfs::io {
             pause();
 
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            if (!frame_queue_.empty()) {
-                auto frame = std::move(frame_queue_.front());
-                frame_queue_.pop();
-                lock.unlock();
-                queue_cv_.notify_all();
+            seek_approximate_ = false;
+            pending_step_ = PreviewStep::Forward;
+            if (!preview_seek_pending_)
+                presentPendingStep(lock);
+            queue_cv_.notify_all();
+        }
 
-                displayFrame(std::move(frame));
+        bool presentPendingStep(std::unique_lock<std::mutex>& lock) {
+            if (pending_step_ == PreviewStep::Backward) {
+                pending_step_ = PreviewStep::None;
+                if (!decode_failed_) {
+                    lock.unlock();
+                    seekPreviousFrame(true);
+                }
+                return false;
             }
+            if (frame_queue_.empty()) {
+                if (eof_reached_ || decode_failed_)
+                    pending_step_ = PreviewStep::None;
+                return false;
+            }
+            pending_step_ = PreviewStep::None;
+            auto frame = std::move(frame_queue_.front());
+            frame_queue_.pop();
+            if (frame.width * frame.height < width_ * height_) {
+                lock.unlock();
+                seekTimestamp(frame.raw_timestamp, true);
+                return false;
+            }
+            displayFrame(std::move(frame));
+            queue_cv_.notify_all();
+            return true;
         }
 
         void stepBackward() {
@@ -560,8 +614,25 @@ namespace lfs::io {
                 return;
             }
             pause();
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (preview_seek_pending_) {
+                    seek_approximate_ = false;
+                    pending_step_ = PreviewStep::Backward;
+                    return;
+                }
+            }
+            seekPreviousFrame(false);
+        }
+
+        void seekPreviousFrame(const bool interactive) {
             const int64_t target = std::max<int64_t>(0, current_frame_ - 1);
-            seekFrame(target);
+            seek(static_cast<double>(target) / fps_, interactive);
+        }
+
+        [[nodiscard]] bool hasPendingPreviewUpdate() const {
+            std::lock_guard lock(queue_mutex_);
+            return preview_seek_pending_ || pending_step_ != PreviewStep::None;
         }
 
         bool update(double /*current_wall_time*/) {
@@ -570,23 +641,38 @@ namespace lfs::io {
             }
 
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            if (!is_playing_) {
-                return false;
+            if (preview_seek_pending_) {
+                const bool settled = !seek_requested_ && !seek_in_progress_;
+                preview_seek_pending_ = !settled;
+                if (!frame_queue_.empty()) {
+                    auto frame = std::move(frame_queue_.front());
+                    frame_queue_.pop();
+                    displayFrame(std::move(frame));
+                    playback_start_time_ = -1.0;
+                    lock.unlock();
+                    queue_cv_.notify_all();
+                    return true;
+                }
+                if (!settled)
+                    return false;
+                queue_cv_.notify_all();
             }
+            if (pending_step_ != PreviewStep::None)
+                return presentPendingStep(lock);
+            if (!is_playing_)
+                return false;
 
             const double now = monotonicSeconds();
-            if (playback_start_time_ < 0.0)
-                playback_start_time_ = now - current_time_;
+            if (playback_start_time_ < 0.0 && !frame_queue_.empty())
+                playback_start_time_ = now - frame_queue_.front().pts;
             const double target_pts = now - playback_start_time_;
             const double frame_period = 1.0 / std::max(fps_, 1.0);
             const double presentation_slack = frame_period * 0.5;
 
             if (frame_queue_.empty()) {
                 lock.unlock();
-                if (eof_reached_ &&
-                    target_pts >= duration_.load() - presentation_slack) {
-                    is_playing_ = false;
-                }
+                if (eof_reached_ && (playback_start_time_ < 0.0 || target_pts >= duration_.load() - presentation_slack))
+                    pauseAndRestorePreview();
                 return false;
             }
 
@@ -687,8 +773,6 @@ namespace lfs::io {
             packet_pending_ = false;
             demux_eof_ = false;
             decoder_drain_sent_ = false;
-            seek_requested_.store(false);
-            seek_target_.store(AV_NOPTS_VALUE);
             skip_video_conversion_ = false;
         }
 
@@ -740,7 +824,7 @@ namespace lfs::io {
 
                 queue_cv_.wait(lock, [this] {
                     return stop_decode_thread_ || seek_requested_ ||
-                           (!eof_reached_ && !decode_failed_ &&
+                           (!preview_seek_pending_ && !seek_approximate_ && !eof_reached_ && !decode_failed_ &&
                             frame_queue_.size() < FRAME_QUEUE_SIZE);
                 });
 
@@ -749,15 +833,22 @@ namespace lfs::io {
                 }
 
                 if (seek_requested_) {
-                    const int64_t target_timestamp = seek_target_.load();
+                    const int64_t target_timestamp = seek_target_;
+                    const bool approximate = seek_approximate_;
+                    seek_requested_ = false;
+                    seek_in_progress_ = true;
                     lock.unlock();
-                    performSeek(target_timestamp);
+                    performSeek(target_timestamp, approximate);
+                    lock.lock();
+                    seek_in_progress_ = false;
+                    lock.unlock();
                     queue_cv_.notify_all();
                     continue;
                 }
 
                 lock.unlock();
 
+                scrub_exact_target_.reset();
                 const DecodeResult result = decodeNextFrame();
                 if (result == DecodeResult::Frame) {
                     std::lock_guard<std::mutex> qlock(queue_mutex_);
@@ -773,48 +864,105 @@ namespace lfs::io {
             }
         }
 
-        void performSeek(const int64_t timestamp) {
-            const bool untimed = (fmt_ctx_->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
-            const int seek_result = untimed
-                                        ? av_seek_frame(fmt_ctx_, -1, 0, AVSEEK_FLAG_BYTE)
-                                        : av_seek_frame(fmt_ctx_, video_stream_idx_, timestamp,
-                                                        AVSEEK_FLAG_BACKWARD);
-            if (seek_result < 0) {
-                setError("Video seek failed: " + ffmpegError(seek_result));
-                resetDecoderPumpState();
+        void performSeek(const int64_t timestamp, const bool approximate) {
+            const bool reuse = !approximate && scrub_exact_target_ == timestamp;
+            scrub_exact_target_.reset();
+            if (reuse) {
+                if (hdr_renderer_)
+                    hdr_renderer_->reset();
+                publishSeekFrame(false);
                 return;
             }
 
-            avcodec_flush_buffers(codec_ctx_);
-            resetDecoderPumpState();
-            eof_reached_ = false;
-            decode_failed_ = false;
-            next_fallback_timestamp_ = untimed ? stream_start_timestamp_ : timestamp;
-            if (hdr_renderer_)
+            const bool untimed = (fmt_ctx_->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
+            const int64_t last = decoded_frame_.raw_timestamp;
+            // Small forward steps can keep decoding the current GOP, including
+            // an exact release just ahead of the last decoded scrub frame.
+            const bool sequential = !untimed && !eof_reached_ && !demux_eof_ && !decode_failed_ &&
+                                    last != AV_NOPTS_VALUE && timestamp > last &&
+                                    (static_cast<long double>(timestamp) - last) * time_base_ <= 0.25;
+            if (!sequential) {
+                const int seek_result = untimed
+                                            ? av_seek_frame(fmt_ctx_, -1, 0, AVSEEK_FLAG_BYTE)
+                                            : av_seek_frame(fmt_ctx_, video_stream_idx_, timestamp,
+                                                            AVSEEK_FLAG_BACKWARD);
+                if (seek_result < 0) {
+                    setError("Video seek failed: " + ffmpegError(seek_result));
+                    resetDecoderPumpState();
+                    return;
+                }
+
+                avcodec_flush_buffers(codec_ctx_);
+                resetDecoderPumpState();
+                eof_reached_ = false;
+                decode_failed_ = false;
+                next_fallback_timestamp_ = untimed ? stream_start_timestamp_ : timestamp;
+            }
+            // Scrub has no temporal peak history. Reset it before an exact
+            // frame so output cannot inherit peaks from an unrelated scene.
+            if (!approximate && hdr_renderer_)
                 hdr_renderer_->reset();
 
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(45);
+            bool coarse_frame_shown = false;
             skip_video_conversion_ = true;
-            while (true) {
+            while (!stop_decode_thread_) {
                 const DecodeResult result = decodeNextFrame();
                 if (result != DecodeResult::Frame) {
                     if (result == DecodeResult::EndOfStream) {
                         eof_reached_ = true;
-                        setError("No decoded frame was available at the requested timestamp");
+                        if (!coarse_frame_shown)
+                            setError("No decoded frame was available at the requested timestamp");
                     } else {
                         decode_failed_ = true;
                     }
                     break;
                 }
-                if (decoded_frame_.raw_timestamp >= timestamp) {
-                    skip_video_conversion_ = false;
-                    if (!convertFrameToBuffer(true))
+
+                const bool at_target = decoded_frame_.raw_timestamp >= timestamp;
+                if (approximate) {
+                    std::lock_guard lock(queue_mutex_);
+                    if (seek_requested_ && !seek_approximate_ && seek_target_ == timestamp && !at_target)
+                        continue;
+                    if (seek_requested_ && (!seek_approximate_ || coarse_frame_shown)) {
+                        if (at_target)
+                            scrub_exact_target_ = timestamp;
                         break;
-                    std::lock_guard<std::mutex> lock(queue_mutex_);
-                    frame_queue_.push(std::move(decoded_frame_));
+                    }
+                }
+                if (!at_target && (!approximate || coarse_frame_shown || std::chrono::steady_clock::now() < deadline))
+                    continue;
+
+                if (!publishSeekFrame(approximate))
+                    break;
+                if (at_target) {
+                    if (approximate)
+                        scrub_exact_target_ = timestamp;
                     break;
                 }
+                // Refine toward the requested frame while the pointer holds
+                // still. A new request takes priority over this extra work.
+                coarse_frame_shown = true;
+                skip_video_conversion_ = true;
             }
             skip_video_conversion_ = false;
+        }
+
+        bool publishSeekFrame(const bool approximate) {
+            skip_video_conversion_ = false;
+            if (!convertFrameToBuffer(true, approximate)) {
+                decode_failed_ = true;
+                return false;
+            }
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (!seek_requested_ || (approximate && seek_approximate_)) {
+                    frame_queue_ = {};
+                    frame_queue_.push(std::move(decoded_frame_));
+                }
+            }
+            queue_cv_.notify_all();
+            return true;
         }
 
         DecodeResult decodeNextFrame() {
@@ -886,7 +1034,7 @@ namespace lfs::io {
             }
         }
 
-        bool convertFrameToBuffer(const bool preserve_timing = false) {
+        bool convertFrameToBuffer(const bool preserve_timing = false, const bool interactive_preview = false) {
             AVFrame* src_frame = frame_;
             if (!preserve_timing)
                 setDecodedFrameTiming();
@@ -916,6 +1064,17 @@ namespace lfs::io {
                 src_frame = sw_frame_;
             }
 
+            // Decode from the original in both modes. During transport, limit
+            // conversion and upload cost, then restore the normal preview size
+            // on an exact seek or pause.
+            const int transport_long_edge = interactive_preview ? 640 : 960;
+            const bool reduced = interactive_preview || (!preserve_timing && is_playing_);
+            const int longest = std::max(width_, height_);
+            const double scale = reduced && longest > transport_long_edge
+                                     ? static_cast<double>(transport_long_edge) / longest
+                                     : 1.0;
+            const int output_width = std::max(1, static_cast<int>(width_ * scale));
+            const int output_height = std::max(1, static_cast<int>(height_ * scale));
             if (is_hdr_ && hdr_to_sdr_) {
                 inheritStreamColorimetry(src_frame, fmt_ctx_->streams[video_stream_idx_]->codecpar, hdr_format_);
                 if (!hdr_renderer_)
@@ -923,20 +1082,23 @@ namespace lfs::io {
                 std::string renderer_error;
                 const int rotation = preview_rotation_.load();
                 const bool swapped_dimensions = rotation == 90 || rotation == 270;
-                const int output_width = swapped_dimensions ? height_ : width_;
-                const int output_height = swapped_dimensions ? width_ : height_;
+                const int rotated_width = swapped_dimensions ? output_height : output_width;
+                const int rotated_height = swapped_dimensions ? output_width : output_height;
+                const auto mode = interactive_preview ? HdrPreviewMode::Scrub
+                                  : reduced           ? HdrPreviewMode::Playback
+                                                      : HdrPreviewMode::Still;
                 if (!hdr_renderer_->tonemapToSdrRgba(src_frame, fmt_ctx_->streams[video_stream_idx_],
                                                      hdr_format_,
-                                                     output_width, output_height, rotation,
-                                                     decoded_frame_.data, renderer_error)) {
+                                                     rotated_width, rotated_height, rotation,
+                                                     decoded_frame_.data, renderer_error, mode)) {
                     LOG_ERROR("HDR preview renderer failed: {}", renderer_error);
                     decoded_frame_.data.clear();
                     setError("HDR preview renderer failed: " + renderer_error);
                     return false;
                 }
                 decoded_frame_.channels = 4;
-                decoded_frame_.width = output_width;
-                decoded_frame_.height = output_height;
+                decoded_frame_.width = rotated_width;
+                decoded_frame_.height = rotated_height;
                 decoded_frame_.gpu_rotation = true;
                 if (!logged_hdr_rgba_preview_path_) {
                     LOG_INFO("HDR preview: libplacebo RGBA8 readback -> Vulkan UI upload "
@@ -946,12 +1108,12 @@ namespace lfs::io {
                 }
             } else {
                 // Preserve conversion precision at native size without slowing capped previews.
-                const int sws_flags = src_width_ == width_ && src_height_ == height_
+                const int sws_flags = src_width_ == output_width && src_height_ == output_height
                                           ? SWS_BILINEAR
                                           : SWS_FAST_BILINEAR;
                 sws_ctx_ = sws_getCachedContext(
                     sws_ctx_, src_width_, src_height_,
-                    static_cast<AVPixelFormat>(src_frame->format), width_, height_,
+                    static_cast<AVPixelFormat>(src_frame->format), output_width, output_height,
                     AV_PIX_FMT_RGB24, sws_flags, nullptr, nullptr, nullptr);
                 if (!sws_ctx_) {
                     setError("Failed to create video color conversion context");
@@ -962,16 +1124,16 @@ namespace lfs::io {
                     setError("Failed to configure video color conversion");
                     return false;
                 }
-                decoded_frame_.data.resize(frame_size_);
+                decoded_frame_.data.resize(static_cast<size_t>(output_width) * output_height * 3);
                 if (scaleToPackedRgb24(sws_ctx_, src_frame->data, src_frame->linesize, src_height_,
-                                       decoded_frame_.data.data(), width_, height_, rgb_scratch_) <= 0) {
+                                       decoded_frame_.data.data(), output_width, output_height, rgb_scratch_) <= 0) {
                     setError("Video color conversion failed");
                     decoded_frame_.data.clear();
                     return false;
                 }
                 decoded_frame_.channels = 3;
-                decoded_frame_.width = width_;
-                decoded_frame_.height = height_;
+                decoded_frame_.width = output_width;
+                decoded_frame_.height = output_height;
                 decoded_frame_.gpu_rotation = false;
             }
             return true;
@@ -1029,10 +1191,10 @@ namespace lfs::io {
         double playback_start_time_ = -1;
 
         bool is_open_ = false;
-        bool is_playing_ = false;
+        std::atomic<bool> is_playing_{false};
 
         std::thread decode_thread_;
-        std::mutex queue_mutex_;
+        mutable std::mutex queue_mutex_;
         std::condition_variable queue_cv_;
         std::queue<DecodedFrame> frame_queue_;
         DecodedFrame decoded_frame_;
@@ -1040,7 +1202,15 @@ namespace lfs::io {
         std::atomic<bool> eof_reached_{false};
         std::atomic<bool> decode_failed_{false};
         std::atomic<bool> seek_requested_{false};
-        std::atomic<int64_t> seek_target_{AV_NOPTS_VALUE};
+        int64_t seek_target_ = AV_NOPTS_VALUE;
+        std::optional<int64_t> scrub_exact_target_;
+        bool seek_approximate_ = false;
+        bool seek_in_progress_ = false;
+        bool preview_seek_pending_ = false;
+        enum class PreviewStep { None,
+                                 Forward,
+                                 Backward };
+        PreviewStep pending_step_ = PreviewStep::None;
         std::mutex error_mutex_;
         std::string last_error_;
     };
@@ -1056,6 +1226,8 @@ namespace lfs::io {
     bool VideoPlayer::isPlaying() const { return impl_->isPlaying(); }
 
     void VideoPlayer::seek(const double seconds) { impl_->seek(seconds); }
+    void VideoPlayer::seekPreview(const double seconds, const bool approximate) { impl_->seek(seconds, true, approximate); }
+    bool VideoPlayer::hasPendingPreviewUpdate() const { return impl_->hasPendingPreviewUpdate(); }
     bool VideoPlayer::rerenderCurrentFrame() { return impl_->rerenderCurrentFrame(); }
     void VideoPlayer::stepForward() { impl_->stepForward(); }
     void VideoPlayer::stepBackward() { impl_->stepBackward(); }

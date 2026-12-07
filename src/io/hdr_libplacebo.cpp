@@ -67,7 +67,7 @@ namespace lfs::io {
                      const int rotation_degrees,
                      std::vector<unsigned char>& output, std::string& error,
                      HdrTonemapTiming* const timing, const bool keep_rgba,
-                     const bool temporal_peak_detection) {
+                     const bool temporal_peak_detection, const bool fast_preview) {
             std::lock_guard lock(mutex_);
             if (timing)
                 *timing = {};
@@ -129,11 +129,10 @@ namespace lfs::io {
             target.crop = {0.0f, 0.0f, static_cast<float>(output_width),
                            static_cast<float>(output_height)};
 
-            pl_render_params render_params = pl_render_default_params;
+            pl_render_params render_params = fast_preview ? pl_render_fast_params : pl_render_default_params;
             render_params.color_map_params = &pl_color_map_default_params;
             render_params.dither_params = &pl_dither_default_params;
-            if (!temporal_peak_detection)
-                render_params.peak_detect_params = nullptr;
+            render_params.peak_detect_params = temporal_peak_detection ? pl_render_default_params.peak_detect_params : nullptr;
             const bool rendered = pl_render_image(renderer_, &source, &target, &render_params);
             unmap_source();
             if (!rendered) {
@@ -292,7 +291,7 @@ namespace lfs::io {
                                              std::vector<unsigned char>& output_rgb,
                                              std::string& error, HdrTonemapTiming* const timing) {
         return impl_->tonemap(frame, stream, source_format, output_width, output_height, 0,
-                              output_rgb, error, timing, false, false);
+                              output_rgb, error, timing, false, false, false);
     }
 
     bool HdrLibplaceboRenderer::tonemapToSdrRgba(const AVFrame* const frame, const AVStream* const stream,
@@ -300,9 +299,10 @@ namespace lfs::io {
                                                  const int output_width, const int output_height,
                                                  const int rotation_degrees,
                                                  std::vector<unsigned char>& output_rgba,
-                                                 std::string& error) {
+                                                 std::string& error, const HdrPreviewMode mode) {
         return impl_->tonemap(frame, stream, source_format, output_width, output_height,
-                              rotation_degrees, output_rgba, error, nullptr, true, true);
+                              rotation_degrees, output_rgba, error, nullptr, true,
+                              mode != HdrPreviewMode::Scrub, mode != HdrPreviewMode::Still);
     }
 
     void HdrLibplaceboRenderer::reset() { impl_->reset(); }

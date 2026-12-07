@@ -22,6 +22,10 @@ namespace lfs::io {
         double rgba_to_rgb_seconds = 0.0;
     };
 
+    enum class HdrPreviewMode { Still,
+                                Playback,
+                                Scrub };
+
     class HdrLibplaceboRenderer {
     public:
         HdrLibplaceboRenderer();
@@ -42,7 +46,7 @@ namespace lfs::io {
                                             int output_width, int output_height,
                                             int rotation_degrees,
                                             std::vector<unsigned char>& output_rgba,
-                                            std::string& error);
+                                            std::string& error, HdrPreviewMode mode);
         void reset();
 
     private:
