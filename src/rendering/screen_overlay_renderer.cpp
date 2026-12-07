@@ -30,9 +30,16 @@ namespace lfs::rendering {
         textMeasureFn() = std::move(fn);
     }
 
+    std::optional<SurfaceHoverOverlay> ScreenOverlayRenderer::consumeSurfaceHover() {
+        auto hover = surface_hover_;
+        surface_hover_.reset();
+        return hover;
+    }
+
     void ScreenOverlayRenderer::beginFrame() {
         frame_active_ = true;
         commands_.clear();
+        surface_hover_.reset();
         clip_stack_.clear();
     }
 

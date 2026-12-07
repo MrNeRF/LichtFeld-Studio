@@ -553,7 +553,8 @@ namespace lfs::vis::op {
     }
 
     std::optional<glm::vec3> PointPickOperator::previewPoint(const glm::vec2 screen_position) const {
-        if (pointEditingBlocked() || press_active_ || pending_pick_ || picked_points_.size() >= max_points_)
+        if (pointEditingBlocked() || press_active_ || pending_pick_ || picked_points_.size() >= max_points_ ||
+            hitTestPoint(screen_position.x, screen_position.y))
             return std::nullopt;
         const auto sample = sampleScreenPoint({glm::dvec2(screen_position), std::nullopt});
         if (!Viewport::isValidWorldPosition(sample.world))

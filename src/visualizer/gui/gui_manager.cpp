@@ -1124,6 +1124,7 @@ namespace lfs::vis::gui {
             if (!overlay) {
                 return;
             }
+            params.surface_hover = overlay->consumeSurfaceHover();
             const auto commands = overlay->consumeCommands();
             for (const auto& command : commands) {
                 switch (command.type) {
@@ -6724,6 +6725,8 @@ namespace lfs::vis::gui {
 
         if (auto* const rendering_manager = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             appendScreenOverlayCommandOverlays(params, rendering_manager->getScreenOverlayRenderer());
+            if (export_locked)
+                params.surface_hover.reset();
 
             // Pull GPU mesh / environment frame populated by renderVulkanFrame.
             // vulkan_viewport_pass rasterizes these on the GPU.

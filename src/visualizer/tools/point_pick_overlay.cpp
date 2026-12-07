@@ -284,6 +284,16 @@ namespace lfs::vis::tools {
         if (!screen.valid)
             return;
         const float radius = markerScreenRadius(point, projection);
+        const auto& panel = projection.info;
+        const glm::vec2 origin(panel.x, panel.y);
+        overlay.setSurfaceHover({
+            .center = screen.pos,
+            .panel = {origin, origin + glm::vec2(panel.width, panel.height)},
+            .color = {color.r, color.g, color.b, 0.62f},
+            .radius = std::max(26.0f * getThemeDpiScale(), radius + 16.0f * getThemeDpiScale()),
+            .view_depth = -(projection.viewport.getViewMatrix() * glm::vec4(point, 1.0f)).z,
+            .right_panel = panel.panel == SplitViewPanelId::Right,
+        });
         overlay.addCircleFilled(screen.pos, radius, toOverlay(color, 0.6f), 32);
         overlay.addCircle(screen.pos, radius, toOverlay(theme().palette.text, 0.6f), 32, 1.5f);
         const auto size = overlay.measureText(label, label_size);
@@ -297,7 +307,6 @@ namespace lfs::vis::tools {
                                                 const lfs::rendering::OverlayColor& color, float label_size) {
         const auto& panel_proj = frame.panel;
         const auto& mouse_pos = frame.mouse_pos;
-        const auto& t = theme();
         overlay.addCircle(mouse_pos, 5.0f, toOverlay(color, 0.8f), 16, 2.0f);
         std::optional<float> hover_depth;
         if (sample_hover && point_count < max_points && rendering_manager && pointPickHoverAvailable(frame)) {
