@@ -278,6 +278,149 @@ namespace lfs::training::kernels {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.alpha_reduce");
         }
 
+        constexpr float kCensorLo0 = 3.5f / 255.0f;
+        constexpr float kCensorLo1 = 8.0f / 255.0f;
+
+        __device__ __forceinline__ float smoothstep01(const float edge0, const float edge1, const float x) {
+            const float t = fminf(1.0f, fmaxf(0.0f, (x - edge0) / (edge1 - edge0)));
+            return t * t * (3.0f - 2.0f * t);
+        }
+
+        template <typename TargetT>
+        __device__ __forceinline__ void load_gt_rgb(const TargetT* gt_rgb, const int p, const int n,
+                                                    float& r, float& g, float& b) {
+            if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                constexpr float kInv255 = 1.0f / 255.0f;
+                r = static_cast<float>(gt_rgb[p]) * kInv255;
+                g = static_cast<float>(gt_rgb[n + p]) * kInv255;
+                b = static_cast<float>(gt_rgb[2 * n + p]) * kInv255;
+            } else {
+                r = gt_rgb[p];
+                g = gt_rgb[n + p];
+                b = gt_rgb[2 * n + p];
+            }
+        }
+
+        __device__ __forceinline__ float load_base_weight(const float* base_f32, const uint8_t* base_u8, const int p) {
+            if (base_f32 != nullptr) {
+                return base_f32[p];
+            }
+            if (base_u8 != nullptr) {
+                return base_u8[p] != 0 ? 1.0f : 0.0f;
+            }
+            return 1.0f;
+        }
+
+        template <typename TargetT>
+        __global__ void apply_censored_clipping_weight_kernel(
+            const float* __restrict__ base_f32,
+            const uint8_t* __restrict__ base_u8,
+            const TargetT* __restrict__ gt_rgb,
+            float* __restrict__ out,
+            const int n) {
+            const int p = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (p >= n)
+                return;
+            float r, g, b;
+            load_gt_rgb(gt_rgb, p, n, r, g, b);
+            // Shadow-only censoring: ppisp_apply_crf already clamps highlights at 1.0 with zero
+            // over-bright gradient, so keeping full target weight at highlights prevents white bias.
+            const float c_max = fmaxf(r, fmaxf(g, b));
+            const float w_shadow = smoothstep01(kCensorLo0, kCensorLo1, c_max);
+            const float m = load_base_weight(base_f32, base_u8, p);
+            out[p] = m * w_shadow;
+        }
+
+        template <typename TargetT>
+        __global__ void add_censored_clipping_hinge_kernel(
+            const float* __restrict__ corrected,
+            const TargetT* __restrict__ gt_rgb,
+            const float* __restrict__ base_f32,
+            const uint8_t* __restrict__ base_u8,
+            float* __restrict__ grad_corrected,
+            float* __restrict__ partial_sums,
+            const int n,
+            const float grad_scale) {
+            float local_sum = 0.0f;
+            for (int p = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 p < n;
+                 p += blockDim.x * gridDim.x) {
+                const float m = load_base_weight(base_f32, base_u8, p);
+                if (m <= 0.0f)
+                    continue;
+                float r, g, b;
+                load_gt_rgb(gt_rgb, p, n, r, g, b);
+                const float c_max = fmaxf(r, fmaxf(g, b));
+                const float shadow_pen = 1.0f - smoothstep01(kCensorLo0, kCensorLo1, c_max);
+                if (shadow_pen > 0.0f) {
+                    const float w = m * shadow_pen;
+                    const float gt_arr[3] = {r, g, b};
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const int idx = c * n + p;
+                        const float yh = corrected[idx];
+                        const float gt_c = gt_arr[c];
+                        if (yh > gt_c) {
+                            local_sum += w * (yh - gt_c);
+                            grad_corrected[idx] += grad_scale * w;
+                        }
+                    }
+                }
+            }
+            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            if (threadIdx.x == 0) {
+                partial_sums[blockIdx.x] = local_sum;
+            }
+        }
+
+        template <typename TargetT>
+        void launch_censored_weight(
+            const float* base_f32,
+            const uint8_t* base_u8,
+            const TargetT* gt_rgb,
+            float* out,
+            const int H,
+            const int W,
+            cudaStream_t stream) {
+            stream = resolve_stream(stream);
+            const int n = H * W;
+            if (n <= 0)
+                return;
+            apply_censored_clipping_weight_kernel<TargetT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
+                base_f32, base_u8, gt_rgb, out, n);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.censored_weight");
+        }
+
+        template <typename TargetT>
+        void launch_censored_hinge(
+            const float* corrected,
+            const TargetT* gt_rgb,
+            const float* base_f32,
+            const uint8_t* base_u8,
+            float* grad_corrected,
+            float* reduce_temp,
+            float* loss_out,
+            const int H,
+            const int W,
+            const float weight,
+            cudaStream_t stream) {
+            stream = resolve_stream(stream);
+            const int n = H * W;
+            if (n <= 0 || weight <= 0.0f) {
+                LFS_CUDA_CHECK(cudaMemsetAsync(loss_out, 0, sizeof(float), stream));
+                return;
+            }
+            const int blocks = reduce_blocks(n);
+            const int total_values = 3 * n;
+            const float grad_scale = weight / static_cast<float>(total_values);
+            add_censored_clipping_hinge_kernel<TargetT><<<blocks, kBlock, 0, stream>>>(
+                corrected, gt_rgb, base_f32, base_u8, grad_corrected, reduce_temp, n, grad_scale);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.censored_hinge");
+            final_mean_scale_reduce_kernel<<<1, kBlock, 0, stream>>>(
+                reduce_temp, loss_out, blocks, weight, total_values);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.censored_hinge_reduce");
+        }
+
     } // namespace
 
     void launch_zero_where_photometric_weight_is_zero_u8(
@@ -384,6 +527,60 @@ namespace lfs::training::kernels {
         cudaStream_t stream) {
         launch_alpha_cons(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
                           H, W, weight, stream);
+    }
+
+    void launch_apply_censored_clipping_weight_f32(
+        const float* base_f32,
+        const uint8_t* base_u8,
+        const float* gt_rgb,
+        float* out,
+        const int H,
+        const int W,
+        cudaStream_t stream) {
+        launch_censored_weight(base_f32, base_u8, gt_rgb, out, H, W, stream);
+    }
+
+    void launch_apply_censored_clipping_weight_u8(
+        const float* base_f32,
+        const uint8_t* base_u8,
+        const uint8_t* gt_rgb,
+        float* out,
+        const int H,
+        const int W,
+        cudaStream_t stream) {
+        launch_censored_weight(base_f32, base_u8, gt_rgb, out, H, W, stream);
+    }
+
+    void launch_add_censored_clipping_hinge_f32(
+        const float* corrected,
+        const float* gt_rgb,
+        const float* base_f32,
+        const uint8_t* base_u8,
+        float* grad_corrected,
+        float* reduce_temp,
+        float* loss_out,
+        const int H,
+        const int W,
+        const float weight,
+        cudaStream_t stream) {
+        launch_censored_hinge(corrected, gt_rgb, base_f32, base_u8, grad_corrected, reduce_temp, loss_out,
+                              H, W, weight, stream);
+    }
+
+    void launch_add_censored_clipping_hinge_u8(
+        const float* corrected,
+        const uint8_t* gt_rgb,
+        const float* base_f32,
+        const uint8_t* base_u8,
+        float* grad_corrected,
+        float* reduce_temp,
+        float* loss_out,
+        const int H,
+        const int W,
+        const float weight,
+        cudaStream_t stream) {
+        launch_censored_hinge(corrected, gt_rgb, base_f32, base_u8, grad_corrected, reduce_temp, loss_out,
+                              H, W, weight, stream);
     }
 
 } // namespace lfs::training::kernels

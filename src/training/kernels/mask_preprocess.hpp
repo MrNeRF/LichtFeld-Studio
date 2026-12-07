@@ -142,4 +142,54 @@ namespace lfs::training::kernels {
         float weight,
         cudaStream_t stream = nullptr);
 
+    /// Multiply an optional base photometric weight map by smooth shadow-clipping weights:
+    /// w_shadow = smoothstep(4/255, 16/255, max(r,g,b)).
+    /// Highlights are left at full weight (PPISP CRF already clamps to [0, 1]), and saturated
+    /// single-channel colors (e.g. pure red) retain full weight 1.0.
+    void launch_apply_censored_clipping_weight_f32(
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        const float* gt_rgb,
+        float* out,
+        int H,
+        int W,
+        cudaStream_t stream = nullptr);
+
+    void launch_apply_censored_clipping_weight_u8(
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        const uint8_t* gt_rgb,
+        float* out,
+        int H,
+        int W,
+        cudaStream_t stream = nullptr);
+
+    /// Accumulate one-sided shadow-clipping hinge loss & gradient max(0, yhat_c - gt_c)
+    /// directly into `grad_corrected` [3, H, W] and write scalar loss into `loss_out` [1].
+    void launch_add_censored_clipping_hinge_f32(
+        const float* corrected,
+        const float* gt_rgb,
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        float* grad_corrected,
+        float* reduce_temp,
+        float* loss_out,
+        int H,
+        int W,
+        float weight,
+        cudaStream_t stream = nullptr);
+
+    void launch_add_censored_clipping_hinge_u8(
+        const float* corrected,
+        const uint8_t* gt_rgb,
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        float* grad_corrected,
+        float* reduce_temp,
+        float* loss_out,
+        int H,
+        int W,
+        float weight,
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::training::kernels

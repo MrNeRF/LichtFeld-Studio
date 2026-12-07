@@ -13,10 +13,12 @@ namespace lfs::training::losses {
 
     /// Grow-only workspace for ROI/segment mask preprocess (allocation-free steady state).
     struct MaskPreprocessWorkspace {
-        lfs::core::Tensor photometric_weight; // [H,W] Float32
-        lfs::core::Tensor grad_alpha;         // [H,W] Float32
-        lfs::core::Tensor loss_scalar;        // [1] Float32
-        lfs::core::Tensor reduce_temp;        // [1024] Float32
+        lfs::core::Tensor photometric_weight;   // [H,W] Float32
+        lfs::core::Tensor censored_weight;      // [H,W] Float32
+        lfs::core::Tensor grad_alpha;           // [H,W] Float32
+        lfs::core::Tensor loss_scalar;          // [1] Float32
+        lfs::core::Tensor censored_loss_scalar; // [1] Float32
+        lfs::core::Tensor reduce_temp;          // [1024] Float32
         size_t allocated_h = 0;
         size_t allocated_w = 0;
 
@@ -59,6 +61,23 @@ namespace lfs::training::losses {
         const lfs::core::Tensor& alpha,
         const lfs::core::Tensor& mask,
         const lfs::core::Tensor& roi_weight,
+        float weight);
+
+    /// Multiply an optional base photometric weight [H,W] by smooth GT shadow/highlight
+    /// sensor-clipping weights into `ws.censored_weight`. Leaves `base_weight` unmodified.
+    [[nodiscard]] lfs::core::Tensor apply_censored_clipping_weight(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& base_weight,
+        const lfs::core::Tensor& gt_image);
+
+    /// Accumulate one-sided shadow/highlight clipping hinge gradient directly into
+    /// `grad_corrected` [3,H,W] and return the GPU scalar hinge loss [1].
+    [[nodiscard]] lfs::core::Tensor add_censored_clipping_hinge(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& corrected,
+        const lfs::core::Tensor& gt_image,
+        const lfs::core::Tensor& base_weight,
+        lfs::core::Tensor& grad_corrected,
         float weight);
 
 } // namespace lfs::training::losses

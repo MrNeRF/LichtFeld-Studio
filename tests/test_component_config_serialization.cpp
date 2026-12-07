@@ -41,8 +41,9 @@ namespace {
     constexpr uint32_t PPISP_MAGIC = 0x4C465050;
     constexpr uint32_t PPISP_LEGACY_VERSION = 2;
     constexpr uint32_t PPISP_VERSION = 4;
+    constexpr uint32_t PPISP_MAX_READ_VERSION = 5;
     constexpr size_t PPISP_CONFIG_OFFSET = 16;
-    constexpr size_t PPISP_CONFIG_BLOCK_BYTES = 88;
+    constexpr size_t PPISP_CONFIG_BLOCK_BYTES = 108;
 
     constexpr uint32_t CONTROLLER_POOL_MAGIC = 0x4C465043;
     constexpr uint32_t CONTROLLER_POOL_LEGACY_VERSION = 1;
@@ -52,8 +53,8 @@ namespace {
 
     constexpr uint32_t CONFIG_SCHEMA_VERSION = 1;
     constexpr uint32_t OPTIMIZER_CONFIG_V1_BYTES = 52;
-    constexpr uint32_t PPISP_CONFIG_SCHEMA_VERSION = 2;
-    constexpr uint32_t PPISP_CONFIG_V2_BYTES = 80;
+    constexpr uint32_t PPISP_CONFIG_SCHEMA_VERSION = 3;
+    constexpr uint32_t PPISP_CONFIG_V3_BYTES = 100;
 
     struct LegacyBilateralConfigV1 {
         double lr;
@@ -184,6 +185,9 @@ namespace {
             .color_mean = 0.29f,
             .crf_channel = 0.23f,
             .train_crf = false,
+            .sparse_frame_adam = true,
+            .exposure_lr_scale = 12.5,
+            .color_lr_scale = 3.5,
         };
     }
 
@@ -221,6 +225,9 @@ namespace {
         EXPECT_FLOAT_EQ(actual.color_mean, expected.color_mean);
         EXPECT_FLOAT_EQ(actual.crf_channel, expected.crf_channel);
         EXPECT_EQ(actual.train_crf, expected.train_crf);
+        EXPECT_EQ(actual.sparse_frame_adam, expected.sparse_frame_adam);
+        EXPECT_DOUBLE_EQ(actual.exposure_lr_scale, expected.exposure_lr_scale);
+        EXPECT_DOUBLE_EQ(actual.color_lr_scale, expected.color_lr_scale);
     }
 
     template <typename Config>
@@ -253,7 +260,7 @@ namespace {
         const lfs::training::PPISP::Config& config) {
         EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_SCHEMA_VERSION);
         offset += sizeof(uint32_t);
-        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_V2_BYTES);
+        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_V3_BYTES);
         offset += sizeof(uint32_t);
         EXPECT_DOUBLE_EQ(read_little_endian<double>(bytes, offset), config.lr);
         offset += sizeof(double);
@@ -282,6 +289,12 @@ namespace {
         EXPECT_FLOAT_EQ(read_little_endian<float>(bytes, offset), config.crf_channel);
         offset += sizeof(float);
         EXPECT_EQ(read_little_endian<int32_t>(bytes, offset), config.train_crf ? 1 : 0);
+        offset += sizeof(int32_t);
+        EXPECT_EQ(read_little_endian<int32_t>(bytes, offset), config.sparse_frame_adam ? 1 : 0);
+        offset += sizeof(int32_t);
+        EXPECT_DOUBLE_EQ(read_little_endian<double>(bytes, offset), config.exposure_lr_scale);
+        offset += sizeof(double);
+        EXPECT_DOUBLE_EQ(read_little_endian<double>(bytes, offset), config.color_lr_scale);
     }
 
     template <typename Load>
@@ -474,6 +487,9 @@ namespace {
         loaded.deserialize(stream);
         auto expected = config;
         expected.train_crf = true; // v2 blobs predate the field; default is identity-trainable
+        expected.sparse_frame_adam = false;
+        expected.exposure_lr_scale = 1.0;
+        expected.color_lr_scale = 1.0;
         expect_ppisp_config_eq(expected, loaded.get_config());
     }
 
@@ -530,7 +546,7 @@ namespace {
             SCOPED_TRACE("PPISP");
             lfs::training::PPISP loaded(1);
             expect_typed_future_version_failure(
-                "PPISP", PPISP_MAGIC, PPISP_VERSION,
+                "PPISP", PPISP_MAGIC, PPISP_MAX_READ_VERSION,
                 [&](std::istream& stream) { loaded.deserialize(stream); });
         }
         {
