@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Unit tests for Capture Studio SamBridge async retirement and UI-thread deferral."""
+"""Unit tests for Capture SamBridge async retirement and UI-thread deferral."""
 
 import sys
 import types
@@ -48,9 +48,9 @@ def test_sam_bridge_close_polls_until_idle(tmp_path, monkeypatch):
 
     fake_lf, state = _install_fake_lf(["closing", "closing", "idle"])
     monkeypatch.setitem(sys.modules, "lichtfeld", fake_lf)
-    monkeypatch.delitem(sys.modules, "lfs_plugins.capture_studio.masks", raising=False)
+    monkeypatch.delitem(sys.modules, "lfs_plugins.capture.masks", raising=False)
 
-    from lfs_plugins.capture_studio.masks import SamBridge
+    from lfs_plugins.capture.masks import SamBridge
 
     bridge = SamBridge(str(tmp_path / "sam"))
     bridge.request = 7
@@ -85,9 +85,9 @@ def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
 
     fake_lf, state = _install_fake_lf(["closing", "idle"], fail_first_close=True)
     monkeypatch.setitem(sys.modules, "lichtfeld", fake_lf)
-    monkeypatch.delitem(sys.modules, "lfs_plugins.capture_studio.masks", raising=False)
+    monkeypatch.delitem(sys.modules, "lfs_plugins.capture.masks", raising=False)
 
-    from lfs_plugins.capture_studio.masks import SamBridge
+    from lfs_plugins.capture.masks import SamBridge
 
     bridge = SamBridge(str(tmp_path / "sam_defer"))
     bridge.request = 9
@@ -121,9 +121,10 @@ def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
 
     from _lfs_path_io import Path as IoPath
     from _lfs_path_io import native_path
-    from lfs_plugins.capture_studio import preferences, studio
+    from lfs_plugins.capture import controller as controller_mod
+    from lfs_plugins.capture import preferences
 
-    monkeypatch.setattr(studio, "lf", fake_lf)
+    monkeypatch.setattr(controller_mod, "lf", fake_lf)
     settings = tmp_path / "settings"
     settings.mkdir()
     monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(settings))
@@ -132,11 +133,11 @@ def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
     missing = capture / "missing"
     controller = Mock(session=None, status={}, _jobs={})
 
-    studio.CaptureStudio.open(controller, str(missing))
+    controller_mod.CaptureController.open(controller, str(missing))
     controller.pool.submit.assert_not_called()
     assert preferences.recent_captures() == []
 
-    studio.CaptureStudio.open(controller, native_path(capture))
+    controller_mod.CaptureController.open(controller, native_path(capture))
     controller.pool.submit.assert_called_once()
     assert controller.capture_path == str(capture)
     assert preferences.recent_captures() == [str(capture)]
@@ -150,7 +151,8 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
 
     import numpy as np
 
-    from lfs_plugins.capture_studio import masks, studio
+    from lfs_plugins.capture import controller as controller_mod
+    from lfs_plugins.capture import masks
 
     submit = Mock(return_value=7)
     ui = types.SimpleNamespace(sam_preview_submit=submit)
@@ -161,7 +163,7 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
     rgb[:] = (160, 80, 20)
     right = lf.Tensor.from_numpy(rgb)
     source = types.SimpleNamespace(kind="video", read_encoded=Mock(return_value=b""))
-    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = source
     controller.displayed = (3, left, right)
     controller.sam = bridge
@@ -191,10 +193,10 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
 def test_queued_video_sam_preview_is_discarded_after_source_change():
     from unittest.mock import Mock
 
-    from lfs_plugins.capture_studio import studio
+    from lfs_plugins.capture import controller as controller_mod
 
     callbacks = []
-    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = types.SimpleNamespace(kind="video")
     controller.displayed = (3, types.SimpleNamespace(shape=(48, 64, 3)), None)
     controller.sam = Mock()
@@ -215,7 +217,8 @@ def test_queued_video_sam_preview_is_discarded_after_source_change():
 def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     from unittest.mock import Mock
 
-    from lfs_plugins.capture_studio import masks, studio
+    from lfs_plugins.capture import controller as controller_mod
+    from lfs_plugins.capture import masks
 
     folder = tmp_path / "capture_images"
     folder.mkdir()
@@ -230,7 +233,7 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     submit = Mock(return_value=7)
     monkeypatch.setattr(masks, "lf", types.SimpleNamespace(ui=types.SimpleNamespace(sam_preview_submit=submit)))
     work_dir = tmp_path / "sam"
-    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = source
     controller.displayed = (0, source.read_preview(0, 0, 64), None)
     controller.sam = masks.SamBridge(str(work_dir))

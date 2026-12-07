@@ -40,7 +40,7 @@ namespace {
 
     TEST(BottomDockFocusTest, CollapseSuspendsBottomDockPanelsAndClearsKeyboardFocus) {
         auto& reg = PanelRegistry::instance();
-        const std::string panel_id = "test.capture_studio.mock_bottom_dock";
+        const std::string panel_id = "test.capture.mock_bottom_dock";
         auto panel = std::make_shared<MockBottomDockPanel>();
         PanelInfo info;
         info.id = panel_id;

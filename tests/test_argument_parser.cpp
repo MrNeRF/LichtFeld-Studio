@@ -3734,3 +3734,71 @@ TEST(ArgumentParserTest, SlamCapturesUseDataPathAndStartFlagWithoutStealingDatas
     EXPECT_FALSE((*blender_parsed)->slam_capture_path.has_value());
     EXPECT_EQ((*blender_parsed)->dataset.data_path, std::filesystem::absolute(blender_dir));
 }
+
+TEST(ArgumentParserTest, MultiVideoFoldersWorkWithDataPathHeadlessAndGui) {
+    namespace fs = std::filesystem;
+
+    // 1. Flat 5-video directory (GUI without -o AND headless with -o).
+    const auto flat_dir = fs::path(make_test_path("slam_multi_flat_dir"));
+    fs::remove_all(flat_dir);
+    fs::create_directories(flat_dir);
+    for (int i = 0; i < 5; ++i)
+        std::ofstream(flat_dir / ("clip_" + std::to_string(i) + ".mp4")).put('\0');
+    const auto flat_str = flat_dir.string();
+    const auto flat_out = make_test_path("slam_multi_flat_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", flat_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    }
+    {
+        const char* argv[]{"LichtFeld-Studio", "--headless", "-d", flat_str.c_str(), "-o", flat_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_EQ((*parsed)->dataset.output_path, fs::path(flat_out));
+    }
+
+    // 2. Wrapper folder (cave/videos/video_0..4/*.MP4) resolves to the wrapper folder.
+    const auto cave_dir = fs::path(make_test_path("slam_multi_cave_dir"));
+    fs::remove_all(cave_dir);
+    for (int i = 0; i < 5; ++i) {
+        const auto sub = cave_dir / "videos" / ("video_" + std::to_string(i));
+        fs::create_directories(sub);
+        std::ofstream(sub / ("DJI_" + std::to_string(i) + ".MP4")).put('\0');
+    }
+    const auto cave_str = cave_dir.string();
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", cave_str.c_str(), "--start"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(cave_dir));
+        EXPECT_TRUE((*parsed)->optimization.auto_train);
+    }
+
+    // 3. COLMAP dataset containing video files is NOT hijacked as a multi-video SLAM capture.
+    const auto colmap_vid = fs::path(make_test_path("slam_multi_not_colmap"));
+    fs::remove_all(colmap_vid);
+    fs::create_directories(colmap_vid / "sparse" / "0");
+    std::ofstream(colmap_vid / "sparse" / "0" / "cameras.bin").put('\0');
+    std::ofstream(colmap_vid / "a.mp4").put('\0');
+    std::ofstream(colmap_vid / "b.mp4").put('\0');
+    const auto colmap_vid_str = colmap_vid.string();
+    const auto colmap_vid_out = make_test_path("slam_multi_not_colmap_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", colmap_vid_str.c_str(), "-o", colmap_vid_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FALSE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ((*parsed)->dataset.data_path, fs::absolute(colmap_vid));
+    }
+
+    fs::remove_all(flat_dir);
+    fs::remove_all(cave_dir);
+    fs::remove_all(colmap_vid);
+}
