@@ -486,7 +486,16 @@ namespace lfs::gui {
         }
         static bool playing(const VideoExtractorDialog& dialog) { return dialog.player_->isPlaying(); }
         static double now(const VideoExtractorDialog& dialog) { return dialog.player_->currentTime(); }
+        static double playhead(const VideoExtractorDialog& dialog) { return dialog.playheadTime(); }
         static void skipCut(VideoExtractorDialog& dialog) { dialog.skipCutWhilePlaying(); }
+        static bool waitForPreview(VideoExtractorDialog& dialog) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (dialog.player_->hasPendingPreviewUpdate() && std::chrono::steady_clock::now() < deadline) {
+                dialog.player_->update(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return !dialog.player_->hasPendingPreviewUpdate();
+        }
         static int estimated(const VideoExtractorDialog& dialog) { return dialog.calculateEstimatedFrames(); }
 
         static void timeline(VideoExtractorDialog& dialog) { dialog.syncTimeline(); }
@@ -922,7 +931,7 @@ namespace {
         doubleClickTimeline(4.0);
         removeSegmentUnder(3.0);
         pressTimeline(3.0);
-        const double playhead = Access::now(*dialog);
+        const double playhead = Access::playhead(*dialog);
         ASSERT_NEAR(playhead, 3.0, 2 * pixel + 1.0 / 30.0);
 
         dragTimeline(Access::segments(*dialog)[0].end, playhead - 3 * pixel);
@@ -950,6 +959,7 @@ namespace {
         EXPECT_EQ(Access::estimated(*dialog), 5);
 
         pressTimeline(3.5);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
         Access::play(*dialog);
         Access::skipCut(*dialog);
         EXPECT_TRUE(Access::playing(*dialog));
