@@ -23,6 +23,7 @@ namespace lfs::io::video {
         bool untimed_stream = false;
         bool is_hdr = false;
         bool has_dolby_vision = false;
+        bool dolby_vision_single_layer = false;
         HdrFormat hdr_format = HdrFormat::SDR;
     };
 

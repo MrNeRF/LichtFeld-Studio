@@ -189,3 +189,57 @@ TEST(VideoCpuRgbConversion, CpuDecodedVideoWithUnalignedWidthPlaysAndExtracts) {
         ::testing::ExitedWithCode(0), "");
     std::filesystem::remove_all(dir);
 }
+
+TEST(VideoCpuRgbConversion, InteractiveSeekSettlesAtTheLatestExactPositionWhilePaused) {
+    const auto dir = tempDir("interactive_seek");
+    const auto video = dir / "source.avi";
+    ASSERT_TRUE(writeMjpegVideo(video, 1280, 720, 32));
+
+    lfs::io::VideoPlayer player;
+    ASSERT_TRUE(player.open(video));
+    const int full_width = player.width();
+    ASSERT_GT(full_width, 960);
+    const double target = 16.0 / player.fps();
+    player.seek(target);
+    const double expected = player.currentTime();
+    ASSERT_GT(expected, 0);
+    player.seek(0.0);
+
+    for (int i = 1; i < 16; ++i)
+        player.seekPreview(i / player.fps(), true);
+    player.seekPreview(target, false);
+    const auto settleSeek = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (player.hasPendingPreviewSeek() && std::chrono::steady_clock::now() < deadline) {
+            player.update(0.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    settleSeek();
+
+    EXPECT_FALSE(player.hasPendingPreviewSeek());
+    EXPECT_FALSE(player.isPlaying());
+    EXPECT_DOUBLE_EQ(player.currentTime(), expected);
+
+    player.seek(0.0);
+    player.togglePlayPause();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (player.isPlaying() && player.width() == full_width && std::chrono::steady_clock::now() < deadline) {
+        player.update(0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_LT(player.width(), full_width);
+    const double before_step = player.currentTime();
+    const auto step_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (player.currentTime() == before_step && !player.hasPendingPreviewSeek() &&
+           std::chrono::steady_clock::now() < step_deadline) {
+        player.stepForward();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    settleSeek();
+    EXPECT_FALSE(player.isPlaying());
+    EXPECT_GT(player.currentTime(), before_step);
+    EXPECT_EQ(player.width(), full_width);
+    player.close();
+    std::filesystem::remove_all(dir);
+}

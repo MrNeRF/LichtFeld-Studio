@@ -824,6 +824,8 @@ namespace lfs::gui {
     }
 
     bool VideoExtractorDialog::openVideo(const std::filesystem::path& path) {
+        timeline_drag_target_ = TimelineDragTarget::None;
+        timeline_seek_time_.reset();
         if (extracting_.load() || pending_params_set_)
             return false;
 
@@ -1258,19 +1260,20 @@ namespace lfs::gui {
         return static_cast<int>(std::min<std::size_t>(frames, static_cast<std::size_t>(std::numeric_limits<int>::max())));
     }
 
-    void VideoExtractorDialog::updatePreviewTexture() {
+    bool VideoExtractorDialog::updatePreviewTexture() {
+        texture_needs_update_ = false;
         if (!player_->isOpen())
-            return;
+            return false;
 
         const uint8_t* const data = player_->currentFrameData();
         if (!data)
-            return;
+            return false;
 
         int width = player_->width();
         int height = player_->height();
         const int channels = player_->currentFrameChannels();
         if (channels != 3 && channels != 4)
-            return;
+            return false;
         const uint8_t* upload_data = data;
         std::vector<uint8_t> rotated_buf;
 
@@ -1313,7 +1316,7 @@ namespace lfs::gui {
             preview_texture_height_ = 0;
             preview_src_.clear();
         }
-        texture_needs_update_ = false;
+        return true;
     }
 
     bool VideoExtractorDialog::ensureInitialized(lfs::vis::gui::RmlUIManager* manager) {
@@ -1795,14 +1798,18 @@ namespace lfs::gui {
     void VideoExtractorDialog::syncVideoPreview() {
         bool changed = setCachedText(rotation_value_el_, std::format("{}°", rotation_deg_));
         if (player_->isOpen()) {
+            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::Playhead)
+                timeline_seek_time_.reset();
             if (player_->update(0.0))
                 texture_needs_update_ = true;
             skipCutWhilePlaying();
             if (texture_needs_update_)
-                updatePreviewTexture();
+                changed |= updatePreviewTexture();
         }
-        if (std::string player_error = player_->takeError(); !player_error.empty())
+        if (std::string player_error = player_->takeError(); !player_error.empty()) {
+            timeline_seek_time_.reset();
             setExtractionError(player_error, false);
+        }
 
         const auto shell_region = preview_shell_el_->GetBox().GetSize(Rml::BoxArea::Content);
         if (shell_region.x > 8.0f) {
@@ -1911,7 +1918,7 @@ namespace lfs::gui {
         bool changed = false;
         const bool has_video = player_->isOpen();
         const double duration = has_video ? std::max(player_->duration(), 0.001) : 1.0;
-        const double current = has_video ? std::clamp(player_->currentTime(), 0.0, duration) : 0.0;
+        const double current = has_video ? std::clamp(playheadTime(), 0.0, duration) : 0.0;
         const auto segment_range = [&](const Segment& segment) {
             const double from = std::clamp(segment.start, 0.0, duration);
             return std::pair{from, std::clamp(segment.end < 0.0 ? duration : segment.end, from, duration)};
@@ -2336,21 +2343,24 @@ namespace lfs::gui {
                 markContentDirty();
             }
         } else if (id == "btn-step-back" && player_->isOpen()) {
+            timeline_seek_time_.reset();
             player_->stepBackward();
             texture_needs_update_ = true;
             markContentDirty();
         } else if (id == "btn-play" && player_->isOpen()) {
+            timeline_seek_time_.reset();
             if (!player_->isPlaying() && !trim_end_is_auto_ && player_->currentTime() >= segments_.back().end)
                 player_->seek(segments_.front().start);
             player_->togglePlayPause();
             markContentDirty();
         } else if (id == "btn-step-forward" && player_->isOpen()) {
+            timeline_seek_time_.reset();
             player_->stepForward();
             texture_needs_update_ = true;
             markContentDirty();
         } else if ((id == "btn-trim-start-set" || id == "btn-trim-end-set") && player_->isOpen()) {
             moveSegmentEdge(id == "btn-trim-start-set" ? TimelineDragTarget::TrimStart : TimelineDragTarget::TrimEnd,
-                            activeSegment(), player_->currentTime());
+                            activeSegment(), playheadTime());
             controls_dirty_ = true;
             markContentDirty();
         } else if (id == "btn-trim-reset" && player_->isOpen()) {
@@ -2577,7 +2587,9 @@ namespace lfs::gui {
             }
             const double duration = std::max(player_->duration(), 0.001);
             const double time = timelineTime(mouse_x);
-            const double handle_threshold = std::max(0.35, duration * 0.015);
+            const float width = std::max(timeline_el_->GetBox().GetSize(Rml::BoxArea::Border).x, 1.0f);
+            const float dp = document_->GetContext()->GetDensityIndependentPixelRatio();
+            const double handle_threshold = 4.0f * dp / width * duration;
 
             // The nearest edge in reach; where two segments touch, the side of the seam the press is on.
             timeline_drag_target_ = TimelineDragTarget::Playhead;
@@ -2595,27 +2607,35 @@ namespace lfs::gui {
                 }
 
             // The press propagates: RmlUi pairs only propagated presses into a double click.
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(mouse_x);
-            else
-                setTrimFromTimeline(timeline_drag_target_, mouse_x);
+            if (timeline_drag_target_ == TimelineDragTarget::Playhead) {
+                timeline_seek_time_ = time;
+                markContentDirty();
+            }
         } else if (type == Rml::EventId::Dblclick && event.GetCurrentElement() == timeline_el_) {
             timeline_drag_target_ = TimelineDragTarget::None;
-            splitOrJoinSegments(timelineTime(event.GetParameter<float>("mouse_x", 0.0f)));
+            const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
+            seekFromTimeline(mouse_x, false);
+            splitOrJoinSegments(timelineTime(mouse_x));
             event.StopPropagation();
         } else if (type == Rml::EventId::Mousemove &&
                    timeline_drag_target_ != TimelineDragTarget::None) {
             const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
             if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(mouse_x);
+                seekFromTimeline(mouse_x, true);
             else
                 setTrimFromTimeline(timeline_drag_target_, mouse_x);
             event.StopPropagation();
-        } else if (type == Rml::EventId::Mouseup &&
+        } else if (type == Rml::EventId::Mouseup && event.GetParameter<int>("button", 0) == 0 &&
                    timeline_drag_target_ != TimelineDragTarget::None) {
+            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
+                seekFromTimeline(event.GetParameter<float>("mouse_x", 0.0f), false);
             timeline_drag_target_ = TimelineDragTarget::None;
             event.StopPropagation();
         }
+    }
+
+    double VideoExtractorDialog::playheadTime() const {
+        return timeline_seek_time_.value_or(player_->currentTime());
     }
 
     double VideoExtractorDialog::timelineTime(const float mouse_x) const {
@@ -2624,11 +2644,13 @@ namespace lfs::gui {
         return t * std::max(player_->duration(), 0.001);
     }
 
-    void VideoExtractorDialog::seekFromTimeline(const float mouse_x) {
+    void VideoExtractorDialog::seekFromTimeline(const float mouse_x, const bool scrubbing) {
         if (!player_->isOpen() || !timeline_el_)
             return;
-        player_->seek(timelineTime(mouse_x));
-        texture_needs_update_ = true;
+        const double time = timelineTime(mouse_x);
+        player_->seekPreview(time, scrubbing);
+        // Keep the requested position visible until the next transport action.
+        timeline_seek_time_ = time;
         markContentDirty();
     }
 
@@ -2643,7 +2665,7 @@ namespace lfs::gui {
                                      : (i + 1 < segments_.size() ? segments_[i + 1].start : player_->duration());
         const double pressed = timelineTime(mouse_x);
         double time = pressed, nearest = SNAP_PIXELS / width * std::max(player_->duration(), 0.001);
-        for (const double anchor : {player_->currentTime(), neighbour})
+        for (const double anchor : {playheadTime(), neighbour})
             if (const double distance = std::abs(pressed - anchor); distance <= nearest) {
                 nearest = distance;
                 time = anchor;
@@ -2735,7 +2757,7 @@ namespace lfs::gui {
 
     // The segment under the playhead, else the nearest one.
     std::size_t VideoExtractorDialog::activeSegment() const {
-        const double time = player_ && player_->isOpen() ? player_->currentTime() : 0.0;
+        const double time = player_ && player_->isOpen() ? playheadTime() : 0.0;
         std::size_t nearest = 0;
         double distance = std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < segments_.size(); ++i) {
@@ -3185,7 +3207,7 @@ namespace lfs::gui {
         return extracting_.load() ||
                extraction_status_dirty_.load() ||
                timeline_drag_target_ != TimelineDragTarget::None ||
-               (player_ && player_->isPlaying());
+               (player_ && (player_->isPlaying() || player_->hasPendingPreviewSeek()));
     }
 
     double VideoExtractorDialog::trimDuration() const {
