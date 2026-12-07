@@ -5,6 +5,8 @@
 #include "gui/gui_manager.hpp"
 #include "gui/native_panels.hpp"
 #include "licht_test_support.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
+#include "scene/scene_manager.hpp"
 #include "project/session_state.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/rendering_manager.hpp"
@@ -95,6 +97,21 @@ namespace lfs::vis {
         EXPECT_EQ(gui->viewport_layout_.size, glm::vec2(960.0f, 540.0f));
         EXPECT_FALSE(gui->ui_visibility_target_ready_);
         EXPECT_TRUE(gui->ui_visibility_layout_committed_);
+
+        // With the chrome hidden, only active point picking should request a
+        // new frame for passive mouse motion over this part of the viewport.
+        auto& scene = viewer.getSceneManager()->getScene();
+        scene.addSplat("Fixed", lfs::test::licht::make_splat(3));
+        scene.addSplat("Moving", lfs::test::licht::make_splat(3));
+        const glm::vec2 point(240.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        op::ModelAlignmentOperator alignment;
+        ASSERT_TRUE(alignment.begin(viewer.getViewport(), scene, *scene.getNode("Fixed"), *scene.getNode("Moving")));
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        alignment.setPreview(glm::mat4(1.0f));
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        alignment.end();
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
 
         gui->ui_visibility_resize_active_ = true;
         gui->ui_visibility_layout_committed_ = false;

@@ -10085,6 +10085,21 @@ namespace lfs::vis::gui {
         if (rml_menu_bar_.isOpen())
             return true;
 
+        // Point picking draws directly in the viewport overlay. Keep it current
+        // on idle pointer motion, including when the pointer leaves the viewport.
+        if (viewer_) {
+            if (const auto* alignment = op::modelAlignmentSession()) {
+                if (!alignment->preview)
+                    return true;
+            } else if (!ui_hidden_) {
+                const auto* align = viewer_->getAlignTool();
+                const auto* scale = viewer_->getScaleDistanceTool();
+                if ((align && align->isEnabled() && services().alignPointPick().getPickedPoints().size() < 3) ||
+                    (scale && scale->isEnabled() && services().scaleDistancePointPick().getPickedPoints().size() < 2))
+                    return true;
+            }
+        }
+
         // Gizmo hover is refreshed only when the gizmo is drawn. Wake both while
         // already hovered/using and when hovering into the viewport with an active
         // gizmo tool so hover highlights and first-click grabs work immediately,
