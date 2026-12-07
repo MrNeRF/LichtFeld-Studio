@@ -146,20 +146,42 @@ namespace lfs::training {
         float erank_reg_weight = 0.0f;
         float dc_reg_weight = 0.0f;
         float sh_rest_reg_weight = 0.0f;
+        bool sh_rest_band_weighted = false;
         float vis_opacity_entropy_reg_weight = 0.0f;
         float sky_nullspace_reg_weight = 0.0f;
+        const bool* sky_nullspace_exclude_mask = nullptr;
+        int sky_nullspace_exclude_mask_n = 0;
+        const uint8_t* sky_fg_render_mask = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr;
+        int sky_mask_w = 0;
+        int sky_mask_h = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
         const float* sky_sh_coeffs = nullptr;
         int sky_sh_degree = 3;
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
         float depth_coherence_reg_weight = 0.0f;
+        const float* lidar_depth_map = nullptr;
+        float lidar_los_weight = 0.0f;
+        const float* lidar_solid_depth_map = nullptr;
+        float lidar_solid_weight = 0.0f;
+        const bool* lidar_solid_band_mask = nullptr;
+        int lidar_solid_band_mask_n = 0;
+        bool lidar_depth_is_radial = false;
+        float lidar_ray_fx = 0.0f;
+        float lidar_ray_fy = 0.0f;
+        float lidar_ray_cx = 0.0f;
+        float lidar_ray_cy = 0.0f;
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;
         // Optional [N] peak blend weight row (see FusedAdamSettings).
         float* blend_peak = nullptr;
         bool reg_rendered_only = false;
+        // Route depth & normal gradients through primitive values only (fog-safe: zero alpha/opacity/conic haze).
+        bool value_only_geometry_grad = false;
         // Optional persistent device scalars (caller zeros each step). Accumulated in
         // preprocess_backward so loss-only reg kernels can be skipped on the FastGS path.
         float* scale_reg_loss_out = nullptr;
@@ -257,7 +279,8 @@ namespace lfs::training {
         int iteration,
         float dc_reg_weight = 0.0f,
         float sh_rest_reg_weight = 0.0f,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool sh_rest_band_weighted = false);
 
     // The camera gradient (as in FastGSFusedExtraGradients) of a forward against a frozen model: nothing in
     // gaussian_model or its optimizer changes.

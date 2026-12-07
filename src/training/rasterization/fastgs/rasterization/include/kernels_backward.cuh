@@ -57,12 +57,89 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float weight,
         const float vis_w,
         const float op,
-        const float opacity_compensation) {
+        const float opacity_compensation,
+        const float boost_k = 6000.0f) {
         const float o_eff = opacity_compensation * op;
         const float vis_area = fminf(vis_w / fmaxf(o_eff, 1.0f / 255.0f), 1.0f);
         const float one_minus_oe = fmaxf(1.0f - o_eff, 0.0f);
-        const float area_boost = 1.0f + 6000.0f * vis_area * one_minus_oe;
+        const float area_boost = 1.0f + boost_k * vis_area * one_minus_oe;
         return weight * vis_area * area_boost * vis_w * (one_minus_oe * one_minus_oe) * (1.0f - op);
+    }
+
+    __device__ __forceinline__ void decode_splat_zone_entropy(
+        const uint8_t* __restrict__ zone_flags,
+        const int zone_flags_n,
+        const uint primitive_idx,
+        float& weight_mult,
+        float& boost_k) {
+        weight_mult = 1.0f;
+        boost_k = 6000.0f;
+        if (zone_flags == nullptr || primitive_idx >= static_cast<uint>(zone_flags_n))
+            return;
+        const uint8_t cls = zone_flags[primitive_idx] & 3u;
+        if (cls == 1u) {
+            weight_mult = 0.65f;
+            boost_k = 3000.0f;
+        } else if (cls == 2u) {
+            weight_mult = 0.30f;
+            boost_k = 1500.0f;
+        }
+    }
+
+    // Zone-aware sky-nullspace multiplier:
+    // - A_solid (cls==0) and visually-supported Zone B (cls==2) are strictly excluded (0.0).
+    // - A_porous (cls==1: tree branches/foliage against open sky) receives gentle 0.55x
+    //   suppression ONLY when seen against open sky / HOLD (fg_render == 0) AND matching the
+    //   sky/cloud color, eliminating backlit white snow-tufts inside tree canopies.
+    // - Unsupported Zone B (cls==3) receives full 1.0x suppression.
+    __device__ __forceinline__ float sky_nullspace_zone_weight(
+        const bool* __restrict__ exclude_mask,
+        const int exclude_mask_n,
+        const uint8_t* __restrict__ zone_flags,
+        const int zone_flags_n,
+        const uint primitive_idx) {
+        if (zone_flags != nullptr && primitive_idx < static_cast<uint>(zone_flags_n)) {
+            const uint8_t cls = zone_flags[primitive_idx] & 3u;
+            if (cls == 0u || cls == 2u)
+                return 0.0f;
+            return (cls == 1u) ? 0.55f : 1.0f;
+        }
+        const bool excluded =
+            (exclude_mask != nullptr && primitive_idx < static_cast<uint>(exclude_mask_n) &&
+             exclude_mask[primitive_idx]);
+        return excluded ? 0.0f : 1.0f;
+    }
+
+    __device__ __forceinline__ float decode_splat_zone_step_mult(
+        const uint8_t* __restrict__ zone_flags,
+        const int zone_flags_n,
+        const uint primitive_idx) {
+        if (zone_flags == nullptr || primitive_idx >= static_cast<uint>(zone_flags_n))
+            return 1.0f;
+        const uint8_t q = zone_flags[primitive_idx] >> 2u;
+        return (q > 0u) ? (1.0f + 0.125f * static_cast<float>(q)) : 1.0f;
+    }
+
+    __device__ __forceinline__ float sky_nullspace_pixel_weight(
+        const uint8_t* __restrict__ fg_render_mask,
+        const uint8_t* __restrict__ fg_bwd_mask,
+        const int mask_w,
+        const int mask_h,
+        const int mask_x_offset,
+        const int mask_y_offset,
+        const float2 mean2d) {
+        if (fg_render_mask == nullptr || mask_w <= 0 || mask_h <= 0)
+            return 1.0f;
+        const int px = static_cast<int>(floorf(mean2d.x)) + mask_x_offset;
+        const int py = static_cast<int>(floorf(mean2d.y)) + mask_y_offset;
+        if (px < 0 || px >= mask_w || py < 0 || py >= mask_h)
+            return 1.0f;
+        const size_t q = static_cast<size_t>(py) * static_cast<size_t>(mask_w) + static_cast<size_t>(px);
+        if (fg_render_mask[q] != 0u)
+            return 0.0f;
+        if (fg_bwd_mask != nullptr && fg_bwd_mask[q] != 0u)
+            return 0.5f;
+        return 1.0f;
     }
 
     __device__ __forceinline__ float compute_sky_nullspace_match(
@@ -81,7 +158,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float dy = d.y * inv_len;
         const float dz = d.z * inv_len;
         // Restrict strictly above the horizon (+1.1 deg) so sky-nullspace never touches ground or horizon splats.
-        if (!(dx * sky_up.x + dy * sky_up.y + dz * sky_up.z > 0.02f))
+        const float el_sin = dx * sky_up.x + dy * sky_up.y + dz * sky_up.z;
+        if (!(el_sin > 0.02f))
             return 0.0f;
         float bg[3];
         lfs::core::eval_skybox_sh_rgb_raw(sky_coeffs, sky_degree, dx, dy, dz, bg);
@@ -94,6 +172,67 @@ namespace fast_lfs::rasterization::kernels::backward {
         // sigma = 0.12 -> 1 / (2 * sigma^2) = 1 / 0.0288 = 34.722222...
         constexpr float kInvTwoSigmaSq = 1.0f / (2.0f * 0.12f * 0.12f);
         return expf(-(dr * dr + dg * dg + db * db) * kInvTwoSigmaSq);
+    }
+
+    // Unified zone + pixel + color sky-nullspace weight (shared by dense and sparse backward):
+    // - A_solid (cls==0), visually-supported Zone B (cls==2), and exclude_mask==true -> 0.0.
+    // - Unsupported Zone B (cls==3) and legacy callers (zone_flags==nullptr) -> exact sky_px_w * match.
+    // - A_porous (cls==1: tree branches/foliage): at high elevation (>+11.5 deg, strictly above
+    //   cars/vans/ground), splats whose own color closely matches the sky/cloud (match > 0.35)
+    //   bypass the porous-LiDAR fg_render==1 barrier (sets high_canopy_out = true) so backlit
+    //   white tree-canopy snow-tufts melt cleanly while dark branches/green leaves stay untouched.
+    __device__ __forceinline__ float compute_sky_nullspace_effective_weight(
+        const bool* __restrict__ exclude_mask,
+        const int exclude_mask_n,
+        const uint8_t* __restrict__ zone_flags,
+        const int zone_flags_n,
+        const uint8_t* __restrict__ fg_render_mask,
+        const uint8_t* __restrict__ fg_bwd_mask,
+        const int mask_w,
+        const int mask_h,
+        const int mask_x_offset,
+        const int mask_y_offset,
+        const float2 mean2d,
+        const float* sky_coeffs,
+        const int sky_degree,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float3 sky_up,
+        const float3 raw_color,
+        const uint primitive_idx,
+        bool& high_canopy_out) {
+        high_canopy_out = false;
+        const float zone_w = sky_nullspace_zone_weight(
+            exclude_mask, exclude_mask_n, zone_flags, zone_flags_n, primitive_idx);
+        if (zone_w <= 0.0f)
+            return 0.0f;
+        const bool is_porous =
+            (zone_flags != nullptr && primitive_idx < static_cast<uint>(zone_flags_n) &&
+             (zone_flags[primitive_idx] & 3u) == 1u);
+        const float sky_px_w = sky_nullspace_pixel_weight(
+            fg_render_mask, fg_bwd_mask, mask_w, mask_h, mask_x_offset, mask_y_offset, mean2d);
+        const float3 d = make_float3(mean3d.x - cam_pos.x, mean3d.y - cam_pos.y, mean3d.z - cam_pos.z);
+        const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (!(len2 > 1e-12f))
+            return 0.0f;
+        const float el_sin = (d.x * sky_up.x + d.y * sky_up.y + d.z * sky_up.z) * rsqrtf(len2);
+        if (!is_porous) {
+            if (sky_px_w <= 0.0f)
+                return 0.0f;
+            return zone_w * sky_px_w * compute_sky_nullspace_match(sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
+        }
+        if (el_sin > 0.26f) {
+            const float match = compute_sky_nullspace_match(
+                sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
+            if (match > 0.35f) {
+                high_canopy_out = true;
+                return match;
+            }
+            return (sky_px_w > 0.0f) ? (zone_w * sky_px_w * match) : 0.0f;
+        }
+        if (sky_px_w <= 0.0f)
+            return 0.0f;
+        return zone_w * sky_px_w * compute_sky_nullspace_match(sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
     }
 
     // minBlocks=3 budgets registers so shN Adam no longer lives across
@@ -152,7 +291,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         bool sky_null_active = false;
         if constexpr (!DISABLED_FEATURES) {
             sky_null_active =
-                fused_adam.sky_nullspace_reg_weight > 0.0f && fused_adam.sky_sh_coeffs != nullptr;
+                fused_adam.sky_nullspace_reg_weight > 0.0f &&
+                fused_adam.sky_sh_coeffs != nullptr;
             if (sky_null_active) {
                 load_sky_coeffs_smem(s_sky_coeffs, fused_adam.sky_sh_coeffs, fused_adam.sky_sh_degree);
             }
@@ -494,15 +634,33 @@ namespace fast_lfs::rasterization::kernels::backward {
                         const float vis_w = raw_vis_w * fused_adam.inv_hw;
                         const float one_minus_op = 1.0f - op;
                         if (fused_adam.vis_opacity_entropy_reg_weight > 0.0f) {
+                            float ent_mult = 1.0f;
+                            float ent_boost = 6000.0f;
+                            decode_splat_zone_entropy(
+                                fused_adam.splat_zone_flags, fused_adam.splat_zone_flags_n,
+                                primitive_idx, ent_mult, ent_boost);
                             op_grad += vis_opacity_entropy_grad(
-                                fused_adam.vis_opacity_entropy_reg_weight, vis_w, op, opacity_compensation);
+                                fused_adam.vis_opacity_entropy_reg_weight * ent_mult, vis_w, op,
+                                opacity_compensation, ent_boost);
                         }
                         if (sky_null_active) {
-                            const float match = compute_sky_nullspace_match(
-                                s_sky_coeffs, fused_adam.sky_sh_degree, mean3d, cam_position[0],
+                            bool high_canopy = false;
+                            const float eff_w = compute_sky_nullspace_effective_weight(
+                                fused_adam.sky_nullspace_exclude_mask, fused_adam.sky_nullspace_exclude_mask_n,
+                                fused_adam.splat_zone_flags, fused_adam.splat_zone_flags_n,
+                                fused_adam.sky_fg_render_mask, fused_adam.sky_fg_bwd_mask,
+                                fused_adam.sky_mask_w, fused_adam.sky_mask_h,
+                                fused_adam.sky_mask_x_offset, fused_adam.sky_mask_y_offset,
+                                projected[work_idx].geometry.mean2d,
+                                s_sky_coeffs, fused_adam.sky_sh_degree,
+                                mean3d, cam_position[0],
                                 make_float3(fused_adam.sky_up_x, fused_adam.sky_up_y, fused_adam.sky_up_z),
-                                make_float3(projected[work_idx].color));
-                            op_grad += fused_adam.sky_nullspace_reg_weight * vis_w * match * one_minus_op;
+                                make_float3(projected[work_idx].color),
+                                primitive_idx, high_canopy);
+                            if (eff_w > 0.0f) {
+                                const float op_fac = high_canopy ? fmaxf(one_minus_op, 0.15f) : one_minus_op;
+                                op_grad += fused_adam.sky_nullspace_reg_weight * eff_w * vis_w * op_fac;
+                            }
                         }
                     }
                 }
@@ -631,14 +789,19 @@ namespace fast_lfs::rasterization::kernels::backward {
             if constexpr (CAMERA_GRAD) {
                 // Through the camera-space centre W x + b, the covariance (J W) Sigma (J W)^T with J held (its
                 // dependence on the centre is in dL_dmean3d_cam) and the normal; the position only enters the colour.
-                const float3 dL_dW0 = dL_dmean3d_cam.x * mean3d + j11 * dL_djw_r1 + dL_dnormal_cam.x * normal_world;
-                const float3 dL_dW1 = dL_dmean3d_cam.y * mean3d + j22 * dL_djw_r2 + dL_dnormal_cam.y * normal_world;
-                const float3 dL_dW2 = dL_dmean3d_cam.z * mean3d + j13 * dL_djw_r1 + j23 * dL_djw_r2 +
-                                      dL_dnormal_cam.z * normal_world;
+                // Under value_only_geometry_grad, keep external depth/normal gradients off the camera pose.
+                const float3 dL_dmean3d_cam_pose = fused_adam.value_only_geometry_grad
+                                                       ? make_float3(dL_dmean3d_cam.x, dL_dmean3d_cam.y, dL_dmean3d_cam.z - dL_ddepth)
+                                                       : dL_dmean3d_cam;
+                const float3 dL_dn_pose = fused_adam.value_only_geometry_grad ? make_float3(0.0f) : dL_dnormal_cam;
+                const float3 dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + j11 * dL_djw_r1 + dL_dn_pose.x * normal_world;
+                const float3 dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + j22 * dL_djw_r2 + dL_dn_pose.y * normal_world;
+                const float3 dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + j13 * dL_djw_r1 + j23 * dL_djw_r2 +
+                                      dL_dn_pose.z * normal_world;
                 const float values[15] = {
-                    dL_dW0.x, dL_dW0.y, dL_dW0.z, dL_dmean3d_cam.x,
-                    dL_dW1.x, dL_dW1.y, dL_dW1.z, dL_dmean3d_cam.y,
-                    dL_dW2.x, dL_dW2.y, dL_dW2.z, dL_dmean3d_cam.z,
+                    dL_dW0.x, dL_dW0.y, dL_dW0.z, dL_dmean3d_cam_pose.x,
+                    dL_dW1.x, dL_dW1.y, dL_dW1.z, dL_dmean3d_cam_pose.y,
+                    dL_dW2.x, dL_dW2.y, dL_dW2.z, dL_dmean3d_cam_pose.z,
                     -dL_dmean3d_from_color.x, -dL_dmean3d_from_color.y, -dL_dmean3d_from_color.z};
 #pragma unroll
                 for (int i = 0; i < 15; ++i)
@@ -711,9 +874,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                     mean_step_ratio = lfs::training::per_splat_mean_step_ratio(
                         s[0], s[1], s[2],
                         fused_adam.mean_step_median_extent);
-                    means_p.step_size *= mean_step_ratio;
                 }
             }
+            const float zone_step = decode_splat_zone_step_mult(
+                fused_adam.splat_zone_flags, fused_adam.splat_zone_flags_n, primitive_idx);
+            mean_step_ratio = fmaxf(mean_step_ratio, zone_step);
+            means_p.step_size *= mean_step_ratio;
             if (ray_depth_row) {
                 const uint b3 = primitive_idx * 3u;
                 const float lr_scale = lfs::training::ray_depth::row_lr_scale(
@@ -1063,6 +1229,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         float beta2 = 0.999f;
         float eps = 1e-15f;
         float sh_rest_reg_weight = 0.0f;
+        bool sh_rest_band_weighted = false;
         float* sh_rest_reg_loss_out = nullptr;
         bool has_sh0 = false;
     };
@@ -1201,6 +1368,16 @@ namespace fast_lfs::rasterization::kernels::backward {
         float inv_hw = 0.0f;
         float vis_opacity_entropy_reg_weight = 0.0f;
         float sky_nullspace_reg_weight = 0.0f;
+        const bool* sky_nullspace_exclude_mask = nullptr;
+        int sky_nullspace_exclude_mask_n = 0;
+        const uint8_t* sky_fg_render_mask = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr;
+        int sky_mask_w = 0;
+        int sky_mask_h = 0;
+        int sky_mask_x_offset = 0;
+        int sky_mask_y_offset = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
         const float* sky_sh_coeffs = nullptr;
         int sky_sh_degree = 3;
         float sky_up_x = 0.0f;
@@ -1247,6 +1424,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         float mean_step_median_extent = 0.0f;
         const bool* mean_step_far_mask = nullptr;
         int mean_step_far_mask_n = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
         MrnfNoiseArgs mrnf_noise{};
     };
 
@@ -1325,6 +1504,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                                              (static_cast<float>(sh_adam.shN.n_primitives) * static_cast<float>(kActiveCells))
                                        : 0.0f;
                 s_meta.bc2_sqrt_rcp = sh_adam.shN.bias_correction2_sqrt_rcp;
+                s_meta.band_weighted = sh_adam.sh_rest_band_weighted ? 1u : 0u;
             }
             __syncthreads();
         }
@@ -1455,7 +1635,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float s_sky_coeffs[lfs::core::kSkyboxShMaxCoeffs * 3];
         __shared__ float s_sky_match[config::block_size_preprocess_backward];
         const bool sky_null_active =
-            geom_adam.sky_nullspace_reg_weight > 0.0f && geom_adam.sky_sh_coeffs != nullptr;
+            geom_adam.sky_nullspace_reg_weight > 0.0f &&
+            geom_adam.sky_sh_coeffs != nullptr;
         if (sky_null_active) {
             load_sky_coeffs_smem(s_sky_coeffs, geom_adam.sky_sh_coeffs, geom_adam.sky_sh_degree);
         }
@@ -1513,14 +1694,23 @@ namespace fast_lfs::rasterization::kernels::backward {
             {
                 const float3 colour = make_float3(projected[work_idx].color);
                 if (sky_null_active) {
-                    s_sky_match[threadIdx.x] =
-                        (s_vis_weight[threadIdx.x] > 0.0f)
-                            ? compute_sky_nullspace_match(
-                                  s_sky_coeffs, geom_adam.sky_sh_degree,
-                                  means[primitive_idx], cam_position[0],
-                                  make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
-                                  colour)
-                            : 0.0f;
+                    if (s_vis_weight[threadIdx.x] > 0.0f) {
+                        bool high_canopy = false;
+                        const float eff_w = compute_sky_nullspace_effective_weight(
+                            geom_adam.sky_nullspace_exclude_mask, geom_adam.sky_nullspace_exclude_mask_n,
+                            geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
+                            geom_adam.sky_fg_render_mask, geom_adam.sky_fg_bwd_mask,
+                            geom_adam.sky_mask_w, geom_adam.sky_mask_h,
+                            geom_adam.sky_mask_x_offset, geom_adam.sky_mask_y_offset,
+                            projected[work_idx].geometry.mean2d,
+                            s_sky_coeffs, geom_adam.sky_sh_degree,
+                            means[primitive_idx], cam_position[0],
+                            make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
+                            colour, primitive_idx, high_canopy);
+                        s_sky_match[threadIdx.x] = high_canopy ? -eff_w : eff_w;
+                    } else {
+                        s_sky_match[threadIdx.x] = 0.0f;
+                    }
                 }
                 float3 image_grad = grad_color_helper[work_idx];
                 if (colour.x < 0.0f && image_grad.x >= 0.0f)
@@ -1657,12 +1847,22 @@ namespace fast_lfs::rasterization::kernels::backward {
                     const float vis_w = raw_vis_w * geom_adam.inv_hw;
                     const float one_minus_op = 1.0f - op;
                     if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f) {
+                        float ent_mult = 1.0f;
+                        float ent_boost = 6000.0f;
+                        decode_splat_zone_entropy(
+                            geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
+                            primitive_idx, ent_mult, ent_boost);
                         op_grad += vis_opacity_entropy_grad(
-                            geom_adam.vis_opacity_entropy_reg_weight, vis_w, op, opacity_compensation);
+                            geom_adam.vis_opacity_entropy_reg_weight * ent_mult, vis_w, op,
+                            opacity_compensation, ent_boost);
                     }
                     if (sky_null_active) {
-                        op_grad += geom_adam.sky_nullspace_reg_weight * vis_w *
-                                   s_sky_match[threadIdx.x] * one_minus_op;
+                        const float sm = s_sky_match[threadIdx.x];
+                        if (sm != 0.0f) {
+                            const bool high_canopy = (sm < 0.0f);
+                            const float op_fac = high_canopy ? fmaxf(one_minus_op, 0.15f) : one_minus_op;
+                            op_grad += geom_adam.sky_nullspace_reg_weight * vis_w * fabsf(sm) * op_fac;
+                        }
                     }
                 }
             }
@@ -1866,6 +2066,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                 mean_step_ratio = lfs::training::per_splat_mean_step_ratio(
                     raw_scale.x, raw_scale.y, raw_scale.z, geom_adam.mean_step_median_extent);
             }
+            mean_step_ratio = fmaxf(
+                mean_step_ratio,
+                decode_splat_zone_step_mult(geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n, primitive_idx));
             lfs::training::ray_depth::Proposal ray_depth;
             const bool ray_depth_row =
                 geom_adam.ray_depth_state != nullptr &&
@@ -2099,6 +2302,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                         s[0], s[1], s[2], invis_adam.mean_step_median_extent);
                 }
             }
+            mean_step_ratio = fmaxf(
+                mean_step_ratio,
+                decode_splat_zone_step_mult(invis_adam.splat_zone_flags, invis_adam.splat_zone_flags_n, primitive_idx));
             adam_decay_row_16_invisible<3, false>(
                 invis_adam.means, primitive_idx, invis_adam.beta1, invis_adam.beta2, invis_adam.eps,
                 rebound, 0, invis_adam.step_seed, mean_step_ratio);
@@ -2230,7 +2436,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const LazyAdamFactors lazy = compute_lazy_adam_factors(dt, sh_adam.beta1, sh_adam.beta2);
         shN_flush_lazy_sparse<ACTIVE_SH_BASES, VALUE_Q16>(
             sh_adam.shN, primitive_idx, blockIdx.x, sh_layout_slots,
-            sh_adam.sh_rest_reg_weight, sh_adam.eps, lazy, s_sqrt_g2_lut);
+            sh_adam.sh_rest_reg_weight, sh_adam.sh_rest_band_weighted, sh_adam.eps, lazy, s_sqrt_g2_lut);
         if (sh_adam.lazy_last_step != nullptr && sh_adam.current_step > 0u &&
             primitive_idx < static_cast<uint>(sh_adam.lazy_last_step_n)) {
             sh_adam.lazy_last_step[primitive_idx] = encode_lazy_step(sh_adam.current_step);
@@ -2326,7 +2532,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint width,
         const uint height,
         const uint grid_width,
-        const ColorVarianceLoss color_variance = {}) {
+        const ColorVarianceLoss color_variance = {},
+        const bool value_only_geometry_grad = false) {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "quadrant layout assumes 16x16 tiles");
         static_assert(config::block_size_blend_backward == 128, "four warps, one 8x8 quadrant each");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
@@ -2589,10 +2796,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
                 const float grad_T_after = accepted ? grad_T[k] : 0.0f;
                 float contrib_dot = dot(color, pixel_grad_color);
-                if constexpr (DEPTH_CHANNEL)
-                    contrib_dot += depth * pixel_grad_depth;
-                if constexpr (NORMAL_CHANNEL)
-                    contrib_dot += normal_dot_grad;
+                if constexpr (DEPTH_CHANNEL) {
+                    if (!value_only_geometry_grad)
+                        contrib_dot += depth * pixel_grad_depth;
+                }
+                if constexpr (NORMAL_CHANNEL) {
+                    if (!value_only_geometry_grad)
+                        contrib_dot += normal_dot_grad;
+                }
                 if constexpr (COLOR_VARIANCE)
                     contrib_dot += variance_cost;
                 const float dL_dalpha = T_before * (contrib_dot - grad_T_after);
@@ -2617,10 +2828,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                 if constexpr (EDGE_CHANNEL)
                     sums.u[kUEdge] += w * edge_weight[k];
                 float next_grad_T = dot(pixel_grad_color, alpha * color) + grad_T_after * (1.0f - alpha);
-                if constexpr (DEPTH_CHANNEL)
-                    next_grad_T += alpha * depth * pixel_grad_depth;
-                if constexpr (NORMAL_CHANNEL)
-                    next_grad_T += alpha * normal_dot_grad;
+                if constexpr (DEPTH_CHANNEL) {
+                    if (!value_only_geometry_grad)
+                        next_grad_T += alpha * depth * pixel_grad_depth;
+                }
+                if constexpr (NORMAL_CHANNEL) {
+                    if (!value_only_geometry_grad)
+                        next_grad_T += alpha * normal_dot_grad;
+                }
                 if constexpr (COLOR_VARIANCE)
                     next_grad_T += alpha * variance_cost;
                 grad_T[k] = accepted ? next_grad_T : grad_T[k];
@@ -3292,11 +3507,19 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
-    // Standalone local truncated per-ray depth concentration backward kernel.
-    // Operates on smooth solid interior pixels (alpha >= 0.5 and 4-neighbor depth
-    // jump <= 5% of E) using a dimensionless Cauchy / Geman-McClure pull
-    // L_z = (weight / (H * W)) * sum_{valid p} sum_i w_{p,i} * 0.5 * u^2 / (1 + u^2),
-    // u = (z_i - E_p) / (0.035 * E_p), with stopgrad on w and E (zero opacity grad).
+    // Standalone local truncated per-ray depth concentration + optional LiDAR line-of-sight
+    // free-space opacity penalty + band-restricted opacity-only solid-surface completeness
+    // backward kernel.
+    // - Without valid LiDAR depth at pixel p: operates on smooth solid interior pixels (alpha >= 0.5
+    //   and 4-neighbor depth jump <= 5% of E) pulling depths toward rendered expected depth E_p.
+    // - With valid LiDAR depth D_p: sets E_p = 5-tap min LiDAR depth D_near, and on 5-tap consistent
+    //   pixels adds a direct line-of-sight opacity penalty dL/do_i = +(lidar_los_weight/(H*W))*T_i*G_i*h_i
+    //   for non-solid-band splats strictly in front of D_near - margin (carving front-of-wall smoke
+    //   without X-raying sparse rosettes, dark murals, or thin poles).
+    // - With valid eroded LiDAR solid depth D_s: adds an opacity-only completeness gradient
+    //   dL_solid/do_i = -(lidar_solid_weight/(H*W)) * psi'(0.99 - A_p) * (T_p/(1-a_i)) * G_i
+    //   strictly for unsaturated splats inside [D_s - front_margin, D_s + back_margin], driving
+    //   watertight solid opacity with zero mean, scale, rotation, or conic gradient.
     __global__ void __launch_bounds__(64, 20) zconc_backward_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
@@ -3307,9 +3530,21 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ primitive_depths,
         const float* __restrict__ depth_map,
         const float* __restrict__ alpha_map,
+        const float* __restrict__ lidar_depth_map,
+        const float* __restrict__ lidar_solid_depth_map,
+        const bool* __restrict__ lidar_solid_band_mask,
+        const int lidar_solid_band_mask_n,
         float* __restrict__ grad_depth_helper,
+        float* __restrict__ grad_opacity_helper,
         std::uint8_t* __restrict__ primitive_touched,
         const float weight,
+        const float lidar_los_weight,
+        const float lidar_solid_weight,
+        const bool lidar_depth_is_radial,
+        const float lidar_ray_fx,
+        const float lidar_ray_fy,
+        const float lidar_ray_cx,
+        const float lidar_ray_cy,
         const uint width,
         const uint height,
         const uint grid_width) {
@@ -3334,36 +3569,134 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint pixel_x = (tile_idx % grid_width) * 16u + tile_x;
         const uint pixel_y = (tile_idx / grid_width) * 16u + tile_y;
 
-        bool live = (pixel_x >= 1u && pixel_x + 1u < width && pixel_y >= 1u && pixel_y + 1u < height);
+        const bool in_bounds = (pixel_x < width && pixel_y < height);
+        const bool interior = (pixel_x >= 1u && pixel_x + 1u < width && pixel_y >= 1u && pixel_y + 1u < height);
+        bool live = false;
         float expected_depth = 0.0f;
         float inv_tau = 0.0f;
         float inv_tau_sq_scaled = 0.0f;
-        if (live) {
+        float los_depth = 0.0f;
+        float los_margin = 0.0f;
+        float inv_los_sigma = 0.0f;
+        float los_scale = 0.0f;
+        float los_bar_depth = 0.0f;
+        float los_bar_band = 0.0f;
+        float solid_depth = 0.0f;
+        float solid_front_margin = 0.0f;
+        float solid_back_margin = 0.0f;
+        float solid_coef = 0.0f;
+        float final_T = 0.0f;
+        if (in_bounds) {
             const uint p = pixel_y * width + pixel_x;
-            const float a_c = alpha_map[p];
-            if (a_c >= 0.5f) {
-                const float e_c = depth_map[p] / a_c;
-                if (e_c > 1e-3f) {
-                    const float max_diff = 0.05f * e_c;
-                    const auto nb_ok = [&](const uint q) {
-                        const float a_q = alpha_map[q];
-                        return (a_q >= 0.5f) && (fabsf(depth_map[q] / a_q - e_c) <= max_diff);
-                    };
-                    if (nb_ok(p - 1u) && nb_ok(p + 1u) && nb_ok(p - width) && nb_ok(p + width)) {
-                        expected_depth = e_c;
-                        const float tau = 0.035f * e_c;
-                        inv_tau = 1.0f / tau;
-                        const float pix_scale = weight / (static_cast<float>(width) * static_cast<float>(height));
-                        inv_tau_sq_scaled = pix_scale * inv_tau * inv_tau;
-                    } else {
-                        live = false;
+            const float inv_hw = 1.0f / (static_cast<float>(width) * static_cast<float>(height));
+            const bool radial_ok = !lidar_depth_is_radial || (lidar_ray_fx > 1e-6f && lidar_ray_fy > 1e-6f);
+            const float inv_fx = lidar_depth_is_radial ? (1.0f / lidar_ray_fx) : 0.0f;
+            const float inv_fy = lidar_depth_is_radial ? (1.0f / lidar_ray_fy) : 0.0f;
+            auto to_cam_z = [&](const float d, const float min_d, const uint qx, const uint qy) -> float {
+                if (!(d > min_d) || !isfinite(d))
+                    return 0.0f;
+                if (!lidar_depth_is_radial)
+                    return d;
+                const float nx = (static_cast<float>(qx) + 0.5f - lidar_ray_cx) * inv_fx;
+                const float ny = (static_cast<float>(qy) + 0.5f - lidar_ray_cy) * inv_fy;
+                return d * rsqrtf(nx * nx + ny * ny + 1.0f);
+            };
+
+            if (interior) {
+                bool used_lidar = false;
+                if (lidar_depth_map != nullptr && radial_ok) {
+                    const float z_c = to_cam_z(lidar_depth_map[p], 0.5f, pixel_x, pixel_y);
+                    if (z_c > 0.25f) {
+                        const float z_l = to_cam_z(lidar_depth_map[p - 1u], 0.5f, pixel_x - 1u, pixel_y);
+                        const float z_r = to_cam_z(lidar_depth_map[p + 1u], 0.5f, pixel_x + 1u, pixel_y);
+                        const float z_u = to_cam_z(lidar_depth_map[p - width], 0.5f, pixel_x, pixel_y - 1u);
+                        const float z_d = to_cam_z(lidar_depth_map[p + width], 0.5f, pixel_x, pixel_y + 1u);
+                        float d_near = z_c;
+                        float d_max = z_c;
+                        const bool all5_valid =
+                            (z_l > 0.25f) && (z_r > 0.25f) && (z_u > 0.25f) && (z_d > 0.25f);
+                        if (z_l > 0.25f) {
+                            d_near = fminf(d_near, z_l);
+                            d_max = fmaxf(d_max, z_l);
+                        }
+                        if (z_r > 0.25f) {
+                            d_near = fminf(d_near, z_r);
+                            d_max = fmaxf(d_max, z_r);
+                        }
+                        if (z_u > 0.25f) {
+                            d_near = fminf(d_near, z_u);
+                            d_max = fmaxf(d_max, z_u);
+                        }
+                        if (z_d > 0.25f) {
+                            d_near = fminf(d_near, z_d);
+                            d_max = fmaxf(d_max, z_d);
+                        }
+
+                        expected_depth = d_near;
+                        if (weight > 0.0f && grad_depth_helper != nullptr) {
+                            const float tau = 0.035f * d_near;
+                            inv_tau = 1.0f / tau;
+                            inv_tau_sq_scaled = (weight * inv_hw) * inv_tau * inv_tau;
+                        }
+                        if (lidar_los_weight > 0.0f && grad_opacity_helper != nullptr) {
+                            if (all5_valid && (d_max - d_near <= fmaxf(0.15f, 0.08f * d_near))) {
+                                los_depth = d_near;
+                                los_margin = fmaxf(0.05f, 0.02f * d_near);
+                                inv_los_sigma = 1.0f / fmaxf(0.05f, 0.025f * d_near);
+                                los_scale = lidar_los_weight * inv_hw;
+                            } else if (z_c - d_near > fmaxf(0.50f, 0.15f * d_near)) {
+                                // F4: center ray hits a far wall behind a foreground bar whose neighbor tap
+                                // touched the bar — carve mid-air haze in front of z_c while protecting a
+                                // conservative band around d_near (bicycles, bushes, bars, window mullions).
+                                los_depth = z_c;
+                                los_margin = fmaxf(0.12f, 0.04f * z_c);
+                                inv_los_sigma = 1.0f / fmaxf(0.12f, 0.04f * z_c);
+                                los_scale = (0.5f * lidar_los_weight) * inv_hw;
+                                los_bar_depth = d_near;
+                                los_bar_band = fmaxf(0.12f, 0.04f * d_near);
+                            }
+                        }
+                        used_lidar = true;
                     }
-                } else {
-                    live = false;
                 }
-            } else {
-                live = false;
+                if (!used_lidar && weight > 0.0f && grad_depth_helper != nullptr &&
+                    depth_map != nullptr && alpha_map != nullptr) {
+                    const float a_c = alpha_map[p];
+                    if (a_c >= 0.5f) {
+                        const float e_c = depth_map[p] / a_c;
+                        if (e_c > 1e-3f && isfinite(e_c)) {
+                            const float max_diff = 0.05f * e_c;
+                            const auto nb_ok = [&](const uint q) {
+                                const float a_q = alpha_map[q];
+                                return (a_q >= 0.5f) && (fabsf(depth_map[q] / a_q - e_c) <= max_diff);
+                            };
+                            if (nb_ok(p - 1u) && nb_ok(p + 1u) && nb_ok(p - width) && nb_ok(p + width)) {
+                                expected_depth = e_c;
+                                const float tau = 0.035f * e_c;
+                                inv_tau = 1.0f / tau;
+                                inv_tau_sq_scaled = (weight * inv_hw) * inv_tau * inv_tau;
+                            }
+                        }
+                    }
+                }
             }
+
+            if (lidar_solid_weight > 0.0f && lidar_solid_depth_map != nullptr &&
+                grad_opacity_helper != nullptr && radial_ok) {
+                const float z_s = to_cam_z(lidar_solid_depth_map[p], 0.25f, pixel_x, pixel_y);
+                const float a_p = alpha_map[p];
+                if (z_s > 0.25f && isfinite(a_p) && a_p < 0.99f) {
+                    const float deficit = fmaxf(0.99f - a_p, 0.0f);
+                    const float psi_prime = fminf(deficit * 50.0f, 1.0f); // Huber toe delta0 = 0.02
+                    solid_depth = z_s;
+                    solid_front_margin = fmaxf(0.05f, 0.02f * z_s);
+                    solid_back_margin = fmaxf(0.06f, 0.025f * z_s);
+                    solid_coef = (lidar_solid_weight * inv_hw) * psi_prime;
+                    final_T = fmaxf(1.0f - a_p, 0.0f);
+                }
+            }
+
+            live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f);
         }
         if (__syncthreads_count(live) == 0)
             return;
@@ -3378,6 +3711,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float4 s_conic_op[kBatch];
         __shared__ float s_depth[kBatch];
         __shared__ unsigned char s_mask[kBatch];
+        __shared__ unsigned char s_no_los[kBatch];
 
         const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
         for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
@@ -3394,8 +3728,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                 s_depth[threadIdx.x] = primitive_depths[w_idx];
                 s_mask[threadIdx.x] =
                     (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
+                s_no_los[threadIdx.x] =
+                    (lidar_solid_band_mask != nullptr && prim_idx < static_cast<uint>(lidar_solid_band_mask_n) &&
+                     lidar_solid_band_mask[prim_idx])
+                        ? 1u
+                        : 0u;
             } else {
                 s_mask[threadIdx.x] = 0u;
+                s_no_los[threadIdx.x] = 0u;
             }
             __syncthreads();
 
@@ -3409,6 +3749,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         mine &= mine - 1u;
                         const int j = j_base + k;
                         float gz = 0.0f;
+                        float go = 0.0f;
                         if (live) {
                             const float4 co = s_conic_op[j];
                             const float3 conic = make_float3(co);
@@ -3420,20 +3761,44 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 const float a = clamped_alpha(unclamped);
                                 const float w = transmittance * a;
                                 const float dz = s_depth[j] - expected_depth;
-                                const float u = dz * inv_tau;
-                                const float inv_d = 1.0f / (1.0f + u * u);
-                                gz = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                                if (inv_tau_sq_scaled > 0.0f) {
+                                    const float u = dz * inv_tau;
+                                    const float inv_d = 1.0f / (1.0f + u * u);
+                                    gz = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                                }
+                                const float o_comp = fmaxf(co.w, 1e-4f);
+                                if (los_scale > 0.0f && s_no_los[j] == 0u) {
+                                    const float dz_los = s_depth[j] - los_depth;
+                                    const bool on_fg_bar =
+                                        (los_bar_depth > 0.0f && fabsf(s_depth[j] - los_bar_depth) <= los_bar_band);
+                                    if (dz_los < -los_margin && !on_fg_bar) {
+                                        const float h = fminf((-dz_los - los_margin) * inv_los_sigma, 1.0f);
+                                        go += los_scale * (w / o_comp) * h;
+                                    }
+                                }
+                                if (solid_coef > 0.0f && unclamped < config::max_fragment_alpha) {
+                                    const float dz_s = s_depth[j] - solid_depth;
+                                    if (dz_s >= -solid_front_margin && dz_s <= solid_back_margin) {
+                                        const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
+                                        go -= solid_coef * t_excl * (a / o_comp);
+                                    }
+                                }
                                 transmittance *= (1.0f - a);
                                 if (transmittance < config::transmittance_threshold)
                                     live = false;
                             }
                         }
 #pragma unroll
-                        for (int off = 16; off > 0; off >>= 1)
+                        for (int off = 16; off > 0; off >>= 1) {
                             gz += __shfl_down_sync(0xffffffffu, gz, off);
-                        if (lane == 0u && gz != 0.0f) {
+                            go += __shfl_down_sync(0xffffffffu, go, off);
+                        }
+                        if (lane == 0u && (gz != 0.0f || go != 0.0f)) {
                             const uint w_idx = s_work_idx[j];
-                            atomicAdd(&grad_depth_helper[w_idx], gz);
+                            if (gz != 0.0f && grad_depth_helper != nullptr)
+                                atomicAdd(&grad_depth_helper[w_idx], gz);
+                            if (go != 0.0f && grad_opacity_helper != nullptr)
+                                atomicAdd(&grad_opacity_helper[w_idx], go);
                             if (primitive_touched != nullptr)
                                 primitive_touched[w_idx] = 1u;
                         }

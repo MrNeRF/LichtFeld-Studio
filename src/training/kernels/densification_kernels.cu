@@ -107,12 +107,24 @@ namespace lfs::training::kernels {
         const int64_t* __restrict__ split_indices,
         int num_split,
         int shN_dim,
-        float conserve_axis_scale) {
+        float conserve_axis_scale,
+        bool preserve_opacity,
+        const bool* __restrict__ surfel_split_mask,
+        size_t surfel_split_mask_size) {
         int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (split_idx >= num_split)
             return;
 
         int src_idx = split_indices[split_idx];
+        const bool row_preserve =
+            preserve_opacity &&
+            (surfel_split_mask == nullptr ||
+             (src_idx >= 0 && static_cast<size_t>(src_idx) < surfel_split_mask_size && surfel_split_mask[src_idx]));
+        // At splat cap (conserve_axis_scale > 0) in LiDAR surfel mode, non-planar/porous splats
+        // must perform a true 3D split (shrinking all three axes) with equal coverage-conserving
+        // opacity to planar surfels rather than falling through to conserve_axis_scale (mid * 1.00)
+        // which causes porous foliage and far objects to collapse into thin sheets.
+        const bool row_porous_cap_3d = preserve_opacity && !row_preserve && conserve_axis_scale > 0.0f;
 
         // Load original data
         float pos[3], quat[4], scale[3], opacity;
@@ -138,12 +150,34 @@ namespace lfs::training::kernels {
         // Identify greater axis (stored at 'x')
         uint3 scale_idxs = get_max_value_index(scale);
         unsigned int longest_idx = scale_idxs.x;
-        float offset_magnitude = expf(scale[longest_idx]) * 0.5f;
+        float offset_magnitude =
+            expf(scale[longest_idx]) * ((row_preserve || row_porous_cap_3d) ? SURFEL_SPLIT_OFFSET_SCALE : 0.5f);
 
         // New scale and opacity of both children.
         float new_scale[3];
         float new_opacity;
-        if (conserve_axis_scale > 0.0f) {
+        if (row_preserve || row_porous_cap_3d) {
+            // Coverage-conserving subdivision (2D surfel on planar, true 3D on non-planar/porous at cap):
+            // - Pair area: 2 * 0.60 * 0.85 = 1.02x parent area (no bloated overlap).
+            // - Planar surfels keep thin normal axis unchanged (enforce_flat_scales maintains flatness);
+            //   non-planar/porous 3D splits shrink both cross-axes by 0.85 to preserve 3D isotropy.
+            // - At parent center (offset ±0.45σ, child sigma 0.60σ), Gaussian overlap factor is
+            //   g = exp(-0.5 * (0.45 / 0.60)^2) = 0.75483960.
+            //   Setting 1 - (1 - g * o_child)^2 = o gives o_child = (1 - sqrt(1 - o)) / g,
+            //   computed stably via -expm1(-0.5 * softplus(x)) and capped at SURFEL_SPLIT_MAX_OPACITY (0.85)
+            //   to preserve healthy sigmoid gradients while delivering 0.872 center composite opacity.
+            const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
+            const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
+            new_scale[longest_idx] = scale[longest_idx] + logf(SURFEL_SPLIT_LONG_SCALE);
+            new_scale[middle_idx] = scale[middle_idx] + logf(SURFEL_SPLIT_MID_SCALE);
+            new_scale[smallest_idx] =
+                row_preserve ? scale[smallest_idx] : (scale[smallest_idx] + logf(SURFEL_SPLIT_MID_SCALE));
+            constexpr float kCenterGauss = 0.75483960f; // exp(-0.5 * (0.45 / 0.60)^2)
+            const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
+            const float one_minus_s = -expm1f(-0.5f * softplus_x);
+            const float o_child = fminf(SURFEL_SPLIT_MAX_OPACITY, fmaxf(1e-5f, one_minus_s / kCenterGauss));
+            new_opacity = logf(o_child / (1.0f - o_child));
+        } else if (conserve_axis_scale > 0.0f) {
             // Longest and smallest axis x f, the middle one kept. Each child 1 - sqrt(1 - o), so the two composite
             // back to the parent's opacity o. In logits, with s = sqrt(1 - o): child = o / (1 + s) and
             // 1 - child = s, so logit(child) = log o - log1p(s) - log s, where log o = -softplus(-x) and
@@ -226,7 +260,10 @@ namespace lfs::training::kernels {
         int num_split,
         int shN_dim,
         cudaStream_t stream,
-        float conserve_axis_scale) {
+        float conserve_axis_scale,
+        bool preserve_opacity,
+        const bool* surfel_split_mask,
+        size_t surfel_split_mask_size) {
         stream = resolve_stream(stream);
         if (num_split == 0)
             return;
@@ -238,7 +275,8 @@ namespace lfs::training::kernels {
             positions, rotations, scales, sh0, shN, opacities,
             second_positions, second_rotations, second_scales,
             second_sh0, second_shN, second_opacities,
-            split_indices, num_split, shN_dim, conserve_axis_scale);
+            split_indices, num_split, shN_dim, conserve_axis_scale, preserve_opacity,
+            surfel_split_mask, surfel_split_mask_size);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
     }
 
