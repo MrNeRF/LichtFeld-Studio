@@ -254,7 +254,7 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.noise_injection");
     }
 
-    template <bool RenderedOnly>
+    template <bool RenderedOnly, bool OpaquePreserving, bool ScaleRenderedOnly = false>
     __global__ void mrnf_decay_kernel(
         float* __restrict__ raw_opacities,
         float* __restrict__ log_scales,
@@ -282,10 +282,23 @@ namespace lfs::training::mrnf_strategy {
         // decay is disabled. Still repair infinities from older checkpoints.
         if ((!RenderedOnly || rendered_count[idx] > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
-            raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - opacity_delta);
+            const float op = d_sigmoid(raw_opacities[idx]);
+            float eff_delta = opacity_delta;
+            if constexpr (OpaquePreserving) {
+                // Protect solid opaque single-skin surfels while still decaying translucent floaters.
+                const float one_minus = fmaxf(1.0f - op, 0.0f);
+                eff_delta = opacity_delta * one_minus * one_minus;
+            }
+            if (eff_delta != 0.0f || isinf(raw_opacities[idx])) {
+                raw_opacities[idx] = d_logit(op - eff_delta);
+            }
         }
         if (!(r > 0.0f))
             return; // no reach: the scale stays as it is
+        if constexpr (RenderedOnly && ScaleRenderedOnly) {
+            if (rendered_count[idx] <= 0.0f)
+                return; // LiDAR surfel mode: never shrink unrendered walls/vaults into pinholes
+        }
 
         const float decay_factor = 1.0f - scale_decay * t_shrink;
         for (int d = 0; d < 3; ++d) {
@@ -305,7 +318,9 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream,
         const float* rendered_count,
-        const float* reach) {
+        const float* reach,
+        const bool opaque_preserving,
+        const bool scale_decay_rendered_only) {
 
         if (N == 0)
             return;
@@ -315,15 +330,43 @@ namespace lfs::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
 
         if (rendered_count != nullptr) {
-            mrnf_decay_kernel<true><<<blocks, threads, 0, s>>>(
-                raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                opacity_decay, scale_decay, train_t, N, rendered_count, reach);
-            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
+            if (opaque_preserving) {
+                if (scale_decay_rendered_only) {
+                    mrnf_decay_kernel<true, true, true><<<blocks, threads, 0, s>>>(
+                        raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                    LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
+                } else {
+                    mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
+                        raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                    LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
+                }
+            } else {
+                if (scale_decay_rendered_only) {
+                    mrnf_decay_kernel<true, false, true><<<blocks, threads, 0, s>>>(
+                        raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                    LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
+                } else {
+                    mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
+                        raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                    LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
+                }
+            }
         } else {
-            mrnf_decay_kernel<false><<<blocks, threads, 0, s>>>(
-                raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                opacity_decay, scale_decay, train_t, N, nullptr, reach);
-            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
+            if (opaque_preserving) {
+                mrnf_decay_kernel<false, true, false><<<blocks, threads, 0, s>>>(
+                    raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                    opacity_decay, scale_decay, train_t, N, nullptr, reach);
+                LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
+            } else {
+                mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
+                    raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                    opacity_decay, scale_decay, train_t, N, nullptr, reach);
+                LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
+            }
         }
     }
 

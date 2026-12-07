@@ -71,6 +71,7 @@ namespace lfs::training {
         fused_adam.mrnf_fold = fused_extra_gradients.mrnf_fold;
         fused_adam.mrnf_noise = fused_extra_gradients.mrnf_noise;
         fused_adam.reg_rendered_only = fused_extra_gradients.reg_rendered_only;
+        fused_adam.value_only_geometry_grad = fused_extra_gradients.value_only_geometry_grad;
         fused_adam.beta1 = optimizer_fused.beta1;
         fused_adam.beta2 = optimizer_fused.beta2;
         fused_adam.eps = optimizer_fused.eps;
@@ -80,8 +81,27 @@ namespace lfs::training {
         fused_adam.erank_reg_weight = fused_extra_gradients.erank_reg_weight;
         fused_adam.dc_reg_weight = fused_extra_gradients.dc_reg_weight;
         fused_adam.sh_rest_reg_weight = fused_extra_gradients.sh_rest_reg_weight;
+        fused_adam.sh_rest_band_weighted = fused_extra_gradients.sh_rest_band_weighted;
         fused_adam.vis_opacity_entropy_reg_weight = fused_extra_gradients.vis_opacity_entropy_reg_weight;
         fused_adam.sky_nullspace_reg_weight = fused_extra_gradients.sky_nullspace_reg_weight;
+        if (fused_extra_gradients.sky_nullspace_exclude_mask != nullptr &&
+            fused_extra_gradients.sky_nullspace_exclude_mask_n > 0) {
+            fused_adam.sky_nullspace_exclude_mask = fused_extra_gradients.sky_nullspace_exclude_mask;
+            fused_adam.sky_nullspace_exclude_mask_n = fused_extra_gradients.sky_nullspace_exclude_mask_n;
+        }
+        if (fused_extra_gradients.sky_fg_render_mask != nullptr &&
+            fused_extra_gradients.sky_mask_w > 0 && fused_extra_gradients.sky_mask_h > 0) {
+            fused_adam.sky_fg_render_mask = fused_extra_gradients.sky_fg_render_mask;
+            fused_adam.sky_fg_bwd_mask = fused_extra_gradients.sky_fg_bwd_mask;
+            fused_adam.sky_mask_w = fused_extra_gradients.sky_mask_w;
+            fused_adam.sky_mask_h = fused_extra_gradients.sky_mask_h;
+        }
+        if (fused_extra_gradients.splat_zone_flags != nullptr &&
+            fused_extra_gradients.splat_zone_flags_n > 0 && optimizer_fused.means.n_primitives > 0) {
+            fused_adam.splat_zone_flags = fused_extra_gradients.splat_zone_flags;
+            fused_adam.splat_zone_flags_n = std::min(
+                fused_extra_gradients.splat_zone_flags_n, optimizer_fused.means.n_primitives);
+        }
         fused_adam.sky_sh_coeffs = fused_extra_gradients.sky_sh_coeffs;
         fused_adam.sky_sh_degree = fused_extra_gradients.sky_sh_degree;
         fused_adam.sky_up_x = fused_extra_gradients.sky_up_x;
@@ -921,11 +941,14 @@ namespace lfs::training {
             // coast first and restart tracking from the next fused step.
             fast_rasterize_flush_lazy_adam(gaussian_model, optimizer, iteration - 1,
                                            fused_extra_gradients.dc_reg_weight,
-                                           fused_extra_gradients.sh_rest_reg_weight, stream);
+                                           fused_extra_gradients.sh_rest_reg_weight, stream,
+                                           fused_extra_gradients.sh_rest_band_weighted);
             optimizer.geom_last_step_mutable() = {};
         }
         const auto optimizer_fused = deferred ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
         auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, fused_extra_gradients);
+        fused_adam.sky_mask_x_offset = ctx.tile_x_offset;
+        fused_adam.sky_mask_y_offset = ctx.tile_y_offset;
         if (deferred) {
             auto capture = [&](auto& param, const core::Tensor& value, int attributes, core::Tensor& grad) {
                 captured_gradients[captured_count++] = &grad;
@@ -982,13 +1005,38 @@ namespace lfs::training {
             fused_extra_gradients.depth_coherence_reg_weight < 0.0f) {
             throw std::runtime_error("Depth coherence weight must be finite and nonnegative");
         }
-        if (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) {
-            if (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W)) {
+        if (!std::isfinite(fused_extra_gradients.lidar_solid_weight) ||
+            fused_extra_gradients.lidar_solid_weight < 0.0f) {
+            throw std::runtime_error("LiDAR solid opacity weight must be finite and nonnegative");
+        }
+        const bool want_depth_coherence = fused_extra_gradients.depth_coherence_reg_weight > 0.0f;
+        const bool want_lidar_los =
+            fused_extra_gradients.lidar_los_weight > 0.0f && fused_extra_gradients.lidar_depth_map != nullptr;
+        const bool want_lidar_solid =
+            fused_extra_gradients.lidar_solid_weight > 0.0f && fused_extra_gradients.lidar_solid_depth_map != nullptr;
+        if (want_depth_coherence || want_lidar_los || want_lidar_solid) {
+            if (want_depth_coherence &&
+                (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W))) {
                 throw std::runtime_error("Depth coherence requires forward render_depth=true");
             }
-            core::pin_operands({&grad_image, &ctx.depth, &ctx.alpha});
-            depth_coherence.depth_map = ctx.depth.ptr<float>();
+            if (ctx.depth.is_valid()) {
+                core::pin_operands({&grad_image, &ctx.depth, &ctx.alpha});
+                depth_coherence.depth_map = ctx.depth.ptr<float>();
+            } else {
+                core::pin_operands({&grad_image, &ctx.alpha});
+            }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
+            depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
+            depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
+            depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
+            depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;
+            depth_coherence.lidar_solid_band_mask = fused_extra_gradients.lidar_solid_band_mask;
+            depth_coherence.lidar_solid_band_mask_n = fused_extra_gradients.lidar_solid_band_mask_n;
+            depth_coherence.lidar_depth_is_radial = fused_extra_gradients.lidar_depth_is_radial;
+            depth_coherence.lidar_ray_fx = fused_extra_gradients.lidar_ray_fx;
+            depth_coherence.lidar_ray_fy = fused_extra_gradients.lidar_ray_fy;
+            depth_coherence.lidar_ray_cx = fused_extra_gradients.lidar_ray_cx;
+            depth_coherence.lidar_ray_cy = fused_extra_gradients.lidar_ray_cy;
         }
 
         const auto shN = backward_shN_bind(gaussian_model, ctx);
@@ -1130,7 +1178,8 @@ namespace lfs::training {
         const int iteration,
         const float dc_reg_weight,
         const float sh_rest_reg_weight,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool sh_rest_band_weighted) {
         if (iteration <= 0 || gaussian_model.size() <= 0)
             return;
         auto& lazy_step = optimizer.lazy_last_step_mutable();
@@ -1148,6 +1197,7 @@ namespace lfs::training {
         FastGSFusedExtraGradients extra;
         extra.dc_reg_weight = dc_reg_weight;
         extra.sh_rest_reg_weight = sh_rest_reg_weight;
+        extra.sh_rest_band_weighted = sh_rest_band_weighted;
         const auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, extra);
 
         const int active_deg = gaussian_model.get_active_sh_degree();

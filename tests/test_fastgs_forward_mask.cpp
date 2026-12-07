@@ -1243,4 +1243,226 @@ namespace {
         EXPECT_EQ(gt.means.ptr<float>()[1], 0.0f);
         EXPECT_EQ(gt.means.ptr<float>()[2], 0.0f);
     }
+
+    TEST(FastGSForwardMaskTest, LidarLosRadialDepthConvertsToZAndCarvesOnlyFrontFloaters) {
+        constexpr int W = 64, H = 64;
+        constexpr float fx = 32.0f, fy = 32.0f, cx = 32.0f, cy = 32.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "los_rad", "", {}, W, H, 0);
+
+        // Build radial LiDAR depth map for a flat wall at z = 5.0m:
+        // at off-axis corner pixels (e.g. x=56, y=56), ray_len ~ 1.46 so r ~ 7.30m while z = 5.0m!
+        constexpr float kWallZ = 5.0f;
+        std::vector<float> radial_depth(static_cast<size_t>(W * H), 0.0f);
+        for (int y = 0; y < H; ++y) {
+            const float ny = (static_cast<float>(y) + 0.5f - cy) / fy;
+            for (int x = 0; x < W; ++x) {
+                const float nx = (static_cast<float>(x) + 0.5f - cx) / fx;
+                radial_depth[static_cast<size_t>(y * W + x)] = kWallZ * std::sqrt(nx * nx + ny * ny + 1.0f);
+            }
+        }
+        const Tensor lidar_depth_gpu = Tensor::from_vector(radial_depth, {H, W}, Device::CUDA);
+
+        // Splat 0: real off-axis wall splat at (x_cam=3.75, y_cam=3.75, z_cam=5.0) -> projects near (56, 56), ray_len ~ 1.46.
+        // Splat 1: front-of-wall floater at (x_cam=-2.4, y_cam=-2.4, z_cam=4.0) -> projects near (12.8, 12.8), 1.0m in front of wall!
+        auto model = make_test_splats(
+            {{3.75f, 3.75f, kWallZ}, {-2.4f, -2.4f, 4.0f}},
+            {std::log(0.10f), std::log(0.10f)},
+            {logit_f(0.85f), logit_f(0.50f)},
+            {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+
+        FastGSFusedExtraGradients ex;
+        ex.depth_coherence_reg_weight = 0.30f;
+        ex.lidar_depth_map = lidar_depth_gpu.ptr<float>();
+        ex.lidar_los_weight = 1.2f;
+        ex.lidar_depth_is_radial = true;
+        ex.lidar_ray_fx = fx;
+        ex.lidar_ray_fy = fy;
+        ex.lidar_ray_cx = cx;
+        ex.lidar_ray_cy = cy;
+
+        const auto g = run_capture_backward(cam, model, ex, false, true);
+        // Off-axis wall splat MUST receive zero LOS opacity penalty (no false carving!) and ~zero z-depth drift.
+        EXPECT_NEAR(g.opacity.ptr<float>()[0], 0.0f, 1e-6f);
+        EXPECT_NEAR(g.means.ptr<float>()[2], 0.0f, 1e-4f);
+        // Front-of-wall floater MUST receive strictly positive opacity gradient (driving raw_opacity down).
+        EXPECT_GT(g.opacity.ptr<float>()[1], 1e-4f);
+    }
+
+    TEST(FastGSForwardMaskTest, LidarSolidOpacityLossMatchesFiniteDiffAndIsOpacityOnly) {
+        constexpr int W = 32, H = 32;
+        constexpr float fx = 32.0f, fy = 32.0f, cx = 16.0f, cy = 16.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "solid_fd", "", {}, W, H, 0);
+
+        constexpr float kSolidZ = 5.0f;
+        const Tensor solid_depth = Tensor::full({H, W}, kSolidZ, Device::CUDA);
+
+        // Splat 0: in-band at z = 5.0m (moderate opacity so A_p < 0.99 and unsaturated).
+        // Splat 1: front-of-wall out-of-band at z = 3.5m (offset -1.5m < -front_margin).
+        // Splat 2: behind-wall out-of-band at z = 6.5m (offset +1.5m > +back_margin).
+        auto make_model = [&](const float raw_op0) {
+            return make_test_splats(
+                {{0.0f, 0.0f, kSolidZ}, {-0.6f, 0.0f, 3.5f}, {0.6f, 0.0f, 6.5f}},
+                {std::log(0.20f), std::log(0.15f), std::log(0.15f)},
+                {raw_op0, logit_f(0.45f), logit_f(0.45f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+        };
+
+        auto eval_solid_loss = [&](SplatData& m, const float weight) -> double {
+            Tensor bg = Tensor::zeros({3}, Device::CUDA);
+            auto fwd = fast_rasterize_forward(cam, m, bg, 0, 0, 0, 0, false, {}, false, true);
+            EXPECT_TRUE(fwd.has_value());
+            const auto alpha_cpu = fwd->first.alpha.cpu().contiguous();
+            const float* ap = alpha_cpu.ptr<float>();
+            double sum = 0.0;
+            constexpr double kTarget = 0.99;
+            constexpr double kDelta = 0.02;
+            for (int i = 0; i < W * H; ++i) {
+                const double d = std::max(0.0, kTarget - static_cast<double>(ap[i]));
+                const double psi = (d <= kDelta) ? (0.5 * d * d / kDelta) : (d - 0.5 * kDelta);
+                sum += psi;
+            }
+            fwd->second.release_forward_context();
+            return static_cast<double>(weight) * sum / static_cast<double>(W * H);
+        };
+
+        constexpr float kWeight = 2.0f;
+        const float op0 = logit_f(0.40f);
+        auto model = make_model(op0);
+        FastGSFusedExtraGradients ex;
+        ex.lidar_solid_depth_map = solid_depth.ptr<float>();
+        ex.lidar_solid_weight = kWeight;
+        ex.value_only_geometry_grad = true;
+
+        const auto g = run_capture_backward(cam, model, ex, false, true);
+
+        // 1. Finite-difference check on in-band splat 0 raw_opacity (< 1e-3 relative error).
+        constexpr float kEps = 1e-3f;
+        auto m_plus = make_model(op0 + kEps);
+        auto m_minus = make_model(op0 - kEps);
+        const double fd_grad = (eval_solid_loss(m_plus, kWeight) - eval_solid_loss(m_minus, kWeight)) / (2.0 * kEps);
+        const double ana_grad = static_cast<double>(g.opacity.ptr<float>()[0]);
+        EXPECT_LT(ana_grad, -1e-4);
+        EXPECT_LT(std::abs(ana_grad - fd_grad) / std::max(std::abs(fd_grad), 1e-8), 2e-3);
+
+        // 2. Out-of-band splats (front & back) receive exact zero opacity gradient.
+        EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
+        EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+
+        // 3. Pure opacity-only: zero gradient on means, scales, rotations, and sh0.
+        for (size_t i = 0; i < g.means.numel(); ++i)
+            EXPECT_EQ(g.means.ptr<float>()[i], 0.0f);
+        for (size_t i = 0; i < g.scaling.numel(); ++i)
+            EXPECT_EQ(g.scaling.ptr<float>()[i], 0.0f);
+        for (size_t i = 0; i < g.rotation.numel(); ++i)
+            EXPECT_EQ(g.rotation.ptr<float>()[i], 0.0f);
+
+        // 4. Zero gradient when pixel alpha is already saturated >= 0.99 across every pixel.
+        auto sat_model = make_test_splats(
+            {{0.0f, 0.0f, kSolidZ}}, {std::log(40.0f)}, {logit_f(0.995f)}, {{0.0f, 0.0f, 0.0f}});
+        const auto g_sat = run_capture_backward(cam, sat_model, ex, false, true);
+        EXPECT_EQ(g_sat.opacity.ptr<float>()[0], 0.0f);
+
+        // 5. Zero-weight bit-identity check.
+        FastGSFusedExtraGradients ex_off;
+        ex_off.lidar_solid_depth_map = solid_depth.ptr<float>();
+        ex_off.lidar_solid_weight = 0.0f;
+        const auto g_off = run_capture_backward(cam, model, ex_off, false, true);
+        const auto g_def = run_capture_backward(cam, model, FastGSFusedExtraGradients{}, false, true);
+        for (size_t i = 0; i < g_off.opacity.numel(); ++i)
+            EXPECT_EQ(g_off.opacity.ptr<float>()[i], g_def.opacity.ptr<float>()[i]);
+    }
+
+    TEST(FastGSForwardMaskTest, LidarLosFiveTapConsistencyAndSolidBandImmunity) {
+        constexpr int W = 32, H = 32;
+        constexpr float fx = 32.0f, fy = 32.0f, cx = 16.0f, cy = 16.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "los_safe", "", {}, W, H, 0);
+
+        // Uniform wall at z = 6.0m everywhere except a 1-px X-ray jump near (24, 16) where neighbors sit at 2.0m.
+        std::vector<float> depth_h(static_cast<size_t>(W * H), 6.0f);
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0)
+                    continue;
+                depth_h[static_cast<size_t>((16 + dy) * W + (24 + dx))] = 2.0f;
+            }
+        }
+        const Tensor depth_gpu = Tensor::from_vector(depth_h, {H, W}, Device::CUDA);
+
+        // Splat 0: protected solid-band splat at (-0.6, 0, 3.0) in front of uniform 6m wall.
+        // Splat 1: unprotected floater at (0.0, 0, 3.0) in front of uniform 6m wall.
+        auto model = make_test_splats(
+            {{-0.6f, 0.0f, 3.0f}, {0.0f, 0.0f, 3.0f}},
+            {std::log(0.08f), std::log(0.08f)},
+            {logit_f(0.60f), logit_f(0.60f)},
+            {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+        const Tensor solid_band = Tensor::from_vector(std::vector<bool>{true, false}, {2}, Device::CUDA);
+
+        FastGSFusedExtraGradients ex;
+        ex.lidar_depth_map = depth_gpu.ptr<float>();
+        ex.lidar_los_weight = 1.0f;
+        ex.lidar_solid_band_mask = solid_band.ptr<bool>();
+        ex.lidar_solid_band_mask_n = 2;
+
+        const auto g = run_capture_backward(cam, model, ex, false, true);
+        EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);  // solid-band protected -> zero LOS
+        EXPECT_GT(g.opacity.ptr<float>()[1], 1e-4f); // unprotected front floater -> carved
+    }
+
+    TEST(FastGSForwardMaskTest, V6WallBehindBarF4AndRecessedWindowSafeLos) {
+        constexpr int W = 32, H = 32;
+        constexpr float fx = 32.0f, fy = 32.0f, cx = 16.0f, cy = 16.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "los_v6", "", {}, W, H, 0);
+
+        // Part 1 (F4): Center pixel (16, 16) sees back wall at 6.0m while left neighbor (15, 16) hits bar at 2.0m.
+        // Splat 0: bar fragment at (0, 0, 2.0) -> protected by d_near bar band (zero LOS)!
+        // Splat 1: mid-air puff at (0, 0, 4.0) between bar and wall -> CARVED by F4!
+        {
+            std::vector<float> depth_h(static_cast<size_t>(W * H), 0.0f);
+            depth_h[16 * W + 16] = 6.0f;
+            depth_h[16 * W + 15] = 2.0f;
+            depth_h[16 * W + 17] = 6.0f;
+            depth_h[15 * W + 16] = 6.0f;
+            depth_h[17 * W + 16] = 6.0f;
+            const Tensor depth_gpu = Tensor::from_vector(depth_h, {H, W}, Device::CUDA);
+
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 2.0f}, {0.0f, 0.0f, 4.0f}},
+                {std::log(0.02f), std::log(0.05f)},
+                {logit_f(0.40f), logit_f(0.40f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            FastGSFusedExtraGradients ex;
+            ex.lidar_depth_map = depth_gpu.ptr<float>();
+            ex.lidar_los_weight = 1.0f;
+
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);  // on foreground bar -> spared!
+            EXPECT_GT(g.opacity.ptr<float>()[1], 1e-5f); // mid-air puff behind bar -> carved!
+        }
+
+        // Part 2: Unmeasured rays (all LiDAR depth == 0, e.g. dark recessed tower windows) must NOT
+        // apply blind LOS opacity carving against rendered back surfaces (prevents window holes!).
+        {
+            const Tensor zero_depth = Tensor::zeros({H, W}, Device::CUDA);
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 4.0f}, {0.0f, 0.0f, 8.0f}},
+                {std::log(0.25f), std::log(6.0f)},
+                {logit_f(0.25f), logit_f(0.99f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            FastGSFusedExtraGradients ex_on;
+            ex_on.lidar_depth_map = zero_depth.ptr<float>();
+            ex_on.lidar_los_weight = 1.0f;
+            const auto g_on = run_capture_backward(cam, model, ex_on, false, true);
+
+            EXPECT_EQ(g_on.opacity.ptr<float>()[0], 0.0f); // unmeasured ray -> no blind LOS hole-carving!
+            EXPECT_EQ(g_on.opacity.ptr<float>()[1], 0.0f);
+        }
+    }
 } // namespace

@@ -52,6 +52,10 @@ namespace lfs::training::kernels {
      */
     inline constexpr float LONG_AXIS_SPLIT_CROSS_AXIS_SCALE = 0.85f;
     inline constexpr float LONG_AXIS_SPLIT_OPACITY_SCALE = 0.6f;
+    inline constexpr float SURFEL_SPLIT_LONG_SCALE = 0.60f;
+    inline constexpr float SURFEL_SPLIT_MID_SCALE = 0.85f;
+    inline constexpr float SURFEL_SPLIT_OFFSET_SCALE = 0.45f;
+    inline constexpr float SURFEL_SPLIT_MAX_OPACITY = 0.85f;
     void launch_long_axis_split_gaussians_inplace(
         float* positions,
         float* rotations,
@@ -69,7 +73,10 @@ namespace lfs::training::kernels {
         int num_split,
         int shN_dim,
         cudaStream_t stream = nullptr,
-        float conserve_axis_scale = 0.0f);
+        float conserve_axis_scale = 0.0f,
+        bool preserve_opacity = false,
+        const bool* surfel_split_mask = nullptr,
+        size_t surfel_split_mask_size = 0);
 
     /**
      * fused free-slot write.
