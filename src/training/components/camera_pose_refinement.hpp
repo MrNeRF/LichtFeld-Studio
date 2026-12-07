@@ -7,6 +7,8 @@
 #include "core/error.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
+#include <array>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <memory>
@@ -23,30 +25,54 @@ namespace lfs::training {
 
     struct FastGSFusedExtraGradients;
 
-    // A pose offset per photograph from its pose at construction, refined by Adam from the rasterizer's camera gradient
-    // (kernels/camera_pose_math.hpp). After each step the camera draws its refined pose; commit() also writes it into
-    // the cameras' R and T, which saves, exports and the viewer read.
+    // A pose offset per photograph (or coupled rigid multi-lens rig) from its pose at construction, refined by Adam from
+    // the rasterizer's camera gradient (kernels/camera_pose_math.hpp). After each step the camera draws its refined pose;
+    // commit() also writes it into the cameras' R and T, which saves, exports and the viewer read.
     class CameraPoseOffsets {
     public:
-        explicit CameraPoseOffsets(std::vector<core::CameraViewGroup> groups);
+        struct MemberPhoto {
+            std::shared_ptr<core::Camera> photograph;
+            std::vector<std::shared_ptr<core::Camera>> drawn;
+            std::array<float, 16> start_pose{};
+            std::array<float, 3> start_center{};
+            std::array<float, 9> lens_to_owner{1, 0, 0, 0, 1, 0, 0, 0, 1};
+            std::array<float, 3> offset_in_owner{0, 0, 0};
+            uint8_t lens_slot = 0; // 0 = anchor/lens1 or singleton, 1 = coupled secondary lens (lens2)
+        };
+
+        explicit CameraPoseOffsets(std::vector<core::CameraViewGroup> groups,
+                                   bool couple_rigs = false,
+                                   std::array<float, 3> initial_shared_rho = {0.0f, 0.0f, 0.0f},
+                                   std::array<float, 3> initial_shared_trans = {0.0f, 0.0f, 0.0f});
 
         [[nodiscard]] const std::vector<core::CameraViewGroup>& groups() const { return groups_; }
+        [[nodiscard]] const std::vector<std::vector<MemberPhoto>>& row_members() const { return members_; }
+        [[nodiscard]] bool is_rig_coupled() const { return rigid_coupled_; }
+        [[nodiscard]] size_t coupled_rig_count() const { return coupled_rig_count_; }
+        [[nodiscard]] size_t photograph_count() const { return photograph_count_; }
         // Where the next backward writes the camera gradient.
         [[nodiscard]] float* grad_w2c() { return grad_w2c_.ptr<float>(); }
         [[nodiscard]] float* grad_cam_position() { return grad_cam_position_.ptr<float>(); }
 
-        // One Adam step of the drawn camera's photograph, on the backward's stream.
-        void step(const core::Camera& camera, float lr_rotation, float lr_translation, cudaStream_t stream);
+        // One Adam step of the drawn camera's photograph (or coupled rig), on the backward's stream.
+        void step(const core::Camera& camera, float lr_rotation, float lr_translation, cudaStream_t stream,
+                  float lr_shared_rot = 0.0f, float lr_shared_trans = 0.0f, float lr_sec_trans = 0.0f);
         // R and T (and the device pose) to the refined poses, or back to the start poses. The caller keeps other
         // readers of the cameras' R and T out.
         void commit();
         void restore_start_poses();
 
         struct HostState {
-            std::vector<float> offsets; // [N, 6]: r (radians), d (scene units), in the start camera's axes
-            std::vector<float> steps;   // [N]
+            std::vector<float> offsets;   // [N, 6]: r (radians), d (scene units), in the start camera's axes
+            std::vector<float> steps;     // [N]
+            std::vector<float> sec_trans; // [N, 3]: bounded per-rig secondary-lens translation slack in owner frame
+            std::array<float, 3> shared_rho{0.0f, 0.0f, 0.0f};
+            std::array<float, 3> shared_trans{0.0f, 0.0f, 0.0f};
+            float shared_step = 0.0f;
         };
         [[nodiscard]] HostState download() const;
+        [[nodiscard]] std::array<float, 3> shared_rho() const;
+        [[nodiscard]] std::array<float, 3> shared_trans() const;
         // R and T to the poses `state` (a download() of offsets on the same groups) holds, as commit() does.
         void commit(const HostState& state);
         // Start pose of `row`, row-major 4x4 world-to-camera.
@@ -58,17 +84,42 @@ namespace lfs::training {
             int draw;
         };
         std::vector<core::CameraViewGroup> groups_;
+        std::vector<std::vector<MemberPhoto>> members_;
+        bool rigid_coupled_ = false;
+        size_t coupled_rig_count_ = 0;
+        size_t photograph_count_ = 0;
         std::unordered_map<int, DrawIndex> draw_of_uid_;
         std::vector<int> first_draw_;
         std::vector<float> rotations_host_;
         core::Tensor rotations_;
-        void set_row_pose(size_t row, const float* pose);
+        std::vector<float> lens_to_owner_host_;
+        core::Tensor lens_to_owner_;
+        std::vector<float> draw_offset_host_;
+        core::Tensor draw_offset_;
+        std::vector<uint8_t> draw_lens_slot_host_;
+        core::Tensor draw_lens_slot_;
+        std::vector<int> draw_member_idx_;
+        void set_row_pose(size_t row, const float* owner_pose, const float* owner_center,
+                          const float* shared_rho, const float* sec_delta);
+        void restore_row_pose(size_t row);
         std::vector<float> start_host_;
-        lfs::core::Tensor start_;   // [N, 16]
-        lfs::core::Tensor offsets_; // [N, 6]
-        lfs::core::Tensor adam_m_;  // [N, 6]
-        lfs::core::Tensor adam_v_;  // [N, 6]
-        lfs::core::Tensor steps_;   // [N]
+        lfs::core::Tensor start_;             // [N, 16]
+        lfs::core::Tensor offsets_;           // [N, 6]
+        lfs::core::Tensor adam_m_;            // [N, 6]
+        lfs::core::Tensor adam_v_;            // [N, 6]
+        lfs::core::Tensor steps_;             // [N]
+        lfs::core::Tensor shared_rho_;        // [3]
+        lfs::core::Tensor shared_m_;          // [3]
+        lfs::core::Tensor shared_v_;          // [3]
+        lfs::core::Tensor shared_step_;       // [1]
+        lfs::core::Tensor shared_trans_;      // [3]
+        lfs::core::Tensor shared_trans_m_;    // [3]
+        lfs::core::Tensor shared_trans_v_;    // [3]
+        lfs::core::Tensor shared_trans_step_; // [1]
+        lfs::core::Tensor sec_trans_;         // [N, 3]
+        lfs::core::Tensor sec_trans_m_;       // [N, 3]
+        lfs::core::Tensor sec_trans_v_;       // [N, 3]
+        lfs::core::Tensor sec_trans_step_;    // [N]
         lfs::core::Tensor grad_w2c_;
         lfs::core::Tensor grad_cam_position_;
         lfs::core::Tensor refined_w2c_;
@@ -76,14 +127,14 @@ namespace lfs::training {
         cudaStream_t stream_ = nullptr; // where the steps run
     };
 
-    // --pose-opt: refines every training camera's pose during the run. No offset moves for the first 10% of the run;
-    // the rate is full until half way, then halves smoothly down to 1/128 at the last iteration.
+    // --pose-opt: refines every training camera's pose during the run. No offset moves for the first 10% of the run
+    // (or 1/15 when coupled under --profile lidar); the rate is full until hold, then halves smoothly to the end.
     class CameraPoseRefinement {
     public:
         // Fails unless every camera is drawn with the pinhole projection (pinhole, or undistorted).
         static lfs::Result<std::unique_ptr<CameraPoseRefinement>> create(
-            std::vector<core::CameraViewGroup> groups, int iterations);
-        CameraPoseRefinement(std::vector<core::CameraViewGroup> groups, int iterations);
+            std::vector<core::CameraViewGroup> groups, int iterations, bool couple_rigs = false);
+        CameraPoseRefinement(std::vector<core::CameraViewGroup> groups, int iterations, bool couple_rigs = false);
 
         // Asks the coming backward for the camera gradient while the rate is above zero.
         void bind_gradients(FastGSFusedExtraGradients& extra, int iteration);
@@ -91,6 +142,9 @@ namespace lfs::training {
         void step(const lfs::core::Camera& camera, int iteration, cudaStream_t stream);
         void commit() { offsets_.commit(); }
 
+        [[nodiscard]] bool is_rig_coupled() const { return offsets_.is_rig_coupled(); }
+        [[nodiscard]] std::array<float, 3> shared_rho() const { return offsets_.shared_rho(); }
+        [[nodiscard]] std::array<float, 3> shared_trans() const { return offsets_.shared_trans(); }
         [[nodiscard]] bool reports_at(int iteration) const;
         [[nodiscard]] std::string summary(int iteration) const;
         // One row per photograph: updates, move and turn, with their world-axis components.
@@ -103,6 +157,8 @@ namespace lfs::training {
         int iterations_;
         int start_;
         int hold_;
+        float halvings_;
+        bool couple_rigs_ = false;
     };
 
     class BackgroundSH;
@@ -124,6 +180,9 @@ namespace lfs::training {
             float mask_threshold = 0.5f;
             bool use_alpha_as_mask = false;
             const BackgroundSH* skybox = nullptr;
+            bool couple_rigs = false;
+            std::array<float, 3> shared_rho{0.0f, 0.0f, 0.0f};
+            std::array<float, 3> shared_trans{0.0f, 0.0f, 0.0f};
         };
 
         RefittedCameraPoses(std::vector<core::CameraViewGroup> groups,
@@ -134,11 +193,12 @@ namespace lfs::training {
         void restore() { offsets_.restore_start_poses(); }
 
     private:
-        // The fitted offset of one photograph.
-        [[nodiscard]] static CameraPoseOffsets::HostState refit(const core::CameraViewGroup& group,
-                                                                lfs::core::SplatData& model,
-                                                                lfs::core::Tensor& background,
-                                                                const Settings& settings);
+        // The fitted offset of one row (one photograph, or one coupled dual-lens rig).
+        [[nodiscard]] static CameraPoseOffsets::HostState refit(
+            const std::vector<CameraPoseOffsets::MemberPhoto>& members,
+            lfs::core::SplatData& model,
+            lfs::core::Tensor& background,
+            const Settings& settings);
 
         CameraPoseOffsets offsets_;
         CameraPoseOffsets::HostState fitted_;

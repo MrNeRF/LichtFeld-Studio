@@ -192,6 +192,9 @@ namespace lfs::training {
         constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
         // Strategy state newer than its section follows in the same framing (IStrategy::has_trailing_state).
         constexpr uint32_t STRATEGY_STATE_TAG = 0x4C465347; // "LFSG"
+        // Sparse per-frame PPISP Adam step counts follow in the same length-prefixed framing so
+        // older builds (PPISP checkpoint version 2..4) skip them cleanly.
+        constexpr uint32_t PPISP_SPARSE_STEPS_TAG = 0x4C465053; // "LFPS"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -273,6 +276,18 @@ namespace lfs::training {
             lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "strategy state");
             std::istringstream block(std::move(payload), std::ios::binary);
             strategy.deserialize_trailing_state(block);
+        }
+
+        void read_ppisp_sparse_steps_block(std::istream& file, const uint64_t file_size, PPISP& ppisp) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "PPISP sparse steps length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP sparse steps");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            ppisp.deserialize_sparse_steps(block);
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
@@ -738,6 +753,10 @@ namespace lfs::training {
             if (strategy.has_trailing_state()) {
                 write_trailing_block(destination, STRATEGY_STATE_TAG,
                                      [&](std::ostream& os) { strategy.serialize_trailing_state(os); });
+            }
+            if (ppisp && ppisp->has_sparse_step_state()) {
+                write_trailing_block(destination, PPISP_SPARSE_STEPS_TAG,
+                                     [&](std::ostream& os) { ppisp->serialize_sparse_steps(os); });
             }
             const auto end_pos = destination.tellp();
             if (!destination ||
@@ -1218,6 +1237,16 @@ namespace lfs::training {
                     read_strategy_state_block(file, file_size, *loaded_strategy);
                 } catch (const std::exception& error) {
                     LOG_WARN("Strategy checkpoint block is damaged ({}); that state starts over", error.what());
+                }
+            }
+
+            // Optional sparse per-frame PPISP Adam step counts (stored out-of-band so older builds read PPISP v4).
+            if (loaded_ppisp && seek_trailing_block(file, header, file_size, PPISP_SPARSE_STEPS_TAG)) {
+                try {
+                    read_ppisp_sparse_steps_block(file, file_size, *loaded_ppisp);
+                } catch (const std::exception& error) {
+                    LOG_WARN("PPISP sparse steps checkpoint block is damaged ({}); using fallback step counts",
+                             error.what());
                 }
             }
 
