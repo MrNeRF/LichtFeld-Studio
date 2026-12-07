@@ -945,3 +945,31 @@ TEST(SpzMembufTest, TinyWindowByteAndBulkReads) {
         EXPECT_EQ(static_cast<unsigned char>(tail[i]), pattern[n - 5 + i]) << i;
     }
 }
+
+TEST_F(SpzFormatTest, LargeExtentPositionsAvoid2048ClampInV4) {
+    auto original = create_test_splat(4, 0);
+    auto means_cpu = original.means().contiguous().to(Device::CPU);
+    auto* ptr = static_cast<float*>(means_cpu.data_ptr());
+    ptr[0] = 0.25f;
+    ptr[1] = -1.5f;
+    ptr[2] = 3.0f;
+    ptr[3] = 3500.0f;
+    ptr[4] = -4200.0f;
+    ptr[5] = 2800.0f;
+    original.means().copy_from(means_cpu);
+
+    const fs::path path = temp_dir / "large_extent_v4.spz";
+    ASSERT_TRUE(save_spz(original, {.output_path = path, .version = 4}).has_value());
+
+    const auto loaded = load_spz(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    ASSERT_EQ(loaded->size(), 4u);
+    const auto loaded_means = loaded->means().contiguous().to(Device::CPU);
+    const auto* out = static_cast<const float*>(loaded_means.data_ptr());
+    EXPECT_NEAR(out[0], 0.25f, 0.01f);
+    EXPECT_NEAR(out[1], -1.5f, 0.01f);
+    EXPECT_NEAR(out[2], 3.0f, 0.01f);
+    EXPECT_NEAR(out[3], 3500.0f, 0.05f);
+    EXPECT_NEAR(out[4], -4200.0f, 0.05f);
+    EXPECT_NEAR(out[5], 2800.0f, 0.05f);
+}

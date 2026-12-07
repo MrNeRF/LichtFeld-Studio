@@ -34,7 +34,8 @@ namespace lfs::training {
     };
 
     struct BackgroundSHMask {
-        lfs::core::Tensor mask; // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
+        lfs::core::Tensor mask;            // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
+        lfs::core::Tensor sky_fg_bwd_mask; // optional [H, W] UInt8: 0 = verified open sky, != 0 = FG/HOLD (backward only)
         bool segment_and_ignore = false;
     };
 

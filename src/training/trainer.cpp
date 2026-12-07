@@ -2659,6 +2659,60 @@ namespace lfs::training {
         return {};
     }
 
+    lfs::Status Trainer::prune_outside_skybox(const int terminal_iteration) {
+        if (!strategy_ || !skybox_ || skybox_->is_closed_black() ||
+            params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
+            return {};
+        }
+        publish_skybox_snapshot();
+        const auto snap = skybox_snapshot();
+        if (!snap || !lfs::core::skybox_snapshot_is_non_black(*snap)) {
+            return {};
+        }
+
+        resize_rasterizer_arena_at_boundary("skybox prune", true);
+        lfs::core::Tensor::trim_memory_pool();
+        std::unique_lock render_lock(render_mutex_);
+        std::unique_lock model_lock(model_access_mutex_);
+        waitForModelReaders();
+
+        auto& model = strategy_->get_model();
+        if (model.size() == 0) {
+            return {};
+        }
+        if (terminal_iteration > 0) {
+            fast_rasterize_flush_lazy_adam(
+                model, strategy_->get_optimizer(), terminal_iteration,
+                params_.optimization.dc_reg, params_.optimization.sh_rest_reg, nullptr);
+        }
+
+        const lfs::core::SkyboxShellOptions shell_opts{};
+        const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, shell_opts);
+        const auto outside = lfs::core::skybox_outside_mask(model, bounds);
+        const size_t before = model.visible_count();
+        const size_t outside_count = outside.is_valid() ? outside.count_nonzero() : 0;
+        if (outside_count > 0 && outside_count < before) {
+            strategy_->remove_gaussians(outside);
+            if (auto storage = lfs::from_legacy_expected(
+                    ensureModelTensorAllocatorStorage(model, "skybox prune at training completion"),
+                    lfs::LegacyErrorContext{
+                        .code = lfs::ErrorCode::Internal,
+                        .domain = lfs::ErrorDomain::Training,
+                        .operation = "restore model storage after skybox pruning",
+                        .source = LFS_SOURCE_SITE_CURRENT(),
+                    });
+                !storage) {
+                return lfs::Status::failure(std::move(storage).error());
+            }
+            strategy_->get_model().refresh_deleted_count();
+            syncTrainingSceneTopology(scene_, strategy_->get_model());
+            LOG_INFO("Pruned {} splats outside skybox sphere (radius={:.1f}): {} of {} splats kept",
+                     outside_count, bounds.radius, strategy_->get_model().visible_count(), before);
+        }
+        publish_skybox_snapshot(bounds);
+        return {};
+    }
+
     bool Trainer::cropbox_contains_camera(const lfs::core::Camera& camera) const {
         if (!cropbox_)
             return false;
@@ -7495,7 +7549,8 @@ namespace lfs::training {
         return skybox_snapshot_;
     }
 
-    void Trainer::publish_skybox_snapshot() {
+    void Trainer::publish_skybox_snapshot(
+        const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds) {
         if (!skybox_ || !skybox_->values().is_valid()) {
             clear_skybox_snapshot();
             return;
@@ -7508,7 +7563,16 @@ namespace lfs::training {
         snapshot->degree = degree;
         std::copy_n(src, std::min(count, snapshot->coeffs.size()), snapshot->coeffs.begin());
         snapshot->up_axis = skybox_->up_axis();
+        if (shell_bounds && shell_bounds->valid()) {
+            snapshot->shell_center = shell_bounds->center;
+            snapshot->shell_radius = shell_bounds->radius;
+        }
         std::lock_guard lock(skybox_snapshot_mutex_);
+        if (!(shell_bounds && shell_bounds->valid()) &&
+            skybox_snapshot_ && skybox_snapshot_->shell_radius > 0.0f) {
+            snapshot->shell_center = skybox_snapshot_->shell_center;
+            snapshot->shell_radius = skybox_snapshot_->shell_radius;
+        }
         snapshot->revision = ++skybox_snapshot_revision_;
         skybox_snapshot_ = std::move(snapshot);
     }
@@ -11734,6 +11798,11 @@ namespace lfs::training {
             if (auto cropped = crop_to_training_cropbox(); !cropped)
                 append_terminal_error(std::move(cropped).error());
         }
+        if (!terminal_error && !user_stopped &&
+            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (auto pruned = prune_outside_skybox(terminal_iteration); !pruned)
+                append_terminal_error(std::move(pruned).error());
+        }
         const bool training_failed = terminal_error.has_value();
         if (training_failed)
             pending_snapshot_finish_reason_ = lfs::io::project::TrainingFinishReason::Error;
@@ -11961,7 +12030,14 @@ namespace lfs::training {
         }
         if (skybox_ && skybox_->step_count() > 0 &&
             params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-            publish_skybox_snapshot();
+            std::optional<lfs::core::SkyboxShellBounds> preserved_bounds;
+            if (const auto existing_snap = skybox_snapshot(); existing_snap && existing_snap->shell_radius > 0.0f) {
+                preserved_bounds = lfs::core::SkyboxShellBounds{
+                    .center = existing_snap->shell_center,
+                    .radius = existing_snap->shell_radius,
+                };
+            }
+            publish_skybox_snapshot(preserved_bounds);
             if (const auto snap = skybox_snapshot()) {
                 const auto zenith = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, -1.0f, 0.0f);
                 const auto nadir = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, 1.0f, 0.0f);
