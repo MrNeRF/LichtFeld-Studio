@@ -472,7 +472,7 @@ namespace lfs::slam {
                 throw std::invalid_argument("Unsupported video file in multi-video capture: " + core::path_to_utf8(file));
             }
             std::error_code can_ec;
-            const auto canon = std::filesystem::weakly_canonical(file, can_ec);
+            const auto canon = lfs::core::native_fs::weakly_canonical(file, can_ec);
             const std::string key = core::path_to_utf8(can_ec ? file : canon);
             if (seen_canonical.insert(key).second)
                 expanded.push_back(file);
