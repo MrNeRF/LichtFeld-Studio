@@ -480,7 +480,7 @@ namespace lfs::io {
 
         void pauseAndRestorePreview() {
             pause();
-            if (display_width_ * display_height_ < width_ * height_)
+            if (current_raw_timestamp_ != AV_NOPTS_VALUE && display_width_ * display_height_ < width_ * height_)
                 seekTimestamp(current_raw_timestamp_, true);
         }
 
@@ -617,6 +617,7 @@ namespace lfs::io {
             {
                 std::lock_guard lock(queue_mutex_);
                 if (preview_seek_pending_) {
+                    seek_approximate_ = false;
                     pending_step_ = PreviewStep::Backward;
                     return;
                 }

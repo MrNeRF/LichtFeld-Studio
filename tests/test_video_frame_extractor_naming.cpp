@@ -487,7 +487,7 @@ namespace lfs::gui {
         static bool playing(const VideoExtractorDialog& dialog) { return dialog.player_->isPlaying(); }
         static double now(const VideoExtractorDialog& dialog) { return dialog.player_->currentTime(); }
         static double playhead(const VideoExtractorDialog& dialog) { return dialog.playheadTime(); }
-        static void skipCut(VideoExtractorDialog& dialog) { dialog.skipCutWhilePlaying(); }
+        static void updatePreview(VideoExtractorDialog& dialog) { dialog.syncVideoPreview(); }
         static bool waitForPreview(VideoExtractorDialog& dialog) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             while (dialog.player_->hasPendingPreviewUpdate() && std::chrono::steady_clock::now() < deadline) {
@@ -982,9 +982,13 @@ namespace {
         pressTimeline(3.5);
         ASSERT_TRUE(Access::waitForPreview(*dialog));
         Access::play(*dialog);
-        Access::skipCut(*dialog);
+        moveOverTimeline(3.75);
+        context->ProcessMouseButtonDown(0, 0);
+        ASSERT_TRUE(Access::dragging(*dialog));
+        Access::updatePreview(*dialog);
         EXPECT_TRUE(Access::playing(*dialog));
         EXPECT_NEAR(Access::now(*dialog), Access::segments(*dialog)[1].start, 1.0 / 30.0);
+        context->ProcessMouseButtonCancel(0, 0);
 
         dragTimeline(Access::end(*dialog) - 2 * timelinePixel(), 5.25);
         pressTimeline(5.8);
@@ -1010,6 +1014,30 @@ namespace {
         EXPECT_FALSE(Access::dragging(*dialog));
         ASSERT_TRUE(Access::waitForPreview(*dialog));
         EXPECT_NEAR(Access::now(*dialog), 3.0, 1.0 / 15.0);
+
+        const double settled = Access::now(*dialog);
+        moveOverTimeline(2.0);
+        context->ProcessMouseButtonDown(0, 0);
+        context->ProcessMouseButtonCancel(0, 0);
+        EXPECT_FALSE(Access::dragging(*dialog));
+        EXPECT_FALSE(Access::previewPending(*dialog));
+        EXPECT_DOUBLE_EQ(Access::now(*dialog), settled);
+
+        auto* const body = document->GetElementById("body");
+        Rml::Dictionary cancellation;
+        cancellation["cancelled"] = true;
+        for (const bool outside : {false, true}) {
+            if (outside)
+                cancellation["mouse_x"] = 10000.0f;
+            moveOverTimeline(1.0);
+            context->ProcessMouseButtonDown(0, 0);
+            moveOverTimeline(2.0);
+            body->DispatchEvent(Rml::EventId::Mouseout, cancellation);
+            context->ProcessMouseButtonCancel(0, 0);
+            EXPECT_FALSE(Access::dragging(*dialog));
+            ASSERT_TRUE(Access::waitForPreview(*dialog));
+            EXPECT_NEAR(Access::now(*dialog), 2.0, 1.0 / 15.0);
+        }
 
         pressTimeline(4.0);
         ASSERT_TRUE(Access::previewPending(*dialog));

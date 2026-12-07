@@ -1801,7 +1801,7 @@ namespace lfs::gui {
         if (player_->isOpen()) {
             if (player_->update(0.0))
                 texture_needs_update_ = true;
-            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::Playhead &&
+            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::PlayheadScrub &&
                 !player_->hasPendingPreviewUpdate()) {
                 timeline_seek_time_.reset();
                 skipCutWhilePlaying();
@@ -2599,7 +2599,7 @@ namespace lfs::gui {
             const double handle_threshold = 4.0f * dp / width * duration;
 
             // The nearest edge in reach; where two segments touch, the side of the seam the press is on.
-            timeline_drag_target_ = TimelineDragTarget::Playhead;
+            timeline_drag_target_ = TimelineDragTarget::PlayheadPress;
             double nearest = handle_threshold;
             for (std::size_t i = 0; i < segments_.size(); ++i)
                 for (const auto edge : {TimelineDragTarget::TrimStart, TimelineDragTarget::TrimEnd}) {
@@ -2619,22 +2619,30 @@ namespace lfs::gui {
             const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
             const double time = timelineTime(mouse_x);
             if (timeline_seek_time_ != time)
-                seekFromTimeline(mouse_x, false);
+                seekFromTimeline(time, false);
             splitOrJoinSegments(time);
             event.StopPropagation();
         } else if (type == Rml::EventId::Mousemove &&
                    timeline_drag_target_ != TimelineDragTarget::None) {
             const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(mouse_x, true);
-            else
+            if (timeline_drag_target_ == TimelineDragTarget::PlayheadPress ||
+                timeline_drag_target_ == TimelineDragTarget::PlayheadScrub) {
+                seekFromTimeline(timelineTime(mouse_x), true);
+                timeline_drag_target_ = TimelineDragTarget::PlayheadScrub;
+            } else {
                 setTrimFromTimeline(timeline_drag_target_, mouse_x);
+            }
             event.StopPropagation();
         } else if (timeline_drag_target_ != TimelineDragTarget::None &&
                    ((type == Rml::EventId::Mouseup && event.GetParameter<int>("button", 0) == 0) ||
                     (type == Rml::EventId::Mouseout && event.GetParameter<bool>("cancelled", false)))) {
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(event.GetParameter<float>("mouse_x", 0.0f), false);
+            if (type == Rml::EventId::Mouseout) {
+                if (timeline_drag_target_ == TimelineDragTarget::PlayheadScrub && timeline_seek_time_)
+                    seekFromTimeline(*timeline_seek_time_, false);
+            } else if (timeline_drag_target_ == TimelineDragTarget::PlayheadPress ||
+                       timeline_drag_target_ == TimelineDragTarget::PlayheadScrub) {
+                seekFromTimeline(timelineTime(event.GetParameter<float>("mouse_x", 0.0f)), false);
+            }
             timeline_drag_target_ = TimelineDragTarget::None;
             event.StopPropagation();
         }
@@ -2652,12 +2660,11 @@ namespace lfs::gui {
         return t * std::max(player_->duration(), 0.001);
     }
 
-    void VideoExtractorDialog::seekFromTimeline(const float mouse_x, const bool scrubbing) {
+    void VideoExtractorDialog::seekFromTimeline(const double time, const bool scrubbing) {
         if (!player_->isOpen() || !timeline_el_)
             return;
-        const double time = timelineTime(mouse_x);
         player_->seekPreview(time, scrubbing);
-        // Keep the requested position visible until the next transport action.
+        // Used while the seek resolves and to recognize a repeated click.
         timeline_seek_time_ = time;
         markContentDirty();
     }

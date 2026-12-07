@@ -119,7 +119,8 @@ namespace lfs::gui {
 
         enum class TimelineDragTarget {
             None,
-            Playhead,
+            PlayheadPress,
+            PlayheadScrub,
             TrimStart,
             TrimEnd,
         };
@@ -213,7 +214,7 @@ namespace lfs::gui {
         void handleClick(const std::string& id);
         void handleChange(const std::string& id, bool explicit_edit = true);
         void handleTimelineEvent(Rml::Event& event);
-        void seekFromTimeline(float mouse_x, bool scrubbing);
+        void seekFromTimeline(double time, bool scrubbing);
         [[nodiscard]] double playheadTime() const;
         [[nodiscard]] double timelineTime(float mouse_x) const;
         void setTrimFromTimeline(TimelineDragTarget target, float mouse_x);
