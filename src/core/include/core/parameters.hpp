@@ -366,11 +366,11 @@ namespace lfs::core {
 
             // Training profile & LiDAR flat-Gaussian geometry guidance
             std::string training_profile = std::string(kTrainingProfileSfm); // sfm or lidar
-            bool flat_init = false;                                              // Initialize Gaussians flat & aligned to point-cloud normals
-            float flat_init_ratio = 0.05f;                                       // Initial normal-to-tangent scale ratio (s_min / s_tan)
-            float flat_init_tangent_scale = 1.0f;                                // Multiplier on kNN tangent scale during flat init
-            float max_flatness_ratio = 0.0f;                                     // Upper cap on s_min / s_mid enforced during training (0 disables)
-            bool use_lidar_priors = false;                                       // Project seed LiDAR surfel cloud on GPU for metric depth & normal supervision
+            bool flat_init = false;                                          // Initialize Gaussians flat & aligned to point-cloud normals
+            float flat_init_ratio = 0.05f;                                   // Initial normal-to-tangent scale ratio (s_min / s_tan)
+            float flat_init_tangent_scale = 1.0f;                            // Multiplier on kNN tangent scale during flat init
+            float max_flatness_ratio = 0.0f;                                 // Upper cap on s_min / s_mid enforced during training (0 disables)
+            bool use_lidar_priors = false;                                   // Project seed LiDAR surfel cloud on GPU for metric depth & normal supervision
 
             // Mip filter (anti-aliasing)
             bool mip_filter = false;

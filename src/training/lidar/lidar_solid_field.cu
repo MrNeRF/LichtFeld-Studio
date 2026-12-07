@@ -1231,7 +1231,6 @@ namespace lfs::training {
         }
     }
 
-
     size_t LidarPriorProjector::build_solid_field(std::span<const std::shared_ptr<core::Camera>> cameras,
                                                   cudaStream_t stream,
                                                   const int max_views,
@@ -1639,7 +1638,6 @@ namespace lfs::training {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.query_solid_phi");
         return true;
     }
-
 
     bool LidarPriorProjector::project_solid_labels(const core::Camera& cam,
                                                    const int width,

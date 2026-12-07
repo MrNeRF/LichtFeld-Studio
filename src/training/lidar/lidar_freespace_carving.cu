@@ -616,7 +616,6 @@ namespace lfs::training {
             }
         }
 
-
     } // namespace
 
     void LidarPriorProjector::reset_freespace_counters(cudaStream_t stream) {
@@ -633,7 +632,6 @@ namespace lfs::training {
         zero_buf(fs_virt_violations_);
         zero_buf(fs_lobe_violations_);
     }
-
 
     size_t LidarPriorProjector::sweep_freespace_floaters(std::span<const std::shared_ptr<core::Camera>> cameras,
                                                          const core::Tensor& means,
@@ -907,6 +905,5 @@ namespace lfs::training {
         }
         return static_cast<size_t>(std::max<int32_t>(0, counts_host[0]));
     }
-
 
 } // namespace lfs::training
