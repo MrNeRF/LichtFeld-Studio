@@ -892,8 +892,12 @@ namespace {
 
         pressTimeline(2.0);
         ASSERT_TRUE(Access::waitForPreview(*dialog));
-        pressTimeline(2.0);
+        // Deliver the second click's event without depending on the decode time.
+        Rml::Dictionary event;
+        event["mouse_x"] = static_cast<float>(std::lround(Access::timelineX(*dialog, 2.0)));
+        document->GetElementById("timeline")->DispatchEvent(Rml::EventId::Dblclick, event);
         EXPECT_FALSE(Access::previewPending(*dialog));
+        settle();
         doubleClickTimeline(4.0);
         auto kept = Access::segments(*dialog);
         ASSERT_EQ(kept.size(), 3u);
@@ -922,6 +926,14 @@ namespace {
         ASSERT_EQ(kept.size(), 2u);
         EXPECT_NEAR(kept[1].start, 4.0, 2 * pixel);
         EXPECT_EQ(kept[1].end, end);
+
+        pressTimeline(5.57);
+        const double requested = Access::playhead(*dialog);
+        ASSERT_TRUE(Access::waitForPreview(*dialog));
+        const double shown = Access::now(*dialog);
+        ASSERT_GT(shown, requested);
+        Access::click(*dialog, "btn-trim-end-set");
+        EXPECT_DOUBLE_EQ(Access::end(*dialog), shown);
     }
 
     // Catches a dragged edge passing its neighbour or missing the playhead: dragged through RmlUi, an edge catches the

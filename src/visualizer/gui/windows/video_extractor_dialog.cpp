@@ -2641,7 +2641,9 @@ namespace lfs::gui {
     }
 
     double VideoExtractorDialog::playheadTime() const {
-        return timeline_seek_time_.value_or(player_->currentTime());
+        if (timeline_seek_time_ && player_->hasPendingPreviewUpdate())
+            return *timeline_seek_time_;
+        return player_->currentTime();
     }
 
     double VideoExtractorDialog::timelineTime(const float mouse_x) const {
