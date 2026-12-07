@@ -206,7 +206,7 @@ namespace lfs::vis {
         [[nodiscard]] bool isSdlMaximized() const;
         void saveBorderlessRestoreGeometry();
         void normalizeNativeMaximize(const char* reason);
-        void maximizeBorderless(const char* reason, bool save_restore_geometry);
+        bool maximizeBorderless(const char* reason, bool save_restore_geometry);
         void restoreMaximized(const char* reason);
         void restoreMaximizedForTitlebarDrag();
         void updateManualTitlebarMove();
