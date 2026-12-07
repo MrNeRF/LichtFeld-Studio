@@ -2614,13 +2614,13 @@ namespace lfs::vis {
         if (input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2])
             return true;
 
+        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
+            return true;
+        }
+
         if (selection_tool_ && selection_tool_->isEnabled() && gui_manager_ &&
             gui_manager_->isPositionInViewport(input.mouse_x, input.mouse_y)) {
             return gui_manager_->selectionCursorNeedsRender(input.mouse_x, input.mouse_y);
-        }
-
-        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
-            return true;
         }
 
         const auto targets = window_manager_->inputRouter().pointerTargets(input.mouse_x, input.mouse_y);

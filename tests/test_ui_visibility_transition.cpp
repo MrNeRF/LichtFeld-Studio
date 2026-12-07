@@ -2,14 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "gui/gui_focus_state.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/native_panels.hpp"
 #include "licht_test_support.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
-#include "scene/scene_manager.hpp"
 #include "project/session_state.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "scene/scene_manager.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include <algorithm>
 #include <chrono>
@@ -108,6 +109,12 @@ namespace lfs::vis {
         op::ModelAlignmentOperator alignment;
         ASSERT_TRUE(alignment.begin(viewer.getViewport(), scene, *scene.getNode("Fixed"), *scene.getNode("Moving")));
         EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        // The last frame may still report that a dock panel owns the pointer.
+        auto& focus = gui::guiFocusState();
+        const bool previous_capture = focus.want_capture_mouse;
+        focus.want_capture_mouse = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        focus.want_capture_mouse = previous_capture;
         constexpr glm::vec2 outside(1200.0f, 260.0f);
         EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
         gui->drawn_pointer_in_viewport_ = true;

@@ -109,8 +109,8 @@ namespace lfs::vis::tools {
         if (frame.over_gui)
             return;
 
-        if (const auto hover = drawPointPickHover(*overlay, rendering_manager, frame,
-                                                  picked_points.size(), 2, picked_points.size() < 2,
+        if (const auto hover = drawPointPickHover(*overlay, op::BuiltinOp::ScaleDistancePickPoint, frame,
+                                                  picked_points.size(),
                                                   SPHERE_COLOR, label_size)) {
             const auto& preview_point = *hover;
             const auto screen_pos = projectToScreen(panel_proj, preview_point);

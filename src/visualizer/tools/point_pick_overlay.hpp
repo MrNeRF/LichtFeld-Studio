@@ -5,6 +5,7 @@
 #pragma once
 
 #include "internal/viewport.hpp"
+#include "operator/operator_id.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "tools/tool_base.hpp"
 #include <optional>
@@ -67,9 +68,8 @@ namespace lfs::vis::tools {
                               const glm::vec3& point, const lfs::rendering::OverlayColor& color,
                               float label_size, std::string_view label);
     [[nodiscard]] std::optional<glm::vec3> drawPointPickHover(lfs::rendering::ScreenOverlayRenderer& overlay,
-                                                              RenderingManager* rendering_manager,
-                                                              const PointPickOverlayFrame& frame,
-                                                              size_t point_count, size_t max_points, bool sample_hover,
+                                                              op::BuiltinOp tool,
+                                                              const PointPickOverlayFrame& frame, size_t point_count,
                                                               const lfs::rendering::OverlayColor& color, float label_size);
 
 } // namespace lfs::vis::tools

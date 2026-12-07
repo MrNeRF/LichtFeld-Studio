@@ -5,7 +5,9 @@
 #include "point_pick_overlay.hpp"
 #include "gui/gui_focus_state.hpp"
 #include "input/sdl_coordinate_utils.hpp"
-#include "operator/ops/point_pick_operator.hpp"
+#include "operator/operator_registry.hpp"
+#include "operator/ops/align_ops.hpp"
+#include "operator/ops/scale_distance_ops.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "theme/theme.hpp"
@@ -94,15 +96,6 @@ namespace lfs::vis::tools {
         proj.screen_scale_x = panel_info->width / static_cast<float>(std::max(panel_info->render_width, 1));
         proj.screen_scale_y = panel_info->height / static_cast<float>(std::max(panel_info->render_height, 1));
         return proj;
-    }
-
-    [[nodiscard]] glm::vec2 screenToRender(const PanelProjection& proj, const glm::vec2& screen_point) {
-        const float scale_x =
-            static_cast<float>(proj.info.render_width) / std::max(proj.info.width, 1.0f);
-        const float scale_y =
-            static_cast<float>(proj.info.render_height) / std::max(proj.info.height, 1.0f);
-        return {(screen_point.x - proj.info.x) * scale_x,
-                (screen_point.y - proj.info.y) * scale_y};
     }
 
     [[nodiscard]] glm::vec2 renderToScreen(const PanelProjection& proj, const glm::vec2& render_point) {
@@ -301,42 +294,28 @@ namespace lfs::vis::tools {
     }
 
     std::optional<glm::vec3> drawPointPickHover(lfs::rendering::ScreenOverlayRenderer& overlay,
-                                                RenderingManager* rendering_manager,
+                                                const op::BuiltinOp tool,
                                                 const PointPickOverlayFrame& frame,
-                                                size_t point_count, size_t max_points, bool sample_hover,
-                                                const lfs::rendering::OverlayColor& color, float label_size) {
-        const auto& panel_proj = frame.panel;
-        const auto& mouse_pos = frame.mouse_pos;
-        overlay.addCircle(mouse_pos, 5.0f, toOverlay(color, 0.8f), 16, 2.0f);
-        std::optional<float> hover_depth;
-        if (sample_hover && point_count < max_points && rendering_manager && pointPickHoverAvailable(frame)) {
-            const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
-            const int depth_x = static_cast<int>(render_point.x);
-            const int depth_y = static_cast<int>(render_point.y);
-            const float depth = rendering_manager->getSurfaceDepthAtPixel(
-                depth_x, depth_y, {panel_proj.info.render_width, panel_proj.info.render_height},
-                panel_proj.info.panel);
-            if (depth > 0.0f && depth < 1e9f) {
-                hover_depth = depth;
-            }
+                                                const size_t point_count,
+                                                const lfs::rendering::OverlayColor& color, const float label_size) {
+        overlay.addCircle(frame.mouse_pos, 5.0f, toOverlay(color, 0.8f), 16, 2.0f);
+        if (!pointPickHoverAvailable(frame))
+            return std::nullopt;
+        const auto& registry = op::operators();
+        std::optional<glm::vec3> point;
+        if (const auto* picker = dynamic_cast<const op::PointPickOperator*>(registry.activeCppModal(tool))) {
+            point = picker->previewPoint(frame.mouse_pos);
+        } else if (!registry.hasModalOperator()) {
+            // These operators become modal on the first press. Sample the first
+            // hover with the same operator type, without starting an edit.
+            if (tool == op::BuiltinOp::AlignPickPoint)
+                point = op::AlignPickPointOperator{}.previewPoint(frame.mouse_pos);
+            else if (tool == op::BuiltinOp::ScaleDistancePickPoint)
+                point = op::ScaleDistancePickPointOperator{}.previewPoint(frame.mouse_pos);
         }
-
-        if (hover_depth) {
-            const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
-            const glm::vec3 preview_point = panel_proj.viewport.unprojectPixel(
-                render_point.x,
-                render_point.y,
-                *hover_depth,
-                panel_proj.focal_length_mm,
-                panel_proj.orthographic,
-                panel_proj.ortho_scale);
-            if (Viewport::isValidWorldPosition(preview_point)) {
-                drawPointPickPreview(overlay, panel_proj, preview_point, color, label_size,
-                                     std::to_string(point_count + 1));
-                return preview_point;
-            }
-        }
-        return std::nullopt;
+        if (point)
+            drawPointPickPreview(overlay, frame.panel, *point, color, label_size, std::to_string(point_count + 1));
+        return point;
     }
 
 } // namespace lfs::vis::tools

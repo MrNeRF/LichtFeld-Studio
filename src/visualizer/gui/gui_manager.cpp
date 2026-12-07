@@ -10089,8 +10089,7 @@ namespace lfs::vis::gui {
 
         // Point picking draws directly in the viewport overlay. Keep it current
         // on idle pointer motion, including when the pointer leaves the viewport.
-        if (viewer_ && (drawn_pointer_in_viewport_ ||
-                        (!guiFocusState().want_capture_mouse && isPositionInViewport(mouse_x, mouse_y)))) {
+        if (viewer_ && (drawn_pointer_in_viewport_ || isPositionInViewport(mouse_x, mouse_y))) {
             if (const auto* alignment = op::modelAlignmentSession()) {
                 if (!alignment->preview)
                     return true;

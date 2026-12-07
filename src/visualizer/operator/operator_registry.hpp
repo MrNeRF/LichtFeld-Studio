@@ -63,6 +63,8 @@ namespace lfs::vis::op {
         [[nodiscard]] bool isModal(BuiltinOp op) const { return active_modal_builtin_.load(std::memory_order_acquire) == op; }
         [[nodiscard]] ModalState modalState() const;
         [[nodiscard]] std::string activeModalId() const;
+        // GUI thread only. The borrowed operator is valid until the next modal event.
+        [[nodiscard]] const Operator* activeCppModal(BuiltinOp op) const;
         [[nodiscard]] bool canLockMutexForTest() const;
         OperatorResult dispatchModalEvent(const ModalEvent& event);
         void cancelModalOperator();

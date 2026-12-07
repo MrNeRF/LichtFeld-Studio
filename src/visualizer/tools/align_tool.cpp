@@ -295,7 +295,6 @@ namespace lfs::vis::tools {
         const auto& panel_proj = frame.panel;
         const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
-        auto* const rendering_manager = tool_context_->getRenderingManager();
 
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
@@ -404,8 +403,8 @@ namespace lfs::vis::tools {
             return;
 
         bool drew_live_triangle = false;
-        if (const auto hover = drawPointPickHover(*overlay, rendering_manager, frame,
-                                                  picked_points.size(), 3, !in_review,
+        if (const auto hover = drawPointPickHover(*overlay, op::BuiltinOp::AlignPickPoint, frame,
+                                                  picked_points.size(),
                                                   SPHERE_COLOR, label_size)) {
             const auto& preview_point = *hover;
             if (picked_points.size() == 2) {
