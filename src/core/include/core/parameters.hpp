@@ -205,6 +205,25 @@ namespace lfs::core {
         inline constexpr std::string_view kStrategyLFSLegacy = "lfs";
         inline constexpr std::string_view kStrategyIGSPlus = "igs+";
 
+        inline constexpr std::string_view kTrainingProfileSfm = "sfm";
+        inline constexpr std::string_view kTrainingProfileDefault = kTrainingProfileSfm;
+        inline constexpr std::string_view kTrainingProfileLidar = "lidar";
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_profile_name(
+            const std::string_view profile) noexcept {
+            if (profile.empty() || profile == kTrainingProfileSfm || profile == "default" || profile == "standard")
+                return kTrainingProfileSfm;
+            if (profile == kTrainingProfileLidar || profile == "lidar-flat" || profile == "lidar_flat" ||
+                profile == "tersus")
+                return kTrainingProfileLidar;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_profile_name(
+            const std::string_view profile) noexcept {
+            return !canonical_training_profile_name(profile).empty();
+        }
+
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;
@@ -290,6 +309,8 @@ namespace lfs::core {
             float vis_opacity_entropy_reg = 0.0f;
             float sky_nullspace_reg = 0.0f;
             float depth_coherence_reg = 0.0f;
+            bool lidar_solid_field = false;
+            float lidar_solid_opacity = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -330,7 +351,7 @@ namespace lfs::core {
             // Depth supervision
             bool use_depth_loss = false;         // Use dataset depth maps when available
             float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
-            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
+            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, ssi-depth, or metric
             bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-3
 
             // Normal supervision
@@ -342,6 +363,14 @@ namespace lfs::core {
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
+
+            // Training profile & LiDAR flat-Gaussian geometry guidance
+            std::string training_profile = std::string(kTrainingProfileSfm); // sfm or lidar
+            bool flat_init = false;                                              // Initialize Gaussians flat & aligned to point-cloud normals
+            float flat_init_ratio = 0.05f;                                       // Initial normal-to-tangent scale ratio (s_min / s_tan)
+            float flat_init_tangent_scale = 1.0f;                                // Multiplier on kNN tangent scale during flat init
+            float max_flatness_ratio = 0.0f;                                     // Upper cap on s_min / s_mid enforced during training (0 disables)
+            bool use_lidar_priors = false;                                       // Project seed LiDAR surfel cloud on GPU for metric depth & normal supervision
 
             // Mip filter (anti-aliasing)
             bool mip_filter = false;
@@ -489,6 +518,8 @@ namespace lfs::core {
             static OptimizationParameters mrnf_defaults();
             static OptimizationParameters igs_plus_defaults();
             static OptimizationParameters defaults_for_strategy(std::string_view strategy);
+            static OptimizationParameters lidar_defaults(std::string_view strategy = kStrategyMRNF);
+            void apply_training_profile(std::string_view profile);
         };
 
         // eval_mask is a mesh path, "bbox:x0,y0,z0,x1,y1,z1" (a world-space box), "cropbox"

@@ -413,7 +413,7 @@ namespace lfs::core::param {
             .all_strategies()
             .string_prop(&OptimizationParameters::depth_loss_mode,
                          "depth_loss_mode", "Depth Loss Mode", d.depth_loss_mode,
-                         "Depth prior convention: ssi (auto-detect), ssi-disparity, or ssi-depth")
+                         "Depth prior convention: ssi (auto-detect), ssi-disparity, ssi-depth, or metric")
             .all_strategies()
             .bool_prop(&OptimizationParameters::depth_auto_generate,
                        "depth_auto_generate", "Auto-generate Depth", d.depth_auto_generate,
@@ -485,6 +485,68 @@ namespace lfs::core::param {
             .locale("training.advanced.normal_loss_space")
             .tooltip("training.tooltip.normal_loss_space")
             .flags(PROP_ADVANCED)
+            .all_strategies()
+            .string_prop(&OptimizationParameters::training_profile,
+                         "training_profile", "Training Profile", d.training_profile,
+                         "Training preset profile: sfm or lidar (aliases: default, standard, lidar-flat, tersus)")
+            .locale("training_params.training_profile")
+            .tooltip("training.tooltip.training_profile")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::flat_init,
+                       "flat_init", "Flat Surfel Init", d.flat_init,
+                       "Initialize Gaussians as flat surfels aligned to point-cloud surface normals")
+            .locale("training_params.flat_init")
+            .tooltip("training.tooltip.flat_init")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::flat_init_ratio,
+                        "flat_init_ratio", "Flat Init Ratio", d.flat_init_ratio, 0.001f, 1.0f,
+                        "Initial normal-to-tangent scale ratio (s_min / s_tan) when flat initialization is enabled")
+            .locale("training_params.flat_init_ratio")
+            .tooltip("training.tooltip.flat_init_ratio")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::flat_init_tangent_scale,
+                        "flat_init_tangent_scale", "Flat Init Tangent Scale", d.flat_init_tangent_scale, 0.1f, 4.0f,
+                        "Multiplier on local kNN tangent scale during flat surfel initialization")
+            .locale("training_params.flat_init_tangent_scale")
+            .tooltip("training.tooltip.flat_init_tangent_scale")
+            .precision(2)
+            .ui_step(0.05)
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::max_flatness_ratio,
+                        "max_flatness_ratio", "Max Flatness Ratio", d.max_flatness_ratio, 0.0f, 0.99f,
+                        "Upper bound on s_min / s_mid enforced during training to keep Gaussians flat (0 disables)")
+            .locale("training_params.max_flatness_ratio")
+            .tooltip("training.tooltip.max_flatness_ratio")
+            .precision(3)
+            .ui_step(0.01)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::use_lidar_priors,
+                       "use_lidar_priors", "Use LiDAR Depth/Normal Priors", d.use_lidar_priors,
+                       "Project the seed LiDAR surfel cloud on GPU into each camera for metric depth and normal supervision")
+            .locale("training_params.use_lidar_priors")
+            .tooltip("training.tooltip.use_lidar_priors")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::lidar_solid_field,
+                       "lidar_solid_field", "LiDAR Solid Field", d.lidar_solid_field,
+                       "Enable LiDAR Solid Field (analytic TSDF, 4-class foreground/sky labels, planar gap bridging)")
+            .locale("training_params.lidar_solid_field")
+            .tooltip("training.tooltip.lidar_solid_field")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_solid_opacity,
+                        "lidar_solid_opacity", "LiDAR Solid Opacity", d.lidar_solid_opacity, 0.0f, 10.0f,
+                        "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)")
+            .locale("training_params.lidar_solid_opacity")
+            .tooltip("training.tooltip.lidar_solid_opacity")
+            .precision(3)
+            .ui_step(0.05)
             .all_strategies()
 
             // Bilateral grid

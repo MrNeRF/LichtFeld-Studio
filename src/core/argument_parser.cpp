@@ -94,6 +94,15 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--normal-end-fraction", "normal_end_fraction", Float},
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", Enum},
+            OptimizationCliBinding{"--profile", "training_profile", String},
+            OptimizationCliBinding{"--flat-init", "flat_init", Bool},
+            OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
+            OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
+            OptimizationCliBinding{"--max-flatness-ratio", "max_flatness_ratio", Float},
+            OptimizationCliBinding{"--use-lidar-priors", "use_lidar_priors", Bool},
+            OptimizationCliBinding{"--lidar-solid-field", "lidar_solid_field", Bool},
+            OptimizationCliBinding{"--no-lidar-solid-field", "lidar_solid_field", Bool},
+            OptimizationCliBinding{"--lidar-solid-opacity", "lidar_solid_opacity", Float},
             OptimizationCliBinding{"--enable-sparsity", "enable_sparsity", Bool},
             OptimizationCliBinding{"--popspa-target-count", "popspa_target_count", Integer},
             OptimizationCliBinding{"--enable-mip", "mip_filter", Bool},
@@ -856,6 +865,9 @@ namespace {
             ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
             ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
             ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
+            ::args::Flag lidar_solid_field(training_group, "lidar_solid_field", lfs::core::args::optimization_cli_help("--lidar-solid-field"), {"lidar-solid-field"});
+            ::args::Flag no_lidar_solid_field(training_group, "no_lidar_solid_field", lfs::core::args::optimization_cli_help("--no-lidar-solid-field"), {"no-lidar-solid-field"});
+            ::args::ValueFlag<float> lidar_solid_opacity(training_group, "weight", lfs::core::args::optimization_cli_help("--lidar-solid-opacity"), {"lidar-solid-opacity"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
@@ -939,6 +951,12 @@ namespace {
             ::args::ValueFlag<float> normal_start_fraction(mask_group, "normal_start_fraction", lfs::core::args::optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
             ::args::ValueFlag<float> normal_end_fraction(mask_group, "normal_end_fraction", lfs::core::args::optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
             ::args::ValueFlag<std::string> normal_loss_space(mask_group, "normal_loss_space", lfs::core::args::optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
+            ::args::ValueFlag<std::string> training_profile(mask_group, "profile", lfs::core::args::optimization_cli_help("--profile"), {"profile", "training-profile"});
+            ::args::Flag flat_init(mask_group, "flat_init", lfs::core::args::optimization_cli_help("--flat-init"), {"flat-init"});
+            ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::core::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
+            ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::core::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
+            ::args::ValueFlag<float> max_flatness_ratio(mask_group, "max_flatness_ratio", lfs::core::args::optimization_cli_help("--max-flatness-ratio"), {"max-flatness-ratio"});
+            ::args::Flag use_lidar_priors(mask_group, "use_lidar_priors", lfs::core::args::optimization_cli_help("--use-lidar-priors"), {"use-lidar-priors"});
 
             // =============================================================================
             // SPARSITY OPTIMIZATION
@@ -1516,6 +1534,15 @@ namespace {
                 params.optimization.strategy = std::string(lfs::core::param::canonical_strategy_name(strat));
             }
 
+            if (training_profile) {
+                const auto prof = ::args::get(training_profile);
+                if (!lfs::core::param::is_valid_training_profile_name(prof)) {
+                    return std::unexpected(std::format(
+                        "ERROR: Invalid training profile '{}'. Valid profiles are: sfm, lidar (aliases: default, standard, lidar-flat, tersus)",
+                        prof));
+                }
+            }
+
             if (config_file) {
                 params.optimization.config_file = ::args::get(config_file);
                 if (!strategy) {
@@ -1702,6 +1729,12 @@ namespace {
                                         normal_end_fraction_val = cli_option_present({"--normal-end-fraction"}) ? std::optional<float>(::args::get(normal_end_fraction)) : std::optional<float>(),
                                         ppisp_holdout_appearance_val = cli_option_present({"--ppisp-holdout-appearance"}) ? std::optional<std::string>(::args::get(ppisp_holdout_appearance)) : std::optional<std::string>(),
                                         normal_loss_space_val = parsed_normal_loss_space,
+                                        training_profile_val = cli_option_present({"--profile", "--training-profile"}) ? std::optional<std::string>(::args::get(training_profile)) : std::optional<std::string>(),
+                                        flat_init_flag = bool(flat_init),
+                                        flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
+                                        flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
+                                        max_flatness_ratio_val = cli_option_present({"--max-flatness-ratio"}) ? std::optional<float>(::args::get(max_flatness_ratio)) : std::optional<float>(),
+                                        use_lidar_priors_flag = bool(use_lidar_priors),
                                         // Python scripts
                                         python_scripts_val = cli_option_present({"--python-script"}) ? std::optional<std::vector<std::string>>(::args::get(python_scripts)) : std::optional<std::vector<std::string>>(),
                                         centralize_val = cli_option_present({"--centralize"}) ? std::optional<std::string>(::args::get(centralize)) : std::optional<std::string>(),
@@ -1775,6 +1808,11 @@ namespace {
                                         depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
                                                                       ? std::optional<float>(::args::get(depth_coherence_reg))
                                                                       : std::optional<float>(),
+                                        lidar_solid_field_flag = bool(lidar_solid_field),
+                                        no_lidar_solid_field_flag = bool(no_lidar_solid_field),
+                                        lidar_solid_opacity_val = cli_option_present({"--lidar-solid-opacity"})
+                                                                      ? std::optional<float>(::args::get(lidar_solid_opacity))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1812,6 +1850,10 @@ namespace {
                     if (flag)
                         target = true;
                 };
+
+                if (training_profile_val) {
+                    opt.apply_training_profile(*training_profile_val);
+                }
 
                 if (steps_scaler_val) {
                     opt.steps_scaler = *steps_scaler_val;
@@ -1971,6 +2013,10 @@ namespace {
                 setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
                 setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
                 setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
+                setFlag(lidar_solid_field_flag, opt.lidar_solid_field);
+                if (no_lidar_solid_field_flag)
+                    opt.lidar_solid_field = false;
+                setVal(lidar_solid_opacity_val, opt.lidar_solid_opacity);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -2004,6 +2050,11 @@ namespace {
                 }
                 if (normal_loss_space_val)
                     opt.normal_loss_space = *normal_loss_space_val;
+                setFlag(flat_init_flag, opt.flat_init);
+                setVal(flat_init_ratio_val, opt.flat_init_ratio);
+                setVal(flat_init_tangent_scale_val, opt.flat_init_tangent_scale);
+                setVal(max_flatness_ratio_val, opt.max_flatness_ratio);
+                setFlag(use_lidar_priors_flag, opt.use_lidar_priors);
                 // Also propagate to dataset config for loading
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
@@ -2104,6 +2155,14 @@ namespace {
                 note_opt("normal_flatten_weight", normal_flatten_weight_val.has_value());
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
+                note_opt("training_profile", training_profile_val.has_value());
+                note_opt("flat_init", flat_init_flag);
+                note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
+                note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
+                note_opt("max_flatness_ratio", max_flatness_ratio_val.has_value());
+                note_opt("use_lidar_priors", use_lidar_priors_flag);
+                note_opt("lidar_solid_field", lidar_solid_field_flag || no_lidar_solid_field_flag);
+                note_opt("lidar_solid_opacity", lidar_solid_opacity_val.has_value());
 
                 if (!opt_keys.empty()) {
                     const auto serialized = opt.to_json();
@@ -2318,6 +2377,9 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         return std::unexpected("ERROR: " + *error);
     if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
                                               params->optimization.depth_coherence_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--lidar-solid-opacity", "lidar_solid_opacity",
+                                              params->optimization.lidar_solid_opacity))
         return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||

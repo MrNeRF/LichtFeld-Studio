@@ -8,6 +8,7 @@
 // spared the decay they cannot undo.
 
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "dataset.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
@@ -40,6 +41,29 @@ namespace lfs::training {
     // The peak rows need the FastGS backward, which writes each step's peak blend weight.
     bool MRNF::peak_rows_on() const {
         return _params && !_params->gut && !_topology_frozen;
+    }
+
+    double MRNF::peak_half_life_steps() const {
+        constexpr double kBaseHalfLife = static_cast<double>(MRNF_PEAK_HALF_LIFE_STEPS);
+        // In LiDAR surfel mode on large multi-thousand-view captures (e.g. 5,000+ cubemap faces),
+        // scale the peak half-life to ~0.75 epochs so street ends and rarely-viewed facades do not
+        // decay below MRNF_RETIRE_DEAD_PEAK between epochs and get falsely retired.
+        if (surfel_mode() && _views && _views->size() > 0) {
+            return std::max(kBaseHalfLife, 0.75 * static_cast<double>(_views->size()));
+        }
+        return kBaseHalfLife;
+    }
+
+    int MRNF::min_retire_iter() const {
+        // In LiDAR surfel mode on large captures (>1,000 views), wait until enough views have been
+        // sampled (~0.5 epoch, capped at 25% of grow_until_iter) before starting cap retirement so
+        // real surfaces at far street ends receive close-up sightings before retirement can drop them.
+        if (surfel_mode() && _params && _views && _views->size() > 1000) {
+            const int half_epoch = static_cast<int>(_views->size() / 2);
+            const int quarter_grow = static_cast<int>(_params->grow_until_iter) / 4;
+            return std::max(0, std::min(half_epoch, quarter_grow));
+        }
+        return 0;
     }
 
     void MRNF::flush_blend_peak_scale() {
@@ -97,9 +121,9 @@ namespace lfs::training {
         if (n == 0 || _blend_peak.numel() != n || _step_blend_peak.numel() != n || _renders.numel() != n) {
             return;
         }
+        const float decay = static_cast<float>(std::pow(0.5, 1.0 / peak_half_life_steps()));
         mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<float>(),
-                                                _renders.ptr<float>(),
-                                                std::pow(0.5f, 1.0f / MRNF_PEAK_HALF_LIFE_STEPS), n);
+                                                _renders.ptr<float>(), decay, n);
     }
 
     // Retire quota: at the cap, each refine also frees the dead splats (peak blend weight below
@@ -127,7 +151,7 @@ namespace lfs::training {
         using namespace lfs::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t active = active_count();
-        if (_retire_first_iter < 0 && at_cap(active)) {
+        if (_retire_first_iter < 0 && at_cap(active) && iter >= min_retire_iter()) {
             _retire_first_iter = iter;
         }
         const size_t natural = prune_mask.count_nonzero();
@@ -201,6 +225,13 @@ namespace lfs::training {
         if (!peak_rows_on() || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return {};
         }
+        if (surfel_mode()) {
+            // In LiDAR surfel mode, keep-covered protection applies ONLY to splats sitting directly
+            // on a raw LiDAR sub-voxel; off-surface floating blobs are never shielded from decay or retirement.
+            if (!_raw_support_mask.is_valid() || _raw_support_mask.numel() != n) {
+                return {};
+            }
+        }
         const Tensor peak =
             _blend_peak_scale == 1.0 ? _blend_peak : _blend_peak.mul(static_cast<float>(_blend_peak_scale));
         Tensor factor = Tensor::empty({n}, Device::CUDA, DataType::Float32);
@@ -208,6 +239,9 @@ namespace lfs::training {
             peak.ptr<float>(), _renders.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE, MRNF_COVERED_REACH,
             _covered_log_size_floor, n, factor.ptr<float>());
+        if (surfel_mode()) {
+            factor.masked_fill_(_raw_support_mask.logical_not(), 1.0f);
+        }
         return factor;
     }
 

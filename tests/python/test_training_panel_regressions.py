@@ -55,6 +55,9 @@ def test_bundled_locales_define_training_panel_strategy_and_color_keys():
     for locale_path in locale_dir.glob("*.json"):
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         assert data["training"]["options.strategy.igs_plus"] == "IGS+"
+        assert data["training"]["options.training_profile.sfm"] == "SfM"
+        assert data["training"]["options.training_profile.lidar"] == "LiDAR"
+        assert data["training_params"]["training_profile"]
         assert "refinement.grow_until_iter" in data["training"]
         assert "tooltip.grow_until_iter" in data["training"]
         assert data["training"]["overwrite.btn_save_as_start"]
@@ -3072,3 +3075,61 @@ def test_auto_scale_uses_expanded_training_views_for_undistort(
     # Toggling undistort back on rescales back to the expanded pinhole view count.
     assert panel._set_bool_prop("undistort", True) is True
     assert params.auto_scaled_for == 2910
+
+
+def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    params = _ParamsStub()
+    params.training_profile = "sfm"
+    applied = []
+
+    def _apply(profile):
+        applied.append(profile)
+        params.training_profile = profile
+
+    params.apply_training_profile = _apply
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(module.RuntimeState.trainer_state, "value", "ready")
+    monkeypatch.setattr(module.RuntimeState.iteration, "value", 0)
+    refreshed = []
+    monkeypatch.setattr(panel, "_refresh_strategy_values", lambda: refreshed.append(True))
+
+    # Switching to LiDAR invokes apply_training_profile("lidar") and refreshes strategy values.
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar"]
+    assert params.training_profile == "lidar"
+    assert len(refreshed) == 1
+
+    # Re-selecting the active profile is a no-op.
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar"]
+    assert len(refreshed) == 1
+
+    # Legacy alias "default" normalizes to "sfm" and switches back cleanly.
+    panel._set_training_profile("default")
+    assert applied == ["lidar", "sfm"]
+    assert params.training_profile == "sfm"
+    assert len(refreshed) == 2
+
+    # Switching is blocked once configuration editing is locked (e.g., training active).
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar", "sfm"]
+    assert params.training_profile == "sfm"
+    assert len(refreshed) == 2
+
+    # Training RML exposes Profile directly after Strategy with SfM and LiDAR options.
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    ).read_text(encoding="utf-8")
+    strategy_pos = rml.index('data-value="strategy"')
+    profile_pos = rml.index('data-value="training_profile"')
+    assert profile_pos > strategy_pos
+    assert '<option value="sfm"' in rml
+    assert '<option value="lidar"' in rml

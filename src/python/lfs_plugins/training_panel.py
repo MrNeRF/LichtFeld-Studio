@@ -146,8 +146,19 @@ def _restore_stored_session_if_needed(then_start=False):
     return True
 
 
-DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth")
+DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth", "metric")
 DEFAULT_DEPTH_LOSS_MODE = "ssi"
+TRAINING_PROFILE_VALUES = ("sfm", "lidar")
+DEFAULT_TRAINING_PROFILE = "sfm"
+
+
+def _training_profile_or_default(profile):
+    value = str(profile or "").strip().lower()
+    if value in ("lidar", "lidar-flat", "lidar_flat", "tersus"):
+        return "lidar"
+    if value in ("sfm", "default", "standard", ""):
+        return "sfm"
+    return DEFAULT_TRAINING_PROFILE
 
 
 def _depth_loss_mode_or_default(mode):
@@ -416,6 +427,18 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_project_saved", lambda: tr("training_panel.project_saved")
         )
+        model.bind_func(
+            "label_training_profile",
+            lambda: tr_fallback("training_params.training_profile", "Profile:"),
+        )
+        model.bind_func(
+            "label_training_profile_sfm",
+            lambda: tr_fallback("training.options.training_profile.sfm", "SfM"),
+        )
+        model.bind_func(
+            "label_training_profile_lidar",
+            lambda: tr_fallback("training.options.training_profile.lidar", "LiDAR"),
+        )
         model.bind_func("label_strategy", lambda: tr("training_params.strategy"))
         model.bind_func(
             "label_strategy_mrnf", lambda: tr("training.options.strategy.mrnf")
@@ -441,6 +464,10 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_depth_loss_ssi_depth",
             lambda: tr("training.options.depth_loss.ssi_depth"),
+        )
+        model.bind_func(
+            "label_depth_loss_metric",
+            lambda: tr_fallback("training.options.depth_loss.metric", "Metric (meters)"),
         )
         model.bind_func(
             "label_ppisp_sidecar_path",
@@ -931,6 +958,15 @@ class TrainingPanel(Panel):
             )
 
     def _bind_select_props(self, model, p, d):
+        model.bind(
+            "training_profile",
+            lambda: (
+                _training_profile_or_default(getattr(p(), "training_profile", DEFAULT_TRAINING_PROFILE))
+                if p() and p().has_params()
+                else DEFAULT_TRAINING_PROFILE
+            ),
+            lambda v: self._set_training_profile(v),
+        )
         model.bind(
             "strategy",
             lambda: p().strategy if p() and p().has_params() else "mcmc",
@@ -2133,6 +2169,21 @@ class TrainingPanel(Panel):
         if scored:
             also_scored.add(pixel_set)
         self._set_eval_report(sets[0], also_scored)
+
+    def _set_training_profile(self, val_str):
+        if not self._can_edit_configuration():
+            return
+        params = lf.optimization_params()
+        if not params or not params.has_params():
+            return
+        value = _training_profile_or_default(val_str)
+        if value == _training_profile_or_default(getattr(params, "training_profile", DEFAULT_TRAINING_PROFILE)):
+            return
+        if hasattr(params, "apply_training_profile"):
+            params.apply_training_profile(value)
+        else:
+            params.training_profile = value
+        self._refresh_strategy_values()
 
     def _set_depth_loss_mode(self, val_str):
         params = lf.optimization_params()

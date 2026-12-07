@@ -939,7 +939,15 @@
       "invert_masks": "Kehrt die Maskenbedeutung um. Nutze es, wenn deine Schwarz-Weiß-Masken die maskierte Region mit der entgegengesetzten Farbe markieren.",
       "use_alpha_as_mask": "Verwendet Bildtransparenz als Trainingsmaske. Nutze es, wenn RGBA-Bilder die Maske bereits enthalten und keine separaten Maskendateien nötig sind.",
       "steps_scaler": "Skaliert schrittbasierte Trainingseinstellungen gemeinsam. Auto nutzt etwa 100 Iterationen pro aktivem Trainingsbild, mit mindestens 30.000 Iterationen. Bei zeitlichen Datensätzen verwendet die Automatik 100 Iterationen je aktivem Aufnahmezeitpunkt, mindestens jedoch 6.000.",
-      "densify_vram": "Wie weit die Densifizierung noch wachsen kann, bevor der VRAM ausgeht, gemessen bei jedem Refine. Der Balken vergleicht die aktuellen Gaussians mit der größten Anzahl, die passt. Etwas VRAM bleibt immer frei für Trainingsschritte und Refines."
+      "densify_vram": "Wie weit die Densifizierung noch wachsen kann, bevor der VRAM ausgeht, gemessen bei jedem Refine. Der Balken vergleicht die aktuellen Gaussians mit der größten Anzahl, die passt. Etwas VRAM bleibt immer frei für Trainingsschritte und Refines.",
+      "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
+      "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
+      "lidar_solid_opacity": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables).",
+      "max_flatness_ratio": "Hard upper bound on s_min / s_mid enforced after optimization and refinement steps to keep Gaussians flat along surfaces (0 disables).",
+      "flat_init": "Initializes Gaussians as flat surfels aligned to point-cloud surface normals (or GPU kNN PCA normals if unoriented).",
+      "flat_init_ratio": "Initial normal-to-tangent thickness ratio when Flat Surfel Init is enabled.",
+      "flat_init_tangent_scale": "Tangent disk radius multiplier relative to local kNN point spacing when Flat Surfel Init is enabled."
     },
     "section.masking": "Masken Einstellungen",
     "section.thresholds": "Schwellenwerte",
@@ -973,7 +981,13 @@
     "distorted_warning.title": "Verzerrte Bilder erkannt",
     "distorted_warning.message": "Verzerrte Bilder erkannt. Aktivieren Sie Entzerren oder GUT, um mit Kameras mit Verzerrung zu trainieren.",
     "distorted_warning.btn_undistort": "Entzerren",
-    "distorted_warning.btn_gut": "GUT"
+    "distorted_warning.btn_gut": "GUT",
+    "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
+    "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
+    "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "options.depth_loss.metric": "Metric (meters)",
+    "options.training_profile.sfm": "SfM",
+    "options.training_profile.lidar": "LiDAR"
   },
   "rendering": "Rendering",
   "scene": {
@@ -2206,7 +2220,15 @@
     "prune_opacity": "Opazität beschneiden:",
     "ppisp_settings": "PPISP-Einstellungen",
     "ppisp_enable_controller": "Controller aktivieren:",
-    "disabled": "Deaktiviert"
+    "disabled": "Deaktiviert",
+    "training_profile": "Profile:",
+    "use_lidar_priors": "  LiDAR GPU Priors:",
+    "lidar_solid_field": "  LiDAR Solid Field:",
+    "lidar_solid_opacity": "  LiDAR Solid Opacity:",
+    "max_flatness_ratio": "  Max Flatness Ratio:",
+    "flat_init": "Flat Surfel Init:",
+    "flat_init_ratio": "  Flat Init Ratio:",
+    "flat_init_tangent_scale": "  Tangent Scale:"
   },
   "image_preview": {
     "resize_thumbnails": "Ziehen, um die Miniaturansichten zu skalieren, Doppelklick zum Zurücksetzen",

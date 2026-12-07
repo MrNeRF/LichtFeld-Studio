@@ -81,6 +81,10 @@ NUMBER_PROPS = (
     "scale_reg",
     "tv_loss_weight",
     "init_scaling",
+    "flat_init_ratio",
+    "flat_init_tangent_scale",
+    "max_flatness_ratio",
+    "lidar_solid_opacity",
     "init_num_pts",
     "init_extent",
     "init_mesh_resolution",
@@ -99,9 +103,12 @@ BOOL_PROPS = (
     "invert_masks",
     "use_alpha_as_mask",
     "use_depth_loss",
+    "use_lidar_priors",
+    "lidar_solid_field",
     "depth_auto_generate",
     "use_normal_loss",
     "normal_auto_generate",
+    "flat_init",
     "enable_sparsity",
     "gut",
     "undistort",
@@ -130,6 +137,7 @@ BESPOKE_OR_HIDDEN = {
     "lambda_dssim": "scrub slider",
     "init_opacity": "scrub slider",
     "depth_loss_mode": "bespoke fixed-value string select",
+    "training_profile": "bespoke profile preset select",
     "strategy": "strategy conflict-confirmation select",
     "ppisp_controller_activation_step": "derived -1 schedule semantics",
     "bg_modulation": "legacy mirror controlled by bg_mode",
@@ -194,6 +202,9 @@ BASIC_RUNS = (
     _run("basic_depth_toggle", "use_depth_loss"),
     _run(
         "basic_depth_weight",
+        "use_lidar_priors",
+        "lidar_solid_field",
+        "lidar_solid_opacity",
         "depth_auto_generate",
         "depth_loss_weight",
         visibility_condition_id="dep_depth_loss",
@@ -305,7 +316,15 @@ LOSS_RUNS = (
 )
 
 INIT_RUNS = (
-    _run("init_main", "init_scaling", "random"),
+    _run(
+        "init_main",
+        "init_scaling",
+        "flat_init",
+        "flat_init_ratio",
+        "flat_init_tangent_scale",
+        "max_flatness_ratio",
+        "random",
+    ),
     _run(
         "init_random",
         "init_num_pts",
