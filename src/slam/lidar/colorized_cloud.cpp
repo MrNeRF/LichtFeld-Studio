@@ -24,7 +24,7 @@ namespace lfs::slam::lidar {
             return false;
         const Eigen::Vector3d p_cam = img.R_WC.transpose() * (p_world - img.C_W);
         const double dist = p_cam.norm();
-        if (dist < 0.4 || dist > 35.0)
+        if (dist < 0.4 || dist > 65.0)
             return false;
         double u_nat = 0.0, v_nat = 0.0;
         if (!projectFisheyeWithJacobian(cam, p_cam, u_nat, v_nat, nullptr))
@@ -209,6 +209,77 @@ namespace lfs::slam::lidar {
         return mask_t;
     }
 
+    namespace {
+        template <typename MapT>
+        void appendVoxelMap(
+            const MapT& voxels,
+            const Eigen::Matrix3f& R_dw_f,
+            float* pp,
+            float* cp,
+            float* np,
+            size_t& idx) {
+            for (const auto& [key, v] : voxels) {
+                (void)key;
+                const float inv_c = 1.0f / float(std::max<uint32_t>(1, v.count));
+                const Eigen::Vector3f p = R_dw_f * (v.pos_sum * inv_c);
+                const Eigen::Vector3f nrm =
+                    v.nrm_sum.norm() > 1e-4f ? (R_dw_f * v.nrm_sum.normalized()) : Eigen::Vector3f(0.0f, -1.0f, 0.0f);
+                const Eigen::Vector3f col =
+                    v.col_weight > 1e-4f ? (v.col_sum / v.col_weight) : Eigen::Vector3f(0.65f, 0.65f, 0.65f);
+                pp[3 * idx + 0] = p.x();
+                pp[3 * idx + 1] = p.y();
+                pp[3 * idx + 2] = p.z();
+                cp[3 * idx + 0] = std::clamp(col.x(), 0.0f, 1.0f);
+                cp[3 * idx + 1] = std::clamp(col.y(), 0.0f, 1.0f);
+                cp[3 * idx + 2] = std::clamp(col.z(), 0.0f, 1.0f);
+                np[3 * idx + 0] = nrm.x();
+                np[3 * idx + 1] = nrm.y();
+                np[3 * idx + 2] = nrm.z();
+                ++idx;
+            }
+        }
+
+        void finalizeSnapshotCloud(
+            core::Tensor&& pts,
+            core::Tensor&& cols,
+            core::Tensor&& nrms,
+            const size_t n,
+            Snapshot& state) {
+            const float* pp = pts.ptr<float>();
+            const float* cp = cols.ptr<float>();
+            // Lightweight strided subset for state.points/colors so SlamScenePublisher initializes
+            // and maintains the live viewport scene immediately.
+            const size_t sp_stride = std::max<size_t>(1, n / 4096);
+            const size_t n_sp = (n + sp_stride - 1) / sp_stride;
+            auto sp_pts = core::Tensor::empty({n_sp, 3}, core::Device::CPU, core::DataType::Float32);
+            auto sp_cols = core::Tensor::empty({n_sp, 3}, core::Device::CPU, core::DataType::Float32);
+            float* spp = sp_pts.ptr<float>();
+            float* scp = sp_cols.ptr<float>();
+            size_t sp_idx = 0;
+            for (size_t i = 0; i < n && sp_idx < n_sp; i += sp_stride, ++sp_idx) {
+                std::memcpy(spp + 3 * sp_idx, pp + 3 * i, 3 * sizeof(float));
+                std::memcpy(scp + 3 * sp_idx, cp + 3 * i, 3 * sizeof(float));
+            }
+
+            state.points = std::move(sp_pts);
+            state.colors = std::move(sp_cols);
+            state.map_points = n;
+            ++state.bulk_revision;
+            state.depth_points = std::move(pts);
+            state.depth_colors = std::move(cols);
+            state.depth_normals = std::move(nrms);
+            state.depth_point_count = n;
+            ++state.depth_revision;
+            state.depth_completed_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            state.depth_map_version = state.map_version;
+            state.depth_surface_stale = false;
+            state.depth_surface_map_version_compatible = true;
+            state.depth_surface_compatible_map_version = state.map_version;
+        }
+    } // namespace
+
     void exportVoxelCloudToSnapshot(
         const std::unordered_map<uint64_t, ColorVoxel>& dense_voxels,
         const Eigen::Matrix3d& R_DW,
@@ -219,61 +290,27 @@ namespace lfs::slam::lidar {
         auto pts = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto cols = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto nrms = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
-        float* pp = pts.ptr<float>();
-        float* cp = cols.ptr<float>();
-        float* np = nrms.ptr<float>();
+        size_t idx = 0;
+        appendVoxelMap(dense_voxels, R_DW.cast<float>(), pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
+        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), n, state);
+    }
 
+    void exportVoxelCloudsToSnapshot(
+        const std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash>& near_voxels,
+        const std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash>& far_voxels,
+        const Eigen::Matrix3d& R_DW,
+        Snapshot& state) {
+        const size_t n = near_voxels.size() + far_voxels.size();
+        if (n == 0)
+            return;
+        auto pts = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+        auto cols = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+        auto nrms = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         const Eigen::Matrix3f R_dw_f = R_DW.cast<float>();
         size_t idx = 0;
-        for (const auto& [key, v] : dense_voxels) {
-            const float inv_c = 1.0f / float(std::max<uint32_t>(1, v.count));
-            const Eigen::Vector3f p = R_dw_f * (v.pos_sum * inv_c);
-            const Eigen::Vector3f nrm =
-                v.nrm_sum.norm() > 1e-4f ? (R_dw_f * v.nrm_sum.normalized()) : Eigen::Vector3f(0.0f, -1.0f, 0.0f);
-            const Eigen::Vector3f col =
-                v.col_weight > 1e-4f ? (v.col_sum / v.col_weight) : Eigen::Vector3f(0.65f, 0.65f, 0.65f);
-            pp[3 * idx + 0] = p.x();
-            pp[3 * idx + 1] = p.y();
-            pp[3 * idx + 2] = p.z();
-            cp[3 * idx + 0] = std::clamp(col.x(), 0.0f, 1.0f);
-            cp[3 * idx + 1] = std::clamp(col.y(), 0.0f, 1.0f);
-            cp[3 * idx + 2] = std::clamp(col.z(), 0.0f, 1.0f);
-            np[3 * idx + 0] = nrm.x();
-            np[3 * idx + 1] = nrm.y();
-            np[3 * idx + 2] = nrm.z();
-            ++idx;
-        }
-
-        // Lightweight strided subset for state.points/colors so SlamScenePublisher initializes
-        // and maintains the live viewport scene immediately.
-        const size_t sp_stride = std::max<size_t>(1, n / 4096);
-        const size_t n_sp = (n + sp_stride - 1) / sp_stride;
-        auto sp_pts = core::Tensor::empty({n_sp, 3}, core::Device::CPU, core::DataType::Float32);
-        auto sp_cols = core::Tensor::empty({n_sp, 3}, core::Device::CPU, core::DataType::Float32);
-        float* spp = sp_pts.ptr<float>();
-        float* scp = sp_cols.ptr<float>();
-        size_t sp_idx = 0;
-        for (size_t i = 0; i < n && sp_idx < n_sp; i += sp_stride, ++sp_idx) {
-            std::memcpy(spp + 3 * sp_idx, pp + 3 * i, 3 * sizeof(float));
-            std::memcpy(scp + 3 * sp_idx, cp + 3 * i, 3 * sizeof(float));
-        }
-
-        state.points = std::move(sp_pts);
-        state.colors = std::move(sp_cols);
-        state.map_points = n;
-        ++state.bulk_revision;
-        state.depth_points = std::move(pts);
-        state.depth_colors = std::move(cols);
-        state.depth_normals = std::move(nrms);
-        state.depth_point_count = n;
-        ++state.depth_revision;
-        state.depth_completed_ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-        state.depth_map_version = state.map_version;
-        state.depth_surface_stale = false;
-        state.depth_surface_map_version_compatible = true;
-        state.depth_surface_compatible_map_version = state.map_version;
+        appendVoxelMap(near_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
+        appendVoxelMap(far_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
+        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), n, state);
     }
 
 } // namespace lfs::slam::lidar
