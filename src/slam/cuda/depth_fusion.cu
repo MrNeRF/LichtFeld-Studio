@@ -196,18 +196,21 @@ namespace lfs::slam {
                 const float z_u2 = v.depth[pixel - 2 * v.width], z_d2 = v.depth[pixel + 2 * v.width];
                 const float z_ul2 = v.depth[pixel - 2 * v.width - 2], z_ur2 = v.depth[pixel - 2 * v.width + 2];
                 const float z_dl2 = v.depth[pixel + 2 * v.width - 2], z_dr2 = v.depth[pixel + 2 * v.width + 2];
-                const float jump2 = .055f * z;
+                const bool coarse_grid = v.width <= 720 && v.height <= 720;
+                const float jump1 = .055f * z;
+                const float jump2 = (coarse_grid ? .095f : .055f) * z;
+                const float jump2_diag = (coarse_grid ? .115f : .07f) * z;
                 if (!(z_l1 > 0) || !(z_r1 > 0) || !(z_u1 > 0) || !(z_d1 > 0) ||
                     !(z_l2 > 0) || !(z_r2 > 0) || !(z_u2 > 0) || !(z_d2 > 0) ||
                     !(z_ul2 > 0) || !(z_ur2 > 0) || !(z_dl2 > 0) || !(z_dr2 > 0) ||
-                    fabsf(z_l1 - z) > jump2 || fabsf(z_r1 - z) > jump2 ||
-                    fabsf(z_u1 - z) > jump2 || fabsf(z_d1 - z) > jump2 ||
+                    fabsf(z_l1 - z) > jump1 || fabsf(z_r1 - z) > jump1 ||
+                    fabsf(z_u1 - z) > jump1 || fabsf(z_d1 - z) > jump1 ||
                     fabsf(z_l2 - z) > jump2 || fabsf(z_r2 - z) > jump2 ||
                     fabsf(z_u2 - z) > jump2 || fabsf(z_d2 - z) > jump2 ||
-                    fabsf(z_ul2 - z) > .07f * z || fabsf(z_ur2 - z) > .07f * z ||
-                    fabsf(z_dl2 - z) > .07f * z || fabsf(z_dr2 - z) > .07f * z)
+                    fabsf(z_ul2 - z) > jump2_diag || fabsf(z_ur2 - z) > jump2_diag ||
+                    fabsf(z_dl2 - z) > jump2_diag || fabsf(z_dr2 - z) > jump2_diag)
                     return;
-                if (x >= 3 && x < v.width - 3 && y >= 3 && y < v.height - 3) {
+                if (!coarse_grid && x >= 3 && x < v.width - 3 && y >= 3 && y < v.height - 3) {
                     const float z_l3 = v.depth[pixel - 3], z_r3 = v.depth[pixel + 3];
                     const float z_u3 = v.depth[pixel - 3 * v.width], z_d3 = v.depth[pixel + 3 * v.width];
                     const float jump3 = .09f * z;
@@ -240,13 +243,15 @@ namespace lfs::slam {
                     checks.have_up != 0 ? (is_ground ? 0.15f : (far_pixel ? 0.38f : 0.26f)) : 0.24f;
                 if (weight < min_grazing_weight)
                     return;
-                // Tighten 2-px depth cliff rejection for far non-ground edges (kills radial foliage/sky ramps).
+                // Tighten depth cliff rejection for far non-ground edges (kills radial foliage/sky ramps)
+                // while scaling the 2-px tolerance on <=720px working grids so angular slope matching stays invariant.
                 if (far_pixel && !is_ground) {
-                    const float far_jump = 0.032f * z;
-                    if (fabsf(z_l1 - z) > far_jump || fabsf(z_r1 - z) > far_jump ||
-                        fabsf(z_u1 - z) > far_jump || fabsf(z_d1 - z) > far_jump ||
-                        fabsf(z_l2 - z) > far_jump || fabsf(z_r2 - z) > far_jump ||
-                        fabsf(z_u2 - z) > far_jump || fabsf(z_d2 - z) > far_jump)
+                    const float far_jump1 = (coarse_grid ? 0.048f : 0.032f) * z;
+                    const float far_jump2 = (coarse_grid ? 0.085f : 0.032f) * z;
+                    if (fabsf(z_l1 - z) > far_jump1 || fabsf(z_r1 - z) > far_jump1 ||
+                        fabsf(z_u1 - z) > far_jump1 || fabsf(z_d1 - z) > far_jump1 ||
+                        fabsf(z_l2 - z) > far_jump2 || fabsf(z_r2 - z) > far_jump2 ||
+                        fabsf(z_u2 - z) > far_jump2 || fabsf(z_d2 - z) > far_jump2)
                         return;
                 }
                 if (capture)
