@@ -1515,6 +1515,30 @@ TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotat
     }
     EXPECT_EQ(lidar_count, kDense);
 
+    // Large world-coordinate offset (e.g. georeferenced coordinates where raw x / occ_cell >> 2^20):
+    // centroid-relative voxel hashing must preserve the exact same 4 far sparse points.
+    state.visual_points = {};
+    constexpr double kOffsetX = 500000.0;
+    for (auto& c : state.cameras)
+        c.center.x += kOffsetX;
+    for (size_t i = 0; i < kDense; ++i)
+        d_pts[3 * i + 0] += float(kOffsetX);
+    for (size_t i = 0; i < sn; ++i)
+        s_pts[3 * i + 0] += float(kOffsetX);
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    const auto out_shifted = root / "out_shifted";
+    lfs::slam::exportColmapDataset(state, out_shifted, 10000);
+    std::ifstream ply_s(out_shifted / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t shifted_count = 0;
+    while (std::getline(ply_s, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            shifted_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(shifted_count, kDense + 4u);
+
     fs::remove_all(root);
 }
 
