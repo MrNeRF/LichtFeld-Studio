@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "Liczba wyświetlanych klatek interfejsu na sekundę.",
     "view_fps_tooltip": "Liczba renderowanych klatek widoku 3D na sekundę. Statyczny widok może pokazywać 0, gdy interfejs nadal reaguje.",
     "ui": "UI",
-    "view": "Widok"
+    "view": "Widok",
+    "slam": "SLAM",
+    "slam_opening": "Otwieranie",
+    "slam_calibrating": "Kalibracja",
+    "slam_initializing": "Inicjalizacja",
+    "slam_tracking": "Śledzenie",
+    "slam_loop_closure": "Domykanie pętli",
+    "slam_refining": "Dopracowywanie",
+    "slam_colorizing": "Kolorowanie",
+    "slam_frames": "Klatki",
+    "slam_keyframes": "Klatki kluczowe",
+    "slam_points": "Punkty",
+    "slam_loops": "Pętle",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "URL GitHub lub skrót:",

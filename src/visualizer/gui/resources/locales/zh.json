@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "每秒显示的界面帧数。",
     "view_fps_tooltip": "每秒渲染的3D视图帧数。静止视图可能显示为0，此时界面仍可正常响应。",
     "ui": "界面",
-    "view": "视图"
+    "view": "视图",
+    "slam": "SLAM",
+    "slam_opening": "正在打开",
+    "slam_calibrating": "正在标定",
+    "slam_initializing": "正在初始化",
+    "slam_tracking": "正在跟踪",
+    "slam_loop_closure": "回环闭合",
+    "slam_refining": "正在优化",
+    "slam_colorizing": "正在着色",
+    "slam_frames": "帧数",
+    "slam_keyframes": "关键帧",
+    "slam_points": "点数",
+    "slam_loops": "回环",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub URL 或简写：",

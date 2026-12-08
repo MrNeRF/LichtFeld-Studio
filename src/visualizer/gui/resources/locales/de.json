@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "Pro Sekunde angezeigte Benutzeroberflächen-Frames.",
     "view_fps_tooltip": "Pro Sekunde gerenderte Frames der 3D-Ansicht. Eine statische Ansicht kann 0 anzeigen, während die Oberfläche weiterhin reagiert.",
     "ui": "UI",
-    "view": "Ansicht"
+    "view": "Ansicht",
+    "slam": "SLAM",
+    "slam_opening": "Öffnen",
+    "slam_calibrating": "Kalibrieren",
+    "slam_initializing": "Initialisieren",
+    "slam_tracking": "Tracking",
+    "slam_loop_closure": "Schleifenschluss",
+    "slam_refining": "Verfeinern",
+    "slam_colorizing": "Einfärben",
+    "slam_frames": "Bilder",
+    "slam_keyframes": "Keyframes",
+    "slam_points": "Punkte",
+    "slam_loops": "Schleifen",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub-URL oder Kurzform:",

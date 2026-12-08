@@ -7,6 +7,7 @@
 #include "gui/rml_status_bar.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "gui/status_bar_progress.hpp"
+#include "gui/status_bar_slam.hpp"
 #include "gui/status_bar_training.hpp"
 #include "visualizer/app_store.hpp"
 
@@ -32,11 +33,13 @@ namespace lfs::vis::gui {
     public:
         static void attach(RmlStatusBar& status_bar,
                            Rml::Context* context,
-                           Rml::ElementDocument* document) {
+                           Rml::ElementDocument* document,
+                           Rml::DataModelHandle model_handle = {}) {
             assert(context);
             assert(document);
             status_bar.rml_context_ = context;
             status_bar.document_ = document;
+            status_bar.model_handle_ = model_handle;
             status_bar.fit_level_ = 0;
             status_bar.applyFitLevel(0);
             status_bar.updateFpsReservedWidths();
@@ -81,6 +84,26 @@ namespace lfs::vis::gui {
             status_bar.trackRenderedContextFrame(bar_x, bar_y,
                                                  status_bar.overlayHeight());
         }
+
+        static void setTrainingProgressActive(RmlStatusBar& status_bar, const bool active) {
+            status_bar.training_progress_active_ = active;
+        }
+
+        static size_t saveStepHover(const RmlStatusBar& status_bar) {
+            return status_bar.save_step_interaction_.hover_step;
+        }
+
+        static bool saveStepDragging(const RmlStatusBar& status_bar) {
+            return status_bar.save_step_interaction_.dragging;
+        }
+
+        static bool updateContent(RmlStatusBar& status_bar, const PanelDrawContext& ctx) {
+            return status_bar.updateContent(ctx);
+        }
+
+        static const RmlStatusBar::ModelState& model(const RmlStatusBar& status_bar) {
+            return status_bar.model_;
+        }
     };
 
 } // namespace lfs::vis::gui
@@ -122,7 +145,8 @@ namespace {
         std::string safe_mode_text = "Safe Mode";
         std::string mode_text = "Training (Default/3DGS)";
         std::string mode_color = "#ffffff";
-        bool show_training = true;
+        bool show_progress = true;
+        bool progress_interactive = true;
         bool progress_miner = false;
         bool progress_tessle = false;
         std::string tessle_left = "0dp";
@@ -140,15 +164,20 @@ namespace {
         std::string progress_width = "50%";
         std::string progress_text_left = "0dp";
         std::string progress_text = "50%";
+        bool show_step_metric = true;
         std::string step_label = "Step:";
         std::string step_value = "15000/30000";
+        bool show_loss_metric = true;
         std::string loss_label = "Loss:";
         std::string loss_value = "0.1234";
         bool show_eval_metrics = true;
         std::string eval_metrics_value = "PSNR 31.25 / SSIM 0.9876";
+        bool show_gaussians_metric = true;
         std::string gaussians_label = "Gaussians";
         std::string gaussians_value = "1.25M/1.50M";
+        bool show_time_metric = true;
         std::string time_value = "1:23:45";
+        bool show_eta = true;
         std::string eta_label = "ETA:";
         std::string eta_value = "2:34:56";
         bool show_splats = false;
@@ -262,7 +291,8 @@ namespace {
             bound &= constructor.Bind("safe_mode_text", &model_.safe_mode_text);
             bound &= constructor.Bind("mode_text", &model_.mode_text);
             bound &= constructor.Bind("mode_color", &model_.mode_color);
-            bound &= constructor.Bind("show_training", &model_.show_training);
+            bound &= constructor.Bind("show_progress", &model_.show_progress);
+            bound &= constructor.Bind("progress_interactive", &model_.progress_interactive);
             bound &= constructor.Bind("progress_miner", &model_.progress_miner);
             bound &= constructor.Bind("progress_tessle", &model_.progress_tessle);
             bound &= constructor.Bind("tessle_left", &model_.tessle_left);
@@ -280,15 +310,20 @@ namespace {
             bound &= constructor.Bind("progress_width", &model_.progress_width);
             bound &= constructor.Bind("progress_text_left", &model_.progress_text_left);
             bound &= constructor.Bind("progress_text", &model_.progress_text);
+            bound &= constructor.Bind("show_step_metric", &model_.show_step_metric);
             bound &= constructor.Bind("step_label", &model_.step_label);
             bound &= constructor.Bind("step_value", &model_.step_value);
+            bound &= constructor.Bind("show_loss_metric", &model_.show_loss_metric);
             bound &= constructor.Bind("loss_label", &model_.loss_label);
             bound &= constructor.Bind("loss_value", &model_.loss_value);
             bound &= constructor.Bind("show_eval_metrics", &model_.show_eval_metrics);
             bound &= constructor.Bind("eval_metrics_value", &model_.eval_metrics_value);
+            bound &= constructor.Bind("show_gaussians_metric", &model_.show_gaussians_metric);
             bound &= constructor.Bind("gaussians_label", &model_.gaussians_label);
             bound &= constructor.Bind("gaussians_value", &model_.gaussians_value);
+            bound &= constructor.Bind("show_time_metric", &model_.show_time_metric);
             bound &= constructor.Bind("time_value", &model_.time_value);
+            bound &= constructor.Bind("show_eta", &model_.show_eta);
             bound &= constructor.Bind("eta_label", &model_.eta_label);
             bound &= constructor.Bind("eta_value", &model_.eta_value);
             bound &= constructor.Bind("show_splats", &model_.show_splats);
@@ -351,7 +386,7 @@ namespace {
             ASSERT_TRUE(document_->SetProperty("height", "22px"));
             document_->Show();
             context_->Update();
-            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_);
+            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_, model_handle_);
         }
 
         void TearDown() override {
@@ -489,7 +524,7 @@ namespace {
             document_->SetProperty("height", std::format("{}px", height));
             context_->SetDimensions({static_cast<int>(2400 * scale), height});
             context_->Update();
-            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_);
+            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_, model_handle_);
             auto* ui = document_->GetElementById("fps-value");
             model_.fps_value = "144";
             model_handle_.DirtyVariable("fps_value");
@@ -623,7 +658,7 @@ namespace {
             context_->SetDimensions({static_cast<int>(2400 * scale), static_cast<int>(22 * scale)});
             document_->SetProperty("height", std::format("{}px", 22 * scale));
             context_->Update();
-            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_);
+            lfs::vis::gui::RmlStatusBarTestAccess::attach(status_bar_, context_, document_, model_handle_);
             for (const char* id : {"fps-value", "fps-view-value"}) {
                 auto* value = document_->GetElementById(id);
                 auto* caption = value->GetParentNode()->QuerySelector(".fps-caption");
@@ -737,7 +772,270 @@ namespace {
         expectStatus(lfs::vis::FinishReason::Completed, "status.complete", palette_.success);
     }
 
+    TEST_F(StatusBarFitTest, SlamModeKeepsSingleLineNonOverlappingLayoutAcrossWidths) {
+        model_.mode_text = "SLAM (Tracking)";
+        model_.show_progress = true;
+        model_.progress_interactive = false;
+        model_.progress_width = "42%";
+        model_.progress_text = "42%";
+        model_.show_step_metric = true;
+        model_.step_label = "Frames";
+        model_.step_value = "1,438 (2/3)";
+        model_.show_loss_metric = true;
+        model_.loss_label = "Keyframes";
+        model_.loss_value = "198";
+        model_.show_eval_metrics = true;
+        model_.eval_metrics_value = "Loops 4 / LiDAR 1.8 cm";
+        model_.show_gaussians_metric = true;
+        model_.gaussians_label = "Points";
+        model_.gaussians_value = "2.40M";
+        model_.show_time_metric = true;
+        model_.time_value = "0:42";
+        model_.show_eta = true;
+        model_.eta_label = "ETA";
+        model_.eta_value = "0:58";
+        model_handle_.DirtyAllVariables();
+        context_->Update();
+
+        auto* progress = document_->GetElementById("progress-container");
+        ASSERT_NE(progress, nullptr);
+        EXPECT_FALSE(progress->IsClassSet("interactive"));
+
+        const std::vector<int> widths = {2400, 1600, 1200, 900, 700, 500, 320};
+        for (const int width : widths) {
+            SCOPED_TRACE(width);
+            context_->SetDimensions({width, 22});
+            context_->Update();
+            lfs::vis::gui::RmlStatusBarTestAccess::fit(status_bar_);
+            assertNoVerticalOverflow(document_);
+            assertFlexSiblingsDoNotOverlap(document_);
+        }
+    }
+
+    TEST_F(StatusBarFitTest, SlamModeDisablesSaveStepInteraction) {
+        using lfs::vis::gui::RmlStatusBarTestAccess;
+        model_.show_progress = true;
+        model_.progress_interactive = false;
+        model_handle_.DirtyAllVariables();
+        context_->Update();
+        RmlStatusBarTestAccess::setTrainingProgressActive(status_bar_, false);
+
+        auto* progress = document_->GetElementById("progress-container");
+        ASSERT_NE(progress, nullptr);
+        const auto offset = progress->GetAbsoluteOffset(Rml::BoxArea::Border);
+        lfs::vis::gui::PanelInputState input{};
+        input.mouse_x = offset.x + progress->GetOffsetWidth() * 0.5f;
+        input.mouse_y = offset.y + progress->GetOffsetHeight() * 0.5f;
+        input.mouse_clicked[0] = true;
+        input.mouse_down[0] = true;
+        status_bar_.processInput(input, 0, 0, 2400, 22);
+        EXPECT_FALSE(RmlStatusBarTestAccess::saveStepDragging(status_bar_));
+        EXPECT_EQ(RmlStatusBarTestAccess::saveStepHover(status_bar_), 0u);
+    }
+
     TEST_F(StatusBarTrainingTest, StoredCompletedSessionWithoutTrainerKeepsSuccessPresentation) {
         expectStatus(lfs::vis::FinishReason::None, "status.complete", palette_.success);
+    }
+
+    class StatusBarSlamTest : public ::testing::Test {
+    protected:
+        lfs::vis::ThemePalette palette_{};
+
+        void SetUp() override {
+            palette_.warning = {0.95f, 0.72f, 0.2f, 1.0f};
+            palette_.success = {0.1f, 0.8f, 0.2f, 1.0f};
+            palette_.text_dim = {0.4f, 0.4f, 0.4f, 1.0f};
+            palette_.error = {0.9f, 0.1f, 0.1f, 1.0f};
+        }
+    };
+
+    TEST_F(StatusBarSlamTest, ProgressIsMonotonicAcrossPhases) {
+        using Phase = lfs::vis::AppStore::SlamStatusPhase;
+        using lfs::vis::gui::computeSlamProgress;
+
+        float prev = 0.0f;
+        const auto opening = computeSlamProgress(Phase::Opening, 0.98, 0.0, 60.0, 0.0, -1.0, 0, 0, 0, prev);
+        EXPECT_GT(opening.progress, 0.0f);
+        EXPECT_LE(opening.progress, 0.05f);
+        prev = opening.progress;
+
+        // Transitioning to tracking at t=0.03s must never jump backwards.
+        const auto track_start = computeSlamProgress(Phase::Tracking, 1.0, 0.03, 60.0, 0.0, -1.0, 1, 0, 0, prev);
+        EXPECT_GE(track_start.progress, prev);
+        prev = track_start.progress;
+
+        const auto track_mid = computeSlamProgress(Phase::Tracking, 1.0, 30.0, 60.0, 0.0, -1.0, 900, 0, 0, prev);
+        EXPECT_NEAR(track_mid.progress, 0.05f + 0.85f * 0.5f, 1e-3f);
+        EXPECT_NEAR(track_mid.track_ratio, 0.5f, 1e-3f);
+        prev = track_mid.progress;
+
+        const auto loop = computeSlamProgress(Phase::LoopClosure, 1.0, 60.0, 60.0, 0.0, -1.0, 1800, 0, 0, prev);
+        EXPECT_GT(loop.progress, prev);
+        prev = loop.progress;
+
+        const auto refine = computeSlamProgress(Phase::Refining, 1.0, 60.0, 60.0, 0.0, -1.0, 1800, 5, 10, prev);
+        EXPECT_GT(refine.progress, prev);
+        prev = refine.progress;
+
+        const auto color = computeSlamProgress(Phase::Colorizing, 1.0, 60.0, 60.0, 0.0, -1.0, 1800, 10, 10, prev);
+        EXPECT_GE(color.progress, prev);
+        prev = color.progress;
+
+        const auto done = computeSlamProgress(Phase::Finished, 1.0, 60.0, 60.0, 0.0, -1.0, 1800, 10, 10, prev);
+        EXPECT_FLOAT_EQ(done.progress, 1.0f);
+
+        // Stopped and Error preserve previous progress instead of jumping to 100%.
+        const auto stopped = computeSlamProgress(Phase::Stopped, 1.0, 30.0, 60.0, 0.0, -1.0, 900, 0, 0, 0.48f);
+        EXPECT_FLOAT_EQ(stopped.progress, 0.48f);
+        const auto errored = computeSlamProgress(Phase::Error, 1.0, 30.0, 60.0, 0.0, -1.0, 900, 0, 0, 0.48f);
+        EXPECT_FLOAT_EQ(errored.progress, 0.48f);
+    }
+
+    TEST_F(StatusBarSlamTest, TrimmedRangeNormalizesTrackingProgress) {
+        using Phase = lfs::vis::AppStore::SlamStatusPhase;
+        using lfs::vis::gui::computeSlamProgress;
+
+        const auto mid = computeSlamProgress(Phase::Tracking, 1.0, 60.0, 120.0, 30.0, 90.0, 900, 0, 0, 0.05f);
+        EXPECT_NEAR(mid.track_ratio, 0.5f, 1e-3f);
+        EXPECT_NEAR(mid.progress, 0.05f + 0.85f * 0.5f, 1e-3f);
+    }
+
+    TEST_F(StatusBarSlamTest, PhasePresentationAndEtaFollowState) {
+        using Phase = lfs::vis::AppStore::SlamStatusPhase;
+        using lfs::vis::gui::computeSlamEtaSeconds;
+        using lfs::vis::gui::liveSlamElapsedSeconds;
+        using lfs::vis::gui::slamPhasePresentation;
+
+        const auto cal = slamPhasePresentation(Phase::Opening, false, "Calibrating rig", palette_);
+        EXPECT_STREQ(cal.label_key, "status_bar.slam_calibrating");
+        EXPECT_TRUE(cal.show_progress_bar);
+
+        const auto paused = slamPhasePresentation(Phase::Tracking, true, "Tracking", palette_);
+        EXPECT_STREQ(paused.label_key, "status.paused");
+        EXPECT_TRUE(paused.show_progress_bar);
+
+        const auto stopped = slamPhasePresentation(Phase::Stopped, false, "Stopped", palette_);
+        EXPECT_STREQ(stopped.label_key, "status.stopped");
+        EXPECT_FALSE(stopped.show_progress_bar);
+
+        const auto finished = slamPhasePresentation(Phase::Finished, false, "Finished", palette_);
+        EXPECT_STREQ(finished.label_key, "status.complete");
+        EXPECT_TRUE(finished.show_progress_bar);
+
+        EXPECT_LT(computeSlamEtaSeconds(Phase::Opening, true, 0.0f, 5.0f, 0.0f, 0.0f), 0.0f);
+        EXPECT_NEAR(computeSlamEtaSeconds(Phase::Tracking, true, 0.25f, 12.0f, 2.0f, 0.0f), 30.0f, 1e-3f);
+        EXPECT_LT(computeSlamEtaSeconds(Phase::Refining, true, 1.0f, 40.0f, 2.0f, 0.0f), 0.0f);
+        EXPECT_FLOAT_EQ(computeSlamEtaSeconds(Phase::Finished, false, 1.0f, 45.0f, 2.0f, 0.0f), 0.0f);
+
+        lfs::vis::AppStore::SlamProgressState running_state;
+        running_state.running = true;
+        running_state.paused = false;
+        running_state.elapsed_seconds = 10.0f;
+        running_state.updated_at_ns = 1'000'000'000LL;
+        EXPECT_NEAR(liveSlamElapsedSeconds(running_state, 3'500'000'000LL), 12.5f, 1e-3f);
+
+        running_state.paused = true;
+        EXPECT_NEAR(liveSlamElapsedSeconds(running_state, 9'000'000'000LL), 10.0f, 1e-3f);
+    }
+
+    TEST(AppStoreSlamProgressTest, OwnerGuardPreventsStaleClear) {
+        int owner_a = 0;
+        int owner_b = 0;
+        lfs::vis::clearSlamProgressState(nullptr);
+
+        lfs::vis::AppStore::SlamProgressState state_a;
+        state_a.active = true;
+        state_a.running = true;
+        state_a.session_id = 1;
+        lfs::vis::setSlamProgressState(&owner_a, state_a);
+        EXPECT_TRUE(lfs::vis::app_store().slam_progress_state.get().active);
+
+        lfs::vis::AppStore::SlamProgressState state_b;
+        state_b.active = true;
+        state_b.running = true;
+        state_b.session_id = 2;
+        lfs::vis::setSlamProgressState(&owner_b, state_b);
+
+        // Destroying old publisher A must not clear active session B.
+        lfs::vis::clearSlamProgressState(&owner_a);
+        EXPECT_EQ(lfs::vis::app_store().slam_progress_state.get().session_id, 2u);
+        EXPECT_TRUE(lfs::vis::app_store().slam_progress_state.get().active);
+
+        lfs::vis::clearSlamProgressState(&owner_b);
+        EXPECT_FALSE(lfs::vis::app_store().slam_progress_state.get().active);
+    }
+
+    TEST_F(StatusBarFitTest, UpdateContentPopulatesSlamProgressBarAndMetrics) {
+        using lfs::vis::AppStore;
+        using lfs::vis::gui::RmlStatusBarTestAccess;
+
+        auto& loc = lfs::event::LocalizationManager::getInstance();
+        const auto locales = std::filesystem::path(PROJECT_ROOT_PATH) /
+                             "src/visualizer/gui/resources/locales";
+        ASSERT_TRUE(loc.initialize(locales.string()));
+        ASSERT_TRUE(loc.setLanguage("en"));
+
+        int owner = 0;
+        lfs::vis::clearSlamProgressState(nullptr);
+
+        AppStore::SlamProgressState slam;
+        slam.active = true;
+        slam.running = true;
+        slam.paused = false;
+        slam.phase = AppStore::SlamStatusPhase::Tracking;
+        slam.state_label = "Tracking";
+        slam.progress = 0.45f;
+        slam.frames = 412;
+        slam.tracked_frames = 410;
+        slam.keyframes = 68;
+        slam.map_points = 1'250'000;
+        slam.loop_closures = 2;
+        slam.active_video_index = 1;
+        slam.video_count = 2;
+        slam.reprojection_median_px = 0.62;
+        slam.elapsed_seconds = 25.0f;
+        slam.estimated_remaining_seconds = 30.0f;
+        slam.session_id = 42;
+        lfs::vis::setSlamProgressState(&owner, slam);
+
+        lfs::vis::gui::PanelDrawContext ctx{};
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        const auto& m = RmlStatusBarTestAccess::model(status_bar_);
+        EXPECT_EQ(m.mode_text, "SLAM (Tracking)");
+        EXPECT_TRUE(m.show_progress);
+        EXPECT_FALSE(m.progress_interactive);
+        EXPECT_EQ(m.progress_width, "45%");
+        EXPECT_EQ(m.progress_text, "45%");
+        EXPECT_TRUE(m.show_step_metric);
+        EXPECT_EQ(m.step_label, "Frames");
+        EXPECT_EQ(m.step_value, "412 (2/2)");
+        EXPECT_TRUE(m.show_loss_metric);
+        EXPECT_EQ(m.loss_label, "Keyframes");
+        EXPECT_EQ(m.loss_value, "68");
+        EXPECT_TRUE(m.show_eval_metrics);
+        EXPECT_EQ(m.eval_metrics_value, "Loops 2 / 0.62 px");
+        EXPECT_TRUE(m.show_gaussians_metric);
+        EXPECT_EQ(m.gaussians_label, "Points");
+        EXPECT_EQ(m.gaussians_value, "1.25M");
+        EXPECT_TRUE(m.show_time_metric);
+        EXPECT_EQ(m.time_value, "0:25");
+        EXPECT_TRUE(m.show_eta);
+        EXPECT_EQ(m.eta_value, "0:30");
+
+        // Paused SLAM keeps the progress bar visible with Paused label.
+        slam.paused = true;
+        lfs::vis::setSlamProgressState(&owner, slam);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        EXPECT_EQ(m.mode_text, "SLAM (Paused)");
+        EXPECT_TRUE(m.show_progress);
+        EXPECT_FALSE(m.progress_interactive);
+
+        // Clearing SLAM restores empty idle state.
+        lfs::vis::clearSlamProgressState(&owner);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        EXPECT_EQ(m.mode_text, "Empty");
+        EXPECT_FALSE(m.show_progress);
+
+        loc.reset();
     }
 } // namespace

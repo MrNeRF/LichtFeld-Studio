@@ -210,6 +210,69 @@ namespace lfs::vis {
             }
         };
 
+        enum class SlamStatusPhase : std::uint8_t {
+            Idle = 0,
+            Opening = 1,
+            Initializing = 2,
+            Tracking = 3,
+            LoopClosure = 4,
+            Refining = 5,
+            Colorizing = 6,
+            Finished = 7,
+            Stopped = 8,
+            Error = 9,
+        };
+
+        struct LFS_VIS_API SlamProgressState {
+            bool active = false;
+            bool running = false;
+            bool paused = false;
+            SlamStatusPhase phase = SlamStatusPhase::Idle;
+            std::string state_label;
+            std::string root_uuid;
+            float progress = 0.0f;
+            std::size_t frames = 0;
+            std::size_t tracked_frames = 0;
+            std::size_t keyframes = 0;
+            std::size_t map_points = 0;
+            std::size_t loop_closures = 0;
+            std::size_t active_video_index = 0;
+            std::size_t video_count = 1;
+            double timestamp = 0.0;
+            double duration = 0.0;
+            double reprojection_median_px = 0.0;
+            double lidar_rmse_m = 0.0;
+            float elapsed_seconds = 0.0f;
+            float estimated_remaining_seconds = -1.0f;
+            std::int64_t updated_at_ns = 0;
+            std::uint64_t session_id = 0;
+
+            [[nodiscard]] bool operator==(const SlamProgressState& other) const noexcept {
+                return active == other.active &&
+                       running == other.running &&
+                       paused == other.paused &&
+                       phase == other.phase &&
+                       state_label == other.state_label &&
+                       root_uuid == other.root_uuid &&
+                       std::abs(progress - other.progress) <= 0.0005f &&
+                       frames == other.frames &&
+                       tracked_frames == other.tracked_frames &&
+                       keyframes == other.keyframes &&
+                       map_points == other.map_points &&
+                       loop_closures == other.loop_closures &&
+                       active_video_index == other.active_video_index &&
+                       video_count == other.video_count &&
+                       std::abs(timestamp - other.timestamp) <= 0.01 &&
+                       std::abs(duration - other.duration) <= 0.01 &&
+                       std::abs(reprojection_median_px - other.reprojection_median_px) <= 0.005 &&
+                       std::abs(lidar_rmse_m - other.lidar_rmse_m) <= 0.0005 &&
+                       std::abs(elapsed_seconds - other.elapsed_seconds) <= 0.05f &&
+                       std::abs(estimated_remaining_seconds - other.estimated_remaining_seconds) <= 0.25f &&
+                       updated_at_ns == other.updated_at_ns &&
+                       session_id == other.session_id;
+            }
+        };
+
         enum Field : std::uint32_t {
             Iteration = 1,
             TotalIterations,
@@ -249,6 +312,7 @@ namespace lfs::vis {
             AlignStateGeneration,
             ScaleDistanceStateGeneration,
             VrStateValue,
+            SlamProgressStateValue,
         };
 
         AppStore();
@@ -294,6 +358,7 @@ namespace lfs::vis {
         lfs::core::reactive::Observable<std::uint64_t> align_state_generation;
         lfs::core::reactive::Observable<std::uint64_t> scale_distance_state_generation;
         lfs::core::reactive::Observable<VrState> vr_state;
+        lfs::core::reactive::Observable<SlamProgressState> slam_progress_state;
 
     private:
         lfs::core::reactive::Store store_;
@@ -304,5 +369,7 @@ namespace lfs::vis {
     LFS_VIS_API void publish_scale_distance_state_generation();
     LFS_VIS_API void publish_language_generation();
     LFS_VIS_API void publish_viewport_toolbar_generation();
+    LFS_VIS_API void setSlamProgressState(const void* owner, AppStore::SlamProgressState state);
+    LFS_VIS_API void clearSlamProgressState(const void* owner);
 
 } // namespace lfs::vis

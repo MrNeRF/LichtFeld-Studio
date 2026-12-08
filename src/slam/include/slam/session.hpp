@@ -474,6 +474,7 @@ namespace lfs::slam {
         size_t orientation_samples = 0, orientation_predictions = 0;
         size_t acceleration_predictions = 0;
         double timestamp = 0, duration = 0, rmse = 0, processing_ms = 0;
+        double progress_start_time = 0.0, progress_end_time = -1.0;
         double lidar_rmse_m = 0;
         double reprojection_median_px = 0;
         double feature_ms = 0, tracking_ms = 0, publish_ms = 0;

@@ -101,7 +101,7 @@ namespace lfs::vis::gui {
             float h = 0.0f;
         };
 
-        bool updateContent(const PanelDrawContext& ctx);
+        LFS_VIS_API bool updateContent(const PanelDrawContext& ctx);
         bool updateTheme();
         bool layoutFits(float reserve_px) const;
         LFS_VIS_API void fitToAvailableWidth(bool allow_expand);
@@ -204,7 +204,8 @@ namespace lfs::vis::gui {
             std::string safe_mode_text;
             std::string mode_text;
             std::string mode_color;
-            bool show_training = false;
+            bool show_progress = false;
+            bool progress_interactive = false;
             bool progress_miner = false;
             bool progress_tessle = false;
             std::string tessle_left = "0dp";
@@ -223,15 +224,20 @@ namespace lfs::vis::gui {
             std::string progress_text_left = "0dp";
             std::string progress_text;
             std::string progress_markers_rml;
+            bool show_step_metric = false;
             std::string step_label;
             std::string step_value;
+            bool show_loss_metric = false;
             std::string loss_label;
             std::string loss_value;
             bool show_eval_metrics = false;
             std::string eval_metrics_value;
+            bool show_gaussians_metric = false;
             std::string gaussians_label;
             std::string gaussians_value;
+            bool show_time_metric = false;
             std::string time_value;
+            bool show_eta = false;
             std::string eta_label;
             std::string eta_value;
             bool show_splats = false;
@@ -294,6 +300,8 @@ namespace lfs::vis::gui {
         bool model_animation_active_ = false;
         bool rml_animation_active_ = false;
         bool animation_active_ = false;
+        bool training_progress_active_ = false;
+        std::uint64_t last_slam_session_id_ = 0;
         std::vector<lfs::core::reactive::SubscriptionToken> subscriptions_;
         int fit_level_ = 0;
         float last_dp_ratio_ = 0.0f;
