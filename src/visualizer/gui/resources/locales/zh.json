@@ -4439,6 +4439,13 @@
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
     "err_export_failed": "Export failed: {error}",
-    "slam_hide_options": "隐藏选项"
+    "slam_hide_options": "隐藏选项",
+    "slam_fps": "SLAM 帧率",
+    "dataset_frames_label": "数据集帧选择",
+    "fs_sharp_only": "仅清晰帧",
+    "fs_spatial": "空间分布",
+    "fs_min_sharpness": "清晰度",
+    "fs_max_overlap": "最大重叠",
+    "fs_max_frames": "最大帧数"
   }
 }

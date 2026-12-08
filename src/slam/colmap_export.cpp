@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "colmap_export.hpp"
+#include "io/sharpness_score.hpp"
 #include "video.hpp"
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <core/camera.hpp>
+#include <core/camera_selection_algorithms.hpp>
 #include <core/camera_types.h>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -25,8 +27,11 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -586,17 +591,515 @@ namespace lfs::slam {
             core::free_image(data);
             core::save_image_u8(destination, rotateImageU8Clockwise(tensor, cw_turns), quality);
         }
+
+        struct SpatialCameraSnapshot {
+            bool pose_valid = false;
+            glm::vec3 center{0.0f};
+            glm::vec3 forward{0.0f, 0.0f, 1.0f};
+            float fov = 1.1f;
+        };
+
+        float computeTensorSharpness(const core::Tensor& rgb) {
+            if (!rgb.is_valid() || rgb.ndim() != 3 || rgb.shape()[2] != 3 || rgb.dtype() != core::DataType::UInt8)
+                return 0.0f;
+            const auto cpu = rgb.device() == core::Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
+            const int h = static_cast<int>(cpu.shape()[0]);
+            const int w = static_cast<int>(cpu.shape()[1]);
+            if (w < 3 || h < 3)
+                return 0.0f;
+            return static_cast<float>(
+                io::computeSharpnessScore(cpu.ptr<uint8_t>(), w, h, io::SharpnessAlgorithm::COMBINED));
+        }
+
+        float computeImageFileSharpness(const std::filesystem::path& path) {
+            if (path.empty())
+                return 0.0f;
+            try {
+                auto [data, w, h, c] = core::load_image(path);
+                if (!data)
+                    return 0.0f;
+                float score = 0.0f;
+                if (w >= 3 && h >= 3 && c == 3) {
+                    score = static_cast<float>(
+                        io::computeSharpnessScore(data, w, h, io::SharpnessAlgorithm::COMBINED));
+                }
+                core::free_image(data);
+                return score;
+            } catch (const std::exception& e) {
+                LOG_WARN("Frame sharpness skipped unreadable image '{}': {}", core::path_to_utf8(path), e.what());
+                return 0.0f;
+            }
+        }
+
+        float estimateSampleFovRad(const Snapshot& state, const CameraSample& sample) {
+            if (state.lens_count >= 2 && !sample.depth_rectified)
+                return 2.2f;
+            const int w = sample.image_width > 0 ? sample.image_width
+                                                 : (sample.colmap_width > 0 ? sample.colmap_width : state.image_width);
+            double fx = sample.fx > 0.0 ? sample.fx : state.fx;
+            if (fx <= 0.0 && !sample.colmap_params.empty() && sample.colmap_params[0] > 0.0)
+                fx = sample.colmap_params[0];
+            if (w > 0 && fx > 0.0) {
+                const double fov = 2.0 * std::atan(0.5 * double(w) / fx);
+                if (std::isfinite(fov))
+                    return static_cast<float>(std::clamp(fov, 0.45, 2.4));
+            }
+            return 1.1f;
+        }
+
+        std::vector<const CameraSample*> collectEligibleExportSamples(
+            const Snapshot& state,
+            const std::vector<CameraSample>& display_cameras) {
+            const auto is_live = [&](uint32_t id) {
+                return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
+            };
+            const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
+            const auto resolve_sample_video = [&](const CameraSample& c) -> std::filesystem::path {
+                if (!c.source_video_path.empty())
+                    return c.source_video_path;
+                if (c.source_video_index < state.source_video_paths.size() &&
+                    !state.source_video_paths[c.source_video_index].empty())
+                    return state.source_video_paths[c.source_video_index];
+                return multi_video ? std::filesystem::path{} : state.source_video_path;
+            };
+            std::unordered_map<std::string, bool> file_exists_cache;
+            const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
+                if (p.empty())
+                    return false;
+                const std::string key = core::path_to_utf8(p);
+                if (const auto it = file_exists_cache.find(key); it != file_exists_cache.end())
+                    return it->second;
+                std::error_code ec;
+                const bool exists = lfs::core::native_fs::is_regular_file(p, ec);
+                file_exists_cache.emplace(key, exists);
+                return exists;
+            };
+
+            std::vector<const CameraSample*> candidates;
+            if (state.lens_count == 2) {
+                for (const auto& c : display_cameras) {
+                    if (is_live(c.id))
+                        continue;
+                    if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
+                        (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
+                         file_exists_cached(resolve_sample_video(c)))) {
+                        candidates.push_back(&c);
+                    }
+                }
+                if (candidates.size() < 2) {
+                    candidates.clear();
+                    for (const auto& c : state.depth_cameras) {
+                        if (c.depth_rectified && file_exists_cached(c.image_path))
+                            candidates.push_back(&c);
+                    }
+                }
+            } else {
+                for (const auto& c : display_cameras) {
+                    if (is_live(c.id))
+                        continue;
+                    if (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
+                        file_exists_cached(resolve_sample_video(c))) {
+                        candidates.push_back(&c);
+                    }
+                }
+            }
+            return candidates;
+        }
+
+        float computeMedianCameraSpacing(const std::vector<SpatialCameraSnapshot>& cameras) {
+            std::vector<float> positions;
+            positions.reserve(cameras.size() * 3);
+            for (const auto& c : cameras) {
+                if (c.pose_valid) {
+                    positions.insert(positions.end(), {c.center.x, c.center.y, c.center.z});
+                }
+            }
+            const size_t n = positions.size() / 3;
+            if (n < 2)
+                return 1.0f;
+            core::camera_selection::CameraSelectionPointCloud cloud{positions.data(), n};
+            core::camera_selection::CameraSelectionKDTree tree(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
+            tree.buildIndex();
+            std::vector<float> distances;
+            distances.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                std::array<size_t, 2> idx{};
+                std::array<float, 2> sq{};
+                nanoflann::KNNResultSet<float> res(2);
+                res.init(idx.data(), sq.data());
+                tree.findNeighbors(res, positions.data() + i * 3, nanoflann::SearchParameters(0));
+                if (res.size() == 2 && sq[1] > 1.e-18f)
+                    distances.push_back(std::sqrt(sq[1]));
+            }
+            if (distances.empty())
+                return 1.0f;
+            std::sort(distances.begin(), distances.end());
+            return std::max(distances[distances.size() / 2], 1.e-6f);
+        }
     } // namespace
+
+    DatasetFrameProposal proposeDatasetKeyframes(
+        const Snapshot& state,
+        const DatasetFrameSelectionOptions& options,
+        std::unordered_map<uint32_t, float>* sharpness_cache) {
+        DatasetFrameProposal proposal;
+        const auto display_cameras = state.displayCameras();
+        const auto candidates = collectEligibleExportSamples(state, display_cameras);
+        if (candidates.empty())
+            return proposal;
+
+        struct ExposureUnit {
+            std::vector<const CameraSample*> samples;
+            float sharpness = 0.0f;
+            SpatialCameraSnapshot spatial;
+            size_t chrono_index = 0;
+        };
+
+        std::vector<ExposureUnit> units;
+        const bool group_rig_pairs =
+            state.lens_count >= 2 && !candidates.empty() && !candidates.front()->depth_rectified;
+        if (group_rig_pairs) {
+            std::map<std::pair<uint32_t, uint64_t>, size_t> pair_to_unit;
+            for (const auto* s : candidates) {
+                const auto key = std::make_pair(s->source_video_index, s->pair_index);
+                auto [it, ins] = pair_to_unit.emplace(key, units.size());
+                if (ins) {
+                    ExposureUnit u;
+                    u.chrono_index = units.size();
+                    units.push_back(std::move(u));
+                }
+                units[it->second].samples.push_back(s);
+            }
+        } else {
+            units.reserve(candidates.size());
+            for (const auto* s : candidates) {
+                ExposureUnit u;
+                u.samples.push_back(s);
+                u.chrono_index = units.size();
+                units.push_back(std::move(u));
+            }
+        }
+
+        proposal.total_keyframes = units.size();
+        if (!options.enabled || units.size() <= 2) {
+            proposal.proposed_keyframes = units.size();
+            proposal.selected_camera_ids.reserve(candidates.size());
+            for (const auto& u : units) {
+                for (const auto* s : u.samples)
+                    proposal.selected_camera_ids.push_back(s->id);
+            }
+            return proposal;
+        }
+
+        // Evaluate COMBINED sharpness on every uncached candidate sample (reusing in-memory RGB tensors
+        // first, then persisted camera image files in parallel, then batched native video decode).
+        std::vector<float> sample_scores(candidates.size(), -1.0f);
+        std::vector<size_t> uncached_indices;
+        uncached_indices.reserve(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const uint32_t id = candidates[i]->id;
+            if (sharpness_cache) {
+                if (const auto it = sharpness_cache->find(id); it != sharpness_cache->end() && it->second >= 0.0f) {
+                    sample_scores[i] = it->second;
+                    continue;
+                }
+            }
+            uncached_indices.push_back(i);
+        }
+
+        if (!uncached_indices.empty()) {
+            const auto file_exists = [](const std::filesystem::path& p) {
+                if (p.empty())
+                    return false;
+                std::error_code ec;
+                return lfs::core::native_fs::is_regular_file(p, ec);
+            };
+            std::vector<size_t> need_video_indices;
+            std::mutex video_idx_mutex;
+            tbb::parallel_for(
+                tbb::blocked_range<size_t>(0, uncached_indices.size()),
+                [&](const tbb::blocked_range<size_t>& r) {
+                    for (size_t k = r.begin(); k < r.end(); ++k) {
+                        const size_t idx = uncached_indices[k];
+                        const auto* s = candidates[idx];
+                        float score = 0.0f;
+                        if (s->image_rgb.is_valid()) {
+                            score = computeTensorSharpness(s->image_rgb);
+                        } else if (s->physical_rgb.is_valid()) {
+                            score = computeTensorSharpness(s->physical_rgb);
+                        } else if (file_exists(s->image_path)) {
+                            score = computeImageFileSharpness(s->image_path);
+                        } else if (file_exists(s->source_image_path)) {
+                            score = computeImageFileSharpness(s->source_image_path);
+                        } else {
+                            std::lock_guard lock(video_idx_mutex);
+                            need_video_indices.push_back(idx);
+                            continue;
+                        }
+                        sample_scores[idx] = score;
+                    }
+                });
+
+            if (!need_video_indices.empty()) {
+                const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
+                const auto resolve_video = [&](const CameraSample& c) -> std::pair<std::filesystem::path, bool> {
+                    if (!c.source_video_path.empty())
+                        return {c.source_video_path, true};
+                    if (c.source_video_index < state.source_video_paths.size() &&
+                        !state.source_video_paths[c.source_video_index].empty())
+                        return {state.source_video_paths[c.source_video_index], true};
+                    if (multi_video)
+                        return {{}, false};
+                    return {state.source_video_path, false};
+                };
+                std::map<std::pair<std::string, int>, VideoExtractGroup> groups;
+                for (const size_t idx : need_video_indices) {
+                    const auto* s = candidates[idx];
+                    const auto [vp, is_per_clip] = resolve_video(*s);
+                    (void)is_per_clip;
+                    if (!file_exists(vp)) {
+                        sample_scores[idx] = 0.0f;
+                        continue;
+                    }
+                    const auto gk = std::make_pair(core::path_to_utf8(vp), s->video_stream_index);
+                    auto& g = groups[gk];
+                    if (g.video_path.empty()) {
+                        g.video_path = vp;
+                        g.stream_index = s->video_stream_index;
+                    }
+                    g.indices.push_back(idx);
+                }
+                const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
+                for (const auto& [gk, g] : groups) {
+                    (void)gk;
+                    std::vector<NativeFrameRequest> reqs;
+                    reqs.reserve(g.indices.size());
+                    for (const size_t idx : g.indices) {
+                        const auto* s = candidates[idx];
+                        const auto [vp, is_per_clip] = resolve_video(*s);
+                        (void)vp;
+                        const double ts = (is_per_clip && s->source_local_timestamp >= 0.0)
+                                              ? s->source_local_timestamp
+                                              : s->timestamp;
+                        reqs.push_back({uint64_t(idx), ts, s->source_pts});
+                    }
+                    const std::optional<int> stream_opt =
+                        g.stream_index >= 0 ? std::optional<int>(g.stream_index) : std::nullopt;
+                    try {
+                        extractNativeVideoFrames(
+                            g.video_path, stream_opt, cm, std::move(reqs),
+                            [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                                const size_t idx = size_t(user_id);
+                                if (idx < sample_scores.size())
+                                    sample_scores[idx] = computeTensorSharpness(rgb_cpu);
+                            });
+                    } catch (const std::exception& e) {
+                        LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
+                                 core::path_to_utf8(g.video_path), e.what());
+                    }
+                }
+            }
+
+            if (sharpness_cache) {
+                for (const size_t idx : uncached_indices) {
+                    if (sample_scores[idx] >= 0.0f)
+                        (*sharpness_cache)[candidates[idx]->id] = sample_scores[idx];
+                }
+            }
+        }
+
+        // Map sample pointers -> scores and populate per-unit sharpness & spatial pose.
+        std::unordered_map<const CameraSample*, float> ptr_score;
+        ptr_score.reserve(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i)
+            ptr_score[candidates[i]] = std::max(0.0f, sample_scores[i]);
+
+        std::vector<float> valid_unit_scores;
+        valid_unit_scores.reserve(units.size());
+        for (auto& u : units) {
+            float sum = 0.0f;
+            size_t cnt = 0;
+            for (const auto* s : u.samples) {
+                const float sc = ptr_score[s];
+                if (sc > 0.0f) {
+                    sum += sc;
+                    ++cnt;
+                }
+            }
+            u.sharpness = cnt > 0 ? (sum / float(cnt)) : 0.0f;
+            if (u.sharpness > 0.0f)
+                valid_unit_scores.push_back(u.sharpness);
+
+            const CameraSample* rep = u.samples.front();
+            for (const auto* s : u.samples) {
+                if (s->lens_index == 0) {
+                    rep = s;
+                    break;
+                }
+            }
+            if (matrixFinite(rep->rotation) && vectorFinite(rep->center)) {
+                u.spatial.pose_valid = true;
+                u.spatial.center = glm::vec3(rep->center);
+                glm::dvec3 fwd = rep->rotation[2]; // +Z optical forward in world coordinates
+                const double flen = glm::length(fwd);
+                u.spatial.forward =
+                    (std::isfinite(flen) && flen > 1e-9) ? glm::vec3(fwd / flen) : glm::vec3(0.0f, 0.0f, 1.0f);
+                u.spatial.fov = estimateSampleFovRad(state, *rep);
+            }
+        }
+
+        if (!valid_unit_scores.empty()) {
+            std::sort(valid_unit_scores.begin(), valid_unit_scores.end());
+            proposal.median_sharpness = valid_unit_scores[valid_unit_scores.size() / 2];
+        }
+
+        // Step 1: Reject motion-blurred keyframes below min_sharpness_ratio * median_sharpness.
+        std::vector<size_t> sharp_unit_indices;
+        sharp_unit_indices.reserve(units.size());
+        if (options.sharp_only && proposal.median_sharpness > 0.0f && options.min_sharpness_ratio > 0.0f) {
+            const float floor_score =
+                std::clamp(options.min_sharpness_ratio, 0.0f, 1.5f) * proposal.median_sharpness;
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (units[i].sharpness >= floor_score)
+                    sharp_unit_indices.push_back(i);
+            }
+            if (sharp_unit_indices.size() < 2) {
+                sharp_unit_indices.resize(units.size());
+                std::iota(sharp_unit_indices.begin(), sharp_unit_indices.end(), size_t{0});
+                std::stable_sort(sharp_unit_indices.begin(), sharp_unit_indices.end(), [&](size_t a, size_t b) {
+                    return units[a].sharpness > units[b].sharpness;
+                });
+                sharp_unit_indices.resize(std::min<size_t>(2, sharp_unit_indices.size()));
+            }
+        } else {
+            sharp_unit_indices.resize(units.size());
+            std::iota(sharp_unit_indices.begin(), sharp_unit_indices.end(), size_t{0});
+        }
+        proposal.blurry_rejected =
+            units.size() > sharp_unit_indices.size() ? (units.size() - sharp_unit_indices.size()) : 0;
+
+        // Step 2: Sharpness-prioritized spatial-angular overlap selection (reusing distinct_ordered).
+        std::vector<size_t> selected_unit_indices;
+        if (options.spatial_select && sharp_unit_indices.size() > 2) {
+            std::vector<SpatialCameraSnapshot> sub_cams;
+            sub_cams.reserve(sharp_unit_indices.size());
+            for (const size_t ui : sharp_unit_indices)
+                sub_cams.push_back(units[ui].spatial);
+
+            std::vector<size_t> sharp_order(sharp_unit_indices.size());
+            std::iota(sharp_order.begin(), sharp_order.end(), size_t{0});
+            std::stable_sort(sharp_order.begin(), sharp_order.end(), [&](size_t a, size_t b) {
+                const float sa = units[sharp_unit_indices[a]].sharpness;
+                const float sb = units[sharp_unit_indices[b]].sharpness;
+                return sa != sb ? (sa > sb) : (sharp_unit_indices[a] < sharp_unit_indices[b]);
+            });
+
+            const float overlap_pct = std::clamp(options.max_overlap_pct, 0.0f, 100.0f);
+            auto picked_local = core::camera_selection::distinct_ordered(
+                sub_cams, sharp_order, overlap_pct, [] { return false; }, [](float) {});
+            if (picked_local.size() < 2) {
+                picked_local.clear();
+                picked_local.push_back(sharp_order[0]);
+                if (sharp_order.size() > 1)
+                    picked_local.push_back(sharp_order[1]);
+            }
+            selected_unit_indices.reserve(picked_local.size());
+            for (const size_t li : picked_local)
+                selected_unit_indices.push_back(sharp_unit_indices[li]);
+        } else {
+            selected_unit_indices = sharp_unit_indices;
+        }
+
+        // Step 3: Optional target_max_frames budget via greedy min-max-overlap farthest-view sampling
+        // (guarantees even 360-degree spatial-angular coverage while breaking ties by sharpness).
+        if (options.target_max_frames > 0) {
+            const size_t budget = std::max<size_t>(2, options.target_max_frames);
+            if (selected_unit_indices.size() > budget) {
+                if (options.spatial_select) {
+                    const size_t m = selected_unit_indices.size();
+                    std::vector<SpatialCameraSnapshot> cams;
+                    cams.reserve(m);
+                    float max_sharp = 1e-6f;
+                    size_t seed = 0;
+                    for (size_t i = 0; i < m; ++i) {
+                        const auto& u = units[selected_unit_indices[i]];
+                        cams.push_back(u.spatial);
+                        if (u.sharpness > max_sharp) {
+                            max_sharp = u.sharpness;
+                            seed = i;
+                        }
+                    }
+                    const float spacing = computeMedianCameraSpacing(cams);
+                    std::vector<uint8_t> chosen(m, 0);
+                    std::vector<float> max_ov(m, 0.0f);
+                    std::vector<size_t> budgeted;
+                    budgeted.reserve(budget);
+                    auto add_choice = [&](size_t idx) {
+                        chosen[idx] = 1;
+                        budgeted.push_back(selected_unit_indices[idx]);
+                        for (size_t j = 0; j < m; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const float ov =
+                                (cams[j].pose_valid && cams[idx].pose_valid)
+                                    ? core::camera_selection::camera_selection_overlap(cams[j], cams[idx], spacing)
+                                    : 100.0f;
+                            if (ov > max_ov[j])
+                                max_ov[j] = ov;
+                        }
+                    };
+                    add_choice(seed);
+                    while (budgeted.size() < budget) {
+                        size_t best_j = m;
+                        float best_cost = std::numeric_limits<float>::infinity();
+                        for (size_t j = 0; j < m; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const float norm_s = units[selected_unit_indices[j]].sharpness / max_sharp;
+                            const float cost = max_ov[j] - 2.5f * norm_s;
+                            if (cost < best_cost) {
+                                best_cost = cost;
+                                best_j = j;
+                            }
+                        }
+                        if (best_j == m)
+                            break;
+                        add_choice(best_j);
+                    }
+                    selected_unit_indices = std::move(budgeted);
+                } else {
+                    std::stable_sort(selected_unit_indices.begin(), selected_unit_indices.end(), [&](size_t a, size_t b) {
+                        return units[a].sharpness != units[b].sharpness
+                                   ? (units[a].sharpness > units[b].sharpness)
+                                   : (a < b);
+                    });
+                    selected_unit_indices.resize(budget);
+                }
+            }
+        }
+
+        proposal.spatial_rejected =
+            sharp_unit_indices.size() > selected_unit_indices.size()
+                ? (sharp_unit_indices.size() - selected_unit_indices.size())
+                : 0;
+        std::sort(selected_unit_indices.begin(), selected_unit_indices.end());
+        proposal.proposed_keyframes = selected_unit_indices.size();
+        proposal.selected_camera_ids.reserve(selected_unit_indices.size() * (group_rig_pairs ? 2 : 1));
+        for (const size_t ui : selected_unit_indices) {
+            for (const auto* s : units[ui].samples)
+                proposal.selected_camera_ids.push_back(s->id);
+        }
+        return proposal;
+    }
 
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
-                             const size_t max_points) {
+                             const size_t max_points,
+                             const DatasetFrameSelectionOptions& frame_selection,
+                             std::unordered_map<uint32_t, float>* sharpness_cache) {
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
 
-        const auto is_live = [&](uint32_t id) {
-            return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
-        };
         const auto file_exists = [](const std::filesystem::path& p) {
             if (p.empty())
                 return false;
@@ -631,38 +1134,26 @@ namespace lfs::slam {
         };
         const auto display_cameras = state.displayCameras();
 
-        std::vector<const CameraSample*> candidates;
-        if (state.lens_count == 2) {
-            // Prefer native full-resolution dual-fisheye lens frames (OPENCV_FISHEYE / THIN_PRISM_FISHEYE)
-            // so 3DGS trains with --undistort directly on native camera resolution with zero fake cubemap downscaling.
-            for (const auto& c : display_cameras) {
-                if (is_live(c.id))
-                    continue;
-                if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
-                    (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
-                     file_exists_cached(resolve_sample_video(c).path))) {
-                    candidates.push_back(&c);
-                }
+        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, display_cameras);
+        if (state.lens_count == 2 && candidates.empty()) {
+            throw std::runtime_error(
+                "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
+        }
+        if (frame_selection.enabled && candidates.size() > 2) {
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
+            std::unordered_set<uint32_t> keep_ids(
+                proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
+            std::vector<const CameraSample*> filtered;
+            filtered.reserve(proposal.selected_camera_ids.size());
+            for (const auto* s : candidates) {
+                if (keep_ids.contains(s->id))
+                    filtered.push_back(s);
             }
-            if (candidates.size() < 2) {
-                // Backward-compatible fallback for synthetic/legacy rectified snapshots without native lens models.
-                candidates.clear();
-                for (const auto& c : state.depth_cameras) {
-                    if (c.depth_rectified && file_exists_cached(c.image_path))
-                        candidates.push_back(&c);
-                }
-            }
-            if (candidates.empty()) {
-                throw std::runtime_error(
-                    "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
-            }
-        } else {
-            for (const auto& c : display_cameras) {
-                if (is_live(c.id))
-                    continue;
-                if (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
-                    file_exists_cached(resolve_sample_video(c).path))
-                    candidates.push_back(&c);
+            if (filtered.size() >= 2) {
+                LOG_INFO("COLMAP export: frame selection kept {} / {} keyframes ({} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
+                         proposal.proposed_keyframes, proposal.total_keyframes,
+                         proposal.blurry_rejected, proposal.spatial_rejected, proposal.median_sharpness);
+                candidates = std::move(filtered);
             }
         }
 
@@ -1872,11 +2363,10 @@ namespace lfs::slam {
     InMemoryHandoffResult buildLoadedSceneFromSnapshot(
         const Snapshot& state,
         const std::filesystem::path& image_cache_dir,
-        const PointCloudPruneOptions& prune_options) {
+        const PointCloudPruneOptions& prune_options,
+        const DatasetFrameSelectionOptions& frame_selection,
+        std::unordered_map<uint32_t, float>* sharpness_cache) {
         const auto began = std::chrono::steady_clock::now();
-        const auto is_live = [&](uint32_t id) {
-            return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
-        };
         const auto file_exists = [](const std::filesystem::path& p) {
             if (p.empty())
                 return false;
@@ -1894,32 +2384,22 @@ namespace lfs::slam {
         };
 
         const auto display_cameras = state.displayCameras();
-        std::vector<const CameraSample*> candidates;
-        if (state.lens_count == 2) {
-            for (const auto& c : display_cameras) {
-                if (is_live(c.id))
-                    continue;
-                if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
-                    (file_exists(c.source_image_path) || file_exists(c.image_path) ||
-                     file_exists(resolve_sample_video(c)))) {
-                    candidates.push_back(&c);
-                }
+        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, display_cameras);
+        if (frame_selection.enabled && candidates.size() > 2) {
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
+            std::unordered_set<uint32_t> keep_ids(
+                proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
+            std::vector<const CameraSample*> filtered;
+            filtered.reserve(proposal.selected_camera_ids.size());
+            for (const auto* s : candidates) {
+                if (keep_ids.contains(s->id))
+                    filtered.push_back(s);
             }
-            if (candidates.size() < 2) {
-                candidates.clear();
-                for (const auto& c : state.depth_cameras) {
-                    if (c.depth_rectified && file_exists(c.image_path))
-                        candidates.push_back(&c);
-                }
-            }
-        } else {
-            for (const auto& c : display_cameras) {
-                if (is_live(c.id))
-                    continue;
-                if (file_exists(c.source_image_path) || file_exists(c.image_path) ||
-                    file_exists(resolve_sample_video(c))) {
-                    candidates.push_back(&c);
-                }
+            if (filtered.size() >= 2) {
+                LOG_INFO("In-memory SLAM handoff: frame selection kept {} / {} keyframes ({} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
+                         proposal.proposed_keyframes, proposal.total_keyframes,
+                         proposal.blurry_rejected, proposal.spatial_rejected, proposal.median_sharpness);
+                candidates = std::move(filtered);
             }
         }
 
@@ -2440,8 +2920,12 @@ namespace lfs::slam {
                 "In-memory SLAM handoff requires at least 2 persisted keyframe images; use disk COLMAP export instead");
         }
         cam_centroid /= double(out_cameras.size());
+        const double cam_span = (out_cameras.size() >= 2 && vectorFinite(cam_min) && vectorFinite(cam_max))
+                                    ? glm::length(cam_max - cam_min)
+                                    : 0.0;
 
-        // Build geometry/confidence-pruned PointCloud directly in memory (zero PLY/BIN round-trip!).
+        // Build geometry/confidence-pruned PointCloud directly in memory (zero PLY/BIN round-trip!),
+        // matching exportColmapDataset()'s far-floater cutoff and sparse background landmark supplementation.
         const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
                                state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
@@ -2455,47 +2939,358 @@ namespace lfs::slam {
             raw_points.shape()[0] > 0 && raw_points.dtype() == core::DataType::Float32) {
             const auto p_cpu = raw_points.cpu().contiguous();
             const size_t n_pts = p_cpu.shape()[0];
-            core::Tensor aligned_pts;
-            core::Tensor aligned_nrms;
-            const bool identity_align =
-                std::abs(R_align[0][0] - 1.0) < 1e-9 && std::abs(R_align[1][1] - 1.0) < 1e-9 &&
-                std::abs(R_align[2][2] - 1.0) < 1e-9 && std::abs(R_align[0][1]) < 1e-9 &&
-                std::abs(R_align[0][2]) < 1e-9 && std::abs(R_align[1][2]) < 1e-9;
-            if (identity_align) {
-                aligned_pts = p_cpu;
-                aligned_nrms = raw_normals.is_valid() ? raw_normals.cpu().contiguous() : core::Tensor{};
-            } else {
-                aligned_pts = core::Tensor::empty({n_pts, 3}, core::Device::CPU, core::DataType::Float32);
-                const float* sp = p_cpu.ptr<float>();
-                float* dp = aligned_pts.ptr<float>();
-                for (size_t k = 0; k < n_pts; ++k) {
-                    const glm::dvec3 q = R_align * glm::dvec3(sp[3 * k + 0], sp[3 * k + 1], sp[3 * k + 2]);
-                    dp[3 * k + 0] = static_cast<float>(q.x);
-                    dp[3 * k + 1] = static_cast<float>(q.y);
-                    dp[3 * k + 2] = static_cast<float>(q.z);
+            const float* p_ptr = p_cpu.ptr<float>();
+
+            const bool have_colors = raw_colors.is_valid() && raw_colors.ndim() == 2 &&
+                                     raw_colors.shape()[0] == n_pts && raw_colors.shape()[1] == 3;
+            const auto cols_cpu = have_colors ? raw_colors.cpu().contiguous() : core::Tensor{};
+            const float* c_f32 = (have_colors && cols_cpu.dtype() == core::DataType::Float32) ? cols_cpu.ptr<float>() : nullptr;
+            const uint8_t* c_u8 = (have_colors && cols_cpu.dtype() == core::DataType::UInt8) ? cols_cpu.ptr<uint8_t>() : nullptr;
+
+            const bool have_normals = raw_normals.is_valid() && raw_normals.ndim() == 2 &&
+                                      raw_normals.shape()[0] == n_pts && raw_normals.shape()[1] == 3 &&
+                                      raw_normals.dtype() == core::DataType::Float32;
+            const auto nrms_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
+            const float* n_f32 = have_normals ? nrms_cpu.ptr<float>() : nullptr;
+
+            const bool have_tracks = raw_tracks.is_valid() && raw_tracks.ndim() == 1 &&
+                                     raw_tracks.shape()[0] == n_pts &&
+                                     raw_tracks.dtype() == core::DataType::Int32;
+            const auto trk_cpu = have_tracks ? raw_tracks.cpu().contiguous() : core::Tensor{};
+            const int32_t* trk_i32 = have_tracks ? trk_cpu.ptr<int32_t>() : nullptr;
+
+            const bool have_parallax = raw_parallax.is_valid() && raw_parallax.ndim() == 1 &&
+                                       raw_parallax.shape()[0] == n_pts &&
+                                       raw_parallax.dtype() == core::DataType::Float32;
+            const auto par_cpu = have_parallax ? raw_parallax.cpu().contiguous() : core::Tensor{};
+            const float* par_f32 = have_parallax ? par_cpu.ptr<float>() : nullptr;
+
+            double max_dist_sq = std::numeric_limits<double>::infinity();
+            double dense_p98_r = 0.0;
+            if (n_pts >= 200) {
+                const size_t sample_step = std::max<size_t>(1, n_pts / 8192);
+                std::vector<double> dists;
+                dists.reserve(8192);
+                for (size_t idx = 0; idx < n_pts; idx += sample_step) {
+                    const float rx = p_ptr[3 * idx + 0];
+                    const float ry = p_ptr[3 * idx + 1];
+                    const float rz = p_ptr[3 * idx + 2];
+                    if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                        continue;
+                    const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                    const glm::dvec3 d = p_out - cam_centroid;
+                    dists.push_back(glm::dot(d, d));
                 }
-                if (raw_normals.is_valid() && raw_normals.ndim() == 2 &&
-                    raw_normals.shape()[0] == n_pts && raw_normals.shape()[1] == 3 &&
-                    raw_normals.dtype() == core::DataType::Float32) {
-                    const auto n_cpu = raw_normals.cpu().contiguous();
-                    aligned_nrms = core::Tensor::empty({n_pts, 3}, core::Device::CPU, core::DataType::Float32);
-                    const float* sn = n_cpu.ptr<float>();
-                    float* dn = aligned_nrms.ptr<float>();
-                    for (size_t k = 0; k < n_pts; ++k) {
-                        const glm::dvec3 q = R_align * glm::dvec3(sn[3 * k + 0], sn[3 * k + 1], sn[3 * k + 2]);
-                        dn[3 * k + 0] = static_cast<float>(q.x);
-                        dn[3 * k + 1] = static_cast<float>(q.y);
-                        dn[3 * k + 2] = static_cast<float>(q.z);
+                if (dists.size() >= 64) {
+                    const size_t p98_idx = std::min(dists.size() - 1, size_t(0.98 * double(dists.size() - 1)));
+                    std::nth_element(dists.begin(), dists.begin() + static_cast<std::ptrdiff_t>(p98_idx), dists.end());
+                    dense_p98_r = std::sqrt(std::max(1e-6, dists[p98_idx]));
+                    if (use_depth) {
+                        const double cutoff = std::max(4.5 * dense_p98_r, std::max(3.0 * cam_span, 1e-3));
+                        max_dist_sq = cutoff * cutoff;
                     }
                 }
             }
-            auto pruned = prunePointCloudGeometryAware(
-                aligned_pts, raw_colors, aligned_nrms, raw_tracks, raw_parallax, prune_options);
-            pc->means = std::move(pruned.means);
-            pc->colors = std::move(pruned.colors);
-            if (pruned.normals.is_valid())
-                pc->normals = std::move(pruned.normals);
-            result.point_count = pruned.output_points;
+
+            std::vector<ColmapPoint3D> candidates;
+            std::vector<float> confidence_boost;
+            candidates.reserve(n_pts);
+            confidence_boost.reserve(n_pts);
+            bool any_normals = false;
+            for (size_t idx = 0; idx < n_pts; ++idx) {
+                const float rx = p_ptr[3 * idx + 0];
+                const float ry = p_ptr[3 * idx + 1];
+                const float rz = p_ptr[3 * idx + 2];
+                if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                    continue;
+                const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                if (!vectorFinite(p_out))
+                    continue;
+                const glm::dvec3 dc = p_out - cam_centroid;
+                if (glm::dot(dc, dc) > max_dist_sq)
+                    continue;
+
+                ColmapPoint3D pt;
+                pt.xyz = {p_out.x, p_out.y, p_out.z};
+                if (n_f32) {
+                    const float nx = n_f32[3 * idx + 0];
+                    const float ny = n_f32[3 * idx + 1];
+                    const float nz = n_f32[3 * idx + 2];
+                    if (std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz)) {
+                        const glm::dvec3 n_out = R_align * glm::dvec3(nx, ny, nz);
+                        const double n_len = glm::length(n_out);
+                        if (std::isfinite(n_len) && n_len > 1e-4) {
+                            pt.normal = {static_cast<float>(n_out.x / n_len),
+                                         static_cast<float>(n_out.y / n_len),
+                                         static_cast<float>(n_out.z / n_len)};
+                            pt.has_normal = true;
+                            any_normals = true;
+                        }
+                    }
+                }
+                if (c_f32) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float v = c_f32[3 * idx + ch];
+                        const float clamped = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+                        pt.rgb[ch] = static_cast<uint8_t>(std::lround(clamped * 255.f));
+                    }
+                } else if (c_u8) {
+                    pt.rgb = {c_u8[3 * idx + 0], c_u8[3 * idx + 1], c_u8[3 * idx + 2]};
+                }
+                float conf = 1.0f;
+                if (trk_i32 || par_f32) {
+                    const float t_term = trk_i32 ? std::log2(1.0f + float(std::max<int32_t>(1, trk_i32[idx]))) : 1.0f;
+                    const float p_term =
+                        par_f32 && std::isfinite(par_f32[idx]) ? std::clamp(par_f32[idx] / 10.0f, 0.25f, 2.5f) : 1.0f;
+                    conf = 1.0f + 0.5f * t_term * p_term;
+                }
+                candidates.push_back(pt);
+                confidence_boost.push_back(conf);
+            }
+
+            const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
+            PruneCandidateMetrics pmetrics;
+            const auto kept_indices = selectGeometryAwareIndices(
+                candidates, confidence_boost, cam_centroid, scene_ref_r, prune_options, &pmetrics);
+            std::vector<ColmapPoint3D> selected;
+            selected.reserve(kept_indices.size() + 4096);
+            for (const size_t idx : kept_indices)
+                selected.push_back(candidates[idx]);
+
+            // Supplement dense depth clouds with uncovered, well-triangulated, cluster-supported sparse
+            // background landmarks (walls, fences, trees, distant buildings beyond MoGe-3 depth range).
+            if (use_depth && !state.visual_points.is_valid() &&
+                state.points.is_valid() && state.points.ndim() == 2 &&
+                state.points.shape()[1] == 3 && state.points.shape()[0] > 0 &&
+                state.points.dtype() == core::DataType::Float32) {
+                const double occ_cell = std::max(1e-3, 0.025 * scene_ref_r);
+                const double inv_occ_cell = 1.0 / occ_cell;
+                const double cluster_cell = std::max(4e-3, 0.075 * scene_ref_r);
+                const double inv_cluster_cell = 1.0 / cluster_cell;
+                const double sparse_max_r = dense_p98_r > 0.0
+                                                ? std::max(3.5 * dense_p98_r, 2.5 * cam_span)
+                                                : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq)
+                                                                              : std::numeric_limits<double>::infinity());
+                const double sparse_max_dist_sq =
+                    std::isfinite(sparse_max_r) ? std::min(max_dist_sq, sparse_max_r * sparse_max_r) : max_dist_sq;
+                const double min_interior_dist_sq =
+                    (cam_span > 1e-3) ? (0.55 * cam_span) * (0.55 * cam_span) : 0.0;
+                const bool have_gravity_up = state.gravity_alignment.available && state.gravity_leveling;
+                auto pack_voxel = [](const int64_t ix, const int64_t iy, const int64_t iz) -> uint64_t {
+                    const uint64_t ux = static_cast<uint64_t>(ix + (1LL << 20)) & 0x1FFFFFULL;
+                    const uint64_t uy = static_cast<uint64_t>(iy + (1LL << 20)) & 0x1FFFFFULL;
+                    const uint64_t uz = static_cast<uint64_t>(iz + (1LL << 20)) & 0x1FFFFFULL;
+                    return (ux << 42) | (uy << 21) | uz;
+                };
+                std::unordered_set<uint64_t> dense_voxels;
+                dense_voxels.reserve(selected.size() / 4 + 16);
+                for (const auto& pt : selected) {
+                    dense_voxels.insert(pack_voxel(
+                        static_cast<int64_t>(std::floor((pt.xyz[0] - cam_centroid.x) * inv_occ_cell)),
+                        static_cast<int64_t>(std::floor((pt.xyz[1] - cam_centroid.y) * inv_occ_cell)),
+                        static_cast<int64_t>(std::floor((pt.xyz[2] - cam_centroid.z) * inv_occ_cell))));
+                }
+
+                const auto sp_cpu = state.points.cpu().contiguous();
+                const size_t sn = sp_cpu.shape()[0];
+                const float* sp = sp_cpu.ptr<float>();
+                const bool have_sc = state.colors.is_valid() && state.colors.ndim() == 2 &&
+                                     state.colors.shape()[0] == sn && state.colors.shape()[1] == 3;
+                const auto sc_cpu = have_sc ? state.colors.cpu().contiguous() : core::Tensor{};
+                const float* sc_f32 = (have_sc && sc_cpu.dtype() == core::DataType::Float32) ? sc_cpu.ptr<float>() : nullptr;
+                const uint8_t* sc_u8 = (have_sc && sc_cpu.dtype() == core::DataType::UInt8) ? sc_cpu.ptr<uint8_t>() : nullptr;
+                const bool have_sn = state.point_normals.is_valid() && state.point_normals.ndim() == 2 &&
+                                     state.point_normals.shape()[0] == sn && state.point_normals.shape()[1] == 3 &&
+                                     state.point_normals.dtype() == core::DataType::Float32;
+                const auto sn_cpu = have_sn ? state.point_normals.cpu().contiguous() : core::Tensor{};
+                const float* sn_f32 = have_sn ? sn_cpu.ptr<float>() : nullptr;
+                const bool have_strk = state.point_track_lengths.is_valid() &&
+                                       state.point_track_lengths.ndim() == 1 &&
+                                       state.point_track_lengths.shape()[0] == sn &&
+                                       state.point_track_lengths.dtype() == core::DataType::Int32;
+                const auto strk_cpu = have_strk ? state.point_track_lengths.cpu().contiguous() : core::Tensor{};
+                const int32_t* strk_i32 = have_strk ? strk_cpu.ptr<int32_t>() : nullptr;
+                const bool have_spar = state.point_parallax_deg.is_valid() &&
+                                       state.point_parallax_deg.ndim() == 1 &&
+                                       state.point_parallax_deg.shape()[0] == sn &&
+                                       state.point_parallax_deg.dtype() == core::DataType::Float32;
+                const auto spar_cpu = have_spar ? state.point_parallax_deg.cpu().contiguous() : core::Tensor{};
+                const float* spar_f32 = have_spar ? spar_cpu.ptr<float>() : nullptr;
+
+                struct SparseCand {
+                    glm::dvec3 p_out;
+                    std::array<float, 3> normal;
+                    std::array<uint8_t, 3> rgb;
+                    int64_t cx, cy, cz;
+                };
+                std::vector<SparseCand> sparse_cands;
+                sparse_cands.reserve(sn);
+                std::unordered_map<uint64_t, uint32_t> cluster_counts;
+                cluster_counts.reserve(sn / 2 + 16);
+                for (size_t k = 0; k < sn; ++k) {
+                    const int32_t track_len = strk_i32 ? strk_i32[k] : 0;
+                    const float parallax = spar_f32 ? spar_f32[k] : 0.f;
+                    if (strk_i32 && track_len < 4)
+                        continue;
+                    if (spar_f32 && (!std::isfinite(parallax) || parallax < 1.5f))
+                        continue;
+                    const float rx = sp[3 * k + 0];
+                    const float ry = sp[3 * k + 1];
+                    const float rz = sp[3 * k + 2];
+                    if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                        continue;
+                    const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                    if (!vectorFinite(p_out))
+                        continue;
+                    const glm::dvec3 dc = p_out - cam_centroid;
+                    const double dc_sq = glm::dot(dc, dc);
+                    if (dc_sq > sparse_max_dist_sq)
+                        continue;
+                    if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
+                        continue;
+                    const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
+                    const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
+                    const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
+                    bool near_dense = false;
+                    for (int64_t dz = -1; dz <= 1 && !near_dense; ++dz)
+                        for (int64_t dy = -1; dy <= 1 && !near_dense; ++dy)
+                            for (int64_t dx = -1; dx <= 1 && !near_dense; ++dx)
+                                near_dense = dense_voxels.contains(pack_voxel(ox + dx, oy + dy, oz + dz));
+                    if (near_dense)
+                        continue;
+                    std::array<uint8_t, 3> rgb{166, 166, 166};
+                    if (sc_f32) {
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float v = sc_f32[3 * k + ch];
+                            const float clamped = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+                            rgb[ch] = static_cast<uint8_t>(std::lround(clamped * 255.f));
+                        }
+                    } else if (sc_u8) {
+                        rgb = {sc_u8[3 * k + 0], sc_u8[3 * k + 1], sc_u8[3 * k + 2]};
+                    }
+                    if (have_gravity_up) {
+                        const double dist_c = std::sqrt(std::max(1e-12, dc_sq));
+                        const double sin_elev = (-dc.y) / dist_c;
+                        const int r = int(rgb[0]), g = int(rgb[1]), b = int(rgb[2]);
+                        const int min_c = std::min({r, g, b});
+                        const int max_c = std::max({r, g, b});
+                        const int mean_c = (r + g + b) / 3;
+                        const bool sky_bright = mean_c >= 200 && min_c >= 180 && (max_c - min_c) <= 45;
+                        const bool sky_blue = b >= 165 && b >= r + 18 && b >= g + 5;
+                        if ((sky_bright && sin_elev > 0.22) || (sky_blue && sin_elev > 0.16))
+                            continue;
+                    }
+                    std::array<float, 3> out_normal{0.f, 0.f, 1.f};
+                    bool normal_ok = false;
+                    if (sn_f32) {
+                        const float nx = sn_f32[3 * k + 0];
+                        const float ny = sn_f32[3 * k + 1];
+                        const float nz = sn_f32[3 * k + 2];
+                        if (std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz)) {
+                            const glm::dvec3 n_out = R_align * glm::dvec3(nx, ny, nz);
+                            const double n_len = glm::length(n_out);
+                            if (std::isfinite(n_len) && n_len > 1e-4) {
+                                out_normal = {static_cast<float>(n_out.x / n_len),
+                                              static_cast<float>(n_out.y / n_len),
+                                              static_cast<float>(n_out.z / n_len)};
+                                normal_ok = true;
+                            }
+                        }
+                    }
+                    if (!normal_ok) {
+                        const glm::dvec3 to_cam = cam_centroid - p_out;
+                        const double tc_len = glm::length(to_cam);
+                        if (std::isfinite(tc_len) && tc_len > 1e-6) {
+                            out_normal = {static_cast<float>(to_cam.x / tc_len),
+                                          static_cast<float>(to_cam.y / tc_len),
+                                          static_cast<float>(to_cam.z / tc_len)};
+                        }
+                    }
+                    const int64_t cx = static_cast<int64_t>(std::floor(dc.x * inv_cluster_cell));
+                    const int64_t cy = static_cast<int64_t>(std::floor(dc.y * inv_cluster_cell));
+                    const int64_t cz = static_cast<int64_t>(std::floor(dc.z * inv_cluster_cell));
+                    ++cluster_counts[pack_voxel(cx, cy, cz)];
+                    sparse_cands.push_back({p_out, out_normal, rgb, cx, cy, cz});
+                }
+
+                std::vector<SparseCand> accepted_sparse;
+                accepted_sparse.reserve(sparse_cands.size());
+                for (const auto& c : sparse_cands) {
+                    uint32_t neighbors = 0;
+                    for (int64_t dz = -1; dz <= 1 && neighbors < 4; ++dz)
+                        for (int64_t dy = -1; dy <= 1 && neighbors < 4; ++dy)
+                            for (int64_t dx = -1; dx <= 1 && neighbors < 4; ++dx)
+                                if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
+                                    it != cluster_counts.end())
+                                    neighbors += it->second;
+                    if (neighbors < 4)
+                        continue;
+                    accepted_sparse.push_back(c);
+                }
+                const size_t max_budget = prune_options.target_max_points;
+                const size_t sparse_cap =
+                    max_budget == 0
+                        ? accepted_sparse.size()
+                        : std::min(max_budget / 2, std::max<size_t>(1024, max_budget / 20));
+                const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
+                if (max_sparse_budget > 0) {
+                    if (max_budget > 0 && selected.size() + max_sparse_budget > max_budget) {
+                        const size_t dense_keep = max_budget - max_sparse_budget;
+                        const size_t dense_cur = selected.size();
+                        for (size_t k = 0; k < dense_keep; ++k) {
+                            const size_t src = std::min(
+                                dense_cur - 1,
+                                static_cast<size_t>((static_cast<double>(k) * static_cast<double>(dense_cur)) /
+                                                    static_cast<double>(dense_keep)));
+                            selected[k] = selected[src];
+                        }
+                        selected.resize(dense_keep);
+                    }
+                    for (size_t s = 0; s < max_sparse_budget; ++s) {
+                        const size_t src = max_sparse_budget == accepted_sparse.size()
+                                               ? s
+                                               : std::min(accepted_sparse.size() - 1,
+                                                          static_cast<size_t>((static_cast<double>(s) *
+                                                                               static_cast<double>(accepted_sparse.size())) /
+                                                                              static_cast<double>(max_sparse_budget)));
+                        const auto& c = accepted_sparse[src];
+                        ColmapPoint3D pt;
+                        pt.xyz = {c.p_out.x, c.p_out.y, c.p_out.z};
+                        pt.rgb = c.rgb;
+                        pt.normal = c.normal;
+                        pt.has_normal = any_normals;
+                        selected.push_back(pt);
+                    }
+                    LOG_INFO("In-memory SLAM handoff: supplemented {} uncovered sparse background landmarks",
+                             max_sparse_budget);
+                }
+            }
+
+            const size_t m = selected.size();
+            if (m > 0) {
+                pc->means = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
+                pc->colors = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::UInt8);
+                if (any_normals)
+                    pc->normals = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
+                float* mp = pc->means.ptr<float>();
+                uint8_t* cp = pc->colors.ptr<uint8_t>();
+                float* np = any_normals ? pc->normals.ptr<float>() : nullptr;
+                for (size_t k = 0; k < m; ++k) {
+                    const auto& pt = selected[k];
+                    mp[3 * k + 0] = static_cast<float>(pt.xyz[0]);
+                    mp[3 * k + 1] = static_cast<float>(pt.xyz[1]);
+                    mp[3 * k + 2] = static_cast<float>(pt.xyz[2]);
+                    cp[3 * k + 0] = pt.rgb[0];
+                    cp[3 * k + 1] = pt.rgb[1];
+                    cp[3 * k + 2] = pt.rgb[2];
+                    if (np) {
+                        np[3 * k + 0] = pt.has_normal ? pt.normal[0] : 0.0f;
+                        np[3 * k + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
+                        np[3 * k + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
+                    }
+                }
+            }
+            result.point_count = m;
         }
 
         auto scene_center = core::Tensor::from_vector(

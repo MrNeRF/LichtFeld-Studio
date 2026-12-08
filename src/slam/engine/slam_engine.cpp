@@ -4935,7 +4935,8 @@ namespace lfs::slam::engine {
     }
 
     size_t SlamEngine::enrichSpatialCovisibility(const bool allow_pnp_bridge,
-                                                 std::vector<DeferredLoopSeed>* loop_seeds) {
+                                                 std::vector<DeferredLoopSeed>* loop_seeds,
+                                                 const double reproj_gate_px) {
         // Discover spatially nearby AND visually overlapping (PlaceDB) non-adjacent keyframe pairs,
         // run a single batched GPU SIFT match, fuse duplicate landmarks, extract verified cross-wing
         // loop seeds, and triangulate long-baseline multi-view constraints before Global BA.
@@ -5027,11 +5028,11 @@ namespace lfs::slam::engine {
             size_t b = 0;
             double dist = 0.0;
         };
-        const double max_dist = 1.05 * median_depth;
+        const double max_dist = 1.35 * median_depth;
         std::vector<PairCand> far_candidates;
         std::vector<PairCand> near_candidates;
-        far_candidates.reserve(1024);
-        near_candidates.reserve(1024);
+        far_candidates.reserve(2048);
+        near_candidates.reserve(2048);
         const size_t stride = std::max<size_t>(1, kfs.size() / 320);
         for (size_t i = 0; i < kfs.size(); i += stride) {
             const auto& ka = kfs[i];
@@ -5045,9 +5046,9 @@ namespace lfs::slam::engine {
                 }
                 if (d_use > max_dist || d_use < 1e-4)
                     continue;
-                // Skip pairs that already share >= 35 landmarks.
+                // Skip pairs that already share >= 80 landmarks.
                 auto cov_it = ka.kf->covisibility.find(kb.id);
-                if (cov_it != ka.kf->covisibility.end() && cov_it->second >= 35)
+                if (cov_it != ka.kf->covisibility.end() && cov_it->second >= 80)
                     continue;
                 // For monocular cameras, require viewing directions within ~70 deg to avoid opposite-wall matches.
                 if (!camera_.isRig()) {
@@ -5122,10 +5123,10 @@ namespace lfs::slam::engine {
         std::sort(placedb_pairs.begin(), placedb_pairs.end(),
                   [](const auto& x, const auto& y) { return std::get<2>(x) > std::get<2>(y); });
 
-        constexpr size_t kMaxSpatialPairs = 500;
-        constexpr size_t kMaxPlaceDbPairs = 350;
+        constexpr size_t kMaxSpatialPairs = 1200;
+        constexpr size_t kMaxPlaceDbPairs = 500;
         constexpr size_t kMaxSeamPairs = 160;
-        constexpr size_t kFarReservedPairs = 350;
+        constexpr size_t kFarReservedPairs = 750;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxSpatialPairs + kMaxPlaceDbPairs + kMaxSeamPairs);
         std::unordered_set<uint64_t> selected_pair_keys;
@@ -5164,10 +5165,10 @@ namespace lfs::slam::engine {
                 ++kf_deg[c.b];
             }
         };
-        select_from(far_candidates, kFarReservedPairs, 6);
-        select_from(near_candidates, kMaxSpatialPairs, 8);
+        select_from(far_candidates, kFarReservedPairs, 10);
+        select_from(near_candidates, kMaxSpatialPairs, 14);
         if (candidates.size() < base_seam_count + kMaxSpatialPairs)
-            select_from(far_candidates, kMaxSpatialPairs, 8);
+            select_from(far_candidates, kMaxSpatialPairs, 14);
         if (!placedb_pairs.empty()) {
             std::vector<uint8_t> pdb_deg(kfs.size(), 0);
             size_t added_pdb = 0;
@@ -5175,7 +5176,7 @@ namespace lfs::slam::engine {
                 (void)score;
                 if (added_pdb >= kMaxPlaceDbPairs)
                     break;
-                if (pdb_deg[a] >= 4 || pdb_deg[b] >= 4)
+                if (pdb_deg[a] >= 6 || pdb_deg[b] >= 6)
                     continue;
                 const uint64_t key = (uint64_t(std::min(a, b)) << 32) | uint64_t(std::max(a, b));
                 if (!selected_pair_keys.insert(key).second)
@@ -5229,6 +5230,8 @@ namespace lfs::slam::engine {
 
             // Verify that at least 8 matched pairs agree geometrically with current 3D poses
             // before accepting direct fusions or new triangulations from this spatial pair.
+            const double merge_gate_sq = std::max(9.0, reproj_gate_px * reproj_gate_px);
+            const double geo_gate_sq = std::max(16.0, (reproj_gate_px + 0.5) * (reproj_gate_px + 0.5));
             size_t geo_inliers = 0;
             for (const auto& [ia, ib] : matches) {
                 const uint32_t lma = kfa->landmark_ids[ia];
@@ -5237,14 +5240,14 @@ namespace lfs::slam::engine {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
                         if (camera_.projectRig(kfb->observations[ib].sensor, kfb->pose_cw * lm->position, uv, true) &&
-                            (uv - kfb->observations[ib].pixel).squaredNorm() <= 16.0)
+                            (uv - kfb->observations[ib].pixel).squaredNorm() <= geo_gate_sq)
                             ++geo_inliers;
                     }
                 } else if (lmb != 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
                         if (camera_.projectRig(kfa->observations[ia].sensor, kfa->pose_cw * lm->position, uv, true) &&
-                            (uv - kfa->observations[ia].pixel).squaredNorm() <= 16.0)
+                            (uv - kfa->observations[ia].pixel).squaredNorm() <= geo_gate_sq)
                             ++geo_inliers;
                     }
                 }
@@ -5589,7 +5592,7 @@ namespace lfs::slam::engine {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
                         if (camera_.projectRig(ob.sensor, kfb->pose_cw * lm->position, uv, true) &&
-                            (uv - ob.pixel).squaredNorm() <= 12.25) {
+                            (uv - ob.pixel).squaredNorm() <= merge_gate_sq) {
                             map_.addObservation(kfb->id, uint32_t(ib), lma);
                             map_.updateLandmarkGeometry(*lm);
                             touched_kfs.insert(kfb->id);
@@ -5600,7 +5603,7 @@ namespace lfs::slam::engine {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
                         if (camera_.projectRig(oa.sensor, kfa->pose_cw * lm->position, uv, true) &&
-                            (uv - oa.pixel).squaredNorm() <= 12.25) {
+                            (uv - oa.pixel).squaredNorm() <= merge_gate_sq) {
                             map_.addObservation(kfa->id, uint32_t(ia), lmb);
                             map_.updateLandmarkGeometry(*lm);
                             touched_kfs.insert(kfa->id);
@@ -5613,9 +5616,9 @@ namespace lfs::slam::engine {
                     if (pa && pb) {
                         Eigen::Vector2d uva, uvb;
                         const bool ok_a = camera_.projectRig(ob.sensor, kfb->pose_cw * pa->position, uvb, true) &&
-                                          (uvb - ob.pixel).squaredNorm() <= 12.25;
+                                          (uvb - ob.pixel).squaredNorm() <= merge_gate_sq;
                         const bool ok_b = camera_.projectRig(oa.sensor, kfa->pose_cw * pb->position, uva, true) &&
-                                          (uva - oa.pixel).squaredNorm() <= 12.25;
+                                          (uva - oa.pixel).squaredNorm() <= merge_gate_sq;
                         if (ok_a && ok_b) {
                             if (pa->observations.size() >= pb->observations.size())
                                 map_.replaceLandmark(lmb, lma);
@@ -6009,7 +6012,7 @@ namespace lfs::slam::engine {
         // Stage 1: Repair isolated single-keyframe pose glitches and enrich cross-frame spatial & PlaceDB covisibility.
         (void)repairOutlierKeyframes();
         std::vector<DeferredLoopSeed> deferred_loops;
-        (void)enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, &deferred_loops);
+        (void)enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, &deferred_loops, /*reproj_gate_px=*/5.5);
         if (!deferred_loops.empty() && config_.enable_loop_closure && !stop_.stop_requested()) {
             std::sort(deferred_loops.begin(), deferred_loops.end(),
                       [](const DeferredLoopSeed& x, const DeferredLoopSeed& y) {
@@ -6275,7 +6278,7 @@ namespace lfs::slam::engine {
             opts.budget_seconds = budget_seconds;
             opts.reject_outliers = true;
             opts.optimize_mono_intrinsics = opt_mono;
-            opts.optimize_principal_point = false;
+            opts.optimize_principal_point = opt_mono && ba_poses.size() >= 15 && ba_points.size() >= 500;
             opts.initial_lambda = initial_lambda;
 
             CameraModel refined_cam = camera_;
@@ -6330,8 +6333,8 @@ namespace lfs::slam::engine {
         };
 
         // Stage 3A: Primary full-map Global Bundle Adjustment (jointly refining monocular intrinsics when perspective).
-        const double f_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration().fx : 0.0;
-        const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.68 : 0.72);
+        const auto cal_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
+        const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.70);
         stats = run_global_ba_pass(
             pass1_budget,
             opt_mono_intrinsics ? 80 : 32,
@@ -6345,34 +6348,42 @@ namespace lfs::slam::engine {
             on_progress();
 
         // Stage 3B: Iterative spatial covisibility enrichment + Global BA polish using aligned rings
-        // and refined intrinsics. Runs 1 pass normally, and up to 4 passes when focal length keeps
-        // shifting (> 2.5%) or major waves of new cross-orbit links (>= 400) unlock after unwinding.
-        bool prev_focal_shifted = opt_mono_intrinsics && f_pre_stage3a > 50.0 &&
-                                  std::abs(camera_.monoCalibration().fx - f_pre_stage3a) / f_pre_stage3a > 0.025;
-        bool any_focal_shifted = prev_focal_shifted;
+        // and refined intrinsics. Continues up to 4 passes while significant cross-pass links unlock
+        // or focal/principal-point calibration keeps refining.
+        auto intr_shifted_since = [&](const Calibration& prev) -> bool {
+            if (!opt_mono_intrinsics || !(prev.fx > 50.0))
+                return false;
+            const auto& cur = camera_.monoCalibration();
+            const double rel_f = std::abs(cur.fx - prev.fx) / prev.fx;
+            const double pp_shift = std::hypot(cur.cx - prev.cx, cur.cy - prev.cy);
+            return rel_f > 0.005 || pp_shift > 1.5;
+        };
+        bool prev_intr_shifted = intr_shifted_since(cal_pre_stage3a);
+        bool any_intr_shifted = prev_intr_shifted;
         size_t prev_pass_links = 0;
         for (int polish = 0; polish < 4 && stats.applied && !stop_.stop_requested(); ++polish) {
             const double elapsed_p =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             const double rem_budget = total_budget - elapsed_p;
-            if (rem_budget <= (polish == 0 ? 2.5 : 2.0))
+            if (rem_budget <= (polish == 0 ? 2.5 : 1.8))
                 break;
-            if (polish > 0 && !prev_focal_shifted && !(any_focal_shifted && prev_pass_links >= 400))
+            if (polish > 0 && !prev_intr_shifted && prev_pass_links < 200)
                 break;
 
-            const bool allow_pnp = prev_focal_shifted || (any_focal_shifted && prev_pass_links >= 400);
-            const size_t links = enrichSpatialCovisibility(/*allow_pnp_bridge=*/allow_pnp);
+            const bool allow_pnp = (polish == 0) || prev_intr_shifted || (any_intr_shifted && prev_pass_links >= 300);
+            const double gate_px = (polish == 0) ? 4.5 : 3.5;
+            const size_t links = enrichSpatialCovisibility(/*allow_pnp_bridge=*/allow_pnp, nullptr, gate_px);
             prev_pass_links = links;
             const double rel_drop = (stats.initial_cost - stats.final_cost) / std::max(1.0, stats.initial_cost);
             const double elapsed_b =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             const double pass_budget = total_budget - elapsed_b;
             const bool worth_running =
-                (polish == 0) ? (links >= 100 || rel_drop >= 1e-3) : (links >= 150 || prev_focal_shifted);
-            if (pass_budget <= 1.5 || !worth_running || stop_.stop_requested())
+                (polish == 0) ? (links >= 100 || rel_drop >= 1e-3) : (links >= 150 || prev_intr_shifted);
+            if (pass_budget <= 1.2 || !worth_running || stop_.stop_requested())
                 break;
 
-            const double f_pre_pass = opt_mono_intrinsics ? camera_.monoCalibration().fx : 0.0;
+            const auto cal_pre_pass = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
             const auto pass_p = run_global_ba_pass(
                 pass_budget,
                 opt_mono_intrinsics ? 45 : 20,
@@ -6389,9 +6400,8 @@ namespace lfs::slam::engine {
             stats.final_cost = pass_p.final_cost;
             stats.final_lambda = pass_p.final_lambda;
             stats.budget_exhausted = pass_p.budget_exhausted;
-            prev_focal_shifted = opt_mono_intrinsics && f_pre_pass > 50.0 &&
-                                 std::abs(camera_.monoCalibration().fx - f_pre_pass) / f_pre_pass > 0.025;
-            any_focal_shifted = any_focal_shifted || prev_focal_shifted;
+            prev_intr_shifted = intr_shifted_since(cal_pre_pass);
+            any_intr_shifted = any_intr_shifted || prev_intr_shifted;
         }
 
         // Stage 3C: Repair any remaining isolated single-keyframe pose spike left behind after

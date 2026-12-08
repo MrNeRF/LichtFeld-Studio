@@ -47,12 +47,17 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000) -> str:
+    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.8, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0) -> dict:
+        """
+        Propose sharp, spatially distinct keyframes for 3DGS dataset creation (caches sharpness scores).
+        """
+
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None) -> str:
         """
         Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
         """
         Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
         """

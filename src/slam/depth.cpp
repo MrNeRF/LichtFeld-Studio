@@ -3584,6 +3584,10 @@ namespace lfs::slam {
             view.observed_predictions.clear();
             view.fusion_depth_cpu = {};
             view.fusion_depth_revision = 0;
+            view.rgb_compressed.reset();
+            view.rgb_compressed_width = 0;
+            view.rgb_compressed_height = 0;
+            view.rgb_uncompressed_bytes = 0;
             int width = 0, height = 0;
             auto raw = rgb_for(camera, req, width, height);
             view.source_rgb = raw.contiguous();
@@ -3825,8 +3829,7 @@ namespace lfs::slam {
                     view.normal = {};
                 }
                 if (view.rgb.is_valid()) {
-                    if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty() ||
-                        !view.camera.image_path.empty()) {
+                    if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty()) {
                         dropped = true;
                         view.rgb = {};
                     } else if (!view.rgb_compressed && view.rgb.dtype() == DataType::UInt8 && view.rgb.ndim() == 3 &&
@@ -5208,6 +5211,10 @@ namespace lfs::slam {
             }
             view.fusion_depth_cpu = {};
             view.fusion_depth_revision = 0;
+            view.rgb_compressed.reset();
+            view.rgb_compressed_width = 0;
+            view.rgb_compressed_height = 0;
+            view.rgb_uncompressed_bytes = 0;
             view.fusion_coverage.valid = false;
             if (ok && keep_fused)
                 view.fused = true;

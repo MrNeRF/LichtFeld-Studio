@@ -203,6 +203,8 @@ namespace lfs::slam {
         uint64_t consumed_surface_revision = 0, consumed_surface_ns = 0;
         std::string depth_failure;
         std::filesystem::path owned_temp_staging_dir;
+        mutable std::mutex sharpness_cache_mutex;
+        mutable std::unordered_map<uint32_t, float> sharpness_cache;
         std::function<void()> on_update;
         Options last_options;
         Clock::time_point last_preview{};
@@ -2549,6 +2551,10 @@ namespace lfs::slam {
             impl_->on_update = options.on_update;
             impl_->last_options = options;
         }
+        {
+            std::lock_guard cache_lock(impl_->sharpness_cache_mutex);
+            impl_->sharpness_cache.clear();
+        }
         Snapshot opening;
         opening.running = true;
         opening.phase = SlamPhase::Opening;
@@ -2835,21 +2841,64 @@ namespace lfs::slam {
             impl_->consumed_surface_ns = consumed;
         }
     }
-    void Session::exportColmap(const std::filesystem::path& output_dir, size_t max_points) const {
+    DatasetFrameProposal Session::proposeDatasetKeyframes(
+        const DatasetFrameSelectionOptions& options) const {
+        const auto state = snapshot();
+        if (!state)
+            return {};
+        std::unordered_map<uint32_t, float> cache_copy;
+        {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            cache_copy = impl_->sharpness_cache;
+        }
+        auto proposal = lfs::slam::proposeDatasetKeyframes(*state, options, &cache_copy);
+        if (!cache_copy.empty()) {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            for (const auto& [k, v] : cache_copy)
+                impl_->sharpness_cache.emplace(k, v);
+        }
+        return proposal;
+    }
+    void Session::exportColmap(const std::filesystem::path& output_dir,
+                               size_t max_points,
+                               const DatasetFrameSelectionOptions& frame_selection) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available to export");
-        exportColmapDataset(*state, output_dir, max_points);
+        std::unordered_map<uint32_t, float> cache_copy;
+        if (frame_selection.enabled) {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            cache_copy = impl_->sharpness_cache;
+        }
+        exportColmapDataset(*state, output_dir, max_points, frame_selection,
+                            frame_selection.enabled ? &cache_copy : nullptr);
+        if (frame_selection.enabled && !cache_copy.empty()) {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            for (const auto& [k, v] : cache_copy)
+                impl_->sharpness_cache.emplace(k, v);
+        }
     }
     Session::InMemoryDatasetResult Session::buildInMemoryDataset(
         const std::filesystem::path& image_cache_dir,
-        const size_t max_points) const {
+        const size_t max_points,
+        const DatasetFrameSelectionOptions& frame_selection) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
         PointCloudPruneOptions prune_opts;
         prune_opts.target_max_points = max_points;
-        auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts);
+        std::unordered_map<uint32_t, float> cache_copy;
+        if (frame_selection.enabled) {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            cache_copy = impl_->sharpness_cache;
+        }
+        auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts, frame_selection,
+                                                  frame_selection.enabled ? &cache_copy : nullptr);
+        if (frame_selection.enabled && !cache_copy.empty()) {
+            std::lock_guard lock(impl_->sharpness_cache_mutex);
+            for (const auto& [k, v] : cache_copy)
+                impl_->sharpness_cache.emplace(k, v);
+        }
         return InMemoryDatasetResult{
             .load_result = std::move(built.load_result),
             .camera_count = built.camera_count,

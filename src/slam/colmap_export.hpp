@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <io/loader.hpp>
 #include <slam/session.hpp>
+#include <unordered_map>
 #include <vector>
 
 namespace lfs::slam {
@@ -44,9 +45,18 @@ namespace lfs::slam {
         const core::Tensor& parallax_deg_f32 = {},
         const PointCloudPruneOptions& options = {});
 
+    // User-adjustable pre-dataset keyframe curation: rejects motion-blurred frames via COMBINED
+    // sharpness scoring and selects spatially & angularly distinct views (sharpest-first).
+    [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
+        const Snapshot& state,
+        const DatasetFrameSelectionOptions& options,
+        std::unordered_map<uint32_t, float>* sharpness_cache = nullptr);
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
-                             size_t max_points = kDefaultColmapExportMaxPoints);
+                             size_t max_points = kDefaultColmapExportMaxPoints,
+                             const DatasetFrameSelectionOptions& frame_selection = {},
+                             std::unordered_map<uint32_t, float>* sharpness_cache = nullptr);
 
     // Zero-copy in-memory SLAM -> 3DGS handoff payload ready for SceneManager::applyLoadedDataset(),
     // skipping disk COLMAP cameras.bin/images.bin/points3D.bin/points3D.ply round-trip.
@@ -61,5 +71,7 @@ namespace lfs::slam {
     [[nodiscard]] InMemoryHandoffResult buildLoadedSceneFromSnapshot(
         const Snapshot& state,
         const std::filesystem::path& image_cache_dir = {},
-        const PointCloudPruneOptions& prune_options = {});
+        const PointCloudPruneOptions& prune_options = {},
+        const DatasetFrameSelectionOptions& frame_selection = {},
+        std::unordered_map<uint32_t, float>* sharpness_cache = nullptr);
 } // namespace lfs::slam

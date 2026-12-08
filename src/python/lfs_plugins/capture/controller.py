@@ -203,6 +203,7 @@ class CaptureController(SlamHandoffMixin):
         self.session = None
         self.publisher = None
         self.snap: dict[str, Any] = {}
+        self.slam_fps: float = 30.0
         self.slam_phase = "ready"
         self.slam_revision = -1
         self.next_publish = 0.0
@@ -246,6 +247,17 @@ class CaptureController(SlamHandoffMixin):
         self.handoff_t = 0.0
         self.settle: dict[str, Any] | None = None
         self.final_bounds = None
+
+        # Pre-dataset sharp & spatially clever frame selection (user-adjustable before Train 3DGS)
+        self.frame_sel_sharp_only: bool = True
+        self.frame_sel_min_sharpness_pct: float = 80.0
+        self.frame_sel_spatial: bool = True
+        self.frame_sel_max_overlap_pct: float = 70.0
+        self.frame_sel_max_frames: int = 0
+        self.frame_proposal: dict[str, Any] | None = None
+        self._proposal_future = None
+        self._proposal_seq: int = 0
+        self._proposal_inflight_seq: int = 0
 
     def touch(self, rail: bool = True, timeline: bool = True) -> None:
         if rail and self.rail_handle is not None:
@@ -902,10 +914,125 @@ class CaptureController(SlamHandoffMixin):
         elif mode == "distance":
             self.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
             self.capture_range.min_distance_m = 0.5
+        elif mode == "sharpest":
+            self.capture_range.density = lf.capture.CaptureDensityMode.SHARPEST_IN_WINDOW
+            self.capture_range.window_seconds = 1.0
         else:
             self.capture_range.density = lf.capture.CaptureDensityMode.ALL
         self._sync_range_fields()
         self.touch()
+
+    def set_slam_fps(self, fps: float) -> None:
+        clamped = float(max(1.0, min(60.0, round(float(fps)))))
+        if abs(clamped - self.slam_fps) < 1e-6:
+            return
+        self.slam_fps = clamped
+        self.touch(timeline=False)
+
+    def frame_selection_dict(self) -> dict[str, Any]:
+        enabled = bool(
+            self.frame_sel_sharp_only
+            or self.frame_sel_spatial
+            or self.frame_sel_max_frames > 0
+        )
+        return {
+            "enabled": enabled,
+            "sharp_only": bool(self.frame_sel_sharp_only),
+            "min_sharpness_ratio": float(self.frame_sel_min_sharpness_pct) / 100.0,
+            "spatial_select": bool(self.frame_sel_spatial),
+            "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
+            "target_max_frames": int(max(0, self.frame_sel_max_frames)),
+        }
+
+    def toggle_frame_sel_sharp_only(self) -> None:
+        self.frame_sel_sharp_only = not self.frame_sel_sharp_only
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def toggle_frame_sel_spatial(self) -> None:
+        self.frame_sel_spatial = not self.frame_sel_spatial
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
+        clamped = float(max(0.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_min_sharpness_pct) < 1e-6:
+            return
+        self.frame_sel_min_sharpness_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_overlap_pct(self, pct: float) -> None:
+        clamped = float(max(20.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_max_overlap_pct) < 1e-6:
+            return
+        self.frame_sel_max_overlap_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_frames(self, count: float) -> None:
+        clamped = int(max(0, min(500, round(float(count)))))
+        if clamped == self.frame_sel_max_frames:
+            return
+        self.frame_sel_max_frames = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def refresh_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        self._proposal_seq += 1
+        if self._proposal_future is not None and not self._proposal_future.done():
+            return
+        self._submit_frame_proposal()
+
+    def _submit_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        seq = self._proposal_seq
+        sel = self.frame_selection_dict()
+        self._proposal_inflight_seq = seq
+        if not sel["enabled"]:
+            total = int((self.snap or {}).get("keyframes", 0) or 0)
+            self.frame_proposal = {
+                "total_keyframes": total,
+                "proposed_keyframes": total,
+                "blurry_rejected": 0,
+                "spatial_rejected": 0,
+                "median_sharpness": 0.0,
+            }
+            self._proposal_future = None
+            return
+        fut = self.pool.submit(
+            propose_fn,
+            sharp_only=sel["sharp_only"],
+            min_sharpness_ratio=sel["min_sharpness_ratio"],
+            spatial_select=sel["spatial_select"],
+            max_overlap_pct=sel["max_overlap_pct"],
+            target_max_frames=sel["target_max_frames"],
+        )
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._proposal_future = fut
+
+    def _poll_frame_proposal(self) -> bool:
+        if self._proposal_future is None or not self._proposal_future.done():
+            return False
+        fut, self._proposal_future = self._proposal_future, None
+        try:
+            res = fut.result()
+            if isinstance(res, dict):
+                self.frame_proposal = res
+        except Exception:
+            pass
+        if self._proposal_seq > self._proposal_inflight_seq:
+            self._submit_frame_proposal()
+        return True
 
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
@@ -1489,6 +1616,7 @@ class CaptureController(SlamHandoffMixin):
                 self.publisher.tick_visuals()
 
         self._update_collapse()
+        changed |= self._poll_frame_proposal()
         self._poll_handoff()
         if self.camera.update():
             changed = True
@@ -1504,6 +1632,7 @@ class CaptureController(SlamHandoffMixin):
             or self.slam_phase in ("starting", "running", "finishing")
             or self.handoff_phase in ("exporting", "loading", "settling")
             or self.export_frames_future is not None
+            or self._proposal_future is not None
         )
         if busy:
             lf.ui.request_redraw()
@@ -1547,7 +1676,10 @@ class CaptureController(SlamHandoffMixin):
             "mask_range_status": dict(self.mask_range_status),
             "tracked_mask_count": self.tracked_mask_count(),
             "slam_phase": self.slam_phase,
+            "slam_fps": self.slam_fps,
             "slam_snapshot_phase": s.get("phase"),
+            "frame_selection": self.frame_selection_dict(),
+            "frame_proposal": dict(self.frame_proposal) if self.frame_proposal else None,
             "slam_state": s.get("state"),
             "slam_color_mode": self.color_mode,
             "slam_cutaway_mode": self.cutaway_mode,

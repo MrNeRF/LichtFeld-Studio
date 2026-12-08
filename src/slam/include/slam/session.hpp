@@ -615,6 +615,24 @@ namespace lfs::slam {
     void patchCovisibility(Snapshot& state, std::vector<CovisibilityKeyframe> changed,
                            const std::vector<uint64_t>& removed_pairs);
 
+    struct DatasetFrameSelectionOptions {
+        bool enabled = false;              // False preserves all keyframes (backward-compatible default).
+        bool sharp_only = true;            // Drop frames below min_sharpness_ratio * median_sharpness.
+        float min_sharpness_ratio = 0.80f; // Relative sharpness floor (0.0..1.5; default 0.80).
+        bool spatial_select = true;        // Sharpness-prioritized spatial-angular overlap deduplication.
+        float max_overlap_pct = 70.0f;     // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
+        size_t target_max_frames = 0;      // Optional max keyframe/rig-pair budget (0 = auto from spatial overlap).
+    };
+
+    struct DatasetFrameProposal {
+        std::vector<uint32_t> selected_camera_ids; // Chronologically ordered selected CameraSample::id values.
+        size_t total_keyframes = 0;                // Total candidate keyframes (or rig pairs for multi-lens rigs).
+        size_t proposed_keyframes = 0;             // Surviving proposed keyframes (or rig pairs).
+        size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
+        size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target_max_frames.
+        float median_sharpness = 0.0f;             // Median COMBINED sharpness score across all candidates.
+    };
+
     class Session {
     public:
         Session();
@@ -632,7 +650,11 @@ namespace lfs::slam {
         void recordViewportConsumption(size_t frame, size_t batch_size = 1, uint64_t publish_started_ns = 0,
                                        uint64_t sparse_finished_ns = 0, uint64_t surface_finished_ns = 0) const;
         void recordSurfaceConsumption(uint64_t depth_revision) const;
-        void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 4000000) const;
+        [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
+            const DatasetFrameSelectionOptions& options) const;
+        void exportColmap(const std::filesystem::path& output_dir,
+                          size_t max_points = 4000000,
+                          const DatasetFrameSelectionOptions& frame_selection = {}) const;
 
         struct InMemoryDatasetResult {
             io::LoadResult load_result;
@@ -645,7 +667,8 @@ namespace lfs::slam {
         // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.
         [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
             const std::filesystem::path& image_cache_dir = {},
-            size_t max_points = 0) const;
+            size_t max_points = 0,
+            const DatasetFrameSelectionOptions& frame_selection = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

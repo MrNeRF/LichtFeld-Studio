@@ -146,7 +146,7 @@ target_include_directories(lfs_core
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )
-target_include_directories(lfs_core SYSTEM PRIVATE
+target_include_directories(lfs_core SYSTEM PUBLIC
     ${CMAKE_SOURCE_DIR}/external
 )
 

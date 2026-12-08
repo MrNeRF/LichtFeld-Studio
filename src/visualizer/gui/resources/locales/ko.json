@@ -4439,6 +4439,13 @@
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
     "err_export_failed": "Export failed: {error}",
-    "slam_hide_options": "옵션 숨기기"
+    "slam_hide_options": "옵션 숨기기",
+    "slam_fps": "SLAM FPS",
+    "dataset_frames_label": "데이터셋 프레임 선택",
+    "fs_sharp_only": "선명한 프레임만",
+    "fs_spatial": "공간 분포",
+    "fs_min_sharpness": "선명도",
+    "fs_max_overlap": "최대 중첩",
+    "fs_max_frames": "최대 프레임"
   }
 }

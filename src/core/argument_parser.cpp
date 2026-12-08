@@ -789,6 +789,11 @@ namespace {
             ::args::ValueFlag<std::string> resume_checkpoint(mode_group, "checkpoint", "Resume training from a .resume checkpoint or .licht project", {"resume"});
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
+            ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
+            ::args::Flag slam_sharp_spatial(mode_group, "slam-frame-select", "Enable sharp-only + spatially distinct pre-dataset keyframe selection on --slam export", {"slam-frame-select"});
+            ::args::ValueFlag<float> slam_min_sharpness(mode_group, "ratio", "Minimum sharpness ratio vs median (0.0..1.5, default 0.80) for --slam-frame-select", {"slam-min-sharpness"});
+            ::args::ValueFlag<float> slam_max_overlap(mode_group, "pct", "Maximum spatial-angular overlap % (0..100, default 70) for --slam-frame-select", {"slam-max-overlap"});
+            ::args::ValueFlag<size_t> slam_max_frames(mode_group, "count", "Maximum proposed keyframes (0 = auto) for --slam-frame-select", {"slam-max-frames"});
             ::args::CompletionFlag completion(parser, {"complete"});
 
             // =============================================================================
@@ -1259,6 +1264,35 @@ namespace {
                 }
                 params.slam_only = true;
                 params.slam_capture_path = *resolved_capture;
+                if (slam_fps) {
+                    const double v = ::args::get(slam_fps);
+                    if (!std::isfinite(v) || v < 1.0 || v > 60.0) {
+                        return std::unexpected("ERROR: --slam-fps must be between 1 and 60");
+                    }
+                    params.slam_fps = v;
+                }
+                if (slam_sharp_spatial || slam_min_sharpness || slam_max_overlap || slam_max_frames) {
+                    params.slam_frame_select = true;
+                }
+                if (slam_min_sharpness) {
+                    const float v = ::args::get(slam_min_sharpness);
+                    if (!std::isfinite(v) || v < 0.0f || v > 1.5f) {
+                        return std::unexpected("ERROR: --slam-min-sharpness must be between 0.0 and 1.5");
+                    }
+                    params.slam_min_sharpness_ratio = v;
+                    params.slam_sharp_only = (v > 0.0f);
+                }
+                if (slam_max_overlap) {
+                    const float v = ::args::get(slam_max_overlap);
+                    if (!std::isfinite(v) || v < 0.0f || v > 100.0f) {
+                        return std::unexpected("ERROR: --slam-max-overlap must be between 0 and 100");
+                    }
+                    params.slam_max_overlap_pct = v;
+                    params.slam_spatial_select = (v < 100.0f);
+                }
+                if (slam_max_frames) {
+                    params.slam_max_frames = ::args::get(slam_max_frames);
+                }
                 params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
                 params.dataset.output_path_explicit = true;
                 if (create_output_directory && !validate_only) {

@@ -4439,6 +4439,13 @@
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
     "err_export_failed": "Export failed: {error}",
-    "slam_hide_options": "オプションを隠す"
+    "slam_hide_options": "オプションを隠す",
+    "slam_fps": "SLAM FPS",
+    "dataset_frames_label": "データセットフレーム選択",
+    "fs_sharp_only": "鮮明のみ",
+    "fs_spatial": "空間分散",
+    "fs_min_sharpness": "鮮明度",
+    "fs_max_overlap": "最大重複",
+    "fs_max_frames": "最大フレーム数"
   }
 }

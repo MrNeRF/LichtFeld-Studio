@@ -4439,6 +4439,13 @@
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
     "err_export_failed": "Export failed: {error}",
-    "slam_hide_options": "Masquer les options"
+    "slam_hide_options": "Masquer les options",
+    "slam_fps": "FPS SLAM",
+    "dataset_frames_label": "Sélection d'images du jeu",
+    "fs_sharp_only": "Nettes uniquement",
+    "fs_spatial": "Répartition spatiale",
+    "fs_min_sharpness": "Netteté",
+    "fs_max_overlap": "Chevauchement max.",
+    "fs_max_frames": "Images max."
   }
 }
