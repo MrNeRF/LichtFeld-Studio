@@ -81,7 +81,7 @@ namespace lfs::slam::engine {
         SE3 pose_cw;
         size_t features = 0;
         size_t inliers = 0;
-        std::array<size_t, 2> sensor_inliers{0, 0};
+        std::vector<size_t> sensor_inliers{0, 0};
         double rmse_px = 0.0;
         double motion_track_ms = 0.0;
         double local_map_search_ms = 0.0;

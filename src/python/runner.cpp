@@ -2515,8 +2515,10 @@ def _lfs_format_code(code, comment_preamble):
 
     bool open_slam_capture(const std::vector<std::filesystem::path>& paths,
                            const bool auto_start,
-                           const std::filesystem::path& output_path) {
-        if (paths.empty())
+                           const std::filesystem::path& output_path,
+                           const std::filesystem::path& calibration_path,
+                           const std::vector<std::filesystem::path>& mask_paths) {
+        if (paths.empty() && calibration_path.empty() && mask_paths.empty())
             return false;
         if (const auto init = ensure_initialized(); !init) {
             LOG_ERROR("Cannot open SLAM capture: Python initialization failed");
@@ -2526,6 +2528,8 @@ def _lfs_format_code(code, comment_preamble):
         const GilAcquire gil;
 
         auto make_path_arg = [&]() -> PyObject* {
+            if (paths.empty())
+                return PyUnicode_FromString("");
             if (paths.size() == 1) {
                 const std::string path_utf8 = lfs::core::path_to_utf8(paths.front());
                 return PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size()));
@@ -2538,8 +2542,11 @@ def _lfs_format_code(code, comment_preamble):
             }
             return list;
         };
-        const std::string label_utf8 = lfs::core::path_to_utf8(paths.front());
+        const std::string label_utf8 =
+            !paths.empty() ? lfs::core::path_to_utf8(paths.front()) : lfs::core::path_to_utf8(calibration_path);
         const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
+        const std::string calib_utf8 =
+            calibration_path.empty() ? std::string{} : lfs::core::path_to_utf8(calibration_path);
 
         bool use_legacy = false;
         if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
@@ -2566,7 +2573,24 @@ def _lfs_format_code(code, comment_preamble):
                     PyTuple_SET_ITEM(py_args, 0, make_path_arg());
                     PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
                     PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
-                    PyObject* py_res = PyObject_CallObject(open_fn, py_args);
+                    PyObject* py_kwargs = PyDict_New();
+                    if (!calib_utf8.empty()) {
+                        PyObject* py_cal = PyUnicode_FromStringAndSize(calib_utf8.data(), static_cast<Py_ssize_t>(calib_utf8.size()));
+                        PyDict_SetItemString(py_kwargs, "calibration_path", py_cal);
+                        Py_DECREF(py_cal);
+                    }
+                    if (!mask_paths.empty()) {
+                        PyObject* py_masks = PyList_New(static_cast<Py_ssize_t>(mask_paths.size()));
+                        for (size_t i = 0; i < mask_paths.size(); ++i) {
+                            const std::string m_utf8 = lfs::core::path_to_utf8(mask_paths[i]);
+                            PyList_SET_ITEM(py_masks, static_cast<Py_ssize_t>(i),
+                                            PyUnicode_FromStringAndSize(m_utf8.data(), static_cast<Py_ssize_t>(m_utf8.size())));
+                        }
+                        PyDict_SetItemString(py_kwargs, "mask_paths", py_masks);
+                        Py_DECREF(py_masks);
+                    }
+                    PyObject* py_res = PyObject_Call(open_fn, py_args, py_kwargs);
+                    Py_DECREF(py_kwargs);
                     Py_DECREF(py_args);
                     Py_DECREF(open_fn);
                     if (!py_res) {

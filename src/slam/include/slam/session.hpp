@@ -572,7 +572,7 @@ namespace lfs::slam {
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
-        std::array<size_t, 2> lens_inliers{};
+        std::vector<size_t> lens_inliers{0, 0};
         std::vector<CameraSample> trajectory;            // Tracked camera history.
         std::vector<ObservationLink> observation_links;  // Auxiliary provenance, captured before fusion.
         std::vector<uint32_t> depth_admission_keyframes; // Monocular sequential endpoints, independent of the bounded row log.

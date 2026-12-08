@@ -118,6 +118,8 @@ class CaptureController(SlamHandoffMixin):
             self._ready_frame = None
         self.capture_path = ""
         self.resolved_slam_path = ""
+        self.calibration_path = ""
+        self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
         self.stage = 1
@@ -345,17 +347,62 @@ class CaptureController(SlamHandoffMixin):
         return len(self.clips) - 1
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
-             output_path: str = "") -> None:
+             output_path: str = "", calibration_path: str = "",
+             mask_paths: Sequence[str] = ()) -> None:
+        # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
+        # without resetting the active video list.
+        has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
+        if not has_primary and self.capture_path:
+            if calibration_path:
+                self.calibration_path = os.path.abspath(logical_path(str(calibration_path)))
+            if mask_paths:
+                for mp in mask_paths:
+                    if str(mp).strip():
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in self.dropped_mask_paths:
+                            self.dropped_mask_paths.append(nmp)
+            self.touch()
+            return
+
         if self.session is not None and self.snap.get("running"):
             self.stop_slam()
         self.ensure_hooks()
         self.close_capture()
+
+        resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
+        resolved_masks: list[str] = [
+            os.path.abspath(logical_path(str(mp)))
+            for mp in (mask_paths or ())
+            if str(mp).strip()
+        ]
 
         multi_paths: list[str] = []
         if isinstance(path, (list, tuple)):
             raw_list = [str(p) for p in path if str(p).strip()]
             if not raw_list:
                 return
+            # Automatically classify mixed multi-camera drops (videos + calibration JSON + masks + folders).
+            classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+            if callable(classify_fn) and len(raw_list) > 1:
+                try:
+                    bundle = classify_fn(raw_list) or {}
+                    if not resolved_calib and bundle.get("calibration"):
+                        resolved_calib = os.path.abspath(logical_path(str(bundle["calibration"])))
+                    for mp in bundle.get("masks", []) or []:
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in resolved_masks:
+                            resolved_masks.append(nmp)
+                    b_videos = list(bundle.get("videos", []) or [])
+                    b_mcap = list(bundle.get("mcap", []) or [])
+                    b_seq = list(bundle.get("image_sequences", []) or [])
+                    if b_videos:
+                        raw_list = b_videos
+                    elif b_mcap:
+                        raw_list = b_mcap
+                    elif b_seq:
+                        raw_list = b_seq
+                except Exception:
+                    pass
             if len(raw_list) == 1:
                 norm = os.path.abspath(logical_path(raw_list[0]))
             else:
@@ -389,6 +436,8 @@ class CaptureController(SlamHandoffMixin):
             return
 
         self.capture_path = norm
+        self.calibration_path = resolved_calib
+        self.dropped_mask_paths = resolved_masks
         self.video_paths = list(multi_paths)
         self._cli_output_path = str(output_path or "")
         self._auto_start_after_load = bool(auto_start)
@@ -1279,7 +1328,7 @@ class CaptureController(SlamHandoffMixin):
             self.touch()
 
     def build_mask_spec(self):
-        return mk.build_capture_mask_spec(
+        spec = mk.build_capture_mask_spec(
             enable_lens_circle=bool(self.mask_presets.get("circle", True) and self.is_fisheye),
             enable_rim_occluder=bool(self.mask_presets.get("rim", False) and self.is_fisheye),
             lens_count=self.lens_count,
@@ -1292,6 +1341,17 @@ class CaptureController(SlamHandoffMixin):
             range_jobs=self.mask_range_jobs,
             rim_occluders=self.occluders,
         )
+        dropped = list(getattr(self, "dropped_mask_paths", []) or [])
+        if dropped and spec is not None:
+            for idx, mpath in enumerate(dropped):
+                p = Path(mpath)
+                if p.is_dir() and hasattr(spec, "load_mask_directory"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.load_mask_directory(lens, str(p))
+                elif p.is_file() and hasattr(spec, "set_static_lens_mask_file"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.set_static_lens_mask_file(lens, str(p))
+        return spec
 
     def mask_summary(self) -> str:
         parts = []

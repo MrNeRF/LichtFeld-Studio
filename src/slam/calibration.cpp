@@ -3,6 +3,8 @@
 #include "calibration.hpp"
 #include "dji_wire.hpp"
 #include "recording_metadata.hpp"
+#include <Eigen/Geometry>
+#include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <nlohmann/json.hpp>
@@ -198,5 +200,195 @@ namespace lfs::slam {
         if (!std::isfinite(pixel.x) || !std::isfinite(pixel.y))
             return std::nullopt;
         return pixel;
+    }
+
+    namespace {
+        Calibration parseSingleCalibrationJson(const nlohmann::json& j, const std::string& source_label) {
+            Calibration c;
+            const auto model = j.value("projection_model", std::string("PINHOLE"));
+            if (model != "OPENCV_FISHEYE" && model != "PINHOLE" && model != "OPENCV")
+                throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+            c.model = model == "OPENCV_FISHEYE" ? Calibration::Model::Fisheye
+                      : model == "OPENCV"       ? Calibration::Model::RadialTangential
+                                                : Calibration::Model::Pinhole;
+            c.width = j.at("width").get<int>();
+            c.height = j.at("height").get<int>();
+            c.fx = j.at("fx").get<double>();
+            c.fy = j.value("fy", c.fx);
+            c.cx = j.value("cx", 0.5 * double(c.width));
+            c.cy = j.value("cy", 0.5 * double(c.height));
+            if (c.model == Calibration::Model::Fisheye) {
+                if (j.contains("distortion_coefficients_k1_k2_k3_k4")) {
+                    const auto coefficients = j.at("distortion_coefficients_k1_k2_k3_k4").get<std::vector<double>>();
+                    if (coefficients.size() != 4)
+                        throw std::runtime_error("Fisheye calibration requires four coefficients");
+                    std::copy(coefficients.begin(), coefficients.end(), c.k.begin());
+                } else {
+                    for (size_t i = 0; i < 4; ++i)
+                        c.k[i] = j.value("k" + std::to_string(i + 1), 0.0);
+                }
+            } else if (c.model == Calibration::Model::RadialTangential) {
+                for (size_t i = 0; i < 3; ++i)
+                    c.k[i] = j.value("k" + std::to_string(i + 1), 0.0);
+                c.p1 = j.value("p1", 0.0);
+                c.p2 = j.value("p2", 0.0);
+            }
+            for (const double v : {c.fx, c.fy, c.cx, c.cy, c.k[0], c.k[1], c.k[2], c.k[3], c.p1, c.p2}) {
+                if (!std::isfinite(v))
+                    throw std::runtime_error("Multi-camera rig calibration contains a non-finite parameter");
+            }
+            if (c.width <= 0 || c.height <= 0 || c.fx <= 0.0 || c.fy <= 0.0)
+                throw std::runtime_error("Multi-camera rig calibration contains invalid image dimensions or focal length");
+            c.source = source_label;
+            c.centered_principal_point = j.value("principal_point_source", "").find("Image center") != std::string::npos;
+            return c;
+        }
+
+        Eigen::Matrix3d parseMatrix3x3(const nlohmann::json& j) {
+            Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+            if (j.is_array() && j.size() == 3 && j[0].is_array() && j[0].size() == 3) {
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        R(r, c) = j[r][c].get<double>();
+            } else if (j.is_array() && j.size() == 9) {
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        R(r, c) = j[r * 3 + c].get<double>();
+            } else {
+                throw std::runtime_error("Rotation matrix must be a 3x3 nested array or 9-element row-major array");
+            }
+            Eigen::JacobiSVD<Eigen::Matrix3d> svd(R, Eigen::ComputeFullU | Eigen::ComputeFullV);
+            Eigen::Matrix3d U = svd.matrixU();
+            Eigen::Matrix3d V = svd.matrixV();
+            if ((U * V.transpose()).determinant() < 0.0)
+                U.col(2) *= -1.0;
+            return U * V.transpose();
+        }
+
+        void parseSensorExtrinsics(const nlohmann::json& j, Eigen::Matrix3d& R_sr, Eigen::Vector3d& t_sr) {
+            R_sr = Eigen::Matrix3d::Identity();
+            t_sr = Eigen::Vector3d::Zero();
+            auto parse4x4 = [](const nlohmann::json& m, Eigen::Matrix3d& R, Eigen::Vector3d& t) {
+                if (m.is_array() && m.size() == 4 && m[0].is_array() && m[0].size() == 4) {
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c)
+                            R(r, c) = m[r][c].get<double>();
+                        t[r] = m[r][3].get<double>();
+                    }
+                } else if (m.is_array() && m.size() == 16) {
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c)
+                            R(r, c) = m[r * 4 + c].get<double>();
+                        t[r] = m[r * 4 + 3].get<double>();
+                    }
+                } else {
+                    throw std::runtime_error("4x4 transform matrix must be a 4x4 nested array or 16-element array");
+                }
+                Eigen::JacobiSVD<Eigen::Matrix3d> svd(R, Eigen::ComputeFullU | Eigen::ComputeFullV);
+                Eigen::Matrix3d U = svd.matrixU();
+                Eigen::Matrix3d V = svd.matrixV();
+                if ((U * V.transpose()).determinant() < 0.0)
+                    U.col(2) *= -1.0;
+                R = U * V.transpose();
+            };
+
+            if (j.contains("T_sensor_from_rig")) {
+                parse4x4(j.at("T_sensor_from_rig"), R_sr, t_sr);
+                return;
+            }
+            if (j.contains("T_rig_from_sensor")) {
+                Eigen::Matrix3d R_rs;
+                Eigen::Vector3d t_rs;
+                parse4x4(j.at("T_rig_from_sensor"), R_rs, t_rs);
+                R_sr = R_rs.transpose();
+                t_sr = -(R_sr * t_rs);
+                return;
+            }
+            if (j.contains("R_sr")) {
+                R_sr = parseMatrix3x3(j.at("R_sr"));
+            } else if (j.contains("q_sr") && j.at("q_sr").is_array() && j.at("q_sr").size() == 4) {
+                const auto& q = j.at("q_sr");
+                Eigen::Quaterniond quat(q[0].get<double>(), q[1].get<double>(), q[2].get<double>(), q[3].get<double>());
+                if (quat.norm() < 1e-8)
+                    throw std::runtime_error("Sensor quaternion q_sr cannot be zero");
+                R_sr = quat.normalized().toRotationMatrix();
+            }
+            if (j.contains("t_sr")) {
+                const auto& t = j.at("t_sr");
+                if (!t.is_array() || t.size() != 3)
+                    throw std::runtime_error("Sensor translation t_sr must be a 3-element array");
+                t_sr = Eigen::Vector3d(t[0].get<double>(), t[1].get<double>(), t[2].get<double>());
+            } else if (j.contains("sensor_origin_in_rig")) {
+                const auto& o = j.at("sensor_origin_in_rig");
+                if (!o.is_array() || o.size() != 3)
+                    throw std::runtime_error("sensor_origin_in_rig must be a 3-element array");
+                const Eigen::Vector3d origin(o[0].get<double>(), o[1].get<double>(), o[2].get<double>());
+                t_sr = -(R_sr * origin);
+            }
+            if (!R_sr.allFinite() || !t_sr.allFinite())
+                throw std::runtime_error("Multi-camera rig extrinsics contain non-finite values");
+        }
+    } // namespace
+
+    bool isMultiCameraRigCalibrationJson(const std::filesystem::path& path) {
+        if (path.empty())
+            return false;
+        std::error_code ec;
+        if (!lfs::core::native_fs::is_regular_file(path, ec))
+            return false;
+        try {
+            std::ifstream input(lfs::core::native_fs::native_path(path));
+            if (!input)
+                return false;
+            const auto j = nlohmann::json::parse(input);
+            if (!j.is_object())
+                return false;
+            const nlohmann::json* arr = nullptr;
+            if (j.contains("cameras") && j.at("cameras").is_array())
+                arr = &j.at("cameras");
+            else if (j.contains("sensors") && j.at("sensors").is_array())
+                arr = &j.at("sensors");
+            if (!arr || arr->size() < 2)
+                return false;
+            const auto& first = (*arr)[0];
+            return first.is_object() && first.contains("fx") && first.contains("width") && first.contains("height");
+        } catch (const std::exception& e) {
+            LOG_DEBUG("JSON {} is not a multi-camera rig calibration: {}", core::path_to_utf8(path.filename()), e.what());
+            return false;
+        }
+    }
+
+    MultiCameraRigOptions loadMultiCameraRigCalibration(const std::filesystem::path& path) {
+        std::ifstream input(lfs::core::native_fs::native_path(path));
+        if (!input)
+            throw std::runtime_error("Cannot open multi-camera rig calibration JSON");
+        const auto j = nlohmann::json::parse(input);
+        if (!j.is_object())
+            throw std::runtime_error("Multi-camera rig calibration JSON must be an object");
+        const nlohmann::json* arr = nullptr;
+        if (j.contains("cameras") && j.at("cameras").is_array())
+            arr = &j.at("cameras");
+        else if (j.contains("sensors") && j.at("sensors").is_array())
+            arr = &j.at("sensors");
+        if (!arr || arr->empty())
+            throw std::runtime_error("Multi-camera rig calibration JSON must contain a non-empty 'cameras' or 'sensors' array");
+
+        MultiCameraRigOptions out;
+        out.source = "Rig calibration file: " + core::path_to_utf8(path.filename());
+        out.single_lens = j.value("single_lens", -1);
+        out.sensors.reserve(arr->size());
+        for (size_t i = 0; i < arr->size(); ++i) {
+            const auto& cj = (*arr)[i];
+            if (!cj.is_object())
+                throw std::runtime_error("Each camera entry in rig calibration JSON must be an object");
+            MultiCameraRigSensor sensor;
+            sensor.name = cj.value("name", "cam" + std::to_string(i));
+            sensor.video_stream_index = cj.value("video_stream_index", int(i));
+            sensor.active = cj.value("active", true);
+            sensor.calibration = parseSingleCalibrationJson(cj, out.source + " [" + sensor.name + "]");
+            parseSensorExtrinsics(cj, sensor.R_sr, sensor.t_sr);
+            out.sensors.push_back(std::move(sensor));
+        }
+        return out;
     }
 } // namespace lfs::slam

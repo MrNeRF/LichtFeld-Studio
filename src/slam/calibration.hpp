@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include <Eigen/Core>
 #include <array>
 #include <filesystem>
 #include <glm/glm.hpp>
@@ -9,8 +10,13 @@
 #include <slam/recording.hpp>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lfs::slam {
+    namespace rig {
+        struct RigFrontendCamera;
+    }
+
     struct Calibration {
         enum class Model { Pinhole,
                            RadialTangential,
@@ -28,10 +34,38 @@ namespace lfs::slam {
         std::optional<glm::dvec2> project(glm::dvec3 point) const;
     };
 
+    // Single synchronized lens inside an arbitrary N-camera rigid rig.
+    // Extrinsics map rig coordinates into sensor coordinates: p_sensor = R_sr * p_rig + t_sr.
+    struct MultiCameraRigSensor {
+        std::string name;
+        int video_stream_index = -1;
+        Calibration calibration;
+        Eigen::Matrix3d R_sr = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d t_sr = Eigen::Vector3d::Zero();
+        bool active = true;
+    };
+
+    struct MultiCameraRigOptions {
+        std::vector<MultiCameraRigSensor> sensors;
+        int single_lens = -1;
+        std::string source;
+
+        [[nodiscard]] bool uses_sensor(const unsigned s) const {
+            return s < sensors.size() && sensors[s].active && (single_lens < 0 || unsigned(single_lens) == s);
+        }
+    };
+
     // Dimensions refer to the unrotated, uncropped decoded video.
     Calibration loadCalibration(const std::filesystem::path& video,
                                 const std::filesystem::path& calibration,
                                 int width, int height, CameraVendor vendor = CameraVendor::Auto,
                                 std::stop_token stop = {});
     Calibration calibrationFromDjiPacket(std::string_view packet, int width, int height);
+
+    // Returns true if `path` is a multi-camera rigid rig calibration JSON (containing a `cameras` or
+    // `sensors` array with >= 2 lens entries and intrinsics/extrinsics).
+    [[nodiscard]] bool isMultiCameraRigCalibrationJson(const std::filesystem::path& path);
+
+    // Parses an arbitrary N-camera rigid rig calibration JSON file.
+    [[nodiscard]] MultiCameraRigOptions loadMultiCameraRigCalibration(const std::filesystem::path& path);
 } // namespace lfs::slam

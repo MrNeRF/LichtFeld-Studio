@@ -36,12 +36,13 @@ namespace lfs::slam::engine {
                     cfg);
             }
 
-            // Pack per-sensor descriptors for a single batched GPU match.
-            std::array<std::vector<uint8_t>, 2> d1, d2;
-            std::array<std::vector<int>, 2> map1, map2;
+            // Pack per-sensor descriptors for a single batched GPU match across all N sensors.
+            const unsigned n_sensors = camera.sensorCount();
+            std::vector<std::vector<uint8_t>> d1(n_sensors), d2(n_sensors);
+            std::vector<std::vector<int>> map1(n_sensors), map2(n_sensors);
             for (size_t i = 0; i < f1.observations.size(); ++i) {
                 const unsigned s = f1.observations[i].sensor;
-                if (s < 2 && camera.usesSensor(s)) {
+                if (s < n_sensors && camera.usesSensor(s)) {
                     map1[s].push_back(int(i));
                     const uint8_t* row = f1.descRow(i);
                     d1[s].insert(d1[s].end(), row, row + kRootSiftDim);
@@ -49,7 +50,7 @@ namespace lfs::slam::engine {
             }
             for (size_t i = 0; i < f2.observations.size(); ++i) {
                 const unsigned s = f2.observations[i].sensor;
-                if (s < 2 && camera.usesSensor(s)) {
+                if (s < n_sensors && camera.usesSensor(s)) {
                     map2[s].push_back(int(i));
                     const uint8_t* row = f2.descRow(i);
                     d2[s].insert(d2[s].end(), row, row + kRootSiftDim);
@@ -59,7 +60,7 @@ namespace lfs::slam::engine {
             std::vector<DescriptorBatchItem> items;
             std::vector<DescriptorBatchPair> pairs;
             std::vector<unsigned> pair_sensor;
-            for (unsigned s = 0; s < 2; ++s) {
+            for (unsigned s = 0; s < n_sensors; ++s) {
                 if (!camera.usesSensor(s) || map1[s].empty() || map2[s].empty())
                     continue;
                 const uint32_t idx1 = static_cast<uint32_t>(items.size());

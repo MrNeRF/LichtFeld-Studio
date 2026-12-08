@@ -10,7 +10,9 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -363,6 +365,192 @@ namespace lfs::core {
             return path;
 
         return std::nullopt;
+    }
+
+    // Lightweight check for a single-camera or N-camera rigid rig calibration JSON file.
+    // Explicitly excludes training dataset manifests (transforms*.json, meta.json).
+    [[nodiscard]] inline bool is_slam_calibration_json(const std::filesystem::path& path) {
+        if (path.empty())
+            return false;
+        const auto ext = detail::to_lower_ascii(path_to_utf8(path.extension()));
+        if (ext != ".json")
+            return false;
+        const auto fname = detail::to_lower_ascii(path_to_utf8(path.filename()));
+        if (fname == "transforms.json" || fname == "transforms_train.json" ||
+            fname == "transforms_test.json" || fname == "transforms_val.json" ||
+            fname == "meta.json") {
+            return false;
+        }
+        std::error_code ec;
+        if (!lfs::core::native_fs::is_regular_file(path, ec))
+            return false;
+        std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary);
+        if (!input)
+            return false;
+        std::string head(4096, '\0');
+        input.read(head.data(), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<size_t>(std::max<std::streamsize>(0, input.gcount())));
+        if (head.find("\"projection_model\"") != std::string::npos ||
+            head.find("\"rig_type\"") != std::string::npos) {
+            return true;
+        }
+        const bool has_cam_array =
+            head.find("\"cameras\"") != std::string::npos || head.find("\"sensors\"") != std::string::npos;
+        const bool has_intrinsics =
+            head.find("\"fx\"") != std::string::npos &&
+            head.find("\"width\"") != std::string::npos &&
+            head.find("\"height\"") != std::string::npos;
+        return has_cam_array && has_intrinsics;
+    }
+
+    // Result of classifying a mixed multi-item drag-and-drop batch for Capture / SLAM.
+    struct DroppedSlamCaptureBundle {
+        std::vector<std::filesystem::path> videos;
+        std::vector<std::filesystem::path> mcap_paths;
+        std::vector<std::filesystem::path> image_sequence_dirs;
+        std::filesystem::path calibration_json;
+        std::vector<std::filesystem::path> mask_paths; // Mask image files and/or mask directories.
+        std::vector<std::filesystem::path> unhandled;  // Non-SLAM files/folders (splats, projects, datasets, etc.).
+
+        [[nodiscard]] bool has_capture_sources() const noexcept {
+            return !videos.empty() || !mcap_paths.empty() || !image_sequence_dirs.empty();
+        }
+        [[nodiscard]] bool has_auxiliary_slam_inputs() const noexcept {
+            return !calibration_json.empty() || !mask_paths.empty();
+        }
+        [[nodiscard]] bool is_clean_slam_drop() const noexcept {
+            return unhandled.empty() && has_capture_sources();
+        }
+    };
+
+    // Classifies an arbitrary dropped batch of files and folders into videos, MCAPs,
+    // image-sequence folders, calibration JSON, and mask files/directories.
+    // Supports mixed multi-camera drops (e.g. videos + calibration JSON + masks + multiple
+    // camera folders) while never claiming training datasets, splats, or project files.
+    [[nodiscard]] inline DroppedSlamCaptureBundle classify_slam_capture_drop(
+        const std::vector<std::filesystem::path>& paths) {
+        DroppedSlamCaptureBundle out;
+        if (paths.empty())
+            return out;
+
+        std::vector<std::filesystem::path> deferred_image_files;
+        std::vector<std::filesystem::path> deferred_image_dirs;
+        std::vector<std::filesystem::path> inspected_source_dirs;
+        std::set<std::string> seen_videos;
+        std::set<std::string> seen_masks;
+
+        auto push_video = [&](const std::filesystem::path& p) {
+            const std::string key = path_to_utf8(p);
+            if (seen_videos.insert(key).second)
+                out.videos.push_back(p);
+        };
+        auto push_mask = [&](const std::filesystem::path& p) {
+            const std::string key = path_to_utf8(p);
+            if (seen_masks.insert(key).second)
+                out.mask_paths.push_back(p);
+        };
+
+        for (const auto& p : paths) {
+            if (p.empty())
+                continue;
+            std::error_code ec;
+            const bool is_dir = lfs::core::native_fs::is_directory(p, ec);
+            if (is_dir) {
+                if (detail::is_training_dataset_directory(p)) {
+                    out.unhandled.push_back(p);
+                    continue;
+                }
+                if (lfs::core::native_fs::exists(p / "meta.json", ec) &&
+                    lfs::core::native_fs::exists(p / "means_l.webp", ec)) {
+                    out.unhandled.push_back(p);
+                    continue;
+                }
+                if (detail::is_mcap_capture_dir(p)) {
+                    out.mcap_paths.push_back(p);
+                    inspected_source_dirs.push_back(p);
+                    continue;
+                }
+                const auto lower_dir_name = detail::to_lower_ascii(path_to_utf8(p.filename()));
+                if ((lower_dir_name == "mask" || lower_dir_name == "masks" ||
+                     lower_dir_name.find("mask") != std::string::npos) &&
+                    detail::count_images_up_to(p, 1) >= 1) {
+                    push_mask(p);
+                    continue;
+                }
+                if (const auto discovered = discover_slam_video_files(p); !discovered.empty()) {
+                    for (const auto& v : discovered)
+                        push_video(v);
+                    inspected_source_dirs.push_back(p);
+                    continue;
+                }
+                const auto subdirs = detail::collect_child_dirs(p);
+                if (detail::has_image_sequence_layout(p, subdirs)) {
+                    deferred_image_dirs.push_back(p);
+                    continue;
+                }
+                out.unhandled.push_back(p);
+                continue;
+            }
+
+            const auto ext = detail::to_lower_ascii(path_to_utf8(p.extension()));
+            if (ext == ".mcap") {
+                out.mcap_paths.push_back(p);
+            } else if (detail::is_slam_video_extension(ext)) {
+                push_video(p);
+            } else if (ext == ".json" && is_slam_calibration_json(p)) {
+                if (out.calibration_json.empty())
+                    out.calibration_json = p;
+            } else if (detail::is_slam_image_extension(p)) {
+                deferred_image_files.push_back(p);
+            } else {
+                out.unhandled.push_back(p);
+            }
+        }
+
+        // Auto-discover adjacent calibration JSON or masks/ subfolder inside dropped capture directories.
+        for (const auto& dir : inspected_source_dirs) {
+            std::error_code ec;
+            auto it = lfs::core::native_fs::directory_iterator(dir, ec);
+            for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+                std::error_code e_ec;
+                const auto entry_path = lfs::core::native_fs::entry_path(dir, it->path());
+                if (it->is_regular_file(e_ec) && !e_ec) {
+                    if (out.calibration_json.empty() && is_slam_calibration_json(entry_path))
+                        out.calibration_json = entry_path;
+                } else if (it->is_directory(e_ec) && !e_ec) {
+                    const auto lower = detail::to_lower_ascii(path_to_utf8(entry_path.filename()));
+                    if ((lower == "mask" || lower == "masks") && detail::count_images_up_to(entry_path, 1) >= 1)
+                        push_mask(entry_path);
+                }
+            }
+        }
+
+        // Disambiguate dropped image files and image folders:
+        // - When videos or MCAPs are also present, dropped images / image folders serve as masks!
+        // - When no videos/MCAPs are present, image folders are image-sequence captures, while
+        //   explicitly named mask images stay as masks and non-mask single images stay unhandled.
+        const bool has_video_or_mcap = !out.videos.empty() || !out.mcap_paths.empty();
+        for (const auto& img_dir : deferred_image_dirs) {
+            if (has_video_or_mcap)
+                push_mask(img_dir);
+            else
+                out.image_sequence_dirs.push_back(img_dir);
+        }
+        for (const auto& img_file : deferred_image_files) {
+            const auto lower = detail::to_lower_ascii(path_to_utf8(img_file.filename()));
+            if (has_video_or_mcap || !out.image_sequence_dirs.empty() || !out.calibration_json.empty() ||
+                lower.find("mask") != std::string::npos) {
+                push_mask(img_file);
+            } else {
+                out.unhandled.push_back(img_file);
+            }
+        }
+
+        std::sort(out.videos.begin(), out.videos.end(), detail::natural_path_less);
+        std::sort(out.mcap_paths.begin(), out.mcap_paths.end(), detail::natural_path_less);
+        std::sort(out.image_sequence_dirs.begin(), out.image_sequence_dirs.end(), detail::natural_path_less);
+        std::sort(out.mask_paths.begin(), out.mask_paths.end(), detail::natural_path_less);
+        return out;
     }
 
 } // namespace lfs::core

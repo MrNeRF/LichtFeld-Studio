@@ -133,6 +133,33 @@ namespace lfs::python {
             nb::arg("path"),
             "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
 
+        module.def(
+            "classify_capture_drop",
+            [](const std::vector<std::string>& paths) {
+                std::vector<std::filesystem::path> fs_paths;
+                fs_paths.reserve(paths.size());
+                for (const auto& p : paths)
+                    fs_paths.push_back(core::utf8_to_path(p));
+                const auto bundle = core::classify_slam_capture_drop(fs_paths);
+                auto to_list = [](const std::vector<std::filesystem::path>& items) {
+                    nb::list out;
+                    for (const auto& item : items)
+                        out.append(core::path_to_utf8(item));
+                    return out;
+                };
+                nb::dict d;
+                d["videos"] = to_list(bundle.videos);
+                d["mcap"] = to_list(bundle.mcap_paths);
+                d["image_sequences"] = to_list(bundle.image_sequence_dirs);
+                d["calibration"] = bundle.calibration_json.empty() ? std::string{} : core::path_to_utf8(bundle.calibration_json);
+                d["masks"] = to_list(bundle.mask_paths);
+                d["unhandled"] = to_list(bundle.unhandled);
+                d["is_clean_slam_drop"] = bundle.is_clean_slam_drop();
+                return d;
+            },
+            nb::arg("paths"),
+            "Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.");
+
         nb::class_<slam::Session>(module, "Session")
             .def(nb::init<>())
             .def(
@@ -384,7 +411,10 @@ namespace lfs::python {
                     }
                     result["pair_skew_ns"] = s->pair_skew_ns;
                     result["source_pts"] = nb::make_tuple(s->source_pts[0], s->source_pts[1]);
-                    result["lens_inliers"] = nb::make_tuple(s->lens_inliers[0], s->lens_inliers[1]);
+                    nb::list inliers_list;
+                    for (const size_t cnt : s->lens_inliers)
+                        inliers_list.append(cnt);
+                    result["lens_inliers"] = nb::tuple(inliers_list);
                     result["running"] = s->running;
                     result["paused"] = s->paused;
                     result["phase"] = std::string(slam::slamPhaseName(s->phase));

@@ -53,6 +53,7 @@ class SlamHandoffMixin:
             pass
 
         vpaths = list(getattr(self, "video_paths", []) or [])
+        calib_path = str(getattr(self, "calibration_path", "") or "")
         slam_target = self.resolved_slam_path or self.capture_path
         start_kwargs: dict[str, Any] = {
             "save_camera_images": True,
@@ -60,6 +61,8 @@ class SlamHandoffMixin:
             "capture_masks": mask_spec,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
+        if calib_path:
+            start_kwargs["calibration"] = calib_path
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
             slam_target = vpaths[0]
