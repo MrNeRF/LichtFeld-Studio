@@ -68,9 +68,11 @@ namespace lfs::slam::lidar {
             const Eigen::Vector3d& q,
             double max_dist_sq,
             Eigen::Vector3d& center_out,
-            Eigen::Vector3d& normal_out) const;
+            Eigen::Vector3d& normal_out,
+            int max_voxel_radius = 1) const;
 
         [[nodiscard]] size_t voxelCount() const noexcept { return map_.size(); }
+        [[nodiscard]] double voxelSize() const noexcept { return voxel_size_; }
 
     private:
         double voxel_size_ = 0.40;

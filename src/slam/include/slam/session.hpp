@@ -121,7 +121,7 @@ namespace lfs::slam {
         double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
-        bool auto_dynamic_mask = true;                        // Automatic pre-tracking & pre-depth dynamic-object and operator/tripod masking.
+        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
 

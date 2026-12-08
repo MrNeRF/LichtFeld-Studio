@@ -377,7 +377,7 @@ namespace lfs::python {
                 nb::arg("bulk_publish_interval") = 0.2,
                 nb::arg("parallel_submap_workers") = 0,
                 nb::arg("auto_order_clips") = true,
-                nb::arg("auto_dynamic_mask") = true)
+                nb::arg("auto_dynamic_mask") = false)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
