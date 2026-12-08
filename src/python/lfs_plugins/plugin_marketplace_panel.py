@@ -468,10 +468,12 @@ class PluginMarketplacePanel(Panel):
             repo_label = self._truncate_text(repo_label, _MAX_REPO_LABEL_CHARS)
 
         desc = entry.description
-        if not desc and plugin_name and self._discover_cache:
+        if (is_local or not desc) and plugin_name and self._discover_cache:
             for p in self._discover_cache:
                 if p.name == plugin_name:
-                    desc = p.description
+                    if is_local and p.display_name:
+                        name = p.display_name
+                    desc = desc or p.description
                     break
         # Keep the full copy for expanded list rows, while card view receives a
         # bounded preview that ends in an explicit ellipsis.
