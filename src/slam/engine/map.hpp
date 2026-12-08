@@ -224,6 +224,9 @@ namespace lfs::slam::engine {
         bool publication_reset = false;
 
         void clear();
+        // Moves all map contents from `other` without touching either instance's mutex.
+        // Caller must hold both mutexes (or guarantee exclusive access to both maps).
+        void moveDataFrom(SlamMap&& other);
 
         std::shared_ptr<Keyframe> addKeyframe(std::shared_ptr<Keyframe> kf);
         std::shared_ptr<Landmark> createLandmark(

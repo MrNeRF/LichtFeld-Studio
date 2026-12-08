@@ -177,7 +177,9 @@ namespace lfs::python {
                    std::optional<io::CaptureRange> capture_range,
                    std::shared_ptr<slam::CaptureMaskSpec> capture_masks,
                    const std::vector<std::string>& videos,
-                   double bulk_publish_interval) {
+                   double bulk_publish_interval,
+                   int parallel_submap_workers,
+                   bool auto_order_clips) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -187,6 +189,9 @@ namespace lfs::python {
                     if (!std::isfinite(bulk_publish_interval) || bulk_publish_interval < 0)
                         throw std::invalid_argument(
                             "bulk_publish_interval must be finite and nonnegative");
+                    if (parallel_submap_workers < 0 || parallel_submap_workers > 4)
+                        throw std::invalid_argument(
+                            "parallel_submap_workers must be between 0 (auto) and 4");
 
                     slam::Options options;
                     if (!videos.empty()) {
@@ -259,6 +264,8 @@ namespace lfs::python {
                     options.depth_tokens = depth_tokens;
                     options.rig_face_size = rig_face_size;
                     options.bulk_publish_interval = bulk_publish_interval;
+                    options.parallel_submap_workers = parallel_submap_workers;
+                    options.auto_order_clips = auto_order_clips;
                     if (capture_range)
                         options.range = *capture_range;
                     options.capture_masks = std::move(capture_masks);
@@ -313,7 +320,9 @@ namespace lfs::python {
                 nb::arg("capture_range") = std::nullopt,
                 nb::arg("capture_masks") = nullptr,
                 nb::arg("videos") = std::vector<std::string>{},
-                nb::arg("bulk_publish_interval") = 0.2)
+                nb::arg("bulk_publish_interval") = 0.2,
+                nb::arg("parallel_submap_workers") = 0,
+                nb::arg("auto_order_clips") = true)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;

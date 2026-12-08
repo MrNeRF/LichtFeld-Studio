@@ -46,6 +46,7 @@ add_library(lfs_slam STATIC
     preview.cpp
     depth.cpp
     gpu_service.cpp
+    submap_merge.cpp
     tensor_sift.cpp)
 
 target_include_directories(lfs_slam

@@ -582,34 +582,10 @@ namespace lfs::slam::engine {
     } // namespace
 
     uint8_t SlamEngine::beginNewClip(const uint32_t clip_id, const Calibration* mono_calibration) {
-        // Drain pending async mapping & loop jobs from the previous clip in a loop until
-        // BOTH queues are idle simultaneously (loop closures can enqueue mapper work).
-        if (!config_.deterministic_ordered_mapping) {
-            for (;;) {
-                {
-                    std::unique_lock lock(map_queue_mutex_);
-                    map_queue_cv_.wait(lock, [&] {
-                        return (map_queue_.empty() && !mapper_busy_) || mapper_stop_ || stop_.stop_requested();
-                    });
-                }
-                {
-                    std::unique_lock lock(loop_queue_mutex_);
-                    loop_queue_cv_.wait(lock, [&] {
-                        return (loop_queue_.empty() && reloc_bridge_queue_.empty() && !loop_busy_) ||
-                               loop_stop_ || stop_.stop_requested();
-                    });
-                }
-                if (mapper_stop_ || loop_stop_ || stop_.stop_requested())
-                    break;
-                std::lock_guard mlk(map_queue_mutex_);
-                std::lock_guard llk(loop_queue_mutex_);
-                if (map_queue_.empty() && !mapper_busy_ &&
-                    loop_queue_.empty() && reloc_bridge_queue_.empty() && !loop_busy_) {
-                    break;
-                }
-            }
-        }
-
+        // Non-blocking clip transition: background mapping and loop-closure workers continue
+        // processing previous-clip keyframes asynchronously (each keyframe carries its own
+        // clip_id and mono_camera_index, and CameraModel::addMonoCalibration publishes new
+        // calibration slots lock-free via release/acquire semantics).
         uint8_t mono_idx = 0;
         if (!camera_.isRig() && mono_calibration) {
             mono_idx = camera_.addMonoCalibration(*mono_calibration);

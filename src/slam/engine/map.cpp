@@ -80,6 +80,35 @@ namespace lfs::slam::engine {
         publication_reset = true;
     }
 
+    void SlamMap::moveDataFrom(SlamMap&& other) {
+        if (this == &other)
+            return;
+        next_kf_id = other.next_kf_id;
+        next_lm_id = other.next_lm_id;
+        next_prov_id = other.next_prov_id;
+        geometry_version = other.geometry_version;
+        warp_epoch = other.warp_epoch;
+        keyframes = std::move(other.keyframes);
+        landmarks = std::move(other.landmarks);
+        keyframe_order = std::move(other.keyframe_order);
+        trajectory = std::move(other.trajectory);
+        provenance = std::move(other.provenance);
+        landmark_replacements = std::move(other.landmark_replacements);
+        landmark_erasures = std::move(other.landmark_erasures);
+        place_db = std::move(other.place_db);
+        dirty_landmarks = std::move(other.dirty_landmarks);
+        removed_landmarks = std::move(other.removed_landmarks);
+        dirty_keyframes = std::move(other.dirty_keyframes);
+        removed_keyframes = std::move(other.removed_keyframes);
+        dirty_pose_keyframes = std::move(other.dirty_pose_keyframes);
+        dirty_covisibility_keyframes = std::move(other.dirty_covisibility_keyframes);
+        removed_keyframe_pairs = std::move(other.removed_keyframe_pairs);
+        dirty_trajectory_indices = std::move(other.dirty_trajectory_indices);
+        trajectory_by_ref_kf = std::move(other.trajectory_by_ref_kf);
+        publication_reset = true;
+        other.clear();
+    }
+
     std::shared_ptr<Keyframe> SlamMap::getKeyframe(const uint32_t id) const {
         const auto it = keyframes.find(id);
         return (it != keyframes.end() && it->second && !it->second->erased) ? it->second : nullptr;
