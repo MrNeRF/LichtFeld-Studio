@@ -548,7 +548,6 @@ namespace lfs::slam {
         RigVideoFrame frame;
         rig::RigTrackingState tracked;
         std::map<uint64_t, std::array<CameraSample, 2>> keyframes;
-        std::map<uint64_t, CameraSample> trajectory;
         std::unordered_set<uint64_t> captured_depth_pairs, captured_keyframe_depth_pairs, captured_periodic_depth_pairs;
         size_t depth_exposures_periodic = 0, depth_exposures_slam_keyframe = 0, depth_exposures_coincident = 0;
         size_t depth_exposures_skipped_duplicate = 0, display_skipped_duplicate = 0;
@@ -564,6 +563,8 @@ namespace lfs::slam {
         Clock::time_point last_bulk{};
         Clock::time_point last_sparse_publish{};
         Clock::time_point last_depth_sync{};
+        Clock::time_point last_gravity_estimate{};
+        std::unordered_set<uint64_t> pending_depth_pose_pairs;
         double last_bulk_duration_s = 0.0;
         uint64_t last_bulk_pair = 0;
         size_t last_depth_sync_loops = 0;
@@ -1172,12 +1173,12 @@ namespace lfs::slam {
             }
             phase_begin = Clock::now();
             const auto& recent = map.poses;
-            std::unordered_set<uint64_t> dirty_pose_pairs;
-            if (depth_sync_due && !force)
-                dirty_pose_pairs.reserve(recent.size() * 2 + 8);
+            const bool track_depth_dirty_poses = bulk && !options.no_dense && depth_projector;
+            if (track_depth_dirty_poses && !force)
+                pending_depth_pose_pairs.reserve(pending_depth_pose_pairs.size() + recent.size());
             for (const auto& pose : recent) {
-                if (depth_sync_due && !force)
-                    dirty_pose_pairs.insert(pose.pair_index);
+                if (track_depth_dirty_poses && !force)
+                    pending_depth_pose_pairs.insert(pose.pair_index);
                 if (pose.pair_index == frame.pair_index) {
                     tracked.rotation = pose.rotation;
                     tracked.center = pose.center;
@@ -1189,19 +1190,16 @@ namespace lfs::slam {
                 inventory_lock.lock();
             const bool incremental_poses = bulk && !map.poses_complete;
             bool pruned_keyframes = false;
+            std::vector<uint64_t> pruned_keyframe_pairs;
             if (bulk && map.poses_complete) {
                 std::unordered_set<uint64_t> authoritative_pairs;
                 authoritative_pairs.reserve(recent.size() * 2 + 8);
                 for (const auto& pose : recent)
                     authoritative_pairs.insert(pose.pair_index);
-                if (!options.no_dense) {
-                    std::erase_if(trajectory, [&](const auto& entry) {
-                        return !authoritative_pairs.contains(entry.first);
-                    });
-                }
                 for (auto it = keyframes.begin(); it != keyframes.end();) {
                     if (!authoritative_pairs.contains(it->first)) {
                         changed_display_pairs.erase(it->first);
+                        pruned_keyframe_pairs.push_back(it->first);
                         it = keyframes.erase(it);
                         pruned_keyframes = true;
                     } else {
@@ -1215,7 +1213,7 @@ namespace lfs::slam {
                 }
             }
             std::shared_ptr<RevisionedBuffer<TrackedCameraPose>> history;
-            if (options.no_dense && bulk) {
+            if (bulk) {
                 history = incremental_poses && state.trajectory_history
                               ? std::make_shared<RevisionedBuffer<TrackedCameraPose>>(*state.trajectory_history)
                               : std::make_shared<RevisionedBuffer<TrackedCameraPose>>();
@@ -1230,20 +1228,19 @@ namespace lfs::slam {
                     history->upsert(primary.id, {primary.id, primary.timestamp, primary.rotation, primary.center, primary.starts_segment},
                                     state.bulk_revision + 1);
                 } else {
-                    if (options.no_dense && state.trajectory_history) {
-                        const auto& published = *state.trajectory_history;
-                        const bool has_previous = !state.trajectory.empty() || !published.empty();
-                        const uint32_t previous_id = !state.trajectory.empty() ? state.trajectory.back().id : !published.empty() ? published.back().id
-                                                                                                                                 : 0;
-                        primary.starts_segment = !has_previous || previous_id + 1 != pose.pair_index ||
-                                                 clip_start_pair_indices.contains(pose.pair_index);
-                    } else {
-                        const auto previous = trajectory.lower_bound(pose.pair_index);
-                        primary.starts_segment = previous == trajectory.begin() ||
-                                                 std::prev(previous)->first + 1 != pose.pair_index ||
-                                                 clip_start_pair_indices.contains(pose.pair_index);
-                    }
-                    trajectory[pose.pair_index] = primary;
+                    const bool has_history = state.trajectory_history && !state.trajectory_history->empty();
+                    const bool has_previous = !state.trajectory.empty() || has_history;
+                    const uint32_t previous_id = !state.trajectory.empty()
+                                                     ? state.trajectory.back().id
+                                                     : (has_history ? state.trajectory_history->back().id : 0);
+                    primary.starts_segment = !has_previous || previous_id + 1 != pose.pair_index ||
+                                             clip_start_pair_indices.contains(pose.pair_index);
+                    const auto found = std::lower_bound(state.trajectory.begin(), state.trajectory.end(), primary.id,
+                                                        [](const CameraSample& camera, uint32_t id) { return camera.id < id; });
+                    if (found == state.trajectory.end() || found->id != primary.id)
+                        state.trajectory.insert(found, primary);
+                    else
+                        *found = primary;
                 }
                 if (const auto it = keyframes.find(pose.pair_index); it != keyframes.end()) {
                     for (unsigned lens = 0; lens < 2; ++lens) {
@@ -1270,44 +1267,31 @@ namespace lfs::slam {
                 inventory_lock.unlock();
             if (bulk) {
                 state.trajectory.clear();
-                if (history) {
-                    state.trajectory_history = std::move(history);
-                } else {
-                    state.trajectory.reserve(trajectory.size());
-                    for (const auto& [id, pose] : trajectory)
-                        state.trajectory.push_back(pose);
-                }
-            } else {
-                // A non-bulk snapshot contains only the current pose. Keep the
-                // complete already-published history and append that sample.
-                for (const auto& pose : recent) {
-                    const auto& sample = trajectory.at(pose.pair_index);
-                    const auto found = std::lower_bound(state.trajectory.begin(), state.trajectory.end(), sample.id,
-                                                        [](const CameraSample& camera, uint32_t id) { return camera.id < id; });
-                    if (found == state.trajectory.end() || found->id != sample.id)
-                        state.trajectory.insert(found, sample);
-                    else
-                        *found = sample;
-                }
-            }
-            if (bulk) {
-                state.tracked_frames = state.trajectory_history ? state.trajectory_history->size() : state.trajectory.size();
-                const auto traj = state.trajectorySamples();
-                const auto imu_est = gravity.estimate(traj);
-                if (imu_est.available) {
-                    state.gravity_alignment = imu_est;
-                } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
-                    const auto visual = estimateVisualGravityFromPoses(traj);
-                    if (visual.available) {
-                        const bool accept_visual =
-                            !state.gravity_alignment.available ||
-                            (visual.samples >= state.gravity_alignment.samples &&
-                             glm::dot(visual.down_map, state.gravity_alignment.down_map) > 0.85);
-                        if (accept_visual)
-                            state.gravity_alignment = visual;
+                state.trajectory_history = std::move(history);
+                state.tracked_frames = state.trajectory_history ? state.trajectory_history->size() : 0;
+                const bool gravity_due =
+                    force || loop_changed || map.poses_complete || last_gravity_estimate == Clock::time_point{} ||
+                    (!state.gravity_alignment.available && elapsed(last_gravity_estimate) >= 1.0) ||
+                    elapsed(last_gravity_estimate) >= 3.0;
+                if (gravity_due) {
+                    last_gravity_estimate = Clock::now();
+                    const auto traj = state.trajectorySamples();
+                    const auto imu_est = gravity.estimate(traj);
+                    if (imu_est.available) {
+                        state.gravity_alignment = imu_est;
+                    } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
+                        const auto visual = estimateVisualGravityFromPoses(traj);
+                        if (visual.available) {
+                            const bool accept_visual =
+                                !state.gravity_alignment.available ||
+                                (visual.samples >= state.gravity_alignment.samples &&
+                                 glm::dot(visual.down_map, state.gravity_alignment.down_map) > 0.85);
+                            if (accept_visual)
+                                state.gravity_alignment = visual;
+                        }
+                        // Never overwrite an already-valid visual upright estimate with identity when
+                        // the camera climbs stairs or turns off-plane!
                     }
-                    // Never overwrite an already-valid visual upright estimate with identity when
-                    // the camera climbs stairs or turns off-plane!
                 }
             }
             if (timing)
@@ -1355,7 +1339,7 @@ namespace lfs::slam {
                             const uint64_t view_pair = uint64_t(id / 12);
                             const bool in_active_window = (view_pair + 150 >= frame.pair_index);
                             if (!force && !loop_changed && view.projected_depth_anchors &&
-                                !in_active_window && !dirty_pose_pairs.contains(view_pair))
+                                !in_active_window && !pending_depth_pose_pairs.contains(view_pair))
                                 continue;
                             ++refreshed_views_this_tick;
                             const auto& measured = view.depthObservations();
@@ -1716,6 +1700,7 @@ namespace lfs::slam {
                         }
                         state.depth_views_refreshed += refreshed_views_this_tick;
                     }
+                    pending_depth_pose_pairs.clear();
                     last_depth_sync = Clock::now();
                     last_depth_sync_loops = state.loop_closures;
                 }
@@ -1743,12 +1728,16 @@ namespace lfs::slam {
                             changed_display_pairs.insert(first->first);
                     };
                     std::vector<uint64_t> removed = map.removed_graph_pairs;
-                    if (map.graph_complete)
+                    if (map.graph_complete) {
+                        std::unordered_set<uint64_t> present_pairs;
+                        present_pairs.reserve(map.graph_changes.size() * 2 + 8);
+                        for (const auto& change : map.graph_changes)
+                            present_pairs.insert(change.pair_index);
                         covisibility->from(0, [&](uint64_t pair, const CovisibilityRow* row, uint64_t) {
-                            if (row && std::none_of(map.graph_changes.begin(), map.graph_changes.end(),
-                                                    [&](const auto& change) { return change.pair_index == pair; }))
+                            if (row && !present_pairs.contains(pair))
                                 removed.push_back(pair);
                         });
+                    }
                     for (const auto pair : removed) {
                         if (const auto* old = covisibility->find(pair)) {
                             mark_nearby(old->timestamp);
@@ -1940,7 +1929,7 @@ namespace lfs::slam {
                 for (const auto& [id, view] : depth_views)
                     state.depth_cameras.push_back(view);
             }
-            if (pruned_keyframes || !changed_display_pairs.empty() || (bulk && depth_sync_due)) {
+            if (pruned_keyframes || !changed_display_pairs.empty() || !state.keyframe_samples) {
                 const auto annotate = [&](CameraSample& sample) {
                     sample.is_slam_keyframe = slam_keyframe_pairs.contains(sample.pair_index);
                     sample.nearest_slam_pair_index.reset();
@@ -1953,8 +1942,26 @@ namespace lfs::slam {
                         --nearest;
                     sample.nearest_slam_pair_index = nearest->second;
                 };
+                if (pruned_keyframes && state.keyframe_samples && !pruned_keyframe_pairs.empty()) {
+                    auto next = std::make_shared<KeyframeSampleSnapshot>(*state.keyframe_samples);
+                    const uint64_t erase_rev = next->revision + 1;
+                    bool erased_any = false;
+                    for (const uint64_t pair : pruned_keyframe_pairs) {
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            const uint64_t key = pair * 2 + lens;
+                            if (next->samples.find(key)) {
+                                next->samples.erase(key, erase_rev);
+                                erased_any = true;
+                            }
+                        }
+                    }
+                    if (erased_any) {
+                        next->revision = erase_rev;
+                        state.keyframe_samples = std::move(next);
+                    }
+                }
                 std::vector<CameraSample> samples;
-                const bool rebuild = pruned_keyframes || !state.keyframe_samples || !options.no_dense;
+                const bool rebuild = pruned_keyframes || !state.keyframe_samples;
                 if (rebuild) {
                     samples.reserve(keyframes.size() * activeLenses());
                     for (const auto& [id, pair] : keyframes)
@@ -1982,11 +1989,8 @@ namespace lfs::slam {
                     }
                     patchKeyframeSamples(state, std::move(samples));
                 }
-                state.separate_camera_history = options.no_dense;
-                if (state.separate_camera_history)
-                    state.cameras.clear();
-                else
-                    state.cameras = state.keyframe_samples->samples.materialized();
+                state.separate_camera_history = true;
+                state.cameras.clear();
                 state.preview_ring_retained = retainedPreviewCount();
                 std::unordered_set<const void*> preview_owners;
                 state.depth_memory_keyframe_preview_bytes = 0;
@@ -1999,9 +2003,10 @@ namespace lfs::slam {
                             state.depth_memory_keyframe_preview_bytes += camera.image_rgb.bytes();
                 }
             } else {
-                // Historical camera poses and depth anchors change only with
-                // bulk geometry. Replace just the two live lens cameras.
-                state.cameras.resize(options.no_dense ? 0 : keyframes.size() * activeLenses());
+                // Historical camera samples live in the shared persistent keyframe_samples buffer.
+                // Replace just the live lens camera tail in state.cameras.
+                state.separate_camera_history = true;
+                state.cameras.clear();
             }
             if (tracked.initialized && tracked.pose_valid) {
                 const rig::FramePose pose{frame.pair_index, frame.timestamp, tracked.rotation, tracked.center};

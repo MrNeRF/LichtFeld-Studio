@@ -2,11 +2,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
+#include "../src/slam/engine/map.hpp"
 #include "../src/slam/moge_depth.hpp"
 #include "../src/slam/moge_orientation.hpp"
 #include "../src/slam/preview.hpp"
+#include "../src/slam/recording_metadata.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
+#include "../src/slam/tracker.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -1563,4 +1566,324 @@ TEST(SlamRigDepthSchedule, MonoAdmissionFillsEarlierUncoveredHoles) {
                                               /*gap=*/0.4, /*last_admitted_time=*/10.0, {}, false);
     EXPECT_EQ(pick.kind, RigDepthAdmissionKind::TemporalSpacing);
     EXPECT_EQ(pick.id, 2u);
+}
+
+namespace {
+    lfs::slam::rig::RigFrontendOptions makeSyntheticRigOptions() {
+        lfs::slam::rig::RigFrontendOptions opts;
+        opts.processing_width_per_camera = 640;
+        opts.processing_height_per_camera = 640;
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            auto& cam = opts.cameras[lens];
+            cam.calibration.width = 640;
+            cam.calibration.height = 640;
+            cam.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+            cam.calibration.camera_matrix(0, 0) = 220.0;
+            cam.calibration.camera_matrix(1, 1) = 220.0;
+            cam.calibration.camera_matrix(0, 2) = 320.0;
+            cam.calibration.camera_matrix(1, 2) = 320.0;
+            cam.calibration.model = lfs::slam::rig::LensModel::ThetaPolynomial4;
+            cam.calibration.theta_max = 1.65;
+            cam.image.output_width = 640;
+            cam.image.output_height = 640;
+            cam.inverse_branch = lfs::slam::rig::InverseBranch::PlusRoot;
+            cam.provenance = "synthetic_test";
+            cam.R_sr = lens == 0 ? Eigen::Matrix3d::Identity()
+                                 : Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+            cam.t_sr = Eigen::Vector3d::Zero();
+        }
+        return opts;
+    }
+
+    lfs::slam::Calibration makeSyntheticMonoCalib() {
+        lfs::slam::Calibration cal;
+        cal.model = lfs::slam::Calibration::Model::Pinhole;
+        cal.width = 640;
+        cal.height = 480;
+        cal.fx = 500.0;
+        cal.fy = 500.0;
+        cal.cx = 320.0;
+        cal.cy = 240.0;
+        return cal;
+    }
+
+    void populateSyntheticMap(lfs::slam::engine::SlamMap& map,
+                              const size_t target_kfs,
+                              const size_t landmarks_per_kf,
+                              const size_t poses_per_kf,
+                              const size_t prov_per_kf) {
+        using namespace lfs::slam::engine;
+        std::lock_guard lock(map.mutex);
+        const size_t start_kf = map.keyframe_order.size();
+        uint64_t next_frame_id = map.trajectory.empty() ? 0 : (map.trajectory.back().frame_id + 1);
+        for (size_t k = start_kf; k < target_kfs; ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = next_frame_id;
+            kf->timestamp = double(next_frame_id) / 30.0;
+            kf->pose_cw.R = Eigen::Matrix3d::Identity();
+            kf->pose_cw.t = Eigen::Vector3d(-0.25 * double(k), 0.0, 0.0);
+            const size_t obs_count = landmarks_per_kf + 20;
+            kf->observations.resize(obs_count);
+            kf->descriptors.assign(obs_count * lfs::slam::kRootSiftDim, 1);
+            kf->landmark_ids.assign(obs_count, 0);
+            for (size_t o = 0; o < obs_count; ++o) {
+                kf->observations[o].pixel = Eigen::Vector2d(320.0 + double(o % 40) - 20.0,
+                                                            240.0 + double((o / 40) % 20) - 10.0);
+                kf->observations[o].bearing_sensor = Eigen::Vector3d(0.0, 0.0, 1.0);
+                kf->observations[o].sensor = 0;
+                kf->observations[o].physical_group = uint32_t(o);
+            }
+            auto added = map.addKeyframe(kf);
+            const uint32_t kf_id = added->id;
+
+            // Share 20 landmarks with previous keyframe so covisibility edges are dense & realistic.
+            if (k > 0) {
+                const uint32_t prev_id = map.keyframe_order[k - 1];
+                if (const auto prev_kf = map.getKeyframe(prev_id)) {
+                    size_t shared = 0;
+                    for (size_t i = 0; i < prev_kf->landmark_ids.size() && shared < 20; ++i) {
+                        const uint32_t lm_id = prev_kf->landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        map.addObservation(kf_id, uint32_t(shared), lm_id);
+                        ++shared;
+                    }
+                    for (size_t p = 0; p < std::min(prov_per_kf, shared); ++p) {
+                        map.recordProvenance(prev_id, uint32_t(p), kf_id, uint32_t(p),
+                                             LinkOrigin::Sequential, 1.0f, 1.0f);
+                    }
+                }
+            }
+            for (size_t j = 0; j < landmarks_per_kf; ++j) {
+                const uint32_t obs_idx = uint32_t(20 + j);
+                auto lm = map.createLandmark(
+                    Eigen::Vector3d(0.25 * double(k) + 0.01 * double(j % 20), 0.01 * double(j / 20), 4.0),
+                    kf_id, {0.4f, 0.5f, 0.6f});
+                map.addObservation(kf_id, obs_idx, lm->id);
+            }
+            map.updateCovisibility(kf_id);
+            for (size_t f = 0; f < poses_per_kf; ++f) {
+                SE3 pose = added->pose_cw;
+                pose.t.x() -= 0.01 * double(f);
+                map.recordTrackedPose(next_frame_id, double(next_frame_id) / 30.0, kf_id, pose, f == 0 && k == 0);
+                ++next_frame_id;
+            }
+        }
+        map.bumpGeometryVersion();
+    }
+} // namespace
+
+TEST(SlamPublication, RigMapIncrementalExportsOnlyDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    RecordingMetadata meta;
+    Tracker tracker(makeSyntheticRigOptions(), opts, stop_src.get_token(), meta);
+    auto& map = tracker.map();
+
+    // 1. Small map baseline (50 KFs, 4k landmarks, 1000 poses, 1k provenance).
+    populateSyntheticMap(map, 50, 80, 20, 20);
+    const auto initial = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(initial.poses_complete);
+    EXPECT_TRUE(initial.points_complete);
+    EXPECT_TRUE(initial.graph_complete);
+    EXPECT_TRUE(initial.covisibility_changed);
+    EXPECT_EQ(initial.poses.size(), 1000u);
+    EXPECT_EQ(initial.points.size(), 4000u);
+    EXPECT_TRUE(initial.observation_links.empty());
+    EXPECT_TRUE(initial.keyframe_depth_observations.empty());
+    EXPECT_TRUE(initial.depth_covisibility_neighbour_pairs.empty());
+
+    Snapshot covis_state;
+    patchCovisibilityEdges(covis_state, initial.graph_changes, initial.removed_graph_pairs);
+
+    // Measure live incremental tick on small map: 6 new trajectory frames, 1 dirty KF pose, 40 dirty landmarks.
+    auto measure_live_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto delta = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+
+            EXPECT_FALSE(delta.poses_complete);
+            EXPECT_FALSE(delta.points_complete);
+            EXPECT_FALSE(delta.graph_complete);
+            EXPECT_FALSE(delta.covisibility_changed);
+            EXPECT_TRUE(delta.graph_changes.empty());
+            EXPECT_TRUE(delta.observation_links.empty());
+            EXPECT_TRUE(delta.depth_covisibility_neighbour_pairs.empty());
+            EXPECT_LE(delta.poses.size(), 100u);
+            EXPECT_EQ(delta.points.size(), 40u);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_live_tick_ms(5);
+
+    // 2. Grow map 10x (500 KFs, 40k landmarks, >10k poses, 10k provenance links).
+    populateSyntheticMap(map, 500, 80, 20, 20);
+    // Drain growth batch incrementally, verify incremental covisibility syncs cleanly.
+    const auto growth = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_FALSE(growth.poses_complete);
+    EXPECT_FALSE(growth.points_complete);
+    EXPECT_FALSE(growth.graph_complete);
+    EXPECT_TRUE(growth.covisibility_changed);
+    patchCovisibilityEdges(covis_state, growth.graph_changes, growth.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 500u);
+
+    const double large_ms = measure_live_tick_ms(5);
+    // Incremental live tick must stay flat (< 10 ms even on 500 KFs / 40k pts / 10k poses).
+    EXPECT_LT(large_ms, 10.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+    EXPECT_LT(large_ms, std::max(5.0, small_ms * 4.0)) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // 3. Keyframe erasure emits removed_graph_pairs incrementally.
+    uint64_t erased_pair = 0;
+    {
+        std::lock_guard lock(map.mutex);
+        const uint32_t victim_id = map.keyframe_order[250];
+        const auto victim = map.getKeyframe(victim_id);
+        ASSERT_NE(victim, nullptr);
+        erased_pair = victim->frame_id;
+        map.eraseKeyframe(victim_id);
+    }
+    const auto after_erase = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(after_erase.covisibility_changed);
+    EXPECT_FALSE(after_erase.graph_complete);
+    EXPECT_NE(std::find(after_erase.removed_graph_pairs.begin(), after_erase.removed_graph_pairs.end(), erased_pair),
+              after_erase.removed_graph_pairs.end());
+    patchCovisibilityEdges(covis_state, after_erase.graph_changes, after_erase.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 499u);
+    EXPECT_EQ(covis_state.covisibility->find(erased_pair), nullptr);
+
+    // 4. Loop-closure warp_epoch bump triggers a complete resync.
+    {
+        std::lock_guard lock(map.mutex);
+        ++map.warp_epoch;
+    }
+    const auto warped = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(warped.poses_complete);
+    EXPECT_TRUE(warped.points_complete);
+    EXPECT_TRUE(warped.graph_complete);
+    EXPECT_EQ(warped.poses.size(), map.trajectory.size());
+
+    // 5. Requesting depth provenance populates depth covisibility & keyframe depth observations.
+    const auto with_prov = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/true, /*incremental=*/true);
+    EXPECT_FALSE(with_prov.depth_covisibility_neighbour_pairs.empty());
+    EXPECT_FALSE(with_prov.keyframe_depth_observations.empty());
+}
+
+TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    Tracker tracker(makeSyntheticMonoCalib(), opts, stop_src.get_token());
+    auto& map = tracker.map();
+
+    Snapshot state;
+    populateSyntheticMap(map, 40, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 40u);
+    EXPECT_EQ(state.map_points, 3200u);
+    EXPECT_EQ(state.trajectorySamples().size(), 800u);
+    EXPECT_FALSE(state.observation_links.empty());
+    EXPECT_TRUE(state.trajectory.empty());
+    EXPECT_NE(state.trajectory_history, nullptr);
+
+    auto measure_mono_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            tracker.publishSnapshot(state, /*force_bulk=*/false);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_mono_tick_ms(5);
+
+    // Grow map 10x (400 KFs, 32k landmarks, >8k poses, ~6k provenance links).
+    populateSyntheticMap(map, 400, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 400u);
+    EXPECT_EQ(state.map_points, 32000u);
+
+    const double large_ms = measure_mono_tick_ms(5);
+    EXPECT_LT(large_ms, 15.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // Incremental snapshot must match forced full publication counts.
+    const size_t inc_kfs = state.keyframes;
+    const size_t inc_pts = state.map_points;
+    const size_t inc_traj = state.trajectorySamples().size();
+    const size_t inc_links = state.observation_links.size();
+    tracker.publishSnapshot(state, /*force_bulk=*/true);
+    EXPECT_EQ(state.keyframes, inc_kfs);
+    EXPECT_EQ(state.map_points, inc_pts);
+    EXPECT_EQ(state.trajectorySamples().size(), inc_traj);
+    EXPECT_EQ(state.observation_links.size(), inc_links);
 }

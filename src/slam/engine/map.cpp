@@ -67,6 +67,11 @@ namespace lfs::slam::engine {
         removed_landmarks.clear();
         dirty_keyframes.clear();
         removed_keyframes.clear();
+        dirty_pose_keyframes.clear();
+        dirty_covisibility_keyframes.clear();
+        removed_keyframe_pairs.clear();
+        dirty_trajectory_indices.clear();
+        trajectory_by_ref_kf.clear();
         next_kf_id = 1;
         next_lm_id = 1;
         next_prov_id = 1;
@@ -93,6 +98,8 @@ namespace lfs::slam::engine {
         keyframe_order.push_back(kf->id);
         place_db.add(kf->id, kf->place_sig);
         dirty_keyframes.insert(kf->id);
+        dirty_pose_keyframes.insert(kf->id);
+        dirty_covisibility_keyframes.insert(kf->id);
         return kf;
     }
 
@@ -242,16 +249,26 @@ namespace lfs::slam::engine {
                                         ? kf->spanning_parent
                                         : (kf->ordered_covisibles.empty() ? 0 : kf->ordered_covisibles.front().first);
         const auto parent_kf = new_parent ? getKeyframe(new_parent) : nullptr;
-        for (auto& rec : trajectory) {
-            if (rec.ref_kf_id == kf_id) {
+        if (const auto traj_it = trajectory_by_ref_kf.find(kf_id); traj_it != trajectory_by_ref_kf.end()) {
+            const auto indices = std::move(traj_it->second);
+            trajectory_by_ref_kf.erase(traj_it);
+            auto* parent_bucket = parent_kf ? &trajectory_by_ref_kf[parent_kf->id] : nullptr;
+            for (const size_t idx : indices) {
+                if (idx >= trajectory.size())
+                    continue;
+                auto& rec = trajectory[idx];
+                if (rec.ref_kf_id != kf_id)
+                    continue;
                 const SE3 pose_cw = rec.rel_pose_from_ref * kf->pose_cw;
                 rec.cached_pose_cw = pose_cw;
                 if (parent_kf) {
                     rec.ref_kf_id = parent_kf->id;
                     rec.rel_pose_from_ref = pose_cw * parent_kf->pose_cw.inverse();
+                    parent_bucket->push_back(idx);
                 } else {
                     rec.ref_kf_id = 0;
                 }
+                dirty_trajectory_indices.insert(idx);
             }
         }
 
@@ -276,13 +293,18 @@ namespace lfs::slam::engine {
                 other->covisibility.erase(kf_id);
                 std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
                 dirty_keyframes.insert(other_id);
+                dirty_covisibility_keyframes.insert(other_id);
             }
         }
+        const uint64_t erased_pair = kf->frame_id;
         kf->erased = true;
         place_db.remove(kf_id);
         keyframes.erase(it);
         dirty_keyframes.erase(kf_id);
+        dirty_pose_keyframes.erase(kf_id);
+        dirty_covisibility_keyframes.erase(kf_id);
         removed_keyframes.insert(kf_id);
+        removed_keyframe_pairs.insert(erased_pair);
     }
 
     void SlamMap::updateLandmarkGeometry(Landmark& lm) {
@@ -382,6 +404,7 @@ namespace lfs::slam::engine {
                     other->covisibility.erase(kf_id);
                     std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
                     dirty_keyframes.insert(old_other);
+                    dirty_covisibility_keyframes.insert(old_other);
                 }
             }
         }
@@ -433,6 +456,7 @@ namespace lfs::slam::engine {
                           return a.second != b.second ? a.second > b.second : a.first < b.first;
                       });
             dirty_keyframes.insert(other_id);
+            dirty_covisibility_keyframes.insert(other_id);
         }
 
         // Attach to spanning tree if not yet attached and not root.
@@ -444,6 +468,7 @@ namespace lfs::slam::engine {
             }
         }
         dirty_keyframes.insert(kf_id);
+        dirty_covisibility_keyframes.insert(kf_id);
     }
 
     void SlamMap::recordProvenance(const uint32_t kf_a, const uint32_t obs_a,
@@ -474,7 +499,54 @@ namespace lfs::slam::engine {
         if (const auto ref = getKeyframe(ref_kf_id)) {
             rec.rel_pose_from_ref = pose_cw * ref->pose_cw.inverse();
         }
+        const size_t idx = trajectory.size();
         trajectory.push_back(rec);
+        if (ref_kf_id != 0)
+            trajectory_by_ref_kf[ref_kf_id].push_back(idx);
+    }
+
+    void SlamMap::markKeyframePoseDirty(const uint32_t kf_id) {
+        dirty_keyframes.insert(kf_id);
+        dirty_pose_keyframes.insert(kf_id);
+    }
+
+    void SlamMap::rebindLastTrajectoryKeyframe(const uint64_t frame_id, const uint32_t new_kf_id) {
+        if (trajectory.empty() || trajectory.back().frame_id != frame_id)
+            return;
+        const size_t idx = trajectory.size() - 1;
+        auto& rec = trajectory.back();
+        const uint32_t old_ref = rec.ref_kf_id;
+        if (old_ref != new_kf_id) {
+            if (old_ref != 0) {
+                if (auto it = trajectory_by_ref_kf.find(old_ref); it != trajectory_by_ref_kf.end()) {
+                    auto& bucket = it->second;
+                    if (!bucket.empty() && bucket.back() == idx)
+                        bucket.pop_back();
+                    else
+                        std::erase(bucket, idx);
+                    if (bucket.empty())
+                        trajectory_by_ref_kf.erase(it);
+                }
+            }
+            rec.ref_kf_id = new_kf_id;
+            if (new_kf_id != 0)
+                trajectory_by_ref_kf[new_kf_id].push_back(idx);
+        }
+        rec.rel_pose_from_ref = SE3{};
+        dirty_trajectory_indices.insert(idx);
+    }
+
+    void SlamMap::truncateTrajectory(const size_t new_size) {
+        if (new_size > trajectory.size())
+            return;
+        trajectory.resize(new_size);
+        trajectory_by_ref_kf.clear();
+        for (size_t i = 0; i < trajectory.size(); ++i) {
+            if (trajectory[i].ref_kf_id != 0)
+                trajectory_by_ref_kf[trajectory[i].ref_kf_id].push_back(i);
+        }
+        dirty_trajectory_indices.clear();
+        publication_reset = true;
     }
 
     SE3 SlamMap::resolvePose(const TrackedPoseRecord& rec) const {

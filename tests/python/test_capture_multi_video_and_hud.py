@@ -533,3 +533,44 @@ def test_point_size_and_capture_locale_keys_present_in_all_locales():
         assert "slam_hide_options" in cap and str(cap["slam_hide_options"]).strip(), (
             f"Missing capture.slam_hide_options in {path.name}"
         )
+
+
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    started_calls = []
+
+    class FakeSession:
+        def start(self, target, **kwargs):
+            started_calls.append((target, kwargs))
+
+    class FakePublisher:
+        name = ""
+
+        def set_color_mode(self, _):
+            pass
+
+        def set_cutaway_mode(self, _):
+            pass
+
+        def set_visual_options(self, _):
+            pass
+
+    fake_lf.slam = SimpleNamespace(Session=FakeSession, ScenePublisher=FakePublisher)
+    fake_lf.capture.CaptureMaskSpec = lambda: SimpleNamespace()
+    fake_lf.ui.set_panel_enabled = lambda *_: None
+    fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
+    fake_lf.ui.activate_bottom_dock_tab = lambda *_: None
+    fake_lf.ui.set_bottom_dock_height = lambda *_: None
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.capture_path = "/tmp/sample.insv"
+    ctrl.resolved_slam_path = "/tmp/sample.insv"
+    ctrl.build_mask_spec = lambda: None
+    ctrl.start_slam()
+
+    assert len(started_calls) == 1
+    target, kwargs = started_calls[0]
+    assert target == "/tmp/sample.insv"
+    assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
