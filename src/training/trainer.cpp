@@ -6505,7 +6505,7 @@ namespace lfs::training {
                             });
                     }
                     extra_geometry->point_clouds.emplace_back(
-                        target_uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                        target_uuid, lfs::io::project::PointCloudPayload::capture(*node->point_cloud));
                 } else {
                     if (!node->mesh) {
                         extra_geometry->capture_error = project_snapshot_error(

@@ -703,7 +703,9 @@ namespace lfs::io::project {
                     name);
             }
 
-            const auto cpu = source.cpu().contiguous();
+            const auto cpu = source.device() == lfs::core::Device::CPU
+                                 ? source.contiguous()
+                                 : source.cpu().contiguous();
             GeometryPropertyPlane plane{
                 .name = std::string(name),
                 .components = static_cast<std::uint16_t>(components),
@@ -2027,6 +2029,29 @@ namespace lfs::io::project {
     PointCloudPayload::PointCloudPayload(
         std::shared_ptr<lfs::core::PointCloud> point_cloud)
         : point_cloud_(std::move(point_cloud)) {}
+
+    PointCloudPayload PointCloudPayload::capture(
+        const lfs::core::PointCloud& source) {
+        auto snapshot = std::make_shared<lfs::core::PointCloud>();
+        auto detach_cpu = [](const lfs::core::Tensor& tensor) -> lfs::core::Tensor {
+            if (!tensor.is_valid()) {
+                return {};
+            }
+            return tensor.cpu().contiguous();
+        };
+        snapshot->means = detach_cpu(source.means);
+        snapshot->colors = detach_cpu(source.colors);
+        snapshot->normals = detach_cpu(source.normals);
+        snapshot->emit_zero_normals = source.emit_zero_normals;
+        snapshot->sh0 = detach_cpu(source.sh0);
+        snapshot->shN = detach_cpu(source.shN);
+        snapshot->opacity = detach_cpu(source.opacity);
+        snapshot->scaling = detach_cpu(source.scaling);
+        snapshot->rotation = detach_cpu(source.rotation);
+        snapshot->render_cache_revision = source.render_cache_revision;
+        snapshot->attribute_names = source.attribute_names;
+        return PointCloudPayload(std::move(snapshot));
+    }
 
     lfs::Result<void> PointCloudPayload::add_opaque_property(
         GeometryPropertyPlane property) {

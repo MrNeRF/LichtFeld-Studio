@@ -3219,6 +3219,35 @@ namespace {
         EXPECT_EQ(restore("builtin", "builtin.future_tool", "lfs.future_panel").unsupported_settings.size(), 2u);
     }
 
+    TEST(P5SessionChapterTest, DisabledRegisteredDockPanelIsNotReportedAsNewerSetting) {
+        UnknownSessionValueFixture test;
+        const std::string disabled_id = "lfs.test_capture_timeline";
+        ASSERT_TRUE(lfs::vis::gui::PanelRegistry::instance().register_panel({
+            .panel = std::make_shared<UnknownSessionValueFixture::TestPanel>(),
+            .label = "Disabled Capture Timeline",
+            .id = disabled_id,
+            .space = lfs::vis::gui::PanelSpace::BottomDock,
+            .default_enabled = false,
+        }));
+        lfs::vis::gui::PanelRegistry::instance().set_panel_enabled(disabled_id, false);
+        struct UnregisterGuard {
+            std::string id;
+            ~UnregisterGuard() { lfs::vis::gui::PanelRegistry::instance().unregister_panel(id); }
+        } guard{disabled_id};
+
+        const auto disabled = test.restore("disabled_dock", [&](Json&, Json& gui, Json&) {
+            gui["layouts"][0]["areas"][0]["spaces"][0]["opaque_payload"]["bottom_dock_active_tab"] = disabled_id;
+        });
+        EXPECT_TRUE(disabled.unsupported_settings.empty());
+
+        const auto future = test.restore("future_dock", [&](Json&, Json& gui, Json&) {
+            gui["layouts"][0]["areas"][0]["spaces"][0]["opaque_payload"]["bottom_dock_active_tab"] =
+                "lfs.future_bottom_dock";
+        });
+        ASSERT_EQ(future.unsupported_settings.size(), 1u);
+        EXPECT_EQ(future.unsupported_settings.front().value, "lfs.future_bottom_dock");
+    }
+
     TEST(P5SessionChapterTest, UnknownValuesSurviveCaptureAndResave) {
         UnknownSessionValueFixture test;
         auto prepared = test.restore("preserve", [&](Json& view, Json& gui, Json& sequencer) {

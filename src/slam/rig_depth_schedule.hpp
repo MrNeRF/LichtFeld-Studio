@@ -166,16 +166,22 @@ namespace lfs::slam {
         };
         std::map<unsigned, size_t> admitted_by_lens;
         std::unordered_map<unsigned, std::vector<double>> face_times;
+        std::vector<double> mono_times;
         for (const auto id : admitted) {
             const auto found = by_id.find(id);
             if (found != by_id.end()) {
                 ++admitted_by_lens[lens(*found->second)];
                 if (found->second->depth_rectified)
                     face_times[found->second->depth_view_index].push_back(found->second->timestamp);
+                else
+                    mono_times.push_back(found->second->timestamp);
             }
         }
         for (auto& [face, times] : face_times)
             std::sort(times.begin(), times.end());
+        if (mono_times.empty() && last_admitted_time >= 0)
+            mono_times.push_back(last_admitted_time);
+        std::sort(mono_times.begin(), mono_times.end());
         const auto rig_hole = [&](const RigDepthAdmissionCamera& camera) {
             const auto ft = face_times.find(camera.depth_view_index);
             return ft == face_times.end() ? std::numeric_limits<double>::infinity()
@@ -246,7 +252,10 @@ namespace lfs::slam {
                 }
                 continue;
             }
-            if (admitted.size() >= 2 && last_admitted_time >= 0 && camera.timestamp - last_admitted_time < gap)
+            const double mono_hole = mono_times.empty()
+                                         ? std::numeric_limits<double>::infinity()
+                                         : rigDepthAdmissionHole(mono_times, camera.timestamp);
+            if (admitted.size() >= 2 && mono_hole < gap)
                 continue;
             if (earlier(&camera, temporal[lens(camera)]))
                 temporal[lens(camera)] = &camera;

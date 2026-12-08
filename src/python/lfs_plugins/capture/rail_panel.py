@@ -21,6 +21,16 @@ _SAFE = "/:._-~"
 _BA_RE = re.compile(r"(?P<a>[\d.]+)\s*->\s*(?P<b>[\d.]+)\s*px\s*med.*?(?P<n>\d+)\s*tracks", re.S)
 
 
+def _tr(key: str, default: str) -> str:
+    try:
+        val = lf.ui.tr(key)
+        if val and val != key:
+            return val
+    except Exception:
+        pass
+    return default
+
+
 def _preview_src(path: str, thumb: int = 128) -> str:
     if not path:
         return ""
@@ -160,12 +170,21 @@ class CaptureRailPanel(Panel):
         b("mask_audit_text", self._mask_audit_text)
         b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
         b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
-        b("visuals_btn", lambda: "Hide overlays" if st().show_visuals else "3D Overlays")
+        b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
+          if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
+        b("color_live_rgb", lambda: st().color_mode == "live_rgb")
+        b("color_rgb", lambda: st().color_mode == "rgb")
+        b("color_lidar", lambda: st().color_mode == "lidar")
+        b("vis_overlays", lambda: bool(st().visual_opts.get("show_overlays", True)))
         b("vis_traj", lambda: bool(st().visual_opts.get("show_trajectory_ribbon", True)))
         b("vis_frustum", lambda: bool(st().visual_opts.get("show_camera_frustum", True)))
         b("vis_loops", lambda: bool(st().visual_opts.get("show_loop_rings", True)))
         b("vis_beam", lambda: bool(st().visual_opts.get("show_scan_beam", True)))
+        b("vis_wavefront", lambda: bool(st().visual_opts.get("scan_wavefront", True)))
+        b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
+        b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
+        b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
         b("vis_cutaway", lambda: st().cutaway_mode == "auto")
 
         # Stage 5: Train handoff (no duplicate training controls!)
@@ -204,19 +223,19 @@ class CaptureRailPanel(Panel):
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
-            "dens_all": lambda: st().set_density("all"),
-            "dens_every2": lambda: st().set_density("every2"),
-            "dens_distance": lambda: st().set_density("distance"),
+            "set_dens_all": lambda: st().set_density("all"),
+            "set_dens_every2": lambda: st().set_density("every2"),
+            "set_dens_distance": lambda: st().set_density("distance"),
             "export_frames": lambda: st().export_frames(),
             "preset_circle": lambda: st().toggle_preset("circle"),
             "preset_rim": lambda: st().toggle_preset("rim"),
             "preset_operator": lambda: st().toggle_preset("operator"),
-            "tool_sam": lambda: st().set_mask_tool("sam"),
-            "tool_box": lambda: st().set_mask_tool("box"),
-            "tool_paint": lambda: st().set_mask_tool("paint"),
-            "tool_erase": lambda: st().set_mask_tool("erase"),
-            "scope_static": lambda: st().set_paint_scope("static"),
-            "scope_frame": lambda: st().set_paint_scope("frame"),
+            "set_tool_sam": lambda: st().set_mask_tool("sam"),
+            "set_tool_box": lambda: st().set_mask_tool("box"),
+            "set_tool_paint": lambda: st().set_mask_tool("paint"),
+            "set_tool_erase": lambda: st().set_mask_tool("erase"),
+            "set_scope_static": lambda: st().set_paint_scope("static"),
+            "set_scope_frame": lambda: st().set_paint_scope("frame"),
             "clear_paint": lambda: st().clear_paint(),
             "clear_sam": lambda: st().clear_sam(),
             "apply_mask_range": lambda: st().apply_mask_range(),
@@ -227,11 +246,19 @@ class CaptureRailPanel(Panel):
             "stop_slam": lambda: st().stop_slam(),
             "show_timeline": lambda: st().toggle_timeline(),
             "toggle_visuals": self._toggle_visuals_drawer,
-            "vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
-            "vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
-            "vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
-            "vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
-            "vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "set_color_live_rgb": lambda: st().set_color_mode("live_rgb"),
+            "set_color_rgb": lambda: st().set_color_mode("rgb"),
+            "set_color_lidar": lambda: st().set_color_mode("lidar"),
+            "toggle_vis_overlays": lambda: st().toggle_visual_option("show_overlays"),
+            "toggle_vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
+            "toggle_vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
+            "toggle_vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
+            "toggle_vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
+            "toggle_vis_wavefront": lambda: st().toggle_visual_option("scan_wavefront"),
+            "toggle_vis_landmarks": lambda: st().toggle_visual_option("show_active_landmarks"),
+            "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
+            "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
+            "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
             "train": lambda: st().train(),
             "open_training_tab": lambda: st().open_training_tab(),
         }

@@ -464,6 +464,10 @@ namespace lfs::python {
                     result["depth_seconds"] = s->depth_seconds;
                     result["depth_updates"] = s->depth_updates;
                     result["depth_pending_views"] = s->depth_pending_views;
+                    result["surface_consolidation_seconds"] = s->surface_consolidation_seconds;
+                    result["surface_consolidation_peak_extra_bytes"] = s->surface_consolidation_peak_extra_bytes;
+                    result["surface_carving_seconds"] = s->surface_carving_seconds;
+                    result["surface_carving_peak_extra_bytes"] = s->surface_carving_peak_extra_bytes;
                     result["learned_depth_refinement_attempts"] = s->learned_depth_refinement_attempts;
                     result["learned_depth_refinement_skipped"] = s->learned_depth_refinement_skipped;
                     result["depth_revision"] = s->depth_revision;

@@ -258,6 +258,11 @@ def _world_point(point, transform):
     return data[0], -data[1], -data[2]
 
 
+def auto_slam_voxel_size(scene_scale_unit: float) -> float:
+    unit = max(0.08, float(scene_scale_unit))
+    return max(0.0004, min(0.0045, 0.0022 * unit))
+
+
 @panel_class("slam")
 class SlamPanel(Panel):
     def __init__(self):
@@ -334,6 +339,7 @@ class SlamPanel(Panel):
         self._viewport_last_time = None
         self._commanded_camera = None
         self._applied_voxel_unit = None
+        self._last_auto_voxel_size = None
         self._orbit_started = monotonic()
         self._bounds_executor = None
         self._bounds_future = None
@@ -793,9 +799,14 @@ class SlamPanel(Panel):
         if settings is None:
             return False
         if scene_scale_unit is not None and hasattr(settings, "voxel_size"):
-            unit = max(0.25, float(scene_scale_unit))
+            unit = max(0.08, float(scene_scale_unit))
             if self._applied_voxel_unit is None or abs(unit - self._applied_voxel_unit) > 0.15 * self._applied_voxel_unit:
-                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit))
+                cur_voxel = float(getattr(settings, "voxel_size", 0.0))
+                last_auto = getattr(self, "_last_auto_voxel_size", None)
+                if last_auto is None or abs(cur_voxel - last_auto) <= 1e-5:
+                    auto_voxel = auto_slam_voxel_size(unit)
+                    settings.voxel_size = auto_voxel
+                    self._last_auto_voxel_size = auto_voxel
                 self._applied_voxel_unit = unit
         if self._render_settings_mode == mode:
             return False
@@ -811,7 +822,8 @@ class SlamPanel(Panel):
         if hasattr(settings, "grid_opacity"):
             settings.grid_opacity = 0.20
         if hasattr(settings, "voxel_size") and self._applied_voxel_unit is None:
-            settings.voxel_size = 0.0048
+            settings.voxel_size = 0.0015
+            self._last_auto_voxel_size = 0.0015
         if mode != "free":
             if hasattr(settings, "orthographic"):
                 settings.orthographic = False
@@ -968,6 +980,7 @@ class SlamPanel(Panel):
             self._last_terminal_publish_revision = -1
             self._render_settings_mode = None
             self._applied_voxel_unit = None
+            self._last_auto_voxel_size = None
             self._viewport_eye = None
             self._viewport_target = None
             self._chase_smooth_center = None

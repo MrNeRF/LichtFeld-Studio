@@ -123,9 +123,14 @@ namespace lfs::slam::engine {
             return result;
         }
 
-        // Wait enough frames for genuine translational parallax before testing initialization.
+        // Wait enough frames for genuine translational parallax on high-FPS video,
+        // while letting wide-baseline image sequences or rapid turns test Essential immediately.
         const int min_init_frames = camera_.isRig() ? 5 : 3;
-        if (frames_since_ref_ < min_init_frames)
+        const size_t min_frame_obs = std::max<size_t>(1, std::min(ref_frame_.observations.size(), curr_frame.observations.size()));
+        const double match_ratio = double(matches.size()) / double(min_frame_obs);
+        const bool wide_baseline_step = (!camera_.isRig() && match_ratio < 0.45) ||
+                                        (curr_frame.timestamp - ref_frame_.timestamp >= 0.20);
+        if (frames_since_ref_ < min_init_frames && !wide_baseline_step)
             return result;
 
         // Collect unit rig-frame bearings for all matches.
@@ -138,7 +143,7 @@ namespace lfs::slam::engine {
 
         const double avg_focal = camera_.isRig()
                                      ? 0.5 * (camera_.focal(0) + camera_.focal(1))
-                                     : camera_.focal(0);
+                                     : camera_.focal(curr_frame.mono_camera_index);
         // Angular epipolar tolerance ~ 3.0 pixels.
         const double ang_thresh = 3.0 / std::max(200.0, avg_focal);
         const double ang_thresh_sq = ang_thresh * ang_thresh;
@@ -497,8 +502,11 @@ namespace lfs::slam::engine {
             return result;
         const double post_med_parallax = quantile(refined_parallaxes, 0.5);
         const double post_p90_parallax = quantile(refined_parallaxes, 0.9);
-        if (post_med_parallax < (camera_.isRig() ? 1.5 : 1.1) &&
-            post_p90_parallax < (camera_.isRig() ? 3.0 : 2.4))
+        const double req_med_parallax =
+            (frames_since_ref_ < min_init_frames) ? 3.0 : (camera_.isRig() ? 1.5 : 1.1);
+        const double req_p90_parallax =
+            (frames_since_ref_ < min_init_frames) ? 5.5 : (camera_.isRig() ? 3.0 : 2.4);
+        if (post_med_parallax < req_med_parallax && post_p90_parallax < req_p90_parallax)
             return result;
 
         // Normalize 2-view init median depth to init_scale (for calibrated rigs, 45x rig baseline;

@@ -227,12 +227,12 @@ void main() {
     float avg_diam_px;
     float px_radius;
     if (ortho && !equirect) {
-        max_diam_px = clamp(max(2.0, voxel * pixels_per_world), 2.0, 64.0);
+        max_diam_px = clamp(max(1.5, voxel * pixels_per_world), 1.5, 64.0);
         avg_diam_px = max_diam_px;
         px_radius = R * pixels_per_world;
     } else {
-        max_diam_px = clamp(max(2.0, 2.0 * voxel * focal_y / d_near), 2.0, 64.0);
-        avg_diam_px = clamp(max(2.0, 2.0 * voxel * focal_y / d_mid), 2.0, 64.0);
+        max_diam_px = clamp(max(1.5, 2.0 * voxel * focal_y / d_near), 1.5, 64.0);
+        avg_diam_px = clamp(max(1.5, 2.0 * voxel * focal_y / d_mid), 1.5, 64.0);
         px_radius = R * focal_y / d_mid;
     }
 

@@ -2085,7 +2085,7 @@ namespace lfs::vis::project {
                             point_cloud_payloads.emplace_back(instance_uuid, *document.find_point_cloud(instance_uuid));
                         } else if (loaded && node->point_cloud) {
                             point_cloud_payloads.emplace_back(
-                                instance_uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                                instance_uuid, lfs::io::project::PointCloudPayload::capture(*node->point_cloud));
                         } else {
                             return fail<lfs::training::ProjectSnapshotDocumentContext>(
                                 lfs::ErrorCode::FailedPrecondition,
@@ -7633,8 +7633,8 @@ namespace lfs::vis::project {
                         document_->set_point_cloud(
                             node->uuid,
                             lfs::io::project::
-                                PointCloudPayload(
-                                    node->point_cloud));
+                                PointCloudPayload::capture(
+                                    *node->point_cloud));
                     !set) {
                     return set;
                 }

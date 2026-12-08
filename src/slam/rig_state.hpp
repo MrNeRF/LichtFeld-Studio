@@ -25,6 +25,9 @@ namespace lfs::slam::rig {
         uint64_t id = 0;
         Eigen::Vector3d position = Eigen::Vector3d::Zero();
         std::array<float, 3> color{};
+        std::array<float, 3> normal{};
+        uint16_t track_length = 0;
+        float parallax_deg = 0.0f;
     };
     struct FramePose {
         uint64_t pair_index = 0;

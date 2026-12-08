@@ -63,20 +63,19 @@ namespace lfs::core {
             if (lfs::core::native_fs::is_directory(sparse_dir, ec)) {
                 if (is_colmap_sparse_dir(sparse_dir))
                     return true;
-                for (const auto& entry : lfs::core::native_fs::directory_iterator(sparse_dir, ec)) {
-                    if (ec)
-                        break;
+                auto sit = lfs::core::native_fs::directory_iterator(sparse_dir, ec);
+                for (; !ec && sit != std::filesystem::directory_iterator{}; sit.increment(ec)) {
                     std::error_code sub_ec;
-                    if (entry.is_directory(sub_ec) && is_colmap_sparse_dir(entry.path()))
+                    if (sit->is_directory(sub_ec) && !sub_ec && is_colmap_sparse_dir(sit->path()))
                         return true;
                 }
+                ec.clear();
             }
-            for (const auto& entry : lfs::core::native_fs::directory_iterator(dir, ec)) {
-                if (ec)
-                    break;
+            auto it = lfs::core::native_fs::directory_iterator(dir, ec);
+            for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
                 std::error_code f_ec;
-                if (entry.is_regular_file(f_ec) &&
-                    to_lower_ascii(path_to_utf8(entry.path().extension())) == ".opf") {
+                if (it->is_regular_file(f_ec) && !f_ec &&
+                    to_lower_ascii(path_to_utf8(it->path().extension())) == ".opf") {
                     return true;
                 }
             }
@@ -87,16 +86,15 @@ namespace lfs::core {
             std::error_code ec;
             if (!lfs::core::native_fs::is_directory(dir, ec))
                 return false;
-            for (const auto& entry : lfs::core::native_fs::directory_iterator(dir, ec)) {
-                if (ec)
-                    break;
+            auto it = lfs::core::native_fs::directory_iterator(dir, ec);
+            for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
                 std::error_code f_ec;
-                if (!entry.is_regular_file(f_ec))
+                if (!it->is_regular_file(f_ec) || f_ec)
                     continue;
-                const auto name = path_to_utf8(entry.path().filename());
+                const auto name = path_to_utf8(it->path().filename());
                 if (name.empty() || name[0] == '.')
                     continue;
-                if (to_lower_ascii(path_to_utf8(entry.path().extension())) == ".mcap")
+                if (to_lower_ascii(path_to_utf8(it->path().extension())) == ".mcap")
                     return true;
             }
             return false;
@@ -107,16 +105,15 @@ namespace lfs::core {
             if (!lfs::core::native_fs::is_directory(dir, ec))
                 return 0;
             size_t count = 0;
-            for (const auto& entry : lfs::core::native_fs::directory_iterator(dir, ec)) {
-                if (ec)
-                    break;
+            auto it = lfs::core::native_fs::directory_iterator(dir, ec);
+            for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
                 std::error_code f_ec;
-                if (!entry.is_regular_file(f_ec))
+                if (!it->is_regular_file(f_ec) || f_ec)
                     continue;
-                const auto name = path_to_utf8(entry.path().filename());
+                const auto name = path_to_utf8(it->path().filename());
                 if (name.empty() || name[0] == '.')
                     continue;
-                if (is_slam_image_extension(entry.path()) && ++count >= limit)
+                if (is_slam_image_extension(it->path()) && ++count >= limit)
                     return count;
             }
             return count;

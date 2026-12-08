@@ -1801,3 +1801,766 @@ TEST(NativeSlamEngine, BeginNewClipResetsContinuityAndPreservesMap) {
     const auto f1 = cm.frame(10.5, q0, std::nullopt, false, false);
     EXPECT_FALSE(f1.rotation_enabled);
 }
+
+TEST(NativeSlamDepthFusion, CarvingTubeRespectsLowClearanceAndSkipsClipJump) {
+    // Two orbits around a boulder at origin with ground below and overhead canopy above
+    // (making height_valid == true). Clip 1 passes close (clearance ~0.10) to the boulder;
+    // clip 2 is farther (clearance ~0.40) on the opposite side, with a teleport jump across the
+    // boulder between the last camera of clip 1 and first camera of clip 2.
+    std::vector<glm::vec3> cameras;
+    // Clip 1: 10 cameras along x in [-0.25, +0.25], z = -0.30, y = 0.0 (close to boulder face at z = -0.20)
+    for (int i = 0; i < 10; ++i)
+        cameras.emplace_back(-0.25f + 0.055f * float(i), 0.0f, -0.30f);
+    // Clip 2: 20 cameras on the opposite side z = +0.60, y = 0.0 (farther clearance ~0.40)
+    for (int i = 0; i < 20; ++i)
+        cameras.emplace_back(-0.25f + 0.026f * float(i), 0.0f, 0.60f);
+
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float nx, float ny, float nz) {
+        pts.insert(pts.end(), {x, y, z});
+        nrms.insert(nrms.end(), {nx, ny, nz});
+        cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+    };
+
+    // Dense floor below cameras (y = -0.50, normal +Y) and canopy above (y = +0.50, normal -Y)
+    // so height_valid == true with height = 1.0 (height_radius = 0.2 * 1.0 = 0.20).
+    for (int ix = -8; ix <= 8; ++ix) {
+        for (int iz = -8; iz <= 8; ++iz) {
+            push_pt(float(ix) * 0.06f, -0.50f, float(iz) * 0.08f, 0.f, 1.f, 0.f);
+            push_pt(float(ix) * 0.06f, 0.50f, float(iz) * 0.08f, 0.f, -1.f, 0.f);
+        }
+    }
+    // Boulder front face at z = -0.20 (0.10 away from clip 1 cameras) with normal facing -Z.
+    const size_t boulder_front_begin = pts.size() / 3;
+    for (int ix = -6; ix <= 6; ++ix) {
+        for (int iy = -4; iy <= 4; ++iy) {
+            push_pt(float(ix) * 0.04f, float(iy) * 0.04f, -0.20f, 0.f, 0.f, -1.f);
+        }
+    }
+    const size_t boulder_front_end = pts.size() / 3;
+
+    // Boulder center slab right on the straight-line jump between cameras[9] and cameras[10].
+    const glm::vec3 jump_mid = 0.5f * (cameras[9] + cameras[10]);
+    const size_t jump_slab_begin = pts.size() / 3;
+    for (int ix = -4; ix <= 4; ++ix) {
+        for (int iy = -4; iy <= 4; ++iy) {
+            push_pt(jump_mid.x + float(ix) * 0.03f, jump_mid.y + float(iy) * 0.03f, jump_mid.z, 0.f, 0.f, 1.f);
+        }
+    }
+    const size_t jump_slab_end = pts.size() / 3;
+
+    // Far surface for clip 2 at z = +0.20 (distance 0.40 from clip 2 cameras).
+    for (int ix = -8; ix <= 8; ++ix) {
+        for (int iy = -4; iy <= 4; ++iy) {
+            push_pt(float(ix) * 0.04f, float(iy) * 0.04f, 0.20f, 0.f, 0.f, 1.f);
+        }
+    }
+
+    // Floating ghost cluster sitting right on top of camera[0] (distance 0.005).
+    for (int k = 0; k < 20; ++k) {
+        push_pt(cameras[0].x + 0.002f * float(k % 5), cameras[0].y + 0.002f * float(k / 5),
+                cameras[0].z + 0.004f, 0.f, 0.f, -1.f);
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.2f;
+    params.up_hint = {0.f, 1.f, 0.f};
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/3.0f, stop.get_token(), params);
+
+    // Tube radius must be clamped by low_clearance (p10 ~ 0.10 -> cap ~ 0.04), NOT median (~0.40)!
+    EXPECT_GT(fused.surface_consolidation.carving_tube_radius, 0.0);
+    EXPECT_LT(fused.surface_consolidation.carving_tube_radius, 0.06);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+
+    // Count surviving points on boulder front face (z ~= -0.20), jump slab, and on-camera ghost.
+    size_t survived_front = 0;
+    size_t survived_jump = 0;
+    size_t survived_ghost = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const glm::vec3 q(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
+        if (std::abs(q.z - (-0.20f)) < 0.03f && std::abs(q.y) < 0.25f)
+            ++survived_front;
+        if (glm::length(q - jump_mid) < 0.15f)
+            ++survived_jump;
+        if (glm::length(q - cameras[0]) < 0.02f)
+            ++survived_ghost;
+    }
+    EXPECT_GT(survived_front, (boulder_front_end - boulder_front_begin) / 2);
+    EXPECT_GT(survived_jump, (jump_slab_end - jump_slab_begin) / 2);
+    EXPECT_EQ(survived_ghost, 0u);
+}
+
+TEST(DepthFusionConsolidation, CylindricalConsolidationRemovesWideDoubledGhostSheetAndPreservesDoubleSidedWall) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras;
+    for (int i = 0; i < 8; ++i)
+        cameras.emplace_back(-0.35f + 0.10f * float(i), 0.f, 0.f);
+
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float nx, float ny, float nz, float r = 0.5f) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+        nrms.push_back(nx);
+        nrms.push_back(ny);
+        nrms.push_back(nz);
+        cols.push_back(r);
+        cols.push_back(0.5f);
+        cols.push_back(0.5f);
+    };
+
+    // Real front wall at z = 2.00 facing -Z (normals (0,0,-1)), range r = 2.0.
+    constexpr int kGrid = 21;
+    for (int iy = -kGrid / 2; iy <= kGrid / 2; ++iy) {
+        for (int ix = -kGrid / 2; ix <= kGrid / 2; ++ix) {
+            push_pt(float(ix) * 0.025f, float(iy) * 0.025f, 2.00f, 0.f, 0.f, -1.f, 0.2f);
+        }
+    }
+    // Equal-density doubled ghost sheet at z = 2.22 (11% of range behind z = 2.00 — outside old 8% sphere!).
+    for (int iy = -kGrid / 2; iy <= kGrid / 2; ++iy) {
+        for (int ix = -kGrid / 2; ix <= kGrid / 2; ++ix) {
+            push_pt(float(ix) * 0.025f, float(iy) * 0.025f, 2.22f, 0.f, 0.f, -1.f, 0.9f);
+        }
+    }
+    // Real back face of the same thin wall at z = 2.10 facing +Z (opposite normal (0,0,+1)) — MUST survive!
+    for (int iy = -kGrid / 2; iy <= kGrid / 2; ++iy) {
+        for (int ix = -kGrid / 2; ix <= kGrid / 2; ++ix) {
+            push_pt(float(ix) * 0.025f, float(iy) * 0.025f, 2.10f, 0.f, 0.f, 1.f, 0.6f);
+        }
+    }
+
+    // Build synthetic camera depth views that observe the real front wall at z = 2.00 from close range.
+    std::vector<DepthFusionInput> views;
+    constexpr int kW = 128, kH = 128;
+    std::vector<float> depth_buf(kW * kH, 2.00f);
+    auto depth_tensor = lfs::core::Tensor::from_vector(depth_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    for (size_t c = 0; c < cameras.size(); ++c) {
+        DepthFusionInput v;
+        v.depth = depth_tensor;
+        v.width = kW;
+        v.height = kH;
+        v.fx = 120.f;
+        v.fy = 120.f;
+        v.cx = 63.5f;
+        v.cy = 63.5f;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras[c];
+        v.keyframe_id = uint32_t(c);
+        v.timestamp = double(c);
+        views.push_back(std::move(v));
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const auto out_nrms = fused.normals.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const float* n = out_nrms.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+
+    size_t real_front = 0, ghost_back = 0, opposite_face = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const float z = p[3 * i + 2];
+        const float nz = n[3 * i + 2];
+        if (nz > 0.5f && std::abs(z - 2.10f) < 0.03f)
+            ++opposite_face;
+        else if (nz < -0.5f && std::abs(z - 2.00f) < 0.04f)
+            ++real_front;
+        else if (nz < -0.5f && std::abs(z - 2.22f) < 0.04f)
+            ++ghost_back;
+    }
+    const size_t sheet_size = size_t(kGrid) * size_t(kGrid);
+    EXPECT_GT(real_front, (sheet_size * 80) / 100);
+    EXPECT_GT(opposite_face, (sheet_size * 80) / 100);
+    EXPECT_LT(ghost_back, (sheet_size * 15) / 100);
+}
+
+TEST(DepthFusionConsolidation, CellSideDoesNotStarveNearSurfacesWithFarBackground) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.3f, 0.f, 0.f}, {0.6f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float nx, float ny, float nz) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+        nrms.push_back(nx);
+        nrms.push_back(ny);
+        nrms.push_back(nz);
+        cols.push_back(0.5f);
+        cols.push_back(0.5f);
+        cols.push_back(0.5f);
+    };
+
+    // Dense near surface at z = 1.00 with symmetric +/- 0.025 (5% peak-to-peak) doubling.
+    constexpr int kNear = 25;
+    for (int iy = -kNear / 2; iy <= kNear / 2; ++iy) {
+        for (int ix = -kNear / 2; ix <= kNear / 2; ++ix) {
+            push_pt(float(ix) * 0.015f, float(iy) * 0.015f, 0.975f, 0.f, 0.f, -1.f);
+            push_pt(float(ix) * 0.015f, float(iy) * 0.015f, 1.025f, 0.f, 0.f, -1.f);
+        }
+    }
+    // Far-field background wall at z = 12.0 (12x camera range!) — must NOT bloat cell_side and starve near surface.
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            push_pt(float(ix) * 0.4f, float(iy) * 0.4f, 12.0f, 0.f, 0.f, -1.f);
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/1.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    std::vector<float> near_z;
+    size_t far_kept = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const float z = p[3 * i + 2];
+        if (z < 2.0f)
+            near_z.push_back(z);
+        else if (z > 10.0f)
+            ++far_kept;
+    }
+    ASSERT_GT(near_z.size(), 200u);
+    std::sort(near_z.begin(), near_z.end());
+    const float iqr = near_z[(near_z.size() * 3) / 4] - near_z[near_z.size() / 4];
+    // Original IQR was 0.050 (5%); after tangent-only cylindrical consolidation it must collapse to < 0.010 (1%).
+    EXPECT_LT(iqr, 0.010f);
+    // Far-field background points must also survive.
+    EXPECT_GT(far_kept, 100u);
+}
+
+TEST(DepthFusionConsolidation, MultiLevelHashConsolidatesDenseNearAndFarDoubledWalls) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.15f, 0.f, 0.f}, {0.30f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float nx, float ny, float nz, float r, float g, float b) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+        nrms.push_back(nx);
+        nrms.push_back(ny);
+        nrms.push_back(nz);
+        cols.push_back(r);
+        cols.push_back(g);
+        cols.push_back(b);
+    };
+
+    // High-density near foreground subject at z = 0.50 with 10% doubled ghost sheet (z = 0.55)
+    // and dense sampling so a coarse single-level cell_side would starve its neighborhood.
+    constexpr int kNear = 40;
+    for (int iy = -kNear / 2; iy <= kNear / 2; ++iy) {
+        for (int ix = -kNear / 2; ix <= kNear / 2; ++ix) {
+            push_pt(float(ix) * 0.004f, float(iy) * 0.004f, 0.50f, 0.f, 0.f, -1.f, 0.6f, 0.55f, 0.5f);
+            if ((ix + iy) % 2 == 0)
+                push_pt(float(ix) * 0.004f, float(iy) * 0.004f, 0.55f, 0.f, 0.f, -1.f, 0.6f, 0.55f, 0.5f);
+        }
+    }
+    // Mid-distance filler to set median around z = 0.80.
+    for (int iy = -12; iy <= 12; ++iy) {
+        for (int ix = -12; ix <= 12; ++ix) {
+            push_pt(float(ix) * 0.04f + 1.5f, float(iy) * 0.04f, 0.80f, 0.f, 0.f, -1.f, 0.4f, 0.5f, 0.4f);
+        }
+    }
+    // Far doubled wall at z = 3.20 (~4x median!) with 10% separation (z = 3.52) — exceeds old 2x-median cell_side cap.
+    constexpr int kFar = 22;
+    for (int iy = -kFar / 2; iy <= kFar / 2; ++iy) {
+        for (int ix = -kFar / 2; ix <= kFar / 2; ++ix) {
+            push_pt(float(ix) * 0.06f, float(iy) * 0.06f, 3.20f, 0.f, 0.f, -1.f, 0.75f, 0.72f, 0.68f);
+            if ((ix + iy) % 3 == 0)
+                push_pt(float(ix) * 0.06f, float(iy) * 0.06f, 3.52f, 0.f, 0.f, -1.f, 0.75f, 0.72f, 0.68f);
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/1.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    size_t near_main = 0, near_ghost = 0, far_main = 0, far_ghost = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const float x = p[3 * i + 0];
+        const float z = p[3 * i + 2];
+        if (std::abs(x) < 0.2f && z > 0.45f && z < 0.60f) {
+            if (std::abs(z - 0.50f) < 0.02f)
+                ++near_main;
+            else if (std::abs(z - 0.55f) < 0.02f)
+                ++near_ghost;
+        } else if (z > 2.9f && z < 3.8f) {
+            if (std::abs(z - 3.20f) < 0.12f)
+                ++far_main;
+            else if (std::abs(z - 3.52f) < 0.12f)
+                ++far_ghost;
+        }
+    }
+    EXPECT_GT(near_main, 1200u);
+    EXPECT_LT(near_ghost, 120u);
+    EXPECT_GT(far_main, 350u);
+    EXPECT_LT(far_ghost, 40u);
+}
+
+TEST(DepthFusionConsolidation, ColorAwareMergeCollapsesSymmetricSameColorAndPreservesDistinctOccluder) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float r, float g, float b) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+        nrms.push_back(0.f);
+        nrms.push_back(0.f);
+        nrms.push_back(-1.f);
+        cols.push_back(r);
+        cols.push_back(g);
+        cols.push_back(b);
+    };
+
+    // Patch A (left, x ~ -1.0): 50/50 symmetric SAME-COLOR doubled wall separated by 10% (z=1.90 vs z=2.10).
+    constexpr int kG = 21;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            push_pt(-1.0f + float(ix) * 0.025f, float(iy) * 0.025f, 1.90f, 0.72f, 0.70f, 0.65f);
+            push_pt(-1.0f + float(ix) * 0.025f, float(iy) * 0.025f, 2.10f, 0.70f, 0.68f, 0.63f);
+        }
+    }
+    // Patch B (right, x ~ +1.0): 50/50 overlapping DISTINCT-COLOR surfaces separated by 10% (red foreground vs blue wall).
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            push_pt(1.0f + float(ix) * 0.025f, float(iy) * 0.025f, 1.90f, 0.90f, 0.10f, 0.10f);
+            push_pt(1.0f + float(ix) * 0.025f, float(iy) * 0.025f, 2.10f, 0.10f, 0.20f, 0.90f);
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    std::vector<float> same_z, diff_z;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (p[3 * i + 0] < 0.f)
+            same_z.push_back(p[3 * i + 2]);
+        else
+            diff_z.push_back(p[3 * i + 2]);
+    }
+    ASSERT_GT(same_z.size(), 400u);
+    ASSERT_GT(diff_z.size(), 400u);
+    std::sort(same_z.begin(), same_z.end());
+    std::sort(diff_z.begin(), diff_z.end());
+    const float same_iqr = same_z[(same_z.size() * 3) / 4] - same_z[same_z.size() / 4];
+    const float diff_iqr = diff_z[(diff_z.size() * 3) / 4] - diff_z[diff_z.size() / 4];
+    // Same-color symmetric doubled wall must collapse from 0.20 separation down to < 0.03 IQR.
+    EXPECT_LT(same_iqr, 0.03f);
+    // Distinct-color foreground/background must stay separated (~0.20 IQR).
+    EXPECT_GT(diff_iqr, 0.14f);
+}
+
+TEST(DepthFusionConsolidation, SameColorStepKerbSurvivesWithoutFlattening) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    // Rotate step edge by 37 deg in XY to test rotation-invariant Fisher overlap separation.
+    const float ang = 37.f * 3.14159265f / 180.f;
+    const float ca = std::cos(ang), sa = std::sin(ang);
+    constexpr int kG = 28;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float u = float(ix) * 0.015f;
+            const float v = float(iy) * 0.015f;
+            const float x = ca * u - sa * v;
+            const float y = sa * u + ca * v;
+            // Disjoint same-color kerb step: u < 0 sits at z = 1.92, u >= 0 sits at z = 2.08 (8% step).
+            const float z = u < 0.f ? 1.92f : 2.08f;
+            pts.insert(pts.end(), {x, y, z});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.55f, 0.55f, 0.54f});
+        }
+    }
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    size_t low_kept = 0, high_kept = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const float u = ca * p[3 * i + 0] + sa * p[3 * i + 1];
+        const float z = p[3 * i + 2];
+        if (u < -0.02f && std::abs(z - 1.92f) < 0.025f)
+            ++low_kept;
+        else if (u > 0.02f && std::abs(z - 2.08f) < 0.025f)
+            ++high_kept;
+    }
+    EXPECT_GT(low_kept, 280u);
+    EXPECT_GT(high_kept, 280u);
+}
+
+TEST(DepthFusionConsolidation, SmallSameColorBoxTopSurvivesAboveTable) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    // Large same-color tabletop at z = 2.00, with a small same-color box top (< 10% share) at z = 1.84 (8% closer).
+    constexpr int kTable = 36;
+    for (int iy = -kTable / 2; iy <= kTable / 2; ++iy) {
+        for (int ix = -kTable / 2; ix <= kTable / 2; ++ix) {
+            const float x = float(ix) * 0.015f;
+            const float y = float(iy) * 0.015f;
+            const bool on_box = std::abs(x) <= 0.035f && std::abs(y) <= 0.035f;
+            pts.insert(pts.end(), {x, y, on_box ? 1.84f : 2.00f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.62f, 0.58f, 0.52f});
+        }
+    }
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    size_t box_kept = 0, table_kept = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const float x = p[3 * i + 0], y = p[3 * i + 1], z = p[3 * i + 2];
+        if (std::abs(x) <= 0.035f && std::abs(y) <= 0.035f) {
+            if (std::abs(z - 1.84f) < 0.03f)
+                ++box_kept;
+        } else if (std::abs(z - 2.00f) < 0.03f) {
+            ++table_kept;
+        }
+    }
+    // Small box top (5x5 = 25 points) must stay at z=1.84 instead of getting dragged down onto the table.
+    EXPECT_GE(box_kept, 18u);
+    EXPECT_GT(table_kept, 1000u);
+}
+
+TEST(DepthFusionConsolidation, Balanced5050SameColorSheetCollapsesWithoutHole) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    constexpr int kG = 25;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = float(ix) * 0.02f;
+            const float y = float(iy) * 0.02f;
+            pts.insert(pts.end(), {x, y, 1.94f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.65f, 0.65f, 0.65f});
+            pts.insert(pts.end(), {x, y, 2.06f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.64f, 0.64f, 0.64f});
+        }
+    }
+    const size_t total = pts.size() / 3; // 1250 points across two 50/50 sheets
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const size_t out_n = out_pts.shape()[0];
+    // Balanced 50/50 sheet must NOT double-drop into a hole in mark_kernel!
+    EXPECT_GT(out_n, (total * 85) / 100);
+    std::vector<float> zs(out_n);
+    for (size_t i = 0; i < out_n; ++i)
+        zs[i] = out_pts.ptr<float>()[3 * i + 2];
+    std::sort(zs.begin(), zs.end());
+    const float iqr = zs[(out_n * 3) / 4] - zs[out_n / 4];
+    EXPECT_LT(iqr, 0.025f);
+}
+
+TEST(NativeSlamDepthFusion, ContributionCacheIsSceneSpanInvariant) {
+    using namespace lfs::slam;
+    constexpr int kSize = 96;
+    constexpr float kFocal = 120.0f;
+    constexpr float kPlaneZ = 3.0f;
+    std::vector<DepthFusionInput> views;
+    for (int i = 0; i < 3; ++i) {
+        auto v = makeSyntheticPlaneFusionView(kSize, kSize, kFocal, glm::vec3(float(i) * 0.25f, 0.0f, 0.0f),
+                                              kPlaneZ, uint32_t(i + 1));
+        v.contribution_identity = std::make_shared<const int>(i + 1);
+        v.input_revision = 1;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionAccumulator cached_acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    std::stop_source stop;
+    const auto r_small = cached_acc.rebuild(views, /*scene_span=*/1.0f, stop.get_token(), {});
+    ASSERT_GT(r_small.output_count, 500);
+
+    // Rebuilding at a 100x different scene_span with the same cached contributions must reuse ALL
+    // cached entries and match a fresh cold rebuild at scene_span = 100.0f bit-for-bit in count & points.
+    const auto r_reused = cached_acc.rebuild(views, /*scene_span=*/100.0f, stop.get_token(), {});
+    EXPECT_EQ(r_reused.reused_source_views, views.size());
+    EXPECT_EQ(r_reused.recomputed_source_views, 0u);
+
+    DepthFusionAccumulator cold_acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    const auto r_cold = cold_acc.rebuild(views, /*scene_span=*/100.0f, stop.get_token(), {});
+    EXPECT_EQ(r_reused.output_count, r_cold.output_count);
+    ASSERT_GT(r_reused.output_count, 100);
+    ASSERT_FLOAT_EQ(r_reused.voxel_size, r_cold.voxel_size);
+    const auto p_reused = r_reused.points.cpu().contiguous();
+    const auto p_cold = r_cold.points.cpu().contiguous();
+    ASSERT_EQ(p_reused.shape(), p_cold.shape());
+    const size_t np = p_reused.shape()[0];
+    double max_hausdorff = 0.0;
+    for (size_t i = 0; i < np; ++i) {
+        const double ax = p_reused.ptr<float>()[3 * i + 0];
+        const double ay = p_reused.ptr<float>()[3 * i + 1];
+        const double az = p_reused.ptr<float>()[3 * i + 2];
+        double best2 = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < np; ++j) {
+            const double dx = ax - p_cold.ptr<float>()[3 * j + 0];
+            const double dy = ay - p_cold.ptr<float>()[3 * j + 1];
+            const double dz = az - p_cold.ptr<float>()[3 * j + 2];
+            best2 = std::min(best2, dx * dx + dy * dy + dz * dz);
+        }
+        max_hausdorff = std::max(max_hausdorff, std::sqrt(best2));
+    }
+    EXPECT_LT(max_hausdorff, 1e-5);
+}
+
+TEST(NativeSlamDepthFusion, SeeThroughTieKeepsValidSurfaceWhileStrictMajorityDropsGhost) {
+    using namespace lfs::slam;
+    constexpr int kSize = 80;
+    constexpr float kFocal = 120.0f;
+    // View 0 sits at z = 2.0 (the candidate plane).
+    // Test A (2-vs-2 tie): 2 supporters agree at z = 2.0, 2 neighbors see through to z = 2.6.
+    // Strict majority (see_through > support) must NOT drop view 0's surface!
+    std::vector<DepthFusionInput> tie_views;
+    tie_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.00f, 0.0f, 0.0f}, 2.0f, 1));
+    tie_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.15f, 0.0f, 0.0f}, 2.0f, 2));
+    tie_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.30f, 0.0f, 0.0f}, 2.0f, 3));
+    tie_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {-0.15f, 0.0f, 0.0f}, 2.6f, 4));
+    tie_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {-0.30f, 0.0f, 0.0f}, 2.6f, 5));
+
+    DepthFusionAccumulator tie_acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    std::stop_source stop;
+    const auto r_tie = tie_acc.rebuild(tie_views, /*scene_span=*/0.6f, stop.get_token(), {});
+    const auto p_tie = r_tie.points.cpu().contiguous();
+    size_t tie_near = 0;
+    for (size_t i = 0; i < p_tie.shape()[0]; ++i)
+        if (std::abs(p_tie.ptr<float>()[3 * i + 2] - 2.0f) < 0.05f)
+            ++tie_near;
+    EXPECT_GT(tie_near, 300u);
+
+    // Test B (3-vs-1 strict majority): only 1 supporter agrees at z = 2.0, while 3 neighbors see cleanly
+    // through to z = 2.6. Strict majority must drop the ghost sheet at z = 2.0!
+    std::vector<DepthFusionInput> ghost_views;
+    ghost_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.00f, 0.0f, 0.0f}, 2.0f, 1));
+    ghost_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.15f, 0.0f, 0.0f}, 2.0f, 2));
+    ghost_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {-0.15f, 0.0f, 0.0f}, 2.6f, 3));
+    ghost_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {-0.30f, 0.0f, 0.0f}, 2.6f, 4));
+    ghost_views.push_back(makeSyntheticPlaneFusionView(kSize, kSize, kFocal, {0.30f, 0.0f, 0.0f}, 2.6f, 5));
+
+    DepthFusionAccumulator ghost_acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    const auto r_ghost = ghost_acc.rebuild(ghost_views, /*scene_span=*/0.6f, stop.get_token(), {});
+    const auto p_ghost = r_ghost.points.cpu().contiguous();
+    size_t ghost_near = 0, ghost_far = 0;
+    for (size_t i = 0; i < p_ghost.shape()[0]; ++i) {
+        const float z = p_ghost.ptr<float>()[3 * i + 2];
+        if (std::abs(z - 2.0f) < 0.05f)
+            ++ghost_near;
+        else if (std::abs(z - 2.6f) < 0.05f)
+            ++ghost_far;
+    }
+    EXPECT_EQ(ghost_near, 0u);
+    EXPECT_GT(ghost_far, 300u);
+}
+
+TEST(DepthFusionConsolidation, ExposureShiftedSameColorDoubledWallCollapsesWithoutMergingDarkOccluder) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float r, float g, float b) {
+        pts.insert(pts.end(), {x, y, z});
+        nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+        cols.insert(cols.end(), {r, g, b});
+    };
+
+    // Patch A (left, x ~ -1.0): 40/60 doubled wall with 20% auto-exposure brightness shift
+    // (L1 ~ 0.56 > 0.45, chroma_L1 ~ 0.01 < 0.12), separated by 10% (z=1.90 vs z=2.10).
+    constexpr int kG = 21;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = -1.0f + float(ix) * 0.025f;
+            const float y = float(iy) * 0.025f;
+            push_pt(x, y, 1.90f, 0.46f, 0.45f, 0.41f);
+            push_pt(x, y, 2.10f, 0.65f, 0.64f, 0.58f);
+        }
+    }
+    // Patch B (right, x ~ +1.0): distinct dark foreground object in front of bright wall (L1 ~ 2.1).
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = 1.0f + float(ix) * 0.025f;
+            const float y = float(iy) * 0.025f;
+            push_pt(x, y, 1.90f, 0.12f, 0.12f, 0.12f);
+            push_pt(x, y, 2.10f, 0.85f, 0.85f, 0.85f);
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    std::vector<float> exp_z, occ_z;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (p[3 * i + 0] < 0.f)
+            exp_z.push_back(p[3 * i + 2]);
+        else
+            occ_z.push_back(p[3 * i + 2]);
+    }
+    ASSERT_GT(exp_z.size(), 400u);
+    ASSERT_GT(occ_z.size(), 400u);
+    std::sort(exp_z.begin(), exp_z.end());
+    std::sort(occ_z.begin(), occ_z.end());
+    const float exp_iqr = exp_z[(exp_z.size() * 3) / 4] - exp_z[exp_z.size() / 4];
+    const float occ_iqr = occ_z[(occ_z.size() * 3) / 4] - occ_z[occ_z.size() / 4];
+    EXPECT_LT(exp_iqr, 0.03f);
+    EXPECT_GT(occ_iqr, 0.14f);
+}
+
+TEST(DepthFusionConsolidation, UnimodalNoisyWallCollapsesInsteadOfSplittingBimodal) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> z_noise(0.0f, 0.044f); // 2.2% of r=2.0 unimodal Gaussian spread
+    constexpr int kG = 31;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = float(ix) * 0.015f;
+            const float y = float(iy) * 0.015f;
+            const float z = 2.0f + std::clamp(z_noise(rng), -0.09f, 0.09f);
+            pts.insert(pts.end(), {x, y, z});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            // Deliberately add slight color gradient correlated with z so naive bimodal fallback would split it.
+            const float shade = 0.55f + 0.12f * (z - 2.0f) / 0.09f;
+            cols.insert(cols.end(), {shade, shade * 0.95f, shade * 0.90f});
+        }
+    }
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const size_t out_n = out_pts.shape()[0];
+    EXPECT_GT(out_n, (total * 85) / 100);
+    std::vector<float> zs(out_n);
+    for (size_t i = 0; i < out_n; ++i)
+        zs[i] = out_pts.ptr<float>()[3 * i + 2];
+    std::sort(zs.begin(), zs.end());
+    const float iqr = zs[(out_n * 3) / 4] - zs[out_n / 4];
+    EXPECT_LT(iqr, 0.02f);
+}

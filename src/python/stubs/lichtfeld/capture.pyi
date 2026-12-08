@@ -215,6 +215,18 @@ class CaptureSource:
     def lens_count(self) -> int: ...
 
     @property
+    def clip_count(self) -> int: ...
+
+    @property
+    def video_paths(self) -> list[str]: ...
+
+    def clips(self) -> list: ...
+
+    def clip_index_for_frame(self, frame_index: int) -> int: ...
+
+    def clip_index_for_time(self, time_s: float) -> int: ...
+
+    @property
     def start_time_ns(self) -> int: ...
 
     @property
@@ -254,9 +266,16 @@ class CaptureSource:
 
     def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob: ...
 
+@overload
 def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
     """
-    Open a capture directory, MCAP recording, video, or image folder as a unified CaptureSource.
+    Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.
+    """
+
+@overload
+def open(paths: Sequence[str], camera_vendor: str = 'auto') -> CaptureSource:
+    """
+    Open multiple videos together as one unified multi-video CaptureSource.
     """
 
 def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob:

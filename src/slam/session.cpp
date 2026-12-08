@@ -434,9 +434,10 @@ namespace lfs::slam {
                     const auto split = cachedAnchorSplit(c);
                     gate_supply = split.fit >= 64 && split.holdout >= 16;
                     sibling_calibrated =
-                        split.fit >= 20 && split.holdout >= 10 &&
+                        (split.fit + split.holdout) >= kDepthRigSparseMinTotal &&
                         (holdout_pairs.contains(c.id / 12) ||
-                         countWithinWindow(holdout_times, c.timestamp, 6.0) >= 3);
+                         countWithinWindow(holdout_times, c.timestamp, kDepthRigSparsePeerWindowSeconds) >=
+                             kDepthRigSparseMinPeers);
                 }
                 return {c.id, c.timestamp, c.depth_view_index, c.depth_rectified, anchors, image,
                         c.periodic_depth_sample, gate_supply, sibling_calibrated};
@@ -885,7 +886,7 @@ namespace lfs::slam {
                         request.learned_depth_refinement_diverse = learned_depth_refinement_diverse;
                         request.learned_depth_refinement_pyramid = learned_depth_refinement_pyramid;
                         request.allow_full_refusion = job.drain;
-                        request.defer_fusion = false;
+                        request.defer_fusion = leftover_drain;
                         request.depth_calibration = depth_calibration;
                         request.depth_view_gate = depth_view_gate;
                         if (owner.last_options.maximum_frames)
@@ -1033,7 +1034,11 @@ namespace lfs::slam {
             state.startup_progress = 0.98;
             publish(state);
             uint64_t submitted_bulk = UINT64_MAX;
-            const auto epoch = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.start_timestamp));
+            const double initial_seek_time =
+                options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
+            const auto epoch =
+                Clock::now() -
+                std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(initial_seek_time));
             pipeline.setSourceEpoch(epoch);
             {
                 std::lock_guard lock(mutex);
@@ -1194,6 +1199,8 @@ namespace lfs::slam {
                     break;
                 FrameTiming timing;
                 const bool publish_snapshot = pipeline.process(std::move(prepared), state, timing);
+                state.phase = state.state == "Tracking" ? SlamPhase::Tracking : SlamPhase::Initializing;
+                state.reprojection_median_px = state.rmse;
                 state.startup_progress = 1.0;
                 timing.waiting_selected_frames = waiting;
                 state.source_available_ns = timing.source_available_ns;
@@ -1239,7 +1246,10 @@ namespace lfs::slam {
             state.preview_right = {};
             state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
             state.reprojection_median_px = state.rmse;
-            state.message = stop.stop_requested() ? "Rig tracking stopped" : "Video finished";
+            state.message = stop.stop_requested()
+                                ? "Rig tracking stopped"
+                                : (state.video_count > 1 ? std::format("{} videos finished", state.video_count)
+                                                         : "Video finished");
         }
         void run(const Options& requested, const std::stop_token stop) {
             Options options = requested;
@@ -1317,31 +1327,18 @@ namespace lfs::slam {
                 video_options.causal_replay = options.realtime;
                 video_options.sequence_fps = options.target_fps;
 
+                const auto timeline = resolveClipTimeline(metadata.report, clip_paths, std::max(1.0, options.target_fps));
                 std::vector<double> probed_offsets(clip_paths.size(), 0.0);
                 std::vector<size_t> clip_start_frames(clip_paths.size(), 0);
                 std::vector<double> clip_fps_list(clip_paths.size(), std::max(1.0, options.target_fps));
                 double total_duration = 0.0;
-                bool has_valid_clip_timeline = false;
-                if (clip_paths.size() > 1 && metadata.report.contains("clips") && metadata.report["clips"].is_array() &&
-                    metadata.report["clips"].size() == clip_paths.size()) {
-                    size_t running_frames = 0;
-                    has_valid_clip_timeline = true;
-                    for (size_t i = 0; i < clip_paths.size(); ++i) {
-                        const auto& cj = metadata.report["clips"][i];
-                        probed_offsets[i] = total_duration;
-                        clip_start_frames[i] = running_frames;
-                        const double dur = std::max(0.0, cj.value("duration_seconds", 0.0));
-                        const double cfps = cj.value("fps", 0.0) > 0.0 ? cj.value("fps", 0.0) : std::max(1.0, options.target_fps);
-                        clip_fps_list[i] = cfps;
-                        size_t cframes = cj.value("frame_count", size_t(0));
-                        if (cframes == 0 && dur > 0.0)
-                            cframes = static_cast<size_t>(std::max<double>(1.0, std::round(dur * cfps)));
-                        running_frames += std::max<size_t>(1, cframes);
-                        total_duration += dur;
-                    }
-                    if (!(total_duration > 0.0))
-                        has_valid_clip_timeline = false;
+                for (size_t i = 0; i < timeline.size(); ++i) {
+                    probed_offsets[i] = timeline[i].start_time;
+                    clip_start_frames[i] = timeline[i].start_frame;
+                    clip_fps_list[i] = timeline[i].fps;
+                    total_duration += timeline[i].duration;
                 }
+                const bool has_valid_clip_timeline = clip_paths.size() > 1 && total_duration > 0.0;
 
                 const double initial_seek_time =
                     options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
@@ -1357,7 +1354,7 @@ namespace lfs::slam {
                 auto active_video = std::make_unique<Video>(
                     clip_paths[start_clip_idx], options.processing_width, stop, video_options);
                 const double initial_local_seek = std::max(0.0, initial_seek_time - probed_offsets[start_clip_idx]);
-                if (initial_local_seek > 0.0)
+                if (initial_local_seek > 0.0 && (options.start_timestamp > 0.0 || !options.realtime))
                     active_video->seek(initial_local_seek);
                 const auto calibration = loadCalibration(
                     clip_paths[start_clip_idx], options.calibration,
@@ -1392,7 +1389,8 @@ namespace lfs::slam {
                 state.startup_progress = 0.96;
                 publish(state);
                 Clock::time_point current_epoch =
-                    Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.start_timestamp));
+                    Clock::now() -
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(initial_seek_time));
                 active_video->setSourceEpoch(
                     current_epoch + std::chrono::duration_cast<Clock::duration>(
                                         std::chrono::duration<double>(probed_offsets[start_clip_idx])));
@@ -1465,9 +1463,12 @@ namespace lfs::slam {
                                 }
                                 active_video = std::make_unique<Video>(
                                     clip_paths[clip_idx], options.processing_width, stop, video_options);
-                                active_video->setSourceEpoch(
-                                    current_epoch + std::chrono::duration_cast<Clock::duration>(
-                                                        std::chrono::duration<double>(clip_offset)));
+                                const auto clip_offset_dur =
+                                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(clip_offset));
+                                const auto now_tp = Clock::now();
+                                if (current_epoch + clip_offset_dur > now_tp)
+                                    current_epoch = now_tp - clip_offset_dur;
+                                active_video->setSourceEpoch(current_epoch + clip_offset_dur);
                                 const auto clip_cal = loadCalibration(
                                     clip_paths[clip_idx], options.calibration,
                                     active_video->sourceWidth(), active_video->sourceHeight(),
@@ -1490,8 +1491,55 @@ namespace lfs::slam {
                             if (!options.range.isDefault(total_session_duration)) {
                                 if (options.range.out_time > 0.0 && queued.frame.timestamp > options.range.out_time + 1e-3)
                                     break;
-                                if (!options.range.isTimeKept(queued.frame.timestamp, 1e-3))
+                                if (!options.range.isTimeKept(queued.frame.timestamp, 1e-3)) {
+                                    if (!options.realtime) {
+                                        double next_kept = -1.0;
+                                        for (const auto& seg : options.range.keptSegments(total_session_duration)) {
+                                            if (seg.end > queued.frame.timestamp + 1e-3) {
+                                                next_kept = std::max(seg.start, queued.frame.timestamp + 1e-3);
+                                                break;
+                                            }
+                                        }
+                                        if (next_kept < 0.0)
+                                            break;
+                                        if (has_valid_clip_timeline && clip_idx + 1 < clip_paths.size() &&
+                                            next_kept >= probed_offsets[clip_idx + 1] - 1e-3) {
+                                            size_t target_clip = clip_idx + 1;
+                                            while (target_clip + 1 < clip_paths.size() &&
+                                                   next_kept >= probed_offsets[target_clip + 1] - 1e-3) {
+                                                ++target_clip;
+                                            }
+                                            clip_idx = target_clip;
+                                            clip_offset = std::max(
+                                                probed_offsets[clip_idx],
+                                                has_emitted_frame ? last_emitted_global_t + 1e-3 : 0.0);
+                                            active_video = std::make_unique<Video>(
+                                                clip_paths[clip_idx], options.processing_width, stop, video_options);
+                                            const double seek_local = std::max(0.0, next_kept - probed_offsets[clip_idx]);
+                                            if (seek_local > 0.0)
+                                                active_video->seek(seek_local);
+                                            const auto clip_offset_dur =
+                                                std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(clip_offset));
+                                            const auto now_tp = Clock::now();
+                                            if (current_epoch + clip_offset_dur > now_tp)
+                                                current_epoch = now_tp - clip_offset_dur;
+                                            active_video->setSourceEpoch(current_epoch + clip_offset_dur);
+                                            const auto clip_cal = loadCalibration(
+                                                clip_paths[clip_idx], options.calibration,
+                                                active_video->sourceWidth(), active_video->sourceHeight(),
+                                                options.camera_vendor, stop);
+                                            pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
+                                            local_next_timestamp = seek_local;
+                                            continue;
+                                        }
+                                        if (next_kept > queued.frame.timestamp + 1.5) {
+                                            const double seek_local = std::max(0.0, next_kept - clip_offset);
+                                            active_video->seek(seek_local);
+                                            local_next_timestamp = seek_local;
+                                        }
+                                    }
                                     continue;
+                                }
                             }
                             if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0) &&
                                 queued.frame.rgb.is_valid() && queued.frame.rgb.ndim() >= 2) {

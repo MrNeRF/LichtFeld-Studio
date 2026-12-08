@@ -58,6 +58,7 @@ namespace lfs::io::project {
     class LFS_IO_API PointCloudPayload {
     public:
         explicit PointCloudPayload(std::shared_ptr<lfs::core::PointCloud> point_cloud);
+        [[nodiscard]] static PointCloudPayload capture(const lfs::core::PointCloud& source);
 
         [[nodiscard]] std::shared_ptr<const lfs::core::PointCloud> point_cloud() const noexcept {
             return point_cloud_;

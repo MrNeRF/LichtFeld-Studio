@@ -39,23 +39,55 @@ namespace lfs::slam::rig {
 
         // Flat renderer tensors are immutable once published. Pack once after
         // the complete delta batch, leaving retained snapshots untouched.
-        void publish(core::Tensor& positions, core::Tensor& colors) const {
+        void publish(core::Tensor& positions, core::Tensor& colors,
+                     core::Tensor* normals = nullptr,
+                     core::Tensor* track_lengths = nullptr,
+                     core::Tensor* parallax_deg = nullptr) const {
             if (points_.empty()) {
                 positions = {};
                 colors = {};
+                if (normals)
+                    *normals = {};
+                if (track_lengths)
+                    *track_lengths = {};
+                if (parallax_deg)
+                    *parallax_deg = {};
                 return;
             }
-            positions = core::Tensor::empty({points_.size(), 3}, core::Device::CPU);
-            colors = core::Tensor::empty({points_.size(), 3}, core::Device::CPU);
+            const size_t n = points_.size();
+            positions = core::Tensor::empty({n, 3}, core::Device::CPU);
+            colors = core::Tensor::empty({n, 3}, core::Device::CPU);
             assert(positions.ndim() == 2 && positions.shape()[1] == 3);
             assert(colors.shape() == positions.shape());
             auto* xyz = positions.ptr<float>();
             auto* rgb = colors.ptr<float>();
-            for (size_t i = 0; i < points_.size(); ++i)
+            float* nrm = nullptr;
+            int32_t* tracks = nullptr;
+            float* par = nullptr;
+            if (normals) {
+                *normals = core::Tensor::empty({n, 3}, core::Device::CPU);
+                nrm = normals->ptr<float>();
+            }
+            if (track_lengths) {
+                *track_lengths = core::Tensor::empty({n}, core::Device::CPU, core::DataType::Int32);
+                tracks = track_lengths->ptr<int32_t>();
+            }
+            if (parallax_deg) {
+                *parallax_deg = core::Tensor::empty({n}, core::Device::CPU);
+                par = parallax_deg->ptr<float>();
+            }
+            for (size_t i = 0; i < n; ++i) {
                 for (int axis = 0; axis < 3; ++axis) {
                     xyz[3 * i + axis] = float(points_[i].position[axis]);
                     rgb[3 * i + axis] = points_[i].color[axis];
+                    if (nrm)
+                        nrm[3 * i + axis] = points_[i].normal[axis];
                 }
+                if (tracks)
+                    tracks[i] = int32_t(points_[i].track_length);
+                if (par)
+                    par[i] = points_[i].parallax_deg;
+            }
         }
 
     private:

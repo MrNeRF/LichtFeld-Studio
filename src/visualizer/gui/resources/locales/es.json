@@ -1421,7 +1421,8 @@
     "gut_mode": "GUT (3DGUT)",
     "ppisp_mode_manual": "Manual",
     "ppisp_mode_auto": "Auto (controlador)",
-    "selection_colors": "Colores de Selección"
+    "selection_colors": "Colores de Selección",
+    "point_size": "Tamaño de punto"
   },
   "tool_defs": {
     "select": "Seleccionar",
@@ -1767,7 +1768,7 @@
     "ppisp_color_rgb": "Desplazar la cromaticidad de este canal de color",
     "locked": "Bloqueado: los demás grupos no pueden sobrescribir",
     "unlocked": "Desbloqueado: puede sobrescribirse",
-    "point_size": "Tamaño del Punto",
+    "point_size": "Tamaño de punto en modo nube de puntos",
     "scale_camera": "Escala",
     "fov": "Campo de visión de la cámara en grados",
     "selection_colors": "Colores para la visualización de la selección",
@@ -4423,6 +4424,7 @@
     "err_need_sam_seed": "Click or draw a box on an object before running Apply to range.",
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
-    "err_export_failed": "Export failed: {error}"
+    "err_export_failed": "Export failed: {error}",
+    "slam_hide_options": "Ocultar opciones"
   }
 }

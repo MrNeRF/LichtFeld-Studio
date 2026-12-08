@@ -2734,7 +2734,7 @@ class OptimizationParams:
     @property
     def depth_loss_mode(self) -> str:
         """
-        Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', or 'ssi-depth'
+        Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', 'ssi-depth', or 'metric'
         """
 
     @depth_loss_mode.setter
@@ -2748,6 +2748,79 @@ class OptimizationParams:
 
     @depth_auto_generate.setter
     def depth_auto_generate(self, arg: bool, /) -> None: ...
+
+    @property
+    def training_profile(self) -> str:
+        """
+        Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)
+        """
+
+    @training_profile.setter
+    def training_profile(self, arg: str, /) -> None: ...
+
+    def apply_training_profile(self, profile: str) -> None:
+        """Apply a named training profile ('sfm' or 'lidar')"""
+
+    @property
+    def flat_init(self) -> bool:
+        """
+        Initialize Gaussians as flat surfels aligned to point cloud surface normals
+        """
+
+    @flat_init.setter
+    def flat_init(self, arg: bool, /) -> None: ...
+
+    @property
+    def flat_init_ratio(self) -> float:
+        """Initial normal-to-tangent thickness ratio when flat_init is enabled"""
+
+    @flat_init_ratio.setter
+    def flat_init_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def flat_init_tangent_scale(self) -> float:
+        """
+        Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled
+        """
+
+    @flat_init_tangent_scale.setter
+    def flat_init_tangent_scale(self, arg: float, /) -> None: ...
+
+    @property
+    def max_flatness_ratio(self) -> float:
+        """
+        Hard cap on s_min/s_mid flatness ratio enforced during training (0 disables)
+        """
+
+    @max_flatness_ratio.setter
+    def max_flatness_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def use_lidar_priors(self) -> bool:
+        """
+        Project metric depth and surface normal priors on GPU directly from the seed LiDAR point cloud
+        """
+
+    @use_lidar_priors.setter
+    def use_lidar_priors(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_solid_field(self) -> bool:
+        """
+        Enable LiDAR Solid Field (analytic TSDF, foreground/sky labels, planar gap bridging)
+        """
+
+    @lidar_solid_field.setter
+    def lidar_solid_field(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_solid_opacity(self) -> float:
+        """
+        Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)
+        """
+
+    @lidar_solid_opacity.setter
+    def lidar_solid_opacity(self, arg: float, /) -> None: ...
 
     @property
     def use_normal_loss(self) -> bool:

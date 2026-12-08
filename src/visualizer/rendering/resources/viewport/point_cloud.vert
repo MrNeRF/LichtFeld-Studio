@@ -213,14 +213,15 @@ void main() {
     float radius_px;
     if (orthographic && !equirectangular) {
         float pixels_per_world = max(pc.voxel_focal_ortho.z, 1e-5);
-        radius_px = max(1.0, voxel * pixels_per_world * 0.5);
+        radius_px = max(0.75, voxel * pixels_per_world * 0.5);
     } else {
         float focal_y = max(pc.voxel_focal_ortho.y, 1.0);
-        radius_px = max(1.0, voxel * focal_y / max(view_z_positive, 1e-4));
+        radius_px = max(0.75, voxel * focal_y / max(view_z_positive, 1e-4));
     }
 
     float max_size = float(PC_MAX_POINT_SIZE > 0 ? PC_MAX_POINT_SIZE : 64);
-    float diameter_px = clamp(2.0 * radius_px, 2.0, max_size);
+    // Floor at 1.5 px (radius 0.75 > sqrt(0.5)) so circular point discs never drop out at pixel corners.
+    float diameter_px = clamp(2.0 * radius_px, 1.5, max_size);
 
     vec3 color = clamp(in_color, vec3(0.0), vec3(1.0));
     if (desaturate) {
@@ -242,10 +243,10 @@ void main() {
     }
     if (is_preview) {
         color = mix(color, selection_colors[SELECTION_PREVIEW_COLOR_INDEX].xyz, SELECTION_PREVIEW_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.0, max_size);
+        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.5, max_size);
     } else if (is_committed) {
         color = mix(color, selection_colors[selection_group].xyz, SELECTION_COMMITTED_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.0, max_size);
+        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.5, max_size);
     }
 
     gl_Position = clip;

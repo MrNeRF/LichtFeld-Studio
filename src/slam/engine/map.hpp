@@ -161,6 +161,7 @@ namespace lfs::slam::engine {
         std::array<float, 3> color{0.65f, 0.65f, 0.65f};
         double min_dist = 0.0;
         double max_dist = 1e6;
+        float max_parallax_deg = 0.0f;
         uint32_t visible_count = 1;
         uint32_t found_count = 1;
         uint32_t created_kf_id = 0;

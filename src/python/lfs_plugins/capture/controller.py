@@ -217,8 +217,10 @@ class CaptureController(SlamHandoffMixin):
         self.chase = None
         self.render_mode_set = False
         self.voxel_unit = None
+        self._last_auto_voxel_size: float | None = None
         self.peak: dict[str, int] = {}
         self.show_visuals = False
+        self.color_mode = "live_rgb"
         self.visual_opts = {
             "scan_wavefront": True,
             "show_overlays": True,
@@ -601,7 +603,7 @@ class CaptureController(SlamHandoffMixin):
             settings.show_grid = True
             settings.grid_opacity = 0.20
             settings.background_color = (0.038, 0.056, 0.088)
-            settings.voxel_size = 0.0045
+            settings.voxel_size = 0.0020
             settings.focal_length_mm = 35.0
         if bounds is not None:
             self.frame_bounds(bounds, azimuth=215.0, elevation=46.0, fill=0.95, duration=2.0, orbit=True)
@@ -643,8 +645,11 @@ class CaptureController(SlamHandoffMixin):
         sam.close()
         scene = lf.get_scene()
         if scene is not None:
-            for name in (PREVIEW_NODE, PATH_NODE):
-                if scene.get_node(name) is not None:
+            names = [PREVIEW_NODE, PATH_NODE]
+            if self.publisher is not None and self.publisher.name:
+                names.append(self.publisher.name)
+            for name in names:
+                if name and scene.get_node(name) is not None:
                     scene.remove_node(name)
         handles = (self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc)
         self.reset()
@@ -1285,6 +1290,7 @@ class CaptureController(SlamHandoffMixin):
             sam_single_masks=self.sam_single,
             sam_enabled=bool(self.mask_presets.get("operator", False)),
             range_jobs=self.mask_range_jobs,
+            rim_occluders=self.occluders,
         )
 
     def mask_summary(self) -> str:
@@ -1483,6 +1489,9 @@ class CaptureController(SlamHandoffMixin):
             "slam_phase": self.slam_phase,
             "slam_snapshot_phase": s.get("phase"),
             "slam_state": s.get("state"),
+            "slam_color_mode": self.color_mode,
+            "slam_cutaway_mode": self.cutaway_mode,
+            "slam_visual_opts": dict(self.visual_opts),
             "slam_keyframes": s.get("keyframes"),
             "slam_loops": s.get("loop_closures"),
             "slam_map_points": s.get("map_points"),

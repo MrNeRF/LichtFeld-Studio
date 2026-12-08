@@ -364,11 +364,11 @@
       <span class="text-accent">{{label_hdr_viewport}}</span>
     </div>
     <div class="section-content" id="sec-viewport">
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.voxel_size">
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.point_size">
         <span class="setting-row__label-col" data-reset-prop="voxel_size">{{label_voxel_size}}</span>
         <div class="setting-row__control-col setting-row__control-col--slider">
-          <input type="range" class="setting-slider" data-value="voxel_size" min="0.001" max="0.1" step="0.001" />
-          <span class="slider-value">{{voxel_size | format_float(3)}}</span>
+          <input type="range" class="setting-slider" data-value="voxel_size" min="0.0002" max="0.1" step="0.0002" />
+          <span class="slider-value">{{voxel_size | format_float(4)}}</span>
         </div>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.coord_axes">

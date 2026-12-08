@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 namespace lfs::slam::engine {
 
@@ -291,6 +292,8 @@ namespace lfs::slam::engine {
         // Gather descriptors and viewing directions.
         std::vector<const uint8_t*> descs;
         descs.reserve(lm.observations.size());
+        std::vector<Eigen::Vector3d> view_dirs;
+        view_dirs.reserve(std::min<size_t>(lm.observations.size(), 16));
         Eigen::Vector3d normal_sum = Eigen::Vector3d::Zero();
         double min_d = std::numeric_limits<double>::infinity();
         double max_d = 0.0;
@@ -306,7 +309,10 @@ namespace lfs::slam::engine {
             const Eigen::Vector3d vec = lm.position - sensor_w;
             const double dist = vec.norm();
             if (dist > 1e-4 && std::isfinite(dist)) {
-                normal_sum += vec / dist;
+                const Eigen::Vector3d unit_dir = vec / dist;
+                normal_sum += unit_dir;
+                if (view_dirs.size() < 16)
+                    view_dirs.push_back(unit_dir);
                 const double scale_factor = std::max(0.5, double(obs.sigma_px));
                 min_d = std::min(min_d, dist / (scale_factor * 2.5));
                 max_d = std::max(max_d, dist * scale_factor * 2.5);
@@ -319,6 +325,15 @@ namespace lfs::slam::engine {
             lm.mean_normal = normal_sum.normalized();
             lm.min_dist = std::max(0.01, min_d);
             lm.max_dist = std::max(lm.min_dist * 4.0, max_d);
+            double min_cos = 1.0;
+            for (size_t a = 0; a < view_dirs.size(); ++a) {
+                for (size_t b = a + 1; b < view_dirs.size(); ++b) {
+                    min_cos = std::min(min_cos, view_dirs[a].dot(view_dirs[b]));
+                }
+            }
+            lm.max_parallax_deg = view_dirs.size() >= 2
+                                      ? float(std::acos(std::clamp(min_cos, -1.0, 1.0)) * (180.0 / std::numbers::pi))
+                                      : 0.0f;
         }
 
         if (descs.size() == 1) {

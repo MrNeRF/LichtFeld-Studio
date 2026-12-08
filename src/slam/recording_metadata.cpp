@@ -485,6 +485,69 @@ namespace lfs::slam {
         return result;
     }
 
+    std::vector<ClipTimelineEntry> resolveClipTimeline(
+        const nlohmann::json& report,
+        const std::vector<std::filesystem::path>& clip_paths,
+        const double fallback_fps) {
+        std::vector<ClipTimelineEntry> entries;
+        entries.reserve(clip_paths.size());
+        const double safe_fallback_fps = (std::isfinite(fallback_fps) && fallback_fps > 0.0) ? fallback_fps : 30.0;
+        const bool has_clips = report.contains("clips") && report.at("clips").is_array() &&
+                               report.at("clips").size() == clip_paths.size();
+        double running_time = 0.0;
+        size_t running_frames = 0;
+        for (size_t ci = 0; ci < clip_paths.size(); ++ci) {
+            ClipTimelineEntry entry;
+            entry.path = clip_paths[ci];
+            entry.start_time = running_time;
+            entry.start_frame = running_frames;
+            double clip_dur = 0.0;
+            double clip_fps = safe_fallback_fps;
+            size_t clip_frames = 0;
+            if (has_clips) {
+                const auto& cj = report.at("clips")[ci];
+                entry.width = cj.value("width", 0);
+                entry.height = cj.value("height", 0);
+                clip_dur = std::max(0.0, cj.value("duration_seconds", 0.0));
+                const double cfps = cj.value("fps", 0.0);
+                if (std::isfinite(cfps) && cfps > 0.0)
+                    clip_fps = cfps;
+                clip_frames = cj.value("frame_count", size_t(0));
+                if (cj.contains("stream_indices") && cj.at("stream_indices").is_array()) {
+                    for (const auto& sidx : cj.at("stream_indices"))
+                        entry.stream_indices.push_back(sidx.get<int>());
+                }
+            } else if (report.contains("video_tracks") && report.at("video_tracks").is_array() &&
+                       !report.at("video_tracks").empty()) {
+                const auto& tr = report.at("video_tracks")[0];
+                entry.width = tr.value("width", 0);
+                entry.height = tr.value("height", 0);
+                clip_dur = std::max(0.0, tr.value("duration_seconds", report.value("duration_seconds", 0.0)));
+                if (tr.contains("average_frame_rate") && tr.at("average_frame_rate").is_array() &&
+                    tr.at("average_frame_rate").size() == 2) {
+                    const double num = tr.at("average_frame_rate").at(0).get<double>();
+                    const double den = tr.at("average_frame_rate").at(1).get<double>();
+                    if (den > 0.0 && num > 0.0)
+                        clip_fps = num / den;
+                }
+                clip_frames = tr.value("frame_count", size_t(0));
+                for (const auto& t : report.at("video_tracks"))
+                    entry.stream_indices.push_back(t.value("stream_index", -1));
+            }
+            if (clip_frames == 0 && clip_dur > 0.0 && clip_fps > 0.0)
+                clip_frames = static_cast<size_t>(std::max<double>(1.0, std::round(clip_dur * clip_fps)));
+            if (clip_frames == 0)
+                clip_frames = 1;
+            entry.fps = clip_fps;
+            entry.duration = clip_dur;
+            entry.frame_count = clip_frames;
+            running_time += clip_dur;
+            running_frames += clip_frames;
+            entries.push_back(std::move(entry));
+        }
+        return entries;
+    }
+
     std::string inspectRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor, const std::stop_token stop) {
         return readRecordingMetadata(video, vendor, stop).report.dump();
     }

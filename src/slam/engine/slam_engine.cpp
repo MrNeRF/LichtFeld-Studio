@@ -323,6 +323,260 @@ namespace lfs::slam::engine {
                 *out_best_dot = best_dot;
             return best_idx;
         }
+
+        // Resolution scaling factor for hardcoded pixel-spread thresholds (tuned at 1280px).
+        double spreadScale(const CameraModel& camera, const unsigned sensor = 0) {
+            const double dim = double(std::max(camera.width(sensor), camera.height(sensor)));
+            return std::clamp(dim / 1280.0, 0.5, 4.0);
+        }
+
+        // A spanning-tree edge is a genuine tracking-loss/clip seam only across clip boundaries,
+        // weak landmark overlap (< 20), or large time gaps (> 2.5 s; normal KF cadence is ~1.25 s).
+        bool isSpanningSeamEdge(const Keyframe& child, const Keyframe& parent) {
+            if (child.clip_id != parent.clip_id)
+                return true;
+            const auto cov_it = child.covisibility.find(parent.id);
+            const int shared = (cov_it != child.covisibility.end()) ? cov_it->second : 0;
+            return shared < 20 || std::abs(child.timestamp - parent.timestamp) > 2.5;
+        }
+
+        struct SpanningPathInfo {
+            bool connected = false;
+            bool same_clip = false;
+            size_t hops = 0;
+            size_t seams = 0;
+            double arc_len = 0.0;
+        };
+
+        // Traverse the spanning tree via LCA to characterize the tracked odometry chain between two KFs.
+        SpanningPathInfo analyzeSpanningPath(const SlamMap& map, const uint32_t id_a, const uint32_t id_b) {
+            SpanningPathInfo info;
+            const auto ka = map.getKeyframe(id_a);
+            const auto kb = map.getKeyframe(id_b);
+            if (!ka || !kb)
+                return info;
+            info.same_clip = (ka->clip_id == kb->clip_id);
+
+            struct StepAcc {
+                size_t hops = 0;
+                size_t seams = 0;
+                double arc_len = 0.0;
+            };
+            auto walk_ancestors = [&](uint32_t start_id, auto&& visit) {
+                uint32_t cur = start_id;
+                StepAcc acc;
+                std::unordered_set<uint32_t> visited;
+                while (cur != 0 && visited.insert(cur).second) {
+                    if (!visit(cur, acc))
+                        return;
+                    const auto kf = map.getKeyframe(cur);
+                    if (!kf || kf->spanning_parent == 0)
+                        break;
+                    const auto pf = map.getKeyframe(kf->spanning_parent);
+                    if (!pf)
+                        break;
+                    acc.hops += 1;
+                    if (isSpanningSeamEdge(*kf, *pf))
+                        acc.seams += 1;
+                    const double seg = (kf->pose_cw.center() - pf->pose_cw.center()).norm();
+                    if (std::isfinite(seg))
+                        acc.arc_len += seg;
+                    cur = pf->id;
+                }
+            };
+
+            std::unordered_map<uint32_t, StepAcc> anc_a;
+            walk_ancestors(id_a, [&](uint32_t cur, const StepAcc& acc) {
+                anc_a[cur] = acc;
+                return true;
+            });
+            walk_ancestors(id_b, [&](uint32_t cur, const StepAcc& acc) {
+                if (const auto it = anc_a.find(cur); it != anc_a.end()) {
+                    info.connected = true;
+                    info.hops = it->second.hops + acc.hops;
+                    info.seams = it->second.seams + acc.seams;
+                    info.arc_len = it->second.arc_len + acc.arc_len;
+                    return false;
+                }
+                return true;
+            });
+            return info;
+        }
+
+        struct PoseGraphLoopConstraint {
+            uint32_t curr_kf_id = 0;
+            uint32_t cand_kf_id = 0;
+            Sim3 S_curr_from_cand;
+        };
+
+        // Sanity-gate a Sim(3) pose graph solution before mutating map geometry:
+        // verifies finite bounded scales, intact spanning/temporal edges, resolved new loop
+        // constraints, and preservation of previously closed loops.
+        bool verifyPoseGraphSanity(const SlamMap& map,
+                                   const std::vector<PoseGraphNode>& nodes,
+                                   const std::vector<Sim3>& old_cw,
+                                   const std::unordered_map<uint32_t, int>& kf_to_node,
+                                   double max_node_log_s,
+                                   const std::vector<PoseGraphLoopConstraint>& new_loops,
+                                   std::string_view label) {
+            std::vector<double> old_span_dists;
+            old_span_dists.reserve(nodes.size());
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                const auto& s_new = nodes[i].S_cw;
+                if (!std::isfinite(s_new.s) || s_new.s <= 0.0 ||
+                    std::abs(std::log(s_new.s)) > max_node_log_s ||
+                    !s_new.R.allFinite() || !s_new.t.allFinite()) {
+                    return false;
+                }
+                if (const auto k = map.getKeyframe(nodes[i].kf_id); k && k->spanning_parent != 0) {
+                    if (const auto pit = kf_to_node.find(k->spanning_parent); pit != kf_to_node.end()) {
+                        const Eigen::Vector3d c_i = -(old_cw[i].R.transpose() * old_cw[i].t);
+                        const Eigen::Vector3d c_p = -(old_cw[pit->second].R.transpose() * old_cw[pit->second].t);
+                        const double d = (c_i - c_p).norm();
+                        if (std::isfinite(d) && d > 1e-6)
+                            old_span_dists.push_back(d);
+                    }
+                }
+            }
+            if (old_span_dists.empty())
+                return true;
+
+            const double med_span = medianOf(std::move(old_span_dists));
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                const auto k = map.getKeyframe(nodes[i].kf_id);
+                if (!k || k->spanning_parent == 0)
+                    continue;
+                const auto pit = kf_to_node.find(k->spanning_parent);
+                if (pit == kf_to_node.end())
+                    continue;
+                const size_t j = size_t(pit->second);
+                const Eigen::Vector3d c_old_i = -(old_cw[i].R.transpose() * old_cw[i].t);
+                const Eigen::Vector3d c_old_j = -(old_cw[j].R.transpose() * old_cw[j].t);
+                const Eigen::Vector3d c_new_i = -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
+                const Eigen::Vector3d c_new_j = -(nodes[j].S_cw.R.transpose() * (nodes[j].S_cw.t / nodes[j].S_cw.s));
+                const double d_old = (c_old_i - c_old_j).norm();
+                const double d_new = (c_new_i - c_new_j).norm();
+                const auto kp = map.getKeyframe(k->spanning_parent);
+                const bool seam_edge = !kp || isSpanningSeamEdge(*k, *kp);
+                const int shared_cov = (kp && k->covisibility.contains(kp->id)) ? k->covisibility.at(kp->id) : 0;
+                const bool weak_spanning = !seam_edge && (shared_cov < 45 || k->id > kp->id + 1);
+                const double min_ratio = seam_edge ? 0.25 : 0.60;
+                const double max_ratio = seam_edge ? 4.0 : 1.65;
+                const double max_drot = seam_edge ? 50.0 : (weak_spanning ? 25.0 : 18.0);
+                const double avg_s = std::sqrt(nodes[i].S_cw.s * nodes[j].S_cw.s);
+                const double edge_dlog_s = std::abs(std::log(nodes[i].S_cw.s / nodes[j].S_cw.s));
+                const double max_edge_dlog_s =
+                    std::clamp(std::log(1.18) + 0.16 * std::max(0.0, max_node_log_s - std::log(2.5)),
+                               std::log(1.18), std::log(2.0));
+                if (!seam_edge && (!std::isfinite(edge_dlog_s) || edge_dlog_s > max_edge_dlog_s)) {
+                    LOG_WARN("{} sanity reject (scale tear dlog_s={:.3f} > {:.3f} on kf {}->parent {})",
+                             label, edge_dlog_s, max_edge_dlog_s, k->id, k->spanning_parent);
+                    return false;
+                }
+                if (d_old > 0.25 * med_span) {
+                    const double norm_ratio = (d_new * avg_s) / d_old;
+                    if (!std::isfinite(norm_ratio) || norm_ratio < min_ratio || norm_ratio > max_ratio) {
+                        LOG_WARN("{} sanity reject (norm_ratio={:.3f} vs [{:.2f},{:.2f}] on kf {}->parent {} seam={})",
+                                 label, norm_ratio, min_ratio, max_ratio, k->id, k->spanning_parent, seam_edge ? 1 : 0);
+                        return false;
+                    }
+                } else if (!std::isfinite(d_new) || d_new * avg_s > max_ratio * med_span) {
+                    LOG_WARN("{} sanity reject (short-edge tear d_new*s={:.3f} > {:.3f} on kf {}->parent {} seam={})",
+                             label, d_new * avg_s, max_ratio * med_span, k->id, k->spanning_parent, seam_edge ? 1 : 0);
+                    return false;
+                }
+                const Eigen::Matrix3d R_old_rel = old_cw[i].R * old_cw[j].R.transpose();
+                const Eigen::Matrix3d R_new_rel = nodes[i].S_cw.R * nodes[j].S_cw.R.transpose();
+                const double drot_deg = Eigen::AngleAxisd(R_new_rel * R_old_rel.transpose()).angle() * kRadToDeg;
+                if (!std::isfinite(drot_deg) || drot_deg > max_drot) {
+                    LOG_WARN("{} sanity reject (drot={:.1f}deg > {:.1f} on kf {}->parent {} seam={})",
+                             label, drot_deg, max_drot, k->id, k->spanning_parent, seam_edge ? 1 : 0);
+                    return false;
+                }
+            }
+            for (const auto& loop : new_loops) {
+                const auto itc = kf_to_node.find(loop.curr_kf_id);
+                const auto itk = kf_to_node.find(loop.cand_kf_id);
+                if (itc == kf_to_node.end() || itk == kf_to_node.end())
+                    continue;
+                const Sim3& S_cur_pg = nodes[size_t(itc->second)].S_cw;
+                const Sim3 S_cur_pred = loop.S_curr_from_cand * nodes[size_t(itk->second)].S_cw;
+                const double loop_rot_res =
+                    Eigen::AngleAxisd(S_cur_pg.R * S_cur_pred.R.transpose()).angle() * kRadToDeg;
+                const double loop_scale_res =
+                    std::abs(std::log(std::max(1e-6, S_cur_pg.s / std::max(1e-6, S_cur_pred.s))));
+                const Eigen::Vector3d c_pg = -(S_cur_pg.R.transpose() * (S_cur_pg.t / S_cur_pg.s));
+                const Eigen::Vector3d c_pred = -(S_cur_pred.R.transpose() * (S_cur_pred.t / S_cur_pred.s));
+                const double loop_trans_res =
+                    (c_pg - c_pred).norm() * std::sqrt(S_cur_pg.s * S_cur_pred.s);
+                if (!std::isfinite(loop_rot_res) || loop_rot_res > 12.0 ||
+                    !std::isfinite(loop_scale_res) || loop_scale_res > std::log(1.20) ||
+                    !std::isfinite(loop_trans_res) || loop_trans_res > 4.5 * med_span) {
+                    LOG_WARN("{} sanity reject (unresolved loop residual rot={:.1f}deg, scale={:.3f}, trans={:.3f} vs {:.3f} on kf {}<->kf {})",
+                             label, loop_rot_res, std::exp(loop_scale_res), loop_trans_res, 4.5 * med_span,
+                             loop.curr_kf_id, loop.cand_kf_id);
+                    return false;
+                }
+            }
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                const auto k = map.getKeyframe(nodes[i].kf_id);
+                if (!k)
+                    continue;
+                for (const uint32_t le : k->loop_edges) {
+                    if (le <= k->id)
+                        continue;
+                    const auto it_le = kf_to_node.find(le);
+                    if (it_le == kf_to_node.end())
+                        continue;
+                    const size_t j = size_t(it_le->second);
+                    const Sim3 old_rel = old_cw[i] * old_cw[j].inverse();
+                    const Sim3 new_rel = nodes[i].S_cw * nodes[j].S_cw.inverse();
+                    const double drot_le =
+                        Eigen::AngleAxisd(new_rel.R * old_rel.R.transpose()).angle() * kRadToDeg;
+                    const double dscale_le = std::abs(std::log(std::max(1e-6, new_rel.s)));
+                    if (!std::isfinite(drot_le) || drot_le > 15.0 ||
+                        !std::isfinite(dscale_le) || dscale_le > std::log(1.25)) {
+                        LOG_WARN("{} sanity reject (existing loop tear rot={:.1f}deg, s={:.3f} on kf {}<->kf {})",
+                                 label, drot_le, new_rel.s, k->id, le);
+                        return false;
+                    }
+                }
+            }
+            for (size_t i = 1; i < nodes.size(); ++i) {
+                const auto k_prev = map.getKeyframe(nodes[i - 1].kf_id);
+                const auto k_curr = map.getKeyframe(nodes[i].kf_id);
+                if (!k_prev || !k_curr || k_prev->clip_id != k_curr->clip_id)
+                    continue;
+                const double dt = k_curr->timestamp - k_prev->timestamp;
+                if (dt <= 0.0 || dt > 2.5)
+                    continue;
+                const auto cov_t = k_curr->covisibility.find(k_prev->id);
+                const int shared_t = (cov_t != k_curr->covisibility.end()) ? cov_t->second : 0;
+                if (shared_t < 20 && k_curr->spanning_parent != k_prev->id)
+                    continue;
+                const Eigen::Vector3d c_old_a = -(old_cw[i - 1].R.transpose() * old_cw[i - 1].t);
+                const Eigen::Vector3d c_old_b = -(old_cw[i].R.transpose() * old_cw[i].t);
+                const Eigen::Vector3d c_new_a =
+                    -(nodes[i - 1].S_cw.R.transpose() * (nodes[i - 1].S_cw.t / nodes[i - 1].S_cw.s));
+                const Eigen::Vector3d c_new_b =
+                    -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
+                const double d_old_t = (c_old_b - c_old_a).norm();
+                const double d_new_t = (c_new_b - c_new_a).norm();
+                const double avg_s_t = std::sqrt(nodes[i - 1].S_cw.s * nodes[i].S_cw.s);
+                const double max_step = std::max(3.5 * med_span, 2.5 * d_old_t);
+                const Eigen::Matrix3d R_old_t = old_cw[i].R * old_cw[i - 1].R.transpose();
+                const Eigen::Matrix3d R_new_t = nodes[i].S_cw.R * nodes[i - 1].S_cw.R.transpose();
+                const double drot_t =
+                    Eigen::AngleAxisd(R_new_t * R_old_t.transpose()).angle() * kRadToDeg;
+                if (!std::isfinite(d_new_t) || d_new_t * avg_s_t > max_step ||
+                    !std::isfinite(drot_t) || drot_t > 35.0) {
+                    LOG_WARN("{} sanity reject (temporal tear d_new*s={:.3f} vs max={:.3f}, drot={:.1f}deg on kf {}->{})",
+                             label, d_new_t * avg_s_t, max_step, drot_t, k_prev->id, k_curr->id);
+                    return false;
+                }
+            }
+            return true;
+        }
     } // namespace
 
     uint8_t SlamEngine::beginNewClip(const uint32_t clip_id, const Calibration* mono_calibration) {
@@ -836,15 +1090,19 @@ namespace lfs::slam::engine {
                     metrics = sm;
                 }
             }
-            // Probation after relocalization: require 3 consecutive confirmed frames before allowing
-            // KF insertion; if probation fails, roll back the unconfirmed teleport from the trajectory.
+            // Probation after relocalization: require consecutive confirmed frames before allowing
+            // KF insertion, but clear probation immediately once a follow-up frame confirms with
+            // strong visual support so wide-baseline sequences don't march blind and roll back.
             if (reloc_probation_ > 0) {
                 const size_t min_prob_inliers = frame.observations.size() < 420 ? 16 : 22;
                 const bool prob_strong = metrics.inliers >= 40 && metrics.rmse_px < 2.3;
-                if (ok && metrics.inliers >= min_prob_inliers &&
-                    (prob_strong || !has_prev_frame_ ||
-                     stepIsPlausible(frame.pose_cw, predicted_pose, rot_prior.has_value()))) {
-                    --reloc_probation_;
+                const bool plausible = !has_prev_frame_ ||
+                                       stepIsPlausible(frame.pose_cw, predicted_pose, rot_prior.has_value());
+                if (ok && metrics.inliers >= min_prob_inliers && (prob_strong || plausible)) {
+                    if (metrics.inliers >= 35 && metrics.rmse_px < 2.1 && plausible)
+                        reloc_probation_ = 0;
+                    else
+                        --reloc_probation_;
                     if (reloc_probation_ == 0)
                         probation_from_clip_reloc_ = false;
                 } else {
@@ -970,7 +1228,8 @@ namespace lfs::slam::engine {
                                 ? (std::sqrt(std::max(0.0, sxx / double(cnt) - (sx / double(cnt)) * (sx / double(cnt)))) +
                                    std::sqrt(std::max(0.0, syy / double(cnt) - (sy / double(cnt)) * (sy / double(cnt)))))
                                 : 0.0;
-                        if (spread < 80.0 && metrics.inliers < 45)
+                        const double res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+                        if (spread < 80.0 * res_scale && metrics.inliers < 45)
                             ok = false;
                     }
                     if (ok && reloc_matched_recent && last_confirmed_ && frame.motion.rotation_enabled &&
@@ -1018,7 +1277,7 @@ namespace lfs::slam::engine {
                     std::lock_guard lock(map_.mutex);
                     kf_count = map_.numKeyframes();
                 }
-                if (clip_started_empty_map_ && !clip_reloc_active_ && kf_count < 15 && consecutive_lost_frames_ >= 8) {
+                if (clip_started_empty_map_ && !clip_reloc_active_ && kf_count <= 4 && consecutive_lost_frames_ >= 12) {
                     pauseMapper();
                     {
                         std::lock_guard lock(map_.mutex);
@@ -1084,7 +1343,29 @@ namespace lfs::slam::engine {
                     if (best_ref == 0 || !map_.getKeyframe(best_ref))
                         best_ref = last_kf_id_;
                     frame.ref_keyframe_id = best_ref;
-                    map_.recordTrackedPose(frame.frame_id, frame.timestamp, best_ref, frame.pose_cw, metrics.relocalized,
+                    // Anchor continuous tracked poses to a temporally adjacent same-clip keyframe
+                    // (within <= 3 KF IDs of last_kf_id_) so later loop-closure pose warps cannot
+                    // amplify long lever arms into single-frame trajectory oscillations.
+                    uint32_t traj_ref = best_ref;
+                    if (!metrics.relocalized && same_clip_recency && last_kf_id_ != 0) {
+                        uint32_t local_best = 0;
+                        uint32_t local_votes = 0;
+                        for (const auto& [kf_id, v] : votes) {
+                            if (kf_id + 3 < last_kf_id_ || kf_id > last_kf_id_)
+                                continue;
+                            if (const auto k = map_.getKeyframe(kf_id);
+                                k && k->clip_id == frame.clip_id && v > local_votes) {
+                                local_votes = v;
+                                local_best = kf_id;
+                            }
+                        }
+                        if (local_best != 0)
+                            traj_ref = local_best;
+                        else if (const auto lk = map_.getKeyframe(last_kf_id_);
+                                 lk && lk->clip_id == frame.clip_id)
+                            traj_ref = last_kf_id_;
+                    }
+                    map_.recordTrackedPose(frame.frame_id, frame.timestamp, traj_ref, frame.pose_cw, metrics.relocalized,
                                            frame.clip_id, frame.mono_camera_index);
                 }
             }
@@ -1127,11 +1408,16 @@ namespace lfs::slam::engine {
                             std::lock_guard lock(map_.mutex);
                             n_kfs = map_.numKeyframes();
                         }
-                        if ((gps_ready && n_kfs >= 40) ||
-                            (auto_pinhole && n_kfs >= 25 && n_kfs <= 85 && (n_kfs % 10 == 5))) {
-                            const bool was_calibrated = early_mono_calibrated_;
+                        const bool auto_due =
+                            auto_pinhole &&
+                            ((early_mono_calib_passes_ == 0 &&
+                              (n_kfs == 10 || n_kfs == 15 || n_kfs == 20 ||
+                               (n_kfs >= 25 && n_kfs <= 85 && (n_kfs % 10 == 5)))) ||
+                             (early_mono_calib_passes_ == 1 && n_kfs >= 28 && n_kfs <= 95 && (n_kfs % 10 == 8)));
+                        if ((gps_ready && n_kfs >= 40) || auto_due) {
+                            const int prev_passes = early_mono_calib_passes_;
                             runEarlyMonoIntrinsicsCalibration();
-                            if (!was_calibrated && early_mono_calibrated_) {
+                            if (early_mono_calib_passes_ > prev_passes) {
                                 // Sync current frame with the post-BA keyframe pose & re-unprojected bearings
                                 // so prev_frame_ and last_confirmed_ never stay on pre-calibration geometry.
                                 std::lock_guard lock(map_.mutex);
@@ -1210,7 +1496,8 @@ namespace lfs::slam::engine {
             return false;
 
         // Try guided projection matching at normal radius, widen once if fast motion!
-        const std::array<double, 2> radii = {camera_.isFisheye() ? 28.0 : 18.0, camera_.isFisheye() ? 68.0 : 40.0};
+        const bool is_fisheye = camera_.isFisheye(camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+        const std::array<double, 2> radii = {is_fisheye ? 28.0 : 18.0, is_fisheye ? 68.0 : 40.0};
         std::vector<PoseOnlyObs> pose_obs;
         std::vector<std::pair<uint32_t, uint32_t>> matched_pairs; // (obs_idx, lm_id)
 
@@ -1626,9 +1913,10 @@ namespace lfs::slam::engine {
         // Lock-free projection & uint8 RootSIFT matching across local map landmarks!
         const SE3 T_wc = frame.pose_cw.inverse();
         const bool thin_support = already_matched.size() < 35;
-        const double search_radius = wide_gps_search ? (camera_.isFisheye() ? 32.0 : 26.0)
-                                     : thin_support  ? (camera_.isFisheye() ? 18.0 : 14.0)
-                                                     : (camera_.isFisheye() ? 14.0 : 11.0);
+        const bool is_fisheye = camera_.isFisheye(camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+        const double search_radius = wide_gps_search ? (is_fisheye ? 32.0 : 26.0)
+                                     : thin_support  ? (is_fisheye ? 18.0 : 14.0)
+                                                     : (is_fisheye ? 14.0 : 11.0);
         // Keep strict descriptor quality when expanding a thin-support pose so repetitive
         // low-texture corners cannot corrupt an accurate 9-15 inlier PnP estimate.
         const int32_t min_match_dot = kStrictMatchDot;
@@ -1976,7 +2264,8 @@ namespace lfs::slam::engine {
                     const double my = sy / double(cnt);
                     const double std_sum = std::sqrt(std::max(0.0, sxx / double(cnt) - mx * mx)) +
                                            std::sqrt(std::max(0.0, syy / double(cnt) - my * my));
-                    spread_ok = std_sum >= 120.0;
+                    const double res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+                    spread_ok = std_sum >= 120.0 * res_scale;
                 }
             }
             const bool accepted = cd.is_recent
@@ -2009,7 +2298,8 @@ namespace lfs::slam::engine {
     bool SlamEngine::shouldInsertKeyframe(const FrameData& frame, const size_t inliers) const {
         if (frames_since_kf_ == 0 || reloc_probation_ > 0)
             return false;
-        // Avoid overwhelming mapper queue on normal high-support KFs, but NEVER block doorway/low-support KFs!
+        // Avoid overwhelming mapper queue on realtime high-support KFs, but NEVER drop KFs
+        // in offline mode or when tracking support is thin.
         if (!config_.deterministic_ordered_mapping && inliers >= 65) {
             std::lock_guard lock(const_cast<std::mutex&>(map_queue_mutex_));
             if (map_queue_.size() >= 3)
@@ -2209,7 +2499,6 @@ namespace lfs::slam::engine {
                     map_queue_cv_.notify_all();
                 });
                 std::unique_lock lock(map_queue_mutex_);
-                // Bounded backpressure prevents high-motion offline streams from outrunning Local BA.
                 map_queue_cv_.wait(lock, [&] {
                     return mapper_stop_ || stop_.stop_requested() || map_queue_.size() < 4;
                 });
@@ -3009,7 +3298,8 @@ namespace lfs::slam::engine {
                                     gps_fit.median_err_m, gps_fit.span_m};
             }
             const bool use_gps = live_gps_anchor_.valid;
-            if (ordered_kfs.size() < 25 || (!use_gps && !auto_pinhole)) {
+            const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? 10 : 28);
+            if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_pinhole)) {
                 resumeMapper();
                 return;
             }
@@ -3023,7 +3313,8 @@ namespace lfs::slam::engine {
                     if (std::isfinite(ang))
                         max_rot_deg = std::max(max_rot_deg, ang);
                 }
-                if (max_rot_deg < 18.0) {
+                const double min_rot_deg = ordered_kfs.size() < 25 ? 22.0 : 18.0;
+                if (max_rot_deg < min_rot_deg) {
                     resumeMapper();
                     return;
                 }
@@ -3124,16 +3415,22 @@ namespace lfs::slam::engine {
                 ba_poses[0].fixed = false;
         }
 
-        if (ba_poses.size() >= 25 && ba_points.size() >= 250) {
+        const size_t min_ba_kfs = live_gps_anchor_.valid ? 25 : (early_mono_calib_passes_ == 0 ? 10 : 28);
+        const size_t min_ba_pts = ba_poses.size() < 25 ? 150 : 250;
+        if (ba_poses.size() >= min_ba_kfs && ba_points.size() >= min_ba_pts) {
             BaOptions opts;
-            opts.max_iterations = 35;
-            opts.second_pass_iterations = 10;
+            opts.max_iterations = 40;
+            opts.second_pass_iterations = 12;
             opts.huber_delta_px = 2.447;
             opts.outlier_chi2 = 5.991;
             opts.budget_seconds = 2.5;
+            opts.initial_lambda = 1e-5;
             opts.reject_outliers = true;
             opts.optimize_mono_intrinsics = true;
             opts.optimize_principal_point = false;
+            // On pass 1 (10-20 KFs) solve focal length cleanly without radial-distortion coupling
+            // so negative k1 cannot absorb an underestimated focal length; unlock (k1, k2) on pass 2+.
+            opts.optimize_distortion = (early_mono_calib_passes_ > 0) || !auto_pinhole;
 
             CameraModel refined_cam = camera_;
             BaStats stats = optimizeBundleAdjustment(
@@ -3173,7 +3470,12 @@ namespace lfs::slam::engine {
                         }
                     }
                 }
-                early_mono_calibrated_ = true;
+                ++early_mono_calib_passes_;
+                const double rel_f_shift = std::abs(c1.fx - c0.fx) / f0;
+                if (pos_priors.size() >= 10 || early_mono_calib_passes_ >= 2 ||
+                    (ba_poses.size() >= 25 && rel_f_shift <= 0.06)) {
+                    early_mono_calibrated_ = true;
+                }
                 LOG_INFO("Early mono intrinsics lock ({} KFs, {} iters, {}): f {:.1f}->{:.1f}, c ({:.1f},{:.1f})->({:.1f},{:.1f}), k1={:.4f} k2={:.4f}",
                          ba_poses.size(), stats.iterations, pos_priors.size() >= 10 ? "gps" : "visual",
                          c0.fx, c1.fx, c0.cx, c0.cy, c1.cx, c1.cy, c1.k[0], c1.k[1]);
@@ -3473,31 +3775,42 @@ namespace lfs::slam::engine {
             if (opt_inliers < 24 || !std::isfinite(S_cur_from_cand.s) ||
                 S_cur_from_cand.s < 0.125 || S_cur_from_cand.s > 8.0)
                 continue;
-            std::vector<double> errs;
+            const Sim3 S_cand_from_cur = S_cur_from_cand.inverse();
+            std::vector<double> errs, rev_errs;
             double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0;
             for (size_t oi = 0; oi < sim3_obs.size(); ++oi) {
                 Eigen::Vector2d uv;
                 const Eigen::Vector3d p_cand = lc.pose_cw * sim3_obs[oi].point_b;
-                if (!camera_.projectRig(sim3_obs[oi].sensor_a, S_cur_from_cand * p_cand, uv, true))
-                    continue;
-                const double err = (uv - sim3_obs[oi].pixel_a).norm();
-                if (err <= 4.0) {
-                    errs.push_back(err);
-                    sx += sim3_obs[oi].pixel_a.x();
-                    sy += sim3_obs[oi].pixel_a.y();
-                    sxx += sim3_obs[oi].pixel_a.x() * sim3_obs[oi].pixel_a.x();
-                    syy += sim3_obs[oi].pixel_a.y() * sim3_obs[oi].pixel_a.y();
+                if (camera_.projectRig(sim3_obs[oi].sensor_a, S_cur_from_cand * p_cand, uv, true)) {
+                    const double err = (uv - sim3_obs[oi].pixel_a).norm();
+                    if (err <= 4.0) {
+                        errs.push_back(err);
+                        sx += sim3_obs[oi].pixel_a.x();
+                        sy += sim3_obs[oi].pixel_a.y();
+                        sxx += sim3_obs[oi].pixel_a.x() * sim3_obs[oi].pixel_a.x();
+                        syy += sim3_obs[oi].pixel_a.y() * sim3_obs[oi].pixel_a.y();
+                    }
+                }
+                Eigen::Vector2d uv_rev;
+                const Eigen::Vector3d p_cur = cur_pose_cw * sim3_obs[oi].point_a;
+                if (camera_.projectRig(sim3_obs[oi].sensor_b, S_cand_from_cur * p_cur, uv_rev, true)) {
+                    const double err_rev = (uv_rev - sim3_obs[oi].pixel_b).norm();
+                    if (err_rev <= 4.0)
+                        rev_errs.push_back(err_rev);
                 }
             }
-            if (errs.size() < 22)
+            if (errs.size() < 22 || rev_errs.size() < 20)
                 continue;
             std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
+            std::nth_element(rev_errs.begin(), rev_errs.begin() + rev_errs.size() / 2, rev_errs.end());
             const double med_err = errs[errs.size() / 2];
+            const double rev_med_err = rev_errs[rev_errs.size() / 2];
             const double mx = sx / double(errs.size());
             const double my = sy / double(errs.size());
             const double spread = std::sqrt(std::max(0.0, sxx / double(errs.size()) - mx * mx)) +
                                   std::sqrt(std::max(0.0, syy / double(errs.size()) - my * my));
-            if (med_err > 2.6 || spread < 130.0)
+            const double bridge_res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(sim3_obs[0].sensor_a));
+            if (med_err > 2.6 || rev_med_err > 2.6 || spread < 130.0 * bridge_res_scale)
                 continue;
             // Verify via landmark projection before closing the relocalization bridge!
             std::vector<std::pair<Eigen::Vector3d, QuantizedDesc>> nb_lms;
@@ -3527,6 +3840,8 @@ namespace lfs::slam::engine {
                 continue;
             const Sim3 S_cur_from_w_cand = S_cur_from_cand * Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t};
             size_t proj_matches = 0;
+            std::unordered_set<int> used_cur_obs;
+            used_cur_obs.reserve(nb_lms.size());
             const unsigned s_begin = camera_.isRig() ? 0u : unsigned(cur_kf_ptr->mono_camera_index);
             const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
             for (const auto& [pos_w, desc] : nb_lms) {
@@ -3537,7 +3852,9 @@ namespace lfs::slam::engine {
                     Eigen::Vector2d uv;
                     if (!camera_.projectRig(s, p_rig, uv, true, 4.0))
                         continue;
-                    if (searchKeyframeGridForDescriptor(*cur_kf_ptr, camera_.isRig() ? s : 0u, uv, 7.0, desc.data(), kStrictMatchDot, 0.78) >= 0) {
+                    const int hit = searchKeyframeGridForDescriptor(
+                        *cur_kf_ptr, camera_.isRig() ? s : 0u, uv, 7.0, desc.data(), kStrictMatchDot, 0.78);
+                    if (hit >= 0 && used_cur_obs.insert(hit).second) {
                         ++proj_matches;
                         break;
                     }
@@ -3741,7 +4058,8 @@ namespace lfs::slam::engine {
             const bool fix_scale = false; // Allow Sim(3) scale drift correction for mono & temporally-init rigs!
             auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, fix_scale, 4.5, 280,
                                           0x4C4F4F50ULL ^ kf_id ^ lc.kf_id);
-            if (!ransac.success || ransac.inlier_count < 22)
+            const size_t min_ransac_inliers = camera_.isRig() ? 20 : 16;
+            if (!ransac.success || ransac.inlier_count < min_ransac_inliers)
                 continue;
 
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
@@ -3751,41 +4069,81 @@ namespace lfs::slam::engine {
                 continue;
             const double loop_log_s = std::log(S_cur_from_cand.s);
             const bool large_scale_jump = std::abs(loop_log_s) > std::log(1.55);
-            if (opt_inliers < 28 || std::abs(loop_log_s) > std::log(8.0))
+            const size_t min_opt_inliers = (camera_.isRig() || large_scale_jump) ? 26 : 20;
+            if (opt_inliers < min_opt_inliers || std::abs(loop_log_s) > std::log(8.0))
                 continue;
 
-            // Verify geometric spread and tight reprojection error on Sim3 inliers so repetitive
-            // local textures (windows, cobbles, wood grain) cannot trigger false loop closures.
+            // Verify bidirectional reprojection error, resolution-scaled spatial spread, and
+            // 3D bearing coverage on Sim3 inliers so repetitive textures / symmetric archways
+            // cannot trigger false loop closures.
+            const double loop_res_scale =
+                spreadScale(camera_, camera_.isRig() ? 0u : unsigned(sim3_obs[0].sensor_a));
+            double inlier_bearing_rbar = 0.0;
             {
                 const Sim3 S_cur_w = S_cur_from_cand * Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t};
-                std::vector<double> errs;
+                const Sim3 S_cand_w = S_cur_from_cand.inverse() * Sim3{1.0, cur_pose_cw.R, cur_pose_cw.t};
+                std::vector<double> errs, rev_errs;
                 errs.reserve(opt_inliers);
+                rev_errs.reserve(opt_inliers);
                 double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0;
+                double rsx = 0.0, rsy = 0.0, rsxx = 0.0, rsyy = 0.0;
+                Eigen::Vector3d bearing_sum = Eigen::Vector3d::Zero();
+                size_t bearing_cnt = 0;
                 for (size_t oi = 0; oi < sim3_obs.size(); ++oi) {
                     if (!ransac.inliers[oi])
                         continue;
                     Eigen::Vector2d uv;
-                    if (!camera_.projectRig(sim3_obs[oi].sensor_a, S_cur_w * sim3_obs[oi].point_b, uv, true))
-                        continue;
-                    const double err = (uv - sim3_obs[oi].pixel_a).norm();
-                    if (err <= 4.0) {
-                        errs.push_back(err);
-                        sx += sim3_obs[oi].pixel_a.x();
-                        sy += sim3_obs[oi].pixel_a.y();
-                        sxx += sim3_obs[oi].pixel_a.x() * sim3_obs[oi].pixel_a.x();
-                        syy += sim3_obs[oi].pixel_a.y() * sim3_obs[oi].pixel_a.y();
+                    if (camera_.projectRig(sim3_obs[oi].sensor_a, S_cur_w * sim3_obs[oi].point_b, uv, true)) {
+                        const double err = (uv - sim3_obs[oi].pixel_a).norm();
+                        if (err <= 4.0) {
+                            errs.push_back(err);
+                            sx += sim3_obs[oi].pixel_a.x();
+                            sy += sim3_obs[oi].pixel_a.y();
+                            sxx += sim3_obs[oi].pixel_a.x() * sim3_obs[oi].pixel_a.x();
+                            syy += sim3_obs[oi].pixel_a.y() * sim3_obs[oi].pixel_a.y();
+                            if (camera_.isRig()) {
+                                const Eigen::Vector3d p_rig = S_cur_w * sim3_obs[oi].point_b;
+                                const double pn = p_rig.norm();
+                                if (std::isfinite(pn) && pn > 1e-4) {
+                                    bearing_sum += p_rig / pn;
+                                    ++bearing_cnt;
+                                }
+                            }
+                        }
+                    }
+                    Eigen::Vector2d uv_rev;
+                    if (camera_.projectRig(sim3_obs[oi].sensor_b, S_cand_w * sim3_obs[oi].point_a, uv_rev, true)) {
+                        const double err_rev = (uv_rev - sim3_obs[oi].pixel_b).norm();
+                        if (err_rev <= 4.0) {
+                            rev_errs.push_back(err_rev);
+                            rsx += sim3_obs[oi].pixel_b.x();
+                            rsy += sim3_obs[oi].pixel_b.y();
+                            rsxx += sim3_obs[oi].pixel_b.x() * sim3_obs[oi].pixel_b.x();
+                            rsyy += sim3_obs[oi].pixel_b.y() * sim3_obs[oi].pixel_b.y();
+                        }
                     }
                 }
-                if (errs.size() < 24)
+                const size_t min_fwd_errs = (camera_.isRig() || large_scale_jump) ? 24 : 18;
+                const size_t min_rev_errs = (camera_.isRig() || large_scale_jump) ? 22 : 16;
+                if (errs.size() < min_fwd_errs || rev_errs.size() < min_rev_errs)
                     continue;
                 std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
+                std::nth_element(rev_errs.begin(), rev_errs.begin() + rev_errs.size() / 2, rev_errs.end());
                 const double med_err = errs[errs.size() / 2];
+                const double rev_med_err = rev_errs[rev_errs.size() / 2];
                 const double mx = sx / double(errs.size());
                 const double my = sy / double(errs.size());
                 const double spread = std::sqrt(std::max(0.0, sxx / double(errs.size()) - mx * mx)) +
                                       std::sqrt(std::max(0.0, syy / double(errs.size()) - my * my));
-                if (med_err > 2.4 || spread < 140.0)
+                const double rmx = rsx / double(rev_errs.size());
+                const double rmy = rsy / double(rev_errs.size());
+                const double rev_spread = std::sqrt(std::max(0.0, rsxx / double(rev_errs.size()) - rmx * rmx)) +
+                                          std::sqrt(std::max(0.0, rsyy / double(rev_errs.size()) - rmy * rmy));
+                if (med_err > 2.4 || rev_med_err > 2.4 ||
+                    spread < 140.0 * loop_res_scale || rev_spread < 130.0 * loop_res_scale)
                     continue;
+                if (bearing_cnt > 0)
+                    inlier_bearing_rbar = bearing_sum.norm() / double(bearing_cnt);
             }
 
             // Projection verification: project landmarks from candidate + its top-5 covisible KFs into cur KF!
@@ -3818,6 +4176,8 @@ namespace lfs::slam::engine {
             // S_cur_from_world_cand = S_cur_from_cand * T_cand_cw
             const Sim3 S_cur_from_w_cand = S_cur_from_cand * Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t};
             size_t proj_matches = 0;
+            std::unordered_set<int> used_cur_obs;
+            used_cur_obs.reserve(nb_lms.size());
             double psx = 0.0, psy = 0.0, psxx = 0.0, psyy = 0.0;
             const unsigned s_begin = camera_.isRig() ? 0u : unsigned(cur_kf_ptr->mono_camera_index);
             const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
@@ -3829,7 +4189,9 @@ namespace lfs::slam::engine {
                     Eigen::Vector2d uv;
                     if (!camera_.projectRig(s, p_rig, uv, true, 4.0))
                         continue;
-                    if (searchKeyframeGridForDescriptor(*cur_kf_ptr, camera_.isRig() ? s : 0u, uv, 7.0, desc.data(), kStrictMatchDot, 0.78) >= 0) {
+                    const int hit = searchKeyframeGridForDescriptor(
+                        *cur_kf_ptr, camera_.isRig() ? s : 0u, uv, 7.0, desc.data(), kStrictMatchDot, 0.78);
+                    if (hit >= 0 && used_cur_obs.insert(hit).second) {
                         ++proj_matches;
                         psx += uv.x();
                         psy += uv.y();
@@ -3840,23 +4202,100 @@ namespace lfs::slam::engine {
                 }
             }
 
-            const size_t min_proj = camera_.isRig() ? 55 : 42;
+            const size_t min_proj = camera_.isRig() ? 55 : (cur_lm_pos.size() < 120 ? 32 : 42);
             const double proj_spread = proj_matches > 0
                                            ? (std::sqrt(std::max(0.0, psxx / double(proj_matches) - (psx / double(proj_matches)) * (psx / double(proj_matches)))) +
                                               std::sqrt(std::max(0.0, psyy / double(proj_matches) - (psy / double(proj_matches)) * (psy / double(proj_matches)))))
                                            : 0.0;
-            if (proj_matches >= min_proj && proj_spread >= 160.0) {
-                // Require temporal covisibility consistency across >= 2 nearby keyframes so an
-                // isolated repetitive texture cannot trigger a false loop closure on a straight path.
+            if (proj_matches >= min_proj && proj_spread >= 160.0 * loop_res_scale) {
+                // Compute the proposed loop warp magnitude before streak / acceptance gating.
+                std::vector<double> cur_depths;
+                cur_depths.reserve(cur_lm_pos.size());
+                for (const auto& [_, pos] : cur_lm_pos) {
+                    const double d = (cur_pose_cw * pos).norm();
+                    if (std::isfinite(d) && d > 1e-3)
+                        cur_depths.push_back(d);
+                }
+                const double cur_med_depth = cur_depths.empty() ? 1.0 : medianOf(std::move(cur_depths));
+                const SE3 T_rel = cur_pose_cw * lc.pose_cw.inverse();
+                const Sim3 dS = S_cur_from_cand * Sim3{1.0, T_rel.R, T_rel.t}.inverse();
+                const double warp_rot_deg = Eigen::AngleAxisd(dS.R).angle() * kRadToDeg;
+                const double warp_log_s = std::abs(loop_log_s);
+                const double warp_trans_ratio = dS.t.norm() / std::max(1e-3, cur_med_depth);
+                const bool small_warp =
+                    warp_log_s < std::log(1.12) && warp_rot_deg < 10.0 && warp_trans_ratio < 0.15;
+
+                // On 360-degree dual-fisheye rigs, reject large warps supported only by a narrow
+                // directional cone (e.g. a single symmetric archway or static operator silhouette).
+                if (camera_.isRig() && !small_warp && inlier_bearing_rbar > 0.88) {
+                    LOG_INFO("Loop rejected (narrow 3D bearing cone rbar={:.3f} on large warp rot={:.1f}deg s={:.3f}): kf {} <-> kf {}",
+                             inlier_bearing_rbar, warp_rot_deg, S_cur_from_cand.s, kf_id, lc.kf_id);
+                    continue;
+                }
+
+                // World-to-world similarity warp mapping cur's local submap into cand's frame:
+                // invariant across consecutive keyframes along the same revisit!
+                const Sim3 cur_world_warp =
+                    Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t}.inverse() * S_cur_from_cand.inverse() *
+                    Sim3{1.0, cur_pose_cw.R, cur_pose_cw.t};
+                const Eigen::Vector3d cur_center = cur_pose_cw.center();
+
+                // Require temporal covisibility + 3D warp consistency across >= 2 nearby keyframes
+                // so isolated repetitive textures or symmetric architecture cannot trigger false loops.
                 std::vector<uint32_t> cand_group;
+                SpanningPathInfo span_path;
+                double med_span = 0.0;
                 {
                     std::lock_guard lock(map_.mutex);
                     if (const auto cand_kf = map_.getKeyframe(lc.kf_id)) {
                         cand_group = cand_kf->topCovisibles(10);
                     }
+                    span_path = analyzeSpanningPath(map_, kf_id, lc.kf_id);
+                    std::vector<double> span_dists;
+                    span_dists.reserve(map_.keyframes.size());
+                    for (const auto& [_, mkf] : map_.keyframes) {
+                        if (!mkf || mkf->erased || mkf->spanning_parent == 0)
+                            continue;
+                        if (const auto mpf = map_.getKeyframe(mkf->spanning_parent)) {
+                            const double sd = (mkf->pose_cw.center() - mpf->pose_cw.center()).norm();
+                            if (std::isfinite(sd) && sd > 1e-6)
+                                span_dists.push_back(sd);
+                        }
+                    }
+                    if (!span_dists.empty())
+                        med_span = medianOf(std::move(span_dists));
                 }
                 cand_group.push_back(lc.kf_id);
                 std::unordered_set<uint32_t> cand_set(cand_group.begin(), cand_group.end());
+
+                // Reject physically impossible teleports over an unbroken, zero-seam same-clip
+                // spanning chain (e.g. snapping across identical archways of a symmetric rotunda).
+                if (span_path.same_clip && span_path.connected && span_path.seams == 0 && span_path.hops > 0) {
+                    const Sim3 S_cur_pred_cw = S_cur_from_cand * Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t};
+                    const Eigen::Vector3d c_pred =
+                        -(S_cur_pred_cw.R.transpose() * (S_cur_pred_cw.t / S_cur_pred_cw.s));
+                    const double d_center = (c_pred - cur_center).norm();
+                    const double max_rot_deg =
+                        camera_.isRig()
+                            ? std::min(60.0, 12.0 + 0.30 * double(span_path.hops))
+                            : std::min(75.0, 18.0 + 0.45 * double(span_path.hops));
+                    const double max_log_s =
+                        camera_.isRig()
+                            ? std::min(std::log(2.5), std::log(1.15) + 0.004 * double(span_path.hops))
+                            : std::min(std::log(3.5), std::log(1.25) + 0.008 * double(span_path.hops));
+                    const double max_center =
+                        camera_.isRig()
+                            ? std::max(0.28 * span_path.arc_len + 2.5 * med_span, 3.0 * med_span)
+                            : std::max(0.55 * span_path.arc_len + 4.0 * med_span, 4.0 * med_span);
+                    if (warp_rot_deg > max_rot_deg || warp_log_s > max_log_s ||
+                        (med_span > 1e-4 && d_center > max_center)) {
+                        LOG_WARN("Loop rejected by unbroken odometry gate: kf {} <-> kf {} "
+                                 "(hops={}, arc={:.2f}, d_center={:.2f} vs {:.2f}, rot={:.1f} vs {:.1f}deg, s={:.3f})",
+                                 kf_id, lc.kf_id, span_path.hops, span_path.arc_len,
+                                 d_center, max_center, warp_rot_deg, max_rot_deg, S_cur_from_cand.s);
+                        continue;
+                    }
+                }
 
                 int best_streak = 1;
                 std::vector<LoopConsistencyEntry> kept;
@@ -3872,31 +4311,28 @@ namespace lfs::slam::engine {
                         }
                     }
                     if (overlaps && entry.query_kf_id < kf_id &&
-                        std::abs(entry.log_scale - loop_log_s) < 0.15)
-                        best_streak = std::max(best_streak, entry.streak + 1);
+                        std::abs(entry.log_scale - loop_log_s) < 0.12) {
+                        const Sim3 dw = entry.world_warp * cur_world_warp.inverse();
+                        const double dw_rot = Eigen::AngleAxisd(dw.R).angle() * kRadToDeg;
+                        const double dw_pos = ((entry.world_warp * cur_center) - (cur_world_warp * cur_center)).norm();
+                        const double pos_tol = std::max(3.0 * med_span, 0.20 * cur_med_depth);
+                        if (dw_rot < 10.0 && dw_pos < pos_tol)
+                            best_streak = std::max(best_streak, entry.streak + 1);
+                    }
                     kept.push_back(entry);
                 }
-                kept.push_back({kf_id, lc.kf_id, std::move(cand_group), best_streak, loop_log_s});
+                kept.push_back({kf_id, lc.kf_id, std::move(cand_group), best_streak, loop_log_s, cur_world_warp});
                 loop_consistency_ = std::move(kept);
 
-                const bool overwhelming = !large_scale_jump && (proj_matches >= 140 && opt_inliers >= 65);
+                // Never let a single-frame match bypass temporal streak consistency for a non-trivial warp.
+                const bool overwhelming = !large_scale_jump && small_warp && (proj_matches >= 140 && opt_inliers >= 65);
                 if (best_streak >= 2 || overwhelming) {
                     loop_consistency_.clear();
                     // Check if current poses already agree with the verified Sim3; if so, fuse
                     // the loop seam without injecting noisy pose-graph warp!
-                    std::vector<double> cur_depths;
-                    cur_depths.reserve(cur_lm_pos.size());
-                    for (const auto& [_, pos] : cur_lm_pos) {
-                        const double d = (cur_pose_cw * pos).norm();
-                        if (std::isfinite(d) && d > 1e-3)
-                            cur_depths.push_back(d);
-                    }
-                    const double cur_med_depth = cur_depths.empty() ? 1.0 : medianOf(std::move(cur_depths));
-                    const SE3 T_rel = cur_pose_cw * lc.pose_cw.inverse();
-                    const Sim3 dS = S_cur_from_cand * Sim3{1.0, T_rel.R, T_rel.t}.inverse();
                     const bool already_consistent =
                         dS.t.norm() < 0.01 * cur_med_depth &&
-                        Eigen::AngleAxisd(dS.R).angle() * kRadToDeg < 1.0 &&
+                        warp_rot_deg < 1.0 &&
                         std::abs(std::log(std::max(1e-6, dS.s))) < 0.01;
                     applyLoopClosure(kf_id, lc.kf_id, S_cur_from_cand,
                                      uint32_t(matches.size()), uint32_t(opt_inliers), uint32_t(proj_matches),
@@ -3980,8 +4416,7 @@ namespace lfs::slam::engine {
                                     const auto cov_it = k->covisibility.find(parent->id);
                                     const int shared = (cov_it != k->covisibility.end()) ? cov_it->second : 0;
                                     const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
-                                    const bool seam_edge =
-                                        std::abs(k->timestamp - parent->timestamp) > 0.8 || shared < 20;
+                                    const bool seam_edge = isSpanningSeamEdge(*k, *parent);
                                     add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, seam_edge ? 0.25 : 1.0);
                                 }
                             }
@@ -4006,117 +4441,13 @@ namespace lfs::slam::engine {
 
                         // Solve Sim(3) Pose Graph!
                         if (optimizePoseGraphSim3(nodes, pg_edges, false, 40)) {
-                            // Sanity-gate the Sim(3) pose graph solution before mutating map geometry:
-                            // allow node scales consistent with the verified loop scale while rejecting
-                            // any warp that explodes scale or tears scale-normalized spanning baselines.
-                            bool pg_sane = true;
                             const double max_node_log_s =
                                 std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) + std::log(1.85);
-                            std::vector<double> old_span_dists;
-                            old_span_dists.reserve(nodes.size());
-                            for (size_t i = 0; i < nodes.size(); ++i) {
-                                const auto& s_new = nodes[i].S_cw;
-                                if (!std::isfinite(s_new.s) || s_new.s <= 0.0 ||
-                                    std::abs(std::log(s_new.s)) > max_node_log_s ||
-                                    !s_new.R.allFinite() || !s_new.t.allFinite()) {
-                                    pg_sane = false;
-                                    break;
-                                }
-                                if (const auto k = map_.getKeyframe(nodes[i].kf_id); k && k->spanning_parent != 0) {
-                                    if (const auto pit = kf_to_node.find(k->spanning_parent); pit != kf_to_node.end()) {
-                                        const Eigen::Vector3d c_i = -(old_cw[i].R.transpose() * old_cw[i].t);
-                                        const Eigen::Vector3d c_p = -(old_cw[pit->second].R.transpose() * old_cw[pit->second].t);
-                                        const double d = (c_i - c_p).norm();
-                                        if (std::isfinite(d) && d > 1e-6)
-                                            old_span_dists.push_back(d);
-                                    }
-                                }
-                            }
-                            if (pg_sane && !old_span_dists.empty()) {
-                                const double med_span = medianOf(std::move(old_span_dists));
-                                for (size_t i = 0; i < nodes.size(); ++i) {
-                                    const auto k = map_.getKeyframe(nodes[i].kf_id);
-                                    if (!k || k->spanning_parent == 0)
-                                        continue;
-                                    const auto pit = kf_to_node.find(k->spanning_parent);
-                                    if (pit == kf_to_node.end())
-                                        continue;
-                                    const size_t j = size_t(pit->second);
-                                    const Eigen::Vector3d c_old_i = -(old_cw[i].R.transpose() * old_cw[i].t);
-                                    const Eigen::Vector3d c_old_j = -(old_cw[j].R.transpose() * old_cw[j].t);
-                                    const Eigen::Vector3d c_new_i = -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
-                                    const Eigen::Vector3d c_new_j = -(nodes[j].S_cw.R.transpose() * (nodes[j].S_cw.t / nodes[j].S_cw.s));
-                                    const double d_old = (c_old_i - c_old_j).norm();
-                                    const double d_new = (c_new_i - c_new_j).norm();
-                                    const auto kp = map_.getKeyframe(k->spanning_parent);
-                                    const auto cov_p = k->covisibility.find(k->spanning_parent);
-                                    const int shared_p = (cov_p != k->covisibility.end()) ? cov_p->second : 0;
-                                    const bool seam_edge =
-                                        kp && (k->clip_id != kp->clip_id ||
-                                               std::abs(k->timestamp - kp->timestamp) > 0.8 || shared_p < 20);
-                                    const double min_ratio = seam_edge ? 0.25 : 0.45;
-                                    const double max_ratio = seam_edge ? 4.0 : 2.25;
-                                    const double max_drot = seam_edge ? 50.0 : 25.0;
-                                    const double avg_s = std::sqrt(nodes[i].S_cw.s * nodes[j].S_cw.s);
-                                    if (d_old > 0.25 * med_span) {
-                                        // Under a uniform local Sim3 scale s, c_new scales by 1/s, so
-                                        // d_new * sqrt(s_i * s_j) / d_old stays ~1.0 unless the edge tears.
-                                        const double norm_ratio = (d_new * avg_s) / d_old;
-                                        if (!std::isfinite(norm_ratio) || norm_ratio < min_ratio || norm_ratio > max_ratio) {
-                                            LOG_WARN("Loop pose graph sanity reject (norm_ratio={:.3f} vs [{:.2f},{:.2f}] on kf {}->parent {} seam={})",
-                                                     norm_ratio, min_ratio, max_ratio, k->id, k->spanning_parent, seam_edge ? 1 : 0);
-                                            pg_sane = false;
-                                            break;
-                                        }
-                                    } else if (!std::isfinite(d_new) || d_new * avg_s > max_ratio * med_span) {
-                                        LOG_WARN("Loop pose graph sanity reject (short-edge tear d_new*s={:.3f} > {:.3f} on kf {}->parent {} seam={})",
-                                                 d_new * avg_s, max_ratio * med_span, k->id, k->spanning_parent, seam_edge ? 1 : 0);
-                                        pg_sane = false;
-                                        break;
-                                    }
-                                    const Eigen::Matrix3d R_old_rel = old_cw[i].R * old_cw[j].R.transpose();
-                                    const Eigen::Matrix3d R_new_rel = nodes[i].S_cw.R * nodes[j].S_cw.R.transpose();
-                                    const double drot_deg = Eigen::AngleAxisd(R_new_rel * R_old_rel.transpose()).angle() * kRadToDeg;
-                                    if (!std::isfinite(drot_deg) || drot_deg > max_drot) {
-                                        LOG_WARN("Loop pose graph sanity reject (drot={:.1f}deg > {:.1f} on kf {}->parent {} seam={})",
-                                                 drot_deg, max_drot, k->id, k->spanning_parent, seam_edge ? 1 : 0);
-                                        pg_sane = false;
-                                        break;
-                                    }
-                                }
-                                // Also guard consecutive temporal keyframes against single-node trajectory tears.
-                                for (size_t i = 1; pg_sane && i < nodes.size(); ++i) {
-                                    const auto k_prev = map_.getKeyframe(nodes[i - 1].kf_id);
-                                    const auto k_curr = map_.getKeyframe(nodes[i].kf_id);
-                                    if (!k_prev || !k_curr || k_prev->clip_id != k_curr->clip_id)
-                                        continue;
-                                    const double dt = k_curr->timestamp - k_prev->timestamp;
-                                    if (dt <= 0.0 || dt > 1.0)
-                                        continue;
-                                    const Eigen::Vector3d c_old_a = -(old_cw[i - 1].R.transpose() * old_cw[i - 1].t);
-                                    const Eigen::Vector3d c_old_b = -(old_cw[i].R.transpose() * old_cw[i].t);
-                                    const Eigen::Vector3d c_new_a =
-                                        -(nodes[i - 1].S_cw.R.transpose() * (nodes[i - 1].S_cw.t / nodes[i - 1].S_cw.s));
-                                    const Eigen::Vector3d c_new_b =
-                                        -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
-                                    const double d_old_t = (c_old_b - c_old_a).norm();
-                                    const double d_new_t = (c_new_b - c_new_a).norm();
-                                    const double avg_s_t = std::sqrt(nodes[i - 1].S_cw.s * nodes[i].S_cw.s);
-                                    const double max_step = std::max(4.5 * med_span, 3.0 * d_old_t);
-                                    const Eigen::Matrix3d R_old_t = old_cw[i].R * old_cw[i - 1].R.transpose();
-                                    const Eigen::Matrix3d R_new_t = nodes[i].S_cw.R * nodes[i - 1].S_cw.R.transpose();
-                                    const double drot_t =
-                                        Eigen::AngleAxisd(R_new_t * R_old_t.transpose()).angle() * kRadToDeg;
-                                    if (!std::isfinite(d_new_t) || d_new_t * avg_s_t > max_step ||
-                                        !std::isfinite(drot_t) || drot_t > 40.0) {
-                                        LOG_WARN("Loop pose graph sanity reject (temporal tear d_new*s={:.3f} vs max={:.3f}, drot={:.1f}deg on kf {}->{})",
-                                                 d_new_t * avg_s_t, max_step, drot_t, k_prev->id, k_curr->id);
-                                        pg_sane = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!pg_sane) {
+                            const std::vector<PoseGraphLoopConstraint> loop_constraints = {
+                                {curr_kf_id, cand_kf_id, S_curr_from_cand},
+                            };
+                            if (!verifyPoseGraphSanity(map_, nodes, old_cw, kf_to_node, max_node_log_s,
+                                                       loop_constraints, "Loop pose graph")) {
                                 LOG_WARN("Loop pose graph rejected by sanity gate: kf {} <-> kf {} (s={:.3f})",
                                          curr_kf_id, cand_kf_id, S_curr_from_cand.s);
                                 nodes.clear();
@@ -4223,6 +4554,10 @@ namespace lfs::slam::engine {
                         seam_kfs.insert(nb);
                     for (const uint32_t nb : cand_kf->topCovisibles(10))
                         seam_kfs.insert(nb);
+                    // Prune only grossly inconsistent (>20px or behind-camera) observations across
+                    // the Sim3 warp seam; keeping 6.5-20px post-warp residuals lets BA snap the seam
+                    // instead of stripping anchor keyframes down to <12 observations.
+                    constexpr double kLoopSeamGrossOutlierSq = 20.0 * 20.0;
                     for (const uint32_t skid : seam_kfs) {
                         const auto skf = map_.getKeyframe(skid);
                         if (!skf || skf->erased)
@@ -4237,7 +4572,7 @@ namespace lfs::slam::engine {
                             Eigen::Vector2d uv;
                             const auto& obs = skf->observations[oi];
                             if (!camera_.projectRig(obs.sensor, skf->pose_cw * lm->position, uv, true) ||
-                                (uv - obs.pixel).squaredNorm() > 6.5 * 6.5) {
+                                (uv - obs.pixel).squaredNorm() > kLoopSeamGrossOutlierSq) {
                                 map_.removeObservation(skid, uint32_t(oi));
                                 if (lm->observations.size() < 2)
                                     map_.eraseLandmark(lm_id, 1);
@@ -4291,7 +4626,6 @@ namespace lfs::slam::engine {
             std::vector<DeferredLoopSeed> valid_seeds;
             valid_seeds.reserve(seeds.size());
             uint32_t effective_anchor = UINT32_MAX;
-            double max_seed_log_s = 0.0;
             for (const auto& seed : seeds) {
                 const auto cur = map_.getKeyframe(seed.curr_kf_id);
                 const auto cand = map_.getKeyframe(seed.cand_kf_id);
@@ -4301,7 +4635,6 @@ namespace lfs::slam::engine {
                     continue;
                 valid_seeds.push_back(seed);
                 effective_anchor = std::min(effective_anchor, seed.cand_kf_id);
-                max_seed_log_s = std::max(max_seed_log_s, std::abs(std::log(seed.S_curr_from_cand.s)));
             }
             if (valid_seeds.empty())
                 return 0;
@@ -4332,170 +4665,114 @@ namespace lfs::slam::engine {
             if (nodes.size() < 3)
                 return 0;
 
-            std::vector<PoseGraphEdge> pg_edges;
-            pg_edges.reserve(nodes.size() * 6 + valid_seeds.size());
-            std::unordered_set<uint64_t> added_pairs;
-            auto add_pg_edge = [&](uint32_t id_i, uint32_t id_j, const Sim3& S_ij,
-                                   double weight, double scale_weight = 1.0) {
-                const auto iti = kf_to_node.find(id_i);
-                const auto itj = kf_to_node.find(id_j);
-                if (iti == kf_to_node.end() || itj == kf_to_node.end() || id_i == id_j)
-                    return;
-                const uint64_t key = (uint64_t(std::min(id_i, id_j)) << 32) | std::max(id_i, id_j);
-                if (!added_pairs.insert(key).second)
-                    return;
-                pg_edges.push_back({iti->second, itj->second, S_ij, weight, scale_weight});
+            auto build_and_solve = [&](const std::vector<DeferredLoopSeed>& active_seeds,
+                                       std::vector<PoseGraphNode>& out_nodes) -> bool {
+                out_nodes.clear();
+                out_nodes.reserve(nodes.size());
+                for (size_t i = 0; i < nodes.size(); ++i)
+                    out_nodes.push_back({nodes[i].kf_id, old_cw[i], nodes[i].fixed});
+
+                std::vector<PoseGraphEdge> pg_edges;
+                pg_edges.reserve(nodes.size() * 6 + active_seeds.size());
+                std::unordered_set<uint64_t> added_pairs;
+                auto add_pg_edge = [&](uint32_t id_i, uint32_t id_j, const Sim3& S_ij,
+                                       double weight, double scale_weight = 1.0) {
+                    const auto iti = kf_to_node.find(id_i);
+                    const auto itj = kf_to_node.find(id_j);
+                    if (iti == kf_to_node.end() || itj == kf_to_node.end() || id_i == id_j)
+                        return;
+                    const uint64_t key = (uint64_t(std::min(id_i, id_j)) << 32) | std::max(id_i, id_j);
+                    if (!added_pairs.insert(key).second)
+                        return;
+                    pg_edges.push_back({iti->second, itj->second, S_ij, weight, scale_weight});
+                };
+
+                double local_max_log_s = 0.0;
+                for (const auto& seed : active_seeds) {
+                    add_pg_edge(seed.curr_kf_id, seed.cand_kf_id, seed.S_curr_from_cand, 12.0, 16.0);
+                    local_max_log_s = std::max(local_max_log_s, std::abs(std::log(seed.S_curr_from_cand.s)));
+                }
+                for (const auto& node : out_nodes) {
+                    const auto k = map_.getKeyframe(node.kf_id);
+                    if (!k)
+                        continue;
+                    const Sim3 Si{1.0, k->pose_cw.R, k->pose_cw.t};
+                    if (k->spanning_parent != 0) {
+                        if (const auto parent = map_.getKeyframe(k->spanning_parent)) {
+                            const Sim3 Sp{1.0, parent->pose_cw.R, parent->pose_cw.t};
+                            const auto cov_it = k->covisibility.find(parent->id);
+                            const int shared = (cov_it != k->covisibility.end()) ? cov_it->second : 0;
+                            const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
+                            const bool seam_edge = isSpanningSeamEdge(*k, *parent);
+                            add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, seam_edge ? 0.25 : 1.0);
+                        }
+                    }
+                    for (const uint32_t le : k->loop_edges) {
+                        if (const auto other = map_.getKeyframe(le)) {
+                            const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
+                            add_pg_edge(k->id, other->id, Si * So.inverse(), 5.0, 6.0);
+                        }
+                    }
+                    const bool large_scale_unwind = local_max_log_s > std::log(2.5);
+                    int cov_added = 0;
+                    for (const auto& [nb_id, w] : k->ordered_covisibles) {
+                        if (w < 40 || cov_added >= 6)
+                            break;
+                        if (const auto other = map_.getKeyframe(nb_id)) {
+                            const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
+                            const double cov_w = large_scale_unwind
+                                                     ? std::clamp(double(w) / 200.0, 0.25, 0.75)
+                                                     : std::clamp(double(w) / 100.0, 0.5, 4.0);
+                            const double cov_sw = large_scale_unwind ? 0.02 : 0.25;
+                            add_pg_edge(k->id, other->id, Si * So.inverse(), cov_w, cov_sw);
+                            ++cov_added;
+                        }
+                    }
+                }
+
+                const int pg_iters = (local_max_log_s > std::log(2.5)) ? 80 : 50;
+                if (!optimizePoseGraphSim3(out_nodes, pg_edges, false, pg_iters))
+                    return false;
+                const double max_node_log_s = local_max_log_s + std::log(1.85);
+                std::vector<PoseGraphLoopConstraint> seed_constraints;
+                seed_constraints.reserve(active_seeds.size());
+                for (const auto& seed : active_seeds)
+                    seed_constraints.push_back({seed.curr_kf_id, seed.cand_kf_id, seed.S_curr_from_cand});
+                return verifyPoseGraphSanity(map_, out_nodes, old_cw, kf_to_node, max_node_log_s,
+                                             seed_constraints, "Joint pre-BA pose graph");
             };
 
-            for (const auto& seed : valid_seeds) {
-                add_pg_edge(seed.curr_kf_id, seed.cand_kf_id, seed.S_curr_from_cand, 12.0, 16.0);
-            }
-            for (const auto& node : nodes) {
-                const auto k = map_.getKeyframe(node.kf_id);
-                if (!k)
-                    continue;
-                const Sim3 Si{1.0, k->pose_cw.R, k->pose_cw.t};
-                if (k->spanning_parent != 0) {
-                    if (const auto parent = map_.getKeyframe(k->spanning_parent)) {
-                        const Sim3 Sp{1.0, parent->pose_cw.R, parent->pose_cw.t};
-                        const auto cov_it = k->covisibility.find(parent->id);
-                        const int shared = (cov_it != k->covisibility.end()) ? cov_it->second : 0;
-                        const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
-                        const bool seam_edge =
-                            std::abs(k->timestamp - parent->timestamp) > 0.8 || shared < 20;
-                        add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, seam_edge ? 0.25 : 1.0);
+            std::vector<PoseGraphNode> solved_nodes;
+            bool solved = build_and_solve(valid_seeds, solved_nodes);
+            // If one noisy seed conflicts with the consensus graph, iteratively prune the highest-residual
+            // seed (up to 3 drops) instead of discarding all valid loop closures.
+            for (int drop = 0; !solved && valid_seeds.size() > 1 && drop < 3; ++drop) {
+                size_t worst_idx = 0;
+                double worst_score = -1.0;
+                for (size_t si = 0; si < valid_seeds.size(); ++si) {
+                    const auto itc = kf_to_node.find(valid_seeds[si].curr_kf_id);
+                    const auto itk = kf_to_node.find(valid_seeds[si].cand_kf_id);
+                    double score = 1.0 / double(std::max<uint32_t>(1, valid_seeds[si].opt_inliers));
+                    if (itc != kf_to_node.end() && itk != kf_to_node.end() && solved_nodes.size() == nodes.size()) {
+                        const Sim3& S_cur = solved_nodes[size_t(itc->second)].S_cw;
+                        const Sim3 S_pred = valid_seeds[si].S_curr_from_cand * solved_nodes[size_t(itk->second)].S_cw;
+                        const double rot_res = Eigen::AngleAxisd(S_cur.R * S_pred.R.transpose()).angle() * kRadToDeg;
+                        const double scale_res = std::abs(std::log(std::max(1e-6, S_cur.s / std::max(1e-6, S_pred.s))));
+                        score = rot_res + 40.0 * scale_res;
+                    }
+                    if (score > worst_score) {
+                        worst_score = score;
+                        worst_idx = si;
                     }
                 }
-                for (const uint32_t le : k->loop_edges) {
-                    if (const auto other = map_.getKeyframe(le)) {
-                        const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
-                        add_pg_edge(k->id, other->id, Si * So.inverse(), 5.0, 6.0);
-                    }
-                }
-                int cov_added = 0;
-                for (const auto& [nb_id, w] : k->ordered_covisibles) {
-                    if (w < 40 || cov_added >= 6)
-                        break;
-                    if (const auto other = map_.getKeyframe(nb_id)) {
-                        const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
-                        const double cov_w = std::clamp(double(w) / 100.0, 0.5, 4.0);
-                        add_pg_edge(k->id, other->id, Si * So.inverse(), cov_w, 0.25);
-                        ++cov_added;
-                    }
-                }
-            }
-
-            bool solved = optimizePoseGraphSim3(nodes, pg_edges, false, 50);
-            if (solved) {
-                bool pg_sane = true;
-                const double max_node_log_s = max_seed_log_s + std::log(1.85);
-                std::vector<double> old_span_dists;
-                old_span_dists.reserve(nodes.size());
-                for (size_t i = 0; i < nodes.size(); ++i) {
-                    const auto& s_new = nodes[i].S_cw;
-                    if (!std::isfinite(s_new.s) || s_new.s <= 0.0 ||
-                        std::abs(std::log(s_new.s)) > max_node_log_s ||
-                        !s_new.R.allFinite() || !s_new.t.allFinite()) {
-                        pg_sane = false;
-                        break;
-                    }
-                    if (const auto k = map_.getKeyframe(nodes[i].kf_id); k && k->spanning_parent != 0) {
-                        if (const auto pit = kf_to_node.find(k->spanning_parent); pit != kf_to_node.end()) {
-                            const Eigen::Vector3d c_i = -(old_cw[i].R.transpose() * old_cw[i].t);
-                            const Eigen::Vector3d c_p = -(old_cw[pit->second].R.transpose() * old_cw[pit->second].t);
-                            const double d = (c_i - c_p).norm();
-                            if (std::isfinite(d) && d > 1e-6)
-                                old_span_dists.push_back(d);
-                        }
-                    }
-                }
-                if (pg_sane && !old_span_dists.empty()) {
-                    const double med_span = medianOf(std::move(old_span_dists));
-                    for (size_t i = 0; i < nodes.size(); ++i) {
-                        const auto k = map_.getKeyframe(nodes[i].kf_id);
-                        if (!k || k->spanning_parent == 0)
-                            continue;
-                        const auto pit = kf_to_node.find(k->spanning_parent);
-                        if (pit == kf_to_node.end())
-                            continue;
-                        const size_t j = size_t(pit->second);
-                        const Eigen::Vector3d c_old_i = -(old_cw[i].R.transpose() * old_cw[i].t);
-                        const Eigen::Vector3d c_old_j = -(old_cw[j].R.transpose() * old_cw[j].t);
-                        const Eigen::Vector3d c_new_i = -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
-                        const Eigen::Vector3d c_new_j = -(nodes[j].S_cw.R.transpose() * (nodes[j].S_cw.t / nodes[j].S_cw.s));
-                        const double d_old = (c_old_i - c_old_j).norm();
-                        const double d_new = (c_new_i - c_new_j).norm();
-                        const auto kp = map_.getKeyframe(k->spanning_parent);
-                        const auto cov_p = k->covisibility.find(k->spanning_parent);
-                        const int shared_p = (cov_p != k->covisibility.end()) ? cov_p->second : 0;
-                        const bool seam_edge =
-                            kp && (k->clip_id != kp->clip_id ||
-                                   std::abs(k->timestamp - kp->timestamp) > 0.8 || shared_p < 20);
-                        const double min_ratio = seam_edge ? 0.25 : 0.45;
-                        const double max_ratio = seam_edge ? 4.0 : 2.25;
-                        const double max_drot = seam_edge ? 50.0 : 25.0;
-                        const double avg_s = std::sqrt(nodes[i].S_cw.s * nodes[j].S_cw.s);
-                        if (d_old > 0.25 * med_span) {
-                            const double norm_ratio = (d_new * avg_s) / d_old;
-                            if (!std::isfinite(norm_ratio) || norm_ratio < min_ratio || norm_ratio > max_ratio) {
-                                LOG_WARN("Joint pre-BA pose graph sanity reject (norm_ratio={:.3f} on kf {}->parent {})",
-                                         norm_ratio, k->id, k->spanning_parent);
-                                pg_sane = false;
-                                break;
-                            }
-                        } else if (!std::isfinite(d_new) || d_new * avg_s > max_ratio * med_span) {
-                            LOG_WARN("Joint pre-BA pose graph sanity reject (short-edge tear d_new*s={:.3f} > {:.3f} on kf {}->parent {})",
-                                     d_new * avg_s, max_ratio * med_span, k->id, k->spanning_parent);
-                            pg_sane = false;
-                            break;
-                        }
-                        const Eigen::Matrix3d R_old_rel = old_cw[i].R * old_cw[j].R.transpose();
-                        const Eigen::Matrix3d R_new_rel = nodes[i].S_cw.R * nodes[j].S_cw.R.transpose();
-                        const double drot_deg = Eigen::AngleAxisd(R_new_rel * R_old_rel.transpose()).angle() * kRadToDeg;
-                        if (!std::isfinite(drot_deg) || drot_deg > max_drot) {
-                            LOG_WARN("Joint pre-BA pose graph sanity reject (drot={:.1f}deg on kf {}->parent {})",
-                                     drot_deg, k->id, k->spanning_parent);
-                            pg_sane = false;
-                            break;
-                        }
-                    }
-                    // Also guard consecutive temporal keyframes against single-node trajectory tears.
-                    for (size_t i = 1; pg_sane && i < nodes.size(); ++i) {
-                        const auto k_prev = map_.getKeyframe(nodes[i - 1].kf_id);
-                        const auto k_curr = map_.getKeyframe(nodes[i].kf_id);
-                        if (!k_prev || !k_curr || k_prev->clip_id != k_curr->clip_id)
-                            continue;
-                        const double dt = k_curr->timestamp - k_prev->timestamp;
-                        if (dt <= 0.0 || dt > 1.0)
-                            continue;
-                        const Eigen::Vector3d c_old_a = -(old_cw[i - 1].R.transpose() * old_cw[i - 1].t);
-                        const Eigen::Vector3d c_old_b = -(old_cw[i].R.transpose() * old_cw[i].t);
-                        const Eigen::Vector3d c_new_a =
-                            -(nodes[i - 1].S_cw.R.transpose() * (nodes[i - 1].S_cw.t / nodes[i - 1].S_cw.s));
-                        const Eigen::Vector3d c_new_b =
-                            -(nodes[i].S_cw.R.transpose() * (nodes[i].S_cw.t / nodes[i].S_cw.s));
-                        const double d_old_t = (c_old_b - c_old_a).norm();
-                        const double d_new_t = (c_new_b - c_new_a).norm();
-                        const double avg_s_t = std::sqrt(nodes[i - 1].S_cw.s * nodes[i].S_cw.s);
-                        const double max_step = std::max(4.5 * med_span, 3.0 * d_old_t);
-                        const Eigen::Matrix3d R_old_t = old_cw[i].R * old_cw[i - 1].R.transpose();
-                        const Eigen::Matrix3d R_new_t = nodes[i].S_cw.R * nodes[i - 1].S_cw.R.transpose();
-                        const double drot_t =
-                            Eigen::AngleAxisd(R_new_t * R_old_t.transpose()).angle() * kRadToDeg;
-                        if (!std::isfinite(d_new_t) || d_new_t * avg_s_t > max_step ||
-                            !std::isfinite(drot_t) || drot_t > 40.0) {
-                            LOG_WARN("Joint pre-BA pose graph sanity reject (temporal tear d_new*s={:.3f} vs max={:.3f}, drot={:.1f}deg on kf {}->{})",
-                                     d_new_t * avg_s_t, max_step, drot_t, k_prev->id, k_curr->id);
-                            pg_sane = false;
-                            break;
-                        }
-                    }
-                }
-                if (!pg_sane)
-                    solved = false;
+                LOG_INFO("Pruning conflicting deferred loop seed kf {} <-> kf {} (residual={:.2f}) and retrying",
+                         valid_seeds[worst_idx].curr_kf_id, valid_seeds[worst_idx].cand_kf_id, worst_score);
+                valid_seeds.erase(valid_seeds.begin() + std::ptrdiff_t(worst_idx));
+                solved = build_and_solve(valid_seeds, solved_nodes);
             }
             if (!solved)
                 return 0;
+            nodes = std::move(solved_nodes);
 
             std::unordered_map<uint32_t, Sim3> kf_world_corr;
             std::unordered_map<uint32_t, double> kf_scale;
@@ -4616,6 +4893,7 @@ namespace lfs::slam::engine {
                          seed.S_curr_from_cand.s, seed.opt_inliers);
             }
 
+            constexpr double kDeferredSeamGrossOutlierSq = 20.0 * 20.0;
             for (const uint32_t skid : seam_kfs) {
                 const auto skf = map_.getKeyframe(skid);
                 if (!skf || skf->erased)
@@ -4630,7 +4908,7 @@ namespace lfs::slam::engine {
                     Eigen::Vector2d uv;
                     const auto& obs = skf->observations[oi];
                     if (!camera_.projectRig(obs.sensor, skf->pose_cw * lm->position, uv, true) ||
-                        (uv - obs.pixel).squaredNorm() > 6.5 * 6.5) {
+                        (uv - obs.pixel).squaredNorm() > kDeferredSeamGrossOutlierSq) {
                         map_.removeObservation(skid, uint32_t(oi));
                         if (lm->observations.size() < 2)
                             map_.eraseLandmark(lm_id, 1);
@@ -4787,7 +5065,8 @@ namespace lfs::slam::engine {
                     const Eigen::Vector3d za = ka.pose_cw.R.row(2).transpose();
                     const Eigen::Vector3d zb = kb.pose_cw.R.row(2).transpose();
                     double cos_dir = za.dot(zb);
-                    if (ka.kf->motion.attitude_is_gimbal && kb.kf->motion.attitude_is_gimbal &&
+                    if (ka.kf->clip_id == kb.kf->clip_id &&
+                        ka.kf->motion.attitude_is_gimbal && kb.kf->motion.attitude_is_gimbal &&
                         ka.kf->motion.world_from_camera_attitude && kb.kf->motion.world_from_camera_attitude) {
                         const double cos_gim = ka.kf->motion.world_from_camera_attitude->col(2).dot(
                             kb.kf->motion.world_from_camera_attitude->col(2));
@@ -5041,15 +5320,19 @@ namespace lfs::slam::engine {
                 const double my = sy / double(cnt);
                 const double spread = std::sqrt(std::max(0.0, sxx / double(cnt) - mx * mx)) +
                                       std::sqrt(std::max(0.0, syy / double(cnt) - my * my));
-                if (spread < 120.0)
+                const double enrich_res_scale =
+                    spreadScale(camera_, camera_.isRig() ? 0u : unsigned(kfb->mono_camera_index));
+                if (spread < 120.0 * enrich_res_scale)
                     continue;
 
-                // If P3P found a large pose disagreement on a genuinely non-local loop pair
-                // (e.g. a drifted/rotated wing!), do NOT discard it or inject bad pre-BA links:
-                // verify a bidirectional Sim3 loop seed to snap poses first!
-                const bool large_disagreement = rot_diff_deg > 10.0 || center_diff > 0.25 * median_depth;
-                if (large_disagreement && loop_seeds != nullptr && candidates[ci].b >= candidates[ci].a + 25 &&
-                    cnt >= 22 && spread >= 130.0) {
+                // If P3P found a large pose disagreement on a genuinely non-local loop pair or
+                // detected temporal/relocalization seam, do NOT inject bad pre-BA links:
+                // verify a bidirectional Sim3 (or tightly-scaled P3P) loop seed to snap poses first!
+                const bool is_seam_cand = ci < base_seam_count;
+                const bool large_disagreement = rot_diff_deg > 8.5 || center_diff > 0.25 * median_depth;
+                if (large_disagreement && loop_seeds != nullptr &&
+                    (is_seam_cand || candidates[ci].b >= candidates[ci].a + 10) &&
+                    cnt >= 22 && spread >= 130.0 * enrich_res_scale) {
                     std::vector<Sim3Observation> sim3_obs;
                     sim3_obs.reserve(matches.size());
                     for (const auto& [ia, ib] : matches) {
@@ -5068,17 +5351,22 @@ namespace lfs::slam::engine {
                     bool seed_ok = false;
                     Sim3 S_b_from_a;
                     size_t seed_inliers = 0;
-                    if (sim3_obs.size() >= 20) {
+                    if (sim3_obs.size() >= 18) {
                         auto ransac = solveSim3Ransac(
                             camera_, kfb->pose_cw, kfa->pose_cw, sim3_obs, false, 4.5, 260,
                             0x454E5243ULL ^ (uint64_t(kfb->id) << 16) ^ uint64_t(kfa->id));
-                        if (ransac.success && ransac.inlier_count >= 22) {
+                        if (ransac.success && ransac.inlier_count >= 16) {
                             S_b_from_a = ransac.S_a_from_b;
                             seed_inliers = optimizeSim3Bidirectional(
                                 camera_, kfb->pose_cw, kfa->pose_cw, S_b_from_a, sim3_obs, ransac.inliers,
                                 false, 3.5, 15);
-                            if (seed_inliers >= 26 && std::isfinite(S_b_from_a.s) &&
-                                S_b_from_a.s >= 0.125 && S_b_from_a.s <= 8.0) {
+                            const double max_s = camera_.isRig() ? 8.0 : 40.0;
+                            const double min_s = 1.0 / max_s;
+                            const bool extreme_mono_scale =
+                                !camera_.isRig() && (S_b_from_a.s < 0.125 || S_b_from_a.s > 8.0);
+                            const size_t min_seed_inliers = extreme_mono_scale ? 28 : 18;
+                            if (seed_inliers >= min_seed_inliers && std::isfinite(S_b_from_a.s) &&
+                                S_b_from_a.s >= min_s && S_b_from_a.s <= max_s) {
                                 const bool wide_scale = std::abs(std::log(S_b_from_a.s)) > std::log(1.55);
                                 const Sim3 S_a_from_b = S_b_from_a.inverse();
                                 std::vector<double> errs_b, errs_a;
@@ -5090,24 +5378,22 @@ namespace lfs::slam::engine {
                                         if (e <= 4.0)
                                             errs_b.push_back(e);
                                     }
-                                    if (wide_scale) {
-                                        Eigen::Vector2d uva;
-                                        const Eigen::Vector3d p_b = kfb->pose_cw * sim3_obs[oi].point_a;
-                                        if (camera_.projectRig(sim3_obs[oi].sensor_b, S_a_from_b * p_b, uva, true)) {
-                                            const double e = (uva - sim3_obs[oi].pixel_b).norm();
-                                            if (e <= 4.0)
-                                                errs_a.push_back(e);
-                                        }
+                                    Eigen::Vector2d uva;
+                                    const Eigen::Vector3d p_b = kfb->pose_cw * sim3_obs[oi].point_a;
+                                    if (camera_.projectRig(sim3_obs[oi].sensor_b, S_a_from_b * p_b, uva, true)) {
+                                        const double e = (uva - sim3_obs[oi].pixel_b).norm();
+                                        if (e <= 4.0)
+                                            errs_a.push_back(e);
                                     }
                                 }
-                                if (errs_b.size() >= 24 && (!wide_scale || errs_a.size() >= 24)) {
+                                const size_t req_eb = extreme_mono_scale ? 26 : 16;
+                                const size_t req_ea = extreme_mono_scale ? 24 : 15;
+                                const double max_med = extreme_mono_scale ? 2.0 : (wide_scale ? 2.2 : 2.5);
+                                if (errs_b.size() >= req_eb && errs_a.size() >= req_ea) {
                                     std::nth_element(errs_b.begin(), errs_b.begin() + errs_b.size() / 2, errs_b.end());
-                                    bool rev_ok = true;
-                                    if (wide_scale) {
-                                        std::nth_element(errs_a.begin(), errs_a.begin() + errs_a.size() / 2, errs_a.end());
-                                        rev_ok = errs_a[errs_a.size() / 2] <= 2.4;
-                                    }
-                                    if (errs_b[errs_b.size() / 2] <= (wide_scale ? 2.4 : 2.6) && rev_ok)
+                                    std::nth_element(errs_a.begin(), errs_a.begin() + errs_a.size() / 2, errs_a.end());
+                                    if (errs_b[errs_b.size() / 2] <= max_med &&
+                                        errs_a[errs_a.size() / 2] <= max_med)
                                         seed_ok = true;
                                 }
                             } else if (seed_inliers >= 20) {
@@ -5115,18 +5401,16 @@ namespace lfs::slam::engine {
                                          kfb->id, kfa->id, seed_inliers, S_b_from_a.s);
                             }
                         }
-                    } else if (cnt >= 36 && spread >= 150.0) {
+                    }
+                    if (!seed_ok && cnt >= 26 && spread >= 145.0 * enrich_res_scale) {
                         // Estimate actual relative scale s_ba = depth_in_kfb / depth_in_pnp
                         // instead of hardcoding s = 1.0 (which tears drifted monocular loops).
                         std::vector<double> point_scales;
-                        std::vector<double> pnp_depths;
-                        pnp_depths.reserve(cnt);
+                        point_scales.reserve(cnt);
                         for (size_t m = 0; m < pnp_obs.size(); ++m) {
                             if (!pnp.inliers[m])
                                 continue;
                             const Eigen::Vector3d p_pnp = pnp.pose_cw * pnp_obs[m].world;
-                            if (p_pnp.z() > 1e-3 && std::isfinite(p_pnp.z()))
-                                pnp_depths.push_back(p_pnp.z());
                             const auto [ia, ib] = pnp_match_pairs[m];
                             const uint32_t lmb = kfb->landmark_ids[ib];
                             if (lmb == 0)
@@ -5140,27 +5424,36 @@ namespace lfs::slam::engine {
                         }
                         double s_est = 0.0;
                         if (point_scales.size() >= 6) {
-                            s_est = medianOf(std::move(point_scales));
-                        } else if (pnp_depths.size() >= 20) {
-                            std::vector<double> kfb_depths;
-                            kfb_depths.reserve(kfb->landmark_ids.size());
-                            for (const uint32_t lmb : kfb->landmark_ids) {
-                                if (lmb == 0)
-                                    continue;
-                                if (const auto pb = map_.getLandmark(lmb)) {
-                                    const double zb = (kfb->pose_cw * pb->position).z();
-                                    if (std::isfinite(zb) && zb > 1e-3)
-                                        kfb_depths.push_back(zb);
+                            std::vector<double> log_scales;
+                            log_scales.reserve(point_scales.size());
+                            for (const double sv : point_scales) {
+                                if (sv > 1e-4 && std::isfinite(sv))
+                                    log_scales.push_back(std::log(sv));
+                            }
+                            std::sort(log_scales.begin(), log_scales.end());
+                            // Find the tightest consensus mode in log-scale (width <= log(1.38))
+                            // so poorly triangulated 2-view depth outliers in kfb do not spoil
+                            // an otherwise rock-solid multi-view P3P loop seed.
+                            const double max_band = std::log(1.38);
+                            size_t best_l = 0, best_r = 0, best_cnt = 0;
+                            size_t r = 0;
+                            for (size_t l = 0; l < log_scales.size(); ++l) {
+                                while (r < log_scales.size() && log_scales[r] - log_scales[l] <= max_band)
+                                    ++r;
+                                if (r - l > best_cnt) {
+                                    best_cnt = r - l;
+                                    best_l = l;
+                                    best_r = r;
                                 }
                             }
-                            if (kfb_depths.size() >= 20) {
-                                const double med_b = medianOf(std::move(kfb_depths));
-                                const double med_a = medianOf(std::move(pnp_depths));
-                                if (med_b > 1e-3 && med_a > 1e-3)
-                                    s_est = med_b / med_a;
+                            const size_t min_mode = std::max<size_t>(6, (log_scales.size() * 45 + 99) / 100);
+                            if (best_cnt >= min_mode || (cnt >= 40 && best_cnt >= 8)) {
+                                s_est = std::exp(log_scales[best_l + best_cnt / 2]);
                             }
                         }
-                        if (std::isfinite(s_est) && s_est >= 0.25 && s_est <= 4.0) {
+                        const double max_pnp_s = (!camera_.isRig() && cnt >= 30 && point_scales.size() >= 10) ? 50.0 : 4.0;
+                        const double min_pnp_s = 1.0 / max_pnp_s;
+                        if (std::isfinite(s_est) && s_est >= min_pnp_s && s_est <= max_pnp_s) {
                             const SE3 T_ba = pnp.pose_cw * kfa->pose_cw.inverse();
                             S_b_from_a = Sim3{s_est, T_ba.R, s_est * T_ba.t};
                             seed_inliers = cnt;
@@ -5349,9 +5642,12 @@ namespace lfs::slam::engine {
         const GimbalWorldFit gimbal_fit = post_ba_chord_repair ? GimbalWorldFit{} : fitGimbalWorldRotation(kf_ptrs);
 
         double med_step = 0.0;
+        double med_rot_step_deg = 12.0;
         if (post_ba_chord_repair) {
             std::vector<double> consec_steps;
+            std::vector<double> consec_rots;
             consec_steps.reserve(kfs.size());
+            consec_rots.reserve(kfs.size());
             for (size_t i = 1; i < kfs.size(); ++i) {
                 if (kfs[i].kf->clip_id != kfs[i - 1].kf->clip_id)
                     continue;
@@ -5360,10 +5656,16 @@ namespace lfs::slam::engine {
                     const double d = (kfs[i].kf->pose_cw.center() - kfs[i - 1].kf->pose_cw.center()).norm();
                     if (std::isfinite(d) && d > 1e-6)
                         consec_steps.push_back(d);
+                    const double r =
+                        logSO3(kfs[i].kf->pose_cw.R * kfs[i - 1].kf->pose_cw.R.transpose()).norm() * kRadToDeg;
+                    if (std::isfinite(r))
+                        consec_rots.push_back(r);
                 }
             }
             if (!consec_steps.empty())
                 med_step = medianOf(std::move(consec_steps));
+            if (!consec_rots.empty())
+                med_rot_step_deg = medianOf(std::move(consec_rots));
         }
 
         size_t flagged_count = 0;
@@ -5379,7 +5681,7 @@ namespace lfs::slam::engine {
                     const double dt_next = next.timestamp - curr.timestamp;
                     const double dt_span = next.timestamp - prev.timestamp;
                     if (med_step > 1e-6 && dt_prev > 0.0 && dt_next > 0.0 &&
-                        dt_prev <= 1.2 && dt_next <= 1.2 && dt_span > 1e-6) {
+                        dt_prev <= 2.0 && dt_next <= 2.0 && dt_span > 1e-6) {
                         const double alpha = std::clamp(dt_prev / dt_span, 0.0, 1.0);
                         const Eigen::Vector3d c_prev = prev.pose_cw.center();
                         const Eigen::Vector3d c_next = next.pose_cw.center();
@@ -5524,7 +5826,8 @@ namespace lfs::slam::engine {
                             min_nbr_ang = std::min(min_nbr_ang, a);
                         }
                     }
-                    bool accept_pose = (opt.inliers >= 15 && min_nbr_ang <= 25.0);
+                    const double max_nbr_ang = std::clamp(std::max(25.0, 1.35 * med_rot_step_deg), 25.0, 55.0);
+                    bool accept_pose = (opt.inliers >= 15 && min_nbr_ang <= max_nbr_ang);
                     if (accept_pose && post_ba_chord_repair) {
                         // Only accept a post-BA chord repair when temporal P3P has strong support
                         // and moves the keyframe significantly closer to the unflagged chord.
@@ -5654,8 +5957,8 @@ namespace lfs::slam::engine {
                     break;
                 bool near_applied = false;
                 for (const auto& prev : selected_seeds) {
-                    if (std::abs(int64_t(seed.curr_kf_id) - int64_t(prev.curr_kf_id)) < 25 &&
-                        std::abs(int64_t(seed.cand_kf_id) - int64_t(prev.cand_kf_id)) < 25) {
+                    if (std::abs(int64_t(seed.curr_kf_id) - int64_t(prev.curr_kf_id)) < 8 &&
+                        std::abs(int64_t(seed.cand_kf_id) - int64_t(prev.cand_kf_id)) < 8) {
                         near_applied = true;
                         break;
                     }
@@ -5806,8 +6109,8 @@ namespace lfs::slam::engine {
             if (ba_poses.size() < 3 || ba_points.size() < 30)
                 return pass_stats;
 
-            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges, {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors (med={:.2f}deg)",
-                     ba_poses.size(), ba_points.size(), ba_edges.size(),
+            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors (med={:.2f}deg)",
+                     ba_poses.size(), ba_points.size(), ba_edges.size(), pre_ba_outliers.size(),
                      pos_priors.size(), gps_fit.valid ? gps_fit.median_err_m : 0.0, gps_fit.valid ? gps_fit.scale : 0.0,
                      abs_rot_priors.size(), gimbal_fit.valid ? gimbal_fit.median_err_deg : 0.0);
 
@@ -5981,34 +6284,54 @@ namespace lfs::slam::engine {
         if (on_progress)
             on_progress();
 
-        // Stage 3B: Second spatial covisibility pass + short Global BA polish using aligned rings & refined intrinsics.
-        const double elapsed_1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-        const double rem_budget = total_budget - elapsed_1;
-        if (stats.applied && rem_budget > 2.5 && !stop_.stop_requested()) {
-            const bool focal_shifted = opt_mono_intrinsics && f_pre_stage3a > 50.0 &&
-                                       std::abs(camera_.monoCalibration().fx - f_pre_stage3a) / f_pre_stage3a > 0.08;
-            const size_t pass2_links = enrichSpatialCovisibility(/*allow_pnp_bridge=*/focal_shifted);
+        // Stage 3B: Iterative spatial covisibility enrichment + Global BA polish using aligned rings
+        // and refined intrinsics. Runs 1 pass normally, and up to 4 passes when focal length keeps
+        // shifting (> 2.5%) or major waves of new cross-orbit links (>= 400) unlock after unwinding.
+        bool prev_focal_shifted = opt_mono_intrinsics && f_pre_stage3a > 50.0 &&
+                                  std::abs(camera_.monoCalibration().fx - f_pre_stage3a) / f_pre_stage3a > 0.025;
+        bool any_focal_shifted = prev_focal_shifted;
+        size_t prev_pass_links = 0;
+        for (int polish = 0; polish < 4 && stats.applied && !stop_.stop_requested(); ++polish) {
+            const double elapsed_p =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            const double rem_budget = total_budget - elapsed_p;
+            if (rem_budget <= (polish == 0 ? 2.5 : 2.0))
+                break;
+            if (polish > 0 && !prev_focal_shifted && !(any_focal_shifted && prev_pass_links >= 400))
+                break;
+
+            const bool allow_pnp = prev_focal_shifted || (any_focal_shifted && prev_pass_links >= 400);
+            const size_t links = enrichSpatialCovisibility(/*allow_pnp_bridge=*/allow_pnp);
+            prev_pass_links = links;
             const double rel_drop = (stats.initial_cost - stats.final_cost) / std::max(1.0, stats.initial_cost);
-            const double elapsed_2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double pass2_budget = total_budget - elapsed_2;
-            if (pass2_budget > 1.5 && (pass2_links >= 100 || rel_drop >= 1e-3) && !stop_.stop_requested()) {
-                const auto pass2 = run_global_ba_pass(
-                    pass2_budget,
-                    opt_mono_intrinsics ? 40 : 20,
-                    opt_mono_intrinsics ? 20 : 8,
-                    144.0,
-                    opt_mono_intrinsics,
-                    2.0,
-                    4.0,
-                    std::clamp(stats.final_lambda, 1e-6, 1e-2));
-                if (pass2.applied) {
-                    stats.iterations += pass2.iterations;
-                    stats.outlier_edges += pass2.outlier_edges;
-                    stats.final_cost = pass2.final_cost;
-                    stats.final_lambda = pass2.final_lambda;
-                    stats.budget_exhausted = pass2.budget_exhausted;
-                }
-            }
+            const double elapsed_b =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            const double pass_budget = total_budget - elapsed_b;
+            const bool worth_running =
+                (polish == 0) ? (links >= 100 || rel_drop >= 1e-3) : (links >= 150 || prev_focal_shifted);
+            if (pass_budget <= 1.5 || !worth_running || stop_.stop_requested())
+                break;
+
+            const double f_pre_pass = opt_mono_intrinsics ? camera_.monoCalibration().fx : 0.0;
+            const auto pass_p = run_global_ba_pass(
+                pass_budget,
+                opt_mono_intrinsics ? 45 : 20,
+                opt_mono_intrinsics ? 20 : 8,
+                144.0,
+                opt_mono_intrinsics,
+                2.0,
+                4.0,
+                polish == 0 ? std::clamp(stats.final_lambda, 1e-6, 1e-2) : 1e-5);
+            if (!pass_p.applied)
+                break;
+            stats.iterations += pass_p.iterations;
+            stats.outlier_edges += pass_p.outlier_edges;
+            stats.final_cost = pass_p.final_cost;
+            stats.final_lambda = pass_p.final_lambda;
+            stats.budget_exhausted = pass_p.budget_exhausted;
+            prev_focal_shifted = opt_mono_intrinsics && f_pre_pass > 50.0 &&
+                                 std::abs(camera_.monoCalibration().fx - f_pre_pass) / f_pre_pass > 0.025;
+            any_focal_shifted = any_focal_shifted || prev_focal_shifted;
         }
 
         // Stage 3C: Repair any remaining isolated single-keyframe pose spike left behind after

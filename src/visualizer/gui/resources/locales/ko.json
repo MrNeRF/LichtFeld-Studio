@@ -1421,7 +1421,8 @@
     "gut_mode": "GUT (3DGUT)",
     "ppisp_mode_manual": "수동",
     "ppisp_mode_auto": "자동(컨트롤러)",
-    "selection_colors": "선택 색상"
+    "selection_colors": "선택 색상",
+    "point_size": "포인트 크기"
   },
   "tool_defs": {
     "select": "선택",
@@ -1767,7 +1768,7 @@
     "ppisp_color_rgb": "이 색상 채널의 색도 이동",
     "locked": "잠김: 다른 그룹이 덮어쓸 수 없음",
     "unlocked": "잠금 해제됨: 덮어쓸 수 있음",
-    "point_size": "포인트 크기",
+    "point_size": "포인트 클라우드 모드에서의 포인트 크기",
     "scale_camera": "크기 조절",
     "fov": "카메라 시야각 (도)",
     "selection_colors": "선택 영역 시각화 색상",
@@ -4423,6 +4424,7 @@
     "err_need_sam_seed": "Click or draw a box on an object before running Apply to range.",
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
-    "err_export_failed": "Export failed: {error}"
+    "err_export_failed": "Export failed: {error}",
+    "slam_hide_options": "옵션 숨기기"
   }
 }

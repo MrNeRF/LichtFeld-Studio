@@ -435,9 +435,10 @@ namespace lfs::slam::engine {
 
         // Joint monocular perspective intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block.
         const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
-                              !camera.isRig() && !camera.isFisheye() &&
+                              !camera.isRig() && camera.monoCameraCount() == 1 && !camera.isFisheye() &&
                               poses.size() >= 6 && points.size() >= 40;
         const bool opt_pp = opt_mono && options.optimize_principal_point;
+        const bool opt_dist = opt_mono && options.optimize_distortion;
         CameraModel active_cam = camera;
         const Calibration cal0 = camera.monoCalibration();
         const double f0 = std::max(50.0, 0.5 * (cal0.fx + cal0.fy));
@@ -452,15 +453,15 @@ namespace lfs::slam::engine {
                  << 1.0 / ((0.60 * f0) * (0.60 * f0)),
              opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
              opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
-             1.0 / (0.40 * 0.40),
-             1.0 / (0.30 * 0.30))
+             opt_dist ? 1.0 / (0.40 * 0.40) : 1.0,
+             opt_dist ? 1.0 / (0.30 * 0.30) : 1.0)
                 .finished();
 
         auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
             const auto& c = cam.monoCalibration();
             Eigen::Matrix<double, kIntrDim, 1> d;
             d << 0.5 * (c.fx + c.fy) - f0, opt_pp ? (c.cx - cx0) : 0.0, opt_pp ? (c.cy - cy0) : 0.0,
-                c.k[0] - k1_0, c.k[1] - k2_0;
+                opt_dist ? (c.k[0] - k1_0) : 0.0, opt_dist ? (c.k[1] - k2_0) : 0.0;
             return d;
         };
 
@@ -472,8 +473,8 @@ namespace lfs::slam::engine {
                 opt_pp ? std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width)) : c.cx;
             const double cy_new =
                 opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
-            const double k1_new = std::clamp(c.k[0] + di[3], -0.8, 0.8);
-            const double k2_new = std::clamp(c.k[1] + di[4], -0.8, 0.8);
+            const double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -0.8, 0.8) : c.k[0];
+            const double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -0.8, 0.8) : c.k[1];
             c.fx = f_new;
             c.fy = f_new;
             c.cx = cx_new;
@@ -487,8 +488,8 @@ namespace lfs::slam::engine {
             return CameraModel::fromMono(c);
         };
 
-        auto mono_intrinsics_jacobian = [opt_pp](const CameraModel& cam, const Eigen::Vector3d& p_rig,
-                                                 Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+        auto mono_intrinsics_jacobian = [opt_pp, opt_dist](const CameraModel& cam, const Eigen::Vector3d& p_rig,
+                                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
             if (p_rig.z() <= 1e-6)
                 return false;
             const auto& c = cam.monoCalibration();
@@ -506,13 +507,13 @@ namespace lfs::slam::engine {
             J_i(0, 0) = dx;
             J_i(0, 1) = opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
-            J_i(0, 3) = f * a * r2;
-            J_i(0, 4) = f * a * r4;
+            J_i(0, 3) = opt_dist ? (f * a * r2) : 0.0;
+            J_i(0, 4) = opt_dist ? (f * a * r4) : 0.0;
             J_i(1, 0) = dy;
             J_i(1, 1) = 0.0;
             J_i(1, 2) = opt_pp ? 1.0 : 0.0;
-            J_i(1, 3) = f * b * r2;
-            J_i(1, 4) = f * b * r4;
+            J_i(1, 3) = opt_dist ? (f * b * r2) : 0.0;
+            J_i(1, 4) = opt_dist ? (f * b * r4) : 0.0;
             return J_i.allFinite();
         };
 
