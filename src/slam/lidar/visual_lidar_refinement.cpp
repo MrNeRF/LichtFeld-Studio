@@ -44,6 +44,9 @@ namespace lfs::slam::lidar {
             const auto iy = static_cast<int32_t>(std::floor(y * inv_cell));
             return (uint64_t(uint32_t(ix)) << 32) | uint64_t(uint32_t(iy));
         }
+
+        // [0..5] ext0, [6..11] ext1, [12..19] intr0, [20..27] intr1
+        constexpr int kGlobDim = 28;
     } // namespace
 
     VisualRefinementStats optimizeVisualLidarBa(
@@ -57,7 +60,6 @@ namespace lfs::slam::lidar {
             return stats;
 
         const size_t Np = rig_pairs.size();
-        constexpr int kGlobDim = 28; // [0..5] ext0, [6..11] ext1, [12..19] intr0, [20..27] intr1
         const int glob_base = int(6 * Np);
         const int cam_dim = glob_base + kGlobDim;
         const size_t num_chunks = std::clamp<size_t>(tracks.size() / 512, 1, 32);
