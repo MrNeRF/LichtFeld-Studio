@@ -235,6 +235,7 @@ namespace popsift {
 #include <thrust/sort.h>
 #include <thrust/transform.h>
 #include <thrust/transform_scan.h>
+#include <thrust/tuple.h>
 #include <thrust/version.h>
 
 namespace popsift {
