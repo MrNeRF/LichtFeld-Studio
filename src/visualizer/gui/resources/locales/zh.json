@@ -1421,7 +1421,8 @@
     "gut_mode": "GUT（3DGUT）",
     "ppisp_mode_manual": "手动",
     "ppisp_mode_auto": "自动（控制器）",
-    "selection_colors": "选择颜色"
+    "selection_colors": "选择颜色",
+    "point_size": "点大小"
   },
   "tool_defs": {
     "select": "选择",
@@ -1767,7 +1768,7 @@
     "ppisp_color_rgb": "调整该颜色通道的色度",
     "locked": "已锁定：其他组无法覆盖",
     "unlocked": "已解锁：可以覆盖",
-    "point_size": "点大小",
+    "point_size": "点云模式下的点大小",
     "scale_camera": "缩放",
     "fov": "相机视场角（度）",
     "selection_colors": "选区可视化颜色",
@@ -4423,6 +4424,7 @@
     "err_need_sam_seed": "Click or draw a box on an object before running Apply to range.",
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
-    "err_export_failed": "Export failed: {error}"
+    "err_export_failed": "Export failed: {error}",
+    "slam_hide_options": "隐藏选项"
   }
 }

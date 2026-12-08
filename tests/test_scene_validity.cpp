@@ -1871,6 +1871,50 @@ namespace lfs::python {
         (void)mode_handler;
     }
 
+    TEST_F(SceneValidityTest, StandalonePointCloudPlyEnablesPointCloudModeWithScaleAwareVoxelSize) {
+        const ScopedTestDirectory temp_dir("lfs_scene_manager_point_cloud_render_mode");
+        const auto pc_path = temp_dir.path() / "standalone-cloud.ply";
+        {
+            std::ofstream pc_file(pc_path);
+            pc_file << "ply\n"
+                       "format ascii 1.0\n"
+                       "element vertex 8\n"
+                       "property float x\n"
+                       "property float y\n"
+                       "property float z\n"
+                       "property uchar red\n"
+                       "property uchar green\n"
+                       "property uchar blue\n"
+                       "end_header\n"
+                       "0 0 0 200 100 50\n"
+                       "2 0 0 200 100 50\n"
+                       "0 2 0 200 100 50\n"
+                       "0 0 2 200 100 50\n"
+                       "2 2 0 200 100 50\n"
+                       "2 0 2 200 100 50\n"
+                       "0 2 2 200 100 50\n"
+                       "2 2 2 200 100 50\n";
+            ASSERT_TRUE(pc_file.good());
+        }
+
+        std::vector<core::events::ui::PointCloudModeChanged> mode_events;
+        auto mode_handler = core::events::ui::PointCloudModeChanged::when(
+            [&](const auto& event) { mode_events.push_back(event); });
+
+        lfs::vis::SceneManager scene_manager;
+        scene_manager.loadSplatFile(pc_path);
+
+        ASSERT_FALSE(mode_events.empty());
+        EXPECT_TRUE(mode_events.back().enabled);
+        EXPECT_GT(mode_events.back().voxel_size, 0.0f);
+        EXPECT_LT(mode_events.back().voxel_size, 0.01f);
+        const auto* node = scene_manager.getScene().getNode("standalone-cloud");
+        ASSERT_NE(node, nullptr);
+        EXPECT_TRUE(node->point_cloud_source);
+
+        (void)mode_handler;
+    }
+
     TEST_F(SceneValidityTest, SceneManagerClearReleasesMeshRayPickCpuCache) {
         lfs::vis::SceneManager scene_manager;
         auto mesh = make_test_mesh(core::Device::CUDA);

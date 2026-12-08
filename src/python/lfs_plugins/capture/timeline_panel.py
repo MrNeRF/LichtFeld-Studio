@@ -419,12 +419,18 @@ class CaptureTimelinePanel(Panel):
         if key == self._axis_key:
             return
         self._axis_key = key
-        step = 60.0 if s.duration > 180.0 else (30.0 if s.duration > 60.0 else 10.0)
+        span_px = max(40, w - 36)
+        min_label_px = 58.0
+        step = 1800.0
+        for cand in (10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0):
+            if (cand / max(1e-6, s.duration)) * span_px >= min_label_px:
+                step = cand
+                break
         html = []
         t = 0.0
         while t <= s.duration + 0.1:
             frac = min(1.0, t / max(1e-6, s.duration))
-            x = int(round(frac * (w - 36))) + 64
+            x = int(round(frac * span_px)) + 64
             html.append(f'<span class="cs-tick" style="left:{x}px;"></span>')
             html.append(f'<span class="cs-tick-l" style="left:{x + 3}px;">{controller_mod.fmt_clock(t, False)}</span>')
             t += step

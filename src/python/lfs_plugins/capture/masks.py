@@ -120,6 +120,7 @@ def build_capture_mask_spec(
     sam_single_masks: dict[tuple[int, int], lf.Tensor],
     sam_enabled: bool,
     range_jobs: dict[int, Any],
+    rim_occluders: list[lf.Tensor | None] | None = None,
 ) -> Any:
     """Build native lf.capture.CaptureMaskSpec fed into SLAM tracking AND COLMAP export."""
     spec = lf.capture.CaptureMaskSpec()
@@ -130,8 +131,13 @@ def build_capture_mask_spec(
     for lens in range(min(2, max(1, lens_count))):
         h, w = lens_shapes[lens] if lens < len(lens_shapes) else (PREVIEW_PX, PREVIEW_PX)
         st = static_paint[lens] if lens < len(static_paint) else None
-        if any_nonzero(st):
-            valid_st = lf.capture.combine_masks_to_valid_u8(h, w, st, None, None, None)
+        occ = (
+            rim_occluders[lens]
+            if (enable_rim_occluder and rim_occluders is not None and lens < len(rim_occluders))
+            else None
+        )
+        if any_nonzero(st) or any_nonzero(occ):
+            valid_st = lf.capture.combine_masks_to_valid_u8(h, w, st, occ, None, None)
             spec.set_static_lens_mask(lens, valid_st)
 
         tracked_frames: set[int] = set()

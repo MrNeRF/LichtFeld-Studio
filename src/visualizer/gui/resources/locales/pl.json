@@ -1421,7 +1421,8 @@
     "gut_mode": "GUT (3DGUT)",
     "ppisp_mode_manual": "Ręczny",
     "ppisp_mode_auto": "Auto (kontroler)",
-    "selection_colors": "Kolory Zaznaczenia"
+    "selection_colors": "Kolory Zaznaczenia",
+    "point_size": "Rozmiar punktu"
   },
   "tool_defs": {
     "select": "Wybierz",
@@ -1767,7 +1768,7 @@
     "ppisp_color_rgb": "Przesuń chrominancję dla tego kanału koloru",
     "locked": "Zablokowany: inne grupy nie mogą nadpisać",
     "unlocked": "Odblokowany: może być nadpisany",
-    "point_size": "Rozmiar Punktu",
+    "point_size": "Rozmiar punktu w trybie chmury punktów",
     "scale_camera": "Skala",
     "fov": "Pole widzenia kamery w stopniach",
     "selection_colors": "Kolory wizualizacji zaznaczenia",
@@ -4423,6 +4424,7 @@
     "err_need_sam_seed": "Click or draw a box on an object before running Apply to range.",
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
-    "err_export_failed": "Export failed: {error}"
+    "err_export_failed": "Export failed: {error}",
+    "slam_hide_options": "Ukryj opcje"
   }
 }

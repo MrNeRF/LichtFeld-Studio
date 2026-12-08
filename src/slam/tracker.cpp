@@ -196,6 +196,7 @@ namespace lfs::slam {
             }
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
+            cfg.deterministic_ordered_mapping = !options.realtime;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             engine = std::make_unique<engine::SlamEngine>(camera, cfg, stop);
 
@@ -302,8 +303,10 @@ namespace lfs::slam {
             struct LmSnap {
                 uint32_t id = 0;
                 Eigen::Vector3d pos;
+                Eigen::Vector3d normal;
                 std::array<float, 3> color;
                 size_t obs_count = 0;
+                float parallax_deg = 0.0f;
             };
             struct TrajSnap {
                 uint64_t frame_id = 0;
@@ -338,7 +341,13 @@ namespace lfs::slam {
                 for (const auto& [id, lm] : map.landmarks) {
                     if (!lm || lm->erased || !lm->position.allFinite())
                         continue;
-                    lms.emplace(id, LmSnap{id, lm->position, lm->color, lm->observations.size()});
+                    // mean_normal points from camera -> landmark; negate for outward surface normal.
+                    const Eigen::Vector3d outward =
+                        lm->mean_normal.allFinite() && lm->mean_normal.squaredNorm() > 1e-8
+                            ? (-lm->mean_normal).normalized()
+                            : Eigen::Vector3d::Zero();
+                    lms.emplace(id, LmSnap{id, lm->position, outward, lm->color, lm->observations.size(),
+                                           lm->max_parallax_deg});
                 }
                 traj.reserve(map.trajectory.size());
                 for (const auto& rec : map.trajectory) {
@@ -385,7 +394,7 @@ namespace lfs::slam {
                 c.spanning_root_id = k.spanning_root;
                 c.map_version = state.map_version;
                 c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(
-                    k.display_rotation != 0 ? k.display_rotation : state.display_rotation);
+                    k.display_rotation >= 0 ? k.display_rotation : state.display_rotation);
                 if (heterogeneous_mono) {
                     const Calibration& cal = camera.monoCalibration(k.mono_camera_index);
                     c.image_width = cal.width;
@@ -527,10 +536,14 @@ namespace lfs::slam {
             }
             std::erase_if(rectification_jacobians, [&](const auto& e) { return !kf_by_id.contains(uint32_t(e.first >> 32)); });
 
-            // Sparse point cloud export.
-            std::vector<float> pts, cols;
+            // Sparse point cloud export (with outward normals, track length, and parallax metadata).
+            std::vector<float> pts, cols, nrms, pars;
+            std::vector<int32_t> tracks;
             pts.reserve(lms.size() * 3);
             cols.reserve(lms.size() * 3);
+            nrms.reserve(lms.size() * 3);
+            pars.reserve(lms.size());
+            tracks.reserve(lms.size());
             for (const auto& [id, lm] : lms) {
                 pts.push_back(float(lm.pos.x()));
                 pts.push_back(float(lm.pos.y()));
@@ -538,13 +551,24 @@ namespace lfs::slam {
                 cols.push_back(lm.color[0]);
                 cols.push_back(lm.color[1]);
                 cols.push_back(lm.color[2]);
+                nrms.push_back(float(lm.normal.x()));
+                nrms.push_back(float(lm.normal.y()));
+                nrms.push_back(float(lm.normal.z()));
+                tracks.push_back(int32_t(std::min<size_t>(lm.obs_count, size_t(INT32_MAX))));
+                pars.push_back(lm.parallax_deg);
             }
             state.map_points = pts.size() / 3;
             state.points = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
             state.colors = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+            state.point_normals = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+            state.point_track_lengths = core::Tensor::empty({state.map_points}, core::Device::CPU, core::DataType::Int32);
+            state.point_parallax_deg = core::Tensor::empty({state.map_points}, core::Device::CPU);
             if (!pts.empty()) {
                 std::copy(pts.begin(), pts.end(), state.points.ptr<float>());
                 std::copy(cols.begin(), cols.end(), state.colors.ptr<float>());
+                std::copy(nrms.begin(), nrms.end(), state.point_normals.ptr<float>());
+                std::copy(tracks.begin(), tracks.end(), state.point_track_lengths.ptr<int32_t>());
+                std::copy(pars.begin(), pars.end(), state.point_parallax_deg.ptr<float>());
             }
 
             // Coherent trajectory export.
@@ -798,8 +822,9 @@ namespace lfs::slam {
                                                               : "DJI frame q9; reference down +Z";
         }
 
-        // Initialize camera intrinsics metadata on first frame.
-        if (state.image_width == 0) {
+        // Synchronize active clip camera intrinsics metadata (first frame or after clip switch).
+        if (state.image_width != p.calibration.width || state.image_height != p.calibration.height ||
+            std::abs(state.fx - p.calibration.fx) > 1e-6 || std::abs(state.fy - p.calibration.fy) > 1e-6) {
             state.image_width = p.calibration.width;
             state.image_height = p.calibration.height;
             state.fx = p.calibration.fx;
@@ -1184,20 +1209,35 @@ namespace lfs::slam {
             }
 
             // Export landmarks (complete or incremental).
+            auto pack_rig_point = [](uint64_t id, const engine::Landmark& lm) -> rig::MapPoint {
+                std::array<float, 3> nrm{0.f, 0.f, 0.f};
+                if (lm.mean_normal.allFinite() && lm.mean_normal.squaredNorm() > 1e-8) {
+                    const Eigen::Vector3d out = (-lm.mean_normal).normalized();
+                    nrm = {float(out.x()), float(out.y()), float(out.z())};
+                }
+                return rig::MapPoint{
+                    id,
+                    lm.position,
+                    lm.color,
+                    nrm,
+                    uint16_t(std::min<size_t>(lm.observations.size(), size_t(UINT16_MAX))),
+                    lm.max_parallax_deg,
+                };
+            };
             result.points_complete = complete;
             if (complete) {
                 result.points.reserve(map.landmarks.size());
                 for (const auto& [id, lm] : map.landmarks) {
                     if (!lm || lm->erased || !lm->position.allFinite())
                         continue;
-                    result.points.push_back({id, lm->position, lm->color});
+                    result.points.push_back(pack_rig_point(id, *lm));
                 }
             } else {
                 for (const uint32_t id : map.removed_landmarks)
                     result.removed_point_ids.push_back(id);
                 for (const uint32_t id : map.dirty_landmarks) {
                     if (const auto lm = map.getLandmark(id); lm && lm->position.allFinite())
-                        result.points.push_back({id, lm->position, lm->color});
+                        result.points.push_back(pack_rig_point(id, *lm));
                     else
                         result.removed_point_ids.push_back(id);
                 }

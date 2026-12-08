@@ -328,3 +328,208 @@ def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):
         report = lf.slam.inspect_recording(open_arg)
         assert report["video_count"] == 2
         assert len(report["video_paths"]) == 2
+
+
+def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
+    import re
+    import xml.etree.ElementTree as ET
+
+    ctrl_mod = capture_modules.controller
+    rail_mod = capture_modules.rail
+    handoff_mod = importlib.import_module(f"{ctrl_mod.__package__}.handoff")
+    capture_modules.lf.ui.is_bottom_dock_collapsed = lambda: False
+    ctrl = ctrl_mod.CaptureController()
+
+    # Verify default color mode and state() exposure
+    assert ctrl.color_mode == "live_rgb"
+    st = ctrl.state()
+    assert st["slam_color_mode"] == "live_rgb"
+    assert st["slam_cutaway_mode"] == "auto"
+    assert isinstance(st["slam_visual_opts"], dict)
+    assert st["slam_visual_opts"]["show_trajectory_ribbon"] is True
+
+    # Mock live SLAM publisher and render settings to verify live forwarding
+    calls = []
+    settings = SimpleNamespace(
+        show_camera_frustums=True,
+        point_cloud_mode=True,
+        voxel_size=0.01,
+    )
+    ctrl.publisher = SimpleNamespace(
+        name="Camera Tracking",
+        set_color_mode=lambda m: calls.append(("color", m)),
+        set_cutaway_mode=lambda m: calls.append(("cutaway", m)),
+        set_visual_options=lambda d: calls.append(("visuals", dict(d))),
+        viewport_state=lambda: {"scene_scale_unit": 2.0},
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda k: k),
+        get_render_settings=lambda: settings,
+        get_viewport_render_settings=lambda: settings,
+    )
+    handoff_mod.lf = fake_lf
+
+    ctrl.set_color_mode("lidar")
+    assert ctrl.color_mode == "lidar"
+    assert ("color", "lidar") in calls
+
+    ctrl.set_color_mode("rgb")
+    assert ctrl.color_mode == "rgb"
+    assert ("color", "rgb") in calls
+
+    ctrl.set_color_mode("invalid_mode")
+    assert ctrl.color_mode == "rgb"  # ignores invalid values
+
+    # Toggling show_camera_frustum must sync both SLAM visual options and scene frustum setting
+    init_frustum = ctrl.visual_opts["show_camera_frustum"]
+    ctrl.toggle_visual_option("show_camera_frustum")
+    assert ctrl.visual_opts["show_camera_frustum"] is (not init_frustum)
+    assert settings.show_camera_frustums is (not init_frustum)
+    ctrl.toggle_visual_option("show_camera_frustum")
+    assert ctrl.visual_opts["show_camera_frustum"] is init_frustum
+    assert settings.show_camera_frustums is init_frustum
+
+    # Toggling cutaway cycles auto/off and forwards to publisher
+    ctrl.toggle_visual_option("cutaway")
+    assert ("cutaway", ctrl.cutaway_mode) in calls
+
+    # Toggling show_overlays must also hide/restore scene camera frustums cleanly
+    assert settings.show_camera_frustums is True
+    ctrl.toggle_visual_option("show_overlays")
+    assert ctrl.visual_opts["show_overlays"] is False
+    assert settings.show_camera_frustums is False
+    ctrl.toggle_visual_option("show_overlays")
+    assert ctrl.visual_opts["show_overlays"] is True
+    assert settings.show_camera_frustums is True
+
+    # Toggling every overlay chip updates visual_opts and forwards to publisher.set_visual_options
+    for opt in (
+        "show_overlays",
+        "show_trajectory_ribbon",
+        "show_loop_rings",
+        "show_scan_beam",
+        "scan_wavefront",
+        "show_active_landmarks",
+        "show_sighting_rays",
+        "sparse_gap_fill",
+    ):
+        before = ctrl.visual_opts[opt]
+        ctrl.toggle_visual_option(opt)
+        assert ctrl.visual_opts[opt] is (not before)
+        assert calls[-1][0] == "visuals" and calls[-1][1][opt] is (not before)
+
+    # Verify adaptive SLAM voxel_size stays compact across large/small spans and respects manual user override
+    ctrl.camera.mode = "idle"  # Must still update point scale even when user manually orbited!
+    ctrl._update_slam_camera()
+    assert 0.0004 <= settings.voxel_size <= 0.0045
+    settings.voxel_size = 0.00123  # User manually edits Point Size slider
+    ctrl.voxel_unit = 10.0  # Force scale change threshold
+    ctrl._update_slam_camera()
+    assert settings.voxel_size == pytest.approx(0.00123)
+
+    # Verify capture_rail.rml is well-formed XML and uses distinct event names without collisions
+    rml_path = ROOT / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "capture_rail.rml"
+    rml_text = rml_path.read_text(encoding="utf-8")
+    ET.fromstring(rml_text)
+    events = set(re.findall(r'data-event-click="([^"]+)"', rml_text))
+    for expected in (
+        "set_color_live_rgb",
+        "set_color_rgb",
+        "set_color_lidar",
+        "toggle_vis_overlays",
+        "toggle_vis_traj",
+        "toggle_vis_frustum",
+        "toggle_vis_loops",
+        "toggle_vis_beam",
+        "toggle_vis_wavefront",
+        "toggle_vis_landmarks",
+        "toggle_vis_rays",
+        "toggle_vis_gap_fill",
+        "toggle_vis_cutaway",
+    ):
+        assert expected in events, f"Missing Stage 4 RML event {expected}"
+
+    # Bind CaptureRailPanel to a mock RmlUI model and verify EVERY Stage 4 RML event and variable!
+    rail_mod.controller_mod.get = lambda: ctrl
+    panel = rail_mod.CaptureRailPanel()
+    bound_funcs = {}
+    bound_events = {}
+    mock_handle = SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None)
+    mock_model = SimpleNamespace(
+        bind_func=lambda name, fn: bound_funcs.__setitem__(name, fn),
+        bind_event=lambda name, fn: bound_events.__setitem__(name, fn),
+        bind=lambda name, getter, setter=None: bound_funcs.__setitem__(name, getter),
+        get_handle=lambda: mock_handle,
+    )
+    mock_ctx = SimpleNamespace(create_data_model=lambda _name: mock_model)
+    panel.on_bind_model(mock_ctx)
+    for expected in (
+        "set_color_live_rgb",
+        "set_color_rgb",
+        "set_color_lidar",
+        "toggle_vis_overlays",
+        "toggle_vis_traj",
+        "toggle_vis_frustum",
+        "toggle_vis_loops",
+        "toggle_vis_beam",
+        "toggle_vis_wavefront",
+        "toggle_vis_landmarks",
+        "toggle_vis_rays",
+        "toggle_vis_gap_fill",
+        "toggle_vis_cutaway",
+    ):
+        assert expected in bound_events, f"Unbound Stage 4 RML event {expected}"
+    # Clicking color events through RmlUI bindings must flip color_* bindings
+    bound_events["set_color_lidar"](None, None, None)
+    assert bound_funcs["color_lidar"]() is True and bound_funcs["color_rgb"]() is False
+    bound_events["set_color_live_rgb"](None, None, None)
+    assert bound_funcs["color_live_rgb"]() is True and bound_funcs["color_lidar"]() is False
+    # Drawer button says "Hide options" (not misleading "Hide overlays")
+    ctrl.show_visuals = True
+    assert "options" in bound_funcs["visuals_btn"]().lower()
+    assert "overlay" not in bound_funcs["visuals_btn"]().lower()
+
+    # RmlUI data-binding variables and event names must be strictly disjoint (prevents silent lookup collisions).
+    overlap = set(bound_funcs.keys()) & set(bound_events.keys())
+    assert not overlap, f"RmlUI event/variable name collision: {overlap}"
+
+
+def test_close_capture_does_not_delete_unrelated_camera_tracking_node(capture_modules):
+    ctrl_mod = capture_modules.controller
+    existing_nodes = {"Camera Tracking", "Custom SLAM Track"}
+    remove_node = Mock(side_effect=lambda name: existing_nodes.discard(name))
+    fake_scene = SimpleNamespace(
+        get_node=lambda name: object() if name in existing_nodes else None,
+        remove_node=remove_node,
+    )
+    capture_modules.lf.get_scene = lambda: fake_scene
+    capture_modules.lf.ui.set_panel_enabled = lambda *_: None
+    capture_modules.lf.ui.get_panel = lambda *_: None
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.publisher = None
+    ctrl.close_capture()
+    remove_node.assert_not_called()
+    assert "Camera Tracking" in existing_nodes
+
+    # When a publisher IS active, closing removes only the publisher's own node name.
+    ctrl.publisher = SimpleNamespace(name="Custom SLAM Track", clear=Mock())
+    ctrl.close_capture()
+    remove_node.assert_called_once_with("Custom SLAM Track")
+    assert "Camera Tracking" in existing_nodes
+
+
+def test_point_size_and_capture_locale_keys_present_in_all_locales():
+    locale_files = sorted(LOCALES.glob("*.json"))
+    assert len(locale_files) >= 10
+    for path in locale_files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mp = data["main_panel"]
+        assert "point_size" in mp and str(mp["point_size"]).strip(), f"Missing main_panel.point_size in {path.name}"
+        assert "voxel_size" in mp and str(mp["voxel_size"]).strip(), f"Missing main_panel.voxel_size in {path.name}"
+        tt = data["tooltip"]
+        assert "point_size" in tt and str(tt["point_size"]).strip(), f"Missing tooltip.point_size in {path.name}"
+        cap = data["capture"]
+        assert "slam_hide_options" in cap and str(cap["slam_hide_options"]).strip(), (
+            f"Missing capture.slam_hide_options in {path.name}"
+        )

@@ -120,6 +120,7 @@ namespace lfs::slam::engine {
         bool reject_outliers = true;
         bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
         bool optimize_principal_point = true;  // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
+        bool optimize_distortion = true;       // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
     };
 
     struct BaStats {

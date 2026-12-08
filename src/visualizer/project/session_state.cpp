@@ -2127,6 +2127,13 @@ namespace lfs::vis::project {
                     }
                 }
             }
+            const auto panel_known_for_space = [](const std::string& id,
+                                                  const gui::PanelSpace expected_space) {
+                const auto details = gui::PanelRegistry::instance().get_panel(id);
+                return details.has_value() &&
+                       details->space == expected_space &&
+                       details->parent_id.empty();
+            };
             if (const auto* panels = find_space_payload(gui, "panel_registry"); panels && panels->is_object()) {
                 if (const auto entries = find_required_array(*panels, "panels"); entries != panels->end()) {
                     for (std::size_t index = 0; index < entries->size(); ++index) {
@@ -2153,7 +2160,8 @@ namespace lfs::vis::project {
                                                        gui::PanelSpace::MainPanelTab);
                         if (std::ranges::none_of(available, [&](const auto& panel) {
                                 return panel.id == *active;
-                            })) {
+                            }) &&
+                            !panel_known_for_space(*active, gui::PanelSpace::MainPanelTab)) {
                             result.push_back({"GUIL.panel_registry.active_tabs.main_panel",
                                               *active,
                                               available.empty() ? std::string{} : available.front().id,
@@ -2172,7 +2180,8 @@ namespace lfs::vis::project {
                                                    gui::PanelSpace::BottomDock);
                     if (std::ranges::none_of(available, [&](const auto& panel) {
                             return panel.id == *bottom_tab;
-                        })) {
+                        }) &&
+                        !panel_known_for_space(*bottom_tab, gui::PanelSpace::BottomDock)) {
                         result.push_back({"GUIL.fixed_arrangement.bottom_dock_active_tab",
                                           *bottom_tab,
                                           available.empty() ? std::string{} : available.front().id,

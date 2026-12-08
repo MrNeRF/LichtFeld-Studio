@@ -45,7 +45,7 @@ class SlamHandoffMixin:
         self.session = lf.slam.Session()
         self.publisher = lf.slam.ScenePublisher()
         try:
-            self.publisher.set_color_mode("live_rgb")
+            self.publisher.set_color_mode(self.color_mode)
             self.publisher.set_cutaway_mode(self.cutaway_mode)
             self.publisher.set_visual_options(dict(self.visual_opts))
         except Exception:
@@ -70,6 +70,7 @@ class SlamHandoffMixin:
         self.match_images = [None, None]
         self.render_mode_set = False
         self.voxel_unit = None
+        self._last_auto_voxel_size = None
         self.chase = None
         self.camera.mode = "chase"
         self.stage = 4
@@ -91,6 +92,17 @@ class SlamHandoffMixin:
         if self.session is not None and self.snap.get("running"):
             self.pool.submit(self.session.stop)
 
+    def set_color_mode(self, mode: str) -> None:
+        if mode not in ("live_rgb", "rgb", "lidar"):
+            return
+        self.color_mode = mode
+        if self.publisher is not None:
+            try:
+                self.publisher.set_color_mode(mode)
+            except Exception:
+                pass
+        self.touch()
+
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
             self.cutaway_mode = "off" if self.cutaway_mode == "auto" else "auto"
@@ -101,6 +113,13 @@ class SlamHandoffMixin:
                     pass
         elif key in self.visual_opts:
             self.visual_opts[key] = not self.visual_opts[key]
+            if key in ("show_camera_frustum", "show_overlays"):
+                settings = lf.get_render_settings()
+                if settings is not None:
+                    settings.show_camera_frustums = bool(
+                        self.visual_opts.get("show_overlays", True)
+                        and self.visual_opts.get("show_camera_frustum", True)
+                    )
             if self.publisher is not None:
                 try:
                     self.publisher.set_visual_options(dict(self.visual_opts))
@@ -122,19 +141,33 @@ class SlamHandoffMixin:
         if settings is None:
             return
         if not self.render_mode_set:
-            settings.show_camera_frustums = True
+            settings.show_camera_frustums = bool(
+                self.visual_opts.get("show_overlays", True)
+                and self.visual_opts.get("show_camera_frustum", True)
+            )
             settings.point_cloud_mode = True
             settings.camera_frustum_scale = 0.045
             settings.focal_length_mm = 24.0
             settings.background_color = (0.038, 0.056, 0.088)
             settings.show_grid = True
             settings.grid_opacity = 0.20
-            settings.voxel_size = 0.0048
+            settings.voxel_size = 0.0015
+            self._last_auto_voxel_size = float(settings.voxel_size)
             self.render_mode_set = True
         if unit is not None:
-            unit_f = max(0.25, float(unit))
+            from .. import slam_panel as sp
+            unit_f = max(0.08, float(unit))
             if self.voxel_unit is None or abs(unit_f - self.voxel_unit) > 0.15 * self.voxel_unit:
-                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit_f))
+                # Respect manual user adjustments to the Point Size slider during capture.
+                cur_voxel = float(getattr(settings, "voxel_size", 0.0))
+                user_overrode = (
+                    self._last_auto_voxel_size is not None
+                    and abs(cur_voxel - self._last_auto_voxel_size) > 1e-5
+                )
+                if not user_overrode:
+                    auto_voxel = sp.auto_slam_voxel_size(unit_f)
+                    settings.voxel_size = auto_voxel
+                    self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
 
     def _poll_slam(self) -> bool:
@@ -227,16 +260,18 @@ class SlamHandoffMixin:
         self.touch()
 
     def _update_slam_camera(self) -> None:
-        if self.camera.mode != "chase" or self.publisher is None or not self.publisher.name:
-            return
-        if self.camera.commanded is not None and self.camera.user_moved():
-            self.camera.mode = "idle"
+        if self.publisher is None or not self.publisher.name:
             return
         pose = self.publisher.viewport_state()
         if not pose:
             return
         if "scene_scale_unit" in pose:
             self._apply_slam_render_settings(pose["scene_scale_unit"])
+        if self.camera.mode != "chase":
+            return
+        if self.camera.commanded is not None and self.camera.user_moved():
+            self.camera.mode = "idle"
+            return
         from .. import slam_panel as sp
         now = time.monotonic()
         if self.chase is None:

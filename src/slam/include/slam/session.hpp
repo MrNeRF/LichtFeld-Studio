@@ -238,6 +238,7 @@ namespace lfs::slam {
         std::filesystem::path source_image_path; // Original native file on disk for image sequences.
         std::filesystem::path source_mask_path;  // Original native mask file on disk for image sequences.
         uint32_t source_video_index = 0;         // Clip index for multi-video captures.
+        uint64_t source_frame_index = 0;         // Global CaptureSource frame index (used for CaptureMaskSpec lookup).
         std::filesystem::path source_video_path; // Per-sample native video path for multi-video captures.
         double source_local_timestamp = -1.0;    // Per-clip local presentation timestamp (seconds; < 0 if unset).
         int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.
@@ -514,6 +515,9 @@ namespace lfs::slam {
         std::array<double, 4> radial_distortion{};
         std::array<double, 2> tangential_distortion{};
         core::Tensor points, colors;                            // Immutable CPU float32 [N,3] world points and RGB.
+        core::Tensor point_normals;                             // Optional CPU float32 [N,3] outward unit normals for sparse landmarks.
+        core::Tensor point_track_lengths;                       // Optional CPU int32 [N] observation counts for sparse landmarks.
+        core::Tensor point_parallax_deg;                        // Optional CPU float32 [N] max triangulation parallax (deg) for sparse landmarks.
         core::Tensor depth_points, depth_colors, depth_normals; // Inferred surface samples, separate from tracking landmarks.
         core::Tensor visual_points, visual_colors;              // BA-refined far-field visual landmarks (Zone-B sidecar).
         size_t depth_point_count = 0, depth_views = 0, depth_total = 0, depth_accepted = 0;

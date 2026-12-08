@@ -57,6 +57,7 @@
 .cs-chip { border-radius: @{radius.round}dp; border-color: @{border}; color: @{text_dim}; }
 .cs-chip:hover { border-color: @{primary}; }
 .cs-chip.is-on { color: @{text}; border-color: @{error}; background-color: @{alpha(error,0.16)}; }
+.cs-visuals .cs-chip.is-on { color: @{text}; border-color: @{primary}; background-color: @{alpha(primary,0.18)}; }
 .cs-chip.is-fixed { border-color: @{border}; background-color: @{alpha(text_dim,0.12)}; }
 .cs-chip.is-disabled { color: @{alpha(text_dim,0.45)}; border-color: @{border}; background-color: transparent; }
 .cs-readout { color: @{text}; }

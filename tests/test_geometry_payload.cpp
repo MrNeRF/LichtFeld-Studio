@@ -542,4 +542,42 @@ namespace {
                   "[0, 3]");
     }
 
+    TEST(GeometryPayloadTest, PointCloudPayloadCaptureDetachesMutableBuffers) {
+        const std::vector<float> orig_means{1.0f, 2.0f, 3.0f, -4.5f, 5.25f, 6.5f};
+        const std::vector<float> orig_colors{0.25f, 0.5f, 0.75f, 0.9f, 0.1f, 0.2f};
+        const std::vector<float> orig_normals{0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+        for (const Device dev : {Device::CPU, Device::CUDA}) {
+            auto live = std::make_shared<lfs::core::PointCloud>();
+            live->means = Tensor::from_vector(orig_means, {2, 3}, dev);
+            live->colors = Tensor::from_vector(orig_colors, {2, 3}, dev);
+            live->normals = Tensor::from_vector(orig_normals, {2, 3}, dev);
+
+            auto captured = PointCloudPayload::capture(*live);
+
+            // Mutate live buffers after capture (simulating concurrent display updates during async save).
+            live->means.fill_(999.0f);
+            live->colors.fill_(0.0f);
+            live->normals.fill_(-1.0f);
+
+            ASSERT_NE(captured.point_cloud(), nullptr);
+            EXPECT_EQ(captured.point_cloud()->means.device(), Device::CPU);
+            EXPECT_EQ(captured.point_cloud()->colors.device(), Device::CPU);
+
+            auto encoded = lfs::io::project::encode_point_cloud_payload(captured);
+            ASSERT_TRUE(encoded) << lfs::format_for_developer(encoded.error());
+            auto decoded = lfs::io::project::decode_point_cloud_payload(*encoded);
+            ASSERT_TRUE(decoded) << lfs::format_for_developer(decoded.error());
+
+            const auto dec_means = decoded->point_cloud()->means.cpu().contiguous();
+            const auto dec_colors = decoded->point_cloud()->colors.cpu().contiguous();
+            const auto dec_normals = decoded->point_cloud()->normals.cpu().contiguous();
+            for (std::size_t i = 0; i < orig_means.size(); ++i) {
+                EXPECT_FLOAT_EQ(dec_means.ptr<float>()[i], orig_means[i]);
+                EXPECT_FLOAT_EQ(dec_colors.ptr<float>()[i], orig_colors[i]);
+                EXPECT_FLOAT_EQ(dec_normals.ptr<float>()[i], orig_normals[i]);
+            }
+        }
+    }
+
 } // namespace

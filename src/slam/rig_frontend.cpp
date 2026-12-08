@@ -140,6 +140,7 @@ namespace lfs::slam::rig {
                     observation.pixel = pixel;
                     observation.descriptor_index = i;
                     observation.physical_keypoint_index = uint32_t(keypoint.class_id);
+                    observation.masked_out = masked_out;
                     observation.fresh_current_frame = true;
                     if (preview_ptr) {
                         const int x = std::clamp<int>(int(pixel.x() * preview_w / img_w), 0, preview_w - 1);
@@ -159,6 +160,8 @@ namespace lfs::slam::rig {
             });
             for (size_t i = 0; i < n_kps; ++i) {
                 const auto& obs = lens.observations[i];
+                if (obs.masked_out)
+                    ++lens.masked_keypoints_rejected;
                 if (obs.calibration_valid && obs.physical_keypoint_index == i)
                     ++lens.valid_bearings;
             }

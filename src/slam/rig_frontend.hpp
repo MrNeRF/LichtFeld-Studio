@@ -51,6 +51,7 @@ namespace lfs::slam::rig {
         size_t descriptor_index = 0;
         uint32_t physical_keypoint_index = UINT32_MAX;
         bool calibration_valid = false;
+        bool masked_out = false;
         bool fresh_current_frame = false;
         std::array<float, 3> color{0.7f, 0.7f, 0.7f};
     };
@@ -60,7 +61,7 @@ namespace lfs::slam::rig {
         DescriptorMatrix descriptors;
         SiftFingerprint fingerprint;
         std::vector<RigFrontendObservation> observations;
-        size_t extracted_descriptors = 0, unique_extrema = 0, valid_bearings = 0;
+        size_t extracted_descriptors = 0, unique_extrema = 0, valid_bearings = 0, masked_keypoints_rejected = 0;
     };
 
     struct RigFrontendFrame {

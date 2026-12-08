@@ -885,6 +885,8 @@ namespace lfs::slam {
 
         // Compute exported camera bounding centroid & span to reject distant sky/air floaters.
         glm::dvec3 cam_centroid(0.0);
+        glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
+        glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
         std::vector<glm::dvec3> cam_centers;
         cam_centers.reserve(images.size());
         for (const auto& img : images) {
@@ -894,9 +896,16 @@ namespace lfs::slam {
             const glm::dvec3 C = -(glm::transpose(R_w2c) * t_w2c);
             cam_centers.push_back(C);
             cam_centroid += C;
+            cam_min = glm::min(cam_min, C);
+            cam_max = glm::max(cam_max, C);
         }
-        if (!cam_centers.empty())
+        double cam_span = 0.0;
+        if (!cam_centers.empty()) {
             cam_centroid /= static_cast<double>(cam_centers.size());
+            const double span_len = glm::length(cam_max - cam_min);
+            if (std::isfinite(span_len) && span_len > 0.0)
+                cam_span = span_len;
+        }
 
         if (raw_points.is_valid() && raw_points.ndim() == 2 && raw_points.shape()[1] == 3 &&
             raw_points.shape()[0] > 0) {
@@ -927,6 +936,7 @@ namespace lfs::slam {
 
                 // Estimate robust 98th-percentile distance from camera centroid to prune extreme far floaters.
                 double max_dist_sq = std::numeric_limits<double>::infinity();
+                double dense_p98_r = 0.0;
                 if (use_depth && total >= 200) {
                     const size_t sample_step = std::max<size_t>(1, total / 8192);
                     std::vector<double> dists;
@@ -945,7 +955,10 @@ namespace lfs::slam {
                         const size_t p98_idx = std::min(dists.size() - 1, size_t(0.98 * double(dists.size() - 1)));
                         std::nth_element(dists.begin(), dists.begin() + p98_idx, dists.end());
                         const double p98_r = std::sqrt(std::max(1e-6, dists[p98_idx]));
-                        const double cutoff = std::max(3.5 * p98_r, 50.0);
+                        dense_p98_r = p98_r;
+                        // Scale-invariant far cutoff relative to dense p98 radius and camera span
+                        // (avoids fixed meter floors that disable pruning on uncalibrated monocular scales).
+                        const double cutoff = std::max(4.5 * p98_r, std::max(3.0 * cam_span, 1e-3));
                         max_dist_sq = cutoff * cutoff;
                     }
                 }
@@ -999,6 +1012,219 @@ namespace lfs::slam {
                         pt.rgb = {c_u8[3 * idx + 0], c_u8[3 * idx + 1], c_u8[3 * idx + 2]};
                     }
                     exported_points.push_back(pt);
+                }
+
+                // Supplement visual-SLAM dense clouds with uncovered, well-triangulated, cluster-supported
+                // sparse landmarks (trees, distant buildings, hills beyond dense depth range) so 3DGS
+                // has clean geometric anchors in the background without sky confetti or carved-interior floaters.
+                // Skip when state.visual_points is present (LiDAR mode keeps points3D LiDAR-only).
+                if (use_depth && !state.visual_points.is_valid() &&
+                    state.points.is_valid() && state.points.ndim() == 2 &&
+                    state.points.shape()[1] == 3 && state.points.shape()[0] > 0 &&
+                    state.points.dtype() == core::DataType::Float32) {
+                    const double scene_ref = std::max({dense_p98_r, cam_span, 1e-2});
+                    const double occ_cell = std::max(1e-3, 0.025 * scene_ref);
+                    const double inv_occ_cell = 1.0 / occ_cell;
+                    const double cluster_cell = std::max(4e-3, 0.075 * scene_ref);
+                    const double inv_cluster_cell = 1.0 / cluster_cell;
+                    const double sparse_max_r = dense_p98_r > 0.0
+                                                    ? std::max(3.5 * dense_p98_r, 2.5 * cam_span)
+                                                    : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq) : std::numeric_limits<double>::infinity());
+                    const double sparse_max_dist_sq =
+                        std::isfinite(sparse_max_r) ? std::min(max_dist_sq, sparse_max_r * sparse_max_r) : max_dist_sq;
+                    const double min_interior_dist_sq =
+                        (cam_span > 1e-3) ? (0.55 * cam_span) * (0.55 * cam_span) : 0.0;
+                    const bool have_gravity_up = state.gravity_alignment.available && state.gravity_leveling;
+                    auto pack_voxel = [](const int64_t ix, const int64_t iy, const int64_t iz) -> uint64_t {
+                        const uint64_t ux = static_cast<uint64_t>(ix + (1LL << 20)) & 0x1FFFFFULL;
+                        const uint64_t uy = static_cast<uint64_t>(iy + (1LL << 20)) & 0x1FFFFFULL;
+                        const uint64_t uz = static_cast<uint64_t>(iz + (1LL << 20)) & 0x1FFFFFULL;
+                        return (ux << 42) | (uy << 21) | uz;
+                    };
+                    std::unordered_set<uint64_t> dense_voxels;
+                    dense_voxels.reserve(exported_points.size() / 4 + 16);
+                    for (const auto& pt : exported_points) {
+                        dense_voxels.insert(pack_voxel(
+                            static_cast<int64_t>(std::floor(pt.xyz[0] * inv_occ_cell)),
+                            static_cast<int64_t>(std::floor(pt.xyz[1] * inv_occ_cell)),
+                            static_cast<int64_t>(std::floor(pt.xyz[2] * inv_occ_cell))));
+                    }
+
+                    const auto sp_cpu = state.points.cpu().contiguous();
+                    const size_t sn = sp_cpu.shape()[0];
+                    const float* sp = sp_cpu.ptr<float>();
+                    const bool have_sc = state.colors.is_valid() && state.colors.ndim() == 2 &&
+                                         state.colors.shape()[0] == sn && state.colors.shape()[1] == 3;
+                    const auto sc_cpu = have_sc ? state.colors.cpu().contiguous() : core::Tensor{};
+                    const float* sc_f32 = (have_sc && sc_cpu.dtype() == core::DataType::Float32) ? sc_cpu.ptr<float>() : nullptr;
+                    const uint8_t* sc_u8 = (have_sc && sc_cpu.dtype() == core::DataType::UInt8) ? sc_cpu.ptr<uint8_t>() : nullptr;
+                    const bool have_sn = state.point_normals.is_valid() && state.point_normals.ndim() == 2 &&
+                                         state.point_normals.shape()[0] == sn && state.point_normals.shape()[1] == 3 &&
+                                         state.point_normals.dtype() == core::DataType::Float32;
+                    const auto sn_cpu = have_sn ? state.point_normals.cpu().contiguous() : core::Tensor{};
+                    const float* sn_f32 = have_sn ? sn_cpu.ptr<float>() : nullptr;
+                    const bool have_tracks = state.point_track_lengths.is_valid() &&
+                                             state.point_track_lengths.ndim() == 1 &&
+                                             state.point_track_lengths.shape()[0] == sn &&
+                                             state.point_track_lengths.dtype() == core::DataType::Int32;
+                    const auto trk_cpu = have_tracks ? state.point_track_lengths.cpu().contiguous() : core::Tensor{};
+                    const int32_t* trk_i32 = have_tracks ? trk_cpu.ptr<int32_t>() : nullptr;
+                    const bool have_parallax = state.point_parallax_deg.is_valid() &&
+                                               state.point_parallax_deg.ndim() == 1 &&
+                                               state.point_parallax_deg.shape()[0] == sn &&
+                                               state.point_parallax_deg.dtype() == core::DataType::Float32;
+                    const auto par_cpu = have_parallax ? state.point_parallax_deg.cpu().contiguous() : core::Tensor{};
+                    const float* par_f32 = have_parallax ? par_cpu.ptr<float>() : nullptr;
+
+                    struct SparseCand {
+                        glm::dvec3 p_out;
+                        std::array<float, 3> normal;
+                        std::array<uint8_t, 3> rgb;
+                        int64_t cx, cy, cz;
+                    };
+                    std::vector<SparseCand> cands;
+                    cands.reserve(sn);
+                    std::unordered_map<uint64_t, uint32_t> cluster_counts;
+                    cluster_counts.reserve(sn / 2 + 16);
+                    for (size_t k = 0; k < sn; ++k) {
+                        const int32_t track_len = trk_i32 ? trk_i32[k] : 0;
+                        const float parallax = par_f32 ? par_f32[k] : 0.f;
+                        // Require multi-view track length and genuine parallax so 2-3 frame SIFT
+                        // noise and distant cloud/sky silhouettes never seed floating confetti.
+                        if (trk_i32 && track_len < 4)
+                            continue;
+                        if (par_f32 && (!std::isfinite(parallax) || parallax < 1.5f))
+                            continue;
+                        const float rx = sp[3 * k + 0];
+                        const float ry = sp[3 * k + 1];
+                        const float rz = sp[3 * k + 2];
+                        if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                            continue;
+                        const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                        if (!vectorFinite(p_out))
+                            continue;
+                        const glm::dvec3 dc = p_out - cam_centroid;
+                        const double dc_sq = glm::dot(dc, dc);
+                        if (dc_sq > sparse_max_dist_sq)
+                            continue;
+                        // Never re-populate carved indoor/corridor interior space inside the camera envelope.
+                        if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
+                            continue;
+                        const int64_t ox = static_cast<int64_t>(std::floor(p_out.x * inv_occ_cell));
+                        const int64_t oy = static_cast<int64_t>(std::floor(p_out.y * inv_occ_cell));
+                        const int64_t oz = static_cast<int64_t>(std::floor(p_out.z * inv_occ_cell));
+                        // Check 3x3x3 dense neighborhood so sparse landmarks never re-populate carved/consolidated surfaces.
+                        bool near_dense = false;
+                        for (int64_t dz = -1; dz <= 1 && !near_dense; ++dz)
+                            for (int64_t dy = -1; dy <= 1 && !near_dense; ++dy)
+                                for (int64_t dx = -1; dx <= 1 && !near_dense; ++dx)
+                                    near_dense = dense_voxels.contains(pack_voxel(ox + dx, oy + dy, oz + dz));
+                        if (near_dense)
+                            continue;
+                        std::array<uint8_t, 3> rgb{166, 166, 166};
+                        if (sc_f32) {
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float v = sc_f32[3 * k + ch];
+                                const float clamped = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+                                rgb[ch] = static_cast<uint8_t>(std::lround(clamped * 255.f));
+                            }
+                        } else if (sc_u8) {
+                            rgb = {sc_u8[3 * k + 0], sc_u8[3 * k + 1], sc_u8[3 * k + 2]};
+                        }
+                        // Reject high-elevation bright overcast / sky-blue sparse silhouettes (leaf-sky
+                        // corners and cloud edges) so white sky confetti never floats above the canopy.
+                        if (have_gravity_up) {
+                            const double dist_c = std::sqrt(std::max(1e-12, dc_sq));
+                            const double sin_elev = (-dc.y) / dist_c; // OpenCV gravity-leveled: -Y is up.
+                            const int r = int(rgb[0]), g = int(rgb[1]), b = int(rgb[2]);
+                            const int min_c = std::min({r, g, b});
+                            const int max_c = std::max({r, g, b});
+                            const int mean_c = (r + g + b) / 3;
+                            const bool sky_bright = mean_c >= 200 && min_c >= 180 && (max_c - min_c) <= 45;
+                            const bool sky_blue = b >= 165 && b >= r + 18 && b >= g + 5;
+                            if ((sky_bright && sin_elev > 0.22) || (sky_blue && sin_elev > 0.16))
+                                continue;
+                        }
+                        std::array<float, 3> out_normal{0.f, 0.f, 1.f};
+                        bool normal_ok = false;
+                        if (sn_f32) {
+                            const float nx = sn_f32[3 * k + 0];
+                            const float ny = sn_f32[3 * k + 1];
+                            const float nz = sn_f32[3 * k + 2];
+                            if (std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz)) {
+                                const glm::dvec3 n_out = R_align * glm::dvec3(nx, ny, nz);
+                                const double n_len = glm::length(n_out);
+                                if (std::isfinite(n_len) && n_len > 1e-4) {
+                                    out_normal = {static_cast<float>(n_out.x / n_len),
+                                                  static_cast<float>(n_out.y / n_len),
+                                                  static_cast<float>(n_out.z / n_len)};
+                                    normal_ok = true;
+                                }
+                            }
+                        }
+                        if (!normal_ok) {
+                            const glm::dvec3 to_cam = cam_centroid - p_out;
+                            const double tc_len = glm::length(to_cam);
+                            if (std::isfinite(tc_len) && tc_len > 1e-6) {
+                                out_normal = {static_cast<float>(to_cam.x / tc_len),
+                                              static_cast<float>(to_cam.y / tc_len),
+                                              static_cast<float>(to_cam.z / tc_len)};
+                            }
+                        }
+                        const int64_t cx = static_cast<int64_t>(std::floor(p_out.x * inv_cluster_cell));
+                        const int64_t cy = static_cast<int64_t>(std::floor(p_out.y * inv_cluster_cell));
+                        const int64_t cz = static_cast<int64_t>(std::floor(p_out.z * inv_cluster_cell));
+                        ++cluster_counts[pack_voxel(cx, cy, cz)];
+                        cands.push_back({p_out, out_normal, rgb, cx, cy, cz});
+                    }
+
+                    std::vector<SparseCand> accepted_sparse;
+                    accepted_sparse.reserve(cands.size());
+                    for (const auto& c : cands) {
+                        uint32_t neighbors = 0;
+                        for (int64_t dz = -1; dz <= 1 && neighbors < 4; ++dz)
+                            for (int64_t dy = -1; dy <= 1 && neighbors < 4; ++dy)
+                                for (int64_t dx = -1; dx <= 1 && neighbors < 4; ++dx)
+                                    if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
+                                        it != cluster_counts.end())
+                                        neighbors += it->second;
+                        if (neighbors < 4)
+                            continue;
+                        accepted_sparse.push_back(c);
+                    }
+                    const size_t sparse_cap =
+                        std::min(effective_max_points / 2, std::max<size_t>(1024, effective_max_points / 20));
+                    const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
+                    if (max_sparse_budget > 0) {
+                        if (exported_points.size() + max_sparse_budget > effective_max_points) {
+                            const size_t dense_keep = effective_max_points - max_sparse_budget;
+                            const size_t dense_cur = exported_points.size();
+                            for (size_t k = 0; k < dense_keep; ++k) {
+                                const size_t src = std::min(dense_cur - 1,
+                                                            static_cast<size_t>((static_cast<double>(k) * static_cast<double>(dense_cur)) /
+                                                                                static_cast<double>(dense_keep)));
+                                exported_points[k] = exported_points[src];
+                                exported_points[k].id = static_cast<uint64_t>(k + 1);
+                            }
+                            exported_points.resize(dense_keep);
+                        }
+                        for (size_t s = 0; s < max_sparse_budget; ++s) {
+                            const size_t src = max_sparse_budget == accepted_sparse.size()
+                                                   ? s
+                                                   : std::min(accepted_sparse.size() - 1,
+                                                              static_cast<size_t>((static_cast<double>(s) * static_cast<double>(accepted_sparse.size())) /
+                                                                                  static_cast<double>(max_sparse_budget)));
+                            const auto& c = accepted_sparse[src];
+                            ColmapPoint3D pt;
+                            pt.id = static_cast<uint64_t>(exported_points.size() + 1);
+                            pt.xyz = {c.p_out.x, c.p_out.y, c.p_out.z};
+                            pt.rgb = c.rgb;
+                            pt.normal = c.normal;
+                            pt.has_normal = exported_any_normals;
+                            exported_points.push_back(pt);
+                        }
+                        LOG_INFO("COLMAP export: supplemented {} uncovered sparse background landmarks", max_sparse_budget);
+                    }
                 }
             }
         }

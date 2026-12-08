@@ -1363,3 +1363,180 @@ TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
 
     fs::remove_all(root);
 }
+
+TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotatedNormals) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_bg_supplement";
+    fs::remove_all(root);
+    fs::create_directories(root / "src");
+    const auto img0 = root / "src" / "f0.png";
+    const auto img1 = root / "src" / "f1.png";
+    {
+        auto rgb = lfs::core::Tensor::full({32, 32, 3}, 100.f, lfs::core::Device::CPU, lfs::core::DataType::Float32)
+                       .to(lfs::core::DataType::UInt8);
+        lfs::core::save_image(img0, rgb);
+        lfs::core::save_image(img1, rgb);
+    }
+
+    lfs::slam::Snapshot state;
+    state.image_width = 32;
+    state.image_height = 32;
+    state.fx = 25.0;
+    state.fy = 25.0;
+    state.cx = 16.0;
+    state.cy = 16.0;
+    state.gravity_leveling = true;
+    state.gravity_alignment.available = true;
+    // 90 deg rotation around Z so normal rotation by R_align is non-trivial.
+    state.gravity_alignment.rotation = glm::dmat3(0.0, 1.0, 0.0,
+                                                  -1.0, 0.0, 0.0,
+                                                  0.0, 0.0, 1.0);
+    // Cameras span 2.0 along X in world space -> cam_span = 2.0, min_interior_dist = 1.1.
+    for (int i = 0; i < 2; ++i) {
+        lfs::slam::CameraSample c;
+        c.id = uint32_t(i + 1);
+        c.image_path = i == 0 ? img0 : img1;
+        c.image_width = 32;
+        c.image_height = 32;
+        c.center = glm::dvec3(i == 0 ? -1.0 : 1.0, 0.0, 0.0);
+        state.cameras.push_back(c);
+    }
+
+    // Dense foreground cluster near (0, 0, 2.0) (>= 1000 points so COLMAP export selects dense depth cloud).
+    constexpr size_t kDense = 1024;
+    std::vector<float> d_pts, d_nrm, d_col;
+    d_pts.reserve(kDense * 3);
+    d_nrm.reserve(kDense * 3);
+    d_col.reserve(kDense * 3);
+    for (size_t i = 0; i < kDense; ++i) {
+        d_pts.insert(d_pts.end(), {float(i % 32) * 0.01f, float(i / 32) * 0.01f, 2.0f});
+        d_nrm.insert(d_nrm.end(), {0.0f, 0.0f, -1.0f});
+        d_col.insert(d_col.end(), {0.3f, 0.5f, 0.2f});
+    }
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::from_vector(d_col, {kDense, 3}, lfs::core::Device::CPU);
+
+    // Sparse landmarks (positions in raw world space before R_align):
+    // Remember R_align maps (x, y, z) -> (-y, x, z) (col-major glm::dmat3), so in output coords:
+    //   out_y = raw_x. Therefore negative out_y (high elevation up) corresponds to negative raw_x!
+    std::vector<float> s_pts, s_nrm, s_col, s_par;
+    std::vector<int32_t> s_trk;
+    auto push_sparse = [&](float x, float y, float z, float nx, float ny, float nz,
+                           float r, float g, float b, int32_t trk, float par) {
+        s_pts.insert(s_pts.end(), {x, y, z});
+        s_nrm.insert(s_nrm.end(), {nx, ny, nz});
+        s_col.insert(s_col.end(), {r, g, b});
+        s_trk.push_back(trk);
+        s_par.push_back(par);
+    };
+    // 1) Good clustered far background tree (4 points in one cluster cell, track >= 4, parallax >= 1.5, green):
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 4.0f + float(i) * 0.02f, 1.0f, 0.0f, 0.0f, 0.20f, 0.45f, 0.15f, 6, 4.0f);
+    // 2) Low-track cluster (track = 2 < 4) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 2, 4.0f);
+    // 3) Low-parallax cluster (parallax = 0.5 < 1.5) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, -2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 8, 0.5f);
+    // 4) Interior cluster inside 0.55 * cam_span (dist = 0.3 < 1.1) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 0.3f + float(i) * 0.01f, 0.0f, 0.0f, -1.0f, 0.35f, 0.35f, 0.35f, 8, 5.0f);
+    // 5) High-elevation bright overcast sky cluster (out_y = raw_x = -3.0 -> sin_elev = 0.75 > 0.22) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(-3.0f, 0.0f, 2.5f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.90f, 0.92f, 0.94f, 12, 6.0f);
+
+    const size_t sn = s_trk.size();
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    state.point_normals = lfs::core::Tensor::from_vector(s_nrm, {sn, 3}, lfs::core::Device::CPU);
+    state.colors = lfs::core::Tensor::from_vector(s_col, {sn, 3}, lfs::core::Device::CPU);
+    state.point_track_lengths = lfs::core::Tensor::from_vector(s_trk, {sn}, lfs::core::Device::CPU);
+    state.point_parallax_deg = lfs::core::Tensor::from_vector(s_par, {sn}, lfs::core::Device::CPU);
+
+    const auto out_dir = root / "out";
+    lfs::slam::exportColmapDataset(state, out_dir, 10000);
+
+    // Read exported PLY and verify ONLY the kDense dense points + 4 good far green points were exported,
+    // and that every point has a valid non-zero unit normal rotated by R_align.
+    std::ifstream ply(out_dir / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ASSERT_TRUE(ply.is_open());
+    std::string line;
+    size_t vertex_count = 0;
+    size_t stride = 0;
+    std::map<std::string, size_t> prop_offset;
+    while (std::getline(ply, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind("element vertex ", 0) == 0) {
+            vertex_count = std::stoull(line.substr(15));
+        } else if (line.rfind("property ", 0) == 0) {
+            std::istringstream iss(line);
+            std::string kw, type, name;
+            iss >> kw >> type >> name;
+            prop_offset[name] = stride;
+            stride += (type == "uchar" || type == "uint8") ? 1u : (type == "double" ? 8u : 4u);
+        } else if (line == "end_header") {
+            break;
+        }
+    }
+    ASSERT_TRUE(prop_offset.contains("nx") && prop_offset.contains("ny") && prop_offset.contains("nz"));
+    ASSERT_TRUE(prop_offset.contains("red") && prop_offset.contains("green"));
+    EXPECT_EQ(vertex_count, kDense + 4u);
+
+    // Verify rotated normals of the 4 appended sparse points: R_align * (1, 0, 0) = (0, 1, 0).
+    std::vector<uint8_t> raw(vertex_count * stride);
+    ply.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(ply.good());
+    for (size_t i = kDense; i < vertex_count; ++i) {
+        const uint8_t* vptr = raw.data() + i * stride;
+        float nx = 0.f, ny = 0.f, nz = 0.f;
+        std::memcpy(&nx, vptr + prop_offset["nx"], sizeof(float));
+        std::memcpy(&ny, vptr + prop_offset["ny"], sizeof(float));
+        std::memcpy(&nz, vptr + prop_offset["nz"], sizeof(float));
+        const uint8_t r = vptr[prop_offset["red"]];
+        const uint8_t g = vptr[prop_offset["green"]];
+        EXPECT_NEAR(nx, 0.0f, 1e-4f);
+        EXPECT_NEAR(ny, 1.0f, 1e-4f);
+        EXPECT_NEAR(nz, 0.0f, 1e-4f);
+        EXPECT_GT(g, r);
+    }
+
+    // LiDAR mode (state.visual_points valid) must skip the sparse supplement completely.
+    state.visual_points = state.points;
+    const auto out_lidar = root / "out_lidar";
+    lfs::slam::exportColmapDataset(state, out_lidar, 10000);
+    std::ifstream ply_l(out_lidar / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t lidar_count = 0;
+    while (std::getline(ply_l, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            lidar_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(lidar_count, kDense);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamRigDepthSchedule, MonoAdmissionFillsEarlierUncoveredHoles) {
+    using namespace lfs::slam;
+    std::vector<RigDepthAdmissionCamera> cameras;
+    for (uint32_t i = 0; i < 6; ++i) {
+        RigDepthAdmissionCamera c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 2.0; // 0, 2, 4, 6, 8, 10
+        c.depth_rectified = false;
+        c.has_anchors = true;
+        c.has_image = true;
+        c.periodic_depth_sample = true;
+        c.gate_supply = true;
+        cameras.push_back(c);
+    }
+    // Simulate tracker racing ahead so t=0 and t=10 are already admitted (last_admitted_time = 10.0).
+    // Earlier uncovered keyframes at t=2, 4, 6, 8 must NOT be orphaned.
+    const std::set<uint32_t> admitted = {1u, 6u};
+    const auto pick = rigSelectDepthAdmission(cameras, admitted, {}, UINT32_MAX, UINT32_MAX,
+                                              /*gap=*/0.4, /*last_admitted_time=*/10.0, {}, false);
+    EXPECT_EQ(pick.kind, RigDepthAdmissionKind::TemporalSpacing);
+    EXPECT_EQ(pick.id, 2u);
+}

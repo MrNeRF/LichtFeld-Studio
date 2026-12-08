@@ -245,6 +245,7 @@ namespace lfs::slam::engine {
             std::vector<uint32_t> cand_group;
             int streak = 1;
             double log_scale = 0.0;
+            Sim3 world_warp; // T_cand_wc * S_cur_from_cand^{-1} * T_cur_cw
         };
         mutable std::mutex receipt_mutex_;
         std::vector<LoopReceipt> loop_receipts_;
@@ -308,6 +309,7 @@ namespace lfs::slam::engine {
         CachedGpsAnchor live_gps_anchor_;
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
+        int early_mono_calib_passes_ = 0;
     };
 
 } // namespace lfs::slam::engine

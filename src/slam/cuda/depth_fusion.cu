@@ -70,6 +70,7 @@ namespace lfs::slam {
             const float* confidence;
             int width, height;
             float fx, fy, cx, cy;
+            float median_depth;
             float rotation[9], center[3];
             int neighbors[8], count;
             int physical_image;
@@ -228,12 +229,23 @@ namespace lfs::slam {
                     capture[row].evaluated = 1;
                 normal = rotate(v, normal);
                 world = add(rotate(v, pc), read3(v.center));
-                int support_count = 0, supporting_images[8], refined_support = -1;
+                int support_count = 0, high_parallax_supports = 0, supporting_images[8], refined_support = -1;
+                int see_through_count = 0, see_through_images[8];
                 float supporting_z[8];
                 float min_supporter_parallax_cos = 1.f;
                 bool disagreement_rejected = false;
                 const float3 from_source = sub(world, read3(v.center));
                 const float from_source_len2 = dot(from_source, from_source);
+                // Per-view median depth keeps fusion scale-relative and 100% invariant to scene_span
+                // so incremental contribution caching matches full rebuilds bit-for-bit.
+                const float view_scale = (v.median_depth > 1e-4f && isfinite(v.median_depth)) ? v.median_depth : 1.f;
+                const float min_far_z = 1.5f * view_scale;
+                const float min_far_baseline = 0.06f * view_scale;
+                const float min_far_baseline2 = min_far_baseline * min_far_baseline;
+                const bool far_pixel = z >= min_far_z;
+                const int src_r = v.rgb[3 * pixel + 0];
+                const int src_g = v.rgb[3 * pixel + 1];
+                const int src_b = v.rgb[3 * pixel + 2];
                 for (int k = 0; k < v.count; ++k) {
                     const View other = views[v.neighbors[k]];
                     const float3 q = inverse_rotate(other, sub(world, read3(other.center)));
@@ -255,31 +267,59 @@ namespace lfs::slam {
                         duplicate |= supporting_images[n] == other.physical_image;
                     if (duplicate)
                         continue;
-                    // Require genuine parallax between viewpoints so consecutive correlated
-                    // monocular depth predictions (or distant sky planes) cannot self-confirm.
+                    // Require genuine parallax for near/mid surfaces so adjacent correlated frames cannot
+                    // self-confirm, while permitting multi-view far-field background surfaces down to 0.40 deg
+                    // when backed by a wide camera baseline and tight RGB + normal agreement.
                     float parallax_cos = 1.f;
+                    bool low_parallax_far = false;
+                    const float3 from_other = sub(world, read3(other.center));
+                    const float from_other_len2 = dot(from_other, from_other);
                     if (has_surface_guards(checks.surface_policy)) {
-                        const float3 from_other = sub(world, read3(other.center));
-                        const float denom = from_source_len2 * dot(from_other, from_other);
+                        const float denom = from_source_len2 * from_other_len2;
                         if (!(denom > 1e-12f) || !isfinite(denom))
                             continue;
                         parallax_cos = dot(from_source, from_other) * rsqrtf(denom);
-                        if (!isfinite(parallax_cos) || parallax_cos > 0.9993908f) // cos(2.0 deg)
+                        if (!isfinite(parallax_cos) || parallax_cos > 0.9999756f) // cos(0.40 deg)
                             continue;
+                        if (parallax_cos > 0.9996573f) { // < 1.5 deg parallax -> far-field mode
+                            const float3 baseline_vec = sub(read3(other.center), read3(v.center));
+                            if (!far_pixel || dot(baseline_vec, baseline_vec) < min_far_baseline2)
+                                continue;
+                            const int l1 = abs(int(other.rgb[3 * op + 0]) - src_r) +
+                                           abs(int(other.rgb[3 * op + 1]) - src_g) +
+                                           abs(int(other.rgb[3 * op + 2]) - src_b);
+                            if (l1 > 65)
+                                continue;
+                            low_parallax_far = true;
+                        }
                     }
-                    if (d > q.z * 1.15f) {
-                        if (has_surface_guards(checks.surface_policy))
-                            disagreement_rejected = true;
+                    const float see_through_ratio = far_pixel ? 1.10f : 1.08f;
+                    if (d > q.z * see_through_ratio) {
+                        if (has_surface_guards(checks.surface_policy)) {
+                            if (d > q.z * 1.15f)
+                                disagreement_rejected = true;
+                            if (from_other_len2 > 1e-12f) {
+                                const float ray_cos = fabsf(dot(normal, from_other) * rsqrtf(from_other_len2));
+                                if (ray_cos >= 0.30f) {
+                                    bool dup_st = false;
+                                    for (int s = 0; s < see_through_count; ++s)
+                                        dup_st |= see_through_images[s] == other.physical_image;
+                                    if (!dup_st && see_through_count < 8)
+                                        see_through_images[see_through_count++] = other.physical_image;
+                                }
+                            }
+                        }
                         continue;
                     }
-                    if (q.z > d * 1.06f || d > q.z * 1.06f)
+                    const float max_depth_ratio = low_parallax_far ? 1.04f : 1.06f;
+                    if (q.z > d * max_depth_ratio || d > q.z * max_depth_ratio)
                         continue;
                     float3 n2 = read3(other.normal + 3 * op);
                     const float n2_length = dot(n2, n2);
                     if (!isfinite(n2_length) || n2_length < 1e-12f)
                         continue;
                     n2 = rotate(other, mul(n2, rsqrtf(n2_length)));
-                    if (fabsf(dot(normal, n2)) <= .8f)
+                    if (fabsf(dot(normal, n2)) <= (low_parallax_far ? .88f : .80f))
                         continue;
                     const float3 measured = make_float3((u - other.cx) * d / other.fx, (w - other.cy) * d / other.fy, d);
                     const float3 back = inverse_rotate(v, sub(add(rotate(other, measured), read3(other.center)), read3(v.center)));
@@ -294,6 +334,8 @@ namespace lfs::slam {
                     }
                     supporting_images[support_count] = other.physical_image;
                     supporting_z[support_count++] = parameter;
+                    if (!low_parallax_far)
+                        ++high_parallax_supports;
                     if (parallax_cos < min_supporter_parallax_cos)
                         min_supporter_parallax_cos = parallax_cos;
                     if (has_anchors(checks.surface_policy) && other.confidence && other.confidence[op] == 1.f && refined_support < 0)
@@ -309,6 +351,25 @@ namespace lfs::slam {
                         if (capture)
                             capture[row].dropped_three_percent = 1;
                     }
+                    return;
+                }
+                // Low-parallax far-field surfaces must be corroborated by at least 2 distinct views.
+                if (has_surface_guards(checks.surface_policy) && high_parallax_supports == 0 && support_count < 2) {
+                    atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
+                    if (capture)
+                        capture[row].dropped_single_support = 1;
+                    return;
+                }
+                const bool source_refined = has_anchors(checks.surface_policy) && v.confidence && v.confidence[pixel] == 1.f;
+                // Reject floating/doubled ghost pixels seen cleanly through by a strict majority of distinct neighbors.
+                const bool ghost_see_through =
+                    (source_refined || far_pixel)
+                        ? (see_through_count >= 3 && see_through_count > support_count)
+                        : (see_through_count >= 2 && see_through_count > support_count);
+                if (has_surface_guards(checks.surface_policy) && ghost_see_through) {
+                    atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                    if (capture)
+                        capture[row].dropped_three_percent = 1;
                     return;
                 }
                 float consensus[9];
@@ -336,16 +397,17 @@ namespace lfs::slam {
                     }
                     return;
                 }
-                const bool source_refined = has_anchors(checks.surface_policy) && v.confidence && v.confidence[pixel] == 1.f;
                 const bool anchor = source_refined || refined_support >= 0;
-                const float deposit_z = source_refined ? z : refined_support >= 0 ? supporting_z[refined_support]
-                                                                                  : consensus_z;
+                const float deposit_z = support_count >= 2
+                                            ? (source_refined ? .5f * (z + consensus_z) : consensus_z)
+                                            : (source_refined ? z : refined_support >= 0 ? supporting_z[refined_support]
+                                                                                         : consensus_z);
                 const float3 deposit_pc = mul(make_float3((x - v.cx) / v.fx, (y - v.cy) / v.fy, 1.f), deposit_z);
                 world = add(rotate(v, deposit_pc), read3(v.center));
                 single_support = support_count == 1 && v.candidate_images >= 2;
                 const bool weak_single_support =
                     disagreement_rejected ||
-                    (!anchor && has_surface_guards(checks.surface_policy) && min_supporter_parallax_cos > 0.9986295f); // cos(3.0 deg)
+                    (!anchor && has_surface_guards(checks.surface_policy) && min_supporter_parallax_cos > 0.9990482f); // cos(2.5 deg)
                 if (drops_single_support(checks.surface_policy, v.candidate_images) && single_support &&
                     weak_single_support) {
                     atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
@@ -356,10 +418,14 @@ namespace lfs::slam {
                 if (single_support)
                     weight *= kSingleSupportWeight;
                 if (has_anchors(checks.surface_policy) && anchor) {
+                    weight *= 1.5f;
                     atomicAdd(support_histogram + kAnchorDeposit, 1ull);
                     if (capture)
                         capture[row].anchor = 1;
                 }
+                // Favor closer, higher-precision camera observations relative to view_scale
+                // when blending shared voxels (invariant to global scene_span).
+                weight /= (deposit_z / view_scale + .25f);
                 record_consensus_displacement(consensus_displacements, displacement_count,
                                               displacement_capacity, displacement_stride, displacement);
                 if (capture)
@@ -570,6 +636,28 @@ namespace lfs::slam {
             }
         }
 
+        float compute_view_median_depth(const Tensor& depth) {
+            if (!depth.is_valid() || depth.dtype() != DataType::Float32 || depth.numel() == 0)
+                return 1.f;
+            const Tensor cpu = (depth.device() == Device::CPU && depth.is_contiguous())
+                                   ? depth
+                                   : depth.to(Device::CPU).contiguous();
+            const float* ptr = cpu.ptr<float>();
+            const size_t n = cpu.numel();
+            const size_t stride = std::max<size_t>(1, n / 2048);
+            std::vector<float> samples;
+            samples.reserve(std::min<size_t>(n, 2048));
+            for (size_t i = 0; i < n; i += stride) {
+                const float z = ptr[i];
+                if (std::isfinite(z) && z > 1e-4f)
+                    samples.push_back(z);
+            }
+            if (samples.empty())
+                return 1.f;
+            const size_t mid = samples.size() / 2;
+            std::nth_element(samples.begin(), samples.begin() + mid, samples.end());
+            return samples[mid];
+        }
         constexpr float kInitialResolutionDiv = 700.f;
         cudaStream_t current_stream() { return core::getCurrentCUDAStream(); }
         void home_cuda(Tensor& tensor, cudaStream_t stream) {
@@ -848,58 +936,267 @@ namespace lfs::slam {
             t = dot(d, n);
             return isfinite(t);
         }
+        __device__ bool consolidation_cylinder_neighbour(const float* points, const float* normals, int id, float3 p, float3 n,
+                                                         float tan_radius_squared, float normal_radius, float min_normal_dot,
+                                                         float3& q, float3& qn, float& t, float& tan_sq) {
+            q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
+            const float3 d = sub(q, p);
+            const float d2 = dot(d, d);
+            t = dot(d, n);
+            if (!isfinite(t) || fabsf(t) > normal_radius)
+                return false;
+            tan_sq = d2 - t * t;
+            if (!isfinite(tan_sq) || tan_sq > tan_radius_squared)
+                return false;
+            qn = normalize_consolidation(make_float3(normals[3 * id], normals[3 * id + 1], normals[3 * id + 2]));
+            if (dot(qn, qn) < .5f || dot(n, qn) <= min_normal_dot)
+                return false;
+            return true;
+        }
+        struct ConsolidationHashView {
+            const int64_t* unique_keys = nullptr;
+            const int* starts = nullptr;
+            const int* sorted_indices = nullptr;
+            int unique_count = 0;
+            float cell_side = 0.f;
+        };
+        constexpr int kMaxConsolidationHashLevels = 4;
+        struct ConsolidationHashPyramid {
+            ConsolidationHashView levels[kMaxConsolidationHashLevels]{};
+            int count = 0;
+        };
+        struct CylinderCellQuery {
+            ConsolidationHashView hash;
+            int x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
+            float tan_radius = 0.f;
+            float normal_radius = 0.f;
+        };
+        __device__ ConsolidationHashView consolidation_select_sphere_hash(
+            const ConsolidationHashPyramid& pyramid, float radius) {
+            int chosen = pyramid.count - 1;
+            for (int lvl = 0; lvl < pyramid.count; ++lvl) {
+                if (pyramid.levels[lvl].unique_count > 0 && radius <= pyramid.levels[lvl].cell_side) {
+                    chosen = lvl;
+                    break;
+                }
+            }
+            return pyramid.levels[chosen];
+        }
+        __device__ CylinderCellQuery consolidation_select_cylinder_query(
+            const ConsolidationHashPyramid& pyramid,
+            float3 p, float3 n0, float3 origin, float desired_tan_r, float desired_norm_r) {
+            CylinderCellQuery q{};
+            const float norm_r = fmaxf(desired_norm_r, desired_tan_r);
+            int chosen = pyramid.count - 1;
+            for (int lvl = 0; lvl < pyramid.count; ++lvl) {
+                const float cs = pyramid.levels[lvl].cell_side;
+                if (pyramid.levels[lvl].unique_count > 0 && cs > 0.f &&
+                    desired_tan_r <= cs * 1.15f && norm_r <= cs * 2.75f) {
+                    chosen = lvl;
+                    break;
+                }
+            }
+            q.hash = pyramid.levels[chosen];
+            const float cs = q.hash.cell_side;
+            q.tan_radius = fminf(desired_tan_r, cs * 1.15f);
+            q.normal_radius = fminf(norm_r, cs * 2.75f);
+            const float hx = q.tan_radius * sqrtf(fmaxf(0.f, 1.f - n0.x * n0.x)) + q.normal_radius * fabsf(n0.x);
+            const float hy = q.tan_radius * sqrtf(fmaxf(0.f, 1.f - n0.y * n0.y)) + q.normal_radius * fabsf(n0.y);
+            const float hz = q.tan_radius * sqrtf(fmaxf(0.f, 1.f - n0.z * n0.z)) + q.normal_radius * fabsf(n0.z);
+            const int cx = int(floorf((p.x - origin.x) / cs));
+            const int cy = int(floorf((p.y - origin.y) / cs));
+            const int cz = int(floorf((p.z - origin.z) / cs));
+            constexpr int max_rad = 3;
+            q.x0 = max(cx - max_rad, int(floorf((p.x - hx - origin.x) / cs)));
+            q.x1 = min(cx + max_rad, int(floorf((p.x + hx - origin.x) / cs)));
+            q.y0 = max(cy - max_rad, int(floorf((p.y - hy - origin.y) / cs)));
+            q.y1 = min(cy + max_rad, int(floorf((p.y + hy - origin.y) / cs)));
+            q.z0 = max(cz - max_rad, int(floorf((p.z - hz - origin.z) / cs)));
+            q.z1 = min(cz + max_rad, int(floorf((p.z + hz - origin.z) / cs)));
+            return q;
+        }
+        __device__ bool consolidation_cell_intersects_cylinder(int gx, int gy, int gz, float3 p, float3 n0,
+                                                               float3 origin, float cell_side,
+                                                               float tan_radius, float normal_radius) {
+            const float3 center = make_float3(origin.x + (float(gx) + .5f) * cell_side,
+                                              origin.y + (float(gy) + .5f) * cell_side,
+                                              origin.z + (float(gz) + .5f) * cell_side);
+            const float3 d = sub(center, p);
+            const float half_n = 0.5f * cell_side * (fabsf(n0.x) + fabsf(n0.y) + fabsf(n0.z));
+            const float t = dot(d, n0);
+            if (fabsf(t) > normal_radius + half_n)
+                return false;
+            const float half_diag = 0.8660254f * cell_side;
+            const float tan_sq = fmaxf(0.f, dot(d, d) - t * t);
+            const float tan_lim = tan_radius + half_diag;
+            return tan_sq <= tan_lim * tan_lim;
+        }
+        __device__ void consolidation_tangent_basis(float3 n, float3& u, float3& v) {
+            const float3 ref = fabsf(n.y) > .9f ? make_float3(1.f, 0.f, 0.f) : make_float3(0.f, 1.f, 0.f);
+            u = normalize_consolidation(cross(n, ref));
+            v = normalize_consolidation(cross(n, u));
+        }
+        __device__ bool consolidation_colors_match(float3 rgb0, float count0, float3 rgb1, float count1,
+                                                   float max_l1, float max_chroma_l1) {
+            const float inv0 = 1.f / fmaxf(count0, 1.f);
+            const float inv1 = 1.f / fmaxf(count1, 1.f);
+            const float r0 = rgb0.x * inv0, g0 = rgb0.y * inv0, b0 = rgb0.z * inv0;
+            const float r1 = rgb1.x * inv1, g1 = rgb1.y * inv1, b1 = rgb1.z * inv1;
+            const float l1 = fabsf(r0 - r1) + fabsf(g0 - g1) + fabsf(b0 - b1);
+            const float s0 = r0 + g0 + b0 + 0.15f;
+            const float s1 = r1 + g1 + b1 + 0.15f;
+            const float chroma_l1 = fabsf(r0 / s0 - r1 / s1) + fabsf(g0 / s0 - g1 / s1) + fabsf(b0 / s0 - b1 / s1);
+            if (l1 < max_l1 && chroma_l1 < max_chroma_l1)
+                return true;
+            // Exposure/shadow/dual-lens gain shift on the same material preserves chromaticity
+            // while shifting luminance moderately; still rejects dark-vs-light distinct occluders.
+            return l1 < 1.65f * max_l1 && chroma_l1 < 0.65f * max_chroma_l1;
+        }
+        // Rotation-invariant 1D Fisher overlap along the centroid-difference axis in the tangent plane:
+        // disjoint steps/kerbs at any orientation yield D / (sigma0 + sigma1) >= 1.60, whereas
+        // stacked or partially-overlapping duplicate sheets yield <= 0.85.
+        __device__ bool consolidation_tangent_overlap_fisher(float count0, float u0, float v0, float uu0, float uv0, float vv0,
+                                                             float count1, float u1, float v1, float uu1, float uv1, float vv1,
+                                                             unsigned qocc0, unsigned qocc1, float min_overlap, float max_fisher) {
+            const int shared_q = __popc(qocc0 & qocc1);
+            const int nocc0 = __popc(qocc0), nocc1 = __popc(qocc1);
+            const float overlap_q = float(shared_q) / float(max(1, min(nocc0, nocc1)));
+            if (nocc0 < 2 || nocc1 < 2 || shared_q < 2 || overlap_q < min_overlap)
+                return false;
+            const float inv0 = 1.f / fmaxf(count0, 1.f);
+            const float inv1 = 1.f / fmaxf(count1, 1.f);
+            const float mu0 = u0 * inv0, mv0 = v0 * inv0;
+            const float mu1 = u1 * inv1, mv1 = v1 * inv1;
+            const float du = mu1 - mu0, dv = mv1 - mv0;
+            const float c00_0 = uu0 * inv0 - mu0 * mu0;
+            const float c01_0 = uv0 * inv0 - mu0 * mv0;
+            const float c11_0 = vv0 * inv0 - mv0 * mv0;
+            const float c00_1 = uu1 * inv1 - mu1 * mu1;
+            const float c01_1 = uv1 * inv1 - mu1 * mv1;
+            const float c11_1 = vv1 * inv1 - mv1 * mv1;
+            // Reject small distinct foreground objects (e.g. a small box top or climbing hold
+            // sitting on a much larger background slab) whose 2D tangent spread is far narrower.
+            const float tr0 = fmaxf(0.f, c00_0 + c11_0);
+            const float tr1 = fmaxf(0.f, c00_1 + c11_1);
+            if (fminf(tr0, tr1) < .25f * fmaxf(tr0, tr1))
+                return false;
+            const float dist = hypotf(du, dv);
+            if (dist <= 1e-6f)
+                return true;
+            const float ex = du / dist, ey = dv / dist;
+            const float var0 = fmaxf(0.f, c00_0 * ex * ex + 2.f * c01_0 * ex * ey + c11_0 * ey * ey);
+            const float var1 = fmaxf(0.f, c00_1 * ex * ex + 2.f * c01_1 * ex * ey + c11_1 * ey * ey);
+            return dist <= max_fisher * (sqrtf(var0) + sqrtf(var1));
+        }
+        template <typename Fn>
+        __device__ void consolidation_visit_cylinder_cells(const CylinderCellQuery& query, float3 p, float3 n0,
+                                                           float3 origin, unsigned cell_bound, bool test_intersect,
+                                                           Fn&& fn) {
+            for (int gz = query.z0; gz <= query.z1; ++gz)
+                for (int gy = query.y0; gy <= query.y1; ++gy)
+                    for (int gx = query.x0; gx <= query.x1; ++gx) {
+                        if (test_intersect &&
+                            !consolidation_cell_intersects_cylinder(gx, gy, gz, p, n0, origin, query.hash.cell_side,
+                                                                    query.tan_radius, query.normal_radius))
+                            continue;
+                        const int cell = consolidation_cell_lookup(consolidation_cell_key(gx, gy, gz),
+                                                                   query.hash.unique_keys, query.hash.unique_count);
+                        if (cell < 0)
+                            continue;
+                        const int begin = query.hash.starts[cell];
+                        const int available = query.hash.starts[cell + 1] - begin;
+                        const int selected = min(available, int(cell_bound));
+                        for (int j = 0; j < selected; ++j) {
+                            const int offset =
+                                available > selected
+                                    ? int((static_cast<uint64_t>(j) * static_cast<uint64_t>(available)) /
+                                          static_cast<uint64_t>(selected))
+                                    : j;
+                            fn(query.hash.sorted_indices[begin + offset]);
+                        }
+                    }
+        }
+        template <typename Fn>
+        __device__ void consolidation_visit_sphere_cells(const ConsolidationHashView& h, float3 p, float3 origin,
+                                                         float radius, unsigned cell_bound, Fn&& fn) {
+            const int cx = int(floorf((p.x - origin.x) / h.cell_side));
+            const int cy = int(floorf((p.y - origin.y) / h.cell_side));
+            const int cz = int(floorf((p.z - origin.z) / h.cell_side));
+            const int sr = min(3, max(1, int(ceilf(radius / fmaxf(h.cell_side, 1e-12f)))));
+            for (int dz = -sr; dz <= sr; ++dz)
+                for (int dy = -sr; dy <= sr; ++dy)
+                    for (int dx = -sr; dx <= sr; ++dx) {
+                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz),
+                                                                   h.unique_keys, h.unique_count);
+                        if (cell < 0)
+                            continue;
+                        const int begin = h.starts[cell];
+                        const int available = h.starts[cell + 1] - begin;
+                        const int selected = min(available, int(cell_bound));
+                        for (int j = 0; j < selected; ++j) {
+                            const int offset =
+                                available > selected
+                                    ? int((static_cast<uint64_t>(j) * static_cast<uint64_t>(available)) /
+                                          static_cast<uint64_t>(selected))
+                                    : j;
+                            if (!fn(h.sorted_indices[begin + offset]))
+                                return;
+                        }
+                    }
+        }
         __device__ int consolidation_group(float t, float c1, float c2) {
             return fabsf(t - c1) <= fabsf(t - c2) ? 0 : 1;
         }
         template <bool Covariance>
-        __device__ void consolidation_accumulate(const float* points, const float* normals, const int64_t* unique_keys,
-                                                 const int* starts, const int* sorted_indices, int unique_count,
-                                                 float3 p, float3 n, float3 origin, float cell_side, float radius,
-                                                 float3 mean, float3 previous_normal, float c1, float c2, int keep_group,
-                                                 bool robust, float robust_scale, unsigned cell_bound, float3& sum,
-                                                 float& weight_sum, float cov[6]) {
-            const float radius_squared = radius * radius, sigma_squared = fmaxf(.25f * radius_squared, 1e-20f);
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n, radius_squared, q, qn, t))
-                                continue;
-                            if (keep_group >= 0 && consolidation_group(t, c1, c2) != keep_group)
-                                continue;
-                            const float3 q_minus_p = sub(q, p);
-                            float weight = expf(-.5f * dot(q_minus_p, q_minus_p) / sigma_squared);
-                            if (robust) {
-                                const float residual = dot(sub(q, mean), previous_normal);
-                                const float scaled = residual / robust_scale;
-                                weight *= 1.f / (1.f + scaled * scaled);
-                            }
-                            if (!(weight > 0) || !isfinite(weight))
-                                continue;
-                            sum = add(sum, mul(q, weight));
-                            weight_sum += weight;
-                            if constexpr (Covariance) {
-                                const float3 d = sub(q, mean);
-                                cov[0] += weight * d.x * d.x;
-                                cov[1] += weight * d.x * d.y;
-                                cov[2] += weight * d.x * d.z;
-                                cov[3] += weight * d.y * d.y;
-                                cov[4] += weight * d.y * d.z;
-                                cov[5] += weight * d.z * d.z;
-                            }
-                        }
-                    }
+        __device__ void consolidation_accumulate(const float* points, const float* normals,
+                                                 const CylinderCellQuery& query,
+                                                 float3 p, float3 n, float3 origin,
+                                                 float3 mean, float3 previous_normal, float c1,
+                                                 float c2, int keep_group, bool tangent_only_weight,
+                                                 bool robust, float robust_scale,
+                                                 unsigned cell_bound, float3& sum, float& weight_sum, float cov[6]) {
+            const float radius_squared = query.tan_radius * query.tan_radius;
+            const float sigma_squared = fmaxf(.25f * radius_squared, 1e-20f);
+            const bool use_cylinder = query.normal_radius > query.tan_radius;
+            consolidation_visit_cylinder_cells(query, p, n, origin, cell_bound, use_cylinder, [&](int id) {
+                float3 q, qn;
+                float t = 0.f, tan_sq = 0.f;
+                if (use_cylinder) {
+                    if (!consolidation_cylinder_neighbour(points, normals, id, p, n, radius_squared,
+                                                          query.normal_radius, .8f, q, qn, t, tan_sq))
+                        return;
+                } else {
+                    if (!consolidation_neighbour(points, normals, id, p, n, radius_squared, q, qn, t))
+                        return;
+                    const float3 d = sub(q, p);
+                    tan_sq = fmaxf(0.f, dot(d, d) - t * t);
+                }
+                if (keep_group >= 0 && consolidation_group(t, c1, c2) != keep_group)
+                    return;
+                // Only weight spatially by tangent distance when explicitly merging two overlapping
+                // same-color drifted copies of one surface; unimodal points keep full 3D weighting
+                // so steps, kerbs, and small same-color features are never pulled into neighboring planes.
+                const float spatial_d2 = (use_cylinder && tangent_only_weight) ? tan_sq : (tan_sq + t * t);
+                float weight = expf(-.5f * spatial_d2 / sigma_squared);
+                if (robust) {
+                    const float residual = dot(sub(q, mean), previous_normal);
+                    const float scaled = residual / robust_scale;
+                    weight *= 1.f / (1.f + scaled * scaled);
+                }
+                if (!(weight > 0) || !isfinite(weight))
+                    return;
+                sum = add(sum, mul(q, weight));
+                weight_sum += weight;
+                if constexpr (Covariance) {
+                    const float3 d = sub(q, mean);
+                    cov[0] += weight * d.x * d.x;
+                    cov[1] += weight * d.x * d.y;
+                    cov[2] += weight * d.x * d.z;
+                    cov[3] += weight * d.y * d.y;
+                    cov[4] += weight * d.y * d.z;
+                    cov[5] += weight * d.z * d.z;
+                }
+            });
         }
         __device__ float3 consolidation_smallest_eigen(const float cov[6]) {
             float a[3][3] = {{cov[0], cov[1], cov[2]}, {cov[1], cov[3], cov[4]}, {cov[2], cov[4], cov[5]}};
@@ -939,12 +1236,12 @@ namespace lfs::slam {
                 column = 2;
             return normalize_consolidation(make_float3(v[0][column], v[1][column], v[2][column]));
         }
-        __global__ void consolidation_kernel(const float* points, const float* normals, size_t count,
-                                             const float* ranges, const float* radii, const int64_t* unique_keys,
-                                             const int* starts, const int* sorted_indices, int unique_count,
-                                             float3 origin, float cell_side, float separation_fraction,
+        __global__ void consolidation_kernel(const float* points, const float* normals, const float* colors, size_t count,
+                                             const float* ranges, const float* radii,
+                                             ConsolidationHashPyramid pyramid,
+                                             float3 origin, float normal_radius_fraction, float separation_fraction,
                                              unsigned cell_bound, float min_resultant, float scale_radius_fraction,
-                                             float scale_range_fraction, bool detect_bimodal,
+                                             float scale_range_fraction, bool detect_bimodal, bool accumulate_stats,
                                              float* output_points, float* output_normals,
                                              uint8_t* moved, uint8_t* coherent, uint8_t* bimodal, float* displacement) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -959,132 +1256,202 @@ namespace lfs::slam {
             output_normals[3 * i] = input_normal.x;
             output_normals[3 * i + 1] = input_normal.y;
             output_normals[3 * i + 2] = input_normal.z;
-            moved[i] = coherent[i] = bimodal[i] = 0;
-            displacement[i] = 0;
+            coherent[i] = 0;
+            bimodal[i] = 0;
+            if (!accumulate_stats) {
+                moved[i] = 0;
+                displacement[i] = 0;
+            }
             if (dot(n0, n0) < .5f || !(radii[i] > 0) || !isfinite(ranges[i]))
                 return;
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
-            const float radius_squared = radii[i] * radii[i];
+            const float desired_norm_r = fmaxf(radii[i], fmaxf(normal_radius_fraction, separation_fraction * 1.15f) * ranges[i]);
+            const CylinderCellQuery query = consolidation_select_cylinder_query(
+                pyramid, p, n0, origin, radii[i], desired_norm_r);
+            const float radius_squared = query.tan_radius * query.tan_radius;
             float3 normal_sum = make_float3(0, 0, 0);
             float normal_count = 0;
             float t_min = 1e30f, t_max = -1e30f;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            normal_sum = add(normal_sum, qn);
-                            normal_count += 1;
-                            t_min = fminf(t_min, t);
-                            t_max = fmaxf(t_max, t);
-                        }
-                    }
+            float t_sum = 0.f, t_sq_sum = 0.f;
+            consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                float3 q, qn;
+                float t, tan_sq;
+                if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                      query.normal_radius, .8f, q, qn, t, tan_sq))
+                    return;
+                normal_sum = add(normal_sum, qn);
+                normal_count += 1;
+                t_min = fminf(t_min, t);
+                t_max = fmaxf(t_max, t);
+                t_sum += t;
+                t_sq_sum += t * t;
+            });
             const float resultant = normal_count > 0 ? sqrtf(dot(normal_sum, normal_sum)) / normal_count : 0;
             if (normal_count < 8 || resultant < min_resultant)
                 return;
             coherent[i] = 1;
-            float c1 = t_min, c2 = t_max;
+            const float t_mean = t_sum / normal_count;
+            const float t_std = sqrtf(fmaxf(0.f, t_sq_sum / normal_count - t_mean * t_mean));
+            float c1 = t_std > 1e-6f ? (t_mean - t_std) : t_min;
+            float c2 = t_std > 1e-6f ? (t_mean + t_std) : t_max;
             int keep_group = -1;
-            if (detect_bimodal) {
+            bool merge_same_color = false;
+            float sep = 0.f;
+            if (detect_bimodal && (t_max - t_min) > separation_fraction * ranges[i]) {
                 for (int iteration = 0; iteration < 3; ++iteration) {
                     float sums[2] = {0, 0}, counts[2] = {0, 0};
-                    for (int dz = -1; dz <= 1; ++dz)
-                        for (int dy = -1; dy <= 1; ++dy)
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                                if (cell < 0)
-                                    continue;
-                                const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                                for (int j = 0; j < selected; ++j) {
-                                    const int offset = available > selected ? (j * available) / selected : j, id = sorted_indices[begin + offset];
-                                    float3 q, qn;
-                                    float t;
-                                    if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                        continue;
-                                    const int group = consolidation_group(t, c1, c2);
-                                    sums[group] += t;
-                                    counts[group] += 1;
-                                }
-                            }
+                    consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                        float3 q, qn;
+                        float t, tan_sq;
+                        if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                              query.normal_radius, .8f, q, qn, t, tan_sq))
+                            return;
+                        const int group = consolidation_group(t, c1, c2);
+                        sums[group] += t;
+                        counts[group] += 1;
+                    });
                     if (counts[0] > 0)
                         c1 = sums[0] / counts[0];
                     if (counts[1] > 0)
                         c2 = sums[1] / counts[1];
                 }
                 float count0 = 0, count1 = 0;
-                for (int dz = -1; dz <= 1; ++dz)
-                    for (int dy = -1; dy <= 1; ++dy)
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                            if (cell < 0)
-                                continue;
-                            const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                            for (int j = 0; j < selected; ++j) {
-                                const int offset = available > selected ? (j * available) / selected : j, id = sorted_indices[begin + offset];
-                                float3 q, qn;
-                                float t;
-                                if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                    continue;
-                                if (consolidation_group(t, c1, c2) == 0)
-                                    count0 += 1;
-                                else
-                                    count1 += 1;
-                            }
+                float var0 = 0, var1 = 0;
+                float u_sum0 = 0, v_sum0 = 0, uu_sum0 = 0, uv_sum0 = 0, vv_sum0 = 0;
+                float u_sum1 = 0, v_sum1 = 0, uu_sum1 = 0, uv_sum1 = 0, vv_sum1 = 0;
+                float3 nsum0 = make_float3(0, 0, 0), nsum1 = make_float3(0, 0, 0);
+                float3 rgb0 = make_float3(0, 0, 0), rgb1 = make_float3(0, 0, 0);
+                unsigned qocc0 = 0, qocc1 = 0;
+                float3 tu, tv;
+                consolidation_tangent_basis(n0, tu, tv);
+                const float inv_tan_span = 1.f / fmaxf(2.f * query.tan_radius, 1e-6f);
+                consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                    float3 q, qn;
+                    float t, tan_sq;
+                    if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                          query.normal_radius, .8f, q, qn, t, tan_sq))
+                        return;
+                    const int grp = consolidation_group(t, c1, c2);
+                    const float dt = grp == 0 ? (t - c1) : (t - c2);
+                    const float3 d = sub(q, p);
+                    const float du = dot(d, tu);
+                    const float dv = dot(d, tv);
+                    const int bu = max(0, min(2, int(floorf((du + query.tan_radius) * inv_tan_span * 3.f))));
+                    const int bv = max(0, min(2, int(floorf((dv + query.tan_radius) * inv_tan_span * 3.f))));
+                    const unsigned qbit = 1u << (bu * 3 + bv);
+                    if (grp == 0) {
+                        count0 += 1;
+                        var0 += dt * dt;
+                        u_sum0 += du;
+                        v_sum0 += dv;
+                        uu_sum0 += du * du;
+                        uv_sum0 += du * dv;
+                        vv_sum0 += dv * dv;
+                        nsum0 = add(nsum0, qn);
+                        qocc0 |= qbit;
+                        if (colors)
+                            rgb0 = add(rgb0, make_float3(colors[3 * id], colors[3 * id + 1], colors[3 * id + 2]));
+                    } else {
+                        count1 += 1;
+                        var1 += dt * dt;
+                        u_sum1 += du;
+                        v_sum1 += dv;
+                        uu_sum1 += du * du;
+                        uv_sum1 += du * dv;
+                        vv_sum1 += dv * dv;
+                        nsum1 = add(nsum1, qn);
+                        qocc1 |= qbit;
+                        if (colors)
+                            rgb1 = add(rgb1, make_float3(colors[3 * id], colors[3 * id + 1], colors[3 * id + 2]));
+                    }
+                });
+                sep = fabsf(c1 - c2);
+                if (sep > separation_fraction * ranges[i] && count0 >= .15f * normal_count && count1 >= .15f * normal_count) {
+                    // Require genuinely separated modes before splitting or declaring bimodality;
+                    // a single noisy/thick unimodal surface must collapse cleanly instead of being
+                    // artificially cleaved into two parallel planes by k-means.
+                    const float std0 = sqrtf(var0 / fmaxf(count0, 1.f));
+                    const float std1 = sqrtf(var1 / fmaxf(count1, 1.f));
+                    if ((std0 + std1) < .72f * sep) {
+                        const float3 nm0 = normalize_consolidation(nsum0), nm1 = normalize_consolidation(nsum1);
+                        // Require rotation-invariant 2D tangent overlap (rules out disjoint same-color steps/kerbs)
+                        // plus matching signed normal & exposure-tolerant chromaticity so stacked duplicate sheets merge.
+                        if (colors && dot(nm0, nm1) >= .88f &&
+                            consolidation_colors_match(rgb0, count0, rgb1, count1, .45f, .18f) &&
+                            sep <= normal_radius_fraction * ranges[i] &&
+                            consolidation_tangent_overlap_fisher(count0, u_sum0, v_sum0, uu_sum0, uv_sum0, vv_sum0,
+                                                                 count1, u_sum1, v_sum1, uu_sum1, uv_sum1, vv_sum1,
+                                                                 qocc0, qocc1, .45f, 1.15f)) {
+                            merge_same_color = true;
+                            keep_group = -1;
+                        } else {
+                            bimodal[i] = 1;
+                            keep_group = fabsf(c1) <= fabsf(c2) ? 0 : 1;
                         }
-                if (fabsf(c1 - c2) > separation_fraction * ranges[i] && count0 >= .15f * normal_count && count1 >= .15f * normal_count) {
-                    bimodal[i] = 1;
-                    keep_group = fabsf(c1) <= fabsf(c2) ? 0 : 1;
+                    }
                 }
             }
+            // Non-merge unimodal points use a spherical query so out-of-plane steps/features
+            // beyond tan_radius never bias local plane projection.
+            const CylinderCellQuery fit_query =
+                (merge_same_color || keep_group >= 0)
+                    ? query
+                    : consolidation_select_cylinder_query(pyramid, p, n0, origin, radii[i], radii[i]);
             float3 mean_sum = make_float3(0, 0, 0);
             float mean_weight = 0, unused_covariance[6]{};
-            consolidation_accumulate<false>(points, normals, unique_keys, starts, sorted_indices, unique_count, p, n0, origin, cell_side,
-                                            radii[i], make_float3(0, 0, 0), make_float3(0, 0, 0), c1, c2, keep_group, false, 1, cell_bound,
+            consolidation_accumulate<false>(points, normals, fit_query, p, n0, origin,
+                                            make_float3(0, 0, 0), make_float3(0, 0, 0), c1, c2, keep_group,
+                                            merge_same_color, false, 1, cell_bound,
                                             mean_sum, mean_weight, unused_covariance);
             if (!(mean_weight > 0) || !isfinite(mean_weight))
                 return;
             const float3 mean = mul(mean_sum, 1.f / mean_weight);
-            float3 unused_sum = make_float3(0, 0, 0);
-            float covariance_weight = 0, covariance[6]{};
-            consolidation_accumulate<true>(points, normals, unique_keys, starts, sorted_indices, unique_count, p, n0, origin, cell_side,
-                                           radii[i], mean, make_float3(0, 0, 0), c1, c2, keep_group, false, 1, cell_bound,
-                                           unused_sum, covariance_weight, covariance);
-            float3 fitted = consolidation_smallest_eigen(covariance);
-            if (dot(fitted, fitted) < .5f)
+            // Initialize plane normal from the coherent neighbor normal average (not raw covariance
+            // smallest eigenvector, which flips 90 deg sideways when parallel sheets have Var(t) >= Var(tan)).
+            float3 avg_normal = normalize_consolidation(normal_sum);
+            if (dot(avg_normal, avg_normal) < .5f)
                 return;
+            if (dot(avg_normal, n0) < 0)
+                avg_normal = mul(avg_normal, -1.f);
+            float3 fitted = avg_normal;
             float3 fit_mean = mean;
             for (int round = 0; round < 3; ++round) {
-                const float scale = fmaxf(scale_radius_fraction * radii[i], scale_range_fraction * ranges[i]);
+                const float base_scale = fmaxf(scale_radius_fraction * fit_query.tan_radius, scale_range_fraction * ranges[i]);
+                // When merging verified overlapping duplicate sheets, keep the Cauchy scale well above sep
+                // (2.0 * sep) so IRLS is strictly non-mode-seeking and collapses both sheets onto their
+                // shared consensus plane instead of pulling each sheet back onto itself.
+                const float scale = merge_same_color ? fmaxf(base_scale, 2.0f * sep) : base_scale;
                 float3 robust_sum = make_float3(0, 0, 0);
-                float robust_weight = 0, unused_robust_covariance[6]{};
-                consolidation_accumulate<false>(points, normals, unique_keys, starts, sorted_indices, unique_count, p, n0, origin, cell_side,
-                                                radii[i], fit_mean, fitted, c1, c2, keep_group, true, scale, cell_bound,
-                                                robust_sum, robust_weight, unused_robust_covariance);
+                float robust_weight = 0, robust_covariance[6]{};
+                // Exact single-pass IRLS: accumulate weighted sum and covariance about fit_mean,
+                // then shift covariance to next_mean via the parallel-axis theorem.
+                consolidation_accumulate<true>(points, normals, fit_query, p, n0, origin,
+                                               fit_mean, fitted, c1, c2, keep_group, merge_same_color,
+                                               true, scale, cell_bound,
+                                               robust_sum, robust_weight, robust_covariance);
                 if (!(robust_weight > 0) || !isfinite(robust_weight))
                     return;
-                fit_mean = mul(robust_sum, 1.f / robust_weight);
-                float3 unused_final_sum = make_float3(0, 0, 0);
-                float final_weight = 0, robust_covariance[6]{};
-                consolidation_accumulate<true>(points, normals, unique_keys, starts, sorted_indices, unique_count, p, n0, origin, cell_side,
-                                               radii[i], fit_mean, fitted, c1, c2, keep_group, true, scale, cell_bound,
-                                               unused_final_sum, final_weight, robust_covariance);
-                fitted = consolidation_smallest_eigen(robust_covariance);
-                if (dot(fitted, n0) < 0)
-                    fitted = mul(fitted, -1.f);
+                const float3 next_mean = mul(robust_sum, 1.f / robust_weight);
+                const float3 dm = sub(next_mean, fit_mean);
+                robust_covariance[0] -= robust_weight * dm.x * dm.x;
+                robust_covariance[1] -= robust_weight * dm.x * dm.y;
+                robust_covariance[2] -= robust_weight * dm.x * dm.z;
+                robust_covariance[3] -= robust_weight * dm.y * dm.y;
+                robust_covariance[4] -= robust_weight * dm.y * dm.z;
+                robust_covariance[5] -= robust_weight * dm.z * dm.z;
+                fit_mean = next_mean;
+                float3 cand_fitted = consolidation_smallest_eigen(robust_covariance);
+                if (dot(cand_fitted, cand_fitted) >= .5f && fabsf(dot(cand_fitted, avg_normal)) >= .85f) {
+                    if (dot(cand_fitted, n0) < 0)
+                        cand_fitted = mul(cand_fitted, -1.f);
+                    fitted = cand_fitted;
+                } else {
+                    fitted = avg_normal;
+                }
             }
             const float delta = dot(sub(fit_mean, p), fitted);
-            if (!isfinite(delta) || !isfinite(fitted.x) || !isfinite(fitted.y) || !isfinite(fitted.z))
+            const float max_delta = merge_same_color ? query.normal_radius : fit_query.tan_radius;
+            if (!isfinite(delta) || fabsf(delta) > max_delta ||
+                !isfinite(fitted.x) || !isfinite(fitted.y) || !isfinite(fitted.z))
                 return;
             output_points[3 * i] = p.x + delta * fitted.x;
             output_points[3 * i + 1] = p.y + delta * fitted.y;
@@ -1092,14 +1459,13 @@ namespace lfs::slam {
             output_normals[3 * i] = fitted.x;
             output_normals[3 * i + 1] = fitted.y;
             output_normals[3 * i + 2] = fitted.z;
-            displacement[i] = fabsf(delta);
+            displacement[i] += fabsf(delta);
             moved[i] = 1;
         }
         __global__ void consolidation_planar_sharpen_kernel(const float* points, const float* normals, size_t count,
                                                             const float* ranges, const float* radii,
-                                                            const int64_t* unique_keys, const int* starts,
-                                                            const int* sorted_indices, int unique_count,
-                                                            float3 origin, float cell_side, unsigned cell_bound,
+                                                            ConsolidationHashPyramid pyramid,
+                                                            float3 origin, unsigned cell_bound,
                                                             float min_resultant, float scale_radius_fraction,
                                                             float scale_range_fraction, const uint8_t* coherent,
                                                             const uint8_t* bimodal, float* output_points,
@@ -1121,71 +1487,64 @@ namespace lfs::slam {
             const float3 n0 = normalize_consolidation(input_normal);
             if (dot(n0, n0) < .5f || !(radii[i] > 0) || !isfinite(ranges[i]))
                 return;
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
-            const float radius_squared = radii[i] * radii[i];
+            const CylinderCellQuery query = consolidation_select_cylinder_query(
+                pyramid, p, n0, origin, radii[i], radii[i]);
+            const float radius_squared = query.tan_radius * query.tan_radius;
             const float sigma_squared = fmaxf(.25f * radius_squared, 1e-20f);
             float3 normal_sum = make_float3(0, 0, 0);
             float3 mean_sum = make_float3(0, 0, 0);
             float mean_weight = 0;
             float normal_count = 0;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            normal_sum = add(normal_sum, qn);
-                            normal_count += 1;
-                            const float3 q_minus_p = sub(q, p);
-                            const float weight = expf(-.5f * dot(q_minus_p, q_minus_p) / sigma_squared);
-                            if (weight > 0 && isfinite(weight)) {
-                                mean_sum = add(mean_sum, mul(q, weight));
-                                mean_weight += weight;
-                            }
-                        }
-                    }
+            consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, false, [&](int id) {
+                float3 q, qn;
+                float t;
+                if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
+                    return;
+                normal_sum = add(normal_sum, qn);
+                normal_count += 1;
+                const float3 q_minus_p = sub(q, p);
+                const float weight = expf(-.5f * dot(q_minus_p, q_minus_p) / sigma_squared);
+                if (weight > 0 && isfinite(weight)) {
+                    mean_sum = add(mean_sum, mul(q, weight));
+                    mean_weight += weight;
+                }
+            });
             const float resultant = normal_count > 0 ? sqrtf(dot(normal_sum, normal_sum)) / normal_count : 0;
             if (normal_count < 8 || resultant < min_resultant || !(mean_weight > 0) || !isfinite(mean_weight))
                 return;
             float3 fit_mean = mul(mean_sum, 1.f / mean_weight);
-            float3 fitted = normalize_consolidation(normal_sum);
-            if (dot(fitted, fitted) < .5f)
+            float3 avg_normal = normalize_consolidation(normal_sum);
+            if (dot(avg_normal, avg_normal) < .5f)
                 return;
-            if (dot(fitted, n0) < 0)
-                fitted = mul(fitted, -1.f);
-            const float scale = fmaxf(scale_radius_fraction * radii[i], scale_range_fraction * ranges[i]);
+            if (dot(avg_normal, n0) < 0)
+                avg_normal = mul(avg_normal, -1.f);
+            float3 fitted = avg_normal;
+            const float scale = fmaxf(scale_radius_fraction * query.tan_radius, scale_range_fraction * ranges[i]);
             for (int round = 0; round < 3; ++round) {
                 float3 robust_sum = make_float3(0, 0, 0);
                 float robust_weight = 0, unused_cov[6]{};
-                consolidation_accumulate<false>(points, normals, unique_keys, starts, sorted_indices, unique_count,
-                                                p, n0, origin, cell_side, radii[i], fit_mean, fitted, 0, 0, -1, true,
+                consolidation_accumulate<false>(points, normals, query,
+                                                p, n0, origin, fit_mean, fitted, 0, 0, -1, false, true,
                                                 scale, cell_bound, robust_sum, robust_weight, unused_cov);
                 if (!(robust_weight > 0) || !isfinite(robust_weight))
                     return;
                 fit_mean = mul(robust_sum, 1.f / robust_weight);
                 float3 unused_sum = make_float3(0, 0, 0);
                 float final_weight = 0, robust_cov[6]{};
-                consolidation_accumulate<true>(points, normals, unique_keys, starts, sorted_indices, unique_count,
-                                               p, n0, origin, cell_side, radii[i], fit_mean, fitted, 0, 0, -1, true,
+                consolidation_accumulate<true>(points, normals, query,
+                                               p, n0, origin, fit_mean, fitted, 0, 0, -1, false, true,
                                                scale, cell_bound, unused_sum, final_weight, robust_cov);
-                fitted = consolidation_smallest_eigen(robust_cov);
-                if (dot(fitted, fitted) < .5f)
-                    return;
-                if (dot(fitted, n0) < 0)
-                    fitted = mul(fitted, -1.f);
+                float3 cand_fitted = consolidation_smallest_eigen(robust_cov);
+                if (dot(cand_fitted, cand_fitted) >= .5f && fabsf(dot(cand_fitted, avg_normal)) >= .85f) {
+                    if (dot(cand_fitted, n0) < 0)
+                        cand_fitted = mul(cand_fitted, -1.f);
+                    fitted = cand_fitted;
+                } else {
+                    fitted = avg_normal;
+                }
             }
             const float delta = dot(sub(fit_mean, p), fitted);
-            if (!isfinite(delta) || fabsf(delta) > radii[i] ||
+            if (!isfinite(delta) || fabsf(delta) > query.tan_radius ||
                 !isfinite(fitted.x) || !isfinite(fitted.y) || !isfinite(fitted.z))
                 return;
             output_points[3 * i] = p.x + delta * fitted.x;
@@ -1198,193 +1557,203 @@ namespace lfs::slam {
             moved[i] = 1;
         }
         constexpr int kConsolidationCountBins = 1024;
-        __device__ void consolidation_tangent_basis(float3 n, float3& u, float3& v) {
-            const float3 ref = fabsf(n.y) > .9f ? make_float3(1.f, 0.f, 0.f) : make_float3(0.f, 1.f, 0.f);
-            u = normalize_consolidation(cross(n, ref));
-            v = normalize_consolidation(cross(n, u));
-        }
-        __global__ void consolidation_mark_kernel(const float* points, const float* normals, size_t count, const float* ranges,
-                                                  const float* radii, const int64_t* unique_keys, const int* starts,
-                                                  const int* sorted_indices, int unique_count, float3 origin, float cell_side,
-                                                  float separation_fraction, unsigned cell_bound, float minor_share_limit,
-                                                  float overlap_limit, int* neighbor_counts, uint8_t* minor_drop) {
+        __global__ void consolidation_mark_kernel(const float* points, const float* normals, const float* colors, size_t count,
+                                                  const float* ranges, const float* radii,
+                                                  ConsolidationHashPyramid pyramid,
+                                                  float3 origin, float normal_radius_fraction, float separation_fraction,
+                                                  unsigned cell_bound, float minor_share_limit, float overlap_limit,
+                                                  const uint32_t* through_margin, const uint32_t* support_counts,
+                                                  const float* support_weights, int* neighbor_counts, uint8_t* minor_drop) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count)
                 return;
-            neighbor_counts[i] = 0;
+            if (neighbor_counts)
+                neighbor_counts[i] = 0;
             const float3 p = make_float3(points[3 * i], points[3 * i + 1], points[3 * i + 2]);
             const float3 n0 = normalize_consolidation(make_float3(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]));
             if (dot(n0, n0) < .5f || !(radii[i] > 0) || !isfinite(ranges[i]))
                 return;
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
-            const float radius_squared = radii[i] * radii[i];
+            const float desired_norm_r = fmaxf(normal_radius_fraction * ranges[i], radii[i]);
+            const CylinderCellQuery query = consolidation_select_cylinder_query(
+                pyramid, p, n0, origin, radii[i], desired_norm_r);
+            const float radius_squared = query.tan_radius * query.tan_radius;
             int spatial_count = 0;
             float3 normal_sum = make_float3(0, 0, 0);
             float normal_count = 0;
             float t_min = 1e30f, t_max = -1e30f;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
-                            const float3 d = sub(q, p);
-                            if (dot(d, d) <= radius_squared)
-                                spatial_count += 1;
-                        }
-                    }
-            neighbor_counts[i] = spatial_count;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            normal_sum = add(normal_sum, qn);
-                            normal_count += 1;
-                            t_min = fminf(t_min, t);
-                            t_max = fmaxf(t_max, t);
-                        }
-                    }
+            float t_sum = 0.f, t_sq_sum = 0.f;
+            consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
+                const float3 d = sub(q, p);
+                if (dot(d, d) <= radius_squared)
+                    spatial_count += 1;
+                float3 q2, qn;
+                float t, tan_sq;
+                if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                      query.normal_radius, .88f, q2, qn, t, tan_sq))
+                    return;
+                normal_sum = add(normal_sum, qn);
+                normal_count += 1;
+                t_min = fminf(t_min, t);
+                t_max = fmaxf(t_max, t);
+                t_sum += t;
+                t_sq_sum += t * t;
+            });
+            if (neighbor_counts)
+                neighbor_counts[i] = spatial_count;
             const float resultant = normal_count > 0 ? sqrtf(dot(normal_sum, normal_sum)) / normal_count : 0;
-            if (normal_count < 8 || resultant < .9f)
+            if (normal_count < 8 || resultant < .9f || (t_max - t_min) < separation_fraction * ranges[i])
                 return;
-            float c1 = t_min, c2 = t_max;
-            for (int iteration = 0; iteration < 3; ++iteration) {
+            const float t_mean = t_sum / normal_count;
+            const float t_std = sqrtf(fmaxf(0.f, t_sq_sum / normal_count - t_mean * t_mean));
+            float c1 = t_std > 1e-6f ? (t_mean - t_std) : t_min;
+            float c2 = t_std > 1e-6f ? (t_mean + t_std) : t_max;
+            for (int iteration = 0; iteration < 4; ++iteration) {
                 float sums[2] = {0, 0}, counts[2] = {0, 0};
-                for (int dz = -1; dz <= 1; ++dz)
-                    for (int dy = -1; dy <= 1; ++dy)
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                            if (cell < 0)
-                                continue;
-                            const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                            for (int j = 0; j < selected; ++j) {
-                                const int offset = available > selected ? (j * available) / selected : j;
-                                const int id = sorted_indices[begin + offset];
-                                float3 q, qn;
-                                float t;
-                                if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                    continue;
-                                const int group = consolidation_group(t, c1, c2);
-                                sums[group] += t;
-                                counts[group] += 1;
-                            }
-                        }
+                consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                    float3 q, qn;
+                    float t, tan_sq;
+                    if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                          query.normal_radius, .88f, q, qn, t, tan_sq))
+                        return;
+                    const int group = consolidation_group(t, c1, c2);
+                    sums[group] += t;
+                    counts[group] += 1;
+                });
                 if (counts[0] > 0)
                     c1 = sums[0] / counts[0];
                 if (counts[1] > 0)
                     c2 = sums[1] / counts[1];
             }
+            const float sep = fabsf(c1 - c2);
+            if (!(sep >= separation_fraction * ranges[i]))
+                return;
             float count0 = 0, count1 = 0;
+            float var0 = 0, var1 = 0;
+            float u_sum0 = 0, v_sum0 = 0, uu_sum0 = 0, uv_sum0 = 0, vv_sum0 = 0;
+            float u_sum1 = 0, v_sum1 = 0, uu_sum1 = 0, uv_sum1 = 0, vv_sum1 = 0;
+            float through0 = 0, through1 = 0, sup0 = 0, sup1 = 0, sw0 = 0, sw1 = 0;
             float3 nsum0 = make_float3(0, 0, 0), nsum1 = make_float3(0, 0, 0);
-            float u_min = 1e30f, v_min = 1e30f, u_max = -1e30f, v_max = -1e30f;
+            float3 rgb0 = make_float3(0, 0, 0), rgb1 = make_float3(0, 0, 0);
+            unsigned qocc0 = 0, qocc1 = 0;
             float3 u, v;
             consolidation_tangent_basis(n0, u, v);
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            if (consolidation_group(t, c1, c2) == 0) {
-                                count0 += 1;
-                                nsum0 = add(nsum0, qn);
-                            } else {
-                                count1 += 1;
-                                nsum1 = add(nsum1, qn);
-                            }
-                            const float3 d = sub(q, p);
-                            const float tu = dot(d, u), tv = dot(d, v);
-                            u_min = fminf(u_min, tu);
-                            u_max = fmaxf(u_max, tu);
-                            v_min = fminf(v_min, tv);
-                            v_max = fmaxf(v_max, tv);
-                        }
-                    }
-            if (!(fabsf(c1 - c2) > separation_fraction * ranges[i] && count0 >= .15f * normal_count && count1 >= .15f * normal_count))
+            const float inv_tan_span = 1.f / fmaxf(2.f * query.tan_radius, 1e-6f);
+            consolidation_visit_cylinder_cells(query, p, n0, origin, cell_bound, true, [&](int id) {
+                float3 q, qn;
+                float t, tan_sq;
+                if (!consolidation_cylinder_neighbour(points, normals, id, p, n0, radius_squared,
+                                                      query.normal_radius, .88f, q, qn, t, tan_sq))
+                    return;
+                const int grp = consolidation_group(t, c1, c2);
+                const float dt = grp == 0 ? (t - c1) : (t - c2);
+                const float3 d = sub(q, p);
+                const float du = dot(d, u);
+                const float dv = dot(d, v);
+                const int bu = max(0, min(2, int(floorf((du + query.tan_radius) * inv_tan_span * 3.f))));
+                const int bv = max(0, min(2, int(floorf((dv + query.tan_radius) * inv_tan_span * 3.f))));
+                const unsigned qbit = 1u << (bu * 3 + bv);
+                if (grp == 0) {
+                    count0 += 1;
+                    var0 += dt * dt;
+                    u_sum0 += du;
+                    v_sum0 += dv;
+                    uu_sum0 += du * du;
+                    uv_sum0 += du * dv;
+                    vv_sum0 += dv * dv;
+                    nsum0 = add(nsum0, qn);
+                    qocc0 |= qbit;
+                    if (colors)
+                        rgb0 = add(rgb0, make_float3(colors[3 * id], colors[3 * id + 1], colors[3 * id + 2]));
+                    if (through_margin)
+                        through0 += float(through_margin[id]);
+                    if (support_counts)
+                        sup0 += float(support_counts[id]);
+                    if (support_weights)
+                        sw0 += support_weights[id];
+                } else {
+                    count1 += 1;
+                    var1 += dt * dt;
+                    u_sum1 += du;
+                    v_sum1 += dv;
+                    uu_sum1 += du * du;
+                    uv_sum1 += du * dv;
+                    vv_sum1 += dv * dv;
+                    nsum1 = add(nsum1, qn);
+                    qocc1 |= qbit;
+                    if (colors)
+                        rgb1 = add(rgb1, make_float3(colors[3 * id], colors[3 * id + 1], colors[3 * id + 2]));
+                    if (through_margin)
+                        through1 += float(through_margin[id]);
+                    if (support_counts)
+                        sup1 += float(support_counts[id]);
+                    if (support_weights)
+                        sw1 += support_weights[id];
+                }
+            });
+            if (!(count0 >= 4.f && count1 >= 4.f && count0 >= .12f * normal_count && count1 >= .12f * normal_count))
                 return;
-            const float minor_share = fminf(count0, count1) / fmaxf(count0 + count1, 1.f);
-            if (!(minor_share < minor_share_limit))
+            // Require two genuinely separated sheets rather than a uniformly thick foliage/bush cloud.
+            const float std0 = sqrtf(var0 / fmaxf(count0, 1.f));
+            const float std1 = sqrtf(var1 / fmaxf(count1, 1.f));
+            if ((std0 + std1) >= .72f * sep)
                 return;
             const float3 nmode0 = normalize_consolidation(nsum0), nmode1 = normalize_consolidation(nsum1);
-            if (dot(nmode0, nmode1) < .9f)
+            if (dot(nmode0, nmode1) < .88f)
                 return;
-            const float span_u = fmaxf(u_max - u_min, 1e-6f), span_v = fmaxf(v_max - v_min, 1e-6f);
-            unsigned occ0 = 0, occ1 = 0;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            const float3 d = sub(q, p);
-                            int bu = int(floorf((dot(d, u) - u_min) / span_u * 4.f));
-                            int bv = int(floorf((dot(d, v) - v_min) / span_v * 4.f));
-                            bu = max(0, min(3, bu));
-                            bv = max(0, min(3, bv));
-                            const unsigned bit = 1u << (bu * 4 + bv);
-                            if (consolidation_group(t, c1, c2) == 0)
-                                occ0 |= bit;
-                            else
-                                occ1 |= bit;
-                        }
-                    }
-            const int shared = __popc(occ0 & occ1), nocc0 = __popc(occ0), nocc1 = __popc(occ1);
-            const float overlap = float(shared) / float(max(1, min(nocc0, nocc1)));
-            if (overlap < overlap_limit)
+            if (!consolidation_tangent_overlap_fisher(count0, u_sum0, v_sum0, uu_sum0, uv_sum0, vv_sum0,
+                                                      count1, u_sum1, v_sum1, uu_sum1, uv_sum1, vv_sum1,
+                                                      qocc0, qocc1, overlap_limit, 1.20f))
                 return;
-            const int minor_group = count0 <= count1 ? 0 : 1;
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            float3 q, qn;
-                            float t;
-                            if (!consolidation_neighbour(points, normals, id, p, n0, radius_squared, q, qn, t))
-                                continue;
-                            if (consolidation_group(t, c1, c2) == minor_group)
-                                minor_drop[id] = 1;
-                        }
-                    }
-            if (consolidation_group(0.f, c1, c2) == minor_group)
+            const bool same_color_sheets =
+                colors && consolidation_colors_match(rgb0, count0, rgb1, count1, .45f, .18f);
+            int drop_group = -1;
+            if (through_margin && support_counts) {
+                const float mean_th0 = through0 / fmaxf(count0, 1.f);
+                const float mean_th1 = through1 / fmaxf(count1, 1.f);
+                const float tr0 = through0 / fmaxf(through0 + sup0, 1.f);
+                const float tr1 = through1 / fmaxf(through1 + sup1, 1.f);
+                if (mean_th0 >= .40f && tr0 > tr1 + .06f)
+                    drop_group = 0;
+                else if (mean_th1 >= .40f && tr1 > tr0 + .06f)
+                    drop_group = 1;
+            }
+            if (drop_group < 0 && support_weights && support_counts) {
+                const float msw0 = sw0 / fmaxf(count0, 1.f);
+                const float msw1 = sw1 / fmaxf(count1, 1.f);
+                if (sup1 > 0.f && msw1 > 1.25f * msw0)
+                    drop_group = 0;
+                else if (sup0 > 0.f && msw0 > 1.25f * msw1)
+                    drop_group = 1;
+            }
+            if (drop_group < 0) {
+                const float minor_share = fminf(count0, count1) / fmaxf(count0 + count1, 1.f);
+                if (minor_share < minor_share_limit)
+                    drop_group = count0 <= count1 ? 0 : 1;
+            }
+            if (drop_group < 0 && same_color_sheets) {
+                // Same signed normal, co-centered overlap, sharp separation, and matching chromaticity:
+                // drop the strictly weaker-supported drifted copy; balanced 40/60..50/50 sheets
+                // survive intact and merge cleanly onto their consensus plane in consolidation_kernel.
+                if (support_weights && support_counts) {
+                    const float msw0 = sw0 / fmaxf(count0, 1.f);
+                    const float msw1 = sw1 / fmaxf(count1, 1.f);
+                    if (sup1 > 0.f && msw1 > 1.08f * msw0)
+                        drop_group = 0;
+                    else if (sup0 > 0.f && msw0 > 1.08f * msw1)
+                        drop_group = 1;
+                }
+                if (drop_group < 0 && support_counts) {
+                    const float msup0 = sup0 / fmaxf(count0, 1.f);
+                    const float msup1 = sup1 / fmaxf(count1, 1.f);
+                    if (msup1 > 1.12f * msup0)
+                        drop_group = 0;
+                    else if (msup0 > 1.12f * msup1)
+                        drop_group = 1;
+                }
+            }
+            // Self-only deterministic drop: eliminates cross-thread races / symmetric double-deletion.
+            if (drop_group >= 0 && consolidation_group(0.f, c1, c2) == drop_group)
                 minor_drop[i] = 1;
         }
         __global__ void consolidation_count_histogram_kernel(const int* counts, size_t count, uint32_t* hist) {
@@ -1400,9 +1769,9 @@ namespace lfs::slam {
         }
         __global__ void consolidation_free_space_kernel(const float* points, const float* normals, size_t count,
                                                         const float* ranges, const float* radii, const int* neighbor_counts,
-                                                        const int* camera_ids, const float* cameras, const int64_t* unique_keys,
-                                                        const int* starts, const int* sorted_indices, int unique_count,
-                                                        float3 origin, float cell_side, unsigned cell_bound, int sparse_threshold,
+                                                        const int* camera_ids, const float* cameras,
+                                                        ConsolidationHashPyramid pyramid,
+                                                        float3 origin, unsigned cell_bound, int sparse_threshold,
                                                         unsigned ray_steps, float scene_span, uint8_t* free_drop, uint32_t* candidate_count) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count)
@@ -1422,38 +1791,28 @@ namespace lfs::slam {
                 return;
             const float cam_dist = ranges[i];
             const float margin = fmaxf(.5f * radii[i], .02f * ranges[i]);
-            const float max_d2 = 2.25f * radii[i] * radii[i];
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
-            for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cell = consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            if (id == int(i) || neighbor_counts[id] <= sparse_threshold)
-                                continue;
-                            const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
-                            const float3 delta = sub(q, p);
-                            if (dot(delta, delta) > max_d2)
-                                continue;
-                            const float3 qn = normalize_consolidation(make_float3(normals[3 * id], normals[3 * id + 1], normals[3 * id + 2]));
-                            if (dot(qn, qn) < .5f || dot(n0, qn) <= .8f)
-                                continue;
-                            const float3 rel = sub(q, camera);
-                            const float depth = dot(rel, ray);
-                            const float3 perp = sub(rel, mul(ray, depth));
-                            if (depth > cam_dist + margin && sqrtf(dot(perp, perp)) <= margin) {
-                                free_drop[i] = 1;
-                                return;
-                            }
-                        }
-                    }
+            const float search_radius = 1.5f * radii[i];
+            const float max_d2 = search_radius * search_radius;
+            const ConsolidationHashView h = consolidation_select_sphere_hash(pyramid, search_radius);
+            consolidation_visit_sphere_cells(h, p, origin, search_radius, cell_bound, [&](int id) -> bool {
+                if (id == int(i) || neighbor_counts[id] <= sparse_threshold)
+                    return true;
+                const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
+                const float3 delta = sub(q, p);
+                if (dot(delta, delta) > max_d2)
+                    return true;
+                const float3 qn = normalize_consolidation(make_float3(normals[3 * id], normals[3 * id + 1], normals[3 * id + 2]));
+                if (dot(qn, qn) < .5f || dot(n0, qn) <= .8f)
+                    return true;
+                const float3 rel = sub(q, camera);
+                const float depth = dot(rel, ray);
+                const float3 perp = sub(rel, mul(ray, depth));
+                if (depth > cam_dist + margin && sqrtf(dot(perp, perp)) <= margin) {
+                    free_drop[i] = 1;
+                    return false;
+                }
+                return true;
+            });
             (void)ray_steps;
             (void)scene_span;
         }
@@ -1497,7 +1856,7 @@ namespace lfs::slam {
                                                   float max_range_multiple, float median_range, float support_band,
                                                   float see_through_margin, float grazing_cosine, int depth_edge_px,
                                                   float depth_edge_relative, int incidence_margin, uint32_t* through_margin,
-                                                  uint32_t* support) {
+                                                  uint32_t* support, float* support_weight) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count)
                 return;
@@ -1507,6 +1866,7 @@ namespace lfs::slam {
             const float max_dist = fmaxf(max_range_multiple * nearest, 2.f * median_range);
             const float max_dist2 = max_dist * max_dist;
             unsigned margin = 0, agree = 0;
+            float w_agree = 0.f;
             for (int v = 0; v < n_cameras; ++v) {
                 const CarveCamera cam = cameras[v];
                 const float3 delta = sub(p, make_float3(cam.center[0], cam.center[1], cam.center[2]));
@@ -1529,6 +1889,11 @@ namespace lfs::slam {
                 const float base_margin = see_through_margin * pc.z;
                 if (fabsf(z_view - pc.z) <= band) {
                     ++agree;
+                    if (support_weight) {
+                        const float3 ray = normalize_consolidation(delta);
+                        const float cosine = fmaxf(.15f, fabsf(dot(n, ray)));
+                        w_agree += cosine / fmaxf(pc.z, 1e-4f);
+                    }
                     continue;
                 }
                 if (!(z_view > pc.z + base_margin))
@@ -1548,10 +1913,12 @@ namespace lfs::slam {
                 atomicAdd(through_margin + i, margin);
             if (agree)
                 atomicAdd(support + i, agree);
+            if (support_weight && w_agree > 0.f)
+                atomicAdd(support_weight + i, w_agree);
         }
         __global__ void carving_dense_kernel(const float* points, const float* normals, const float* radii, size_t count,
-                                             const int64_t* unique_keys, const int* starts, const int* sorted_indices,
-                                             int unique_count, float3 origin, float cell_side, unsigned cell_bound,
+                                             ConsolidationHashPyramid pyramid,
+                                             float3 origin, unsigned cell_bound,
                                              int dense_neighbors, float dense_dot, uint8_t* dense, uint32_t* dense_count,
                                              int count_cap) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1568,42 +1935,46 @@ namespace lfs::slam {
             const float3 n0 = normalize_consolidation(make_float3(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]));
             if (dot(n0, n0) < .5f)
                 return;
-            const int cx = int(floorf((p.x - origin.x) / cell_side));
-            const int cy = int(floorf((p.y - origin.y) / cell_side));
-            const int cz = int(floorf((p.z - origin.z) / cell_side));
+            const ConsolidationHashView h = consolidation_select_sphere_hash(pyramid, radii[i]);
             const float radius_squared = radii[i] * radii[i];
             int coherent = 0;
-            for (int dz = -1; dz <= 1 && coherent < limit; ++dz)
-                for (int dy = -1; dy <= 1 && coherent < limit; ++dy)
-                    for (int dx = -1; dx <= 1 && coherent < limit; ++dx) {
-                        const int cell =
-                            consolidation_cell_lookup(consolidation_cell_key(cx + dx, cy + dy, cz + dz), unique_keys, unique_count);
-                        if (cell < 0)
-                            continue;
-                        const int begin = starts[cell], available = starts[cell + 1] - begin, selected = min(available, int(cell_bound));
-                        for (int j = 0; j < selected && coherent < limit; ++j) {
-                            const int offset = available > selected ? (j * available) / selected : j;
-                            const int id = sorted_indices[begin + offset];
-                            if (id == int(i))
-                                continue;
-                            const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
-                            const float3 d = sub(q, p);
-                            if (dot(d, d) > radius_squared)
-                                continue;
-                            const float3 qn =
-                                normalize_consolidation(make_float3(normals[3 * id], normals[3 * id + 1], normals[3 * id + 2]));
-                            if (dot(qn, qn) < .5f || fabsf(dot(n0, qn)) < dense_dot)
-                                continue;
-                            ++coherent;
-                        }
-                    }
+            consolidation_visit_sphere_cells(h, p, origin, radii[i], cell_bound, [&](int id) -> bool {
+                if (id == int(i))
+                    return true;
+                const float3 q = make_float3(points[3 * id], points[3 * id + 1], points[3 * id + 2]);
+                const float3 d = sub(q, p);
+                if (dot(d, d) > radius_squared)
+                    return true;
+                const float3 qn =
+                    normalize_consolidation(make_float3(normals[3 * id], normals[3 * id + 1], normals[3 * id + 2]));
+                if (dot(qn, qn) < .5f || fabsf(dot(n0, qn)) < dense_dot)
+                    return true;
+                return ++coherent < limit;
+            });
             if (dense)
                 dense[i] = dense_neighbors > 0 && coherent >= dense_neighbors ? 1 : 0;
         }
-        __global__ void carving_apply_dense_kernel(const uint8_t* drop_margin, const uint8_t* dense, size_t count, uint8_t* drop) {
+        __global__ void carving_apply_dense_kernel(const uint8_t* drop_margin, const uint8_t* dense,
+                                                   const uint32_t* see_through, const uint32_t* support, size_t count,
+                                                   int dense_override_see_through, float dense_override_ratio, uint8_t* drop) {
             const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (i < count)
-                drop[i] = (drop_margin[i] && !dense[i]) ? 1 : 0;
+            if (i >= count)
+                return;
+            if (!drop_margin[i]) {
+                drop[i] = 0;
+                return;
+            }
+            if (!dense[i]) {
+                drop[i] = 1;
+                return;
+            }
+            const unsigned through = see_through[i];
+            const unsigned agree = support[i];
+            const bool strong_ghost =
+                dense_override_see_through > 0 &&
+                through >= unsigned(dense_override_see_through) &&
+                float(through) >= dense_override_ratio * fmaxf(float(agree), 1.f);
+            drop[i] = strong_ghost ? 1 : 0;
         }
         __global__ void carving_decide_kernel(const uint32_t* see_through, const uint32_t* support, size_t count, int min_see_through,
                                               float ratio, uint8_t* drop) {
@@ -1666,11 +2037,27 @@ namespace lfs::slam {
             out_ranges[j] = ranges[i];
             out_radii[j] = radii[i];
         }
+        __global__ void consolidation_keep_minor_kernel(const uint8_t* minor, size_t count, int* keep) {
+            const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i < count)
+                keep[i] = minor[i] ? 0 : 1;
+        }
+        __global__ void consolidation_compact_stats_kernel(const uint8_t* moved, const float* displacement,
+                                                           const int* keep, const int* offsets, size_t count,
+                                                           uint8_t* out_moved, float* out_displacement) {
+            const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= count || keep[i] == 0)
+                return;
+            const int j = offsets[i];
+            out_moved[j] = moved[i];
+            out_displacement[j] = displacement[i];
+        }
 
         struct CarvingGeometry {
             float height = 0;
             bool height_valid = false;
             float clearance = 0;
+            float low_clearance = 0;
             glm::vec3 up{0, 0, 0};
             const char* up_source = "none";
         };
@@ -1815,8 +2202,13 @@ namespace lfs::slam {
                 std::nth_element(dists.begin(), dists.begin() + index, dists.end());
                 per_camera.push_back(dists[index]);
             }
-            if (!per_camera.empty())
+            if (!per_camera.empty()) {
+                const size_t low_index =
+                    std::min(per_camera.size() - 1, size_t(.10 * double(per_camera.size() - 1)));
+                std::nth_element(per_camera.begin(), per_camera.begin() + low_index, per_camera.end());
+                out.low_clearance = per_camera[low_index];
                 out.clearance = median(std::move(per_camera));
+            }
             return out;
         }
 
@@ -1863,14 +2255,18 @@ namespace lfs::slam {
                !(parameters.carve_grazing_cosine >= 0 && parameters.carve_grazing_cosine <= 1.f) ||
                parameters.carve_depth_edge_px < 2 || !(parameters.carve_depth_edge_relative > 0) ||
                parameters.carve_dense_neighbors < 0 ||
-               !(parameters.carve_dense_normal_dot > 0 && parameters.carve_dense_normal_dot <= 1.f))) ||
+               !(parameters.carve_dense_normal_dot > 0 && parameters.carve_dense_normal_dot <= 1.f) ||
+               parameters.carve_dense_override_see_through < 0 ||
+               (parameters.carve_dense_override_see_through > 0 &&
+                !(parameters.carve_dense_override_ratio >= 1.f)))) ||
              parameters.tube_height_fraction < 0);
         const bool invalid_removal = parameters.remove_outliers &&
                                      (!(parameters.minor_mode_share > 0 && parameters.minor_mode_share < .5f) ||
                                       !(parameters.minor_mode_overlap > 0 && parameters.minor_mode_overlap <= 1.f) ||
                                       !(parameters.sparse_neighbor_percentile > 0 && parameters.sparse_neighbor_percentile < .5f) ||
                                       parameters.sparse_neighbor_cap < 1 || invalid_carving);
-        if (camera_centers.empty() || !(parameters.radius_fraction > 0) || !(parameters.separation_fraction > 0) ||
+        if (camera_centers.empty() || !(parameters.radius_fraction > 0) ||
+            !(parameters.normal_radius_fraction > 0) || !(parameters.separation_fraction > 0) ||
             !(parameters.cell_percentile > 0 && parameters.cell_percentile < 1) || parameters.cell_point_bound < 8 ||
             !std::isfinite(scene_span) || scene_span <= 0 || invalid_removal)
             throw std::invalid_argument("Invalid surface consolidation settings");
@@ -1964,48 +2360,134 @@ namespace lfs::slam {
             std::nth_element(range_values.begin(), range_values.begin() + index, range_values.end());
             return range_values[index];
         };
+        const float p20_range = percentile(.20);
         const float median_range = percentile(.5);
         const float percentile_range = percentile(parameters.cell_percentile);
-        const float cell_side = std::max(parameters.radius_fraction * percentile_range, scene_span * 1e-5f);
+        const float far_p95_range = percentile(.95);
+        // Geometric spatial hash pyramid (2.6x step from foreground p20 to far background):
+        // keeps cylinder lookup boxes compact (3x3x3..4x4x4) and memory bounded across scales.
+        const float base_range = std::max(p20_range, 0.45f * median_range);
+        const float cell_side_base = std::max(parameters.radius_fraction * base_range, scene_span * 1e-5f);
+        const float target_max_tan =
+            parameters.radius_fraction * std::min(std::max({percentile_range, far_p95_range, 2.5f * median_range}), 8.0f * median_range);
+        std::vector<float> pyramid_cell_sides;
+        pyramid_cell_sides.reserve(kMaxConsolidationHashLevels);
+        pyramid_cell_sides.push_back(cell_side_base);
+        while (int(pyramid_cell_sides.size()) < kMaxConsolidationHashLevels &&
+               pyramid_cell_sides.back() * 1.15f < target_max_tan) {
+            pyramid_cell_sides.push_back(pyramid_cell_sides.back() * 2.6f);
+        }
+        const float cell_side_top = pyramid_cell_sides.back();
+        const float max_supported_tan_radius = cell_side_top * 1.15f;
         auto radii = Tensor::empty({count}, Device::CUDA);
         home_cuda(radii, stream);
         consolidation_radius_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-            ranges.ptr<float>(), count, parameters.radius_fraction, cell_side, radii.ptr<float>());
+            ranges.ptr<float>(), count, parameters.radius_fraction, max_supported_tan_radius, radii.ptr<float>());
         check(cudaGetLastError());
 
-        Tensor sorted_keys, sorted_indices, unique_keys, starts;
-        int unique_count = 0;
-        size_t extra_bytes = bounds_gpu.bytes() + camera_cpu.bytes() + cameras.bytes() + camera_keys.bytes() +
-                             camera_indices.bytes() + camera_unique.bytes() + camera_starts.bytes() + ranges.bytes() +
-                             radii.bytes() + camera_ids.bytes();
-        auto rebuild_point_hash = [&](size_t n) {
-            block_count = (n + block_size - 1) / block_size;
-            sorted_keys = Tensor::empty({n}, Device::CUDA, DataType::Int64);
-            sorted_indices = Tensor::empty({n}, Device::CUDA, DataType::Int32);
-            home_cuda(sorted_keys, stream);
-            home_cuda(sorted_indices, stream);
-            consolidation_keys_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-                result.points.ptr<float>(), n, origin, cell_side, sorted_keys.ptr<int64_t>(), sorted_indices.ptr<int>());
-            check(cudaGetLastError());
-            auto key_begin = thrust::device_pointer_cast(sorted_keys.ptr<int64_t>());
-            auto index_begin = thrust::device_pointer_cast(sorted_indices.ptr<int>());
-            thrust::sequence(policy, index_begin, index_begin + n);
-            thrust::stable_sort_by_key(policy, key_begin, key_begin + n, index_begin);
-            unique_keys = Tensor::empty({n}, Device::CUDA, DataType::Int64);
-            home_cuda(unique_keys, stream);
-            check(cudaMemcpyAsync(unique_keys.data_ptr(), sorted_keys.data_ptr(), sorted_keys.bytes(), cudaMemcpyDeviceToDevice, stream));
-            auto unique_begin = thrust::device_pointer_cast(unique_keys.ptr<int64_t>());
-            const auto unique_end = thrust::unique(policy, unique_begin, unique_begin + n);
-            unique_count = int(unique_end - unique_begin);
-            starts = Tensor::empty({size_t(unique_count) + 1}, Device::CUDA, DataType::Int32);
-            home_cuda(starts, stream);
-            thrust::lower_bound(policy, key_begin, key_begin + n, unique_begin, unique_begin + unique_count,
-                                thrust::device_pointer_cast(starts.ptr<int>()));
-            const int count_as_int = int(n);
-            check(cudaMemcpyAsync(starts.ptr<int>() + unique_count, &count_as_int, sizeof(count_as_int), cudaMemcpyHostToDevice, stream));
-            extra_bytes += sorted_keys.bytes() + sorted_indices.bytes() + unique_keys.bytes() + starts.bytes();
+        struct PointHashLevel {
+            Tensor sorted_indices, unique_keys, starts;
+            int unique_count = 0;
+            float cell_side = 0.f;
+            size_t bytes() const {
+                return (sorted_indices.is_valid() ? sorted_indices.bytes() : 0) +
+                       (unique_keys.is_valid() ? unique_keys.bytes() : 0) +
+                       (starts.is_valid() ? starts.bytes() : 0);
+            }
+            ConsolidationHashView view() const {
+                return ConsolidationHashView{
+                    unique_keys.is_valid() ? unique_keys.ptr<int64_t>() : nullptr,
+                    starts.is_valid() ? starts.ptr<int>() : nullptr,
+                    sorted_indices.is_valid() ? sorted_indices.ptr<int>() : nullptr,
+                    unique_count,
+                    cell_side,
+                };
+            }
         };
-        rebuild_point_hash(count);
+        std::array<PointHashLevel, kMaxConsolidationHashLevels> hash_levels;
+        int hash_level_count = int(pyramid_cell_sides.size());
+        auto make_pyramid = [&]() -> ConsolidationHashPyramid {
+            ConsolidationHashPyramid p{};
+            p.count = hash_level_count;
+            for (int lvl = 0; lvl < hash_level_count; ++lvl)
+                p.levels[lvl] = hash_levels[lvl].view();
+            return p;
+        };
+        size_t live_extra_bytes = bounds_gpu.bytes() + camera_cpu.bytes() + cameras.bytes() + camera_keys.bytes() +
+                                  camera_indices.bytes() + camera_unique.bytes() + camera_starts.bytes() + ranges.bytes() +
+                                  radii.bytes() + camera_ids.bytes();
+        size_t peak_extra_bytes = live_extra_bytes;
+        auto note_live = [&](size_t delta) {
+            live_extra_bytes += delta;
+            peak_extra_bytes = std::max(peak_extra_bytes, live_extra_bytes);
+        };
+        auto note_free = [&](size_t delta) {
+            live_extra_bytes = live_extra_bytes > delta ? (live_extra_bytes - delta) : 0;
+        };
+        // Release camera-hash scratch buffers now that ranges and camera_ids are populated.
+        note_free(bounds_gpu.bytes() + camera_cpu.bytes() + camera_keys.bytes() + camera_indices.bytes() +
+                  camera_unique.bytes() + camera_starts.bytes());
+        bounds_gpu = {};
+        camera_cpu = {};
+        camera_keys = {};
+        camera_indices = {};
+        camera_unique = {};
+        camera_starts = {};
+
+        auto rebuild_point_hash = [&](const float* pts_ptr, size_t n) {
+            block_count = (n + block_size - 1) / block_size;
+            for (int lvl = 0; lvl < hash_level_count; ++lvl) {
+                note_free(hash_levels[lvl].bytes());
+                hash_levels[lvl] = {};
+            }
+            // Reuse a single pair of scratch key buffers across all pyramid levels and
+            // size each level's retained unique_keys tightly to unique_count.
+            auto sort_keys_scratch = Tensor::empty({n}, Device::CUDA, DataType::Int64);
+            auto unique_scratch = Tensor::empty({n}, Device::CUDA, DataType::Int64);
+            home_cuda(sort_keys_scratch, stream);
+            home_cuda(unique_scratch, stream);
+            const size_t scratch_bytes = sort_keys_scratch.bytes() + unique_scratch.bytes();
+            note_live(scratch_bytes);
+            const size_t n_blocks = (n + block_size - 1) / block_size;
+            for (int lvl = 0; lvl < hash_level_count; ++lvl) {
+                auto& level = hash_levels[lvl];
+                const float cs = pyramid_cell_sides[lvl];
+                level.cell_side = cs;
+                level.sorted_indices = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+                home_cuda(level.sorted_indices, stream);
+                consolidation_keys_kernel<<<unsigned(n_blocks), unsigned(block_size), 0, stream>>>(
+                    pts_ptr, n, origin, cs, sort_keys_scratch.ptr<int64_t>(), level.sorted_indices.ptr<int>());
+                check(cudaGetLastError());
+                auto key_begin = thrust::device_pointer_cast(sort_keys_scratch.ptr<int64_t>());
+                auto index_begin = thrust::device_pointer_cast(level.sorted_indices.ptr<int>());
+                thrust::sequence(policy, index_begin, index_begin + n);
+                thrust::stable_sort_by_key(policy, key_begin, key_begin + n, index_begin);
+                check(cudaMemcpyAsync(unique_scratch.data_ptr(), sort_keys_scratch.data_ptr(),
+                                      sort_keys_scratch.bytes(), cudaMemcpyDeviceToDevice, stream));
+                auto unique_begin = thrust::device_pointer_cast(unique_scratch.ptr<int64_t>());
+                const auto unique_end = thrust::unique(policy, unique_begin, unique_begin + n);
+                level.unique_count = int(unique_end - unique_begin);
+                level.unique_keys = Tensor::empty({size_t(std::max(1, level.unique_count))}, Device::CUDA, DataType::Int64);
+                home_cuda(level.unique_keys, stream);
+                if (level.unique_count > 0) {
+                    check(cudaMemcpyAsync(level.unique_keys.data_ptr(), unique_scratch.data_ptr(),
+                                          size_t(level.unique_count) * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                }
+                level.starts = Tensor::empty({size_t(level.unique_count) + 1}, Device::CUDA, DataType::Int32);
+                home_cuda(level.starts, stream);
+                auto tight_unique_begin = thrust::device_pointer_cast(level.unique_keys.ptr<int64_t>());
+                thrust::lower_bound(policy, key_begin, key_begin + n, tight_unique_begin,
+                                    tight_unique_begin + level.unique_count,
+                                    thrust::device_pointer_cast(level.starts.ptr<int>()));
+                const int count_as_int = int(n);
+                check(cudaMemcpyAsync(level.starts.ptr<int>() + level.unique_count, &count_as_int, sizeof(count_as_int),
+                                      cudaMemcpyHostToDevice, stream));
+                note_live(level.bytes());
+            }
+            check(cudaStreamSynchronize(stream));
+            note_free(scratch_bytes);
+        };
+        rebuild_point_hash(result.points.ptr<float>(), count);
 
         size_t working_count = count;
         size_t minor_removed = 0, free_removed = 0, free_candidates = 0;
@@ -2017,53 +2499,12 @@ namespace lfs::slam {
         if (parameters.remove_outliers) {
             if (stop.stop_requested())
                 return;
-            auto neighbor_counts = Tensor::zeros({count}, Device::CUDA, DataType::Int32);
-            auto minor_drop = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
-            home_cuda(neighbor_counts, stream);
-            home_cuda(minor_drop, stream);
-            extra_bytes += neighbor_counts.bytes() + minor_drop.bytes();
-            consolidation_mark_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-                result.points.ptr<float>(), result.normals.ptr<float>(), count, ranges.ptr<float>(), radii.ptr<float>(),
-                unique_keys.ptr<int64_t>(), starts.ptr<int>(), sorted_indices.ptr<int>(), unique_count, origin, cell_side,
-                parameters.separation_fraction, parameters.cell_point_bound, parameters.minor_mode_share,
-                parameters.minor_mode_overlap, neighbor_counts.ptr<int>(), minor_drop.ptr<uint8_t>());
-            check(cudaGetLastError());
-            auto histogram = Tensor::zeros({size_t(kConsolidationCountBins)}, Device::CUDA, DataType::UInt32);
-            home_cuda(histogram, stream);
-            extra_bytes += histogram.bytes();
-            consolidation_count_histogram_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-                neighbor_counts.ptr<int>(), count, histogram.ptr<uint32_t>());
-            check(cudaGetLastError());
-            const auto histogram_cpu = histogram.to(Device::CPU).contiguous();
-            const auto* bins = histogram_cpu.ptr<uint32_t>();
-            const size_t sparse_target = std::max<size_t>(1, size_t(parameters.sparse_neighbor_percentile * double(count)));
-            size_t cumulative = 0;
-            int sparse_threshold = 0;
-            for (int bin = 0; bin < kConsolidationCountBins; ++bin) {
-                cumulative += bins[bin];
-                sparse_threshold = bin;
-                if (cumulative >= sparse_target)
-                    break;
-            }
-            if (parameters.sparse_neighbor_cap > 0)
-                sparse_threshold = min(sparse_threshold, parameters.sparse_neighbor_cap);
-            auto free_drop = Tensor::empty({count}, Device::CUDA, DataType::UInt8);
-            auto candidate_counter = Tensor::zeros({1}, Device::CUDA, DataType::UInt32);
-            home_cuda(free_drop, stream);
-            home_cuda(candidate_counter, stream);
-            extra_bytes += free_drop.bytes() + candidate_counter.bytes();
-            consolidation_free_space_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-                result.points.ptr<float>(), result.normals.ptr<float>(), count, ranges.ptr<float>(), radii.ptr<float>(),
-                neighbor_counts.ptr<int>(), camera_ids.ptr<int>(), cameras.ptr<float>(), unique_keys.ptr<int64_t>(),
-                starts.ptr<int>(), sorted_indices.ptr<int>(), unique_count, origin, cell_side, parameters.cell_point_bound,
-                sparse_threshold, parameters.free_space_ray_steps, scene_span, free_drop.ptr<uint8_t>(),
-                candidate_counter.ptr<uint32_t>());
-            check(cudaGetLastError());
+            const size_t remove_scope_base = live_extra_bytes;
             auto see_drop = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
             auto tube_drop = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
             home_cuda(see_drop, stream);
             home_cuda(tube_drop, stream);
-            extra_bytes += see_drop.bytes() + tube_drop.bytes();
+            note_live(see_drop.bytes() + tube_drop.bytes());
             const auto carve_started = std::chrono::steady_clock::now();
             size_t carving_extra = see_drop.bytes() + tube_drop.bytes();
             const bool run_carving = parameters.carve_visibility || parameters.tube_height_fraction > 0;
@@ -2084,8 +2525,13 @@ namespace lfs::slam {
                 const auto sample_points_cpu = sample_points.to(Device::CPU).contiguous();
                 const auto sample_normals_cpu = sample_normals.to(Device::CPU).contiguous();
                 const auto sample_ids_cpu = sample_ids.to(Device::CPU).contiguous();
-                carving_extra += sample_points.bytes() + sample_normals.bytes() + sample_ids.bytes();
-                extra_bytes += sample_points.bytes() + sample_normals.bytes() + sample_ids.bytes();
+                const size_t sample_bytes = sample_points.bytes() + sample_normals.bytes() + sample_ids.bytes();
+                carving_extra = std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + sample_bytes);
+                note_live(sample_bytes);
+                sample_points = {};
+                sample_normals = {};
+                sample_ids = {};
+                note_free(sample_bytes);
                 const auto geometry = estimate_carving_geometry(
                     camera_centers, sample_points_cpu.ptr<float>(), sample_normals_cpu.ptr<float>(), sample_ids_cpu.ptr<int>(),
                     samples, median_range, scene_span, parameters.up_hint);
@@ -2095,34 +2541,55 @@ namespace lfs::slam {
                 carving_clearance = double(geometry.clearance);
                 if (parameters.tube_height_fraction > 0) {
                     const double height_radius = double(parameters.tube_height_fraction) * carving_height;
+                    const double safe_clearance =
+                        geometry.low_clearance > 0 ? double(geometry.low_clearance) : double(geometry.clearance);
+                    const double clearance_cap = safe_clearance > 0 ? .4 * safe_clearance : 0.;
                     if (geometry.height_valid && height_radius > 0) {
                         carving_tube_radius = height_radius;
                         carving_tube_radius_source = "height";
-                        if (geometry.clearance > 0 && double(geometry.clearance) < carving_tube_radius) {
-                            carving_tube_radius = double(geometry.clearance);
+                        if (clearance_cap > 0 && clearance_cap < carving_tube_radius) {
+                            carving_tube_radius = clearance_cap;
                             carving_tube_radius_source = "clearance";
                         }
-                    } else if (geometry.clearance > 0) {
-                        carving_tube_radius = .4 * double(geometry.clearance);
+                    } else if (clearance_cap > 0) {
+                        carving_tube_radius = clearance_cap;
                         carving_tube_radius_source = "clearance";
                     }
                 }
                 if (carving_tube_radius > 0) {
-                    const float max_segment = geometry.height_valid ? 1.5f * float(carving_height) : 0.f;
+                    float step_cap = 4.f * float(carving_tube_radius);
+                    if (camera_centers.size() >= 2) {
+                        std::vector<float> steps;
+                        steps.reserve(camera_centers.size() - 1);
+                        for (size_t s = 0; s + 1 < camera_centers.size(); ++s) {
+                            const float step = glm::length(camera_centers[s + 1] - camera_centers[s]);
+                            if (std::isfinite(step) && step > 1e-6f)
+                                steps.push_back(step);
+                        }
+                        if (!steps.empty()) {
+                            const size_t mid = steps.size() / 2;
+                            std::nth_element(steps.begin(), steps.begin() + mid, steps.end());
+                            step_cap = std::max(step_cap, 4.f * steps[mid]);
+                        }
+                    }
+                    const float max_segment =
+                        geometry.height_valid ? std::min(1.5f * float(carving_height), step_cap) : step_cap;
                     carving_tube_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                         result.points.ptr<float>(), count, cameras.ptr<float>(), camera_count, float(carving_tube_radius),
                         max_segment, tube_drop.ptr<uint8_t>());
                     check(cudaGetLastError());
                 }
             }
-            Tensor through_margin, support_count, dense;
+            Tensor through_margin, support_count, support_weight, dense;
             if (parameters.carve_visibility && !views.empty()) {
                 through_margin = Tensor::zeros({count}, Device::CUDA, DataType::UInt32);
                 support_count = Tensor::zeros({count}, Device::CUDA, DataType::UInt32);
-                for (auto* tensor : {&through_margin, &support_count})
+                support_weight = Tensor::zeros({count}, Device::CUDA, DataType::Float32);
+                for (auto* tensor : {&through_margin, &support_count, &support_weight})
                     home_cuda(*tensor, stream);
-                extra_bytes += through_margin.bytes() + support_count.bytes();
-                carving_extra += through_margin.bytes() + support_count.bytes();
+                note_live(through_margin.bytes() + support_count.bytes() + support_weight.bytes());
+                carving_extra = std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() +
+                                                            support_count.bytes() + support_weight.bytes());
                 const float margin = std::max(parameters.carve_see_through_margin,
                                               parameters.carve_support_band * parameters.carve_support_band_safety);
                 constexpr size_t depth_budget = 512ull << 20;
@@ -2185,25 +2652,30 @@ namespace lfs::slam {
                     std::memcpy(ptr_cpu.ptr<int64_t>(), depth_ptrs.data(), depth_ptrs.size() * sizeof(unsigned long long));
                     auto ptr_gpu = ptr_cpu.to(Device::CUDA, stream);
                     home_cuda(ptr_gpu, stream);
-                    extra_bytes += camera_cpu.bytes() + camera_gpu.bytes() + ptr_cpu.bytes() + ptr_gpu.bytes() + batch_bytes;
+                    const size_t batch_live = camera_cpu.bytes() + camera_gpu.bytes() + ptr_cpu.bytes() + ptr_gpu.bytes() + batch_bytes;
+                    note_live(batch_live);
                     carving_extra =
                         std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() +
-                                                    support_count.bytes() + camera_gpu.bytes() + ptr_gpu.bytes() + batch_bytes);
+                                                    support_count.bytes() + support_weight.bytes() + camera_gpu.bytes() +
+                                                    ptr_gpu.bytes() + batch_bytes);
                     carving_visibility_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                         result.points.ptr<float>(), result.normals.ptr<float>(), ranges.ptr<float>(), count,
                         reinterpret_cast<const CarveCamera*>(camera_gpu.data_ptr()),
                         reinterpret_cast<const unsigned long long*>(ptr_gpu.ptr<int64_t>()), int(batch_cameras.size()),
                         parameters.carve_max_range_multiple, median_range, parameters.carve_support_band, margin,
                         parameters.carve_grazing_cosine, parameters.carve_depth_edge_px, parameters.carve_depth_edge_relative,
-                        parameters.carve_incidence_margin ? 1 : 0, through_margin.ptr<uint32_t>(), support_count.ptr<uint32_t>());
+                        parameters.carve_incidence_margin ? 1 : 0, through_margin.ptr<uint32_t>(), support_count.ptr<uint32_t>(),
+                        support_weight.ptr<float>());
                     check(cudaGetLastError());
                     check(cudaStreamSynchronize(stream));
+                    note_free(batch_live);
                 }
                 if (!stop.stop_requested()) {
                     auto drop_margin = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
                     home_cuda(drop_margin, stream);
-                    extra_bytes += drop_margin.bytes();
-                    carving_extra += drop_margin.bytes();
+                    note_live(drop_margin.bytes());
+                    carving_extra = std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() +
+                                                                support_count.bytes() + support_weight.bytes() + drop_margin.bytes());
                     carving_decide_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                         through_margin.ptr<uint32_t>(), support_count.ptr<uint32_t>(), count, parameters.carve_min_see_through,
                         parameters.carve_see_through_ratio, drop_margin.ptr<uint8_t>());
@@ -2211,36 +2683,98 @@ namespace lfs::slam {
                     if (parameters.carve_dense_neighbors > 0) {
                         dense = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
                         home_cuda(dense, stream);
-                        extra_bytes += dense.bytes();
-                        carving_extra += dense.bytes();
+                        note_live(dense.bytes());
+                        carving_extra = std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() +
+                                                                    support_count.bytes() + support_weight.bytes() +
+                                                                    drop_margin.bytes() + dense.bytes());
                         carving_dense_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                             result.points.ptr<float>(), result.normals.ptr<float>(), radii.ptr<float>(), count,
-                            unique_keys.ptr<int64_t>(), starts.ptr<int>(), sorted_indices.ptr<int>(), unique_count, origin,
-                            cell_side, parameters.cell_point_bound, parameters.carve_dense_neighbors,
+                            make_pyramid(), origin,
+                            parameters.cell_point_bound, parameters.carve_dense_neighbors,
                             parameters.carve_dense_normal_dot, dense.ptr<uint8_t>(), nullptr, 0);
                         check(cudaGetLastError());
                         carving_apply_dense_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
-                            drop_margin.ptr<uint8_t>(), dense.ptr<uint8_t>(), count, see_drop.ptr<uint8_t>());
+                            drop_margin.ptr<uint8_t>(), dense.ptr<uint8_t>(), through_margin.ptr<uint32_t>(),
+                            support_count.ptr<uint32_t>(), count, parameters.carve_dense_override_see_through,
+                            parameters.carve_dense_override_ratio, see_drop.ptr<uint8_t>());
                         check(cudaGetLastError());
+                        note_free(dense.bytes());
+                        dense = {};
                     } else {
                         check(cudaMemcpyAsync(see_drop.data_ptr(), drop_margin.data_ptr(), see_drop.bytes(),
                                               cudaMemcpyDeviceToDevice, stream));
                     }
                     check(cudaStreamSynchronize(stream));
+                    note_free(drop_margin.bytes());
                 }
             }
             carving_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - carve_started).count();
             carving_peak_extra = carving_extra;
+            auto neighbor_counts = Tensor::zeros({count}, Device::CUDA, DataType::Int32);
+            auto minor_drop = Tensor::zeros({count}, Device::CUDA, DataType::UInt8);
+            home_cuda(neighbor_counts, stream);
+            home_cuda(minor_drop, stream);
+            note_live(neighbor_counts.bytes() + minor_drop.bytes());
+            consolidation_mark_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
+                result.points.ptr<float>(), result.normals.ptr<float>(), result.colors.ptr<float>(), count,
+                ranges.ptr<float>(), radii.ptr<float>(), make_pyramid(), origin,
+                parameters.normal_radius_fraction, parameters.separation_fraction, parameters.cell_point_bound,
+                parameters.minor_mode_share, parameters.minor_mode_overlap,
+                through_margin.is_valid() ? through_margin.ptr<uint32_t>() : nullptr,
+                support_count.is_valid() ? support_count.ptr<uint32_t>() : nullptr,
+                support_weight.is_valid() ? support_weight.ptr<float>() : nullptr,
+                neighbor_counts.ptr<int>(), minor_drop.ptr<uint8_t>());
+            check(cudaGetLastError());
+            // Release carving visibility maps once minor_drop has been computed.
+            if (through_margin.is_valid()) {
+                note_free(through_margin.bytes() + support_count.bytes() + support_weight.bytes());
+                through_margin = {};
+                support_count = {};
+                support_weight = {};
+            }
+            auto histogram = Tensor::zeros({size_t(kConsolidationCountBins)}, Device::CUDA, DataType::UInt32);
+            home_cuda(histogram, stream);
+            note_live(histogram.bytes());
+            consolidation_count_histogram_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
+                neighbor_counts.ptr<int>(), count, histogram.ptr<uint32_t>());
+            check(cudaGetLastError());
+            const auto histogram_cpu = histogram.to(Device::CPU).contiguous();
+            note_free(histogram.bytes());
+            histogram = {};
+            const auto* bins = histogram_cpu.ptr<uint32_t>();
+            const size_t sparse_target = std::max<size_t>(1, size_t(parameters.sparse_neighbor_percentile * double(count)));
+            size_t cumulative = 0;
+            int sparse_threshold = 0;
+            for (int bin = 0; bin < kConsolidationCountBins; ++bin) {
+                cumulative += bins[bin];
+                sparse_threshold = bin;
+                if (cumulative >= sparse_target)
+                    break;
+            }
+            if (parameters.sparse_neighbor_cap > 0)
+                sparse_threshold = min(sparse_threshold, parameters.sparse_neighbor_cap);
+            auto free_drop = Tensor::empty({count}, Device::CUDA, DataType::UInt8);
+            auto candidate_counter = Tensor::zeros({1}, Device::CUDA, DataType::UInt32);
+            home_cuda(free_drop, stream);
+            home_cuda(candidate_counter, stream);
+            note_live(free_drop.bytes() + candidate_counter.bytes());
+            consolidation_free_space_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
+                result.points.ptr<float>(), result.normals.ptr<float>(), count, ranges.ptr<float>(), radii.ptr<float>(),
+                neighbor_counts.ptr<int>(), camera_ids.ptr<int>(), cameras.ptr<float>(),
+                make_pyramid(), origin, parameters.cell_point_bound,
+                sparse_threshold, parameters.free_space_ray_steps, scene_span, free_drop.ptr<uint8_t>(),
+                candidate_counter.ptr<uint32_t>());
+            check(cudaGetLastError());
             auto keep = Tensor::empty({count}, Device::CUDA, DataType::Int32);
             home_cuda(keep, stream);
-            extra_bytes += keep.bytes();
+            note_live(keep.bytes());
             consolidation_keep_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                 minor_drop.ptr<uint8_t>(), free_drop.ptr<uint8_t>(), see_drop.ptr<uint8_t>(), tube_drop.ptr<uint8_t>(), count,
                 keep.ptr<int>());
             check(cudaGetLastError());
             auto offsets = Tensor::empty({count}, Device::CUDA, DataType::Int32);
             home_cuda(offsets, stream);
-            extra_bytes += offsets.bytes();
+            note_live(offsets.bytes());
             thrust::exclusive_scan(policy, thrust::device_pointer_cast(keep.ptr<int>()),
                                    thrust::device_pointer_cast(keep.ptr<int>()) + count,
                                    thrust::device_pointer_cast(offsets.ptr<int>()));
@@ -2263,6 +2797,14 @@ namespace lfs::slam {
             working_count = size_t(last_offset + last_keep);
             if (working_count == 0)
                 throw std::runtime_error("Surface consolidation removed every point");
+            // Release mask/count temporaries before allocating compacted buffers.
+            see_drop = {};
+            tube_drop = {};
+            neighbor_counts = {};
+            minor_drop = {};
+            free_drop = {};
+            candidate_counter = {};
+            live_extra_bytes = remove_scope_base + keep.bytes() + offsets.bytes();
             if (working_count != count) {
                 auto compact_points = Tensor::empty({working_count, 3}, Device::CUDA);
                 auto compact_normals = Tensor::empty({working_count, 3}, Device::CUDA);
@@ -2271,14 +2813,16 @@ namespace lfs::slam {
                 auto compact_radii = Tensor::empty({working_count}, Device::CUDA);
                 for (auto* tensor : {&compact_points, &compact_normals, &compact_colors, &compact_ranges, &compact_radii})
                     home_cuda(*tensor, stream);
-                extra_bytes += compact_points.bytes() + compact_normals.bytes() + compact_colors.bytes() + compact_ranges.bytes() +
-                               compact_radii.bytes();
+                const size_t compact_bytes = compact_points.bytes() + compact_normals.bytes() + compact_colors.bytes() +
+                                             compact_ranges.bytes() + compact_radii.bytes();
+                note_live(compact_bytes);
                 consolidation_compact_kernel<<<unsigned(block_count), unsigned(block_size), 0, stream>>>(
                     result.points.ptr<float>(), result.normals.ptr<float>(), result.colors.ptr<float>(), ranges.ptr<float>(),
                     radii.ptr<float>(), keep.ptr<int>(), offsets.ptr<int>(), count, compact_points.ptr<float>(),
                     compact_normals.ptr<float>(), compact_colors.ptr<float>(), compact_ranges.ptr<float>(), compact_radii.ptr<float>());
                 check(cudaGetLastError());
                 check(cudaStreamSynchronize(stream));
+                const size_t old_rr_bytes = ranges.bytes() + radii.bytes();
                 result.points = std::move(compact_points);
                 result.normals = std::move(compact_normals);
                 result.colors = std::move(compact_colors);
@@ -2289,15 +2833,27 @@ namespace lfs::slam {
                 home_cuda(result.colors, stream);
                 home_cuda(ranges, stream);
                 home_cuda(radii, stream);
+                keep = {};
+                offsets = {};
+                // Subtract old ranges/radii and replaced points/normals/colors + keep/offsets.
+                live_extra_bytes = (remove_scope_base > old_rr_bytes ? remove_scope_base - old_rr_bytes : 0) +
+                                   ranges.bytes() + radii.bytes();
                 assert(result.points.ndim() == 2 && result.normals.ndim() == 2 && result.colors.ndim() == 2);
                 assert(result.points.shape()[0] == working_count && result.normals.shape()[0] == working_count &&
                        result.colors.shape()[0] == working_count);
                 assert(result.points.shape()[1] == 3 && result.normals.shape()[1] == 3 && result.colors.shape()[1] == 3);
-                rebuild_point_hash(working_count);
+                rebuild_point_hash(result.points.ptr<float>(), working_count);
+            } else {
+                live_extra_bytes = remove_scope_base;
             }
         }
         if (stop.stop_requested())
             return;
+
+        // Release camera buffers no longer needed for projection passes.
+        note_free(cameras.bytes() + camera_ids.bytes());
+        cameras = {};
+        camera_ids = {};
 
         auto output_points = Tensor::empty({working_count, 3}, Device::CUDA);
         auto output_normals = Tensor::empty({working_count, 3}, Device::CUDA);
@@ -2307,41 +2863,149 @@ namespace lfs::slam {
         auto displacement = Tensor::empty({working_count}, Device::CUDA);
         for (auto* tensor : {&output_points, &output_normals, &moved, &coherent, &bimodal, &displacement})
             home_cuda(*tensor, stream);
-        extra_bytes += output_points.bytes() + output_normals.bytes() + moved.bytes() + coherent.bytes() + bimodal.bytes() +
-                       displacement.bytes();
-        const size_t working_blocks = (working_count + block_size - 1) / block_size;
+        note_live(output_points.bytes() + output_normals.bytes() + moved.bytes() + coherent.bytes() + bimodal.bytes() +
+                  displacement.bytes());
+        size_t working_blocks = (working_count + block_size - 1) / block_size;
+        const float projection_bimodal_sep = parameters.separation_fraction;
         consolidation_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
-            result.points.ptr<float>(), result.normals.ptr<float>(), working_count, ranges.ptr<float>(), radii.ptr<float>(),
-            unique_keys.ptr<int64_t>(), starts.ptr<int>(), sorted_indices.ptr<int>(), unique_count, origin, cell_side,
-            parameters.separation_fraction, parameters.cell_point_bound, .9f, .08f, .008f, true,
+            result.points.ptr<float>(), result.normals.ptr<float>(), result.colors.ptr<float>(), working_count,
+            ranges.ptr<float>(), radii.ptr<float>(), make_pyramid(), origin,
+            parameters.normal_radius_fraction, projection_bimodal_sep, parameters.cell_point_bound,
+            .9f, .09f, .012f, true, false,
             output_points.ptr<float>(), output_normals.ptr<float>(),
             moved.ptr<uint8_t>(), coherent.ptr<uint8_t>(), bimodal.ptr<uint8_t>(), displacement.ptr<float>());
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
-        // Second bimodal-safe planar-sharpening pass for high-coherence flat walls/floors (resultant >= 0.94):
-        // collapses multi-view depth scatter into razor-thin near-2D surfels without touching edges/clutter/bimodal sheets.
+        // Second cylindrical consolidation pass on the freshly-moved points:
+        // first eliminate minor-mode ghost sheets that only became sharply resolved after Pass 1
+        // smoothed noisy raw normals and tightened individual sheets, then finish collapsing any
+        // remaining stacked same-color slabs into a single thin consensus sheet while keeping
+        // distinct-color occluders and steps separated.
+        Tensor scratch_points, scratch_normals;
+        bool reuse_compacted = working_count != count;
         if (!stop.stop_requested()) {
-            const bool reuse_compacted = working_count != count;
-            Tensor pass2_points, pass2_normals;
-            float* dst_points = nullptr;
-            float* dst_normals = nullptr;
-            if (reuse_compacted) {
-                dst_points = result.points.ptr<float>();
-                dst_normals = result.normals.ptr<float>();
-            } else {
-                pass2_points = Tensor::empty({working_count, 3}, Device::CUDA);
-                pass2_normals = Tensor::empty({working_count, 3}, Device::CUDA);
-                home_cuda(pass2_points, stream);
-                home_cuda(pass2_normals, stream);
-                extra_bytes += pass2_points.bytes() + pass2_normals.bytes();
-                dst_points = pass2_points.ptr<float>();
-                dst_normals = pass2_normals.ptr<float>();
+            rebuild_point_hash(output_points.ptr<float>(), working_count);
+            if (parameters.remove_outliers) {
+                auto minor_drop2 = Tensor::zeros({working_count}, Device::CUDA, DataType::UInt8);
+                home_cuda(minor_drop2, stream);
+                note_live(minor_drop2.bytes());
+                consolidation_mark_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
+                    output_points.ptr<float>(), output_normals.ptr<float>(), result.colors.ptr<float>(), working_count,
+                    ranges.ptr<float>(), radii.ptr<float>(), make_pyramid(), origin,
+                    parameters.normal_radius_fraction, parameters.separation_fraction, parameters.cell_point_bound,
+                    parameters.minor_mode_share, parameters.minor_mode_overlap,
+                    nullptr, nullptr, nullptr, nullptr, minor_drop2.ptr<uint8_t>());
+                check(cudaGetLastError());
+                const size_t minor_removed2 = size_t(thrust::count(
+                    policy, thrust::device_pointer_cast(minor_drop2.ptr<uint8_t>()),
+                    thrust::device_pointer_cast(minor_drop2.ptr<uint8_t>()) + working_count, uint8_t(1)));
+                if (minor_removed2 > 0 && minor_removed2 < working_count) {
+                    const size_t post_count = working_count - minor_removed2;
+                    auto keep2 = Tensor::empty({working_count}, Device::CUDA, DataType::Int32);
+                    auto offsets2 = Tensor::empty({working_count}, Device::CUDA, DataType::Int32);
+                    home_cuda(keep2, stream);
+                    home_cuda(offsets2, stream);
+                    note_live(keep2.bytes() + offsets2.bytes());
+                    consolidation_keep_minor_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
+                        minor_drop2.ptr<uint8_t>(), working_count, keep2.ptr<int>());
+                    check(cudaGetLastError());
+                    thrust::exclusive_scan(policy, thrust::device_pointer_cast(keep2.ptr<int>()),
+                                           thrust::device_pointer_cast(keep2.ptr<int>()) + working_count,
+                                           thrust::device_pointer_cast(offsets2.ptr<int>()));
+                    note_free(minor_drop2.bytes());
+                    minor_drop2 = {};
+                    // Release pre-Pass-1 result.points/normals before allocating compacted buffers to bound VRAM.
+                    if (reuse_compacted) {
+                        result.points = {};
+                        result.normals = {};
+                        reuse_compacted = false;
+                    }
+                    auto compact_points = Tensor::empty({post_count, 3}, Device::CUDA);
+                    auto compact_normals = Tensor::empty({post_count, 3}, Device::CUDA);
+                    auto compact_colors = Tensor::empty({post_count, 3}, Device::CUDA);
+                    auto compact_ranges = Tensor::empty({post_count}, Device::CUDA);
+                    auto compact_radii = Tensor::empty({post_count}, Device::CUDA);
+                    auto compact_moved = Tensor::empty({post_count}, Device::CUDA, DataType::UInt8);
+                    auto compact_disp = Tensor::empty({post_count}, Device::CUDA);
+                    for (auto* tensor : {&compact_points, &compact_normals, &compact_colors,
+                                         &compact_ranges, &compact_radii, &compact_moved, &compact_disp})
+                        home_cuda(*tensor, stream);
+                    note_live(compact_points.bytes() + compact_normals.bytes() + compact_colors.bytes() +
+                              compact_ranges.bytes() + compact_radii.bytes() + compact_moved.bytes() +
+                              compact_disp.bytes());
+                    consolidation_compact_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
+                        output_points.ptr<float>(), output_normals.ptr<float>(), result.colors.ptr<float>(),
+                        ranges.ptr<float>(), radii.ptr<float>(), keep2.ptr<int>(), offsets2.ptr<int>(), working_count,
+                        compact_points.ptr<float>(), compact_normals.ptr<float>(), compact_colors.ptr<float>(),
+                        compact_ranges.ptr<float>(), compact_radii.ptr<float>());
+                    check(cudaGetLastError());
+                    consolidation_compact_stats_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
+                        moved.ptr<uint8_t>(), displacement.ptr<float>(), keep2.ptr<int>(), offsets2.ptr<int>(),
+                        working_count, compact_moved.ptr<uint8_t>(), compact_disp.ptr<float>());
+                    check(cudaGetLastError());
+                    check(cudaStreamSynchronize(stream));
+                    note_free(output_points.bytes() + output_normals.bytes() + result.colors.bytes() +
+                              ranges.bytes() + radii.bytes() + moved.bytes() + coherent.bytes() +
+                              bimodal.bytes() + displacement.bytes() + keep2.bytes() + offsets2.bytes());
+                    output_points = std::move(compact_points);
+                    output_normals = std::move(compact_normals);
+                    result.colors = std::move(compact_colors);
+                    ranges = std::move(compact_ranges);
+                    radii = std::move(compact_radii);
+                    moved = std::move(compact_moved);
+                    displacement = std::move(compact_disp);
+                    coherent = Tensor::zeros({post_count}, Device::CUDA, DataType::UInt8);
+                    bimodal = Tensor::zeros({post_count}, Device::CUDA, DataType::UInt8);
+                    home_cuda(coherent, stream);
+                    home_cuda(bimodal, stream);
+                    note_live(coherent.bytes() + bimodal.bytes());
+                    keep2 = {};
+                    offsets2 = {};
+                    working_count = post_count;
+                    working_blocks = (working_count + block_size - 1) / block_size;
+                    minor_removed += minor_removed2;
+                    rebuild_point_hash(output_points.ptr<float>(), working_count);
+                } else {
+                    note_free(minor_drop2.bytes());
+                    minor_drop2 = {};
+                }
             }
+            if (!reuse_compacted) {
+                scratch_points = Tensor::empty({working_count, 3}, Device::CUDA);
+                scratch_normals = Tensor::empty({working_count, 3}, Device::CUDA);
+                home_cuda(scratch_points, stream);
+                home_cuda(scratch_normals, stream);
+                note_live(scratch_points.bytes() + scratch_normals.bytes());
+            }
+            float* dst_points = reuse_compacted ? result.points.ptr<float>() : scratch_points.ptr<float>();
+            float* dst_normals = reuse_compacted ? result.normals.ptr<float>() : scratch_normals.ptr<float>();
+            consolidation_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
+                output_points.ptr<float>(), output_normals.ptr<float>(), result.colors.ptr<float>(), working_count,
+                ranges.ptr<float>(), radii.ptr<float>(), make_pyramid(), origin,
+                parameters.normal_radius_fraction, projection_bimodal_sep, parameters.cell_point_bound,
+                .9f, .09f, .012f, true, true,
+                dst_points, dst_normals,
+                moved.ptr<uint8_t>(), coherent.ptr<uint8_t>(), bimodal.ptr<uint8_t>(), displacement.ptr<float>());
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+            if (reuse_compacted) {
+                std::swap(output_points, result.points);
+                std::swap(output_normals, result.normals);
+            } else {
+                std::swap(output_points, scratch_points);
+                std::swap(output_normals, scratch_normals);
+            }
+        }
+        // Final bimodal-safe planar-sharpening pass for high-coherence flat walls/floors (resultant >= 0.94):
+        // rebuild hash on the freshly-merged output_points so collapsed sheets find exact neighbors.
+        if (!stop.stop_requested()) {
+            rebuild_point_hash(output_points.ptr<float>(), working_count);
+            float* dst_points = reuse_compacted ? result.points.ptr<float>() : scratch_points.ptr<float>();
+            float* dst_normals = reuse_compacted ? result.normals.ptr<float>() : scratch_normals.ptr<float>();
             consolidation_planar_sharpen_kernel<<<unsigned(working_blocks), unsigned(block_size), 0, stream>>>(
                 output_points.ptr<float>(), output_normals.ptr<float>(), working_count, ranges.ptr<float>(),
-                radii.ptr<float>(), unique_keys.ptr<int64_t>(), starts.ptr<int>(), sorted_indices.ptr<int>(),
-                unique_count, origin, cell_side, parameters.cell_point_bound, .94f, .035f, .0035f,
-                coherent.ptr<uint8_t>(), bimodal.ptr<uint8_t>(), dst_points, dst_normals,
+                radii.ptr<float>(), make_pyramid(), origin, parameters.cell_point_bound,
+                .94f, .035f, .0035f, coherent.ptr<uint8_t>(), bimodal.ptr<uint8_t>(), dst_points, dst_normals,
                 moved.ptr<uint8_t>(), displacement.ptr<float>());
             check(cudaGetLastError());
             check(cudaStreamSynchronize(stream));
@@ -2349,8 +3013,8 @@ namespace lfs::slam {
                 std::swap(output_points, result.points);
                 std::swap(output_normals, result.normals);
             } else {
-                output_points = std::move(pass2_points);
-                output_normals = std::move(pass2_normals);
+                std::swap(output_points, scratch_points);
+                std::swap(output_normals, scratch_normals);
             }
         }
         const auto moved_cpu = moved.to(Device::CPU).contiguous();
@@ -2378,15 +3042,15 @@ namespace lfs::slam {
         diagnostics.carving_tube_radius_source = carving_tube_radius_source;
         diagnostics.median_radius = double(parameters.radius_fraction * median_range);
         diagnostics.radius_percentile = double(percentile_range * parameters.radius_fraction);
-        diagnostics.cell_side = cell_side;
-        diagnostics.peak_extra_bytes = extra_bytes;
+        diagnostics.cell_side = cell_side_base;
+        diagnostics.peak_extra_bytes = peak_extra_bytes;
         for (size_t i = 0; i < working_count; ++i) {
             diagnostics.points_moved += moved_values[i] != 0;
             diagnostics.coherent_points += coherent_values[i] != 0;
             diagnostics.bimodal_points += bimodal_values[i] != 0;
         }
         for (size_t i = 0; i < count; ++i)
-            diagnostics.clamped_radii += parameters.radius_fraction * original_ranges[i] > cell_side;
+            diagnostics.clamped_radii += parameters.radius_fraction * original_ranges[i] > max_supported_tan_radius;
         diagnostics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         result.points = std::move(output_points);
         result.normals = std::move(output_normals);
@@ -2679,6 +3343,7 @@ namespace lfs::slam {
         // their verification neighbors is resident during streaming fusion.
         struct Resident {
             Tensor depth, normal, rgb, confidence;
+            float median_depth = 1.f;
             size_t bytes = 0;
             size_t used = 0;
         };
@@ -2782,6 +3447,7 @@ namespace lfs::slam {
                                 throw std::runtime_error("Invalid materialized native depth fusion payload");
                             transfers.emplace_back(depth, normal);
                         }
+                        r.median_depth = compute_view_median_depth(depth);
                         completion.pending = true;
                         r.depth = depth.to(Device::CUDA, stream);
                         r.normal = normal.to(Device::CUDA, stream);
@@ -2817,6 +3483,7 @@ namespace lfs::slam {
                     v.normal = r.normal.ptr<float>();
                     v.rgb = r.rgb.ptr<uint8_t>();
                     v.confidence = r.confidence.is_valid() ? r.confidence.ptr<float>() : nullptr;
+                    v.median_depth = r.median_depth;
                     compact.push_back(v);
                 }
                 if (!reuse)

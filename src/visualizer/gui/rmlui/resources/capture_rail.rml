@@ -106,9 +106,9 @@
         </div>
         <span class="cs-section-label">@tr:capture.range_density</span>
         <div class="cs-seg">
-          <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="dens_all">@tr:capture.density_all</span>
-          <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="dens_every2">@tr:capture.density_every2</span>
-          <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="dens_distance">@tr:capture.density_half_m</span>
+          <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="set_dens_all">@tr:capture.density_all</span>
+          <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="set_dens_every2">@tr:capture.density_every2</span>
+          <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="set_dens_distance">@tr:capture.density_half_m</span>
         </div>
         <span class="cs-truth">{{range_truth}}</span>
         <span class="cs-note" data-if="export_frames_status">{{export_frames_status}}</span>
@@ -127,7 +127,7 @@
         <span class="cs-spacer"></span>
         <span class="cs-dot" data-class-dot-done="done3" data-class-dot-busy="mask_busy" data-class-dot-ready="ready3"></span>
       </div>
-      <span class="cs-card-subline" data-if="!open3 && has_capture" data-event-click="stage3">{{sum3}}</span>
+      <span class="cs-card-subline" data-if="!open3 &amp;&amp; has_capture" data-event-click="stage3">{{sum3}}</span>
       <div class="cs-card-body" data-if="open3">
         <div class="cs-chips">
           <span class="cs-chip" data-class-is-on="circle_on" data-event-click="preset_circle">@tr:capture.mask_lens_circle</span>
@@ -135,10 +135,10 @@
           <span class="cs-chip" data-class-is-on="sam_on" data-event-click="preset_operator">@tr:capture.mask_sam2</span>
         </div>
         <div class="cs-seg cs-tools">
-          <span id="cs-tool-sam" class="cs-seg-item" data-class-is-on="tool_sam" data-event-click="tool_sam">@tr:capture.tool_sam_click</span>
-          <span id="cs-tool-box" class="cs-seg-item" data-class-is-on="tool_box" data-event-click="tool_box">@tr:capture.tool_box</span>
-          <span id="cs-tool-paint" class="cs-seg-item" data-class-is-on="tool_paint" data-event-click="tool_paint">@tr:capture.tool_brush_key</span>
-          <span id="cs-tool-erase" class="cs-seg-item" data-class-is-on="tool_erase" data-event-click="tool_erase">@tr:capture.tool_erase_key</span>
+          <span id="cs-tool-sam" class="cs-seg-item" data-class-is-on="tool_sam" data-event-click="set_tool_sam">@tr:capture.tool_sam_click</span>
+          <span id="cs-tool-box" class="cs-seg-item" data-class-is-on="tool_box" data-event-click="set_tool_box">@tr:capture.tool_box</span>
+          <span id="cs-tool-paint" class="cs-seg-item" data-class-is-on="tool_paint" data-event-click="set_tool_paint">@tr:capture.tool_brush_key</span>
+          <span id="cs-tool-erase" class="cs-seg-item" data-class-is-on="tool_erase" data-event-click="set_tool_erase">@tr:capture.tool_erase_key</span>
         </div>
         <div class="cs-mask-row" data-if="tool_brushing">
           <span class="cs-k">@tr:capture.mask_size</span>
@@ -147,8 +147,8 @@
         </div>
         <div class="cs-mask-row" data-if="tool_brushing">
           <div class="cs-seg cs-scope">
-            <span id="cs-scope-static" class="cs-seg-item" data-class-is-on="scope_static" data-event-click="scope_static">@tr:capture.mask_scope_static</span>
-            <span id="cs-scope-frame" class="cs-seg-item" data-class-is-on="scope_frame" data-event-click="scope_frame">@tr:capture.mask_scope_frame</span>
+            <span id="cs-scope-static" class="cs-seg-item" data-class-is-on="scope_static" data-event-click="set_scope_static">@tr:capture.mask_scope_static</span>
+            <span id="cs-scope-frame" class="cs-seg-item" data-class-is-on="scope_frame" data-event-click="set_scope_frame">@tr:capture.mask_scope_frame</span>
           </div>
           <button class="btn btn--secondary cs-chip-btn" data-event-click="clear_paint">@tr:capture.btn_clear</button>
         </div>
@@ -197,17 +197,27 @@
           <button class="btn cs-half" data-event-click="pause_slam">{{pause_label}}</button>
           <button class="btn btn--secondary cs-half" data-event-click="stop_slam">@tr:capture.stop_slam</button>
         </div>
+        <div class="cs-seg" data-if="slam_started">
+          <span id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb">@tr:slam.color_live_rgb</span>
+          <span id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb">@tr:slam.color_rgb</span>
+          <span id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar">@tr:slam.color_lidar</span>
+        </div>
         <div class="cs-btn-row" data-if="slam_started">
           <button class="btn btn--secondary cs-half" data-event-click="toggle_visuals">{{visuals_btn}}</button>
           <button class="btn btn--secondary cs-half" data-event-click="show_timeline">{{timeline_btn}}</button>
         </div>
-        <div class="cs-visuals" data-if="show_visuals && slam_started">
+        <div class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">
-            <span class="cs-chip" data-class-is-on="vis_traj" data-event-click="vis_traj">@tr:capture.vis_trajectory</span>
-            <span class="cs-chip" data-class-is-on="vis_frustum" data-event-click="vis_frustum">@tr:capture.vis_frustums</span>
-            <span class="cs-chip" data-class-is-on="vis_loops" data-event-click="vis_loops">@tr:capture.vis_loop_rings</span>
-            <span class="cs-chip" data-class-is-on="vis_beam" data-event-click="vis_beam">@tr:capture.vis_scan_beam</span>
-            <span class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="vis_cutaway">@tr:capture.vis_cutaway</span>
+            <span id="cs-vis-overlays" class="cs-chip" data-class-is-on="vis_overlays" data-event-click="toggle_vis_overlays">@tr:slam.vis_overlays</span>
+            <span id="cs-vis-traj" class="cs-chip" data-class-is-on="vis_traj" data-event-click="toggle_vis_traj">@tr:capture.vis_trajectory</span>
+            <span id="cs-vis-frustum" class="cs-chip" data-class-is-on="vis_frustum" data-event-click="toggle_vis_frustum">@tr:capture.vis_frustums</span>
+            <span id="cs-vis-beam" class="cs-chip" data-class-is-on="vis_beam" data-event-click="toggle_vis_beam">@tr:capture.vis_scan_beam</span>
+            <span id="cs-vis-wavefront" class="cs-chip" data-class-is-on="vis_wavefront" data-event-click="toggle_vis_wavefront">@tr:slam.vis_scan_wavefront</span>
+            <span id="cs-vis-landmarks" class="cs-chip" data-class-is-on="vis_landmarks" data-event-click="toggle_vis_landmarks">@tr:slam.vis_landmarks</span>
+            <span id="cs-vis-rays" class="cs-chip" data-class-is-on="vis_rays" data-event-click="toggle_vis_rays">@tr:slam.vis_sighting_rays</span>
+            <span id="cs-vis-loops" class="cs-chip" data-class-is-on="vis_loops" data-event-click="toggle_vis_loops">@tr:capture.vis_loop_rings</span>
+            <span id="cs-vis-gap-fill" class="cs-chip" data-class-is-on="vis_gap_fill" data-event-click="toggle_vis_gap_fill">@tr:slam.vis_sparse_gap_fill</span>
+            <span id="cs-vis-cutaway" class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="toggle_vis_cutaway">@tr:capture.vis_cutaway</span>
           </div>
         </div>
       </div>

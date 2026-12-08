@@ -75,6 +75,103 @@ namespace lfs::vis {
     namespace {
         constexpr float DEFAULT_VOXEL_SIZE = 0.01f;
 
+        [[nodiscard]] float computeRobustPointSpan(const core::Tensor& means) {
+            if (!means.is_valid() || means.ndim() != 2 || means.shape()[1] != 3 ||
+                means.shape()[0] == 0 || means.dtype() != core::DataType::Float32) {
+                return 0.0f;
+            }
+            const size_t total = means.shape()[0];
+            const size_t stride = std::max<size_t>(1, total / 4096);
+            core::Tensor sampled_cpu;
+            if (means.device() == core::Device::CPU && means.is_contiguous()) {
+                sampled_cpu = means;
+            } else if (stride > 1) {
+                const size_t k = (total + stride - 1) / stride;
+                std::vector<int> idx(k);
+                for (size_t i = 0; i < k; ++i)
+                    idx[i] = static_cast<int>(i * stride);
+                const auto idx_t = core::Tensor::from_vector(idx, {k}, means.device());
+                sampled_cpu = means.index_select(0, idx_t).cpu().contiguous();
+            } else {
+                sampled_cpu = means.cpu().contiguous();
+            }
+            const float* p = sampled_cpu.ptr<float>();
+            const size_t n = sampled_cpu.shape()[0];
+            const size_t step = (means.device() == core::Device::CPU && means.is_contiguous()) ? stride : 1;
+            std::array<std::vector<float>, 3> axes;
+            for (int a = 0; a < 3; ++a)
+                axes[a].reserve(n / step + 1);
+            for (size_t i = 0; i < n; i += step) {
+                const float x = p[3 * i + 0];
+                const float y = p[3 * i + 1];
+                const float z = p[3 * i + 2];
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                    continue;
+                axes[0].push_back(x);
+                axes[1].push_back(y);
+                axes[2].push_back(z);
+            }
+            if (axes[0].size() < 16)
+                return 0.0f;
+            glm::vec3 ext(0.0f);
+            for (int a = 0; a < 3; ++a) {
+                auto& v = axes[a];
+                const size_t lo = (v.size() * 10) / 100;
+                const size_t hi = (v.size() * 90) / 100;
+                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(lo), v.end());
+                const float q10 = v[lo];
+                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(hi), v.end());
+                const float q90 = v[hi];
+                ext[a] = std::max(0.0f, q90 - q10);
+            }
+            const float len = glm::length(ext);
+            return (std::isfinite(len) && len > 1e-4f) ? len : 0.0f;
+        }
+
+        [[nodiscard]] float computePointCloudVoxelSizeForSpan(const float span, const size_t num_points) {
+            if (!(span > 1e-4f) || num_points == 0)
+                return 0.0025f;
+            const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(std::max<size_t>(num_points, 1000)));
+            if (num_points >= 150000) {
+                return std::clamp(0.50f * span * inv_sqrt_n, 0.0004f, 0.0040f);
+            }
+            return std::clamp(0.65f * span * inv_sqrt_n, 0.0008f, 0.0075f);
+        }
+
+        [[nodiscard]] float computePointCloudVoxelSizeForNode(const core::Scene& scene,
+                                                              const core::NodeId node_id,
+                                                              const size_t num_points) {
+            float span = 0.0f;
+            if (const auto* node = (node_id != core::NULL_NODE) ? scene.getNodeById(node_id) : nullptr) {
+                if (node->point_cloud)
+                    span = computeRobustPointSpan(node->point_cloud->means);
+                else if (node->model)
+                    span = computeRobustPointSpan(node->model->means());
+                if (!(span > 1e-4f)) {
+                    glm::vec3 bmin(0.0f), bmax(0.0f);
+                    if (scene.getNodeBounds(node_id, bmin, bmax)) {
+                        const float len = glm::length(bmax - bmin);
+                        if (std::isfinite(len) && len > 1e-4f)
+                            span = len;
+                    }
+                }
+            }
+            return computePointCloudVoxelSizeForSpan(span, num_points);
+        }
+
+        [[nodiscard]] float computeDatasetPointCloudVoxelSize(const core::Scene& scene, const size_t num_points) {
+            // Use robust p10..p90 core extent rather than raw min/max AABB so distant background
+            // anchors do not inflate foreground point sizes into oversized blobs.
+            if (const auto* pc_node = scene.getDatasetPointCloudNode()) {
+                return computePointCloudVoxelSizeForNode(scene, pc_node->id, num_points);
+            }
+            const auto training_id = scene.getTrainingModelNodeId();
+            if (training_id != core::NULL_NODE) {
+                return computePointCloudVoxelSizeForNode(scene, training_id, num_points);
+            }
+            return computePointCloudVoxelSizeForSpan(0.0f, num_points);
+        }
+
         void quantizeViewerLoadedPlyShN(const std::filesystem::path& path,
                                         lfs::io::LoadResult& load_result) {
             auto* loaded = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&load_result.data);
@@ -1125,6 +1222,9 @@ namespace lfs::vis {
                 file_type = state::SceneLoaded::Type::RAD;
             }
 
+            core::NodeId attached_node_id = core::NULL_NODE;
+            size_t attached_point_count = 0;
+
             auto* mesh_data = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&load_result.data);
             if (mesh_data && *mesh_data) {
                 LOG_INFO("Adding mesh '{}' ({} vertices, {} faces)", name,
@@ -1266,16 +1366,24 @@ namespace lfs::vis {
                 }
 
                 attached_name = added_name;
+                attached_node_id = node_id;
+                attached_point_count = gaussian_count;
             }
 
-            // Dataset loading enables point-cloud rendering by default. A later
-            // standalone asset load replaces that dataset, so do not carry the
-            // dataset-specific render mode into the new scene. Emit only after the
-            // mesh or splat was loaded successfully.
-            ui::PointCloudModeChanged{
-                .enabled = false,
-                .voxel_size = DEFAULT_VOXEL_SIZE}
-                .emit();
+            // Standalone point-cloud PLYs (non-Gaussian PLY files) have no trained scales or
+            // opacities and should render crisp points with a scale-appropriate point size.
+            // Standalone Gaussian splats and meshes reset to standard splat rendering.
+            if (load_result.point_cloud_source && attached_node_id != core::NULL_NODE) {
+                ui::PointCloudModeChanged{
+                    .enabled = true,
+                    .voxel_size = computePointCloudVoxelSizeForNode(scene_, attached_node_id, attached_point_count)}
+                    .emit();
+            } else {
+                ui::PointCloudModeChanged{
+                    .enabled = false,
+                    .voxel_size = DEFAULT_VOXEL_SIZE}
+                    .emit();
+            }
 
             if (!defer_import_license && load_result.license_bytes && import_license_callback_)
                 import_license_callback_(load_result.license_bytes);
@@ -1464,6 +1572,22 @@ namespace lfs::vis {
 
             if (is_visible)
                 selectNode(node_id, import_selection_generation);
+
+            if (load_result.point_cloud_source && is_visible) {
+                bool has_gaussian_splat = false;
+                for (const auto* n : scene_.getNodes()) {
+                    if (n && n->visible && n->type == core::NodeType::SPLAT && !n->point_cloud_source && n->model && n->model->size() > 0) {
+                        has_gaussian_splat = true;
+                        break;
+                    }
+                }
+                if (!has_gaussian_splat) {
+                    ui::PointCloudModeChanged{
+                        .enabled = true,
+                        .voxel_size = computePointCloudVoxelSizeForNode(scene_, node_id, gaussian_count)}
+                        .emit();
+                }
+            }
 
             auto ppisp_path = preserve_raw ? std::filesystem::path{} : lfs::training::find_ppisp_companion(path);
             if (!ppisp_path.empty()) {
@@ -3309,7 +3433,11 @@ namespace lfs::vis {
                                      path, state::SceneLoaded::Type::Dataset, num_gaussians);
 
             if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
-                ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
+                const size_t pc_count = num_points > 0 ? num_points : num_gaussians;
+                ui::PointCloudModeChanged{
+                    .enabled = true,
+                    .voxel_size = computeDatasetPointCloudVoxelSize(scene_, pc_count)}
+                    .emit();
             }
 
             return {};
@@ -3453,7 +3581,11 @@ namespace lfs::vis {
 
             // Switch to point cloud rendering mode by default for datasets
             if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
-                ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
+                const size_t pc_count = num_points > 0 ? num_points : num_gaussians;
+                ui::PointCloudModeChanged{
+                    .enabled = true,
+                    .voxel_size = computeDatasetPointCloudVoxelSize(scene_, pc_count)}
+                    .emit();
                 LOG_INFO("Switched to point cloud mode ({} points)", num_gaussians > 0 ? num_gaussians : num_points);
             }
 

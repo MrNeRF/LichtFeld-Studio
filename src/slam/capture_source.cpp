@@ -230,20 +230,19 @@ namespace lfs::slam {
             frame_times.assign(lenses.size(), {});
 
             uint64_t total_bytes = 0;
-            double running_time = 0.0;
-            size_t running_frames = 0;
-            const auto& clips_json =
-                (report.contains("clips") && report.at("clips").is_array() &&
-                 report.at("clips").size() == video_paths.size())
-                    ? report.at("clips")
-                    : nlohmann::json{};
+            double total_duration = 0.0;
+            const auto timeline = resolveClipTimeline(report, video_paths, 30.0);
 
             for (size_t ci = 0; ci < video_paths.size(); ++ci) {
+                const auto& tl = timeline[ci];
                 CaptureClipInfo clip;
                 clip.path = video_paths[ci];
                 clip.display_name = core::path_to_utf8(video_paths[ci].filename());
-                clip.start_time = running_time;
-                clip.start_frame = running_frames;
+                clip.start_time = tl.start_time;
+                clip.start_frame = tl.start_frame;
+                clip.width = tl.width;
+                clip.height = tl.height;
+                clip.stream_indices = tl.stream_indices;
 
                 std::error_code sz_ec;
                 const auto fsz = lfs::core::native_fs::file_size(video_paths[ci], sz_ec);
@@ -251,47 +250,13 @@ namespace lfs::slam {
                     clip.size_bytes = static_cast<uint64_t>(fsz);
                 total_bytes += clip.size_bytes;
 
-                double clip_dur = 0.0;
-                double clip_fps = 30.0;
-                size_t clip_frames = 0;
-                if (clips_json.is_array() && ci < clips_json.size()) {
-                    const auto& cj = clips_json[ci];
-                    clip.width = cj.value("width", 0);
-                    clip.height = cj.value("height", 0);
-                    clip_dur = std::max(0.0, cj.value("duration_seconds", 0.0));
-                    const double cfps = cj.value("fps", 0.0);
-                    if (cfps > 0.0)
-                        clip_fps = cfps;
-                    clip_frames = cj.value("frame_count", size_t(0));
-                    if (cj.contains("stream_indices") && cj.at("stream_indices").is_array()) {
-                        for (const auto& sidx : cj.at("stream_indices"))
-                            clip.stream_indices.push_back(sidx.get<int>());
-                    }
-                } else if (report.contains("video_tracks") && report.at("video_tracks").is_array() &&
-                           !report.at("video_tracks").empty()) {
-                    const auto& tr = report.at("video_tracks")[0];
-                    clip.width = tr.value("width", 0);
-                    clip.height = tr.value("height", 0);
-                    clip_dur = std::max(0.0, tr.value("duration_seconds", report.value("duration_seconds", 0.0)));
-                    if (tr.contains("average_frame_rate") && tr.at("average_frame_rate").is_array() &&
-                        tr.at("average_frame_rate").size() == 2) {
-                        const double num = tr.at("average_frame_rate").at(0).get<double>();
-                        const double den = tr.at("average_frame_rate").at(1).get<double>();
-                        if (den > 0.0 && num > 0.0)
-                            clip_fps = num / den;
-                    }
-                    clip_frames = tr.value("frame_count", size_t(0));
-                    for (const auto& t : report.at("video_tracks"))
-                        clip.stream_indices.push_back(t.value("stream_index", -1));
-                }
+                double clip_dur = tl.duration;
+                const double clip_fps = tl.fps;
+                const size_t clip_frames = tl.frame_count;
                 if (clip.stream_indices.empty())
                     clip.stream_indices = video_stream_indices;
                 if (ci == 0)
                     video_fps = clip_fps;
-                if (clip_frames == 0 && clip_dur > 0.0 && clip_fps > 0.0)
-                    clip_frames = static_cast<size_t>(std::max<double>(1.0, std::round(clip_dur * clip_fps)));
-                if (clip_frames == 0)
-                    clip_frames = 1;
                 clip.fps = clip_fps;
                 clip.duration = clip_dur;
                 clip.frame_count = clip_frames;
@@ -328,17 +293,16 @@ namespace lfs::slam {
                         auto& times = frame_times[l];
                         times.reserve(times.size() + clip_frames);
                         for (size_t i = 0; i < clip_frames; ++i)
-                            times.push_back(running_time + double(i) / std::max(1e-3, clip_fps));
+                            times.push_back(tl.start_time + double(i) / std::max(1e-3, clip_fps));
                     }
                 }
 
-                running_time += clip_dur;
-                running_frames += clip_frames;
+                total_duration = std::max(total_duration, tl.start_time + clip_dur);
                 clips.push_back(std::move(clip));
             }
 
             report["folder_bytes"] = total_bytes;
-            duration_s = running_time;
+            duration_s = total_duration;
             metadata_json = report.dump();
         }
     };
@@ -472,7 +436,7 @@ namespace lfs::slam {
                 throw std::invalid_argument("Unsupported video file in multi-video capture: " + core::path_to_utf8(file));
             }
             std::error_code can_ec;
-            const auto canon = std::filesystem::weakly_canonical(file, can_ec);
+            const auto canon = lfs::core::native_fs::weakly_canonical(file, can_ec);
             const std::string key = core::path_to_utf8(can_ec ? file : canon);
             if (seen_canonical.insert(key).second)
                 expanded.push_back(file);

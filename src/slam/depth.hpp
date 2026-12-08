@@ -34,9 +34,15 @@ namespace lfs::slam {
     inline constexpr double kDepthFusionRebuildMinIntervalSeconds = 2.0;
     inline constexpr double kDepthFusionPoseVoxelBound = 2.0;
     inline constexpr double kDepthStatusPublishIntervalSeconds = 0.1;
-    inline constexpr double kDepthSparseHoldoutEpsilon = 1e-6;
-    inline constexpr double kDepthMinLogMedianImprovement = 0.02;
-    inline constexpr double kDepthScaleBound = 0.15;
+    inline constexpr double kDepthScaleGraphBound = 0.20;
+    inline constexpr double kDepthScaleGraphMinLogMedianImprovement = 0.015;
+    inline constexpr double kDepthRevisitGapSeconds = 3.5;
+    inline constexpr size_t kDepthRigSparseMinTotal = 4;
+    inline constexpr size_t kDepthRigSparseMinPeers = 3;
+    inline constexpr double kDepthRigSparsePeerWindowSeconds = 12.0;
+    inline constexpr float kDepthFarFieldMinMask = 0.82f;
+    inline constexpr float kDepthFarFieldNeighbor1MinMask = 0.65f;
+    inline constexpr float kDepthFarFieldNeighbor2MinMask = 0.40f;
     inline constexpr size_t kDepthProvenanceMetadataCapBytes = 200000;
     inline constexpr float kDepthFrontendInformationMin = 1e-4f;
     inline constexpr float kDepthFrontendInformationMax = 16.f;
@@ -188,7 +194,7 @@ namespace lfs::slam {
         size_t sparse_support = 0;
         double max_relative_scale_change = 0;
         bool scales_positive_finite = false;
-        bool scales_within_15pct = false;
+        bool scales_within_bound = false;
         std::vector<DepthSparseHoldout> per_view_sparse;
     };
 
