@@ -135,6 +135,7 @@ namespace lfs::slam {
             std::vector<uint8_t> prev_gray;
             std::vector<std::vector<uint8_t>> warmup_grays;
             core::Tensor cached_static_mask;
+            size_t static_warmup_attempts = 0;
             bool static_evaluated = false;
         };
         AutoMaskOptions options_;

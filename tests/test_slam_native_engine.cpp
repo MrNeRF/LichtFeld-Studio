@@ -34,6 +34,7 @@
 #include <Eigen/Geometry>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <random>
 #include <vector>
 
@@ -240,7 +241,7 @@ TEST(NativeSlamOptimizer, PoseGraphSim3ClosesLoopDrift) {
     constexpr int N = 10;
     std::vector<Sim3> gt(N);
     for (int i = 0; i < N; ++i) {
-        const double th = (2.0 * M_PI * i) / N;
+        const double th = (2.0 * std::numbers::pi * i) / N;
         const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.0, th, 0.0));
         const Eigen::Vector3d C(5.0 * std::cos(th), 0.0, 5.0 * std::sin(th));
         gt[i] = {1.0, R, -R * C};
@@ -460,7 +461,7 @@ TEST(NativeSlamOptimizer, MultiSensorUnitBaselineRigBARecoversTrueScale) {
     }
 
     std::mt19937 rng(909);
-    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * M_PI);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
     std::uniform_real_distribution<double> u_y(-18.0, 18.0);
     std::uniform_real_distribution<double> u_r(25.0, 55.0);
     std::vector<BaPoint> ba_pts;
@@ -717,7 +718,7 @@ TEST(RigSelfCalibration, SyntheticDualFisheyeBARecoversIntrinsicsAndExtrinsics) 
     }
 
     std::mt19937 rng(2026);
-    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * M_PI);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
     std::uniform_real_distribution<double> u_r(1.6, 5.5);
     std::uniform_real_distribution<double> u_z(-1.5, 9.0);
     std::normal_distribution<double> px_noise(0.0, 0.15);
@@ -792,7 +793,7 @@ TEST(RigSelfCalibration, SyntheticDualFisheyeBARecoversIntrinsicsAndExtrinsics) 
     EXPECT_LT(res.median_reproj_px[1], 0.5);
 
     const double rot_err_deg =
-        logSO3(problem.cameras[1].R_sr * gt_cams[1].R_sr.transpose()).norm() * 180.0 / M_PI;
+        logSO3(problem.cameras[1].R_sr * gt_cams[1].R_sr.transpose()).norm() * 180.0 / std::numbers::pi;
     EXPECT_LT(rot_err_deg, 0.1);
     for (unsigned s = 0; s < 2; ++s) {
         EXPECT_NEAR(problem.cameras[s].calibration.camera_matrix(0, 0),
@@ -824,7 +825,7 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversFocalPrincipalAndDistort
     std::vector<SE3> gt_poses(kPoses);
     for (int i = 0; i < kPoses; ++i) {
         const double u = double(i) / double(kPoses);
-        const double ang = 4.0 * M_PI * u;
+        const double ang = 4.0 * std::numbers::pi * u;
         const double radius = 22.0 + 1.5 * std::sin(2.0 * ang);
         const double height = 5.0 + 25.0 * u;
         const Eigen::Vector3d C(radius * std::cos(ang), radius * std::sin(ang), height);
@@ -842,7 +843,7 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversFocalPrincipalAndDistort
     }
 
     std::mt19937 rng(4242);
-    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * M_PI);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
     std::uniform_real_distribution<double> u_r(2.0, 8.5);
     std::uniform_real_distribution<double> u_z(0.0, 28.0);
     std::normal_distribution<double> px_noise(0.0, 0.15);
@@ -899,7 +900,7 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversFocalPrincipalAndDistort
 
         const Eigen::Matrix3d R_gim =
             expSO3(Eigen::Vector3d(gim_n(rng), gim_n(rng), gim_n(rng))) * gt_poses[i].R;
-        const double sigma_rad = 3.0 * M_PI / 180.0;
+        const double sigma_rad = 3.0 * std::numbers::pi / 180.0;
         abs_rot_priors.push_back({i, R_gim, 1.0 / (sigma_rad * sigma_rad), 2.5});
     }
     for (auto& pt : points)
@@ -933,7 +934,7 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversFocalPrincipalAndDistort
 
     double max_rot_err_deg = 0.0;
     for (int i = 0; i < kPoses; ++i) {
-        const double deg = logSO3(poses[i].pose_cw.R * gt_poses[i].R.transpose()).norm() * 180.0 / M_PI;
+        const double deg = logSO3(poses[i].pose_cw.R * gt_poses[i].R.transpose()).norm() * 180.0 / std::numbers::pi;
         max_rot_err_deg = std::max(max_rot_err_deg, deg);
     }
     EXPECT_LT(max_rot_err_deg, 0.25);
@@ -1206,7 +1207,7 @@ TEST(NativeSlamOptimizer, PoseGraphSim3SeamScaleRelaxationRestoresGlobalScale) {
     std::vector<Eigen::Matrix3d> gt_rot(kN);
     std::vector<Sim3> gt(kN);
     for (int i = 0; i < kN; ++i) {
-        const double ang = 2.0 * M_PI * i / kN;
+        const double ang = 2.0 * std::numbers::pi * i / kN;
         gt_centers[i] = Eigen::Vector3d(kRadius * std::cos(ang), 0.0, kRadius * std::sin(ang));
         gt_rot[i] = Eigen::AngleAxisd(-ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
         const double s = (i < 10) ? 1.0 : kSeg2Scale;
@@ -1307,7 +1308,7 @@ TEST(NativeSlamOptimizer, MonoIntrinsicsGlobalBARecoversWideFovFocalFromDefaultE
 
     std::vector<BaPose> poses(kPoses);
     for (int i = 0; i < kPoses; ++i) {
-        const double ang = 0.55 * M_PI * double(i) / (kPoses - 1) - 0.275 * M_PI;
+        const double ang = 0.55 * std::numbers::pi * double(i) / (kPoses - 1) - 0.275 * std::numbers::pi;
         const Eigen::Vector3d c(2.4 * std::sin(ang), 0.4 * std::sin(2.0 * ang), -1.8 + 0.6 * std::cos(ang));
         const Eigen::Matrix3d R =
             (Eigen::AngleAxisd(0.35 * std::sin(ang), Eigen::Vector3d::UnitX()) *
@@ -1650,7 +1651,7 @@ TEST(NativeSlamOptimizer, DistPriorFixesScaleWithoutOverconstrainingFocalRecover
 
         std::vector<BaPose> poses(n_poses);
         for (int i = 0; i < n_poses; ++i) {
-            const double ang = 1.6 * M_PI * double(i) / double(n_poses - 1);
+            const double ang = 1.6 * std::numbers::pi * double(i) / double(n_poses - 1);
             const double rad = 5.2 + 0.25 * std::sin(2.0 * ang);
             const Eigen::Vector3d c(rad * std::cos(ang), 0.15 * std::sin(3.0 * ang), rad * std::sin(ang));
             // Look roughly inward toward the origin with mild pitch variation.
@@ -1925,7 +1926,7 @@ TEST(NativeSlamEngine, RejectsImpossibleShortChainExtremeScaleDeferredLoopSeed) 
 
         // Inject 36 adversarial observations into kf 13 with identical descriptors to kf 0's landmarks,
         // projected from a rotated fake pose AND paired with local landmarks at 12x depth in kf 13.
-        const Eigen::Matrix3d R_fake = Eigen::AngleAxisd(25.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Matrix3d R_fake = Eigen::AngleAxisd(25.0 * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
         const SE3 fake_pose_cw{R_fake, -(R_fake * Eigen::Vector3d(0.15, 0.05, 0.10))};
         auto& kf_last = *kfs.back();
         for (size_t j = 0; j < 36; ++j) {
@@ -3016,6 +3017,70 @@ TEST(SharedGpuService, MogeLeaseLifecycleAndErrorRecovery) {
     EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases);
 }
 
+TEST(SharedGpuService, OverlappingBatchLowTextureBoostDoesNotCorruptSiblingFeatures) {
+    auto& service = SlamGpuService::instance();
+    auto lease = service.acquireSiftLease();
+
+    // Build 1 flat low-texture image (triggers low-texture DoG boost) and 3 richly textured images.
+    auto make_img = [](const int seed, const bool flat) {
+        constexpr int kW = 320;
+        constexpr int kH = 240;
+        auto t = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* p = t.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                if (flat) {
+                    p[idx] = p[idx + 1] = p[idx + 2] = 128;
+                } else {
+                    const int checker = (((x / 10) + (y / 10) + seed) & 1) ? 210 : 45;
+                    const int wave = int(35.0 * std::sin(double(x + seed * 17) * 0.23) * std::cos(double(y) * 0.19));
+                    const uint8_t v = static_cast<uint8_t>(std::clamp(checker + wave, 0, 255));
+                    p[idx] = v;
+                    p[idx + 1] = static_cast<uint8_t>(std::clamp(int(v) + 10, 0, 255));
+                    p[idx + 2] = static_cast<uint8_t>(std::clamp(int(v) - 10, 0, 255));
+                }
+            }
+        }
+        return t;
+    };
+
+    const auto flat_img = make_img(0, true);
+    const auto tex1 = make_img(1, false);
+    const auto tex2 = make_img(2, false);
+    const auto tex3 = make_img(3, false);
+
+    // Baseline isolated single-image extraction counts.
+    const auto solo1 = service.extractSift(SiftExtractRequest{tex1, true, false, true});
+    const auto solo2 = service.extractSift(SiftExtractRequest{tex2, true, false, true});
+    const auto solo3 = service.extractSift(SiftExtractRequest{tex3, true, false, true});
+    ASSERT_GT(solo1.keypoints.size(), 20u);
+
+    // Overlapping batch starting with the low-texture image must NOT mutate peak threshold
+    // while sibling textured images are still executing in PopSIFT.
+    const auto batch = service.extractSiftBatch({
+        SiftExtractRequest{flat_img, true, false, true},
+        SiftExtractRequest{tex1, true, false, true},
+        SiftExtractRequest{tex2, true, false, true},
+        SiftExtractRequest{tex3, true, false, true},
+    });
+    ASSERT_EQ(batch.size(), 4u);
+    EXPECT_EQ(batch[1].keypoints.size(), solo1.keypoints.size());
+    EXPECT_EQ(batch[2].keypoints.size(), solo2.keypoints.size());
+    EXPECT_EQ(batch[3].keypoints.size(), solo3.keypoints.size());
+
+    // releaseIdleResources() while an active SiftLease is held must NOT tear down the leased context.
+    service.releaseIdleResources();
+    EXPECT_TRUE(service.stats().sift_loaded);
+
+    // Cancelled stop_token on inferMoge must fail immediately with cancellation.
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    MogeInferRequest mreq;
+    mreq.stop = cancelled.get_token();
+    EXPECT_THROW((void)service.inferMoge(std::move(mreq)), std::runtime_error);
+}
+
 TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras) {
     auto make_sig = [](const std::vector<size_t>& active_bins) {
         PlaceDatabase::Signature sig{};
@@ -3722,4 +3787,111 @@ TEST(MultiCameraRig, ClassifyMixedMultiCameraDropAndCaptureMaskN) {
     EXPECT_TRUE(spec.isPixelValid(3, 0, 0.8, 0.5));  // right half valid (255)
     EXPECT_TRUE(spec.hasFrameMask(2, 0));
     EXPECT_TRUE(spec.hasFrameMask(2, 1));
+}
+
+TEST(SubmapMerge, NonRootSeamReRootsSpanningTreeAndPopulatesOutwardNormalsAndDistortion) {
+    Calibration cal = makePinhole(1280, 720, 820.0);
+    cal.model = Calibration::Model::RadialTangential;
+    cal.k = {-0.08, 0.02, 0.0, 0.0};
+    cal.p1 = 0.001;
+    cal.p2 = -0.001;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(771122);
+    std::uniform_real_distribution<double> ux(-3.0, 5.0);
+    std::uniform_real_distribution<double> uy(-1.8, 1.8);
+    std::uniform_real_distribution<double> uz(4.5, 9.0);
+    std::vector<Eigen::Vector3d> true_pts;
+    for (size_t i = 0; i < 120; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 554433);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 9; ++k) {
+        const double x = double(k) * 0.45;
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(-0.04 * double(k - 4), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.05 * double(k), 0.0);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+
+    // Submap 0 covers poses 0..4.
+    // Submap 1 is reversed (poses 8, 7, 6, 5, 4, 3) so its spanning root is pose 8 (far from submap 0)
+    // and its overlapping seam keyframes are its LAST keyframes (non-root!), forcing spanning-tree re-rooting!
+    std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+    std::reverse(poses_b.begin(), poses_b.end());
+
+    Sim3 S_sub1;
+    S_sub1.s = 1.25;
+    S_sub1.R = Eigen::AngleAxisd(15.0 * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    S_sub1.t = Eigen::Vector3d(1.2, -0.5, 0.8);
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.1, 303));
+    submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1, 0.1, 404));
+
+    auto merged_map = std::make_unique<SlamMap>();
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 5.0;
+
+    const auto report = mergeSubmaps(*merged_map, merged_cam, submaps, mopts);
+    ASSERT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+
+    // Every single keyframe in the merged map must reach ONE unique spanning root with zero cycles!
+    size_t root_count = 0;
+    uint32_t unique_root = 0;
+    for (const uint32_t kid : merged_map->keyframe_order) {
+        const auto kf = merged_map->getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        if (kf->spanning_parent == 0) {
+            ++root_count;
+            unique_root = kid;
+        }
+        std::unordered_set<uint32_t> visited;
+        uint32_t cur = kid;
+        while (cur != 0) {
+            ASSERT_TRUE(visited.insert(cur).second) << "Cycle detected in merged spanning tree at KF " << cur;
+            const auto ckf = merged_map->getKeyframe(cur);
+            ASSERT_NE(ckf, nullptr);
+            if (ckf->spanning_parent == 0)
+                break;
+            cur = ckf->spanning_parent;
+        }
+        EXPECT_EQ(cur, merged_map->keyframe_order.front());
+    }
+    EXPECT_EQ(root_count, 1u);
+    EXPECT_EQ(unique_root, merged_map->keyframe_order.front());
+
+    // populateSnapshotFromMergedMap must emit outward unit normals (opposite mean_normal), distortion, & tracked_frames.
+    ParallelSubmapResult par;
+    par.merged_map = std::move(merged_map);
+    par.merged_camera = merged_cam;
+    par.merge_report = report;
+    par.total_frames_processed = 11;
+    Snapshot snap;
+    populateSnapshotFromMergedMap(par, snap);
+    EXPECT_EQ(snap.lens_count, 1u);
+    EXPECT_EQ(snap.tracked_frames, snap.trajectory.size());
+    EXPECT_NEAR(snap.radial_distortion[0], -0.08, 1e-6);
+    EXPECT_NEAR(snap.tangential_distortion[0], 0.001, 1e-6);
+    ASSERT_TRUE(snap.point_normals.is_valid());
+    const float* np = snap.point_normals.ptr<float>();
+    size_t outward_z_neg = 0;
+    for (size_t i = 0; i < snap.map_points; ++i) {
+        const Eigen::Vector3f n(np[3 * i + 0], np[3 * i + 1], np[3 * i + 2]);
+        ASSERT_TRUE(n.allFinite());
+        if (n.squaredNorm() > 0.5f) {
+            EXPECT_NEAR(n.norm(), 1.0f, 1e-3f);
+            // Cameras sit near z=0 looking toward +z points; outward normals point toward cameras (-z).
+            if (n.z() < 0.0f)
+                ++outward_z_neg;
+        }
+    }
+    EXPECT_GT(outward_z_neg, snap.map_points / 2);
 }

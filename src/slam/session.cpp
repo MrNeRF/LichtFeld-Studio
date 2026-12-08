@@ -17,6 +17,7 @@
 #include "tracker.hpp"
 #include "video.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -33,10 +34,13 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#if defined(__linux__)
 #include <pthread.h>
+#endif
 #include <set>
 #include <slam/session.hpp>
 #include <stdexcept>
@@ -1322,9 +1326,23 @@ namespace lfs::slam {
                     v->seek(next_t);
             }
 
-            std::unordered_map<uint64_t, std::vector<std::filesystem::path>> saved_kf_images;
+            if (!options.camera_image_directory.empty()) {
+                lfs::core::native_fs::create_directories(options.camera_image_directory);
+            }
+            struct RigKfSensorMeta {
+                std::filesystem::path image_path;
+                std::filesystem::path source_image_path;
+                std::filesystem::path source_mask_path;
+                core::Tensor valid_mask;
+                int64_t source_pts = std::numeric_limits<int64_t>::min();
+                double source_local_timestamp = 0.0;
+                int source_image_width = 0;
+                int source_image_height = 0;
+            };
+            std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_kf_meta;
             size_t pair_idx = 0;
             Clock::time_point last_bulk{};
+            Clock::time_point last_rig_preview{};
             std::vector<VideoFrame> frames(n_cams);
 
             auto export_rig_state = [&](const bool force_publish) {
@@ -1339,10 +1357,13 @@ namespace lfs::slam {
                 state.map_version = map.geometry_version;
                 ++state.bulk_revision;
 
-                std::vector<float> pts, cols, nrms;
+                std::vector<float> pts, cols, nrms, pars;
+                std::vector<int32_t> tracks;
                 pts.reserve(map.landmarks.size() * 3);
                 cols.reserve(map.landmarks.size() * 3);
                 nrms.reserve(map.landmarks.size() * 3);
+                pars.reserve(map.landmarks.size());
+                tracks.reserve(map.landmarks.size());
                 for (const auto& [id, lm] : map.landmarks) {
                     if (!lm || lm->erased || !lm->position.allFinite())
                         continue;
@@ -1352,18 +1373,31 @@ namespace lfs::slam {
                     cols.push_back(lm->color[0]);
                     cols.push_back(lm->color[1]);
                     cols.push_back(lm->color[2]);
-                    nrms.push_back(float(lm->mean_normal.x()));
-                    nrms.push_back(float(lm->mean_normal.y()));
-                    nrms.push_back(float(lm->mean_normal.z()));
+                    if (lm->mean_normal.allFinite() && lm->mean_normal.squaredNorm() > 1e-8) {
+                        const Eigen::Vector3d out_n = (-lm->mean_normal).normalized();
+                        nrms.push_back(float(out_n.x()));
+                        nrms.push_back(float(out_n.y()));
+                        nrms.push_back(float(out_n.z()));
+                    } else {
+                        nrms.push_back(0.0f);
+                        nrms.push_back(0.0f);
+                        nrms.push_back(0.0f);
+                    }
+                    tracks.push_back(int32_t(std::min<size_t>(lm->observations.size(), size_t(INT32_MAX))));
+                    pars.push_back(lm->max_parallax_deg);
                 }
                 state.map_points = pts.size() / 3;
                 state.points = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
                 state.colors = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
                 state.point_normals = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+                state.point_track_lengths = core::Tensor::empty({state.map_points}, core::Device::CPU, core::DataType::Int32);
+                state.point_parallax_deg = core::Tensor::empty({state.map_points}, core::Device::CPU);
                 if (!pts.empty()) {
                     std::copy(pts.begin(), pts.end(), state.points.ptr<float>());
                     std::copy(cols.begin(), cols.end(), state.colors.ptr<float>());
                     std::copy(nrms.begin(), nrms.end(), state.point_normals.ptr<float>());
+                    std::copy(tracks.begin(), tracks.end(), state.point_track_lengths.ptr<int32_t>());
+                    std::copy(pars.begin(), pars.end(), state.point_parallax_deg.ptr<float>());
                 }
 
                 state.cameras.clear();
@@ -1374,7 +1408,7 @@ namespace lfs::slam {
                         continue;
                     const Eigen::Matrix3d R_wc_rig = kf->pose_cw.R.transpose();
                     const Eigen::Vector3d c_rig = kf->pose_cw.center();
-                    const auto img_it = saved_kf_images.find(kf->frame_id);
+                    const auto meta_it = saved_kf_meta.find(kf->frame_id);
                     for (unsigned s = 0; s < n_cams; ++s) {
                         if (!cam_model.usesSensor(s))
                             continue;
@@ -1397,12 +1431,55 @@ namespace lfs::slam {
                         cs.fy = cal.fy;
                         cs.cx = cal.cx;
                         cs.cy = cal.cy;
+                        const RigKfSensorMeta* smeta =
+                            (meta_it != saved_kf_meta.end() && s < meta_it->second.size())
+                                ? &meta_it->second[s]
+                                : nullptr;
+                        const int col_w = (smeta && smeta->source_image_width > 0)
+                                              ? smeta->source_image_width
+                                              : videos[s]->sourceWidth();
+                        const int col_h = (smeta && smeta->source_image_height > 0)
+                                              ? smeta->source_image_height
+                                              : videos[s]->sourceHeight();
+                        const int target_w = col_w > 0 ? col_w : cal.width;
+                        const int target_h = col_h > 0 ? col_h : cal.height;
+                        const double sx = cal.width > 0 ? double(target_w) / double(cal.width) : 1.0;
+                        const double sy = cal.height > 0 ? double(target_h) / double(cal.height) : 1.0;
+                        cs.colmap_width = target_w;
+                        cs.colmap_height = target_h;
+                        if (cal.model == Calibration::Model::Fisheye) {
+                            cs.colmap_model_id = 5;
+                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                                cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
+                        } else if (cal.model == Calibration::Model::RadialTangential) {
+                            if (std::abs(cal.k[2]) > 1e-12) {
+                                cs.colmap_model_id = 6;
+                                cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                                    cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
+                            } else {
+                                cs.colmap_model_id = 4;
+                                cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                                    cal.k[0], cal.k[1], cal.p1, cal.p2};
+                            }
+                        } else {
+                            cs.colmap_model_id = 1;
+                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
+                        }
                         for (int col = 0; col < 3; ++col)
                             for (int row = 0; row < 3; ++row)
                                 cs.rotation[col][row] = R_wc_s(row, col);
                         cs.center = {c_s.x(), c_s.y(), c_s.z()};
-                        if (img_it != saved_kf_images.end() && s < img_it->second.size())
-                            cs.image_path = img_it->second[s];
+                        if (smeta) {
+                            cs.image_path = smeta->image_path;
+                            cs.source_image_path = smeta->source_image_path;
+                            cs.source_mask_path = smeta->source_mask_path;
+                            cs.source_pts = smeta->source_pts;
+                            cs.source_local_timestamp = smeta->source_local_timestamp;
+                            cs.source_image_width = target_w;
+                            cs.source_image_height = target_h;
+                            if (smeta->valid_mask.is_valid())
+                                cs.native_valid_mask = smeta->valid_mask;
+                        }
                         state.cameras.push_back(std::move(cs));
                     }
                 }
@@ -1423,6 +1500,12 @@ namespace lfs::slam {
                             tc.rotation[col][row] = R_wc(row, col);
                     tc.center = {c.x(), c.y(), c.z()};
                     state.trajectory.push_back(std::move(tc));
+                }
+                state.tracked_frames = state.trajectory.size();
+                if (force_publish || !state.gravity_alignment.available) {
+                    const auto visual_grav = estimateVisualGravityFromPoses(state.trajectorySamples());
+                    if (visual_grav.available)
+                        state.gravity_alignment = visual_grav;
                 }
             };
 
@@ -1454,6 +1537,7 @@ namespace lfs::slam {
                 std::vector<std::vector<uint8_t>> sensor_descs(n_cams);
                 std::vector<std::vector<uint32_t>> sensor_obs_indices(n_cams);
 
+                std::vector<const core::Tensor*> batch_imgs(n_cams, nullptr);
                 for (unsigned s = 0; s < n_cams; ++s) {
                     if (!cam_model.usesSensor(s))
                         continue;
@@ -1466,9 +1550,19 @@ namespace lfs::slam {
                     if (options.auto_dynamic_mask && vf.rgb.is_valid()) {
                         vf.mask = auto_masker.processFrame(s, vf.rgb, vf.mask);
                     }
-                    std::vector<Keypoint> kps;
-                    DescriptorMatrix descs;
-                    sift.extract(vf.rgb, kps, descs, true);
+                    if (vf.rgb.is_valid())
+                        batch_imgs[s] = &vf.rgb;
+                }
+                std::vector<std::vector<Keypoint>> batch_kps;
+                std::vector<DescriptorMatrix> batch_descs;
+                sift.extractBatch(batch_imgs, batch_kps, batch_descs, true);
+
+                for (unsigned s = 0; s < n_cams; ++s) {
+                    if (!cam_model.usesSensor(s) || !batch_imgs[s])
+                        continue;
+                    auto& vf = frames[s];
+                    const auto& kps = batch_kps[s];
+                    const auto& descs = batch_descs[s];
 
                     const core::Tensor cpu_rgb =
                         vf.preview_rgb.is_valid() ? vf.preview_rgb.cpu().contiguous()
@@ -1586,22 +1680,46 @@ namespace lfs::slam {
                 }
 
                 const auto tm = eng.processFrame(fd);
-                if (tm.inserted_keyframe && !options.camera_image_directory.empty()) {
-                    auto& paths_for_kf = saved_kf_images[pair_idx];
-                    paths_for_kf.resize(n_cams);
+                if (tm.inserted_keyframe) {
+                    auto& meta_for_kf = saved_kf_meta[pair_idx];
+                    meta_for_kf.resize(n_cams);
                     for (unsigned s = 0; s < n_cams; ++s) {
-                        if (!cam_model.usesSensor(s) || !frames[s].rgb.is_valid())
+                        if (!cam_model.usesSensor(s))
                             continue;
-                        const auto img_path =
-                            options.camera_image_directory /
-                            std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
-                        try {
-                            core::save_image_u8(img_path, frames[s].rgb.cpu().contiguous(), 92);
-                            paths_for_kf[s] = img_path;
-                        } catch (const std::exception& e) {
-                            LOG_WARN("Multi-camera rig JPEG save failed for {}: {}", core::path_to_utf8(img_path), e.what());
+                        auto& sm = meta_for_kf[s];
+                        sm.source_image_path = frames[s].source_image_path;
+                        sm.source_mask_path = frames[s].source_mask_path;
+                        sm.source_pts = frames[s].source_pts;
+                        sm.source_local_timestamp = frames[s].timestamp;
+                        sm.source_image_width = frames[s].source_image_width;
+                        sm.source_image_height = frames[s].source_image_height;
+                        if (frames[s].mask.is_valid())
+                            sm.valid_mask = frames[s].mask.clone();
+                        if (!options.camera_image_directory.empty() && frames[s].rgb.is_valid()) {
+                            const auto img_path =
+                                options.camera_image_directory /
+                                std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
+                            try {
+                                core::save_image_u8(img_path, frames[s].rgb.cpu().contiguous(), 92);
+                                sm.image_path = img_path;
+                            } catch (const std::exception& e) {
+                                LOG_WARN("Multi-camera rig JPEG save failed for {}: {}", core::path_to_utf8(img_path), e.what());
+                            }
                         }
                     }
+                }
+
+                if (last_rig_preview == Clock::time_point{} || seconds(last_rig_preview) >= preview_publish_interval) {
+                    last_rig_preview = Clock::now();
+                    const auto pick_preview = [](const VideoFrame& f) -> core::Tensor {
+                        if (f.preview_rgb.is_valid())
+                            return f.preview_rgb.cpu().contiguous();
+                        return f.rgb.is_valid() ? f.rgb.cpu().contiguous() : core::Tensor{};
+                    };
+                    if (n_cams >= 1)
+                        state.preview = pick_preview(frames[0]);
+                    if (n_cams >= 2)
+                        state.preview_right = pick_preview(frames[1]);
                 }
 
                 ++pair_idx;
@@ -1796,32 +1914,40 @@ namespace lfs::slam {
                             state.timestamp = total_duration * (double(done) / double(std::max<size_t>(1, total)));
                             publish(state);
                         });
-                    populateSnapshotFromMergedMap(par, state);
-                    publish(state);
-
-                    if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
-                        state.state = "Adding depth";
-                        publish(state);
-                        const auto drain_begin = Clock::now();
-                        try {
-                            addDepthDetail(state, options.depth_weights, stop, [&] { publish(state); }, options.depth_tokens);
-                        } catch (const std::exception& error) {
-                            LOG_ERROR("Parallel submap depth pass failed: {}", error.what());
-                            state.depth_error = error.what();
-                        }
-                        state.final_depth_drain_seconds = seconds(drain_begin);
-                        state.state = "Tracking";
+                    if (par.merge_report.submaps_disconnected > 0) {
+                        LOG_WARN("Parallel submap merge left {} disconnected submap(s) without visual seam overlap",
+                                 par.merge_report.submaps_disconnected);
                     }
-                    state.preview = {};
-                    state.preview_right = {};
-                    state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
-                    state.message = stop.stop_requested()
-                                        ? "Tracking stopped"
-                                        : std::format("Merged {} submaps ({} fused landmarks)",
-                                                      par.merge_report.submaps_merged,
-                                                      par.merge_report.landmarks_fused);
-                    finish_run();
-                    return;
+                    const bool parallel_has_map = par.merged_map && par.merged_map->numKeyframes() > 0;
+                    if (parallel_has_map || stop.stop_requested()) {
+                        populateSnapshotFromMergedMap(par, state);
+                        publish(state);
+
+                        if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                            state.state = "Adding depth";
+                            publish(state);
+                            const auto drain_begin = Clock::now();
+                            try {
+                                addDepthDetail(state, options.depth_weights, stop, [&] { publish(state); }, options.depth_tokens);
+                            } catch (const std::exception& error) {
+                                LOG_ERROR("Parallel submap depth pass failed: {}", error.what());
+                                state.depth_error = error.what();
+                            }
+                            state.final_depth_drain_seconds = seconds(drain_begin);
+                            state.state = "Tracking";
+                        }
+                        state.preview = {};
+                        state.preview_right = {};
+                        state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+                        state.message = stop.stop_requested()
+                                            ? "Tracking stopped"
+                                            : std::format("Merged {} submaps ({} fused landmarks)",
+                                                          par.merge_report.submaps_merged,
+                                                          par.merge_report.landmarks_fused);
+                        finish_run();
+                        return;
+                    }
+                    LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");
                 }
 
                 const double initial_seek_time =

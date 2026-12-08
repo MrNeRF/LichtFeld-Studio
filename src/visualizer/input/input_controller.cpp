@@ -3511,8 +3511,13 @@ namespace lfs::vis {
                     has_unrecognized_files = true;
                 }
             } else if (ext == ".json") {
-                if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
-                    lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::core::is_slam_calibration_json(filepath)) {
+                    cmd::OpenSlamCapture{.path = {}, .calibration_path = filepath}.emit();
+                    LOG_INFO("Attaching SLAM calibration JSON via drag-and-drop: {}",
+                             lfs::core::path_to_utf8(filepath.filename()));
+                    continue;
+                } else if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
+                           lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;
                 } else {
                     cmd::LoadConfigFile{.path = filepath}.emit();

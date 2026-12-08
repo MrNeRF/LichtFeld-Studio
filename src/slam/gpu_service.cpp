@@ -28,6 +28,7 @@
 #include <deque>
 #include <format>
 #include <mutex>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -131,7 +132,7 @@ namespace lfs::slam {
                 for (int o = 0; o < f.num_ori; ++o) {
                     if (!f.desc[o] || !std::isfinite(f.orientation[o]))
                         throw std::runtime_error("Invalid SIFT descriptor orientation");
-                    float angle = f.orientation[o] * float(180.0 / M_PI);
+                    float angle = f.orientation[o] * static_cast<float>(180.0 / std::numbers::pi);
                     if (angle < 0.0f)
                         angle += 360.0f;
                     points.emplace_back(x, y, 2 * sigma, angle, 0.0f, level);
@@ -289,7 +290,8 @@ namespace lfs::slam {
         struct MogeJobItem {
             enum class Kind { Infer,
                               Ensure,
-                              Release };
+                              Release,
+                              ReleaseIfIdle };
             Kind kind = Kind::Infer;
             MogeInferRequest req;
             std::promise<MogeInferResult> infer_promise;
@@ -302,6 +304,7 @@ namespace lfs::slam {
         std::condition_variable sift_cv;
         std::deque<SiftJobItem> sift_queue;
         bool sift_release_requested = false;
+        bool sift_force_release_requested = false;
         bool sift_stop = false;
         std::jthread sift_thread;
         std::unique_ptr<PopSift> popsift;
@@ -466,43 +469,67 @@ namespace lfs::slam {
             return pending;
         }
 
-        SiftExtractResult completeSift(PendingExtract&& pending,
-                                       const SiftExtractRequest& req,
-                                       const TrackingExtractConfig& cfg) {
+        std::unique_ptr<popsift::FeaturesHost> fetchSiftHost(PendingExtract& pending, double& detect_seconds) {
             const auto detect_start = std::chrono::steady_clock::now();
             std::unique_ptr<popsift::FeaturesHost> features(pending.job->getHost());
+            pending.job.reset();
+            detect_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - detect_start).count();
             if (!features)
                 throw std::runtime_error("SIFT returned no feature result");
-            if (req.allow_low_texture_boost && features->getFeatureCount() < 260 &&
-                cfg.sift_dog_threshold > 0.0035f) {
-                struct PeakThresholdRestore {
-                    PopSift& sift;
-                    float original;
-                    ~PeakThresholdRestore() { sift.setPeakThreshold(original); }
-                } restore_threshold{*popsift, cfg.sift_dog_threshold};
-                popsift->setPeakThreshold(0.003f);
-                std::unique_ptr<SiftJob> boost_job(
-                    popsift->enqueueDevice(pending.extract_width, pending.extract_height,
-                                           pending.gray.ptr<float>(),
-                                           pending.extract_width * sizeof(float), pending.ready));
-                if (boost_job) {
-                    std::unique_ptr<popsift::FeaturesHost> boosted(boost_job->getHost());
-                    if (boosted && boosted->getDroppedExtremaCount() == 0 &&
-                        boosted->getFeatureCount() > features->getFeatureCount()) {
-                        features = std::move(boosted);
-                    }
+            return features;
+        }
+
+        void boostLowTextureSift(PendingExtract& pending,
+                                 std::unique_ptr<popsift::FeaturesHost>& features,
+                                 const TrackingExtractConfig& cfg,
+                                 double& detect_seconds) {
+            const auto boost_start = std::chrono::steady_clock::now();
+            struct PeakThresholdRestore {
+                PopSift& sift;
+                float original;
+                ~PeakThresholdRestore() { sift.setPeakThreshold(original); }
+            } restore_threshold{*popsift, cfg.sift_dog_threshold};
+            popsift->setPeakThreshold(0.003f);
+            std::unique_ptr<SiftJob> boost_job(
+                popsift->enqueueDevice(pending.extract_width, pending.extract_height,
+                                       pending.gray.ptr<float>(),
+                                       pending.extract_width * sizeof(float), pending.ready));
+            if (boost_job) {
+                std::unique_ptr<popsift::FeaturesHost> boosted(boost_job->getHost());
+                if (boosted && boosted->getDroppedExtremaCount() == 0 &&
+                    boosted->getFeatureCount() > features->getFeatureCount()) {
+                    features = std::move(boosted);
                 }
             }
-            const double detect_seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - detect_start).count();
+            detect_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - boost_start).count();
+        }
+
+        SiftExtractResult finalizeSiftResult(popsift::FeaturesHost& features,
+                                             const PendingExtract& pending,
+                                             const SiftExtractRequest& req,
+                                             const double detect_seconds) {
             SiftExtractResult out;
             out.fingerprint.compute_hashes = req.compute_hashes;
-            buildHostFeatures(*features, pending.source_width, pending.source_height, pending.extract_width,
+            buildHostFeatures(features, pending.source_width, pending.source_height, pending.extract_width,
                               pending.extract_height, out.keypoints, out.descriptors, req.canonical_order,
                               &out.fingerprint);
             out.fingerprint.preprocess_seconds = pending.preprocess_seconds;
             out.fingerprint.detect_seconds = detect_seconds;
             return out;
+        }
+
+        SiftExtractResult completeSift(PendingExtract&& pending,
+                                       const SiftExtractRequest& req,
+                                       const TrackingExtractConfig& cfg) {
+            double detect_seconds = 0.0;
+            auto features = fetchSiftHost(pending, detect_seconds);
+            if (req.allow_low_texture_boost && features->getFeatureCount() < 260 &&
+                cfg.sift_dog_threshold > 0.0035f) {
+                boostLowTextureSift(pending, features, cfg, detect_seconds);
+            }
+            return finalizeSiftResult(*features, pending, req, detect_seconds);
         }
 
         void siftLoop() {
@@ -512,12 +539,13 @@ namespace lfs::slam {
                 {
                     std::unique_lock lock(sift_mutex);
                     sift_cv.wait(lock, [&] {
-                        return sift_stop || sift_release_requested || !sift_queue.empty();
+                        return sift_stop || sift_release_requested || sift_force_release_requested || !sift_queue.empty();
                     });
                     if (sift_queue.empty()) {
-                        if (sift_release_requested) {
-                            do_release = true;
+                        if (sift_force_release_requested || sift_release_requested) {
+                            do_release = sift_force_release_requested || (active_sift_leases == 0);
                             sift_release_requested = false;
+                            sift_force_release_requested = false;
                         } else if (sift_stop) {
                             break;
                         }
@@ -570,18 +598,39 @@ namespace lfs::slam {
                     }
                 }
                 if (overlap) {
+                    // Drain ALL in-flight PopSIFT jobs before any low-texture threshold boost so
+                    // mutating PopSIFT peak threshold never races with sibling queued batch items.
+                    std::vector<std::unique_ptr<popsift::FeaturesHost>> hosts(batch.size());
+                    std::vector<double> detect_secs(batch.size(), 0.0);
+                    for (size_t i = 0; i < batch.size(); ++i) {
+                        if (errors[i] || !pending[i])
+                            continue;
+                        try {
+                            hosts[i] = fetchSiftHost(*pending[i], detect_secs[i]);
+                        } catch (...) {
+                            LOG_DEBUG("SlamGpuService: forwarding SIFT host-fetch exception to caller");
+                            errors[i] = std::current_exception();
+                            pending[i].reset();
+                        }
+                    }
                     for (size_t i = 0; i < batch.size(); ++i) {
                         if (errors[i]) {
                             batch[i].promise.set_exception(errors[i]);
                             continue;
                         }
-                        if (!pending[i])
+                        if (!pending[i] || !hosts[i])
                             continue;
                         try {
-                            auto res = completeSift(std::move(*pending[i]), batch[i].req, cfg);
+                            if (batch[i].req.allow_low_texture_boost && hosts[i]->getFeatureCount() < 260 &&
+                                cfg.sift_dog_threshold > 0.0035f) {
+                                boostLowTextureSift(*pending[i], hosts[i], cfg, detect_secs[i]);
+                            }
+                            auto res = finalizeSiftResult(*hosts[i], *pending[i], batch[i].req, detect_secs[i]);
+                            pending[i].reset();
                             batch[i].promise.set_value(std::move(res));
                         } catch (...) {
                             LOG_DEBUG("SlamGpuService: forwarding SIFT completion exception to caller");
+                            pending[i].reset();
                             batch[i].promise.set_exception(std::current_exception());
                         }
                     }
@@ -720,7 +769,7 @@ namespace lfs::slam {
                     });
                     if (moge_queue.empty()) {
                         if (moge_release_requested) {
-                            do_release = true;
+                            do_release = (active_moge_leases == 0);
                             moge_release_requested = false;
                         } else if (moge_stop) {
                             break;
@@ -743,8 +792,15 @@ namespace lfs::slam {
 
                 size_t infer_count = 0;
                 for (auto& job : batch) {
-                    if (job.kind == MogeJobItem::Kind::Release) {
-                        destroyMogeGpu();
+                    if (job.kind == MogeJobItem::Kind::Release ||
+                        job.kind == MogeJobItem::Kind::ReleaseIfIdle) {
+                        bool allow_release = (job.kind == MogeJobItem::Kind::Release);
+                        if (!allow_release) {
+                            std::lock_guard lock(moge_mutex);
+                            allow_release = (active_moge_leases == 0);
+                        }
+                        if (allow_release)
+                            destroyMogeGpu();
                         job.release_promise.set_value();
                         continue;
                     }
@@ -760,7 +816,8 @@ namespace lfs::slam {
                         continue;
                     }
                     try {
-                        if (!ensureMogeLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status)) {
+                        if (job.req.stop.stop_requested() ||
+                            !ensureMogeLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status)) {
                             throw std::runtime_error("MoGe-3 inference cancelled");
                         }
                         core::CUDAStreamGuard stream_guard(moge_stream);
@@ -905,6 +962,7 @@ namespace lfs::slam {
                 throw std::runtime_error("SLAM GPU service is shutting down");
             impl_->ensureSiftWorkerLocked();
             impl_->sift_release_requested = false;
+            impl_->sift_force_release_requested = false;
             impl_->sift_queue.push_back({std::move(request), std::move(promise)});
         }
         impl_->sift_cv.notify_one();
@@ -924,6 +982,7 @@ namespace lfs::slam {
                 throw std::runtime_error("SLAM GPU service is shutting down");
             impl_->ensureSiftWorkerLocked();
             impl_->sift_release_requested = false;
+            impl_->sift_force_release_requested = false;
             for (auto& req : requests) {
                 std::promise<SiftExtractResult> promise;
                 futures.push_back(promise.get_future());
@@ -987,9 +1046,10 @@ namespace lfs::slam {
     void SlamGpuService::releaseSift() {
         {
             std::lock_guard lock(impl_->sift_mutex);
-            if (!impl_->sift_thread.joinable())
+            if (impl_->shutting_down.load(std::memory_order_acquire) || impl_->sift_stop ||
+                !impl_->sift_thread.joinable())
                 return;
-            impl_->sift_release_requested = true;
+            impl_->sift_force_release_requested = true;
         }
         impl_->sift_cv.notify_one();
     }
@@ -998,7 +1058,8 @@ namespace lfs::slam {
         std::future<void> done;
         {
             std::lock_guard lock(impl_->moge_mutex);
-            if (!impl_->moge_thread.joinable())
+            if (impl_->shutting_down.load(std::memory_order_acquire) || impl_->moge_stop ||
+                !impl_->moge_thread.joinable())
                 return;
             Impl::MogeJobItem job;
             job.kind = Impl::MogeJobItem::Kind::Release;
@@ -1011,19 +1072,33 @@ namespace lfs::slam {
 
     void SlamGpuService::releaseIdleResources() {
         bool rel_sift = false;
-        bool rel_moge = false;
+        std::future<void> moge_done;
         {
             std::lock_guard lock(impl_->sift_mutex);
-            rel_sift = impl_->active_sift_leases == 0 && impl_->sift_loaded.load(std::memory_order_acquire);
-        }
-        {
-            std::lock_guard lock(impl_->moge_mutex);
-            rel_moge = impl_->active_moge_leases == 0 && impl_->moge_loaded.load(std::memory_order_acquire);
+            if (!impl_->shutting_down.load(std::memory_order_acquire) && !impl_->sift_stop &&
+                impl_->sift_thread.joinable() && impl_->active_sift_leases == 0 &&
+                impl_->sift_loaded.load(std::memory_order_acquire)) {
+                impl_->sift_release_requested = true;
+                rel_sift = true;
+            }
         }
         if (rel_sift)
-            releaseSift();
-        if (rel_moge)
-            releaseMoge();
+            impl_->sift_cv.notify_one();
+        {
+            std::lock_guard lock(impl_->moge_mutex);
+            if (!impl_->shutting_down.load(std::memory_order_acquire) && !impl_->moge_stop &&
+                impl_->moge_thread.joinable() && impl_->active_moge_leases == 0 &&
+                impl_->moge_loaded.load(std::memory_order_acquire)) {
+                Impl::MogeJobItem job;
+                job.kind = Impl::MogeJobItem::Kind::ReleaseIfIdle;
+                moge_done = job.release_promise.get_future();
+                impl_->moge_queue.push_back(std::move(job));
+            }
+        }
+        if (moge_done.valid()) {
+            impl_->moge_cv.notify_one();
+            moge_done.wait();
+        }
     }
 
     SlamGpuServiceStats SlamGpuService::stats() const {

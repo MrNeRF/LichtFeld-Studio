@@ -14,6 +14,7 @@
 #include "tensor_sift.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,9 +23,11 @@
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -186,6 +189,7 @@ namespace lfs::slam {
         std::map<double, core::Tensor> thumbnails;
         std::array<std::map<double, core::Tensor>, 2> rig_thumbnails;
         std::map<double, core::Tensor> full_frames;
+        std::map<double, core::Tensor> pending_kf_full_frames;
         struct SavedCameraImage {
             std::filesystem::path path;
             int width = 0, height = 0;
@@ -630,10 +634,17 @@ namespace lfs::slam {
                     auto cit = camera_images.find(c.id);
                     if (cit == camera_images.end()) {
                         core::Tensor pixels;
-                        if (auto ff = full_frames.find(c.timestamp); ff != full_frames.end() && ff->second.is_valid()) {
+                        if (auto pkf = pending_kf_full_frames.find(k.timestamp);
+                            pkf != pending_kf_full_frames.end() && pkf->second.is_valid()) {
+                            pixels = std::move(pkf->second);
+                            pending_kf_full_frames.erase(pkf);
+                            full_frames.erase(k.timestamp);
+                        } else if (auto ff = full_frames.find(k.timestamp);
+                                   ff != full_frames.end() && ff->second.is_valid()) {
                             pixels = std::move(ff->second);
                             full_frames.erase(ff);
-                        } else if (auto th = thumbnails.find(c.timestamp); th != thumbnails.end() && th->second.is_valid()) {
+                        } else if (auto th = thumbnails.find(k.timestamp);
+                                   th != thumbnails.end() && th->second.is_valid()) {
                             pixels = th->second;
                         }
                         if (pixels.is_valid()) {
@@ -823,10 +834,11 @@ namespace lfs::slam {
                 state.trajectory_history = std::move(history);
             }
 
-            // Prune stale non-keyframe thumbnails and masks (only when older entries exist).
-            const double prune_cutoff = state.timestamp - 2.0;
+            // Prune stale non-keyframe thumbnails, masks, and orphaned pending keyframe full-frames.
+            const double prune_cutoff = state.timestamp - std::max(2.0, bulk_publish_interval * 2.0);
             if ((!thumbnails.empty() && thumbnails.begin()->first < prune_cutoff) ||
-                (!full_masks.empty() && full_masks.begin()->first < prune_cutoff)) {
+                (!full_masks.empty() && full_masks.begin()->first < prune_cutoff) ||
+                (!pending_kf_full_frames.empty() && pending_kf_full_frames.begin()->first < prune_cutoff)) {
                 std::set<double> retained_times;
                 for (const auto& [id, cam] : mono_camera_cache)
                     retained_times.insert(cam.timestamp);
@@ -839,6 +851,13 @@ namespace lfs::slam {
                 for (auto it = full_masks.begin(); it != full_masks.end() && it->first < prune_cutoff;) {
                     if (!retained_times.contains(it->first))
                         it = full_masks.erase(it);
+                    else
+                        ++it;
+                }
+                for (auto it = pending_kf_full_frames.begin();
+                     it != pending_kf_full_frames.end() && it->first < prune_cutoff;) {
+                    if (!retained_times.contains(it->first))
+                        it = pending_kf_full_frames.erase(it);
                     else
                         ++it;
                 }
@@ -1057,7 +1076,7 @@ namespace lfs::slam {
             mask_w = int(frame.mask.shape()[1]);
         }
         if (!p.camera_image_directory.empty() && frame.rgb.is_valid()) {
-            constexpr size_t kMaxFullFrames = 8;
+            constexpr size_t kMaxFullFrames = 16;
             p.full_frames[frame.timestamp] = frame.rgb.cpu().contiguous();
             if (p.full_frames.size() > kMaxFullFrames) {
                 const auto live = p.engine->liveMatches();
@@ -1136,7 +1155,25 @@ namespace lfs::slam {
         }
         fdata.grids[0].build(fdata.observations, cam_idx, active_cal.width, active_cal.height);
 
+        const auto pre_live = p.engine->liveMatches();
+        const double pre_init_ref_ts = pre_live.ref_keyframe_id == 0 ? pre_live.ref_timestamp : -1.0;
+
         const auto metrics = p.engine->processFrame(fdata);
+        if (!p.camera_image_directory.empty() && metrics.inserted_keyframe) {
+            if (auto it = p.full_frames.find(frame.timestamp); it != p.full_frames.end() && it->second.is_valid()) {
+                p.pending_kf_full_frames[frame.timestamp] = std::move(it->second);
+                p.full_frames.erase(it);
+            }
+            // During initialization, kf1 was promoted from the earlier buffered ref frame (pre_init_ref_ts):
+            // pin it before the rolling full_frames window can evict it under slow bulk_publish_interval.
+            if (pre_init_ref_ts >= 0.0) {
+                if (auto rit = p.full_frames.find(pre_init_ref_ts);
+                    rit != p.full_frames.end() && rit->second.is_valid()) {
+                    p.pending_kf_full_frames[pre_init_ref_ts] = std::move(rit->second);
+                    p.full_frames.erase(rit);
+                }
+            }
+        }
         if (!p.camera.isRig() && p.camera.monoCameraCount() == 1) {
             const auto& eng_cam = p.engine->camera();
             const Calibration& eng_cal = eng_cam.monoCalibration();

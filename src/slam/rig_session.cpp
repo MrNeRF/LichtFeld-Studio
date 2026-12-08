@@ -16,8 +16,10 @@
 #include <Eigen/Cholesky>
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <condition_variable>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -27,6 +29,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numbers>
@@ -1832,13 +1835,57 @@ namespace lfs::slam {
                                     native_mask_sample_rgb[lens]);
                                 native_valid_masks_built[lens] = true;
                             }
-                            pair[lens].native_valid_mask =
+                            core::Tensor composed_mask =
                                 (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
                                     ? options.capture_masks->composeNativeValidMask(
                                           lens, frame.source_frame_index,
                                           source_width[lens], source_height[lens],
                                           native_valid_masks[lens])
                                     : native_valid_masks[lens];
+                            if (options.auto_dynamic_mask && frame.cameras[lens].mask.is_valid() &&
+                                frame.cameras[lens].mask.device() == core::Device::CPU &&
+                                frame.cameras[lens].mask.dtype() == core::DataType::UInt8 &&
+                                frame.cameras[lens].mask.ndim() == 2) {
+                                const auto& dyn = frame.cameras[lens].mask;
+                                const int dh = static_cast<int>(dyn.shape()[0]);
+                                const int dw = static_cast<int>(dyn.shape()[1]);
+                                const int nw = source_width[lens] > 0 ? source_width[lens] : dw;
+                                const int nh = source_height[lens] > 0 ? source_height[lens] : dh;
+                                const uint8_t* dptr = dyn.ptr<uint8_t>();
+                                const size_t dyn_px = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+                                bool dyn_has_masked = false;
+                                for (size_t k = 0; k < dyn_px; ++k) {
+                                    if (dptr[k] == 0) {
+                                        dyn_has_masked = true;
+                                        break;
+                                    }
+                                }
+                                if (dyn_has_masked && nw > 0 && nh > 0 && dw > 0 && dh > 0) {
+                                    auto merged = core::Tensor::empty(
+                                        {static_cast<size_t>(nh), static_cast<size_t>(nw)},
+                                        core::Device::CPU, core::DataType::UInt8);
+                                    uint8_t* dst = merged.ptr<uint8_t>();
+                                    const bool have_base =
+                                        composed_mask.is_valid() && composed_mask.device() == core::Device::CPU &&
+                                        composed_mask.dtype() == core::DataType::UInt8 && composed_mask.ndim() == 2 &&
+                                        static_cast<int>(composed_mask.shape()[1]) == nw &&
+                                        static_cast<int>(composed_mask.shape()[0]) == nh;
+                                    const uint8_t* bptr = have_base ? composed_mask.ptr<uint8_t>() : nullptr;
+                                    for (int y = 0; y < nh; ++y) {
+                                        const int sy = std::clamp(int((double(y) + 0.5) * double(dh) / double(nh)), 0, dh - 1);
+                                        const uint8_t* drow = dptr + static_cast<size_t>(sy) * static_cast<size_t>(dw);
+                                        uint8_t* orow = dst + static_cast<size_t>(y) * static_cast<size_t>(nw);
+                                        const uint8_t* brow = bptr ? (bptr + static_cast<size_t>(y) * static_cast<size_t>(nw)) : nullptr;
+                                        for (int x = 0; x < nw; ++x) {
+                                            const int sx = std::clamp(int((double(x) + 0.5) * double(dw) / double(nw)), 0, dw - 1);
+                                            const bool base_ok = !brow || brow[x] != 0;
+                                            orow[x] = (base_ok && drow[sx] != 0) ? 255 : 0;
+                                        }
+                                    }
+                                    composed_mask = std::move(merged);
+                                }
+                            }
+                            pair[lens].native_valid_mask = std::move(composed_mask);
                         }
                         const bool already_native_video =
                             pair[lens].source_image_path.empty() &&

@@ -124,6 +124,7 @@ namespace lfs::slam {
         size_t total_frames_processed = 0;
         size_t workers_used = 0;
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
+        std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
     };
 
