@@ -5,12 +5,15 @@
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth.hpp"
+#include "engine/camera_model.hpp"
+#include "engine/slam_engine.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
 #include "sift_matcher.hpp"
 #include "submap_merge.hpp"
+#include "tensor_sift.hpp"
 #include "tracker.hpp"
 #include "video.hpp"
 #include <algorithm>
@@ -1256,6 +1259,379 @@ namespace lfs::slam {
                                 : (state.video_count > 1 ? std::format("{} videos finished", state.video_count)
                                                          : "Video finished");
         }
+        void runMultiCameraRig(const Options& requested_options,
+                               const std::vector<std::filesystem::path>& clip_paths,
+                               const MultiCameraRigOptions& raw_rig_opts,
+                               Snapshot& state,
+                               const std::stop_token stop,
+                               const Clock::time_point started) {
+            Options options = requested_options;
+            options.resolveDepthDefaults();
+            applyTrackingBudget(options);
+            const size_t n_cams = raw_rig_opts.sensors.size();
+            if (n_cams < 2 || clip_paths.size() < n_cams)
+                throw std::invalid_argument("Multi-camera rigid rig requires one video stream per calibrated sensor");
+
+            VideoOptions vopts;
+            vopts.decoder = options.decoder == "software" ? VideoDecoder::Software
+                            : options.decoder == "nvdec"  ? VideoDecoder::NVDEC
+                                                          : VideoDecoder::Auto;
+            vopts.allow_cpu_fallback = options.decoder != "nvdec";
+            vopts.color_matrix = options.color_matrix == "bt709"   ? VideoColorMatrix::BT709
+                                 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
+                                                                   : VideoColorMatrix::SoftwareDefault;
+            vopts.causal_replay = options.realtime;
+            vopts.sequence_fps = std::max(1.0, options.target_fps);
+
+            MultiCameraRigOptions scaled_rig = raw_rig_opts;
+            std::vector<std::unique_ptr<Video>> videos;
+            videos.reserve(n_cams);
+            double min_duration = std::numeric_limits<double>::infinity();
+            for (size_t s = 0; s < n_cams; ++s) {
+                auto v = std::make_unique<Video>(clip_paths[s], options.processing_width, stop, vopts);
+                scaled_rig.sensors[s].calibration =
+                    scaled_rig.sensors[s].calibration.scaled(v->width(), v->height());
+                if (v->duration() > 0.0)
+                    min_duration = std::min(min_duration, v->duration());
+                videos.push_back(std::move(v));
+            }
+            const double rig_duration = std::isfinite(min_duration) ? min_duration : 0.0;
+            const auto cam_model = engine::CameraModel::fromMultiCameraRig(scaled_rig);
+
+            state.lens_count = static_cast<unsigned>(n_cams);
+            state.lens_inliers.assign(n_cams, 0);
+            state.calibration_source = scaled_rig.source;
+            state.duration = rig_duration;
+            state.phase = SlamPhase::Initializing;
+            state.state = "Initializing";
+            state.message = std::format("Initializing {}-camera rigid rig", n_cams);
+            state.startup_progress = 1.0;
+            state.startup_seconds = seconds(started);
+            publish(state);
+
+            engine::EngineConfig ecfg;
+            ecfg.enable_loop_closure = true;
+            ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
+            engine::SlamEngine eng(cam_model, ecfg, stop);
+            TensorSift sift;
+
+            const double step_s = 1.0 / std::max(1.0, options.target_fps);
+            double next_t = std::max(0.0, options.start_timestamp);
+            if (next_t > 0.05) {
+                for (auto& v : videos)
+                    v->seek(next_t);
+            }
+
+            std::unordered_map<uint64_t, std::vector<std::filesystem::path>> saved_kf_images;
+            size_t pair_idx = 0;
+            Clock::time_point last_bulk{};
+            std::vector<VideoFrame> frames(n_cams);
+
+            auto export_rig_state = [&](const bool force_publish) {
+                const auto now = Clock::now();
+                if (!force_publish && last_bulk != Clock::time_point{} &&
+                    seconds(last_bulk) < options.bulk_publish_interval)
+                    return;
+                last_bulk = now;
+
+                auto& map = eng.map();
+                std::lock_guard lock(map.mutex);
+                state.map_version = map.geometry_version;
+                ++state.bulk_revision;
+
+                std::vector<float> pts, cols, nrms;
+                pts.reserve(map.landmarks.size() * 3);
+                cols.reserve(map.landmarks.size() * 3);
+                nrms.reserve(map.landmarks.size() * 3);
+                for (const auto& [id, lm] : map.landmarks) {
+                    if (!lm || lm->erased || !lm->position.allFinite())
+                        continue;
+                    pts.push_back(float(lm->position.x()));
+                    pts.push_back(float(lm->position.y()));
+                    pts.push_back(float(lm->position.z()));
+                    cols.push_back(lm->color[0]);
+                    cols.push_back(lm->color[1]);
+                    cols.push_back(lm->color[2]);
+                    nrms.push_back(float(lm->mean_normal.x()));
+                    nrms.push_back(float(lm->mean_normal.y()));
+                    nrms.push_back(float(lm->mean_normal.z()));
+                }
+                state.map_points = pts.size() / 3;
+                state.points = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+                state.colors = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+                state.point_normals = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
+                if (!pts.empty()) {
+                    std::copy(pts.begin(), pts.end(), state.points.ptr<float>());
+                    std::copy(cols.begin(), cols.end(), state.colors.ptr<float>());
+                    std::copy(nrms.begin(), nrms.end(), state.point_normals.ptr<float>());
+                }
+
+                state.cameras.clear();
+                state.cameras.reserve(map.keyframe_order.size() * n_cams);
+                for (const uint32_t kid : map.keyframe_order) {
+                    const auto kf = map.getKeyframe(kid);
+                    if (!kf)
+                        continue;
+                    const Eigen::Matrix3d R_wc_rig = kf->pose_cw.R.transpose();
+                    const Eigen::Vector3d c_rig = kf->pose_cw.center();
+                    const auto img_it = saved_kf_images.find(kf->frame_id);
+                    for (unsigned s = 0; s < n_cams; ++s) {
+                        if (!cam_model.usesSensor(s))
+                            continue;
+                        const Eigen::Matrix3d R_wc_s = R_wc_rig * cam_model.R_sr(s).transpose();
+                        const Eigen::Vector3d c_s = c_rig + R_wc_rig * cam_model.sensorOriginInRig(s);
+                        const Calibration& cal = scaled_rig.sensors[s].calibration;
+                        CameraSample cs;
+                        cs.id = uint32_t(kf->id * n_cams + s);
+                        cs.pair_index = kf->frame_id;
+                        cs.lens_index = s;
+                        cs.source_video_index = s;
+                        cs.source_video_path = clip_paths[s];
+                        cs.timestamp = kf->timestamp;
+                        cs.is_slam_keyframe = true;
+                        cs.spanning_root_id = kf->spanning_root;
+                        cs.map_version = state.map_version;
+                        cs.image_width = cal.width;
+                        cs.image_height = cal.height;
+                        cs.fx = cal.fx;
+                        cs.fy = cal.fy;
+                        cs.cx = cal.cx;
+                        cs.cy = cal.cy;
+                        for (int col = 0; col < 3; ++col)
+                            for (int row = 0; row < 3; ++row)
+                                cs.rotation[col][row] = R_wc_s(row, col);
+                        cs.center = {c_s.x(), c_s.y(), c_s.z()};
+                        if (img_it != saved_kf_images.end() && s < img_it->second.size())
+                            cs.image_path = img_it->second[s];
+                        state.cameras.push_back(std::move(cs));
+                    }
+                }
+                state.keyframes = map.numKeyframes();
+
+                state.trajectory.clear();
+                state.trajectory.reserve(map.trajectory.size());
+                for (const auto& rec : map.trajectory) {
+                    const auto pose = map.resolvePose(rec);
+                    const Eigen::Matrix3d R_wc = pose.R.transpose();
+                    const Eigen::Vector3d c = pose.center();
+                    CameraSample tc;
+                    tc.id = uint32_t(rec.frame_id);
+                    tc.timestamp = rec.timestamp;
+                    tc.starts_segment = rec.starts_segment;
+                    for (int col = 0; col < 3; ++col)
+                        for (int row = 0; row < 3; ++row)
+                            tc.rotation[col][row] = R_wc(row, col);
+                    tc.center = {c.x(), c.y(), c.z()};
+                    state.trajectory.push_back(std::move(tc));
+                }
+            };
+
+            while (!stop.stop_requested()) {
+                waitWhilePaused(stop);
+                if (stop.stop_requested())
+                    break;
+                if (options.maximum_frames > 0 && pair_idx >= options.maximum_frames)
+                    break;
+
+                bool all_ok = true;
+                for (size_t s = 0; s < n_cams; ++s) {
+                    if (!videos[s]->next(frames[s], next_t)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (!all_ok)
+                    break;
+                const double frame_ts = frames[0].timestamp;
+                next_t = frame_ts + step_s - 0.001;
+
+                engine::FrameData fd;
+                fd.frame_id = pair_idx;
+                fd.timestamp = frame_ts;
+                fd.ensureGridCount(n_cams);
+
+                std::vector<std::vector<uint8_t>> sensor_descs(n_cams);
+                std::vector<std::vector<uint32_t>> sensor_obs_indices(n_cams);
+
+                for (unsigned s = 0; s < n_cams; ++s) {
+                    if (!cam_model.usesSensor(s))
+                        continue;
+                    auto& vf = frames[s];
+                    if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(s) &&
+                        vf.rgb.is_valid() && vf.rgb.ndim() >= 2) {
+                        vf.mask = options.capture_masks->composeNativeValidMask(
+                            s, pair_idx, int(vf.rgb.shape()[1]), int(vf.rgb.shape()[0]), vf.mask);
+                    }
+                    std::vector<Keypoint> kps;
+                    DescriptorMatrix descs;
+                    sift.extract(vf.rgb, kps, descs, true);
+
+                    const core::Tensor cpu_rgb =
+                        vf.preview_rgb.is_valid() ? vf.preview_rgb.cpu().contiguous()
+                                                  : vf.rgb.cpu().contiguous();
+                    const bool has_rgb = cpu_rgb.is_valid() && cpu_rgb.ndim() == 3 &&
+                                         cpu_rgb.dtype() == core::DataType::UInt8;
+                    const int rw = has_rgb ? int(cpu_rgb.shape()[1]) : 0;
+                    const int rh = has_rgb ? int(cpu_rgb.shape()[0]) : 0;
+                    const uint8_t* rptr = has_rgb ? cpu_rgb.ptr<uint8_t>() : nullptr;
+                    const bool has_mask = vf.mask.is_valid() && vf.mask.ndim() == 2 &&
+                                          vf.mask.dtype() == core::DataType::UInt8;
+                    const int mw = has_mask ? int(vf.mask.shape()[1]) : 0;
+                    const int mh = has_mask ? int(vf.mask.shape()[0]) : 0;
+                    const uint8_t* mptr = has_mask ? vf.mask.ptr<uint8_t>() : nullptr;
+
+                    const Calibration& cal = scaled_rig.sensors[s].calibration;
+                    const Eigen::Vector3d origin_rig = cam_model.sensorOriginInRig(s);
+                    const Eigen::Matrix3d R_rs = cam_model.R_sr(s).transpose();
+
+                    for (size_t i = 0; i < kps.size(); ++i) {
+                        if (mptr && cal.width > 0 && cal.height > 0) {
+                            const int mx = std::clamp(int(kps[i].pt.x * mw / cal.width), 0, mw - 1);
+                            const int my = std::clamp(int(kps[i].pt.y * mh / cal.height), 0, mh - 1);
+                            if (mptr[size_t(my) * size_t(mw) + size_t(mx)] == 0)
+                                continue;
+                        }
+                        const auto b = cam_model.unprojectSensor(s, {kps[i].pt.x, kps[i].pt.y});
+                        if (!b)
+                            continue;
+                        engine::Observation obs;
+                        obs.pixel = {kps[i].pt.x, kps[i].pt.y};
+                        obs.bearing_sensor = *b;
+                        obs.rig_origin = origin_rig;
+                        obs.rig_dir = (R_rs * (*b)).normalized();
+                        obs.sigma_px = 1.0f + 0.15f * float(std::clamp(kps[i].octave, 0, 8));
+                        obs.angle_deg = kps[i].angle;
+                        obs.octave = kps[i].octave;
+                        obs.sensor = static_cast<uint8_t>(s);
+                        obs.physical_group = uint32_t(kps[i].class_id >= 0 ? kps[i].class_id : int(i));
+                        obs.raw_index = uint32_t(i);
+                        if (rptr && cal.width > 0 && cal.height > 0) {
+                            const int px = std::clamp(int(kps[i].pt.x * rw / cal.width), 0, rw - 1);
+                            const int py = std::clamp(int(kps[i].pt.y * rh / cal.height), 0, rh - 1);
+                            const uint8_t* c = rptr + 3 * (size_t(py) * size_t(rw) + size_t(px));
+                            obs.color = {c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f};
+                        }
+                        const uint32_t obs_idx = static_cast<uint32_t>(fd.observations.size());
+                        fd.observations.push_back(obs);
+                        const uint8_t* row = descs.uint8Row(i);
+                        fd.descriptors.insert(fd.descriptors.end(), row, row + kRootSiftDim);
+                        sensor_obs_indices[s].push_back(obs_idx);
+                        sensor_descs[s].insert(sensor_descs[s].end(), row, row + kRootSiftDim);
+                    }
+                    fd.grids[s].build(fd.observations, s, cal.width, cal.height);
+                }
+
+                // Cross-sensor stereo matching across active sensor pairs with non-zero metric baseline.
+                std::vector<DescriptorBatchItem> stereo_items;
+                std::vector<DescriptorBatchPair> stereo_pairs;
+                std::vector<std::pair<unsigned, unsigned>> stereo_sensors;
+                std::vector<int> sensor_item_idx(n_cams, -1);
+                for (unsigned s1 = 0; s1 < n_cams; ++s1) {
+                    if (!cam_model.usesSensor(s1) || sensor_obs_indices[s1].empty())
+                        continue;
+                    for (unsigned s2 = s1 + 1; s2 < n_cams; ++s2) {
+                        if (!cam_model.usesSensor(s2) || sensor_obs_indices[s2].empty())
+                            continue;
+                        if (cam_model.baseline(s1, s2) <= 1e-4)
+                            continue;
+                        if (sensor_item_idx[s1] < 0) {
+                            sensor_item_idx[s1] = int(stereo_items.size());
+                            stereo_items.push_back({sensor_descs[s1], uint32_t(sensor_obs_indices[s1].size())});
+                        }
+                        if (sensor_item_idx[s2] < 0) {
+                            sensor_item_idx[s2] = int(stereo_items.size());
+                            stereo_items.push_back({sensor_descs[s2], uint32_t(sensor_obs_indices[s2].size())});
+                        }
+                        stereo_pairs.push_back({uint32_t(sensor_item_idx[s1]), uint32_t(sensor_item_idx[s2])});
+                        stereo_sensors.emplace_back(s1, s2);
+                    }
+                }
+                if (!stereo_pairs.empty()) {
+                    SiftMatchConfig scfg;
+                    scfg.max_ratio = 0.78f;
+                    scfg.max_distance = 0.72f;
+                    scfg.cross_check = true;
+                    scfg.min_num_matches = 4;
+                    const auto stereo_matches = matchSiftGpuBatch(stereo_items, stereo_pairs, scfg);
+                    const engine::SE3 id_pose;
+                    for (size_t p = 0; p < stereo_matches.size(); ++p) {
+                        const auto [s1, s2] = stereo_sensors[p];
+                        for (const auto& [m1, m2] : stereo_matches[p]) {
+                            const uint32_t o1_idx = sensor_obs_indices[s1][size_t(m1)];
+                            const uint32_t o2_idx = sensor_obs_indices[s2][size_t(m2)];
+                            auto& o1 = fd.observations[o1_idx];
+                            auto& o2 = fd.observations[o2_idx];
+                            if (o1.stereo_partner >= 0 || o2.stereo_partner >= 0)
+                                continue;
+                            const auto tri = engine::triangulateRigObservations(
+                                id_pose, o1.rig_origin, o1.rig_dir,
+                                id_pose, o2.rig_origin, o2.rig_dir);
+                            if (!tri.valid)
+                                continue;
+                            Eigen::Vector2d uv1, uv2;
+                            if (!cam_model.projectRig(s1, tri.position, uv1, true) ||
+                                !cam_model.projectRig(s2, tri.position, uv2, true))
+                                continue;
+                            if ((uv1 - o1.pixel).squaredNorm() <= 6.25 &&
+                                (uv2 - o2.pixel).squaredNorm() <= 6.25) {
+                                o1.stereo_partner = int32_t(o2_idx);
+                                o2.stereo_partner = int32_t(o1_idx);
+                            }
+                        }
+                    }
+                }
+
+                const auto tm = eng.processFrame(fd);
+                if (tm.inserted_keyframe && !options.camera_image_directory.empty()) {
+                    auto& paths_for_kf = saved_kf_images[pair_idx];
+                    paths_for_kf.resize(n_cams);
+                    for (unsigned s = 0; s < n_cams; ++s) {
+                        if (!cam_model.usesSensor(s) || !frames[s].rgb.is_valid())
+                            continue;
+                        const auto img_path =
+                            options.camera_image_directory /
+                            std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
+                        try {
+                            core::save_image_u8(img_path, frames[s].rgb.cpu().contiguous(), 92);
+                            paths_for_kf[s] = img_path;
+                        } catch (const std::exception& e) {
+                            LOG_WARN("Multi-camera rig JPEG save failed for {}: {}", core::path_to_utf8(img_path), e.what());
+                        }
+                    }
+                }
+
+                ++pair_idx;
+                state.frames = pair_idx;
+                state.timestamp = frame_ts;
+                state.features = tm.features;
+                state.inliers = tm.inliers;
+                state.lens_inliers = tm.sensor_inliers;
+                state.rmse = tm.rmse_px;
+                state.reprojection_median_px = tm.rmse_px;
+                state.phase = tm.pose_valid ? SlamPhase::Tracking : SlamPhase::Initializing;
+                state.state = tm.pose_valid ? "Tracking" : "Initializing";
+                state.message = std::format("{}-camera rig: {} inliers across {} lenses", n_cams, tm.inliers, n_cams);
+                export_rig_state(false);
+                publish(state);
+            }
+
+            if (!stop.stop_requested()) {
+                state.phase = SlamPhase::Refining;
+                state.state = "Refining";
+                publish(state);
+                (void)eng.finish([&] {
+                    export_rig_state(true);
+                    publish(state);
+                });
+            }
+            export_rig_state(true);
+            state.preview = {};
+            state.preview_right = {};
+            state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+            state.message = stop.stop_requested()
+                                ? "Rig tracking stopped"
+                                : std::format("{}-camera rigid rig finished ({} keyframes)", n_cams, state.keyframes);
+        }
         void run(const Options& requested, const std::stop_token stop) {
             Options options = requested;
             set_thread_name("lfs-tracking");
@@ -1321,6 +1697,19 @@ namespace lfs::slam {
                     runRig(options, metadata, state, stop, started);
                     finish_run();
                     return;
+                }
+                if (clip_paths.size() >= 2 && !options.calibration.empty() &&
+                    isMultiCameraRigCalibrationJson(options.calibration)) {
+                    const auto multi_rig = loadMultiCameraRigCalibration(options.calibration);
+                    if (multi_rig.sensors.size() == clip_paths.size()) {
+                        LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
+                                 multi_rig.sensors.size(), multi_rig.source);
+                        runMultiCameraRig(options, clip_paths, multi_rig, state, stop, started);
+                        finish_run();
+                        return;
+                    }
+                    LOG_WARN("Multi-camera rig calibration has {} sensors but {} videos were supplied; falling back to multi-video SLAM",
+                             multi_rig.sensors.size(), clip_paths.size());
                 }
                 options.resolveDepthDefaults();
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {

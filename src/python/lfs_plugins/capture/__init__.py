@@ -52,8 +52,10 @@ def open_capture(
     auto_start: bool = False,
     output_path: str = "",
     initial_stage: int = 1,
+    calibration_path: str = "",
+    mask_paths: Sequence[str] = (),
 ) -> bool:
-    """Open Capture, optionally loading a capture folder, video(s), or MCAP."""
+    """Open Capture, optionally loading a capture folder, video(s), calibration JSON, masks, or MCAP."""
     import lichtfeld as lf
     from . import controller as controller_mod
 
@@ -64,8 +66,15 @@ def open_capture(
         lf.ui.set_main_panel_active_tab("lfs.capture_rail")
     except Exception:
         pass
-    if path:
-        st.open(path, initial_stage=initial_stage, auto_start=auto_start, output_path=output_path)
+    if path or calibration_path or mask_paths:
+        st.open(
+            path,
+            initial_stage=initial_stage,
+            auto_start=auto_start,
+            output_path=output_path,
+            calibration_path=calibration_path,
+            mask_paths=mask_paths,
+        )
     else:
         try:
             lf.ui.set_panel_enabled("lfs.capture_timeline", True)

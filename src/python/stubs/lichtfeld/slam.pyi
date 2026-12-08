@@ -31,6 +31,11 @@ def resolve_capture_path(path: str) -> str:
     Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.
     """
 
+def classify_capture_drop(paths: Sequence[str]) -> dict:
+    """
+    Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.
+    """
+
 class Session:
     def __init__(self) -> None: ...
 

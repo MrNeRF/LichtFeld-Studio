@@ -3447,27 +3447,35 @@ namespace lfs::vis {
                 return;
             }
         } else if (paths.size() >= 2) {
-            std::vector<std::filesystem::path> video_paths;
-            video_paths.reserve(paths.size());
-            bool all_slam_videos = true;
-            for (const auto& path_str : paths) {
-                const std::filesystem::path dropped = lfs::core::utf8_to_path(path_str);
-                std::error_code dir_ec;
-                if (lfs::core::native_fs::is_directory(dropped, dir_ec)) {
-                    all_slam_videos = false;
-                    break;
+            std::vector<std::filesystem::path> dropped_paths;
+            dropped_paths.reserve(paths.size());
+            for (const auto& path_str : paths)
+                dropped_paths.push_back(lfs::core::utf8_to_path(path_str));
+
+            auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
+            if (bundle.is_clean_slam_drop()) {
+                std::filesystem::path primary;
+                std::vector<std::filesystem::path> capture_paths;
+                if (!bundle.videos.empty()) {
+                    primary = bundle.videos.front();
+                    capture_paths = std::move(bundle.videos);
+                } else if (!bundle.mcap_paths.empty()) {
+                    primary = bundle.mcap_paths.front();
+                    capture_paths = std::move(bundle.mcap_paths);
+                } else if (!bundle.image_sequence_dirs.empty()) {
+                    primary = bundle.image_sequence_dirs.front();
+                    capture_paths = std::move(bundle.image_sequence_dirs);
                 }
-                if (!lfs::core::is_slam_video_file_extension(lfs::core::path_to_utf8(dropped.extension()))) {
-                    all_slam_videos = false;
-                    break;
-                }
-                video_paths.push_back(dropped);
-            }
-            if (all_slam_videos && video_paths.size() >= 2) {
-                std::sort(video_paths.begin(), video_paths.end(), lfs::core::natural_path_less);
-                const auto first = video_paths.front();
-                LOG_INFO("Opening {} videos in multi-video SLAM via drag-and-drop", video_paths.size());
-                cmd::OpenSlamCapture{.path = first, .paths = std::move(video_paths)}.emit();
+                LOG_INFO("Opening SLAM capture bundle via drag-and-drop ({} source(s), calibration={}, {} mask item(s))",
+                         capture_paths.size(),
+                         bundle.calibration_json.empty() ? "none" : lfs::core::path_to_utf8(bundle.calibration_json.filename()),
+                         bundle.mask_paths.size());
+                cmd::OpenSlamCapture{
+                    .path = primary,
+                    .paths = std::move(capture_paths),
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
                 return;
             }
         }
@@ -3561,7 +3569,13 @@ namespace lfs::vis {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
                     } else if (const auto slam_capture = lfs::core::resolve_slam_capture_path(filepath)) {
-                        cmd::OpenSlamCapture{.path = *slam_capture}.emit();
+                        auto bundle = lfs::core::classify_slam_capture_drop({filepath});
+                        cmd::OpenSlamCapture{
+                            .path = *slam_capture,
+                            .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{},
+                            .calibration_path = std::move(bundle.calibration_json),
+                            .mask_paths = std::move(bundle.mask_paths)}
+                            .emit();
                         LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
                                  lfs::core::path_to_utf8(*slam_capture));
                         continue;

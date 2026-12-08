@@ -9790,9 +9790,10 @@ namespace lfs::vis::gui {
                 if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
                     return;
             }
-            const bool ok = e.paths.size() > 1
-                                ? lfs::python::open_slam_capture(e.paths, e.auto_start)
-                                : lfs::python::open_slam_capture(e.path, e.auto_start);
+            const std::vector<std::filesystem::path> capture_paths =
+                !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
+            const bool ok = lfs::python::open_slam_capture(
+                capture_paths, e.auto_start, {}, e.calibration_path, e.mask_paths);
             if (!ok) {
                 if (e.paths.size() > 1) {
                     LOG_WARN("Failed to open {} dropped capture files in Capture (first: {})",

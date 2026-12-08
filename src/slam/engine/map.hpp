@@ -86,7 +86,15 @@ namespace lfs::slam::engine {
         int source_image_width = 0, source_image_height = 0;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors; // observations.size() * 128 quantized RootSIFT
-        std::array<SpatialGrid, 2> grids;
+        std::vector<SpatialGrid> grids = std::vector<SpatialGrid>(2);
+        void ensureGridCount(const size_t n) {
+            if (grids.size() < n)
+                grids.resize(n);
+        }
+        SpatialGrid& gridForSensor(const unsigned s) {
+            ensureGridCount(size_t(s) + 1);
+            return grids[s];
+        }
         std::vector<uint32_t> landmark_ids; // 0 = unmapped
         SE3 pose_cw;
         bool pose_valid = false;
@@ -132,7 +140,15 @@ namespace lfs::slam::engine {
         SE3 pose_cw;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
-        std::array<SpatialGrid, 2> grids;
+        std::vector<SpatialGrid> grids = std::vector<SpatialGrid>(2);
+        void ensureGridCount(const size_t n) {
+            if (grids.size() < n)
+                grids.resize(n);
+        }
+        SpatialGrid& gridForSensor(const unsigned s) {
+            ensureGridCount(size_t(s) + 1);
+            return grids[s];
+        }
         std::vector<uint32_t> landmark_ids; // 0 = unmapped
         PlaceDatabase::Signature place_sig{};
         FrameMotion motion;

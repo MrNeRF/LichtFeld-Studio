@@ -21,17 +21,24 @@ namespace lfs::slam {
         double lens_circle_radius_fraction = 0.455;
         bool enable_rim_occluder = true;
 
+        static constexpr size_t kMaxMaskLenses = 32;
+
         // Static per-lens valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Applies to every frame of that lens (e.g. static brush paint over rig/hand/stick).
-        std::array<core::Tensor, 2> static_lens_valid_mask{};
+        // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
+        std::vector<core::Tensor> static_lens_valid_mask{2};
 
         // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Combines tracked SAM 2 masks and per-frame brush touch-ups.
-        std::array<std::unordered_map<uint64_t, core::Tensor>, 2> frame_valid_masks{};
+        std::vector<std::unordered_map<uint64_t, core::Tensor>> frame_valid_masks{2};
 
         // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
         // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
-        std::array<std::unordered_map<uint64_t, std::filesystem::path>, 2> frame_mask_paths{};
+        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> frame_mask_paths{2};
+
+        void ensureLensCount(size_t n);
+        bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        size_t loadFrameMasksFromDirectory(size_t lens, const std::filesystem::path& dir_path);
 
         [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
         [[nodiscard]] bool hasExternalMasks() const noexcept;

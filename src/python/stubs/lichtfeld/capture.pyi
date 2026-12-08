@@ -152,6 +152,16 @@ class CaptureMaskSpec:
         Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
 
+    def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
+        """
+        Load a static per-lens valid-pixel mask image from disk.
+        """
+
+    def load_mask_directory(self, lens: int, dir_path: str) -> int:
+        """
+        Attach naturally ordered per-frame mask images from a directory for the given lens.
+        """
+
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
     def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor) -> None:

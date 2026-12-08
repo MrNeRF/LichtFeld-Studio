@@ -245,6 +245,8 @@ namespace lfs::slam::engine {
             const double max_ratio_dist,
             const bool skip_mapped,
             int32_t* out_best_dot = nullptr) {
+            if (grid_idx >= frame.grids.size())
+                return -1;
             int best_idx = -1;
             int32_t best_dot = -1;
             int32_t second_dot = -1;
@@ -292,6 +294,8 @@ namespace lfs::slam::engine {
             const int32_t min_dot,
             const double max_ratio_dist,
             int32_t* out_best_dot = nullptr) {
+            if (grid_idx >= kf.grids.size())
+                return -1;
             int best_idx = -1;
             int32_t best_dot = -1;
             int32_t second_dot = -1;
@@ -884,9 +888,11 @@ namespace lfs::slam::engine {
             metrics.ref_keyframe_id = kf2->id;
             metrics.pose_cw = frame.pose_cw;
             metrics.inliers = init.points.size();
+            metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
             for (const auto& pt : init.points) {
-                const unsigned s = camera_.isRig() ? std::min<unsigned>(frame.observations[pt.curr_obs_idx].sensor, 1u) : 0u;
-                ++metrics.sensor_inliers[s];
+                const unsigned s = camera_.isRig() ? unsigned(frame.observations[pt.curr_obs_idx].sensor) : 0u;
+                if (s < metrics.sensor_inliers.size())
+                    ++metrics.sensor_inliers[s];
             }
             buildLiveMatches(frame, kf1->id);
             return metrics;
@@ -1410,11 +1416,12 @@ namespace lfs::slam::engine {
             }
 
             // Compute sensor inlier counts & build live side-by-side feature matches.
-            metrics.sensor_inliers = {0, 0};
+            metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
             for (size_t i = 0; i < frame.landmark_ids.size(); ++i) {
                 if (frame.landmark_ids[i] != 0) {
-                    const unsigned s = camera_.isRig() ? std::min<unsigned>(frame.observations[i].sensor, 1u) : 0u;
-                    ++metrics.sensor_inliers[s];
+                    const unsigned s = camera_.isRig() ? unsigned(frame.observations[i].sensor) : 0u;
+                    if (s < metrics.sensor_inliers.size())
+                        ++metrics.sensor_inliers[s];
                 }
             }
             buildLiveMatches(frame, best_ref);
@@ -2938,20 +2945,26 @@ namespace lfs::slam::engine {
 
             // Anchor scale gauge during early local BAs when scale is not yet constrained by
             // a calibrated multi-sensor rig baseline (monocular always needs 2 fixed poses when
-            // KF #1 is the sole anchor; calibrated rigs unlock scale once both lenses observe).
-            double max_rig_baseline = 0.0;
-            for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
-                if (camera_.usesSensor(s))
-                    max_rig_baseline = std::max(max_rig_baseline, camera_.sensorOriginInRig(s).norm());
-            }
+            // KF #1 is the sole anchor; calibrated N-camera rigs unlock scale once >= 2 distinct
+            // active sensors with non-zero baseline each observe enough landmarks).
+            const double max_rig_baseline = camera_.maxPairwiseBaseline();
             bool rig_scale_observable = false;
             if (camera_.isRig() && max_rig_baseline > 1e-4 && ba_poses.size() >= 4) {
-                std::array<size_t, 2> sensor_obs{0, 0};
+                std::vector<size_t> sensor_obs(camera_.sensorCount(), 0);
                 for (const auto& e : ba_edges) {
-                    if (e.sensor < 2)
+                    if (e.sensor < sensor_obs.size())
                         ++sensor_obs[e.sensor];
                 }
-                rig_scale_observable = (sensor_obs[0] >= 25 && sensor_obs[1] >= 25);
+                for (unsigned i = 0; i < camera_.sensorCount() && !rig_scale_observable; ++i) {
+                    if (sensor_obs[i] < 25)
+                        continue;
+                    for (unsigned j = i + 1; j < camera_.sensorCount(); ++j) {
+                        if (sensor_obs[j] >= 25 && camera_.baseline(i, j) > 1e-4) {
+                            rig_scale_observable = true;
+                            break;
+                        }
+                    }
+                }
             }
             if (!rig_scale_observable && ba_poses.size() >= 3) {
                 size_t fixed_count = 0;
@@ -6178,11 +6191,7 @@ namespace lfs::slam::engine {
                 }
                 return d.empty() ? 0.0 : medianOf(std::move(d));
             };
-            double max_rig_baseline = 0.0;
-            for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
-                if (camera_.usesSensor(s))
-                    max_rig_baseline = std::max(max_rig_baseline, camera_.sensorOriginInRig(s).norm());
-            }
+            const double max_rig_baseline = camera_.maxPairwiseBaseline();
             const bool free_scale_gauge = (!camera_.isRig() || max_rig_baseline < 1e-4) && pos_priors.size() < 10;
             const double pre_mono_scale = free_scale_gauge ? median_baseline(ba_poses) : 0.0;
 

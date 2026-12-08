@@ -185,25 +185,46 @@ namespace lfs::python {
             .def(
                 "set_static_lens_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const PyTensor& mask) {
-                    if (lens >= 2)
-                        throw std::out_of_range("lens index must be 0 or 1");
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    spec.ensureLensCount(lens + 1);
                     spec.static_lens_valid_mask[lens] = slam::normalizeBinaryMaskU8(mask.tensor());
                 },
                 nb::arg("lens"), nb::arg("mask"),
                 "Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
+                "set_static_lens_mask_file",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const std::string& path) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    return spec.setStaticLensMaskFromFile(lens, core::utf8_to_path(path));
+                },
+                nb::arg("lens"), nb::arg("path"),
+                "Load a static per-lens valid-pixel mask image from disk.")
+            .def(
+                "load_mask_directory",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const std::string& dir_path) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    return spec.loadFrameMasksFromDirectory(lens, core::utf8_to_path(dir_path));
+                },
+                nb::arg("lens"), nb::arg("dir_path"),
+                "Attach naturally ordered per-frame mask images from a directory for the given lens.")
+            .def(
                 "clear_static_lens_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens) {
-                    if (lens >= 2)
-                        throw std::out_of_range("lens index must be 0 or 1");
-                    spec.static_lens_valid_mask[lens] = {};
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    if (lens < spec.static_lens_valid_mask.size())
+                        spec.static_lens_valid_mask[lens] = {};
                 },
                 nb::arg("lens"))
             .def(
                 "set_frame_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask) {
-                    if (lens >= 2)
-                        throw std::out_of_range("lens index must be 0 or 1");
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
                     if (norm.is_valid())
                         spec.frame_valid_masks[lens][frame_index] = std::move(norm);
@@ -216,8 +237,9 @@ namespace lfs::python {
                 "set_frame_mask_path",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index,
                    const std::string& path) {
-                    if (lens >= 2)
-                        throw std::out_of_range("lens index must be 0 or 1");
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    spec.ensureLensCount(lens + 1);
                     if (path.empty())
                         spec.frame_mask_paths[lens].erase(frame_index);
                     else
@@ -227,10 +249,12 @@ namespace lfs::python {
             .def(
                 "clear_frame_masks",
                 [](slam::CaptureMaskSpec& spec, const size_t lens) {
-                    if (lens >= 2)
-                        throw std::out_of_range("lens index must be 0 or 1");
-                    spec.frame_valid_masks[lens].clear();
-                    spec.frame_mask_paths[lens].clear();
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    if (lens < spec.frame_valid_masks.size())
+                        spec.frame_valid_masks[lens].clear();
+                    if (lens < spec.frame_mask_paths.size())
+                        spec.frame_mask_paths[lens].clear();
                 },
                 nb::arg("lens"))
             .def(
@@ -245,9 +269,9 @@ namespace lfs::python {
             .def(
                 "frame_mask_count",
                 [](const slam::CaptureMaskSpec& spec, const size_t lens) -> size_t {
-                    if (lens >= 2)
-                        return 0;
-                    return std::max(spec.frame_valid_masks[lens].size(), spec.frame_mask_paths[lens].size());
+                    const size_t n1 = lens < spec.frame_valid_masks.size() ? spec.frame_valid_masks[lens].size() : 0;
+                    const size_t n2 = lens < spec.frame_mask_paths.size() ? spec.frame_mask_paths[lens].size() : 0;
+                    return std::max(n1, n2);
                 },
                 nb::arg("lens") = size_t(0))
             .def(

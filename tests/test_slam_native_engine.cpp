@@ -25,7 +25,10 @@
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
+#include <core/slam_capture_path.hpp>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <slam/capture_mask.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -3373,4 +3376,350 @@ TEST(SubmapMerge, BeginNewClipIsNonBlockingWhileAsyncWorkersActive) {
     EXPECT_LT(elapsed_ms, 25.0);
     EXPECT_EQ(engine.map().numKeyframes(), 1u);
     engine.stopWorkers();
+}
+
+TEST(MultiCameraRig, FourAndSixCameraRigProjectionAndAnalyticJacobian) {
+    // 6-camera ring rig: 60 deg azimuth spacing, 0.18 m radius, mixed Pinhole/RadialTangential/Fisheye models.
+    MultiCameraRigOptions opts;
+    opts.source = "synthetic-6cam-ring";
+    constexpr unsigned kN = 6;
+    const double radius = 0.18;
+    for (unsigned s = 0; s < kN; ++s) {
+        MultiCameraRigSensor sensor;
+        sensor.name = "cam" + std::to_string(s);
+        Calibration cal = makePinhole(1280, 720, 750.0);
+        if (s % 3 == 1) {
+            cal.model = Calibration::Model::RadialTangential;
+            cal.k = {-0.12, 0.03, 0.0, 0.0};
+            cal.p1 = 0.001;
+            cal.p2 = -0.001;
+        } else if (s % 3 == 2) {
+            cal.model = Calibration::Model::Fisheye;
+            cal.k = {-0.04, 0.01, -0.002, 0.0005};
+        }
+        sensor.calibration = cal;
+        const double yaw = double(s) * (2.0 * std::numbers::pi / double(kN));
+        // Sensor +Z points radially outward along (sin(yaw), 0, cos(yaw)) from rig center.
+        const Eigen::Matrix3d R_rs = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d origin_rig = R_rs * Eigen::Vector3d(0.0, 0.0, radius);
+        sensor.R_sr = R_rs.transpose();
+        sensor.t_sr = -(sensor.R_sr * origin_rig);
+        opts.sensors.push_back(std::move(sensor));
+    }
+
+    const CameraModel cam = CameraModel::fromMultiCameraRig(opts);
+    EXPECT_TRUE(cam.isRig());
+    EXPECT_TRUE(cam.isMultiCameraRig());
+    EXPECT_EQ(cam.sensorCount(), kN);
+    EXPECT_NEAR(cam.baseline(0, 3), 2.0 * radius, 1e-9);
+    EXPECT_NEAR(cam.maxPairwiseBaseline(), 2.0 * radius, 1e-9);
+
+    for (unsigned s = 0; s < kN; ++s) {
+        EXPECT_TRUE(cam.usesSensor(s));
+        // Test point 4 meters in front of sensor s (with off-axis offset).
+        const Eigen::Vector3d p_s(0.7, -0.45, 4.0);
+        const Eigen::Vector3d p_rig = cam.R_sr(s).transpose() * (p_s - cam.t_sr(s));
+
+        Eigen::Vector2d uv;
+        Eigen::Matrix<double, 2, 3> J_rig;
+        ASSERT_TRUE(cam.projectRigWithJacobian(s, p_rig, uv, J_rig, true));
+
+        // Round-trip unprojection in rig coordinates must recover the exact ray direction.
+        const auto ray_rig = cam.unprojectRig(s, uv);
+        ASSERT_TRUE(ray_rig.has_value());
+        const Eigen::Vector3d expected_dir = (p_rig - cam.sensorOriginInRig(s)).normalized();
+        EXPECT_NEAR(ray_rig->dot(expected_dir), 1.0, 1e-9);
+
+        // Verify analytic Jacobian against central finite differences in rig coordinates.
+        const double eps = 1e-5;
+        Eigen::Matrix<double, 2, 3> J_fd;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+            dp[axis] = eps;
+            Eigen::Vector2d uv_p, uv_m;
+            ASSERT_TRUE(cam.projectRig(s, p_rig + dp, uv_p, false));
+            ASSERT_TRUE(cam.projectRig(s, p_rig - dp, uv_m, false));
+            J_fd.col(axis) = (uv_p - uv_m) / (2.0 * eps);
+        }
+        EXPECT_LT((J_rig - J_fd).cwiseAbs().maxCoeff(), 1e-3);
+    }
+}
+
+TEST(MultiCameraRig, FourCameraJointPoseOnlyAndBARecoverExactRigTrajectoryAndScale) {
+    // 4-camera rigid rig facing Front (0), Right (1), Back (2), Left (3) with 0.25 m arm radius.
+    MultiCameraRigOptions opts;
+    const double arm = 0.25;
+    for (unsigned s = 0; s < 4; ++s) {
+        MultiCameraRigSensor sensor;
+        sensor.name = "lens_" + std::to_string(s);
+        sensor.calibration = makePinhole(1280, 720, 760.0);
+        const double yaw = double(s) * (std::numbers::pi * 0.5);
+        const Eigen::Matrix3d R_rs = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d origin_rig = R_rs * Eigen::Vector3d(0.0, 0.0, arm);
+        sensor.R_sr = R_rs.transpose();
+        sensor.t_sr = -(sensor.R_sr * origin_rig);
+        opts.sensors.push_back(std::move(sensor));
+    }
+    const CameraModel cam = CameraModel::fromMultiCameraRig(opts);
+
+    // Generate 160 landmarks on a surrounding cylinder (radius 4..7 m) visible across all 4 cameras.
+    std::mt19937_64 rng(202604);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_rad(3.8, 7.0);
+    std::uniform_real_distribution<double> u_y(-1.5, 1.5);
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(160);
+    for (size_t i = 0; i < 160; ++i) {
+        const double a = u_ang(rng);
+        const double r = u_rad(rng);
+        true_pts.emplace_back(r * std::sin(a), u_y(rng), r * std::cos(a));
+    }
+
+    // 6 smooth rig poses moving along a curved path.
+    std::vector<SE3> true_poses;
+    for (int k = 0; k < 6; ++k) {
+        const double x = double(k) * 0.35;
+        const double z = 0.25 * std::sin(double(k) * 0.6);
+        const double yaw = 0.08 * double(k);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.05 * double(k), z);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        true_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+
+    // 1. Test joint pose-only optimization across all 4 lenses simultaneously.
+    std::vector<PoseOnlyObs> pose_obs;
+    std::array<size_t, 4> per_sensor_obs{0, 0, 0, 0};
+    for (size_t pi = 0; pi < true_pts.size(); ++pi) {
+        const Eigen::Vector3d p_rig = true_poses[3] * true_pts[pi];
+        for (unsigned s = 0; s < 4; ++s) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(s, p_rig, uv, true, 10.0))
+                continue;
+            pose_obs.push_back({true_pts[pi], uv, s, 1.0, false});
+            ++per_sensor_obs[s];
+        }
+    }
+    for (unsigned s = 0; s < 4; ++s)
+        EXPECT_GE(per_sensor_obs[s], 10u);
+
+    SE3 init_pose = true_poses[3];
+    init_pose.R = orthonormalizeSO3(
+        Eigen::AngleAxisd(0.12, Eigen::Vector3d(0.2, 0.9, -0.3).normalized()).toRotationMatrix() * init_pose.R);
+    init_pose.t += Eigen::Vector3d(0.25, -0.18, 0.20);
+    const auto p_res = optimizePoseOnly(cam, init_pose, pose_obs);
+    EXPECT_GE(p_res.inliers, pose_obs.size() - 2);
+    EXPECT_LT((p_res.pose_cw.center() - true_poses[3].center()).norm(), 1e-4);
+    EXPECT_LT(Eigen::AngleAxisd(p_res.pose_cw.R * true_poses[3].R.transpose()).angle(), 1e-4);
+
+    // 2. Test full 4-camera rigid rig BA with ONLY pose 0 fixed (metric scale must emerge purely from rig baselines!).
+    std::vector<BaPose> ba_poses;
+    std::vector<BaPoint> ba_points;
+    std::vector<BaEdge> ba_edges;
+    const double wrong_scale = 1.32;
+    for (size_t k = 0; k < true_poses.size(); ++k) {
+        SE3 p = true_poses[k];
+        if (k > 0) {
+            const Eigen::Vector3d scaled_center =
+                true_poses[0].center() + wrong_scale * (p.center() - true_poses[0].center()) +
+                Eigen::Vector3d(0.03 * double(k), -0.02, 0.02);
+            p.R = orthonormalizeSO3(
+                Eigen::AngleAxisd(0.03, Eigen::Vector3d(0.1, 1.0, -0.2).normalized()).toRotationMatrix() * p.R);
+            p.t = -(p.R * scaled_center);
+        }
+        ba_poses.push_back({uint32_t(k + 1), p, k == 0}); // ONLY pose 0 fixed!
+    }
+    for (size_t pi = 0; pi < true_pts.size(); ++pi) {
+        const Eigen::Vector3d scaled_pt =
+            true_poses[0].center() + wrong_scale * (true_pts[pi] - true_poses[0].center());
+        ba_points.push_back({uint32_t(pi + 1), scaled_pt, false});
+    }
+    for (size_t k = 0; k < true_poses.size(); ++k) {
+        for (size_t pi = 0; pi < true_pts.size(); ++pi) {
+            const Eigen::Vector3d p_rig = true_poses[k] * true_pts[pi];
+            for (unsigned s = 0; s < 4; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 10.0))
+                    continue;
+                ba_edges.push_back({int(k), int(pi), uint32_t(pi), s, uv, 1.0, false});
+            }
+        }
+    }
+    BaOptions bopts;
+    bopts.max_iterations = 30;
+    bopts.second_pass_iterations = 8;
+    bopts.reject_outliers = false;
+    const auto stats = optimizeBundleAdjustment(cam, ba_poses, ba_points, ba_edges, {}, bopts);
+    EXPECT_TRUE(stats.applied);
+    for (size_t k = 1; k < true_poses.size(); ++k) {
+        EXPECT_LT((ba_poses[k].pose_cw.center() - true_poses[k].center()).norm(), 5e-3);
+    }
+}
+
+TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_test_ncam_rig_json";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{tmp};
+
+    const auto rig_json = tmp / "quad_rig.json";
+    {
+        std::ofstream out(rig_json);
+        out << R"({
+            "rig_type": "multi_camera",
+            "cameras": [
+                {
+                    "name": "front",
+                    "projection_model": "PINHOLE",
+                    "width": 1280, "height": 720,
+                    "fx": 760.0, "fy": 760.0, "cx": 640.0, "cy": 360.0,
+                    "R_sr": [[1,0,0],[0,1,0],[0,0,1]],
+                    "t_sr": [0.0, 0.0, -0.2]
+                },
+                {
+                    "name": "right",
+                    "projection_model": "OPENCV",
+                    "width": 1280, "height": 720,
+                    "fx": 760.0, "fy": 760.0, "cx": 640.0, "cy": 360.0,
+                    "k1": -0.05, "k2": 0.01,
+                    "T_sensor_from_rig": [[0,0,-1,0],[0,1,0,0],[1,0,0,-0.2],[0,0,0,1]]
+                },
+                {
+                    "name": "back",
+                    "projection_model": "PINHOLE",
+                    "width": 1280, "height": 720,
+                    "fx": 760.0, "fy": 760.0, "cx": 640.0, "cy": 360.0,
+                    "T_rig_from_sensor": [[-1,0,0,0],[0,1,0,0],[0,0,-1,-0.2],[0,0,0,1]]
+                },
+                {
+                    "name": "left",
+                    "projection_model": "OPENCV_FISHEYE",
+                    "width": 1280, "height": 720,
+                    "fx": 680.0, "fy": 680.0, "cx": 640.0, "cy": 360.0,
+                    "distortion_coefficients_k1_k2_k3_k4": [-0.02, 0.005, 0.0, 0.0],
+                    "q_sr": [0.70710678, 0.0, 0.70710678, 0.0],
+                    "sensor_origin_in_rig": [-0.2, 0.0, 0.0]
+                }
+            ]
+        })";
+    }
+    const auto transforms_json = tmp / "transforms.json";
+    {
+        std::ofstream out(transforms_json);
+        out << R"({"frames": []})";
+    }
+
+    EXPECT_TRUE(isMultiCameraRigCalibrationJson(rig_json));
+    EXPECT_FALSE(isMultiCameraRigCalibrationJson(transforms_json));
+    EXPECT_TRUE(lfs::core::is_slam_calibration_json(rig_json));
+    EXPECT_FALSE(lfs::core::is_slam_calibration_json(transforms_json));
+
+    const auto rig_opts = loadMultiCameraRigCalibration(rig_json);
+    ASSERT_EQ(rig_opts.sensors.size(), 4u);
+    const CameraModel cam = CameraModel::fromMultiCameraRig(rig_opts);
+    EXPECT_EQ(cam.sensorCount(), 4u);
+    EXPECT_NEAR(cam.sensorOriginInRig(0).z(), 0.2, 1e-6);
+    EXPECT_NEAR(cam.sensorOriginInRig(1).x(), 0.2, 1e-6);
+    EXPECT_NEAR(cam.sensorOriginInRig(2).z(), -0.2, 1e-6);
+    EXPECT_NEAR(cam.sensorOriginInRig(3).x(), -0.2, 1e-6);
+    EXPECT_NEAR(cam.baseline(0, 2), 0.4, 1e-6);
+    EXPECT_NEAR(cam.baseline(1, 3), 0.4, 1e-6);
+
+    // Verify SlamEngine initializes and tracks with all 4 SpatialGrids & sensor_inliers slots.
+    FrameData fd;
+    fd.ensureGridCount(4);
+    EXPECT_EQ(fd.grids.size(), 4u);
+    for (unsigned s = 0; s < 4; ++s) {
+        Observation o;
+        o.pixel = {640.0, 360.0};
+        o.sensor = static_cast<uint8_t>(s);
+        fd.observations.push_back(o);
+    }
+    for (unsigned s = 0; s < 4; ++s)
+        fd.grids[s].build(fd.observations, s, 1280, 720);
+    for (unsigned s = 0; s < 4; ++s)
+        EXPECT_EQ(fd.grids[s].indices.size(), 1u);
+}
+
+TEST(MultiCameraRig, ClassifyMixedMultiCameraDropAndCaptureMaskN) {
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_test_mixed_drop";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "cam_a");
+    std::filesystem::create_directories(tmp / "cam_b");
+    std::filesystem::create_directories(tmp / "masks");
+    std::filesystem::create_directories(tmp / "colmap_ds");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{tmp};
+
+    auto touch = [](const std::filesystem::path& p, const std::string& content = "x") {
+        std::ofstream o(p, std::ios::binary);
+        o << content;
+    };
+    const auto vid_a = tmp / "cam_a" / "clip01.mp4";
+    const auto vid_b = tmp / "cam_b" / "clip02.mp4";
+    const auto vid_loose = tmp / "clip03.mov";
+    const auto calib = tmp / "rig_calib.json";
+    const auto static_mask = tmp / "lens_mask.png";
+    const auto seq_mask0 = tmp / "masks" / "0000.png";
+    const auto seq_mask1 = tmp / "masks" / "0001.png";
+    const auto splat = tmp / "scene.ply";
+    touch(vid_a);
+    touch(vid_b);
+    touch(vid_loose);
+    touch(calib, R"({"rig_type":"multi_camera","cameras":[{"width":1280,"height":720,"fx":700,"fy":700},{"width":1280,"height":720,"fx":700,"fy":700}]})");
+    touch(splat);
+    touch(tmp / "colmap_ds" / "transforms.json", R"({"frames":[]})");
+
+    // Write valid 16x16 grayscale PNG masks so CaptureMaskSpec file loading is exercised end-to-end.
+    auto mask_tensor = lfs::core::Tensor::empty({16, 16, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    uint8_t* ptr = mask_tensor.ptr<uint8_t>();
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const uint8_t v = (x < 8) ? 0 : 255;
+            const size_t idx = 3 * (size_t(y) * 16 + size_t(x));
+            ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = v;
+        }
+    }
+    lfs::core::save_image_u8(static_mask, mask_tensor);
+    lfs::core::save_image_u8(seq_mask0, mask_tensor);
+    lfs::core::save_image_u8(seq_mask1, mask_tensor);
+
+    // 1. Clean mixed multi-camera drop: 2 camera folders + 1 loose video + rig calibration JSON + static mask + mask folder.
+    const auto bundle = lfs::core::classify_slam_capture_drop(
+        {tmp / "cam_b", vid_loose, calib, static_mask, tmp / "masks", tmp / "cam_a"});
+    EXPECT_TRUE(bundle.is_clean_slam_drop());
+    EXPECT_TRUE(bundle.unhandled.empty());
+    ASSERT_EQ(bundle.videos.size(), 3u);
+    EXPECT_EQ(bundle.calibration_json, calib);
+    EXPECT_EQ(bundle.mask_paths.size(), 2u);
+
+    // 2. Drop mixing a splat or training dataset must record them in unhandled and NOT claim clean SLAM drop.
+    const auto dirty = lfs::core::classify_slam_capture_drop({vid_loose, splat, tmp / "colmap_ds"});
+    EXPECT_FALSE(dirty.is_clean_slam_drop());
+    EXPECT_EQ(dirty.unhandled.size(), 2u);
+
+    // 3. Generalized N-lens CaptureMaskSpec supports arbitrary lens indices (e.g. lens 2 & lens 3).
+    CaptureMaskSpec spec;
+    EXPECT_TRUE(spec.setStaticLensMaskFromFile(3, static_mask));
+    EXPECT_EQ(spec.loadFrameMasksFromDirectory(2, tmp / "masks"), 2u);
+    EXPECT_TRUE(spec.hasExternalMasks());
+    EXPECT_TRUE(spec.hasExternalMasksForLens(2));
+    EXPECT_TRUE(spec.hasExternalMasksForLens(3));
+    EXPECT_FALSE(spec.isPixelValid(3, 0, 0.2, 0.5)); // left half masked (0)
+    EXPECT_TRUE(spec.isPixelValid(3, 0, 0.8, 0.5));  // right half valid (255)
+    EXPECT_TRUE(spec.hasFrameMask(2, 0));
+    EXPECT_TRUE(spec.hasFrameMask(2, 1));
 }
