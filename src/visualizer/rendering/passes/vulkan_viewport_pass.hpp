@@ -6,6 +6,7 @@
 
 #include "core/export.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
+#include "rendering/screen_overlay_renderer.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "vulkan_environment_pass.hpp"
 #include "vulkan_mesh_pass.hpp"
@@ -162,6 +163,7 @@ namespace lfs::vis {
         float vignette_radius = 0.75f;
         float vignette_softness = 0.5f;
 
+        std::optional<lfs::rendering::SurfaceHoverOverlay> surface_hover;
         std::vector<VulkanViewportOverlayVertex> overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> shape_overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> ui_shape_overlay_triangles;

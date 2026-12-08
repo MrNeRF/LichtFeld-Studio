@@ -1124,6 +1124,7 @@ namespace lfs::vis::gui {
             if (!overlay) {
                 return;
             }
+            params.surface_hover = overlay->consumeSurfaceHover();
             const auto commands = overlay->consumeCommands();
             for (const auto& command : commands) {
                 switch (command.type) {
@@ -6724,6 +6725,8 @@ namespace lfs::vis::gui {
 
         if (auto* const rendering_manager = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             appendScreenOverlayCommandOverlays(params, rendering_manager->getScreenOverlayRenderer());
+            if (export_locked)
+                params.surface_hover.reset();
 
             // Pull GPU mesh / environment frame populated by renderVulkanFrame.
             // vulkan_viewport_pass rasterizes these on the GPU.
@@ -8975,6 +8978,8 @@ namespace lfs::vis::gui {
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
+                    drawn_pointer_in_viewport_ = !guiFocusState().want_capture_mouse &&
+                                                 isPositionInViewport(input.mouse_x, input.mouse_y);
                     drawn_viewport_gizmo_hover_ = gizmo_manager_.viewportGizmoPress()
                                                       ? -1
                                                       : gizmo_manager_.viewportGizmoHover(input.mouse_x, input.mouse_y);
@@ -10081,6 +10086,21 @@ namespace lfs::vis::gui {
     bool GuiManager::passiveMouseMoveNeedsRender(const float mouse_x, const float mouse_y) const {
         if (rml_menu_bar_.isOpen())
             return true;
+
+        // Point picking draws directly in the viewport overlay. Keep it current
+        // on idle pointer motion, including when the pointer leaves the viewport.
+        if (viewer_ && (drawn_pointer_in_viewport_ || isPositionInViewport(mouse_x, mouse_y))) {
+            if (const auto* alignment = op::modelAlignmentSession()) {
+                if (!alignment->preview)
+                    return true;
+            } else if (!ui_hidden_) {
+                const auto* align = viewer_->getAlignTool();
+                const auto* scale = viewer_->getScaleDistanceTool();
+                if ((align && align->isEnabled() && services().alignPointPick().getPickedPoints().size() < 3) ||
+                    (scale && scale->isEnabled() && services().scaleDistancePointPick().getPickedPoints().size() < 2))
+                    return true;
+            }
+        }
 
         // Gizmo hover is refreshed only when the gizmo is drawn. Wake both while
         // already hovered/using and when hovering into the viewport with an active

@@ -178,14 +178,19 @@ namespace lfs::vis::op {
         pair_edit_ = std::move(edit.pair);
         syncPickedPointsToServices();
     }
+    size_t ModelAlignmentOperator::nextPointColorSlot() const {
+        if (picked_points_.size() % 2 != 0)
+            return pair_edit_.colors.back();
+        size_t slot = 0;
+        while (std::find(pair_edit_.colors.begin(), pair_edit_.colors.end(), slot) != pair_edit_.colors.end())
+            ++slot;
+        return slot;
+    }
+
     void ModelAlignmentOperator::appendPickedPoint(const PointSample& sample) {
         const bool completes_right_first = pair_edit_.pending_right;
-        if (picked_points_.size() % 2 == 0) {
-            size_t slot = 0;
-            while (std::find(pair_edit_.colors.begin(), pair_edit_.colors.end(), slot) != pair_edit_.colors.end())
-                ++slot;
-            pair_edit_.colors.push_back(slot);
-        }
+        if (picked_points_.size() % 2 == 0)
+            pair_edit_.colors.push_back(nextPointColorSlot());
         PointPickOperator::appendPickedPoint(sample);
         if (completes_right_first) {
             std::iter_swap(picked_points_.end() - 2, picked_points_.end() - 1);

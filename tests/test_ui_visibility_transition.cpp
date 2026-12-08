@@ -2,12 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "gui/gui_focus_state.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/native_panels.hpp"
 #include "licht_test_support.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "project/session_state.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "scene/scene_manager.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include <algorithm>
 #include <chrono>
@@ -95,6 +98,33 @@ namespace lfs::vis {
         EXPECT_EQ(gui->viewport_layout_.size, glm::vec2(960.0f, 540.0f));
         EXPECT_FALSE(gui->ui_visibility_target_ready_);
         EXPECT_TRUE(gui->ui_visibility_layout_committed_);
+
+        // With the chrome hidden, only active point picking should request a
+        // new frame for passive mouse motion over this part of the viewport.
+        auto& scene = viewer.getSceneManager()->getScene();
+        scene.addSplat("Fixed", lfs::test::licht::make_splat(3));
+        scene.addSplat("Moving", lfs::test::licht::make_splat(3));
+        const glm::vec2 point(240.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        op::ModelAlignmentOperator alignment;
+        ASSERT_TRUE(alignment.begin(viewer.getViewport(), scene, *scene.getNode("Fixed"), *scene.getNode("Moving")));
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        // The last frame may still report that a dock panel owns the pointer.
+        auto& focus = gui::guiFocusState();
+        const bool previous_capture = focus.want_capture_mouse;
+        focus.want_capture_mouse = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        focus.want_capture_mouse = previous_capture;
+        constexpr glm::vec2 outside(1200.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = false;
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        alignment.setPreview(glm::mat4(1.0f));
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        alignment.end();
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
 
         gui->ui_visibility_resize_active_ = true;
         gui->ui_visibility_layout_committed_ = false;

@@ -18,6 +18,9 @@ namespace lfs::vis::op {
         OperatorResult modal(OperatorContext& ctx, OperatorProperties& props) override;
         void cancel(OperatorContext& ctx) override;
 
+        // Read-only preview of a new point using the same acceptance and sampling as a click.
+        [[nodiscard]] std::optional<glm::vec3> previewPoint(glm::vec2 screen_position) const;
+
     protected:
         PointPickOperator(PointPickState& state, size_t max_points, const char* no_surface_key)
             : state_(state), max_points_(max_points), no_surface_key_(no_surface_key) {}

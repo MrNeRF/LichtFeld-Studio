@@ -15,6 +15,12 @@
 namespace lfs::vis {
 
     class VulkanContext;
+    struct VulkanSurfaceHover {
+        glm::vec2 center;
+        glm::vec2 radius;
+        float view_depth;
+        glm::vec4 color;
+    };
 
     struct VulkanDepthBlitParams {
         std::shared_ptr<const lfs::core::Tensor> depth; // [1, H, W] CUDA float
@@ -50,6 +56,8 @@ namespace lfs::vis {
         void prepare(const VulkanDepthBlitParams& params, std::size_t frame_slot);
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
                     std::size_t frame_slot);
+        void recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
+                                std::size_t frame_slot, const VulkanSurfaceHover& hover);
         void shutdown();
 
         [[nodiscard]] bool hasDepth(std::size_t frame_slot) const;

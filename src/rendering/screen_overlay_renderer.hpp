@@ -50,6 +50,15 @@ namespace lfs::rendering {
         glm::vec2 uv1{1.0f};
     };
 
+    struct SurfaceHoverOverlay {
+        glm::vec2 center;
+        OverlayClipRect panel;
+        glm::vec4 color;
+        float radius;
+        float view_depth;
+        bool right_panel;
+    };
+
     using TextMeasureFn = std::function<glm::vec2(std::string_view, float)>;
 
     class ScreenOverlayRenderer {
@@ -83,6 +92,8 @@ namespace lfs::rendering {
         [[nodiscard]] glm::vec2 measureText(std::string_view text, float size_px) const;
 
         std::vector<OverlayCommand> consumeCommands();
+        void setSurfaceHover(const SurfaceHoverOverlay& hover) { surface_hover_ = hover; }
+        std::optional<SurfaceHoverOverlay> consumeSurfaceHover();
 
         class ScopedClipRect {
         public:
@@ -103,6 +114,7 @@ namespace lfs::rendering {
         glm::vec4 toPremul(OverlayColor c) const;
         std::optional<OverlayClipRect> currentClip() const;
 
+        std::optional<SurfaceHoverOverlay> surface_hover_;
         bool frame_active_ = false;
         std::vector<OverlayCommand> commands_;
         std::vector<OverlayClipRect> clip_stack_;

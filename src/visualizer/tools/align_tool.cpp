@@ -104,8 +104,7 @@ namespace lfs::vis::tools {
     }
 
     namespace {
-        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
-                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
+        lfs::rendering::OverlayColor alignmentPairColor(const size_t slot) {
             using lfs::rendering::OverlayColor;
             static constexpr std::array pair_colors{
                 OverlayColor{0.30f, 0.79f, 1.00f, 1.0f}, // cyan
@@ -120,6 +119,11 @@ namespace lfs::vis::tools {
                 OverlayColor{0.96f, 0.57f, 0.94f, 1.0f}, // magenta
             };
 
+            return pair_colors[slot % pair_colors.size()];
+        }
+
+        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
             const auto& points = alignment.pointState().getPickedPoints();
             const auto selected = alignment.pointState().getSelectedPoint();
             const auto& slots = alignment.pairColorSlots();
@@ -128,7 +132,7 @@ namespace lfs::vis::tools {
                 if (splitViewPanelIndex(panel) != side)
                     continue;
                 const auto pair = i / 2;
-                const auto color = pair_colors[(pair < slots.size() ? slots[pair] : pair) % pair_colors.size()];
+                const auto color = alignmentPairColor(pair < slots.size() ? slots[pair] : pair);
                 drawPointMarker(overlay, projection, points[i], selected && *selected / 2 == static_cast<int>(pair),
                                 color, label_size, std::to_string(pair + 1), true);
             }
@@ -279,7 +283,11 @@ namespace lfs::vis::tools {
         if (!tool_context_)
             return;
         const auto* renderer = tool_context_->getRenderingManager();
-        const auto* alignment = renderer ? op::modelAlignmentSession() : nullptr;
+        const auto operation = renderer
+                                   ? std::dynamic_pointer_cast<const op::ModelAlignmentOperator>(
+                                         op::operators().activeCppModal(op::BuiltinOp::ModelAlignment))
+                                   : nullptr;
+        const auto* alignment = operation ? operation->session() : nullptr;
         if (!isEnabled() && !alignment)
             return;
 
@@ -291,7 +299,6 @@ namespace lfs::vis::tools {
         const auto& panel_proj = frame.panel;
         const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
-        auto* const rendering_manager = tool_context_->getRenderingManager();
 
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
@@ -303,24 +310,34 @@ namespace lfs::vis::tools {
         const auto SPHERE_COLOR = toOverlay(t.palette.error);
         const float label_size = std::max(t.fonts.base_size, 14.0f * ui_scale);
 
-        const auto& state = alignment ? op::ModelAlignmentOperator::active()->pointState() : services().alignPointPick();
+        const auto& state = alignment ? operation->pointState() : services().alignPointPick();
         const auto& picked_points = state.getPickedPoints();
         const auto selected_point = state.getSelectedPoint();
         auto* const sm = tool_context_->getSceneManager();
         if (alignment) {
             // Role labels use RmlUi dp. Reserve space at the same UI scale.
             const float role_label_space = 32.0f * getThemeDpiScale();
-            const auto& point_state = op::ModelAlignmentOperator::active()->pointState();
-            const bool pending_right = op::ModelAlignmentOperator::active()->pendingPairOnRight();
+            const auto& point_state = operation->pointState();
+            const bool pending_right = operation->pendingPairOnRight();
             if (!alignment->preview) {
                 for (const auto panel : {SplitViewPanelId::Left, SplitViewPanelId::Right}) {
                     const auto projection = pointPickOverlayFrame(*tool_context_, panel).panel;
                     const auto& info = projection.info;
                     const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
                         *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
-                    drawAlignmentPairs(*overlay, projection, *op::ModelAlignmentOperator::active(), panel, label_size);
+                    drawAlignmentPairs(*overlay, projection, *operation, panel, label_size);
                 }
                 const auto count = picked_points.size();
+                if (pointPickHoverAvailable(frame)) {
+                    if (const auto point = operation->previewPoint(frame.mouse_pos)) {
+                        const auto& info = frame.panel.info;
+                        const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                            *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                        drawPointPickPreview(*overlay, frame.panel, *point,
+                                             alignmentPairColor(operation->nextPointColorSlot()), label_size,
+                                             std::to_string(count / 2 + 1));
+                    }
+                }
                 const auto next = count % 2 && !pending_right ? SplitViewPanelId::Right : SplitViewPanelId::Left;
                 auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
                 projection.info.height -= role_label_space;
@@ -335,7 +352,7 @@ namespace lfs::vis::tools {
                                               pointPickShortcut(input::Action::DELETE_SELECTED),
                                               pointPickShortcut(input::Action::UNDO),
                                               pointPickShortcut(input::Action::CANCEL_POLYGON))
-                                 : op::ModelAlignmentOperator::active()->canUndoPointEdit()
+                                 : operation->canUndoPointEdit()
                                      ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
                                      : std::string{});
             } else {
@@ -355,7 +372,7 @@ namespace lfs::vis::tools {
                 projection.info.height -= role_label_space;
                 drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
                                  LOCF("align.pair_progress", picked_points.size() / 2),
-                                 &op::ModelAlignmentOperator::active()->feedback().summary);
+                                 &operation->feedback().summary);
             }
             return;
         }
@@ -389,8 +406,8 @@ namespace lfs::vis::tools {
             return;
 
         bool drew_live_triangle = false;
-        if (const auto hover = drawPointPickHover(*overlay, rendering_manager, frame,
-                                                  picked_points.size(), 3, !in_review,
+        if (const auto hover = drawPointPickHover(*overlay, op::BuiltinOp::AlignPickPoint, frame,
+                                                  picked_points.size(),
                                                   SPHERE_COLOR, label_size)) {
             const auto& preview_point = *hover;
             if (picked_points.size() == 2) {

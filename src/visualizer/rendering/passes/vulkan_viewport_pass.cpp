@@ -398,6 +398,15 @@ namespace lfs::vis {
                     recordScenePass(c.cmd, rect_of(c), p);
                 });
             addGraphPass(
+                "point_pick_surface_hover", P::WorldOverlay,
+                [this](const VulkanViewportPassParams& p) {
+                    return surfaceHoverDepth(p) != nullptr &&
+                           surfaceHoverPass(p).hasDepth(p.frame_slot);
+                },
+                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    recordSurfaceHover(c, p);
+                });
+            addGraphPass(
                 "depth_blit", P::DepthBlit,
                 [this](const VulkanViewportPassParams& p) {
                     if (p.mesh_items.empty()) {
@@ -2315,6 +2324,47 @@ namespace lfs::vis {
             return resourcesForFrame(params.frame_slot).scene_split_active;
         }
 
+        [[nodiscard]] VulkanDepthBlitPass& surfaceHoverPass(const VulkanViewportPassParams& params) {
+            return sceneSplitActive(params) ? split_depth_blit_pass : depth_blit_pass;
+        }
+
+        [[nodiscard]] const VulkanDepthBlitParams* surfaceHoverDepth(const VulkanViewportPassParams& params) const {
+            // Meshes can occlude the Gaussian depth used for picking.
+            if (!params.surface_hover || !params.mesh_items.empty() || !std::isfinite(params.surface_hover->view_depth) ||
+                params.surface_hover->view_depth <= 0.0f)
+                return nullptr;
+            if (params.split_view.enabled && !sceneSplitActive(params))
+                return nullptr;
+            const auto& panel = params.surface_hover->right_panel ? params.split_view.right : params.split_view.left;
+            // Only reuse a split depth image when its UVs cover this panel directly.
+            if (sceneSplitActive(params) &&
+                (!panel.normalize_x_to_panel || panel.texcoord_scale != glm::vec2(1.0f) ||
+                 panel.texcoord_offset != glm::vec2(0.0f)))
+                return nullptr;
+            const auto& depth = sceneSplitActive(params) ? panel.depth_blit : params.depth_blit;
+            // The halo compares linear depths. Point Cloud mode only provides NDC depth.
+            return !depth.depth_is_ndc && depth.external_image_view != VK_NULL_HANDLE ? &depth : nullptr;
+        }
+
+        void recordSurfaceHover(const ViewportRecordContext& record, const VulkanViewportPassParams& params) {
+            const auto* depth = surfaceHoverDepth(params);
+            if (!depth)
+                return;
+
+            const auto& hover = *params.surface_hover;
+            const auto min = glm::ivec2(glm::round(hover.panel.min * params.framebuffer_scale));
+            const auto max = glm::ivec2(glm::round(hover.panel.max * params.framebuffer_scale));
+            if (min.x < 0 || min.y < 0 || max.x <= min.x || max.y <= min.y ||
+                max.x > static_cast<int>(record.extent.width) || max.y > static_cast<int>(record.extent.height))
+                return;
+            const VkRect2D rect{{min.x, min.y}, {static_cast<uint32_t>(max.x - min.x), static_cast<uint32_t>(max.y - min.y)}};
+            surfaceHoverPass(params).recordSurfaceHover(record.cmd, rect, *depth, params.frame_slot,
+                                                        {.center = hover.center * params.framebuffer_scale,
+                                                         .radius = hover.radius * params.framebuffer_scale,
+                                                         .view_depth = hover.view_depth,
+                                                         .color = hover.color});
+        }
+
         void prepareSplitDepth(const VulkanViewportPassParams& params) {
             auto& frame = resourcesForFrame(params.frame_slot);
             split_view_pass.prepare(params.split_view, params.frame_slot);
@@ -2327,6 +2377,10 @@ namespace lfs::vis {
             if (!params.mesh_items.empty() && frame.scene_split_active &&
                 params.mesh_panels.size() > 1) {
                 split_depth_blit_pass.prepare(params.split_view.right.depth_blit, params.frame_slot);
+            } else if (frame.scene_split_active) {
+                if (const auto* hover_depth = surfaceHoverDepth(params)) {
+                    split_depth_blit_pass.prepare(*hover_depth, params.frame_slot);
+                }
             }
         }
 
