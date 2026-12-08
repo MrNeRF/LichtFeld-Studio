@@ -2005,7 +2005,7 @@ namespace lfs::slam {
         bool cache_created = false;
         auto ensure_cache_dir = [&]() -> const std::filesystem::path& {
             if (cache_dir.empty())
-                cache_dir = std::filesystem::temp_directory_path() / "lichtfeld_slam_handoff_cache";
+                cache_dir = lfs::core::native_fs::temp_directory_path() / "lichtfeld_slam_handoff_cache";
             if (!cache_created) {
                 lfs::core::native_fs::create_directories(cache_dir);
                 cache_created = true;

@@ -132,8 +132,8 @@ namespace lfs::slam {
 
     private:
         struct LensState {
-            core::Tensor prev_rgb;
-            std::vector<core::Tensor> warmup_frames;
+            std::vector<uint8_t> prev_gray;
+            std::vector<std::vector<uint8_t>> warmup_grays;
             core::Tensor cached_static_mask;
             bool static_evaluated = false;
         };

@@ -1426,6 +1426,7 @@ namespace lfs::slam {
                 }
             };
 
+            AutoDynamicMasker auto_masker;
             while (!stop.stop_requested()) {
                 waitWhilePaused(stop);
                 if (stop.stop_requested())
@@ -1461,6 +1462,9 @@ namespace lfs::slam {
                         vf.rgb.is_valid() && vf.rgb.ndim() >= 2) {
                         vf.mask = options.capture_masks->composeNativeValidMask(
                             s, pair_idx, int(vf.rgb.shape()[1]), int(vf.rgb.shape()[0]), vf.mask);
+                    }
+                    if (options.auto_dynamic_mask && vf.rgb.is_valid()) {
+                        vf.mask = auto_masker.processFrame(s, vf.rgb, vf.mask);
                     }
                     std::vector<Keypoint> kps;
                     DescriptorMatrix descs;
