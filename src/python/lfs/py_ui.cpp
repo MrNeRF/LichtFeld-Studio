@@ -5520,6 +5520,9 @@ namespace lfs::python {
         m.def("set_sequencer_visible", &set_sequencer_visible, nb::arg("visible"),
               "Set sequencer panel visibility");
 
+        m.def("show_sequencer_export", &show_sequencer_export,
+              "Open the sequencer and its video export dialog; returns false when video export is unavailable");
+
         // Overlay state functions for Python overlay panels
         m.def("is_drag_hovering", &is_drag_hovering,
               "Check if files are being dragged over the window");

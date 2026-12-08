@@ -2729,6 +2729,9 @@ def section_header(text: str) -> None:
 def set_sequencer_visible(visible: bool) -> None:
     """Set sequencer panel visibility"""
 
+def show_sequencer_export() -> bool:
+    """Open the sequencer and its video export dialog; returns false when video export is unavailable"""
+
 def is_drag_hovering() -> bool:
     """Check if files are being dragged over the window"""
 

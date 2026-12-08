@@ -1642,6 +1642,13 @@ namespace lfs::vis::gui {
         modal->enqueue(std::move(request));
     }
 
+    bool SequencerUIManager::openExportSettings() {
+        if (const auto* sm = viewer_->getSceneManager(); sm && sm->hasVisibleTemporalSplats())
+            return false;
+        showExportSettings();
+        return true;
+    }
+
     void SequencerUIManager::showExportSettings() {
         auto* const gui = viewer_->getGuiManager();
         auto* const modal = gui ? gui->modalOverlay() : nullptr;

@@ -119,6 +119,9 @@ namespace lfs::vis {
             [[nodiscard]] float timelineZoom() const;
             [[nodiscard]] float timelinePan() const;
             void setTimelineView(float zoom, float pan);
+            // Opens the export dialog that the Export button opens.
+            // Returns false while visible temporal splats block video export.
+            bool openExportSettings();
 
         private:
             friend class SequencerExportWorkflowTest;
