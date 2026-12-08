@@ -911,6 +911,66 @@ namespace lfs::slam {
                 }
                 out_depth[i] = z;
             }
+            // Reject flying-pixel depth veils at steep foreground/background occlusion edges
+            // (e.g. wheels, spokes, poles, railings, foliage silhouettes) while keeping all
+            // real continuous surfaces intact (even 85-deg grazing ground has <2.5% per-pixel jump).
+            if (have_dims && width >= 5 && height >= 5) {
+                constexpr float kDepthJumpRejectRel = 0.055f;
+                constexpr float kDepthJumpDilateRel = 0.10f;
+                std::vector<uint8_t> edge_flag(count, 0);
+                for (int y = 1; y < height - 1; ++y) {
+                    const size_t row = size_t(y) * stride;
+                    for (int x = 1; x < width - 1; ++x) {
+                        const size_t i = row + size_t(x);
+                        const float z = out_depth[i];
+                        if (!(z > 0.f))
+                            continue;
+                        const float zl = out_depth[i - 1];
+                        const float zr = out_depth[i + 1];
+                        const float zu = out_depth[i - stride];
+                        const float zd = out_depth[i + stride];
+                        float max_rel = 0.f;
+                        const auto check_nbr = [&](float zn) {
+                            if (zn > 0.f) {
+                                const float rel = std::abs(z - zn) / std::min(z, zn);
+                                if (rel > max_rel)
+                                    max_rel = rel;
+                            }
+                        };
+                        check_nbr(zl);
+                        check_nbr(zr);
+                        check_nbr(zu);
+                        check_nbr(zd);
+                        // Also catch 2-pixel smooth interpolation ramps spanning a depth cliff.
+                        if (zl > 0.f && zr > 0.f) {
+                            const float span_rel = std::abs(zr - zl) / std::min(zl, zr);
+                            if (span_rel > 2.0f * kDepthJumpRejectRel)
+                                max_rel = std::max(max_rel, 0.5f * span_rel);
+                        }
+                        if (zu > 0.f && zd > 0.f) {
+                            const float span_rel = std::abs(zd - zu) / std::min(zu, zd);
+                            if (span_rel > 2.0f * kDepthJumpRejectRel)
+                                max_rel = std::max(max_rel, 0.5f * span_rel);
+                        }
+                        if (max_rel > kDepthJumpDilateRel)
+                            edge_flag[i] = 2;
+                        else if (max_rel > kDepthJumpRejectRel)
+                            edge_flag[i] = 1;
+                    }
+                }
+                for (int y = 1; y < height - 1; ++y) {
+                    const size_t row = size_t(y) * stride;
+                    for (int x = 1; x < width - 1; ++x) {
+                        const size_t i = row + size_t(x);
+                        if (!(out_depth[i] > 0.f))
+                            continue;
+                        if (edge_flag[i] > 0 || edge_flag[i - 1] == 2 || edge_flag[i + 1] == 2 ||
+                            edge_flag[i - stride] == 2 || edge_flag[i + stride] == 2) {
+                            out_depth[i] = 0.f;
+                        }
+                    }
+                }
+            }
         }
         struct CachedView {
             uint32_t id = 0;
@@ -3478,18 +3538,18 @@ namespace lfs::slam {
                 std::vector<float> measured_z(view.anchor_z.begin(), view.anchor_z.begin() + measured_anchors);
                 const float m_p95 = quantile(measured_z, 0.95);
                 const float m_p50 = quantile(measured_z, 0.5);
-                view.affine_far_mask_depth = m_p95 * 1.45f;
+                view.affine_far_mask_depth = std::max(m_p95 * 1.65f, m_p50 * 3.5f);
                 view.affine_max_depth = has_shift
-                                            ? std::min(m_p95 * 2.2f, m_p50 * 8.0f)
-                                            : std::min(std::max(m_p95 * 3.5f, m_p50 * 11.0f), m_p50 * 20.0f);
+                                            ? std::min(std::max(m_p95 * 4.5f, m_p50 * 12.0f), m_p50 * 24.0f)
+                                            : std::min(std::max(m_p95 * 5.0f, m_p50 * 14.0f), m_p50 * 28.0f);
                 view.affine_min_depth = m_p50 * 0.05f;
             } else {
                 const float a_p90 = quantile(view.anchor_z, 0.90);
                 const float a_p50 = quantile(view.anchor_z, 0.5);
-                view.affine_far_mask_depth = a_p90 * 1.40f;
+                view.affine_far_mask_depth = std::max(a_p90 * 1.55f, a_p50 * 3.0f);
                 view.affine_max_depth = has_shift
-                                            ? std::min(a_p90 * 2.0f, a_p50 * 7.0f)
-                                            : std::min(std::max(a_p90 * 3.0f, a_p50 * 9.0f), a_p50 * 16.0f);
+                                            ? std::min(std::max(a_p90 * 3.5f, a_p50 * 10.0f), a_p50 * 20.0f)
+                                            : std::min(std::max(a_p90 * 4.0f, a_p50 * 12.0f), a_p50 * 24.0f);
                 view.affine_min_depth = a_p50 * 0.05f;
             }
             if (view.learned_raw_payload && !raw_lease)

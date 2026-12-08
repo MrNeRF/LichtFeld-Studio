@@ -706,35 +706,206 @@ namespace lfs::slam {
             return candidates;
         }
 
-        float computeMedianCameraSpacing(const std::vector<SpatialCameraSnapshot>& cameras) {
-            std::vector<float> positions;
-            positions.reserve(cameras.size() * 3);
-            for (const auto& c : cameras) {
-                if (c.pose_valid) {
-                    positions.insert(positions.end(), {c.center.x, c.center.y, c.center.z});
+        // Builds the post-hoc export candidate pool. For monocular captures whose tracked
+        // trajectory carries media metadata (source_pts or source_image_path), merges BA-refined
+        // keyframes with all BA-resolved tracked frames so users can select post-hoc at lsfm-like
+        // default density (~2 fps) or any custom image count (even above SLAM keyframe count),
+        // picking the sharpest frame in every neighborhood. Falls back cleanly to displayCameras()
+        // for dual-lens rigs or snapshots without tracked media metadata.
+        std::vector<CameraSample> buildExportCandidatePool(
+            const Snapshot& state,
+            const DatasetFrameSelectionOptions& options) {
+            const auto& display_cameras = state.displayCameras();
+            const auto is_live = [&](uint32_t id) {
+                return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
+            };
+            if (!options.enabled || !options.use_tracked_trajectory || state.lens_count != 1)
+                return display_cameras;
+
+            const auto traj = state.trajectorySamples();
+            if (traj.size() <= display_cameras.size())
+                return display_cameras;
+
+            const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
+            const auto resolve_video_for_clip = [&](const uint32_t clip_idx,
+                                                    const std::filesystem::path& explicit_path) -> std::filesystem::path {
+                if (!explicit_path.empty())
+                    return explicit_path;
+                if (clip_idx < state.source_video_paths.size() && !state.source_video_paths[clip_idx].empty())
+                    return state.source_video_paths[clip_idx];
+                return multi_video ? std::filesystem::path{} : state.source_video_path;
+            };
+
+            std::unordered_map<std::string, bool> file_exists_cache;
+            const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
+                if (p.empty())
+                    return false;
+                const std::string key = core::path_to_utf8(p);
+                if (const auto it = file_exists_cache.find(key); it != file_exists_cache.end())
+                    return it->second;
+                std::error_code ec;
+                const bool exists = lfs::core::native_fs::is_regular_file(p, ec);
+                file_exists_cache.emplace(key, exists);
+                return exists;
+            };
+
+            // Verify that trajectory samples actually carry media pointers (PTS/video or image path).
+            size_t extractable_traj = 0;
+            for (const auto& t : traj) {
+                if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
+                    continue;
+                const bool has_img = !t.source_image_path.empty() && file_exists_cached(t.source_image_path);
+                const auto vp = resolve_video_for_clip(t.source_video_index, t.source_video_path);
+                const bool has_vid = (t.source_pts != std::numeric_limits<int64_t>::min()) && file_exists_cached(vp);
+                if (has_img || has_vid)
+                    ++extractable_traj;
+            }
+            if (extractable_traj < 2)
+                return display_cameras;
+
+            // Index non-live keyframes by clip template, (clip, source_pts), and (clip, ms timestamp).
+            std::unordered_map<uint32_t, const CameraSample*> clip_template;
+            std::map<std::pair<uint32_t, int64_t>, size_t> kf_by_pts;
+            std::map<std::pair<uint32_t, int64_t>, size_t> kf_by_ms;
+            std::vector<const CameraSample*> kfs;
+            kfs.reserve(display_cameras.size());
+            for (const auto& c : display_cameras) {
+                if (is_live(c.id))
+                    continue;
+                const size_t kidx = kfs.size();
+                kfs.push_back(&c);
+                clip_template.emplace(c.source_video_index, &c);
+                if (c.source_pts != std::numeric_limits<int64_t>::min())
+                    kf_by_pts.emplace(std::make_pair(c.source_video_index, c.source_pts), kidx);
+                const int64_t ms = static_cast<int64_t>(std::llround(c.timestamp * 1000.0));
+                kf_by_ms.emplace(std::make_pair(c.source_video_index, ms), kidx);
+            }
+
+            std::vector<uint8_t> kf_used(kfs.size(), 0);
+            std::vector<CameraSample> pool;
+            pool.reserve(traj.size() + kfs.size());
+
+            for (size_t ti = 0; ti < traj.size(); ++ti) {
+                const auto& t = traj[ti];
+                if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
+                    continue;
+                const auto vp = resolve_video_for_clip(t.source_video_index, t.source_video_path);
+                const bool has_img = !t.source_image_path.empty() && file_exists_cached(t.source_image_path);
+                const bool has_vid = (t.source_pts != std::numeric_limits<int64_t>::min()) && file_exists_cached(vp);
+                if (!has_img && !has_vid)
+                    continue;
+
+                std::optional<size_t> matched_kf;
+                if (t.source_pts != std::numeric_limits<int64_t>::min()) {
+                    if (const auto it = kf_by_pts.find({t.source_video_index, t.source_pts}); it != kf_by_pts.end())
+                        matched_kf = it->second;
+                }
+                if (!matched_kf) {
+                    const int64_t ms = static_cast<int64_t>(std::llround(t.timestamp * 1000.0));
+                    for (int64_t dms = -2; dms <= 2; ++dms) {
+                        if (const auto it = kf_by_ms.find({t.source_video_index, ms + dms}); it != kf_by_ms.end()) {
+                            matched_kf = it->second;
+                            break;
+                        }
+                    }
+                }
+                if (matched_kf && !kf_used[*matched_kf]) {
+                    kf_used[*matched_kf] = 1;
+                    CameraSample s = *kfs[*matched_kf];
+                    if (s.sharpness < 0.0f && t.sharpness >= 0.0f)
+                        s.sharpness = t.sharpness;
+                    pool.push_back(std::move(s));
+                    continue;
+                }
+
+                CameraSample s = t;
+                // Deterministic non-colliding ID for non-keyframe tracked frames.
+                s.id = 0x80000000u | (static_cast<uint32_t>(ti) & 0x7FFFFFFFu);
+                s.is_slam_keyframe = false;
+                if (s.source_video_path.empty())
+                    s.source_video_path = vp;
+                if (const auto tit = clip_template.find(s.source_video_index); tit != clip_template.end()) {
+                    const auto* tmpl = tit->second;
+                    if (s.source_video_path.empty())
+                        s.source_video_path = tmpl->source_video_path;
+                    s.video_stream_index = tmpl->video_stream_index;
+                    if (s.source_image_width <= 0)
+                        s.source_image_width = tmpl->source_image_width;
+                    if (s.source_image_height <= 0)
+                        s.source_image_height = tmpl->source_image_height;
+                    if (s.source_display_rotation < 0)
+                        s.source_display_rotation = tmpl->source_display_rotation;
+                    s.image_width = tmpl->image_width;
+                    s.image_height = tmpl->image_height;
+                    s.fx = tmpl->fx;
+                    s.fy = tmpl->fy;
+                    s.cx = tmpl->cx;
+                    s.cy = tmpl->cy;
+                    s.colmap_model_id = tmpl->colmap_model_id;
+                    s.colmap_params = tmpl->colmap_params;
+                    s.colmap_width = tmpl->colmap_width;
+                    s.colmap_height = tmpl->colmap_height;
+                }
+                pool.push_back(std::move(s));
+            }
+
+            // Include any surviving keyframes not already represented in trajectory.
+            for (size_t k = 0; k < kfs.size(); ++k) {
+                if (!kf_used[k])
+                    pool.push_back(*kfs[k]);
+            }
+            std::stable_sort(pool.begin(), pool.end(), [](const CameraSample& a, const CameraSample& b) {
+                if (a.source_video_index != b.source_video_index)
+                    return a.source_video_index < b.source_video_index;
+                return a.timestamp < b.timestamp;
+            });
+            return pool;
+        }
+
+        float computeTrajectoryPathLength(const std::vector<SpatialCameraSnapshot>& cameras,
+                                          const std::vector<bool>& starts_segment,
+                                          float& out_scene_radius) {
+            std::vector<float> steps;
+            steps.reserve(cameras.size());
+            glm::dvec3 centroid(0.0);
+            size_t valid_n = 0;
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                if (!cameras[i].pose_valid)
+                    continue;
+                centroid += glm::dvec3(cameras[i].center);
+                ++valid_n;
+                if (i > 0 && cameras[i - 1].pose_valid && !starts_segment[i]) {
+                    const float d = glm::distance(cameras[i].center, cameras[i - 1].center);
+                    if (std::isfinite(d) && d > 1e-6f)
+                        steps.push_back(d);
                 }
             }
-            const size_t n = positions.size() / 3;
-            if (n < 2)
-                return 1.0f;
-            core::camera_selection::CameraSelectionPointCloud cloud{positions.data(), n};
-            core::camera_selection::CameraSelectionKDTree tree(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
-            tree.buildIndex();
-            std::vector<float> distances;
-            distances.reserve(n);
-            for (size_t i = 0; i < n; ++i) {
-                std::array<size_t, 2> idx{};
-                std::array<float, 2> sq{};
-                nanoflann::KNNResultSet<float> res(2);
-                res.init(idx.data(), sq.data());
-                tree.findNeighbors(res, positions.data() + i * 3, nanoflann::SearchParameters(0));
-                if (res.size() == 2 && sq[1] > 1.e-18f)
-                    distances.push_back(std::sqrt(sq[1]));
+            out_scene_radius = 1.0f;
+            if (valid_n >= 2) {
+                centroid /= double(valid_n);
+                std::vector<float> radii;
+                radii.reserve(valid_n);
+                for (const auto& c : cameras) {
+                    if (c.pose_valid)
+                        radii.push_back(static_cast<float>(glm::length(glm::dvec3(c.center) - centroid)));
+                }
+                if (!radii.empty()) {
+                    std::sort(radii.begin(), radii.end());
+                    out_scene_radius = std::max(radii[radii.size() / 2] * 2.0f, 1e-4f);
+                }
             }
-            if (distances.empty())
-                return 1.0f;
-            std::sort(distances.begin(), distances.end());
-            return std::max(distances[distances.size() / 2], 1.e-6f);
+            if (steps.empty())
+                return 0.0f;
+            auto sorted_steps = steps;
+            std::sort(sorted_steps.begin(), sorted_steps.end());
+            const float med_step = std::max(sorted_steps[sorted_steps.size() / 2], 1e-5f);
+            const float jump_cap = 5.0f * med_step;
+            double total = 0.0;
+            for (const float d : steps) {
+                if (d <= jump_cap)
+                    total += double(d);
+            }
+            return static_cast<float>(total);
         }
     } // namespace
 
@@ -743,14 +914,18 @@ namespace lfs::slam {
         const DatasetFrameSelectionOptions& options,
         std::unordered_map<uint32_t, float>* sharpness_cache) {
         DatasetFrameProposal proposal;
-        const auto display_cameras = state.displayCameras();
-        const auto candidates = collectEligibleExportSamples(state, display_cameras);
+        const auto candidate_storage = buildExportCandidatePool(state, options);
+        const auto candidates = collectEligibleExportSamples(state, candidate_storage);
         if (candidates.empty())
             return proposal;
 
         struct ExposureUnit {
             std::vector<const CameraSample*> samples;
             float sharpness = 0.0f;
+            bool is_keyframe = false;
+            bool starts_segment = false;
+            uint32_t clip_index = 0;
+            double timestamp = 0.0;
             SpatialCameraSnapshot spatial;
             size_t chrono_index = 0;
         };
@@ -766,9 +941,13 @@ namespace lfs::slam {
                 if (ins) {
                     ExposureUnit u;
                     u.chrono_index = units.size();
+                    u.clip_index = s->source_video_index;
+                    u.timestamp = s->timestamp;
+                    u.starts_segment = s->starts_segment;
                     units.push_back(std::move(u));
                 }
                 units[it->second].samples.push_back(s);
+                units[it->second].is_keyframe = units[it->second].is_keyframe || s->is_slam_keyframe;
             }
         } else {
             units.reserve(candidates.size());
@@ -776,11 +955,49 @@ namespace lfs::slam {
                 ExposureUnit u;
                 u.samples.push_back(s);
                 u.chrono_index = units.size();
+                u.clip_index = s->source_video_index;
+                u.timestamp = s->timestamp;
+                u.starts_segment = s->starts_segment;
+                u.is_keyframe = s->is_slam_keyframe;
                 units.push_back(std::move(u));
             }
         }
 
         proposal.total_keyframes = units.size();
+        proposal.total_tracked_frames = units.size();
+
+        // Estimate active video duration across clips to compute lsfm-comparable default image count (~2 fps).
+        double tracked_duration_sec = 0.0;
+        {
+            std::map<uint32_t, std::pair<double, double>> clip_span;
+            for (const auto& u : units) {
+                if (!std::isfinite(u.timestamp))
+                    continue;
+                auto [it, ins] = clip_span.emplace(u.clip_index, std::make_pair(u.timestamp, u.timestamp));
+                if (!ins) {
+                    it->second.first = std::min(it->second.first, u.timestamp);
+                    it->second.second = std::max(it->second.second, u.timestamp);
+                }
+            }
+            for (const auto& [cid, span] : clip_span) {
+                (void)cid;
+                if (span.second > span.first)
+                    tracked_duration_sec += (span.second - span.first);
+            }
+        }
+        const bool has_video_source = !state.source_video_path.empty() || !state.source_video_paths.empty();
+        const bool is_video_capture = has_video_source && tracked_duration_sec > 0.5;
+        const float export_fps = std::clamp(options.default_export_fps, 0.25f, 30.0f);
+        size_t auto_target = 0;
+        if (is_video_capture && units.size() > 2) {
+            const double raw_count = std::max(2.0, std::round(tracked_duration_sec * double(export_fps)));
+            auto_target = std::clamp<size_t>(
+                static_cast<size_t>(raw_count),
+                std::min<size_t>(units.size(), 2),
+                units.size());
+        }
+        proposal.auto_target_frames = auto_target;
+
         if (!options.enabled || units.size() <= 2) {
             proposal.proposed_keyframes = units.size();
             proposal.selected_camera_ids.reserve(candidates.size());
@@ -791,12 +1008,19 @@ namespace lfs::slam {
             return proposal;
         }
 
-        // Evaluate COMBINED sharpness on every uncached candidate sample (reusing in-memory RGB tensors
-        // first, then persisted camera image files in parallel, then batched native video decode).
+        // Evaluate COMBINED sharpness on every uncached candidate sample (reusing precomputed
+        // per-frame tracking sharpness first for zero-I/O post-hoc selection, then cache,
+        // in-memory RGB tensors, persisted files, and batched native video decode).
         std::vector<float> sample_scores(candidates.size(), -1.0f);
         std::vector<size_t> uncached_indices;
         uncached_indices.reserve(candidates.size());
         for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i]->sharpness >= 0.0f) {
+                sample_scores[i] = candidates[i]->sharpness;
+                if (sharpness_cache)
+                    (*sharpness_cache)[candidates[i]->id] = sample_scores[i];
+                continue;
+            }
             const uint32_t id = candidates[i]->id;
             if (sharpness_cache) {
                 if (const auto it = sharpness_cache->find(id); it != sharpness_cache->end() && it->second >= 0.0f) {
@@ -978,15 +1202,142 @@ namespace lfs::slam {
         proposal.blurry_rejected =
             units.size() > sharp_unit_indices.size() ? (units.size() - sharp_unit_indices.size()) : 0;
 
-        // Step 2: Sharpness-prioritized spatial-angular overlap selection (reusing distinct_ordered).
+        // Step 2: FPS-invariant spatial-angular selection + lsfm-comparable Auto / user-specified count.
+        // - When the user specifies target_max_frames > 0, pick exactly min(target_max_frames, sharp_count)
+        //   sharpest, maximally-spread views via greedy min-max-overlap farthest-view sampling.
+        // - When target_max_frames == 0 (Auto) on a video capture, target lsfm's default ~2 fps count
+        //   with FPS-invariant spatial spacing and max_overlap_pct stopping (avoids padding stationary pauses).
+        // - When target_max_frames == 0 on photo sequences / non-video snapshots, deduplicate with distinct_ordered.
         std::vector<size_t> selected_unit_indices;
-        if (options.spatial_select && sharp_unit_indices.size() > 2) {
+        const size_t sharp_count = sharp_unit_indices.size();
+        const bool explicit_target = options.target_max_frames > 0;
+        const size_t desired_budget = explicit_target
+                                          ? std::clamp<size_t>(options.target_max_frames, std::min<size_t>(sharp_count, 2), sharp_count)
+                                          : (auto_target > 0 ? std::clamp<size_t>(auto_target, std::min<size_t>(sharp_count, 2), sharp_count) : 0);
+
+        if (desired_budget > 0 && sharp_count > 2) {
+            if (options.spatial_select) {
+                std::vector<SpatialCameraSnapshot> all_spatial;
+                std::vector<bool> all_starts;
+                all_spatial.reserve(units.size());
+                all_starts.reserve(units.size());
+                for (const auto& u : units) {
+                    all_spatial.push_back(u.spatial);
+                    all_starts.push_back(u.starts_segment);
+                }
+                float scene_radius = 1.0f;
+                const float path_len = computeTrajectoryPathLength(all_spatial, all_starts, scene_radius);
+                // Cap effective path length against scene diameter so multi-loop revisits around the
+                // same object do not inflate reference spacing and prematurely truncate Auto budgets.
+                const float eff_path = std::min(path_len, 4.0f * scene_radius);
+                const float ref_spacing = std::max({
+                    eff_path / std::max<float>(float(desired_budget), 1.0f),
+                    scene_radius * 0.025f,
+                    1e-5f,
+                });
+                const float cutoff_dist_sq = (6.0f * ref_spacing) * (6.0f * ref_spacing);
+
+                std::vector<SpatialCameraSnapshot> cams;
+                cams.reserve(sharp_count);
+                float max_sharp = 1e-6f;
+                size_t seed = 0;
+                float best_seed_score = -1.0f;
+                for (size_t i = 0; i < sharp_count; ++i) {
+                    const auto& u = units[sharp_unit_indices[i]];
+                    cams.push_back(u.spatial);
+                    if (u.sharpness > max_sharp)
+                        max_sharp = u.sharpness;
+                    const float seed_score = u.sharpness + (u.is_keyframe ? 0.02f : 0.0f);
+                    if (seed_score > best_seed_score) {
+                        best_seed_score = seed_score;
+                        seed = i;
+                    }
+                }
+
+                std::vector<uint8_t> chosen(sharp_count, 0);
+                std::vector<float> max_ov(sharp_count, 0.0f);
+                std::vector<size_t> budgeted;
+                budgeted.reserve(desired_budget);
+                const float auto_stop_overlap = std::clamp(options.max_overlap_pct, 1.0f, 100.0f);
+
+                auto add_choice = [&](size_t idx) {
+                    chosen[idx] = 1;
+                    budgeted.push_back(sharp_unit_indices[idx]);
+                    const auto& ci = cams[idx];
+                    if (!ci.pose_valid)
+                        return;
+                    for (size_t j = 0; j < sharp_count; ++j) {
+                        if (chosen[j])
+                            continue;
+                        const auto& cj = cams[j];
+                        if (!cj.pose_valid) {
+                            max_ov[j] = 100.0f;
+                            continue;
+                        }
+                        const glm::vec3 d = cj.center - ci.center;
+                        const float d2 = glm::dot(d, d);
+                        if (d2 > cutoff_dist_sq && max_ov[j] >= 6.0f)
+                            continue;
+                        const float ov = core::camera_selection::camera_selection_overlap(cj, ci, ref_spacing);
+                        if (ov > max_ov[j])
+                            max_ov[j] = ov;
+                    }
+                };
+                add_choice(seed);
+                while (budgeted.size() < desired_budget) {
+                    size_t best_j = sharp_count;
+                    float best_cost = std::numeric_limits<float>::infinity();
+                    for (size_t j = 0; j < sharp_count; ++j) {
+                        if (chosen[j])
+                            continue;
+                        const auto& u = units[sharp_unit_indices[j]];
+                        const float norm_s = u.sharpness / max_sharp;
+                        const float kf_bonus = u.is_keyframe ? 0.5f : 0.0f;
+                        const float cost = max_ov[j] - 2.5f * norm_s - kf_bonus;
+                        if (cost < best_cost) {
+                            best_cost = cost;
+                            best_j = j;
+                        }
+                    }
+                    if (best_j == sharp_count)
+                        break;
+                    // In Auto mode (no explicit count), stop adding redundant frames once every
+                    // remaining view already exceeds the user's max_overlap_pct threshold.
+                    if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
+                        break;
+                    add_choice(best_j);
+                }
+                selected_unit_indices = std::move(budgeted);
+            } else {
+                // Non-spatial mode with target count: pick the sharpest frame in each temporal bin
+                // (mirrors lsfm's sharpest-in-window sampling).
+                if (sharp_count <= desired_budget) {
+                    selected_unit_indices = sharp_unit_indices;
+                } else {
+                    selected_unit_indices.reserve(desired_budget);
+                    for (size_t b = 0; b < desired_budget; ++b) {
+                        const size_t lo = (b * sharp_count) / desired_budget;
+                        const size_t hi = std::max(lo + 1, ((b + 1) * sharp_count) / desired_budget);
+                        size_t best_idx = sharp_unit_indices[lo];
+                        float best_s = units[best_idx].sharpness;
+                        for (size_t k = lo + 1; k < hi && k < sharp_count; ++k) {
+                            const size_t ui = sharp_unit_indices[k];
+                            if (units[ui].sharpness > best_s) {
+                                best_s = units[ui].sharpness;
+                                best_idx = ui;
+                            }
+                        }
+                        selected_unit_indices.push_back(best_idx);
+                    }
+                }
+            }
+        } else if (options.spatial_select && sharp_count > 2) {
             std::vector<SpatialCameraSnapshot> sub_cams;
-            sub_cams.reserve(sharp_unit_indices.size());
+            sub_cams.reserve(sharp_count);
             for (const size_t ui : sharp_unit_indices)
                 sub_cams.push_back(units[ui].spatial);
 
-            std::vector<size_t> sharp_order(sharp_unit_indices.size());
+            std::vector<size_t> sharp_order(sharp_count);
             std::iota(sharp_order.begin(), sharp_order.end(), size_t{0});
             std::stable_sort(sharp_order.begin(), sharp_order.end(), [&](size_t a, size_t b) {
                 const float sa = units[sharp_unit_indices[a]].sharpness;
@@ -1008,74 +1359,6 @@ namespace lfs::slam {
                 selected_unit_indices.push_back(sharp_unit_indices[li]);
         } else {
             selected_unit_indices = sharp_unit_indices;
-        }
-
-        // Step 3: Optional target_max_frames budget via greedy min-max-overlap farthest-view sampling
-        // (guarantees even 360-degree spatial-angular coverage while breaking ties by sharpness).
-        if (options.target_max_frames > 0) {
-            const size_t budget = std::max<size_t>(2, options.target_max_frames);
-            if (selected_unit_indices.size() > budget) {
-                if (options.spatial_select) {
-                    const size_t m = selected_unit_indices.size();
-                    std::vector<SpatialCameraSnapshot> cams;
-                    cams.reserve(m);
-                    float max_sharp = 1e-6f;
-                    size_t seed = 0;
-                    for (size_t i = 0; i < m; ++i) {
-                        const auto& u = units[selected_unit_indices[i]];
-                        cams.push_back(u.spatial);
-                        if (u.sharpness > max_sharp) {
-                            max_sharp = u.sharpness;
-                            seed = i;
-                        }
-                    }
-                    const float spacing = computeMedianCameraSpacing(cams);
-                    std::vector<uint8_t> chosen(m, 0);
-                    std::vector<float> max_ov(m, 0.0f);
-                    std::vector<size_t> budgeted;
-                    budgeted.reserve(budget);
-                    auto add_choice = [&](size_t idx) {
-                        chosen[idx] = 1;
-                        budgeted.push_back(selected_unit_indices[idx]);
-                        for (size_t j = 0; j < m; ++j) {
-                            if (chosen[j])
-                                continue;
-                            const float ov =
-                                (cams[j].pose_valid && cams[idx].pose_valid)
-                                    ? core::camera_selection::camera_selection_overlap(cams[j], cams[idx], spacing)
-                                    : 100.0f;
-                            if (ov > max_ov[j])
-                                max_ov[j] = ov;
-                        }
-                    };
-                    add_choice(seed);
-                    while (budgeted.size() < budget) {
-                        size_t best_j = m;
-                        float best_cost = std::numeric_limits<float>::infinity();
-                        for (size_t j = 0; j < m; ++j) {
-                            if (chosen[j])
-                                continue;
-                            const float norm_s = units[selected_unit_indices[j]].sharpness / max_sharp;
-                            const float cost = max_ov[j] - 2.5f * norm_s;
-                            if (cost < best_cost) {
-                                best_cost = cost;
-                                best_j = j;
-                            }
-                        }
-                        if (best_j == m)
-                            break;
-                        add_choice(best_j);
-                    }
-                    selected_unit_indices = std::move(budgeted);
-                } else {
-                    std::stable_sort(selected_unit_indices.begin(), selected_unit_indices.end(), [&](size_t a, size_t b) {
-                        return units[a].sharpness != units[b].sharpness
-                                   ? (units[a].sharpness > units[b].sharpness)
-                                   : (a < b);
-                    });
-                    selected_unit_indices.resize(budget);
-                }
-            }
         }
 
         proposal.spatial_rejected =
@@ -1132,9 +1415,8 @@ namespace lfs::slam {
             file_exists_cache.emplace(key, exists);
             return exists;
         };
-        const auto display_cameras = state.displayCameras();
-
-        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, display_cameras);
+        const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
+        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, candidate_storage);
         if (state.lens_count == 2 && candidates.empty()) {
             throw std::runtime_error(
                 "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
@@ -1150,8 +1432,8 @@ namespace lfs::slam {
                     filtered.push_back(s);
             }
             if (filtered.size() >= 2) {
-                LOG_INFO("COLMAP export: frame selection kept {} / {} keyframes ({} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
-                         proposal.proposed_keyframes, proposal.total_keyframes,
+                LOG_INFO("COLMAP export: frame selection kept {} / {} frames (auto_target={}, {} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
+                         proposal.proposed_keyframes, proposal.total_keyframes, proposal.auto_target_frames,
                          proposal.blurry_rejected, proposal.spatial_rejected, proposal.median_sharpness);
                 candidates = std::move(filtered);
             }
@@ -1325,14 +1607,21 @@ namespace lfs::slam {
             } else if (!sample->source_image_path.empty()) {
                 filename = core::path_to_utf8(sample->source_image_path.filename());
             } else {
+                const uint64_t ts_us = static_cast<uint64_t>(std::llround(std::max(0.0, sample->timestamp) * 1e6));
+                const uint64_t stem_id = sample->id >= 0x80000000u ? ts_us : uint64_t(sample->id);
                 filename = multi_video
-                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, sample->id)
-                               : std::format("frame_{:012}.jpg", sample->id);
+                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, stem_id)
+                               : std::format("frame_{:012}.jpg", stem_id);
             }
             if (multi_video && !filename.empty()) {
                 const std::string clip_prefix = std::format("clip{:02}_", sample->source_video_index);
                 if (!filename.starts_with(clip_prefix))
                     filename = clip_prefix + filename;
+            }
+            if (!filename.empty() && seen_names.contains(filename)) {
+                filename = std::format("frame_{:012}_{}.jpg",
+                                       static_cast<uint64_t>(std::llround(std::max(0.0, sample->timestamp) * 1e6)),
+                                       sample->id);
             }
             if (filename.empty() || !seen_names.insert(filename).second)
                 continue;
@@ -1735,8 +2024,8 @@ namespace lfs::slam {
                         dense_p98_r = p98_r;
                         if (use_depth) {
                             // Scale-invariant far cutoff relative to dense p98 radius and camera span
-                            // (avoids fixed meter floors that disable pruning on uncalibrated monocular scales).
-                            const double cutoff = std::max(4.5 * p98_r, std::max(3.0 * cam_span, 1e-3));
+                            // (preserves distant background structures while pruning runaway infinity floaters).
+                            const double cutoff = std::max(8.0 * p98_r, std::max(6.0 * cam_span, 1e-3));
                             max_dist_sq = cutoff * cutoff;
                         }
                     }
@@ -1831,10 +2120,10 @@ namespace lfs::slam {
                     const double cluster_cell = std::max(4e-3, 0.075 * scene_ref);
                     const double inv_cluster_cell = 1.0 / cluster_cell;
                     const double sparse_max_r = dense_p98_r > 0.0
-                                                    ? std::max(3.5 * dense_p98_r, 2.5 * cam_span)
+                                                    ? std::max(8.0 * dense_p98_r, 12.0 * cam_span)
                                                     : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq) : std::numeric_limits<double>::infinity());
                     const double sparse_max_dist_sq =
-                        std::isfinite(sparse_max_r) ? std::min(max_dist_sq, sparse_max_r * sparse_max_r) : max_dist_sq;
+                        std::isfinite(sparse_max_r) ? (sparse_max_r * sparse_max_r) : max_dist_sq;
                     const double min_interior_dist_sq =
                         (cam_span > 1e-3) ? (0.55 * cam_span) * (0.55 * cam_span) : 0.0;
                     const bool have_gravity_up = state.gravity_alignment.available && state.gravity_leveling;
@@ -1892,11 +2181,12 @@ namespace lfs::slam {
                     for (size_t k = 0; k < sn; ++k) {
                         const int32_t track_len = trk_i32 ? trk_i32[k] : 0;
                         const float parallax = par_f32 ? par_f32[k] : 0.f;
-                        // Require multi-view track length and genuine parallax so 2-3 frame SIFT
-                        // noise and distant cloud/sky silhouettes never seed floating confetti.
-                        if (trk_i32 && track_len < 4)
+                        // Require multi-view track length and genuine parallax so 2-frame SIFT
+                        // noise and distant cloud/sky silhouettes never seed floating confetti,
+                        // while preserving crisp retriangulated far-background structures.
+                        if (trk_i32 && track_len < 3)
                             continue;
-                        if (par_f32 && (!std::isfinite(parallax) || parallax < 1.5f))
+                        if (par_f32 && (!std::isfinite(parallax) || parallax < 1.0f))
                             continue;
                         const float rx = sp[3 * k + 0];
                         const float ry = sp[3 * k + 1];
@@ -1985,20 +2275,20 @@ namespace lfs::slam {
                     accepted_sparse.reserve(cands.size());
                     for (const auto& c : cands) {
                         uint32_t neighbors = 0;
-                        for (int64_t dz = -1; dz <= 1 && neighbors < 4; ++dz)
-                            for (int64_t dy = -1; dy <= 1 && neighbors < 4; ++dy)
-                                for (int64_t dx = -1; dx <= 1 && neighbors < 4; ++dx)
+                        for (int64_t dz = -1; dz <= 1 && neighbors < 3; ++dz)
+                            for (int64_t dy = -1; dy <= 1 && neighbors < 3; ++dy)
+                                for (int64_t dx = -1; dx <= 1 && neighbors < 3; ++dx)
                                     if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
                                         it != cluster_counts.end())
                                         neighbors += it->second;
-                        if (neighbors < 4)
+                        if (neighbors < 3)
                             continue;
                         accepted_sparse.push_back(c);
                     }
                     const size_t sparse_cap =
                         effective_max_points == 0
                             ? accepted_sparse.size()
-                            : std::min(effective_max_points / 2, std::max<size_t>(1024, effective_max_points / 20));
+                            : std::min(effective_max_points / 2, std::max<size_t>(2048, effective_max_points / 10));
                     const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
                     if (max_sparse_budget > 0) {
                         if (effective_max_points > 0 && exported_points.size() + max_sparse_budget > effective_max_points) {
@@ -2383,8 +2673,8 @@ namespace lfs::slam {
             return multi_video ? std::filesystem::path{} : state.source_video_path;
         };
 
-        const auto display_cameras = state.displayCameras();
-        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, display_cameras);
+        const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
+        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, candidate_storage);
         if (frame_selection.enabled && candidates.size() > 2) {
             const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
             std::unordered_set<uint32_t> keep_ids(
@@ -2396,8 +2686,8 @@ namespace lfs::slam {
                     filtered.push_back(s);
             }
             if (filtered.size() >= 2) {
-                LOG_INFO("In-memory SLAM handoff: frame selection kept {} / {} keyframes ({} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
-                         proposal.proposed_keyframes, proposal.total_keyframes,
+                LOG_INFO("In-memory SLAM handoff: frame selection kept {} / {} frames (auto_target={}, {} blurry, {} spatially redundant skipped; median sharpness {:.2f})",
+                         proposal.proposed_keyframes, proposal.total_keyframes, proposal.auto_target_frames,
                          proposal.blurry_rejected, proposal.spatial_rejected, proposal.median_sharpness);
                 candidates = std::move(filtered);
             }
@@ -2563,14 +2853,21 @@ namespace lfs::slam {
             } else if (!sample->source_image_path.empty()) {
                 filename = core::path_to_utf8(sample->source_image_path.filename());
             } else {
+                const uint64_t ts_us = static_cast<uint64_t>(std::llround(std::max(0.0, sample->timestamp) * 1e6));
+                const uint64_t stem_id = sample->id >= 0x80000000u ? ts_us : uint64_t(sample->id);
                 filename = multi_video
-                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, sample->id)
-                               : std::format("frame_{:012}.jpg", sample->id);
+                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, stem_id)
+                               : std::format("frame_{:012}.jpg", stem_id);
             }
             if (multi_video) {
                 const std::string prefix = std::format("clip{:02}_", sample->source_video_index);
                 if (!filename.starts_with(prefix))
                     filename = prefix + filename;
+            }
+            if (!filename.empty() && seen_names.contains(filename)) {
+                filename = std::format("frame_{:012}_{}.jpg",
+                                       static_cast<uint64_t>(std::llround(std::max(0.0, sample->timestamp) * 1e6)),
+                                       sample->id);
             }
             if (filename.empty() || !seen_names.insert(filename).second)
                 continue;
@@ -2986,7 +3283,7 @@ namespace lfs::slam {
                     std::nth_element(dists.begin(), dists.begin() + static_cast<std::ptrdiff_t>(p98_idx), dists.end());
                     dense_p98_r = std::sqrt(std::max(1e-6, dists[p98_idx]));
                     if (use_depth) {
-                        const double cutoff = std::max(4.5 * dense_p98_r, std::max(3.0 * cam_span, 1e-3));
+                        const double cutoff = std::max(8.0 * dense_p98_r, std::max(6.0 * cam_span, 1e-3));
                         max_dist_sq = cutoff * cutoff;
                     }
                 }
@@ -3068,11 +3365,11 @@ namespace lfs::slam {
                 const double cluster_cell = std::max(4e-3, 0.075 * scene_ref_r);
                 const double inv_cluster_cell = 1.0 / cluster_cell;
                 const double sparse_max_r = dense_p98_r > 0.0
-                                                ? std::max(3.5 * dense_p98_r, 2.5 * cam_span)
+                                                ? std::max(8.0 * dense_p98_r, 12.0 * cam_span)
                                                 : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq)
                                                                               : std::numeric_limits<double>::infinity());
                 const double sparse_max_dist_sq =
-                    std::isfinite(sparse_max_r) ? std::min(max_dist_sq, sparse_max_r * sparse_max_r) : max_dist_sq;
+                    std::isfinite(sparse_max_r) ? (sparse_max_r * sparse_max_r) : max_dist_sq;
                 const double min_interior_dist_sq =
                     (cam_span > 1e-3) ? (0.55 * cam_span) * (0.55 * cam_span) : 0.0;
                 const bool have_gravity_up = state.gravity_alignment.available && state.gravity_leveling;
@@ -3130,9 +3427,9 @@ namespace lfs::slam {
                 for (size_t k = 0; k < sn; ++k) {
                     const int32_t track_len = strk_i32 ? strk_i32[k] : 0;
                     const float parallax = spar_f32 ? spar_f32[k] : 0.f;
-                    if (strk_i32 && track_len < 4)
+                    if (strk_i32 && track_len < 3)
                         continue;
-                    if (spar_f32 && (!std::isfinite(parallax) || parallax < 1.5f))
+                    if (spar_f32 && (!std::isfinite(parallax) || parallax < 1.0f))
                         continue;
                     const float rx = sp[3 * k + 0];
                     const float ry = sp[3 * k + 1];
@@ -3217,13 +3514,13 @@ namespace lfs::slam {
                 accepted_sparse.reserve(sparse_cands.size());
                 for (const auto& c : sparse_cands) {
                     uint32_t neighbors = 0;
-                    for (int64_t dz = -1; dz <= 1 && neighbors < 4; ++dz)
-                        for (int64_t dy = -1; dy <= 1 && neighbors < 4; ++dy)
-                            for (int64_t dx = -1; dx <= 1 && neighbors < 4; ++dx)
+                    for (int64_t dz = -1; dz <= 1 && neighbors < 3; ++dz)
+                        for (int64_t dy = -1; dy <= 1 && neighbors < 3; ++dy)
+                            for (int64_t dx = -1; dx <= 1 && neighbors < 3; ++dx)
                                 if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
                                     it != cluster_counts.end())
                                     neighbors += it->second;
-                    if (neighbors < 4)
+                    if (neighbors < 3)
                         continue;
                     accepted_sparse.push_back(c);
                 }
@@ -3231,7 +3528,7 @@ namespace lfs::slam {
                 const size_t sparse_cap =
                     max_budget == 0
                         ? accepted_sparse.size()
-                        : std::min(max_budget / 2, std::max<size_t>(1024, max_budget / 20));
+                        : std::min(max_budget / 2, std::max<size_t>(2048, max_budget / 10));
                 const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
                 if (max_sparse_budget > 0) {
                     if (max_budget > 0 && selected.size() + max_sparse_budget > max_budget) {

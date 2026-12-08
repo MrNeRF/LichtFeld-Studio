@@ -203,6 +203,7 @@ namespace lfs::slam::engine {
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
                                          double reproj_gate_px = 3.5);
         size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
+        size_t retriangulateAndFilterMap();
 
         CameraModel camera_;
         EngineConfig config_;

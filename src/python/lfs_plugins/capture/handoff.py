@@ -419,7 +419,9 @@ class SlamHandoffMixin:
             params.gut = False
             params.undistort = True
             params.pose_opt = True
-            params.bg_mode = lf.BackgroundMode.SOLID_COLOR
+            solid_bg = getattr(getattr(lf, "BackgroundMode", None), "SOLID_COLOR", None)
+            if solid_bg is not None:
+                params.bg_mode = solid_bg
 
     def train(self, output_dir: str | None = None) -> None:
         if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
@@ -433,7 +435,10 @@ class SlamHandoffMixin:
             # Fast zero-copy in-memory SLAM -> 3DGS handoff skipping disk COLMAP round-trip.
             try:
                 self._configure_training_params_for_handoff(has_masks=False)
-                res = self.session.handoff_to_scene(frame_selection=frame_sel) or {}
+                try:
+                    res = self.session.handoff_to_scene(frame_selection=frame_sel) or {}
+                except TypeError:
+                    res = self.session.handoff_to_scene() or {}
                 mask_count = int(res.get("masks", 0) or 0)
                 if mask_count > 0:
                     params = lf.optimization_params()
@@ -450,7 +455,9 @@ class SlamHandoffMixin:
                 self.touch()
                 return
             except Exception as exc:
-                lf.log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
+                log = getattr(lf, "log", None)
+                if log is not None and callable(getattr(log, "info", None)):
+                    log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
 
         target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
         self.dataset_dir = str(target)

@@ -971,7 +971,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch(timeline=False)
 
     def set_frame_sel_max_frames(self, count: float) -> None:
-        clamped = int(max(0, min(500, round(float(count)))))
+        clamped = int(max(0, min(2000, round(float(count)))))
         if clamped == self.frame_sel_max_frames:
             return
         self.frame_sel_max_frames = clamped

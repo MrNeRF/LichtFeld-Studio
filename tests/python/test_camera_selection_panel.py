@@ -62,7 +62,7 @@ def test_camera_selection_uses_viewer_thread_and_safe_crop_projection():
     root = Path(__file__).parents[2]
     module = (root / "src/python/lfs/module.cpp").read_text(encoding="utf-8")
     tasks = (root / "src/visualizer/gui/async_task_manager.cpp").read_text(encoding="utf-8")
-    algorithms = (root / "src/visualizer/gui/camera_selection_algorithms.hpp").read_text(encoding="utf-8")
+    algorithms = (root / "src/core/include/core/camera_selection_algorithms.hpp").read_text(encoding="utf-8")
     scene_graph = (root / "src/visualizer/gui/rmlui/elements/scene_graph_element.cpp").read_text(encoding="utf-8")
     interaction = (root / "src/visualizer/rendering/camera_interaction_service.cpp").read_text(encoding="utf-8")
 

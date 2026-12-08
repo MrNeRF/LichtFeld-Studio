@@ -736,4 +736,4 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     ctrl.train(output_dir=str(explicit_dir))
     assert ctrl.handoff_phase == "exporting"
     assert len(submitted) == 1
-    assert submitted[0][1] == (str(explicit_dir),)
+    assert submitted[0][1][0] == str(explicit_dir)

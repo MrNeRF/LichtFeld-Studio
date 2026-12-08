@@ -205,7 +205,7 @@ class CaptureRailPanel(Panel):
         b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
         model.bind("fs_max_frames", lambda: float(st().frame_sel_max_frames),
                    lambda v: st().set_frame_sel_max_frames(float(v)))
-        b("fs_max_frames_text", lambda: "Auto" if st().frame_sel_max_frames <= 0 else str(int(st().frame_sel_max_frames)))
+        b("fs_max_frames_text", self._max_frames_text)
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
@@ -715,26 +715,38 @@ class CaptureRailPanel(Panel):
         return f"Training range: {kept} / {s.frame_count} {unit}"
 
     @staticmethod
+    def _max_frames_text() -> str:
+        s = controller_mod.get()
+        if s.frame_sel_max_frames > 0:
+            return str(int(s.frame_sel_max_frames))
+        p = s.frame_proposal
+        auto_n = int(p.get("auto_target_frames", 0) or 0) if isinstance(p, dict) else 0
+        return f"Auto (~{auto_n})" if auto_n > 0 else "Auto"
+
+    @staticmethod
     def _proposal_text() -> str:
         s = controller_mod.get()
         p = s.frame_proposal
         if p is None:
             if s._proposal_future is not None:
-                return "Analyzing keyframe sharpness…"
+                return "Analyzing frame sharpness…"
             return ""
         tot = int(p.get("total_keyframes", 0) or 0)
         prop = int(p.get("proposed_keyframes", 0) or 0)
         blur = int(p.get("blurry_rejected", 0) or 0)
         spat = int(p.get("spatial_rejected", 0) or 0)
+        auto_n = int(p.get("auto_target_frames", 0) or 0)
         unit = "pairs" if s.lens_count > 1 else "frames"
         if tot <= 0:
             return ""
         parts = []
+        if s.frame_sel_max_frames <= 0 and auto_n > 0:
+            parts.append("Auto ~2 fps")
         if blur > 0:
             parts.append(f"{blur} blurry")
         if spat > 0:
-            parts.append(f"{spat} redundant")
-        suffix = f" ({' · '.join(parts)} skipped)" if parts else ""
+            parts.append(f"{spat} skipped")
+        suffix = f" ({' · '.join(parts)})" if parts else ""
         return f"Proposed: {prop} / {tot} {unit}{suffix}"
 
     @staticmethod

@@ -1734,7 +1734,7 @@ namespace lfs::vis {
                                 const float q_lo = v[i_lo];
                                 std::nth_element(v.begin(), v.begin() + i_hi, v.end());
                                 const float q_hi = v[i_hi];
-                                const float pad = std::max(0.35f * (q_hi - q_lo), 0.1f);
+                                const float pad = std::max(1.5f * (q_hi - q_lo), 0.1f);
                                 clip_lo[a] = q_lo - pad;
                                 clip_hi[a] = q_hi + pad;
                             }

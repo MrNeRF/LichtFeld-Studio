@@ -30,7 +30,7 @@
         <label data-if="fs_sharp_only"><span>@tr:capture.fs_min_sharpness</span> <input type="number" min="0" max="100" step="5" data-value="fs_min_sharpness_pct" data-attrif-disabled="exporting_3dgs"/><span>%</span></label>
         <label><input type="checkbox" data-checked="fs_spatial" data-attrif-disabled="exporting_3dgs"/> <span>@tr:capture.fs_spatial</span></label>
         <label data-if="fs_spatial"><span>@tr:capture.fs_max_overlap</span> <input type="number" min="20" max="100" step="5" data-value="fs_max_overlap_pct" data-attrif-disabled="exporting_3dgs"/><span>%</span></label>
-        <label><span>@tr:capture.fs_max_frames</span> <input type="number" min="0" max="500" step="10" data-value="fs_max_frames" data-attrif-disabled="exporting_3dgs"/></label>
+        <label><span>@tr:capture.fs_max_frames</span> <input type="number" min="0" max="2000" step="10" data-value="fs_max_frames" data-attrif-disabled="exporting_3dgs"/></label>
       </div>
 
       <div class="slam-row">

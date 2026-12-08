@@ -2702,3 +2702,108 @@ TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffSupplementsSparseBackgroundLandma
     const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "cache", prune_opts);
     EXPECT_EQ(handoff.point_count, kDense + 4u);
 }
+
+TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTarget) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_posthoc_traj_select";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto rgb = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    // Create a placeholder source video file path so video-capture Auto ~2 fps budgeting activates,
+    // while each tracked sample points to a real source image file for zero-ffmpeg verification.
+    const auto fake_video = root / "clip.mp4";
+    {
+        std::ofstream ofs(fake_video, std::ios::binary);
+        ofs << "placeholder";
+    }
+
+    Snapshot snap;
+    snap.source_video_path = fake_video;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+
+    // 60 tracked trajectory samples spanning 10.0 s (6 fps) along a 360-deg orbit,
+    // with only 4 SLAM keyframes (1 of which is blurry) and 5 blurry trajectory frames.
+    constexpr size_t kTracked = 60;
+    for (size_t i = 0; i < kTracked; ++i) {
+        const auto img_path = root / std::format("trk_{:03}.jpg", i);
+        lfs::core::save_image_u8(img_path, rgb, 90);
+        const double t = (double(i) / double(kTracked - 1)) * 10.0;
+        const double ang = (double(i) / double(kTracked)) * 2.0 * 3.141592653589793;
+        const glm::dvec3 center(2.0 * std::cos(ang), 0.0, 2.0 * std::sin(ang));
+        const glm::dvec3 fwd = glm::normalize(-center);
+        const glm::dvec3 up(0.0, -1.0, 0.0);
+        const glm::dvec3 right = glm::normalize(glm::cross(up, fwd));
+        const glm::dvec3 down = glm::cross(fwd, right);
+        glm::dmat3 rot(1.0);
+        rot[0] = right;
+        rot[1] = down;
+        rot[2] = fwd;
+
+        const bool is_blurry = (i == 0 || i == 10 || i == 20 || i == 30 || i == 40);
+        CameraSample tr;
+        tr.id = static_cast<uint32_t>(i);
+        tr.timestamp = t;
+        tr.source_local_timestamp = t;
+        tr.source_pts = static_cast<int64_t>(i * 1000);
+        tr.rotation = rot;
+        tr.center = center;
+        tr.source_image_path = img_path;
+        tr.image_width = 64;
+        tr.image_height = 48;
+        tr.sharpness = is_blurry ? 20.0f : 80.0f;
+        snap.trajectory.push_back(tr);
+
+        if (i == 0 || i == 15 || i == 30 || i == 45) {
+            CameraSample kf = tr;
+            kf.id = static_cast<uint32_t>(snap.cameras.size() + 1);
+            kf.is_slam_keyframe = true;
+            kf.image_path = img_path;
+            snap.cameras.push_back(std::move(kf));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.70f;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 85.0f;
+    opts.target_max_frames = 0; // Auto (~2 fps * 10 s = 20 frames)
+    opts.default_export_fps = 2.0f;
+
+    const auto prop_auto = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop_auto.total_keyframes, kTracked);
+    EXPECT_EQ(prop_auto.total_tracked_frames, kTracked);
+    EXPECT_EQ(prop_auto.auto_target_frames, 20u);
+    EXPECT_EQ(prop_auto.blurry_rejected, 5u);
+    EXPECT_GE(prop_auto.proposed_keyframes, 12u);
+    EXPECT_LE(prop_auto.proposed_keyframes, 20u);
+    // Blurry keyframe id=1 (i=0) must be rejected even though it is a SLAM keyframe.
+    const std::unordered_set<uint32_t> auto_kept(
+        prop_auto.selected_camera_ids.begin(), prop_auto.selected_camera_ids.end());
+    EXPECT_FALSE(auto_kept.contains(1u));
+
+    // User-specified post-hoc count = 35 (> 4 SLAM keyframes!) must return exactly 35 sharp frames.
+    opts.target_max_frames = 35;
+    const auto prop_35 = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop_35.proposed_keyframes, 35u);
+    EXPECT_EQ(prop_35.selected_camera_ids.size(), 35u);
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "handoff_35", {}, opts);
+    EXPECT_EQ(handoff.camera_count, 35u);
+}

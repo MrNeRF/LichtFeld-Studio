@@ -261,7 +261,7 @@
           </div>
           <div class="cs-mask-row">
             <span class="cs-k">@tr:capture.fs_max_frames</span>
-            <input type="range" id="cs-fs-max-frames" class="cs-alpha" min="0" max="500" step="10" data-value="fs_max_frames"/>
+            <input type="range" id="cs-fs-max-frames" class="cs-alpha" min="0" max="1000" step="10" data-value="fs_max_frames"/>
             <span class="cs-v cs-alpha-v">{{fs_max_frames_text}}</span>
           </div>
           <span class="cs-readout" data-if="proposal_text">{{proposal_text}}</span>

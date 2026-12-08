@@ -488,7 +488,7 @@ class SlamPanel(Panel):
         model.bind("fs_max_overlap_pct", lambda: self._fs_max_overlap_pct,
                    lambda value: setattr(self, "_fs_max_overlap_pct", max(20, min(100, int(value)))))
         model.bind("fs_max_frames", lambda: self._fs_max_frames,
-                   lambda value: setattr(self, "_fs_max_frames", max(0, min(500, int(value)))))
+                   lambda value: setattr(self, "_fs_max_frames", max(0, min(2000, int(value)))))
         model.bind_func("tracking_budget_expanded", lambda: self._tracking_budget_expanded)
         model.bind(
             "feature_extract_width",

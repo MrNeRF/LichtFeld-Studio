@@ -91,6 +91,10 @@ namespace lfs::python {
                 opts.max_overlap_pct = nb::cast<float>(d["max_overlap_pct"]);
             if (d.contains("target_max_frames"))
                 opts.target_max_frames = nb::cast<size_t>(d["target_max_frames"]);
+            if (d.contains("default_export_fps"))
+                opts.default_export_fps = nb::cast<float>(d["default_export_fps"]);
+            if (d.contains("use_tracked_trajectory"))
+                opts.use_tracked_trajectory = nb::cast<bool>(d["use_tracked_trajectory"]);
             return opts;
         }
     } // namespace
@@ -395,7 +399,7 @@ namespace lfs::python {
             })
             .def("pause", &slam::Session::pause, nb::arg("paused"))
             .def("stop", &slam::Session::stop, nb::call_guard<nb::gil_scoped_release>())
-            .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames) {
+            .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames, const float default_export_fps, const bool use_tracked_trajectory) {
                     slam::DatasetFrameSelectionOptions opts;
                     opts.enabled = true;
                     opts.sharp_only = sharp_only;
@@ -403,6 +407,8 @@ namespace lfs::python {
                     opts.spatial_select = spatial_select;
                     opts.max_overlap_pct = max_overlap_pct;
                     opts.target_max_frames = target_max_frames;
+                    opts.default_export_fps = default_export_fps;
+                    opts.use_tracked_trajectory = use_tracked_trajectory;
                     slam::DatasetFrameProposal proposal;
                     {
                         nb::gil_scoped_release release;
@@ -414,11 +420,13 @@ namespace lfs::python {
                     out["blurry_rejected"] = proposal.blurry_rejected;
                     out["spatial_rejected"] = proposal.spatial_rejected;
                     out["median_sharpness"] = proposal.median_sharpness;
+                    out["auto_target_frames"] = proposal.auto_target_frames;
+                    out["total_tracked_frames"] = proposal.total_tracked_frames;
                     nb::list ids;
                     for (const uint32_t id : proposal.selected_camera_ids)
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
-                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), "Propose sharp, spatially distinct keyframes for 3DGS dataset creation (caches sharpness scores).")
+                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 2.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to lsfm-comparable ~2 fps target).")
             .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const nb::object& frame_selection) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
