@@ -1278,3 +1278,85 @@ TEST(VisualLidarBaTest, SplitSchurBaRecoversIntrinsicsAndCouplesLiDARSurfelPrior
     EXPECT_GE(stats.refined_cameras[0].theta_max, 1.35);
     EXPECT_GE(stats.refined_cameras[1].theta_max, 1.35);
 }
+
+TEST(VisualLidarBaTest, SingleValidObsTracksDoNotPolluteSchurComplement) {
+    // Ground-truth rig poses, extrinsics, and clean multi-view tracks (0.0 px error),
+    // mixed with active 2-view tracks where 1 obs is gated out (> 12 px) leaving valid_obs == 1.
+    // Single-valid-obs tracks cannot be Schur-eliminated and must NOT inject un-eliminated
+    // fixed-point Hessian/gradient terms that pull exact cameras away from ground truth.
+    std::vector<TersusCameraCalibration> cams(2);
+    for (size_t l = 0; l < 2; ++l) {
+        cams[l].name = l == 0 ? "left" : "right";
+        cams[l].width = 1600;
+        cams[l].height = 1600;
+        cams[l].fx = 480.0;
+        cams[l].fy = 480.0;
+        cams[l].cx = 800.0;
+        cams[l].cy = 800.0;
+        cams[l].k = {0.05, -0.01, 0.0, 0.0};
+        cams[l].theta_max = 1.65;
+        cams[l].R_cam_imu = engine::expSO3(Eigen::Vector3d(0.0, l == 0 ? -0.4 : 0.4, 0.0));
+        cams[l].t_cam_imu = Eigen::Vector3d(l == 0 ? -0.05 : 0.05, 0.0, 0.0);
+    }
+
+    std::vector<CapturedRigPair> pairs(6);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        pairs[k].pair_index = k;
+        pairs[k].R_WI_lidar = engine::expSO3(Eigen::Vector3d(0.0, 0.0, 0.02 * double(k)));
+        pairs[k].p_WI_lidar = Eigen::Vector3d(0.0, 0.0, 0.35 * double(k));
+        pairs[k].R_WI = pairs[k].R_WI_lidar;
+        pairs[k].p_WI = pairs[k].p_WI_lidar;
+    }
+
+    // 10 clean multi-view tracks in cam0/cam1 + 400 half-gated 2-view tracks (obs 0 at +10 px < kGatePx,
+    // obs 1 at +60 px > kGatePx). On unfixed BA, Stage 1 lets the 400 un-eliminated single-obs tracks
+    // pull cam0 by >3 px so the Stage 1->2 (>3 px) prune wipes out the clean cam0 tracks permanently!
+    std::vector<VisualTrack> tracks;
+    for (int ix = -1; ix <= 1; ++ix) {
+        for (int iy = -1; iy <= 1; ++iy) {
+            const Eigen::Vector3d X(double(ix) * 0.9, double(iy) * 0.8, 3.8);
+            VisualTrack tr;
+            tr.X = X;
+            for (size_t k = 0; k < pairs.size(); ++k) {
+                const Eigen::Vector3d p_C =
+                    cams[0].R_cam_imu * (pairs[k].R_WI.transpose() * (X - pairs[k].p_WI)) + cams[0].t_cam_imu;
+                double u = 0.0, v = 0.0;
+                if (projectFisheyeWithJacobian(cams[0], p_C, u, v, nullptr))
+                    tr.obs.push_back({k, 0, Eigen::Vector2d(u, v)});
+            }
+            if (tr.obs.size() >= 4)
+                tracks.push_back(std::move(tr));
+        }
+    }
+    const size_t clean_count = tracks.size();
+    ASSERT_GE(clean_count, 6u);
+
+    for (int i = 0; i < 400; ++i) {
+        const Eigen::Vector3d X(-1.2 + 0.006 * double(i), -0.6 + 0.05 * double(i % 24), 4.2);
+        const size_t k0 = size_t(i) % pairs.size();
+        const size_t k1 = (k0 + 1) % pairs.size();
+        double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+        const Eigen::Vector3d p0 =
+            cams[0].R_cam_imu * (pairs[k0].R_WI.transpose() * (X - pairs[k0].p_WI)) + cams[0].t_cam_imu;
+        const Eigen::Vector3d p1 =
+            cams[0].R_cam_imu * (pairs[k1].R_WI.transpose() * (X - pairs[k1].p_WI)) + cams[0].t_cam_imu;
+        ASSERT_TRUE(projectFisheyeWithJacobian(cams[0], p0, u0, v0, nullptr));
+        ASSERT_TRUE(projectFisheyeWithJacobian(cams[0], p1, u1, v1, nullptr));
+        VisualTrack tr;
+        tr.X = X;
+        tr.obs.push_back({k0, 0, Eigen::Vector2d(u0 + 10.0, v0)});
+        tr.obs.push_back({k1, 0, Eigen::Vector2d(u1 + 60.0, v1)});
+        tracks.push_back(std::move(tr));
+    }
+
+    const auto stats = optimizeVisualLidarBa(pairs, cams, tracks);
+    // Clean tracks must survive intact and exact ground-truth poses & extrinsics must remain unperturbed.
+    EXPECT_EQ(stats.num_tracks, clean_count);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        EXPECT_LT((pairs[k].p_WI - pairs[k].p_WI_lidar).norm(), 1e-6) << "Rig pose " << k << " corrupted";
+        EXPECT_LT(engine::logSO3(pairs[k].R_WI_lidar.transpose() * pairs[k].R_WI).norm(), 1e-6)
+            << "Rig rot " << k << " corrupted";
+    }
+    EXPECT_LT((stats.refined_t_cam_imu[0] - cams[0].t_cam_imu).norm(), 1e-6);
+    EXPECT_LT(engine::logSO3(stats.refined_R_cam_imu[0] * cams[0].R_cam_imu.transpose()).norm(), 1e-6);
+}

@@ -47,6 +47,17 @@ namespace lfs::slam::lidar {
 
         // [0..5] ext0, [6..11] ext1, [12..19] intr0, [20..27] intr1
         constexpr int kGlobDim = 28;
+
+        struct StagedTrackObs {
+            uint32_t b_rig = 0;
+            int ext_off = 0;
+            int intr_off = 0;
+            double w = 1.0;
+            Eigen::Vector2d res = Eigen::Vector2d::Zero();
+            Eigen::Matrix<double, 2, 6> Jrig = Eigen::Matrix<double, 2, 6>::Zero();
+            Eigen::Matrix<double, 2, 6> Jext = Eigen::Matrix<double, 2, 6>::Zero();
+            Eigen::Matrix<double, 2, 8> J_intr = Eigen::Matrix<double, 2, 8>::Zero();
+        };
     } // namespace
 
     VisualRefinementStats optimizeVisualLidarBa(
@@ -299,8 +310,10 @@ namespace lfs::slam::lidar {
 
                     std::vector<uint32_t> blk_ids;
                     std::vector<Eigen::Matrix<double, 6, 3>> blk_Hcp;
+                    std::vector<StagedTrackObs> track_obs;
                     blk_ids.reserve(16);
                     blk_Hcp.reserve(16);
+                    track_obs.reserve(16);
 
                     for (size_t ti = t0; ti < t1; ++ti) {
                         caches[ti].valid = false;
@@ -314,6 +327,7 @@ namespace lfs::slam::lidar {
                         Eigen::Matrix<double, kGlobDim, 3> Hgp = Eigen::Matrix<double, kGlobDim, 3>::Zero();
                         blk_ids.clear();
                         blk_Hcp.clear();
+                        track_obs.clear();
 
                         auto findOrAdd = [&](const uint32_t bid) -> size_t {
                             for (size_t i = 0; i < blk_ids.size(); ++i)
@@ -324,7 +338,6 @@ namespace lfs::slam::lidar {
                             return blk_ids.size() - 1;
                         };
 
-                        size_t valid_obs = 0;
                         for (const auto& o : tr.obs) {
                             if (o.pair_idx >= Np || o.lens_idx >= 2)
                                 continue;
@@ -334,7 +347,7 @@ namespace lfs::slam::lidar {
                             const Eigen::Vector3d p_C = cam.R_cam_imu * p_I + cam.t_cam_imu;
                             double u = 0.0, v = 0.0;
                             Eigen::Matrix<double, 2, 3> J_proj;
-                            Eigen::Matrix<double, 2, 8> J_intr;
+                            Eigen::Matrix<double, 2, 8> J_intr = Eigen::Matrix<double, 2, 8>::Zero();
                             if (!projectFisheyeWithJacobian(cam, p_C, u, v, &J_proj,
                                                             refine_intrinsics ? &J_intr : nullptr))
                                 continue;
@@ -360,31 +373,18 @@ namespace lfs::slam::lidar {
                             const int ext_off = int(6 * o.lens_idx);
                             const int intr_off = int(12 + 8 * o.lens_idx);
 
-                            addRigUpper(b_rig, b_rig, w * (Jrig.transpose() * Jrig));
-                            ch.rig_glob[b_rig].middleCols<6>(ext_off).noalias() += w * (Jrig.transpose() * Jext);
-                            ch.glob_glob.block<6, 6>(ext_off, ext_off).noalias() += w * (Jext.transpose() * Jext);
-                            ch.g_cam.segment<6>(int(6 * b_rig)).noalias() += w * (Jrig.transpose() * res);
-                            ch.g_cam.segment<6>(glob_base + ext_off).noalias() += w * (Jext.transpose() * res);
-
                             Hpp.noalias() += w * (Jp.transpose() * Jp);
                             gp.noalias() += w * (Jp.transpose() * res);
                             const size_t ir = findOrAdd(b_rig);
                             blk_Hcp[ir].noalias() += w * (Jrig.transpose() * Jp);
                             Hgp.middleRows<6>(ext_off).noalias() += w * (Jext.transpose() * Jp);
-
-                            if (refine_intrinsics) {
-                                ch.rig_glob[b_rig].middleCols<8>(intr_off).noalias() += w * (Jrig.transpose() * J_intr);
-                                ch.glob_glob.block<8, 8>(intr_off, intr_off).noalias() += w * (J_intr.transpose() * J_intr);
-                                const Eigen::Matrix<double, 6, 8> H_ei = w * (Jext.transpose() * J_intr);
-                                ch.glob_glob.block<6, 8>(ext_off, intr_off).noalias() += H_ei;
-                                ch.glob_glob.block<8, 6>(intr_off, ext_off).noalias() += H_ei.transpose();
-                                ch.g_cam.segment<8>(glob_base + intr_off).noalias() += w * (J_intr.transpose() * res);
+                            if (refine_intrinsics)
                                 Hgp.middleRows<8>(intr_off).noalias() += w * (J_intr.transpose() * Jp);
-                            }
-                            ++valid_obs;
+
+                            track_obs.push_back({b_rig, ext_off, intr_off, w, res, Jrig, Jext, J_intr});
                         }
 
-                        if (valid_obs < 2)
+                        if (track_obs.size() < 2)
                             continue;
 
                         if (tr.has_lidar_plane) {
@@ -402,6 +402,31 @@ namespace lfs::slam::lidar {
                             continue;
                         const Eigen::Matrix3d Hpp_inv = llt.solve(Eigen::Matrix3d::Identity());
                         const Eigen::Vector3d Hpp_inv_gp = Hpp_inv * gp;
+
+                        // Commit camera normal equations only once the track has >= 2 valid observations
+                        // and an invertible 3x3 point Hessian so single-view/degenerate tracks never enter
+                        // the Schur complement as un-eliminated fixed 3D points.
+                        for (const auto& so : track_obs) {
+                            addRigUpper(so.b_rig, so.b_rig, so.w * (so.Jrig.transpose() * so.Jrig));
+                            ch.rig_glob[so.b_rig].middleCols<6>(so.ext_off).noalias() +=
+                                so.w * (so.Jrig.transpose() * so.Jext);
+                            ch.glob_glob.block<6, 6>(so.ext_off, so.ext_off).noalias() +=
+                                so.w * (so.Jext.transpose() * so.Jext);
+                            ch.g_cam.segment<6>(int(6 * so.b_rig)).noalias() += so.w * (so.Jrig.transpose() * so.res);
+                            ch.g_cam.segment<6>(glob_base + so.ext_off).noalias() +=
+                                so.w * (so.Jext.transpose() * so.res);
+                            if (refine_intrinsics) {
+                                ch.rig_glob[so.b_rig].middleCols<8>(so.intr_off).noalias() +=
+                                    so.w * (so.Jrig.transpose() * so.J_intr);
+                                ch.glob_glob.block<8, 8>(so.intr_off, so.intr_off).noalias() +=
+                                    so.w * (so.J_intr.transpose() * so.J_intr);
+                                const Eigen::Matrix<double, 6, 8> H_ei = so.w * (so.Jext.transpose() * so.J_intr);
+                                ch.glob_glob.block<6, 8>(so.ext_off, so.intr_off).noalias() += H_ei;
+                                ch.glob_glob.block<8, 6>(so.intr_off, so.ext_off).noalias() += H_ei.transpose();
+                                ch.g_cam.segment<8>(glob_base + so.intr_off).noalias() +=
+                                    so.w * (so.J_intr.transpose() * so.res);
+                            }
+                        }
 
                         for (size_t a = 0; a < blk_ids.size(); ++a) {
                             const uint32_t ba = blk_ids[a];
