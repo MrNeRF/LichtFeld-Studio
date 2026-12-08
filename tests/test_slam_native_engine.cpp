@@ -10,6 +10,7 @@
 #include "engine/optimizer.hpp"
 #include "engine/place_db.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "motion.hpp"
 #include "recording_calibration.hpp"
@@ -2865,4 +2866,148 @@ TEST(DepthFusionConsolidation, NoisyAndTangentOffsetSameColorDoubledWallCollapse
         offset_overlap_z[(offset_overlap_z.size() * 3) / 4] - offset_overlap_z[offset_overlap_z.size() / 4];
     EXPECT_LT(noisy_iqr, 0.025f);
     EXPECT_LT(offset_iqr, 0.025f);
+}
+
+TEST(SharedGpuService, ConcurrentWorkersShareOnePopSiftWithoutDuplication) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
+        GTEST_SKIP() << "CUDA device required";
+
+    constexpr int kW = 640;
+    constexpr int kH = 480;
+    auto make_textured_rgb = [](uint32_t seed) {
+        auto img = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const uint32_t h = (uint32_t(x / 12 + seed) * 2654435761u) ^ (uint32_t(y / 12 + seed * 3) * 2246822519u);
+                const uint8_t v = static_cast<uint8_t>(((x / 16 + y / 16) & 1) ? (180 + (h & 63)) : (30 + (h & 63)));
+                const size_t idx = (size_t(y) * size_t(kW) + size_t(x)) * 3;
+                ptr[idx + 0] = v;
+                ptr[idx + 1] = static_cast<uint8_t>(v ^ 0x2a);
+                ptr[idx + 2] = static_cast<uint8_t>(255 - v);
+            }
+        }
+        return img;
+    };
+
+    auto& service = SlamGpuService::instance();
+    const auto before = service.stats();
+
+    constexpr size_t kWorkers = 4;
+    std::array<lfs::core::Tensor, kWorkers> frames;
+    for (size_t w = 0; w < kWorkers; ++w)
+        frames[w] = make_textured_rgb(static_cast<uint32_t>(w + 1));
+
+    // Hold 4 concurrent TensorSift handles simultaneously across threads — must share ONE PopSIFT instance!
+    std::array<std::unique_ptr<TensorSift>, kWorkers> extractors;
+    for (size_t w = 0; w < kWorkers; ++w)
+        extractors[w] = std::make_unique<TensorSift>();
+
+    const auto leased_stats = service.stats();
+    EXPECT_GE(leased_stats.active_sift_leases, kWorkers);
+
+    std::atomic<size_t> total_kps{0};
+    std::atomic<bool> any_float_retained{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (size_t w = 0; w < kWorkers; ++w) {
+        threads.emplace_back([&, w] {
+            std::vector<Keypoint> kps;
+            DescriptorMatrix desc;
+            SiftFingerprint fp;
+            fp.compute_hashes = (w == 0);
+            extractors[w]->extract(frames[w], kps, desc, true, &fp);
+            total_kps.fetch_add(kps.size(), std::memory_order_relaxed);
+            if (desc.hasFloat())
+                any_float_retained.store(true, std::memory_order_relaxed);
+
+            // Also exercise batched extraction through the shared worker.
+            std::array<const lfs::core::Tensor*, 2> batch_imgs = {&frames[w], &frames[(w + 1) % kWorkers]};
+            std::vector<std::vector<Keypoint>> batch_kps;
+            std::vector<DescriptorMatrix> batch_desc;
+            extractors[w]->extractBatch(batch_imgs, batch_kps, batch_desc, true);
+            EXPECT_EQ(batch_kps.size(), 2u);
+            EXPECT_EQ(batch_desc.size(), 2u);
+            for (const auto& d : batch_desc) {
+                if (d.hasFloat())
+                    any_float_retained.store(true, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : threads)
+        t.join();
+
+    const auto after = service.stats();
+    EXPECT_GT(total_kps.load(), 100u);
+    EXPECT_FALSE(any_float_retained.load());
+    // All 4 concurrent workers + 12 extractions must allocate at most 1 PopSIFT context.
+    EXPECT_LE(after.sift_instances_allocated - before.sift_instances_allocated, 1u);
+    EXPECT_GE(after.sift_requests_served - before.sift_requests_served, kWorkers * 3);
+    EXPECT_LT(after.sift_batches_served - before.sift_batches_served,
+              after.sift_requests_served - before.sift_requests_served);
+
+    for (auto& e : extractors)
+        e.reset();
+}
+
+TEST(SharedGpuService, DescriptorCompactionAndHistoricalKeyframeMemoryDiet) {
+    constexpr size_t kRows = 2000;
+    DescriptorMatrix mat(kRows, kRootSiftDim);
+    for (size_t r = 0; r < kRows; ++r) {
+        float* row = mat.floatRow(r);
+        const float val = 1.0f / std::sqrt(float(kRootSiftDim));
+        for (size_t c = 0; c < kRootSiftDim; ++c)
+            row[c] = val;
+    }
+    EXPECT_TRUE(mat.hasFloat());
+    const size_t float_bytes = mat.memoryBytes();
+    EXPECT_GE(float_bytes, kRows * kRootSiftDim * sizeof(float));
+
+    mat.compactToQuantized();
+    EXPECT_FALSE(mat.hasFloat());
+    EXPECT_EQ(mat.memoryBytes(), kRows * kRootSiftDim);
+    EXPECT_LE(mat.memoryBytes() * 4, float_bytes);
+    const int32_t self_dot = dotUint8x128(mat.uint8Row(0), mat.uint8Row(0));
+    EXPECT_NEAR(double(self_dot), double(kRootSiftQuantNormSq), 8000.0);
+
+    SlamMap map;
+    for (size_t k = 0; k < 40; ++k) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = k;
+        kf->timestamp = double(k) * 0.1;
+        kf->observations.reserve(1000);
+        kf->observations.resize(200);
+        kf->descriptors.reserve(1000 * kRootSiftDim);
+        kf->descriptors.assign(200 * kRootSiftDim, 12);
+        kf->landmark_ids.reserve(1000);
+        kf->landmark_ids.assign(200, 0);
+        map.addKeyframe(kf);
+    }
+    const auto before = map.memoryStats();
+    const size_t compacted = map.compactHistoricalKeyframes(8);
+    EXPECT_EQ(compacted, 32u);
+    const auto after = map.memoryStats();
+    EXPECT_EQ(after.total_keyframes, 40u);
+    EXPECT_EQ(after.compacted_keyframes, 32u);
+    EXPECT_LT(after.keyframe_descriptor_bytes, before.keyframe_descriptor_bytes);
+    EXPECT_EQ(map.compactHistoricalKeyframes(8), 0u);
+}
+
+TEST(SharedGpuService, MogeLeaseLifecycleAndErrorRecovery) {
+    auto& service = SlamGpuService::instance();
+    const auto base = service.stats();
+    {
+        auto lease1 = service.acquireMogeLease();
+        auto lease2 = service.acquireMogeLease();
+        EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases + 2);
+        EXPECT_THROW(
+            (void)service.ensureMoge("/nonexistent/path/moge_missing.lfw"),
+            std::runtime_error);
+        // Worker thread must survive error and continue handling requests cleanly.
+        EXPECT_THROW(
+            (void)service.ensureMoge("/nonexistent/path/moge_still_missing.lfw"),
+            std::runtime_error);
+    }
+    EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases);
 }

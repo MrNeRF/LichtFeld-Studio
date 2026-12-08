@@ -3,6 +3,7 @@
 #include "depth.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
+#include "gpu_service.hpp"
 #include "moge_depth.hpp"
 #include "moge_orientation.hpp"
 #include "rig_depth_schedule.hpp"
@@ -2652,7 +2653,8 @@ namespace lfs::slam {
         std::filesystem::path weights;
         std::string depth_calibration = "scale";
         std::string depth_view_gate = "permissive";
-        std::optional<core::nn::models::Moge> model;
+        SlamGpuService::MogeLease moge_lease;
+        bool model_ready = false;
         std::unordered_map<uint32_t, CachedView> cache;
         std::unordered_map<uint32_t, std::pair<int, int>> camera_dims_cache;
         std::unordered_map<uint32_t, RefinementCameraContent> refinement_content_hashes;
@@ -2850,62 +2852,23 @@ namespace lfs::slam {
 
         bool ensure_model(const std::stop_token stop,
                           const std::function<void(std::string)>& report_status) {
-            if (model)
+            if (model_ready)
                 return true;
-            const auto default_weights = core::nn::models::defaultMogeWeightsPath();
-            const bool uses_default_cache =
-                weights.empty() ||
-                (!default_weights.empty() &&
-                 weights.lexically_normal() == default_weights.lexically_normal());
-            if (uses_default_cache) {
-                auto prepared = preprocessing::ensure_moge_weights(
-                    true,
-                    [stop] { return stop.stop_requested(); },
-                    [&](const preprocessing::ModelPreparationPhase phase,
-                        const std::uintmax_t done, const std::uintmax_t total) {
-                        if (!report_status)
-                            return;
-                        switch (phase) {
-                        case preprocessing::ModelPreparationPhase::Waiting:
-                            report_status("Waiting for MoGe-3 weights");
-                            break;
-                        case preprocessing::ModelPreparationPhase::Downloading:
-                            if (total > 0) {
-                                const auto pct = static_cast<unsigned>(
-                                    std::min<std::uintmax_t>(100, (done * 100) / total));
-                                report_status(std::format("Downloading MoGe-3 ({}%)", pct));
-                            } else {
-                                report_status("Downloading MoGe-3");
-                            }
-                            break;
-                        case preprocessing::ModelPreparationPhase::Verifying:
-                            report_status("Verifying MoGe-3 weights");
-                            break;
-                        }
-                    });
-                if (!prepared) {
-                    if (stop.stop_requested() || prepared.error().code() == lfs::ErrorCode::Cancelled)
-                        return false;
-                    throw std::runtime_error(std::string(prepared.error().detail()));
-                }
-                if (report_status)
-                    report_status("Loading MoGe-3");
-                auto loaded = core::nn::models::Moge::load(*prepared, Device::CUDA);
-                if (!loaded)
-                    throw std::runtime_error(std::string(loaded.error().detail()));
-                model = std::move(*loaded);
-                return true;
+            if (!moge_lease_held) {
+                moge_lease = SlamGpuService::instance().acquireMogeLease();
+                moge_lease_held = true;
             }
-            if (!lfs::core::native_fs::is_regular_file(weights))
-                throw std::runtime_error("MoGe-3 native weights are missing: " + core::path_to_utf8(weights));
-            if (report_status)
-                report_status("Loading MoGe-3");
-            auto loaded = core::nn::models::Moge::load(weights, Device::CUDA);
-            if (!loaded)
-                throw std::runtime_error(std::string(loaded.error().detail()));
-            model = std::move(*loaded);
-            return true;
+            const bool ok = SlamGpuService::instance().ensureMoge(weights, stop, report_status);
+            model_ready = ok;
+            return ok;
         }
+        void release_model() {
+            model_ready = false;
+            moge_lease = {};
+            moge_lease_held = false;
+            SlamGpuService::instance().releaseIdleResources();
+        }
+        bool moge_lease_held = false;
         void retain_surface(Snapshot& state, DepthStepDiagnostics& diag, bool stale, const std::function<void()>& publish, std::string message) {
             diag.previous_surface_retained = have_surface;
             diag.surface_views = surface_views;
@@ -3684,16 +3647,12 @@ namespace lfs::slam {
                 model_input = oriented_raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
                 view.rgb = view.source_rgb;
             }
-            auto output = model->forward(model_input.unsqueeze(0), req.depth_tokens);
-            if (!output)
-                throw std::runtime_error(std::string(output.error().detail()));
-            auto point_head = output->points.contiguous().to(Device::CPU, stream);
-            auto mask = output->mask.contiguous().to(Device::CPU, stream);
-            auto metric_scale = output->metric_scale.contiguous().to(Device::CPU, stream);
-            view.normal = output->normal.contiguous().to(Device::CPU, stream);
-            const auto status = cudaStreamSynchronize(stream);
-            if (status != cudaSuccess)
-                throw std::runtime_error(cudaGetErrorString(status));
+            auto moge_res = SlamGpuService::instance().inferMoge(
+                MogeInferRequest{weights, std::move(model_input), req.depth_tokens, {}, {}});
+            auto point_head = std::move(moge_res.points_cpu);
+            auto mask = std::move(moge_res.mask_cpu);
+            view.normal = std::move(moge_res.normal_cpu);
+            const float moge_scale_val = moge_res.metric_scale;
             const size_t count = size_t(view.width) * view.height;
             view.raw_depth.resize(count);
             view.mask.resize(count);
@@ -3728,7 +3687,7 @@ namespace lfs::slam {
                     }
                 }
             }
-            view.moge_metric_scale = metric_scale.ptr<float>()[0];
+            view.moge_metric_scale = moge_scale_val;
             view.moge_calibration = recoverUprightMogeDepthShift(
                 {point_head.ptr<float>(), count * 3}, {mask.ptr<float>(), count},
                 domain ? std::span<const uint8_t>(domain, count) : std::span<const uint8_t>{},
@@ -3866,7 +3825,8 @@ namespace lfs::slam {
                     view.normal = {};
                 }
                 if (view.rgb.is_valid()) {
-                    if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty()) {
+                    if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty() ||
+                        !view.camera.image_path.empty()) {
                         dropped = true;
                         view.rgb = {};
                     } else if (!view.rgb_compressed && view.rgb.dtype() == DataType::UInt8 && view.rgb.ndim() == 3 &&
@@ -3892,7 +3852,8 @@ namespace lfs::slam {
                     }
                 }
                 view.camera.image_rgb = {};
-                if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty()) {
+                if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty() ||
+                    !view.camera.image_path.empty()) {
                     if (view.source_rgb.is_valid()) {
                         view.source_rgb = {};
                         dropped = true;
@@ -4084,9 +4045,10 @@ namespace lfs::slam {
             const auto source_for_camera = [this](const CameraSample& camera) {
                 auto rgb = camera.image_rgb;
                 const bool resident = rgb.is_valid();
-                if (!rgb.is_valid() && !camera.depth_image_path.empty()) {
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
+                if (!rgb.is_valid() && !disk_path.empty()) {
                     int width = 0, height = 0;
-                    rgb = load_cached_rgb_path(camera.id, camera.depth_image_path, width, height);
+                    rgb = load_cached_rgb_path(camera.id, disk_path, width, height);
                 }
                 if (!rgb.is_valid() || rgb.ndim() != 3)
                     return LearnedDepthRefineSource{};
@@ -4096,8 +4058,8 @@ namespace lfs::slam {
                     content.image = {};
                 const uint64_t hash = resident
                                           ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
-                                          : (!camera.depth_image_path.empty()
-                                                 ? file_path_identity_hash(camera.depth_image_path, width, height)
+                                          : (!disk_path.empty()
+                                                 ? file_path_identity_hash(disk_path, width, height)
                                                  : tensor_content_hash(rgb));
                 LearnedDepthRefineSource source{std::move(rgb), width, height,
                                                 float(camera.fx), float(camera.fy), float(camera.cx), float(camera.cy),
@@ -4123,7 +4085,8 @@ namespace lfs::slam {
                     height = int(camera.image_rgb.shape()[0]);
                     return true;
                 }
-                if (camera.depth_image_path.empty())
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
+                if (disk_path.empty())
                     return false;
                 if (camera.image_width > 0 && camera.image_height > 0) {
                     width = camera.image_width;
@@ -4135,7 +4098,7 @@ namespace lfs::slam {
                     height = cached->second.second;
                     return true;
                 }
-                const auto info = core::get_image_info(camera.depth_image_path);
+                const auto info = core::get_image_info(disk_path);
                 const int file_width = std::get<0>(info), file_height = std::get<1>(info);
                 if (file_width <= 0 || file_height <= 0)
                     return false;
@@ -4146,10 +4109,11 @@ namespace lfs::slam {
             };
             const auto geometry_for_camera = [this](const CameraSample& camera, int width, int height) {
                 auto& content = refinement_content_hashes[camera.id];
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
                 const uint64_t rgb_hash = camera.image_rgb.is_valid()
                                               ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
-                                              : (!camera.depth_image_path.empty()
-                                                     ? file_path_identity_hash(camera.depth_image_path, width, height)
+                                              : (!disk_path.empty()
+                                                     ? file_path_identity_hash(disk_path, width, height)
                                                      : uint64_t(0));
                 LearnedDepthRefineSource source{{},
                                                 width,
@@ -4256,7 +4220,7 @@ namespace lfs::slam {
                     if (camera.id == UINT32_MAX || !std::isfinite(camera.timestamp))
                         continue;
                     if (!camera.depth_rectified ||
-                        ((!camera.image_rgb.is_valid() && camera.depth_image_path.empty()) || !(camera.fx > 0) || !(camera.fy > 0) ||
+                        ((!camera.image_rgb.is_valid() && camera.depth_image_path.empty() && camera.image_path.empty()) || !(camera.fx > 0) || !(camera.fy > 0) ||
                          !std::isfinite(camera.fx) || !std::isfinite(camera.fy) || !std::isfinite(camera.cx) || !std::isfinite(camera.cy)))
                         continue;
                     bool valid_pose = std::abs(glm::determinant(camera.rotation) - 1) <= 1e-3;
@@ -5032,7 +4996,7 @@ namespace lfs::slam {
     const DepthStepDiagnostics& DepthProcessor::last() const { return impl_->last; }
     size_t DepthProcessor::retainedRefinementCaptureBytes() const { return impl_->retained_refinement_capture_bytes(); }
     DepthMemoryAccounting DepthProcessor::memoryAccounting() const { return impl_->memory_accounting(); }
-    bool DepthProcessor::model_loaded() const { return impl_ && impl_->model.has_value(); }
+    bool DepthProcessor::model_loaded() const { return impl_ && impl_->model_ready; }
 
     DepthStepDiagnostics DepthProcessor::process(Snapshot& state, const DepthStepRequest& request_in,
                                                  std::stop_token stop, const std::function<void()>& publish) {
@@ -5091,7 +5055,7 @@ namespace lfs::slam {
                 state.depth_message = std::move(message);
                 ping();
             };
-            if (!p.model)
+            if (!p.model_ready)
                 report_model_status("Loading MoGe-3");
             if (!p.ensure_model(stop, report_model_status)) {
                 state.depth_message = "Depth stopped";
@@ -5747,9 +5711,9 @@ namespace lfs::slam {
                     auto candidate_volume = p.volume.forkForUpdate();
                     candidate_volume.map_version = diag.map_version;
                     const bool released_old_gpu =
-                        p.volume.hashCapacity() > 0 || (finishing_drain && p.model.has_value());
-                    if (finishing_drain && p.model)
-                        p.model.reset();
+                        p.volume.hashCapacity() > 0 || (finishing_drain && p.model_ready);
+                    if (finishing_drain && p.model_ready)
+                        p.release_model();
                     p.volume.releaseHashStorage();
                     if (finishing_drain)
                         p.volume.clearContributionCache();
@@ -5784,10 +5748,10 @@ namespace lfs::slam {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
                     if (finishing_drain) {
-                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                        const bool released_gpu = p.model_ready || p.volume.hashCapacity() > 0 ||
                                                   p.volume.cachedContributionBytes() > 0;
-                        if (p.model)
-                            p.model.reset();
+                        if (p.model_ready)
+                            p.release_model();
                         p.volume.releaseHashStorage();
                         p.volume.clearContributionCache();
                         if (released_gpu)
@@ -5962,10 +5926,10 @@ namespace lfs::slam {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
                     if (finishing_drain) {
-                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                        const bool released_gpu = p.model_ready || p.volume.hashCapacity() > 0 ||
                                                   p.volume.cachedContributionBytes() > 0;
-                        if (p.model)
-                            p.model.reset();
+                        if (p.model_ready)
+                            p.release_model();
                         p.volume.releaseHashStorage();
                         p.volume.clearContributionCache();
                         if (released_gpu)

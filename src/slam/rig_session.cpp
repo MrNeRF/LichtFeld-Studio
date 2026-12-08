@@ -648,7 +648,7 @@ namespace lfs::slam {
         bool has_source_epoch = false;
         std::unordered_set<uint64_t> clip_start_pair_indices;
         static constexpr size_t jpeg_queue_limit = 16;
-        static constexpr double preview_retention_seconds = 30.0;
+        static constexpr double preview_retention_seconds = 4.0;
         static constexpr double preview_publish_interval = 0.05;
         static constexpr size_t tracking_only_preview_ring = 8;
         void openClipReader(size_t clip_idx, double time_offset) {
@@ -911,8 +911,8 @@ namespace lfs::slam {
             assert(image.dtype() == core::DataType::UInt8);
             const auto began = Clock::now();
             // Retained camera pixels use unpinned CPU storage.
-            camera.image_rgb = core::Tensor::empty_unpinned(image.shape(), image.dtype());
-            camera.image_rgb.copy_from(image);
+            auto owned_rgb = core::Tensor::empty_unpinned(image.shape(), image.dtype());
+            owned_rgb.copy_from(image);
             const double copy_ms = elapsed(began) * 1000;
             const double sx = double(image.shape()[1]) / camera.image_width, sy = double(image.shape()[0]) / camera.image_height;
             camera.fx *= sx;
@@ -924,8 +924,12 @@ namespace lfs::slam {
             if (!options.camera_image_directory.empty()) {
                 camera.image_path = options.camera_image_directory / name;
                 jpeg_copy_ms.add(copy_ms);
-                enqueueJpeg(camera.image_path, camera.image_rgb);
+                // Hand ownership to the JPEG writer and evict raw full-res RGB from keyframe RAM immediately.
+                camera.image_rgb = {};
+                enqueueJpeg(camera.image_path, std::move(owned_rgb));
                 jpeg_ms += elapsed(began) * 1000;
+            } else {
+                camera.image_rgb = std::move(owned_rgb);
             }
         }
         void enqueueJpeg(std::filesystem::path path, core::Tensor image) {
@@ -997,17 +1001,20 @@ namespace lfs::slam {
             return count;
         }
         void evictOldKeyframePreviews() {
-            if (options.no_dense) {
-                if (keyframes.size() > tracking_only_preview_ring) {
-                    auto evicted = keyframes.rbegin();
-                    std::advance(evicted, tracking_only_preview_ring);
-                    for (auto& camera : evicted->second)
+            if (keyframes.size() > tracking_only_preview_ring) {
+                auto evicted = keyframes.rbegin();
+                std::advance(evicted, tracking_only_preview_ring);
+                bool any_evicted = false;
+                for (auto& camera : evicted->second) {
+                    if (camera.image_rgb.is_valid()) {
                         camera.image_rgb = {};
-                    changed_display_pairs.insert(evicted->first);
+                        any_evicted = true;
+                    }
                 }
-                return;
+                if (any_evicted)
+                    changed_display_pairs.insert(evicted->first);
             }
-            if (last_keyframe_time < preview_retention_seconds)
+            if (options.no_dense || last_keyframe_time < preview_retention_seconds)
                 return;
             const auto cutoff = last_keyframe_time - preview_retention_seconds;
             for (auto& [pair_index, pair] : keyframes) {
@@ -1016,6 +1023,7 @@ namespace lfs::slam {
                     if (!cameras.uses_camera(lens) || camera.timestamp >= cutoff || !camera.image_rgb.is_valid())
                         continue;
                     camera.image_rgb = {};
+                    changed_display_pairs.insert(pair_index);
                 }
             }
         }

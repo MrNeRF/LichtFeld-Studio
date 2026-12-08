@@ -3610,6 +3610,7 @@ namespace lfs::slam::engine {
                 }
             }
         }
+        map_.compactHistoricalKeyframes(24);
     }
 
     void SlamEngine::loopLoop() {

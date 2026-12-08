@@ -201,12 +201,15 @@ namespace lfs::slam {
         std::atomic<size_t> jpeg_failures{0};
 
         struct JpegJob {
+            uint32_t keyframe_id = 0;
             std::filesystem::path path;
             core::Tensor pixels;
         };
         std::mutex jpeg_mutex;
         std::condition_variable jpeg_cv;
         std::deque<JpegJob> jpeg_queue;
+        std::unordered_set<uint32_t> saved_camera_image_ids;
+        std::vector<uint32_t> newly_saved_camera_image_ids;
         bool jpeg_stop = false;
         std::jthread jpeg_thread;
 
@@ -297,6 +300,11 @@ namespace lfs::slam {
                     jpeg_encodes.fetch_add(1, std::memory_order_relaxed);
                     core::save_image_u8(job.path, job.pixels, 92);
                     camera_images_written.fetch_add(1, std::memory_order_relaxed);
+                    if (job.keyframe_id != 0) {
+                        std::lock_guard lock(jpeg_mutex);
+                        if (saved_camera_image_ids.insert(job.keyframe_id).second)
+                            newly_saved_camera_image_ids.push_back(job.keyframe_id);
+                    }
                 } catch (const std::exception& error) {
                     LOG_WARN("Failed to save SLAM camera image {}: {}", core::path_to_utf8(job.path), error.what());
                     jpeg_failures.fetch_add(1, std::memory_order_relaxed);
@@ -307,10 +315,10 @@ namespace lfs::slam {
             }
         }
 
-        void enqueueJpeg(const std::filesystem::path& path, core::Tensor pixels) {
+        void enqueueJpeg(const uint32_t keyframe_id, const std::filesystem::path& path, core::Tensor pixels) {
             {
                 std::lock_guard lock(jpeg_mutex);
-                jpeg_queue.push_back({path, std::move(pixels)});
+                jpeg_queue.push_back({keyframe_id, path, std::move(pixels)});
             }
             jpeg_cv.notify_one();
         }
@@ -523,6 +531,17 @@ namespace lfs::slam {
 
             const bool heterogeneous_mono = !camera.isRig() && camera.monoCameraCount() > 1;
             const auto jpeg_start = std::chrono::steady_clock::now();
+            std::unordered_set<uint32_t> persisted_ids;
+            std::vector<uint32_t> newly_persisted_ids;
+            engine::LiveMatchSnapshot live_ref;
+            if (!camera_image_directory.empty()) {
+                {
+                    std::lock_guard lock(jpeg_mutex);
+                    persisted_ids = saved_camera_image_ids;
+                    newly_persisted_ids.swap(newly_saved_camera_image_ids);
+                }
+                live_ref = engine->liveMatches();
+            }
             for (const auto& k : kfs) {
                 auto c = makeCameraSample(k.pose_cw, k.timestamp, k.id);
                 c.is_slam_keyframe = true;
@@ -611,10 +630,12 @@ namespace lfs::slam {
                     auto cit = camera_images.find(c.id);
                     if (cit == camera_images.end()) {
                         core::Tensor pixels;
-                        if (auto ff = full_frames.find(c.timestamp); ff != full_frames.end() && ff->second.is_valid())
-                            pixels = ff->second;
-                        else if (auto th = thumbnails.find(c.timestamp); th != thumbnails.end() && th->second.is_valid())
+                        if (auto ff = full_frames.find(c.timestamp); ff != full_frames.end() && ff->second.is_valid()) {
+                            pixels = std::move(ff->second);
+                            full_frames.erase(ff);
+                        } else if (auto th = thumbnails.find(c.timestamp); th != thumbnails.end() && th->second.is_valid()) {
                             pixels = th->second;
+                        }
                         if (pixels.is_valid()) {
                             const int w = int(pixels.shape()[1]);
                             const int h = int(pixels.shape()[0]);
@@ -624,11 +645,14 @@ namespace lfs::slam {
                                                   : (camera_image_directory /
                                                      std::format("frame_{:012}.jpg", std::llround(c.timestamp * 1e6)));
                             if (jpeg_thread.joinable()) {
-                                enqueueJpeg(path, std::move(pixels));
+                                enqueueJpeg(c.id, path, std::move(pixels));
                             } else {
                                 jpeg_encodes.fetch_add(1, std::memory_order_relaxed);
                                 core::save_image_u8(path, pixels, 92);
                                 camera_images_written.fetch_add(1, std::memory_order_relaxed);
+                                persisted_ids.insert(c.id);
+                                std::lock_guard lock(jpeg_mutex);
+                                saved_camera_image_ids.insert(c.id);
                             }
                             cit = camera_images.insert_or_assign(c.id, SavedCameraImage{path, w, h}).first;
                         }
@@ -637,9 +661,32 @@ namespace lfs::slam {
                         c.image_path = cit->second.path;
                         c.image_width = cit->second.width;
                         c.image_height = cit->second.height;
+                        // Evict raw RGB from RAM once the JPEG is flushed to disk (keep active match-preview ref).
+                        if (persisted_ids.contains(c.id)) {
+                            c.image_rgb = {};
+                            if (live_ref.ref_keyframe_id != c.id &&
+                                std::abs(c.timestamp - live_ref.ref_timestamp) > 1e-6) {
+                                thumbnails.erase(c.timestamp);
+                            }
+                        }
                     }
                 }
                 mono_camera_cache[k.id] = std::move(c);
+            }
+            bool evicted_any_rgb = false;
+            if (!camera_image_directory.empty() && !newly_persisted_ids.empty()) {
+                for (const uint32_t saved_id : newly_persisted_ids) {
+                    if (auto mit = mono_camera_cache.find(saved_id); mit != mono_camera_cache.end()) {
+                        if (mit->second.image_rgb.is_valid()) {
+                            mit->second.image_rgb = {};
+                            evicted_any_rgb = true;
+                        }
+                        if (live_ref.ref_keyframe_id != saved_id &&
+                            std::abs(mit->second.timestamp - live_ref.ref_timestamp) > 1e-6) {
+                            thumbnails.erase(mit->second.timestamp);
+                        }
+                    }
+                }
             }
             if (!camera_image_directory.empty()) {
                 state.camera_images_written = camera_images_written.load(std::memory_order_relaxed);
@@ -651,7 +698,7 @@ namespace lfs::slam {
                                 .count();
 
             // Refresh state.cameras only when keyframes actually changed (or on complete sync).
-            const bool cameras_changed = complete || !kfs.empty() || !removed_kfs.empty() || state.cameras.empty();
+            const bool cameras_changed = complete || !kfs.empty() || !removed_kfs.empty() || evicted_any_rgb || state.cameras.empty();
             if (cameras_changed) {
                 state.cameras.clear();
                 state.cameras.reserve(mono_camera_cache.size() + 1);
@@ -843,23 +890,18 @@ namespace lfs::slam {
             return;
         auto& cache = impl_->rig_thumbnails[sensor];
         cache[timestamp] = preview_rgb;
-        if (cache.size() > 160) {
-            // Retain recent thumbnails while keeping keyframe reference hits warm.
-            std::unordered_set<double> live_kf_times;
-            {
-                std::lock_guard lock(impl_->engine->map().mutex);
-                for (const auto& [id, kf] : impl_->engine->map().keyframes) {
-                    if (kf && !kf->erased)
-                        live_kf_times.insert(kf->timestamp);
-                }
-            }
-            for (auto it = cache.begin(); it != cache.end() && cache.size() > 120;) {
-                if (!live_kf_times.contains(it->first) && it->first < timestamp - 1.5)
+        if (cache.size() > 32) {
+            // Retain recent thumbnails while keeping the active match-preview keyframe warm.
+            const auto live = impl_->engine->liveMatches();
+            for (auto it = cache.begin(); it != cache.end() && cache.size() > 24;) {
+                const bool is_live_ref =
+                    live.ref_keyframe_id != 0 && std::abs(it->first - live.ref_timestamp) < 0.08;
+                if (!is_live_ref && it->first < timestamp - 1.5)
                     it = cache.erase(it);
                 else
                     ++it;
             }
-            while (cache.size() > 180)
+            while (cache.size() > 32)
                 cache.erase(cache.begin());
         }
     }
@@ -1015,7 +1057,7 @@ namespace lfs::slam {
             mask_w = int(frame.mask.shape()[1]);
         }
         if (!p.camera_image_directory.empty() && frame.rgb.is_valid()) {
-            constexpr size_t kMaxFullFrames = 45;
+            constexpr size_t kMaxFullFrames = 8;
             p.full_frames[frame.timestamp] = frame.rgb.cpu().contiguous();
             if (p.full_frames.size() > kMaxFullFrames) {
                 const auto live = p.engine->liveMatches();
