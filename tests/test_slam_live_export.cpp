@@ -2020,6 +2020,19 @@ TEST(SlamQualityPolish, AutoDynamicMotionMaskIsolatesMovingObjectUnderCameraPan)
     EXPECT_EQ(composed.ptr<uint8_t>()[5 * kW + 5], 0u);     // User mask preserved
     EXPECT_EQ(composed.ptr<uint8_t>()[90 * kW + 136], 0u);  // Dynamic blob masked
     EXPECT_EQ(composed.ptr<uint8_t>()[20 * kW + 30], 255u); // Static background kept
+
+    // 4. Buffer-reuse + multi-lens isolation: mutating the caller's RGB buffer in place
+    // between calls must NOT corrupt prev_gray or cross-talk between lens 0 and lens 1.
+    auto reused_buf = dyn_prev.clone();
+    AutoDynamicMasker multi_masker(opts);
+    (void)multi_masker.processFrame(1, reused_buf);
+    std::memcpy(reused_buf.ptr<uint8_t>(), dyn_curr.ptr<uint8_t>(), reused_buf.numel());
+    const auto lens1_mask = multi_masker.processFrame(1, reused_buf);
+    ASSERT_TRUE(lens1_mask.is_valid());
+    EXPECT_EQ(lens1_mask.ptr<uint8_t>()[90 * kW + 136], 0u);
+    EXPECT_EQ(lens1_mask.ptr<uint8_t>()[20 * kW + 30], 255u);
+    // Lens 0 has not seen a previous frame yet -> must remain unaffected by lens 1.
+    EXPECT_FALSE(multi_masker.processFrame(0, reused_buf).is_valid());
 }
 
 TEST(SlamQualityPolish, GeometryConfidenceAwarePruningReducesFlatPlaneAndPreservesCorners) {

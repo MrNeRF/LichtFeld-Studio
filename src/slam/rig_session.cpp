@@ -570,6 +570,7 @@ namespace lfs::slam {
         size_t last_depth_sync_loops = 0;
         std::string calibration_source;
         RigSelfCalibrationReport self_calib_report;
+        AutoDynamicMasker auto_masker;
         std::array<int, 2> source_width{0, 0};
         std::array<int, 2> source_height{0, 0};
         std::array<NativeColmapCamera, 2> native_colmap;
@@ -2149,8 +2150,10 @@ namespace lfs::slam {
                 }
             }
             prepared.starts_new_clip = (p.decode_clip_index != p.tracker_clip_index);
-            if (prepared.starts_new_clip)
+            if (prepared.starts_new_clip) {
                 p.tracker_clip_index = p.decode_clip_index;
+                p.auto_masker.reset();
+            }
             prepared.clip_id = static_cast<uint32_t>(p.decode_clip_index);
             prepared.clip_time_offset = p.active_clip_offset;
             prepared.clip_metadata = entry.metadata;
@@ -2159,16 +2162,20 @@ namespace lfs::slam {
             p.has_emitted_pair = true;
             break;
         }
-        if (p.options.capture_masks && p.options.capture_masks->hasExternalMasks()) {
+        if ((p.options.capture_masks && p.options.capture_masks->hasExternalMasks()) ||
+            p.options.auto_dynamic_mask) {
             for (unsigned lens = 0; lens < 2; ++lens) {
                 auto& cam = prepared.frame.cameras[lens];
                 if (!cam.rgb.is_valid() || cam.rgb.ndim() < 2)
                     continue;
                 const int mh = static_cast<int>(cam.rgb.shape()[0]);
                 const int mw = static_cast<int>(cam.rgb.shape()[1]);
-                if (p.options.capture_masks->hasExternalMasksForLens(lens)) {
+                if (p.options.capture_masks && p.options.capture_masks->hasExternalMasksForLens(lens)) {
                     cam.mask = p.options.capture_masks->composeNativeValidMask(
                         lens, prepared.frame.source_frame_index, mw, mh, cam.mask);
+                }
+                if (p.options.auto_dynamic_mask) {
+                    cam.mask = p.auto_masker.processFrame(lens, cam.rgb, cam.mask);
                 }
             }
         }
