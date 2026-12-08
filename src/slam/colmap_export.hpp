@@ -45,8 +45,13 @@ namespace lfs::slam {
         const core::Tensor& parallax_deg_f32 = {},
         const PointCloudPruneOptions& options = {});
 
-    // User-adjustable pre-dataset keyframe curation: rejects motion-blurred frames via COMBINED
-    // sharpness scoring and selects spatially & angularly distinct views (sharpest-first).
+    // Unsaturated optical Laplacian-variance sharpness score on packed RGB8 (0 on flat images).
+    // Uses 2px-strided Laplacian on high-res frames (>=960px) to reject sensor noise while
+    // strongly separating motion-blurred frames from sharp frames across textured outdoor scenes.
+    [[nodiscard]] float computeOpticalSharpness(const uint8_t* rgb, int w, int h);
+
+    // User-adjustable pre-dataset keyframe curation: rejects motion-blurred frames via optical
+    // Laplacian sharpness scoring and selects spatially & angularly distinct views (sharpest-first).
     [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,

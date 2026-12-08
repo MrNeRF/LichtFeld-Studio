@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "tracker.hpp"
 #include "capture_motion.hpp"
+#include "colmap_export.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
 #include "gravity_estimator.hpp"
@@ -79,7 +80,9 @@ namespace lfs::slam {
         }
 
         float sigmaForOctave(int octave) {
-            return 1.0f + 0.15f * float(std::clamp(octave, 0, 8));
+            // `octave` stores the fine DoG scale-space level (3 levels/octave, 0..11).
+            // Keep sub-pixel weighting tight so Global BA outlier gates reject 2.5-5 px errors cleanly.
+            return 1.0f + 0.08f * float(std::clamp(octave, 0, 9));
         }
 
         rig::MapPoint packMapPoint(const uint64_t id, const engine::Landmark& lm) {
@@ -448,6 +451,7 @@ namespace lfs::slam {
                             continue;
                         changed_points.push_back(packMapPoint(id, *lm));
                     }
+                    const auto resolved_poses = map.resolveTrajectoryPoses();
                     traj.reserve(map.trajectory.size());
                     for (size_t i = 0; i < map.trajectory.size(); ++i) {
                         const auto& rec = map.trajectory[i];
@@ -455,7 +459,7 @@ namespace lfs::slam {
                                         rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
                                         rec.source_image_height, rec.display_rotation, rec.sharpness,
                                         rec.source_image_path, rec.source_mask_path,
-                                        map.resolvePose(rec), rec.starts_segment});
+                                        resolved_poses[i], rec.starts_segment});
                     }
                 } else {
                     std::unordered_set<uint32_t> dirty_kf_ids;
@@ -1147,9 +1151,23 @@ namespace lfs::slam {
         const int tw = have_thumb ? int(thumb.shape()[1]) : 0;
         const int th = have_thumb ? int(thumb.shape()[0]) : 0;
         const uint8_t* tptr = have_thumb ? thumb.ptr<uint8_t>() : nullptr;
-        if (have_thumb && tw >= 3 && th >= 3) {
-            fdata.sharpness = static_cast<float>(
-                io::computeSharpnessScore(tptr, tw, th, io::SharpnessAlgorithm::COMBINED));
+        // Compute unsaturated optical Laplacian sharpness at working/full resolution (never on the tiny
+        // downsampled preview thumbnail, where 6-10 px motion blur disappears to ~1 px).
+        core::Tensor sharp_cpu;
+        if (frame.rgb.is_valid() && frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 &&
+            frame.rgb.dtype() == core::DataType::UInt8) {
+            if (frame.rgb.device() == core::Device::CPU) {
+                sharp_cpu = frame.rgb.is_contiguous() ? frame.rgb : frame.rgb.contiguous();
+            } else if (const auto it = p.full_frames.find(frame.timestamp);
+                       it != p.full_frames.end() && it->second.is_valid()) {
+                sharp_cpu = it->second;
+            }
+        }
+        if (sharp_cpu.is_valid() && sharp_cpu.shape()[1] >= 3 && sharp_cpu.shape()[0] >= 3) {
+            fdata.sharpness = computeOpticalSharpness(
+                sharp_cpu.ptr<uint8_t>(), int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
+        } else if (have_thumb && tw >= 3 && th >= 3) {
+            fdata.sharpness = computeOpticalSharpness(tptr, tw, th);
         }
 
         for (size_t i = 0; i < keypoints.size(); ++i) {
@@ -1854,6 +1872,42 @@ namespace lfs::slam {
                                     : (ba.budget_exhausted ? "budget_exhausted" : "converged");
 
         p.camera = p.engine->camera();
+        // Refresh reprojection telemetry from actual post-BA map residuals instead of leaving
+        // stale online tracking RMSE from the final frame.
+        {
+            std::vector<double> reproj_errs;
+            {
+                const auto& map = p.engine->map();
+                std::lock_guard lock(map.mutex);
+                reproj_errs.reserve(map.landmarks.size() * 3);
+                for (const auto& [lm_id, lm] : map.landmarks) {
+                    if (!lm || lm->erased || lm->observations.size() < 2 || !lm->position.allFinite())
+                        continue;
+                    for (const auto& [kf_id, obs_idx] : lm->observations) {
+                        const auto kf = map.getKeyframe(kf_id);
+                        if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                            continue;
+                        const auto& obs = kf->observations[obs_idx];
+                        Eigen::Vector2d uv;
+                        if (p.camera.projectRig(obs.sensor, kf->pose_cw * lm->position, uv, true)) {
+                            const double e = (uv - obs.pixel).norm();
+                            if (std::isfinite(e))
+                                reproj_errs.push_back(e);
+                        }
+                    }
+                }
+            }
+            if (!reproj_errs.empty()) {
+                const size_t mid = reproj_errs.size() / 2;
+                std::nth_element(reproj_errs.begin(), reproj_errs.begin() + std::ptrdiff_t(mid), reproj_errs.end());
+                const double med_px = reproj_errs[mid];
+                state.reprojection_median_px = med_px;
+                state.rmse = med_px;
+                state.image_rmse = med_px;
+                LOG_INFO("Post-BA map reprojection median: {:.3f} px across {} observations",
+                         med_px, reproj_errs.size());
+            }
+        }
         if (!p.rig_options) {
             const Calibration& refined = p.camera.monoCalibration();
             const bool intr_changed =
