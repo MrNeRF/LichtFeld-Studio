@@ -15,7 +15,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <core/camera.hpp>
 #include <core/image_io.hpp>
+#include <core/point_cloud.hpp>
 #include <core/slam_capture_path.hpp>
 #include <cstdint>
 #include <cstdlib>
@@ -1886,4 +1888,311 @@ TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
     EXPECT_EQ(state.map_points, inc_pts);
     EXPECT_EQ(state.trajectorySamples().size(), inc_traj);
     EXPECT_EQ(state.observation_links.size(), inc_links);
+}
+
+TEST(SlamQualityPolish, AutoStaticOperatorTripodMaskDetectsBottomOccluderAndIgnoresStationaryCamera) {
+    using namespace lfs::slam;
+    constexpr int kW = 320;
+    constexpr int kH = 180;
+
+    auto make_textured_frame = [&](const int shift_x, const bool with_tripod) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int sx = x + shift_x;
+                const uint8_t v = static_cast<uint8_t>(
+                    128 + 90.0 * std::sin(double(sx) * 0.17) * std::cos(double(y) * 0.13));
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                ptr[idx] = v;
+                ptr[idx + 1] = static_cast<uint8_t>((v * 7) % 251);
+                ptr[idx + 2] = static_cast<uint8_t>(255 - v);
+            }
+        }
+        if (with_tripod) {
+            // Camera-attached dark selfie-stick / tripod silhouette anchored at bottom center.
+            for (int y = 125; y < kH; ++y) {
+                for (int x = 132; x < 188; ++x) {
+                    const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                    ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = 18;
+                }
+            }
+        }
+        return img;
+    };
+
+    std::vector<lfs::core::Tensor> moving_frames;
+    moving_frames.reserve(10);
+    for (int f = 0; f < 10; ++f)
+        moving_frames.push_back(make_textured_frame(f * 11, true));
+
+    AutoMaskOptions opts;
+    opts.work_width = 160;
+    opts.work_height = 90;
+    const auto mask = detectStaticOperatorTripodMask(moving_frames, opts);
+    ASSERT_TRUE(mask.is_valid());
+    ASSERT_EQ(mask.shape()[0], 90u);
+    ASSERT_EQ(mask.shape()[1], 160u);
+    const uint8_t* mp = mask.ptr<uint8_t>();
+
+    // Pixels inside the bottom-center tripod must be masked (0).
+    EXPECT_EQ(mp[80 * 160 + 80], 0u);
+    EXPECT_EQ(mp[72 * 160 + 80], 0u);
+
+    // Upper/mid moving scene must remain valid (255).
+    size_t upper_valid = 0;
+    const size_t upper_total = 45u * 160u;
+    for (size_t y = 0; y < 45; ++y)
+        for (size_t x = 0; x < 160; ++x)
+            if (mp[y * 160 + x] == 255)
+                ++upper_valid;
+    EXPECT_GT(double(upper_valid) / double(upper_total), 0.95);
+
+    // Stationary camera edge case: 10 identical frames must NOT mask the scene.
+    std::vector<lfs::core::Tensor> static_frames(10, make_textured_frame(0, true));
+    const auto static_mask = detectStaticOperatorTripodMask(static_frames, opts);
+    EXPECT_FALSE(static_mask.is_valid());
+}
+
+TEST(SlamQualityPolish, AutoDynamicMotionMaskIsolatesMovingObjectUnderCameraPan) {
+    using namespace lfs::slam;
+    constexpr int kW = 320;
+    constexpr int kH = 180;
+
+    auto make_scene = [&](const int pan_x, const bool with_mover, const int mover_x) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int bx = x - pan_x;
+                const double wave = 0.5 + 0.45 * std::sin(double(bx) * 0.09) * std::cos(double(y) * 0.08);
+                const uint8_t v = static_cast<uint8_t>(std::clamp(wave * 255.0, 20.0, 235.0));
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = v;
+            }
+        }
+        if (with_mover) {
+            for (int y = 56; y < 124; ++y) {
+                for (int x = mover_x; x < mover_x + 52; ++x) {
+                    if (x < 0 || x >= kW)
+                        continue;
+                    const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                    ptr[idx] = 250;
+                    ptr[idx + 1] = 240;
+                    ptr[idx + 2] = 230;
+                }
+            }
+        }
+        return img;
+    };
+
+    AutoMaskOptions opts;
+    opts.work_width = 160;
+    opts.work_height = 90;
+
+    // 1. Pure camera pan (+4 px at full res = +2 px at half res) with NO moving object -> no false positives.
+    const auto pan_prev = make_scene(0, false, 0);
+    const auto pan_curr = make_scene(4, false, 0);
+    EXPECT_FALSE(detectDynamicMotionMask(pan_prev, pan_curr, opts).is_valid());
+
+    // 2. Same camera pan PLUS moving foreground object translating opposite to the camera pan.
+    const auto dyn_prev = make_scene(0, true, 160);
+    const auto dyn_curr = make_scene(4, true, 110);
+    const auto dyn_mask = detectDynamicMotionMask(dyn_prev, dyn_curr, opts);
+    ASSERT_TRUE(dyn_mask.is_valid());
+    const uint8_t* mp = dyn_mask.ptr<uint8_t>();
+
+    // Center of moving object in curr frame (x in [110..162] -> half-res [55..81], y in [56..124] -> [28..62]) must be masked.
+    EXPECT_EQ(mp[45 * 160 + 68], 0u);
+    // Static background corner far from mover must remain valid (255).
+    EXPECT_EQ(mp[10 * 160 + 15], 255u);
+    EXPECT_EQ(mp[80 * 160 + 145], 255u);
+
+    // 3. Online AutoDynamicMasker composes cleanly with an existing user mask at native resolution.
+    auto user_mask = lfs::core::Tensor::full({kH, kW}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    user_mask.ptr<uint8_t>()[5 * kW + 5] = 0;
+    AutoDynamicMasker masker(opts);
+    (void)masker.processFrame(0, dyn_prev, user_mask);
+    const auto composed = masker.processFrame(0, dyn_curr, user_mask);
+    ASSERT_TRUE(composed.is_valid());
+    ASSERT_EQ(composed.shape()[0], size_t(kH));
+    ASSERT_EQ(composed.shape()[1], size_t(kW));
+    EXPECT_EQ(composed.ptr<uint8_t>()[5 * kW + 5], 0u);     // User mask preserved
+    EXPECT_EQ(composed.ptr<uint8_t>()[90 * kW + 136], 0u);  // Dynamic blob masked
+    EXPECT_EQ(composed.ptr<uint8_t>()[20 * kW + 30], 255u); // Static background kept
+}
+
+TEST(SlamQualityPolish, GeometryConfidenceAwarePruningReducesFlatPlaneAndPreservesCorners) {
+    using namespace lfs::slam;
+    constexpr size_t kFlatCount = 4000;
+    constexpr size_t kCornerCount = 400;
+    const size_t total = kFlatCount + kCornerCount;
+
+    auto pts = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto cols = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto nrms = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto tracks = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+    auto parallax = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+
+    float* p = pts.ptr<float>();
+    uint8_t* c = cols.ptr<uint8_t>();
+    float* n = nrms.ptr<float>();
+    int32_t* t = tracks.ptr<int32_t>();
+    float* pa = parallax.ptr<float>();
+
+    // Region A: 4000 densely oversampled points on a uniform flat wall (x in [0,1], y in [0,1], z = 5.0).
+    for (size_t i = 0; i < kFlatCount; ++i) {
+        const size_t gx = i % 80;
+        const size_t gy = i / 80;
+        p[3 * i + 0] = float(gx) / 80.0f;
+        p[3 * i + 1] = float(gy) / 50.0f;
+        p[3 * i + 2] = 5.0f;
+        c[3 * i + 0] = c[3 * i + 1] = c[3 * i + 2] = 128;
+        n[3 * i + 0] = 0.0f;
+        n[3 * i + 1] = 0.0f;
+        n[3 * i + 2] = -1.0f;
+        t[i] = 2;
+        pa[i] = 2.0f;
+    }
+
+    // Region B: 400 distinct high-curvature, high-contrast, high-parallax corner landmarks at x in [3, 6].
+    for (size_t j = 0; j < kCornerCount; ++j) {
+        const size_t idx = kFlatCount + j;
+        const float u = float(j % 20) * 0.15f;
+        const float v = float(j / 20) * 0.15f;
+        p[3 * idx + 0] = 3.0f + u;
+        p[3 * idx + 1] = v;
+        p[3 * idx + 2] = 5.0f + 0.05f * float((j % 2) ? 1 : -1);
+        c[3 * idx + 0] = (j % 2) ? 240 : 20;
+        c[3 * idx + 1] = (j % 3 == 0) ? 220 : 40;
+        c[3 * idx + 2] = 180;
+        // Sharp alternating normals representing a 90-degree folded edge.
+        n[3 * idx + 0] = (j % 2) ? 0.7071f : -0.7071f;
+        n[3 * idx + 1] = 0.0f;
+        n[3 * idx + 2] = -0.7071f;
+        t[idx] = 14;
+        pa[idx] = 18.0f;
+    }
+
+    // 1. Uncapped geometry-driven pruning (target_max_points = 0): collapses redundant flat wall while keeping corners!
+    PointCloudPruneOptions uncapped_opts;
+    uncapped_opts.target_max_points = 0;
+    uncapped_opts.flat_redundancy_voxel_ratio = 0.03;
+    uncapped_opts.detail_voxel_ratio = 0.004;
+    const auto uncapped = prunePointCloudGeometryAware(pts, cols, nrms, tracks, parallax, uncapped_opts);
+    EXPECT_GT(uncapped.flat_points_pruned, 2000u);
+    EXPECT_LT(uncapped.output_points, total / 2);
+
+    size_t corners_kept_uncapped = 0;
+    const float* up = uncapped.means.ptr<float>();
+    for (size_t k = 0; k < uncapped.output_points; ++k) {
+        if (up[3 * k + 0] >= 2.5f)
+            ++corners_kept_uncapped;
+    }
+    EXPECT_GE(corners_kept_uncapped, size_t(0.85 * double(kCornerCount)));
+
+    // 2. Budget-constrained pruning (target_max_points = 500): prioritizes corners & high-confidence points over flat wall!
+    PointCloudPruneOptions budgeted_opts = uncapped_opts;
+    budgeted_opts.target_max_points = 500;
+    const auto budgeted = prunePointCloudGeometryAware(pts, cols, nrms, tracks, parallax, budgeted_opts);
+    EXPECT_LE(budgeted.output_points, 500u);
+    size_t corners_kept_budgeted = 0;
+    const float* bp = budgeted.means.ptr<float>();
+    for (size_t k = 0; k < budgeted.output_points; ++k) {
+        if (bp[3 * k + 0] >= 2.5f)
+            ++corners_kept_budgeted;
+    }
+    EXPECT_GE(corners_kept_budgeted, size_t(0.90 * double(kCornerCount)));
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffMatchesExportWithoutWritingColmapFiles) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_handoff";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto img_dir = root / "persisted_jpegs";
+    const auto cache_dir = root / "handoff_cache";
+    fs::create_directories(img_dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    // Write 4 persisted keyframe JPEGs (simulating SLAM's live async JPEG persistence).
+    auto dummy_rgb = lfs::core::Tensor::full({64, 96, 3}, 140, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto dummy_mask = lfs::core::Tensor::full({64, 96}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    dummy_mask.ptr<uint8_t>()[0] = 0;
+
+    Snapshot snap;
+    snap.image_width = 96;
+    snap.image_height = 64;
+    snap.fx = 80.0;
+    snap.fy = 80.0;
+    snap.cx = 47.5;
+    snap.cy = 31.5;
+    snap.gravity_leveling = true;
+    snap.gravity_alignment.available = true;
+    snap.gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.25, glm::dvec3(0.0, 0.0, 1.0)));
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto p = img_dir / std::format("frame_{:04}.jpg", i);
+        lfs::core::save_image_u8(p, dummy_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.5, 0.1, 0.0);
+        c.image_path = p;
+        c.image_width = 96;
+        c.image_height = 64;
+        c.depth_valid_mask = dummy_mask;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    constexpr size_t kPts = 120;
+    snap.points = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    snap.colors = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    snap.point_normals = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    for (size_t i = 0; i < kPts; ++i) {
+        snap.points.ptr<float>()[3 * i + 0] = float(i % 10) * 0.2f;
+        snap.points.ptr<float>()[3 * i + 1] = float(i / 10) * 0.2f;
+        snap.points.ptr<float>()[3 * i + 2] = 4.0f;
+        snap.colors.ptr<float>()[3 * i + 0] = 0.25f;
+        snap.colors.ptr<float>()[3 * i + 1] = 0.50f;
+        snap.colors.ptr<float>()[3 * i + 2] = 0.75f;
+        snap.point_normals.ptr<float>()[3 * i + 0] = 0.0f;
+        snap.point_normals.ptr<float>()[3 * i + 1] = 0.0f;
+        snap.point_normals.ptr<float>()[3 * i + 2] = -1.0f;
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    EXPECT_EQ(handoff.camera_count, 4u);
+    EXPECT_EQ(handoff.point_count, kPts);
+    EXPECT_EQ(handoff.mask_count, 4u);
+    EXPECT_EQ(handoff.load_result.loader_used, "slam_in_memory");
+
+    // Zero COLMAP binary / PLY files must be written to disk!
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "cameras.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "images.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "points3D.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "points3D.ply"));
+
+    ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 4u);
+    ASSERT_NE(loaded.point_cloud, nullptr);
+    EXPECT_EQ(static_cast<size_t>(loaded.point_cloud->size()), kPts);
+    EXPECT_TRUE(loaded.point_cloud->normals.is_valid());
+    EXPECT_TRUE(handoff.load_result.scene_center.is_valid());
+    EXPECT_EQ(handoff.load_result.scene_center.numel(), 3u);
+
+    // Persisted images are referenced directly without copying into cache_dir/images.
+    EXPECT_EQ(loaded.cameras[0]->image_path(), img_dir / "frame_0000.jpg");
+    EXPECT_FALSE(loaded.cameras[0]->mask_path().empty());
+    EXPECT_TRUE(fs::exists(loaded.cameras[0]->mask_path()));
 }

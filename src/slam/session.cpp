@@ -1912,6 +1912,7 @@ namespace lfs::slam {
                         bool has_emitted_frame = false;
                         double last_emitted_global_t = 0.0;
                         std::optional<Calibration> pending_clip_cal;
+                        AutoDynamicMasker auto_masker;
                         for (;;) {
                             {
                                 std::unique_lock lock(queue_mutex);
@@ -2035,6 +2036,10 @@ namespace lfs::slam {
                             if (queued.starts_new_clip) {
                                 queued.clip_calibration = std::move(pending_clip_cal);
                                 tracker_clip_idx = clip_idx;
+                                auto_masker.reset();
+                            }
+                            if (options.auto_dynamic_mask && queued.frame.rgb.is_valid()) {
+                                queued.frame.mask = auto_masker.processFrame(0, queued.frame.rgb, queued.frame.mask);
                             }
                             queued.clip_id = static_cast<uint32_t>(clip_idx);
                             queued.clip_time_offset = clip_offset;
@@ -2705,5 +2710,22 @@ namespace lfs::slam {
         if (!state)
             throw std::runtime_error("No SLAM snapshot available to export");
         exportColmapDataset(*state, output_dir, max_points);
+    }
+    Session::InMemoryDatasetResult Session::buildInMemoryDataset(
+        const std::filesystem::path& image_cache_dir,
+        const size_t max_points) const {
+        const auto state = snapshot();
+        if (!state)
+            throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
+        PointCloudPruneOptions prune_opts;
+        prune_opts.target_max_points = max_points;
+        auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts);
+        return InMemoryDatasetResult{
+            .load_result = std::move(built.load_result),
+            .camera_count = built.camera_count,
+            .point_count = built.point_count,
+            .mask_count = built.mask_count,
+            .staging_root = std::move(built.staging_root),
+        };
     }
 } // namespace lfs::slam

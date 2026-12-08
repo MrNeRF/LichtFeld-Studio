@@ -84,4 +84,61 @@ namespace lfs::slam {
     // Normalizes any valid 2D CPU uint8 tensor to contiguous binary 0/255 values.
     [[nodiscard]] core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask);
 
+    // Configuration for automatic dynamic-object and operator/tripod masking applied
+    // before SLAM feature extraction and depth fusion.
+    struct AutoMaskOptions {
+        bool enable_static_operator_tripod = true;
+        bool enable_dynamic_motion = true;
+        int work_width = 160;
+        int work_height = 90;
+        size_t static_warmup_frames = 8;
+        float static_std_threshold = 4.5f; // Grayscale temporal std cutoff for camera-attached static occluders.
+        float nadir_band_fraction = 0.42f; // Bottom vertical band where static operator/tripod may anchor.
+        float motion_residual_threshold = 24.0f;
+        float min_blob_fraction = 0.004f;  // Minimum connected moving blob area fraction to mask.
+        float max_masked_fraction = 0.40f; // Safety guard against masking whole-frame exposure/static camera.
+        int dilation_radius = 2;           // Low-res dilation safety halo around masked blobs.
+    };
+
+    // Detects a camera-attached static operator/tripod/selfie-stick silhouette anchored to the
+    // bottom/nadir border across a sequence of RGB frames. Returns a CPU uint8 [mask_h, mask_w]
+    // valid-pixel mask (255 = valid scene, 0 = masked occluder), or invalid tensor if none detected.
+    [[nodiscard]] core::Tensor detectStaticOperatorTripodMask(
+        const std::vector<core::Tensor>& frames_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Detects moving foreground objects between two consecutive RGB frames using ego-motion-
+    // compensated block residual + morphological connected-component filtering. Returns a CPU
+    // uint8 [mask_h, mask_w] valid-pixel mask (255 = static scene, 0 = dynamic foreground), or
+    // invalid tensor if no significant dynamic region is detected.
+    [[nodiscard]] core::Tensor detectDynamicMotionMask(
+        const core::Tensor& prev_rgb_u8,
+        const core::Tensor& curr_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Stateful online masker maintaining per-lens previous frames and static operator/tripod
+    // accumulators to synthesize valid-pixel masks before tracking and depth fusion.
+    class AutoDynamicMasker {
+    public:
+        explicit AutoDynamicMasker(AutoMaskOptions options = {});
+
+        // Synthesizes automatic static-occluder + dynamic-object valid mask for `rgb_u8` and
+        // composes (logical AND) with `existing_valid_mask` (if valid) at native image resolution.
+        [[nodiscard]] core::Tensor processFrame(size_t lens,
+                                                const core::Tensor& rgb_u8,
+                                                const core::Tensor& existing_valid_mask = {});
+
+        void reset();
+
+    private:
+        struct LensState {
+            core::Tensor prev_rgb;
+            std::vector<core::Tensor> warmup_frames;
+            core::Tensor cached_static_mask;
+            bool static_evaluated = false;
+        };
+        AutoMaskOptions options_;
+        std::vector<LensState> lenses_;
+    };
+
 } // namespace lfs::slam

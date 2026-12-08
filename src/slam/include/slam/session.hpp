@@ -12,6 +12,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <io/capture_range.hpp>
+#include <io/loader.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,6 +121,7 @@ namespace lfs::slam {
         double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
+        bool auto_dynamic_mask = true;                        // Automatic pre-tracking & pre-depth dynamic-object and operator/tripod masking.
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
 
@@ -631,6 +633,19 @@ namespace lfs::slam {
                                        uint64_t sparse_finished_ns = 0, uint64_t surface_finished_ns = 0) const;
         void recordSurfaceConsumption(uint64_t depth_revision) const;
         void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 4000000) const;
+
+        struct InMemoryDatasetResult {
+            io::LoadResult load_result;
+            size_t camera_count = 0;
+            size_t point_count = 0;
+            size_t mask_count = 0;
+            std::filesystem::path staging_root;
+        };
+        // Zero-copy in-memory SLAM -> 3DGS handoff payload bypassing disk COLMAP .bin/.ply round-trip.
+        // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.
+        [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
+            const std::filesystem::path& image_cache_dir = {},
+            size_t max_points = 0) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;
