@@ -706,6 +706,10 @@ namespace lfs::core {
             // Tersus capture directory, or mono/dual image-sequence directory).
             std::optional<std::filesystem::path> slam_capture_path = std::nullopt;
 
+            // --slam mode: run headless SLAM pose estimation and export COLMAP to
+            // dataset.output_path without launching the GUI or starting 3DGS training.
+            bool slam_only = false;
+
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty
             // save_project_path saves into the bound project destination.

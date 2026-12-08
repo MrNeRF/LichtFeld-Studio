@@ -759,6 +759,7 @@ namespace {
                 "EXAMPLES:\n"
                 "lichtfeld-studio -d ./data -o ./output\n"
                 "lichtfeld-studio --headless -d ./data -o ./output --export ply\n"
+                "lichtfeld-studio --slam -d ./capture -o ./colmap_out\n"
                 "lichtfeld-studio batch-train ./datasets/ -o ./outputs/ --strategy mrnf --iter 30000\n"
                 "lichtfeld-studio batch-train --manifest batch.json\n"
                 "lichtfeld-studio -v session.licht\n"
@@ -787,6 +788,7 @@ namespace {
             ::args::ValueFlag<std::string> view_ply(mode_group, "path", "View file(s). Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
             ::args::ValueFlag<std::string> resume_checkpoint(mode_group, "checkpoint", "Resume training from a .resume checkpoint or .licht project", {"resume"});
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
+            ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::CompletionFlag completion(parser, {"complete"});
 
             // =============================================================================
@@ -1230,9 +1232,44 @@ namespace {
 #endif
             const std::optional<int> per_launch_mcp_port =
                 mcp_port ? std::optional<int>(::args::get(mcp_port)) : std::nullopt;
-            if (per_launch_mcp_port && (headless || render_camera_path)) {
+            if (per_launch_mcp_port && (headless || render_camera_path || slam_only)) {
                 return std::unexpected(
                     "ERROR: --mcp-port is not supported in headless mode; enable the GUI");
+            }
+
+            if (slam_only) {
+                if (view_ply || render_camera_path || import_cameras || resume_checkpoint ||
+                    temporal_training || init_path || tcp_connection) {
+                    return std::unexpected(
+                        "ERROR: --slam cannot be combined with --view, --render-camera-path, --import-cameras, --resume, --temporal, --init, or --tcp-connection");
+                }
+                const bool has_slam_data = data_path && !::args::get(data_path).empty();
+                const bool has_slam_out = output_path && !::args::get(output_path).empty();
+                if (!has_slam_data || !has_slam_out) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam requires both --data-path and --output-path to process poses and write COLMAP\n\n{}",
+                        parser.Help()));
+                }
+                const auto resolved_capture =
+                    lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)));
+                if (!resolved_capture) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam requires a SLAM capture --data-path (.mp4, .mov, .insv, .osv, .mcap, capture directory, or image-sequence directory): '{}'",
+                        ::args::get(data_path)));
+                }
+                params.slam_only = true;
+                params.slam_capture_path = *resolved_capture;
+                params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                params.dataset.output_path_explicit = true;
+                if (create_output_directory && !validate_only) {
+                    if (auto error = ensure_training_output_directory(params.dataset.output_path))
+                        return std::unexpected(*error);
+                }
+                return std::make_tuple(
+                    ParseResult::Success,
+                    std::function<void()>([&params]() {
+                        params.optimization.headless = true;
+                    }));
             }
 
             // Viewer mode: file or directory. Bare positional paths are rewritten to
