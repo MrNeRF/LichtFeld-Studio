@@ -9,6 +9,7 @@
 #include <Eigen/Core>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <optional>
 #include <stdexcept>
@@ -28,10 +29,11 @@ namespace lfs::slam::engine {
             m.is_rig_ = false;
             m.sensor_count_ = 1;
             m.mono_ = cal;
-            m.mono_cameras_.reserve(255);
-            m.mono_initial_cameras_.reserve(255);
-            m.mono_cameras_.push_back(cal);
-            m.mono_initial_cameras_.push_back(cal);
+            m.mono_cameras_.resize(kMaxMonoCameras);
+            m.mono_initial_cameras_.resize(kMaxMonoCameras);
+            m.mono_cameras_[0] = cal;
+            m.mono_initial_cameras_[0] = cal;
+            m.mono_count_.store(1, std::memory_order_release);
             m.width_[0] = cal.width;
             m.height_[0] = cal.height;
             m.focal_[0] = 0.5 * (cal.fx + cal.fy);
@@ -46,6 +48,8 @@ namespace lfs::slam::engine {
         // Registers a monocular calibration for multi-video captures.
         // Matches against both current (possibly BA-refined) and initial calibrations so
         // identical cameras in a multi-video rig share one camera model and refined intrinsics.
+        // Safe to call concurrently with background readers because slots are pre-allocated and
+        // published via release/acquire semantics on mono_count_.
         uint8_t addMonoCalibration(const Calibration& cal) {
             if (is_rig_)
                 return 0;
@@ -61,38 +65,43 @@ namespace lfs::slam::engine {
                        approx(existing.k[1], cal.k[1]) && approx(existing.k[2], cal.k[2]) &&
                        approx(existing.k[3], cal.k[3]);
             };
-            for (size_t i = 0; i < mono_cameras_.size(); ++i) {
-                if (matches(mono_cameras_[i]) ||
-                    (i < mono_initial_cameras_.size() && matches(mono_initial_cameras_[i]))) {
+            const size_t count = mono_count_.load(std::memory_order_acquire);
+            for (size_t i = 0; i < count; ++i) {
+                if (matches(mono_cameras_[i]) || matches(mono_initial_cameras_[i])) {
                     return static_cast<uint8_t>(i);
                 }
             }
-            if (mono_cameras_.size() >= 255)
+            if (count >= kMaxMonoCameras)
                 throw std::runtime_error("Multi-video SLAM supports at most 255 distinct monocular camera models");
-            if (mono_cameras_.capacity() < 255) {
-                mono_cameras_.reserve(255);
-                mono_initial_cameras_.reserve(255);
+            if (mono_cameras_.size() < kMaxMonoCameras) {
+                mono_cameras_.resize(kMaxMonoCameras);
+                mono_initial_cameras_.resize(kMaxMonoCameras);
             }
-            mono_cameras_.push_back(cal);
-            mono_initial_cameras_.push_back(cal);
-            if (mono_cameras_.size() == 1) {
+            mono_cameras_[count] = cal;
+            mono_initial_cameras_[count] = cal;
+            if (count == 0) {
                 mono_ = cal;
                 width_[0] = cal.width;
                 height_[0] = cal.height;
                 focal_[0] = 0.5 * (cal.fx + cal.fy);
             }
-            return static_cast<uint8_t>(mono_cameras_.size() - 1);
+            mono_count_.store(count + 1, std::memory_order_release);
+            return static_cast<uint8_t>(count);
         }
 
         void setMonoCalibration(const Calibration& cal, unsigned s = 0) {
             if (is_rig_)
                 return;
-            if (s == 0 && mono_cameras_.empty()) {
-                mono_cameras_.reserve(255);
-                mono_initial_cameras_.reserve(255);
-                mono_cameras_.push_back(cal);
-                mono_initial_cameras_.push_back(cal);
-            } else if (s < mono_cameras_.size()) {
+            const size_t count = mono_count_.load(std::memory_order_acquire);
+            if (s == 0 && count == 0) {
+                if (mono_cameras_.size() < kMaxMonoCameras) {
+                    mono_cameras_.resize(kMaxMonoCameras);
+                    mono_initial_cameras_.resize(kMaxMonoCameras);
+                }
+                mono_cameras_[0] = cal;
+                mono_initial_cameras_[0] = cal;
+                mono_count_.store(1, std::memory_order_release);
+            } else if (s < count) {
                 mono_cameras_[s] = cal;
             }
             if (s == 0) {
@@ -125,9 +134,9 @@ namespace lfs::slam::engine {
 
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
-        [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_cameras_.size(); }
+        [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_count_.load(std::memory_order_acquire); }
         [[nodiscard]] bool usesSensor(unsigned s) const {
-            return is_rig_ ? (s < sensor_count_ && sensor_active_[s]) : (s < mono_cameras_.size());
+            return is_rig_ ? (s < sensor_count_ && sensor_active_[s]) : (s < mono_count_.load(std::memory_order_acquire));
         }
         [[nodiscard]] int width(unsigned s = 0) const {
             return is_rig_ ? width_[s] : monoCalibration(s).width;
@@ -147,7 +156,7 @@ namespace lfs::slam::engine {
             return sensor_origin_in_rig_[is_rig_ ? s : 0u];
         }
         [[nodiscard]] const Calibration& monoCalibration(unsigned s = 0) const {
-            if (s < mono_cameras_.size())
+            if (s < mono_count_.load(std::memory_order_acquire))
                 return mono_cameras_[s];
             return mono_;
         }
@@ -423,11 +432,26 @@ namespace lfs::slam::engine {
         }
 
     private:
+        static constexpr size_t kMaxMonoCameras = 255;
+        struct CopyableAtomicSize {
+            std::atomic<size_t> value{0};
+            CopyableAtomicSize() = default;
+            CopyableAtomicSize(const CopyableAtomicSize& other)
+                : value(other.value.load(std::memory_order_acquire)) {}
+            CopyableAtomicSize& operator=(const CopyableAtomicSize& other) {
+                value.store(other.value.load(std::memory_order_acquire), std::memory_order_release);
+                return *this;
+            }
+            size_t load(std::memory_order order = std::memory_order_seq_cst) const { return value.load(order); }
+            void store(size_t v, std::memory_order order = std::memory_order_seq_cst) { value.store(v, order); }
+        };
+
         bool is_rig_ = false;
         unsigned sensor_count_ = 1;
         Calibration mono_;
         std::vector<Calibration> mono_cameras_;
         std::vector<Calibration> mono_initial_cameras_;
+        CopyableAtomicSize mono_count_;
         rig::RigFrontendOptions rig_;
         std::array<int, 2> width_{0, 0};
         std::array<int, 2> height_{0, 0};

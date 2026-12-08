@@ -10,6 +10,7 @@
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
 #include "sift_matcher.hpp"
+#include "submap_merge.hpp"
 #include "tracker.hpp"
 #include "video.hpp"
 #include <algorithm>
@@ -1322,6 +1323,24 @@ namespace lfs::slam {
                     return;
                 }
                 options.resolveDepthDefaults();
+                if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
+                    state.message = std::format("Pre-scanning {} clips for overlap and camera grouping", clip_paths.size());
+                    publish(state);
+                    const auto prescan_inputs = buildClipPreScanInputs(clip_paths, options, stop, 3);
+                    const auto prescan = preScanClips(prescan_inputs);
+                    if (prescan.ordered_indices.size() == clip_paths.size()) {
+                        std::vector<std::filesystem::path> reordered;
+                        reordered.reserve(clip_paths.size());
+                        for (const size_t idx : prescan.ordered_indices)
+                            reordered.push_back(clip_paths[idx]);
+                        clip_paths = std::move(reordered);
+                        options.videos = clip_paths;
+                        options.video = clip_paths.front();
+                        state.source_video_paths = clip_paths;
+                        LOG_INFO("Multi-video pre-scan ordered {} clips ({} overlap edges, {} simultaneous groups)",
+                                 clip_paths.size(), prescan.overlap_edges.size(), prescan.simultaneous_groups.size());
+                    }
+                }
                 VideoOptions video_options;
                 video_options.decoder = options.decoder == "software" ? VideoDecoder::Software : options.decoder == "nvdec" ? VideoDecoder::NVDEC
                                                                                                                             : VideoDecoder::Auto;
@@ -1331,7 +1350,11 @@ namespace lfs::slam {
                 video_options.causal_replay = options.realtime;
                 video_options.sequence_fps = options.target_fps;
 
-                const auto timeline = resolveClipTimeline(metadata.report, clip_paths, std::max(1.0, options.target_fps));
+                const auto refreshed_metadata =
+                    (clip_paths.size() > 1 && options.auto_order_clips)
+                        ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
+                        : metadata;
+                const auto timeline = resolveClipTimeline(refreshed_metadata.report, clip_paths, std::max(1.0, options.target_fps));
                 std::vector<double> probed_offsets(clip_paths.size(), 0.0);
                 std::vector<size_t> clip_start_frames(clip_paths.size(), 0);
                 std::vector<double> clip_fps_list(clip_paths.size(), std::max(1.0, options.target_fps));
@@ -1343,6 +1366,70 @@ namespace lfs::slam {
                     total_duration += timeline[i].duration;
                 }
                 const bool has_valid_clip_timeline = clip_paths.size() > 1 && total_duration > 0.0;
+
+                // Parallel submap tracking across 2..4 workers sharing SlamGpuService for offline
+                // multi-video sets or explicitly split long recordings.
+                const int requested_parallel_workers =
+                    options.parallel_submap_workers == 0
+                        ? ((!options.realtime && clip_paths.size() >= 2) ? std::min<int>(4, int(clip_paths.size())) : 1)
+                        : std::clamp(options.parallel_submap_workers, 1, 4);
+                const bool can_run_parallel_submaps =
+                    !options.realtime && requested_parallel_workers >= 2 && options.start_timestamp <= 0.0 &&
+                    options.range.isDefault(total_duration) &&
+                    (clip_paths.size() >= 2 || total_duration >= 20.0);
+                if (can_run_parallel_submaps && !stop.stop_requested()) {
+                    std::vector<VideoChunkPlan> chunks;
+                    if (clip_paths.size() >= 2) {
+                        chunks.reserve(clip_paths.size());
+                        for (size_t i = 0; i < clip_paths.size(); ++i) {
+                            chunks.push_back(VideoChunkPlan{
+                                i, i, clip_paths[i], 0.0, 0.0, probed_offsets[i], 0.0, 0.0});
+                        }
+                    } else {
+                        chunks = planOverlappingChunks(clip_paths.front(), total_duration, requested_parallel_workers, 3.0);
+                    }
+                    state.duration = total_duration;
+                    state.phase = SlamPhase::Tracking;
+                    state.state = "Tracking";
+                    state.message = std::format("Tracking {} submaps across {} workers",
+                                                chunks.size(), std::min<size_t>(size_t(requested_parallel_workers), chunks.size()));
+                    state.startup_progress = 1.0;
+                    publish(state);
+
+                    const auto par = runParallelSubmapTracking(
+                        chunks, options, requested_parallel_workers, stop,
+                        [&](const size_t done, const size_t total, const std::string& msg) {
+                            state.message = msg;
+                            state.timestamp = total_duration * (double(done) / double(std::max<size_t>(1, total)));
+                            publish(state);
+                        });
+                    populateSnapshotFromMergedMap(par, state);
+                    publish(state);
+
+                    if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                        state.state = "Adding depth";
+                        publish(state);
+                        const auto drain_begin = Clock::now();
+                        try {
+                            addDepthDetail(state, options.depth_weights, stop, [&] { publish(state); }, options.depth_tokens);
+                        } catch (const std::exception& error) {
+                            LOG_ERROR("Parallel submap depth pass failed: {}", error.what());
+                            state.depth_error = error.what();
+                        }
+                        state.final_depth_drain_seconds = seconds(drain_begin);
+                        state.state = "Tracking";
+                    }
+                    state.preview = {};
+                    state.preview_right = {};
+                    state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+                    state.message = stop.stop_requested()
+                                        ? "Tracking stopped"
+                                        : std::format("Merged {} submaps ({} fused landmarks)",
+                                                      par.merge_report.submaps_merged,
+                                                      par.merge_report.landmarks_fused);
+                    finish_run();
+                    return;
+                }
 
                 const double initial_seek_time =
                     options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
@@ -1906,6 +1993,8 @@ namespace lfs::slam {
             throw std::invalid_argument("Final sparse BA budget must be 0-120 seconds");
         if (!std::isfinite(options.sparse_publish_interval) || options.sparse_publish_interval < 0)
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
+        if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
+            throw std::invalid_argument("parallel_submap_workers must be between 0 (auto) and 4");
         applyTrackingSessionOptions(options);
         if (snapshot()->running)
             throw std::runtime_error("Stop the current tracking session first");

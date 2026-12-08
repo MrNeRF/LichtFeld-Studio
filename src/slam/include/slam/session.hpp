@@ -112,6 +112,8 @@ namespace lfs::slam {
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;
         double sparse_publish_interval = 0.1;                 // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
+        int parallel_submap_workers = 0;                      // 0=auto (parallel for offline multi-video), 1=sequential, 2..4=parallel submap workers.
+        bool auto_order_clips = true;                         // Fast multi-video pre-scan (timestamps/GPS/PlaceDB) to order overlapping clips.
         double rig_display_interval_s = 0.5;                  // Periodic rig display sample interval.
         int rig_face_size = 512;                              // Rectified cubemap face extent for dual-fisheye depth & export.
         size_t maximum_frames = 0;                            // Optional frame limit; zero means the entire source.

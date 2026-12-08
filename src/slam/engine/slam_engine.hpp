@@ -104,8 +104,9 @@ namespace lfs::slam::engine {
         TrackingMetrics processFrame(FrameData& frame);
 
         // Transition to a new independent video clip inside the same unified map.
-        // Drains pending mapping/loop work from the previous clip, resets frame-to-frame
-        // continuity without clearing the map, and optionally registers a monocular
+        // Non-blocking: allows pending async mapping/loop work from the previous clip to
+        // continue draining in the background while immediately resetting foreground
+        // continuity without clearing the map, and optionally registering a monocular
         // calibration for the new clip (returning its camera index in CameraModel).
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr);
 

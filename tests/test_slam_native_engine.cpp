@@ -21,6 +21,7 @@
 #include "rig_self_calibration.hpp"
 #include "rig_video.hpp"
 #include "sift_matcher.hpp"
+#include "submap_merge.hpp"
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
@@ -3010,4 +3011,366 @@ TEST(SharedGpuService, MogeLeaseLifecycleAndErrorRecovery) {
             std::runtime_error);
     }
     EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases);
+}
+
+TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras) {
+    auto make_sig = [](const std::vector<size_t>& active_bins) {
+        PlaceDatabase::Signature sig{};
+        sig.fill(0.0f);
+        const float w = 1.0f / std::sqrt(float(std::max<size_t>(1, active_bins.size())));
+        for (const size_t b : active_bins)
+            sig[b % sig.size()] = w;
+        return sig;
+    };
+
+    // Scrambled clips:
+    //   0 & 2: simultaneous dual-camera recordings (overlapping time + nearby GPS + strong visual overlap)
+    //   3: overlaps visually with clip 2 (later time)
+    //   1: overlaps visually with clip 3 (still later)
+    std::vector<ClipPreScanInput> clips(4);
+    clips[0].path = "cam_a.mp4";
+    clips[0].start_epoch_s = 1700000000.0;
+    clips[0].duration_s = 30.0;
+    clips[0].gps_enu_anchor = Eigen::Vector3d(0.0, 0.0, 0.0);
+    clips[0].visual_signatures = {make_sig({1, 2, 3, 4, 5, 6})};
+
+    clips[1].path = "clip_tail.mp4";
+    clips[1].start_epoch_s = 1700000100.0;
+    clips[1].duration_s = 25.0;
+    clips[1].gps_enu_anchor = Eigen::Vector3d(40.0, 0.0, 0.0);
+    clips[1].visual_signatures = {make_sig({20, 21, 22, 23, 24, 25})};
+
+    clips[2].path = "cam_b.mp4";
+    clips[2].start_epoch_s = 1700000005.0;
+    clips[2].duration_s = 30.0;
+    clips[2].gps_enu_anchor = Eigen::Vector3d(1.5, 0.5, 0.0);
+    clips[2].visual_signatures = {make_sig({1, 2, 3, 4, 10, 11})};
+
+    clips[3].path = "clip_mid.mp4";
+    clips[3].start_epoch_s = 1700000045.0;
+    clips[3].duration_s = 35.0;
+    clips[3].gps_enu_anchor = Eigen::Vector3d(18.0, 0.0, 0.0);
+    clips[3].visual_signatures = {make_sig({10, 11, 12, 20, 21, 22})};
+
+    const auto res = preScanClips(clips);
+    ASSERT_EQ(res.ordered_indices.size(), 4u);
+    std::vector<size_t> sorted = res.ordered_indices;
+    std::sort(sorted.begin(), sorted.end());
+    EXPECT_EQ(sorted, (std::vector<size_t>{0, 1, 2, 3}));
+
+    // Simultaneous group {0, 2} must be detected.
+    ASSERT_EQ(res.simultaneous_groups.size(), 1u);
+    EXPECT_EQ(res.simultaneous_groups[0], (std::vector<size_t>{0, 2}));
+
+    // Clip 1 only links to clip 3, so clip 3 must appear before clip 1 in the auto-ordered sequence.
+    const auto pos1 = std::find(res.ordered_indices.begin(), res.ordered_indices.end(), 1u) - res.ordered_indices.begin();
+    const auto pos3 = std::find(res.ordered_indices.begin(), res.ordered_indices.end(), 3u) - res.ordered_indices.begin();
+    EXPECT_LT(pos3, pos1);
+
+    // Overlap edges sorted descending.
+    ASSERT_FALSE(res.overlap_edges.empty());
+    for (size_t i = 1; i < res.overlap_edges.size(); ++i)
+        EXPECT_GE(res.overlap_edges[i - 1].combined_score, res.overlap_edges[i].combined_score);
+}
+
+TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
+    const auto chunks = planOverlappingChunks("long_walk.mp4", 120.0, 3, 4.0);
+    ASSERT_EQ(chunks.size(), 3u);
+    EXPECT_DOUBLE_EQ(chunks.front().local_start_s, 0.0);
+    EXPECT_DOUBLE_EQ(chunks.back().local_end_s, 120.0);
+    for (size_t i = 1; i < chunks.size(); ++i) {
+        EXPECT_GT(chunks[i - 1].local_end_s, chunks[i].local_start_s);
+        EXPECT_NEAR(chunks[i - 1].local_end_s - chunks[i].local_start_s, 4.0, 1e-6);
+    }
+
+    // Worker count clamped to [2, 4].
+    EXPECT_EQ(planOverlappingChunks("long_walk.mp4", 80.0, 9, 3.0).size(), 4u);
+    EXPECT_EQ(planOverlappingChunks("long_walk.mp4", 80.0, 1, 3.0).size(), 2u);
+    // Degenerate duration falls back to single chunk.
+    EXPECT_EQ(planOverlappingChunks("short.mp4", 0.0, 3, 3.0).size(), 1u);
+}
+
+namespace {
+    TrackedSubmap buildSyntheticSubmap(
+        const uint32_t submap_id,
+        const CameraModel& cam,
+        const std::vector<SE3>& true_poses_cw,
+        const std::vector<Eigen::Vector3d>& true_points,
+        const std::vector<QuantizedDesc>& point_descs,
+        const Sim3& S_sub_from_world,
+        const double pixel_noise_sigma,
+        const uint64_t rng_seed) {
+        std::mt19937_64 rng(rng_seed);
+        std::normal_distribution<double> px_noise(0.0, pixel_noise_sigma);
+
+        TrackedSubmap sub;
+        sub.submap_id = submap_id;
+        sub.clip_id = submap_id;
+        sub.camera = cam;
+        sub.map = std::make_unique<SlamMap>();
+
+        const Sim3 S_world_from_sub = S_sub_from_world.inverse();
+        auto warp_pose = [&](const SE3& pose_cw_world) -> SE3 {
+            const Eigen::Matrix3d R_cw_sub = orthonormalizeSO3(pose_cw_world.R * S_sub_from_world.R.transpose());
+            const Eigen::Vector3d c_sub = S_sub_from_world * pose_cw_world.center();
+            return SE3{R_cw_sub, -(R_cw_sub * c_sub)};
+        };
+        (void)S_world_from_sub;
+
+        std::vector<uint32_t> lm_ids(true_points.size(), 0);
+        for (size_t i = 0; i < true_points.size(); ++i) {
+            const Eigen::Vector3d p_sub = S_sub_from_world * true_points[i];
+            auto lm = sub.map->createLandmark(p_sub, 1, {0.5f, 0.6f, 0.7f});
+            lm->descriptor = point_descs[i];
+            lm_ids[i] = lm->id;
+        }
+
+        uint32_t prev_kf_id = 0;
+        for (size_t k = 0; k < true_poses_cw.size(); ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = (uint64_t(submap_id) << 32) | uint64_t(k);
+            kf->clip_id = submap_id;
+            kf->timestamp = double(submap_id) * 10.0 + double(k) * 0.5;
+            kf->pose_cw = warp_pose(true_poses_cw[k]);
+
+            std::vector<uint32_t> obs_lms;
+            for (size_t pi = 0; pi < true_points.size(); ++pi) {
+                const Eigen::Vector3d p_cam = true_poses_cw[k] * true_points[pi];
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, p_cam, uv, true, 12.0))
+                    continue;
+                uv.x() += px_noise(rng);
+                uv.y() += px_noise(rng);
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                obs.sensor = 0;
+                obs.physical_group = uint32_t(kf->observations.size());
+                obs.raw_index = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), point_descs[pi].begin(), point_descs[pi].end());
+                obs_lms.push_back(lm_ids[pi]);
+            }
+            kf->landmark_ids.assign(kf->observations.size(), 0);
+            kf->grids[0].build(kf->observations, 0, cam.width(0), cam.height(0));
+            kf->place_sig = sub.map->place_db.computeSignature(kf->descriptors, kf->observations.size());
+            auto added = sub.map->addKeyframe(kf);
+            if (prev_kf_id != 0) {
+                added->spanning_parent = prev_kf_id;
+                if (auto pkf = sub.map->getKeyframe(prev_kf_id))
+                    pkf->spanning_children.insert(added->id);
+            }
+            for (size_t oi = 0; oi < obs_lms.size(); ++oi)
+                sub.map->addObservation(added->id, uint32_t(oi), obs_lms[oi]);
+            sub.map->updateCovisibility(added->id);
+            sub.map->recordTrackedPose(kf->frame_id, kf->timestamp, added->id, added->pose_cw, k == 0, submap_id, 0);
+            prev_kf_id = added->id;
+        }
+        for (const auto& [id, lm] : sub.map->landmarks) {
+            if (lm && !lm->erased)
+                sub.map->updateLandmarkGeometry(*lm);
+        }
+        return sub;
+    }
+
+    std::vector<QuantizedDesc> makeDistinctDescriptors(size_t count, uint64_t seed) {
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<float> uni(0.05f, 1.0f);
+        std::vector<QuantizedDesc> out(count);
+        for (size_t i = 0; i < count; ++i) {
+            std::array<float, kRootSiftDim> raw{};
+            float sum_sq = 0.0f;
+            for (size_t c = 0; c < kRootSiftDim; ++c) {
+                raw[c] = uni(rng);
+                sum_sq += raw[c] * raw[c];
+            }
+            const float inv = 1.0f / std::sqrt(std::max(1e-8f, sum_sq));
+            for (size_t c = 0; c < kRootSiftDim; ++c) {
+                const float q = std::round(std::clamp(raw[c] * inv, 0.0f, 1.0f) * kRootSiftQuantScale);
+                out[i][c] = static_cast<uint8_t>(std::clamp(q, 0.0f, 255.0f));
+            }
+        }
+        return out;
+    }
+} // namespace
+
+TEST(SubmapMerge, MergeSubmapsRecoversSim3AndFusesLandmarksWithGlobalBA) {
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Build 120 well-distributed 3D landmarks in front of a smooth arc of 9 cameras.
+    std::mt19937_64 rng(424242);
+    std::uniform_real_distribution<double> ux(-3.2, 5.2);
+    std::uniform_real_distribution<double> uy(-2.0, 2.0);
+    std::uniform_real_distribution<double> uz(4.5, 9.5);
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(120);
+    for (size_t i = 0; i < 120; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 998877);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 9; ++k) {
+        const double x = double(k) * 0.45;
+        const double yaw = -0.05 * double(k - 4);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.1 * std::sin(double(k)), 0.0);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+
+    // Submap 0 covers poses 0..4 in world frame.
+    // Submap 1 covers poses 3..8 (2 overlapping keyframes + 4 new keyframes) warped by an arbitrary Sim(3).
+    std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.45;
+    S_sub1_from_world.R = Eigen::AngleAxisd(22.0 * std::numbers::pi / 180.0, Eigen::Vector3d(0.3, 0.8, -0.4).normalized()).toRotationMatrix();
+    S_sub1_from_world.t = Eigen::Vector3d(1.8, -0.9, 2.3);
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.15, 101));
+    submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1_from_world, 0.15, 202));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 5.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+    EXPECT_GE(report.seam_matches, 1u);
+    EXPECT_GE(report.landmarks_fused, 40u);
+    EXPECT_TRUE(report.ba_applied);
+
+    // Every merged keyframe from Submap 1 must now match its ground-truth world pose closely.
+    size_t checked_b = 0;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        if (kf->clip_id != 1)
+            continue;
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        ASSERT_LT(local_k, poses_b.size());
+        const double pos_err = (kf->pose_cw.center() - poses_b[local_k].center()).norm();
+        const double rot_err_deg =
+            Eigen::AngleAxisd(kf->pose_cw.R * poses_b[local_k].R.transpose()).angle() * (180.0 / std::numbers::pi);
+        EXPECT_LT(pos_err, 0.03);
+        EXPECT_LT(rot_err_deg, 0.5);
+        ++checked_b;
+    }
+    EXPECT_EQ(checked_b, poses_b.size());
+
+    // Snapshot export helper must produce coherent cameras, sparse points, and trajectory.
+    ParallelSubmapResult par;
+    par.merged_map = std::make_unique<SlamMap>();
+    par.merged_map->moveDataFrom(std::move(merged_map));
+    par.merged_camera = merged_cam;
+    par.merge_report = report;
+    par.total_frames_processed = poses_a.size() + poses_b.size();
+    Snapshot snap;
+    populateSnapshotFromMergedMap(par, snap);
+    EXPECT_EQ(snap.keyframes, poses_a.size() + poses_b.size());
+    EXPECT_GE(snap.map_points, 60u);
+    EXPECT_TRUE(snap.points.is_valid());
+    EXPECT_TRUE(snap.point_normals.is_valid());
+    EXPECT_EQ(snap.trajectory.size(), poses_a.size() + poses_b.size());
+}
+
+TEST(SubmapMerge, MergeSubmapsFixedScaleSE3ForMetricRig) {
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(737373);
+    std::uniform_real_distribution<double> ux(-3.0, 4.5);
+    std::uniform_real_distribution<double> uy(-1.8, 1.8);
+    std::uniform_real_distribution<double> uz(4.5, 9.0);
+    std::vector<Eigen::Vector3d> true_pts;
+    for (size_t i = 0; i < 100; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 554433);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 7; ++k) {
+        const Eigen::Vector3d center(double(k) * 0.4, 0.0, 0.0);
+        all_poses.push_back(SE3{Eigen::Matrix3d::Identity(), -center});
+    }
+    std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 4);
+    std::vector<SE3> poses_b(all_poses.begin() + 2, all_poses.end());
+
+    Sim3 S_se3;
+    S_se3.s = 1.0;
+    S_se3.R = Eigen::AngleAxisd(30.0 * std::numbers::pi / 180.0, Eigen::Vector3d(-0.5, 0.7, 0.2).normalized()).toRotationMatrix();
+    S_se3.t = Eigen::Vector3d(-2.0, 1.5, 0.8);
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.1, 303));
+    submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_se3, 0.1, 404));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 5.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+    EXPECT_GE(report.landmarks_fused, 30u);
+
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        if (kf->clip_id != 1)
+            continue;
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        const double pos_err = (kf->pose_cw.center() - poses_b[local_k].center()).norm();
+        EXPECT_LT(pos_err, 0.03);
+    }
+}
+
+TEST(SubmapMerge, BeginNewClipIsNonBlockingWhileAsyncWorkersActive) {
+    const Calibration cal0 = makePinhole(1280, 720, 820.0);
+    const Calibration cal1 = makePinhole(1920, 1080, 1100.0);
+    const CameraModel cam = CameraModel::fromMono(cal0);
+
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = false; // Async mapper + loop threads active!
+    cfg.enable_loop_closure = true;
+    cfg.final_global_ba_budget_seconds = 0.0;
+    std::stop_source stop;
+    SlamEngine engine(cam, cfg, stop.get_token());
+
+    // Populate a synthetic keyframe in the map before transitioning clips.
+    {
+        std::lock_guard lock(engine.map().mutex);
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = 1;
+        kf->clip_id = 0;
+        kf->timestamp = 0.0;
+        engine.map().addKeyframe(kf);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint8_t idx = engine.beginNewClip(1, &cal1);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    EXPECT_EQ(idx, 1u);
+    EXPECT_EQ(engine.camera().monoCameraCount(), 2u);
+    EXPECT_LT(elapsed_ms, 25.0);
+    EXPECT_EQ(engine.map().numKeyframes(), 1u);
+    engine.stopWorkers();
 }
