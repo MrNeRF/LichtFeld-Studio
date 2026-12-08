@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "engine/map.hpp"
 
+#include "engine/geometry.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -595,6 +597,105 @@ namespace lfs::slam::engine {
             }
         }
         return rec.cached_pose_cw;
+    }
+
+    std::vector<SE3> SlamMap::resolveTrajectoryPoses() const {
+        const size_t n = trajectory.size();
+        std::vector<SE3> resolved(n);
+        if (n == 0)
+            return resolved;
+
+        std::vector<size_t> kf_indices;
+        kf_indices.reserve(keyframes.size());
+        for (size_t i = 0; i < n; ++i) {
+            const auto& rec = trajectory[i];
+            resolved[i] = resolvePose(rec);
+            if (rec.ref_kf_id != 0) {
+                if (const auto kf = getKeyframe(rec.ref_kf_id); kf && !kf->erased && kf->frame_id == rec.frame_id)
+                    kf_indices.push_back(i);
+            }
+        }
+        if (kf_indices.size() < 2)
+            return resolved;
+
+        // Sim(3)-consistent bidirectional SE(3) interval smoothing between consecutive surviving
+        // keyframes so Global BA / loop closure adjustments propagate continuously to non-KF frames
+        // while preserving exact high-frequency frame-to-frame camera motion.
+        for (size_t k = 0; k + 1 < kf_indices.size(); ++k) {
+            const size_t ia = kf_indices[k];
+            const size_t ib = kf_indices[k + 1];
+            if (ib <= ia + 1)
+                continue;
+            const auto& rec_a = trajectory[ia];
+            const auto& rec_b = trajectory[ib];
+            if (rec_a.clip_id != rec_b.clip_id)
+                continue;
+            bool segment_break = false;
+            for (size_t i = ia + 1; i <= ib; ++i) {
+                if (trajectory[i].starts_segment || trajectory[i].clip_id != rec_a.clip_id) {
+                    segment_break = true;
+                    break;
+                }
+            }
+            if (segment_break)
+                continue;
+
+            const auto kf_a = getKeyframe(rec_a.ref_kf_id);
+            const auto kf_b = getKeyframe(rec_b.ref_kf_id);
+            if (!kf_a || !kf_b || kf_a->erased || kf_b->erased)
+                continue;
+            const SE3& T_a_post = kf_a->pose_cw;
+            const SE3& T_b_post = kf_b->pose_cw;
+            const SE3& T_a_onl = rec_a.cached_pose_cw;
+            const SE3& T_b_onl = rec_b.cached_pose_cw;
+            if (!T_a_post.R.allFinite() || !T_a_post.t.allFinite() ||
+                !T_b_post.R.allFinite() || !T_b_post.t.allFinite() ||
+                !T_a_onl.R.allFinite() || !T_a_onl.t.allFinite() ||
+                !T_b_onl.R.allFinite() || !T_b_onl.t.allFinite())
+                continue;
+
+            const double d_onl = (T_b_onl.center() - T_a_onl.center()).norm();
+            const double d_post = (T_b_post.center() - T_a_post.center()).norm();
+            double s_ab = 1.0;
+            if (d_onl > 1e-4 && d_post > 1e-4 && std::isfinite(d_onl) && std::isfinite(d_post))
+                s_ab = std::clamp(d_post / d_onl, 0.25, 4.0);
+
+            // Check endpoint discrepancy under Sim(3) propagation; skip smoothing on huge reloc jumps.
+            SE3 dT_ba_onl = T_b_onl * T_a_onl.inverse();
+            dT_ba_onl.t *= s_ab;
+            const SE3 T_b_pred = dT_ba_onl * T_a_post;
+            const Eigen::Matrix<double, 6, 1> end_err = logSE3(T_b_post * T_b_pred.inverse());
+            const double end_rot_rad = end_err.head<3>().norm();
+            const double end_trans = (T_b_post.center() - T_b_pred.center()).norm();
+            if (!end_err.allFinite() || end_rot_rad > 0.35 || end_trans > std::max(0.75 * d_post, 0.25))
+                continue;
+
+            const double dt_ab = rec_b.timestamp - rec_a.timestamp;
+            const SE3 T_a_onl_inv = T_a_onl.inverse();
+            const SE3 T_b_onl_inv = T_b_onl.inverse();
+            for (size_t i = ia + 1; i < ib; ++i) {
+                const auto& rec = trajectory[i];
+                if (!rec.cached_pose_cw.R.allFinite() || !rec.cached_pose_cw.t.allFinite())
+                    continue;
+                const double alpha =
+                    (dt_ab > 1e-6)
+                        ? std::clamp((rec.timestamp - rec_a.timestamp) / dt_ab, 0.0, 1.0)
+                        : (double(i - ia) / double(ib - ia));
+                SE3 dT_ia = rec.cached_pose_cw * T_a_onl_inv;
+                SE3 dT_ib = rec.cached_pose_cw * T_b_onl_inv;
+                dT_ia.t *= s_ab;
+                dT_ib.t *= s_ab;
+                const SE3 P_fwd = dT_ia * T_a_post;
+                const SE3 P_bwd = dT_ib * T_b_post;
+                const Eigen::Matrix<double, 6, 1> xi = logSE3(P_bwd * P_fwd.inverse());
+                if (!xi.allFinite())
+                    continue;
+                const SE3 blended = expSE3(alpha * xi) * P_fwd;
+                if (blended.R.allFinite() && blended.t.allFinite())
+                    resolved[i] = blended;
+            }
+        }
+        return resolved;
     }
 
     size_t SlamMap::compactHistoricalKeyframes(const size_t keep_recent) {

@@ -426,7 +426,7 @@ namespace lfs::python {
                     for (const uint32_t id : proposal.selected_camera_ids)
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
-                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 2.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to lsfm-comparable ~2 fps target).")
+                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 6.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).")
             .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const nb::object& frame_selection) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
@@ -605,8 +605,15 @@ namespace lfs::python {
                     result["depth_pending_views"] = s->depth_pending_views;
                     result["surface_consolidation_seconds"] = s->surface_consolidation_seconds;
                     result["surface_consolidation_peak_extra_bytes"] = s->surface_consolidation_peak_extra_bytes;
+                    result["surface_consolidation_minor_mode_removed"] = s->surface_consolidation_minor_mode_removed;
+                    result["surface_consolidation_free_space_removed"] = s->surface_consolidation_free_space_removed;
                     result["surface_carving_seconds"] = s->surface_carving_seconds;
                     result["surface_carving_peak_extra_bytes"] = s->surface_carving_peak_extra_bytes;
+                    result["surface_carving_see_through_removed"] = s->surface_carving_see_through_removed;
+                    result["surface_carving_tube_removed"] = s->surface_carving_tube_removed;
+                    result["surface_carving_tube_radius"] = s->surface_carving_tube_radius;
+                    result["surface_carving_clearance"] = s->surface_carving_clearance;
+                    result["surface_carving_height"] = s->surface_carving_height;
                     result["learned_depth_refinement_attempts"] = s->learned_depth_refinement_attempts;
                     result["learned_depth_refinement_skipped"] = s->learned_depth_refinement_skipped;
                     result["depth_revision"] = s->depth_revision;

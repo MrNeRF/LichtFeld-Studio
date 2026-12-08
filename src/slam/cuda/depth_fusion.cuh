@@ -78,8 +78,11 @@ namespace lfs::slam {
         bool carve_incidence_margin = true;
         int carve_dense_neighbors = 8;
         float carve_dense_normal_dot = .9f;
-        int carve_dense_override_see_through = 6;
-        float carve_dense_override_ratio = 2.5f;
+        int carve_dense_override_see_through = 5;
+        float carve_dense_override_ratio = 1.05f;
+        bool carve_photometric = true;
+        int carve_photo_min_contra = 4;
+        float carve_photo_contra_ratio = 1.15f;
         glm::vec3 up_hint{0, 0, 0};
     };
 
@@ -153,6 +156,7 @@ namespace lfs::slam {
         void clearContributionCache();
         void setHashMemoryBudgetBytes(size_t bytes) { hash_memory_budget_bytes_ = bytes; }
         size_t hashMemoryBudgetBytes() const { return hash_memory_budget_bytes_; }
+        void setUpHint(glm::vec3 up);
         bool empty() const { return !ready_ || fused_views_ == 0; }
         float voxel_size() const { return voxel_size_; }
         float scene_span() const { return scene_span_; }
@@ -212,6 +216,7 @@ namespace lfs::slam {
         int allocation_attempts_ = 0;
         bool ready_ = false;
         DepthFusionConsistency consistency_;
+        glm::vec3 up_hint_{0, 0, 0};
         std::shared_ptr<DepthFusionContributionCache> contribution_cache_;
         size_t reused_source_views_ = 0, recomputed_source_views_ = 0;
     };

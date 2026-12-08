@@ -704,6 +704,10 @@ class CaptureTimelinePanel(Panel):
     def _status_text() -> str:
         s = controller_mod.get()
         if s.timeline_mode == "match":
+            if str(s.snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+                dm = str(s.snap.get("depth_message") or "").strip()
+                if dm:
+                    return dm
             return str(s.snap.get("message") or "")
         if s.timeline_mode == "mask":
             tracked = s.tracked_mask_count()

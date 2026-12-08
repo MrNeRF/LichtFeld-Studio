@@ -114,6 +114,8 @@ namespace lfs::slam {
             to.depth_accepted = from.depth_accepted;
             to.depth_seconds = from.depth_seconds;
             to.depth_message = from.depth_message;
+            if (to.state == "Draining depth" && !from.depth_message.empty())
+                to.message = from.depth_message;
             to.depth_error = from.depth_error;
             to.depth_map_version = from.depth_map_version;
             to.depth_surface_stale = from.depth_surface_stale;
@@ -172,6 +174,8 @@ namespace lfs::slam {
             to.depth_accepted = from.depth_accepted;
             to.depth_seconds = from.depth_seconds;
             to.depth_message = from.depth_message;
+            if (to.state == "Draining depth" && !from.depth_message.empty())
+                to.message = from.depth_message;
             to.depth_error = from.depth_error;
             to.depth_map_version = from.depth_map_version;
             to.depth_surface_stale = from.depth_surface_stale;
@@ -615,13 +619,18 @@ namespace lfs::slam {
                 poll();
             }
             double depthAdmissionGap(const Snapshot& snapshot) const {
-                if (snapshot.lens_count != 2)
-                    return kDepthAdmissionGapSeconds;
                 const double effective_duration =
                     (owner.last_options.maximum_frames && owner.last_options.target_fps > 0)
                         ? std::min(snapshot.duration > 0 ? snapshot.duration : 1e9,
                                    double(owner.last_options.maximum_frames) / owner.last_options.target_fps)
                         : snapshot.duration;
+                if (snapshot.lens_count != 2) {
+                    const double scaled =
+                        (std::isfinite(effective_duration) && effective_duration > 0.0)
+                            ? (effective_duration / 32.0)
+                            : kDepthAdmissionGapSeconds;
+                    return std::max(kDepthAdmissionGapSeconds, scaled);
+                }
                 return std::max(kRigDrainMinGapSeconds, std::max(1.50, effective_duration / 60.) * drain_gap_scale);
             }
             void drain(const Snapshot& input, double budget) {
@@ -843,8 +852,12 @@ namespace lfs::slam {
                                                            link.origin == ObservationOrigin::Sequential,
                                                            link.origin == ObservationOrigin::Loop, link.empirical_weight});
                             NvtxRange admit_range("depth.admit");
-                            const int admission_slots = leftover_drain ? int(kDepthDrainInferencesPerStep) : 2;
+                            constexpr size_t kMonoMaxAdmittedDepthViews = 48;
+                            const int admission_slots =
+                                leftover_drain ? (job.state.lens_count == 2 ? int(kDepthDrainInferencesPerStep) : 8) : 2;
                             for (int slot = 0; slot < admission_slots; ++slot) {
+                                if (job.state.lens_count != 2 && admitted.size() >= kMonoMaxAdmittedDepthViews)
+                                    break;
                                 const auto pick = rigSelectDepthAdmission(admission_cameras, admitted, admission_links,
                                                                           revisit_depth_pair[0], revisit_depth_pair[1], gap, last_admitted_time, rig_last_admitted_time,
                                                                           prefer_provenance_admission, job.state.depth_admission_keyframes);
@@ -1232,6 +1245,7 @@ namespace lfs::slam {
             publish(state);
             if (!stop.stop_requested() && depth) {
                 state.state = "Draining depth";
+                state.message = state.depth_message.empty() ? "Estimating leftover depth views..." : state.depth_message;
                 publish(state);
                 const auto depth_begin = Clock::now();
                 depth->drain(state, options.final_drain_budget_seconds);
@@ -2367,6 +2381,7 @@ namespace lfs::slam {
                 publish(state);
                 if (!stop.stop_requested() && depth) {
                     state.state = "Draining depth";
+                    state.message = state.depth_message.empty() ? "Estimating leftover depth views..." : state.depth_message;
                     publish(state);
                     const auto drain_begin = Clock::now();
                     depth->drain(state, options.final_drain_budget_seconds);

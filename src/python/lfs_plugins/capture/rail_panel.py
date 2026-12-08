@@ -634,6 +634,11 @@ class CaptureRailPanel(Panel):
             rp = float(snap.get("reprojection_median_px", 0.0) or 0.0)
             return f"{rp:.2f} px" if rp > 0.0 else "…"
         if i == 3:
+            if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+                dv = int(snap.get("depth_views", 0) or 0)
+                dt = int(snap.get("depth_total", 0) or 0)
+                if dt > 0:
+                    return f"{min(dv, dt)}/{dt} views"
             pts = int(snap.get("map_points", 0) or 0)
             return f"{pts / 1e6:.2f} M pts" if pts >= 1e6 else (f"{pts / 1e3:.0f}k pts" if pts > 0 else "…")
         return ""
@@ -646,6 +651,34 @@ class CaptureRailPanel(Panel):
             return "0"
         if str(snap.get("phase", "")).lower() == "initializing":
             return str(float(snap.get("startup_progress", 0.0) or 0.0))
+        if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+            dm = str(snap.get("depth_message") or "")
+            frac = None
+            if "/" in dm:
+                parts = dm.split("/")
+                try:
+                    num = float(parts[0].strip().split()[-1])
+                    den = float(parts[1].strip().split()[0])
+                    if den > 0:
+                        frac = min(1.0, max(0.0, num / den))
+                except (ValueError, IndexError):
+                    frac = None
+            dml = dm.lower()
+            if "estimating depth" in dml:
+                p = 0.05 + 0.45 * (frac if frac is not None else 0.0)
+            elif "refining depth (mvs)" in dml:
+                p = 0.55 + 0.25 * (frac if frac is not None else 0.0)
+            elif "refining depth" in dml:
+                p = 0.52
+            elif "fusing" in dml:
+                p = 0.82 + 0.10 * (frac if frac is not None else 0.0)
+            elif "carving" in dml or "consolidat" in dml:
+                p = 0.94
+            else:
+                dv = float(snap.get("depth_views", 0) or 0)
+                dt = float(snap.get("depth_total", 0) or 0)
+                p = 0.10 + 0.40 * min(1.0, dv / dt) if dt > 0 else 0.15
+            return f"{min(0.98, max(0.05, p)):.3f}"
         dur = max(0.001, float(snap.get("duration", s.duration) or s.duration or 1.0))
         ts = float(snap.get("timestamp", 0.0) or 0.0)
         return str(min(1.0, max(0.0, ts / dur)))
@@ -655,6 +688,10 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if s.slam_phase == "done":
             return _fmt_ba(str(s.snap.get("final_ba_status") or "Finished"))
+        if str(s.snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+            dm = str(s.snap.get("depth_message") or "").strip()
+            if dm:
+                return dm
         return str(s.snap.get("message") or "Starting SLAM…")
 
     @staticmethod
@@ -741,7 +778,7 @@ class CaptureRailPanel(Panel):
             return ""
         parts = []
         if s.frame_sel_max_frames <= 0 and auto_n > 0:
-            parts.append("Auto ~2 fps")
+            parts.append(f"Auto ~{auto_n}")
         if blur > 0:
             parts.append(f"{blur} blurry")
         if spat > 0:

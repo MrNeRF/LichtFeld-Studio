@@ -539,13 +539,32 @@ namespace lfs::slam {
             }
             const bool supported = winning_bits != 0 && __popc(witness_pair) == 2 && isfinite(depth) && depth > 0 &&
                                    isfinite(witness_cost);
+            bool actively_contradicted = false;
             if (!supported) {
                 winning_bits = 0;
                 witness_pair = 0;
                 witness_cost = std::numeric_limits<float>::infinity();
+                // Flag high-texture pixels (e.g. background surfaces smeared onto thin spoked frames or
+                // foliage gaps) where at least 2 in-bounds source views actively reject MoGe's depth
+                // with high NCC error across the entire search band, while leaving textureless walls
+                // and occluded borders neutral (confidence = 0).
+                if (statistics[pixel].variance >= 0.0025f && valid_seed(pixel, width, height, seed, seed_normal)) {
+                    int good_sources = 0, bad_sources = 0;
+                    const float bad_gate = fmaxf(cost_gate + 0.12f, 0.68f);
+                    for (int source = 0; source < source_count; ++source) {
+                        const float bc = best[source * pixels + pixel].cost;
+                        if (bc < 1.99f) {
+                            if (bc < cost_gate)
+                                ++good_sources;
+                            else if (bc >= bad_gate)
+                                ++bad_sources;
+                        }
+                    }
+                    actively_contradicted = (good_sources == 0 && bad_sources >= 2);
+                }
             }
             refined[pixel] = supported ? depth : seed[pixel];
-            confidence[pixel] = supported ? 1.f : 0.f;
+            confidence[pixel] = supported ? 1.f : (actively_contradicted ? -1.f : 0.f);
             witness_pairs[pixel] = witness_pair;
             summed_costs[pixel] = witness_cost;
             for (int c = 0; c < 3; ++c)

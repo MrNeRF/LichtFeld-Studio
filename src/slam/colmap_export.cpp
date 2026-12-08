@@ -607,8 +607,7 @@ namespace lfs::slam {
             const int w = static_cast<int>(cpu.shape()[1]);
             if (w < 3 || h < 3)
                 return 0.0f;
-            return static_cast<float>(
-                io::computeSharpnessScore(cpu.ptr<uint8_t>(), w, h, io::SharpnessAlgorithm::COMBINED));
+            return computeOpticalSharpness(cpu.ptr<uint8_t>(), w, h);
         }
 
         float computeImageFileSharpness(const std::filesystem::path& path) {
@@ -620,8 +619,7 @@ namespace lfs::slam {
                     return 0.0f;
                 float score = 0.0f;
                 if (w >= 3 && h >= 3 && c == 3) {
-                    score = static_cast<float>(
-                        io::computeSharpnessScore(data, w, h, io::SharpnessAlgorithm::COMBINED));
+                    score = computeOpticalSharpness(data, w, h);
                 }
                 core::free_image(data);
                 return score;
@@ -909,6 +907,36 @@ namespace lfs::slam {
         }
     } // namespace
 
+    float computeOpticalSharpness(const uint8_t* rgb, const int w, const int h) {
+        if (!rgb || w < 3 || h < 3)
+            return 0.0f;
+        // Use a 2px-strided 4-neighbor Laplacian on high-resolution frames (>=960 px) so single-pixel
+        // sensor/JPEG noise does not mask motion blur while retaining crisp multi-pixel edge response.
+        const int step = std::max(w, h) >= 960 ? 2 : 1;
+        if (w <= 2 * step || h <= 2 * step)
+            return 0.0f;
+        const std::ptrdiff_t row_stride = static_cast<std::ptrdiff_t>(w) * 3;
+        const std::ptrdiff_t y_step_bytes = row_stride * step;
+        const std::ptrdiff_t x_step_bytes = static_cast<std::ptrdiff_t>(step) * 3;
+        double sum_sq = 0.0;
+        uint64_t count = 0;
+        for (int y = step; y < h - step; y += step) {
+            const uint8_t* row = rgb + static_cast<std::ptrdiff_t>(y) * row_stride + 1; // green channel
+            uint64_t row_sq = 0;
+            uint64_t row_cnt = 0;
+            for (int x = step; x < w - step; x += step) {
+                const uint8_t* p = row + static_cast<std::ptrdiff_t>(x) * 3;
+                const int lap = 4 * int(p[0]) - int(p[-y_step_bytes]) - int(p[y_step_bytes]) -
+                                int(p[-x_step_bytes]) - int(p[x_step_bytes]);
+                row_sq += static_cast<uint64_t>(lap * lap);
+                ++row_cnt;
+            }
+            sum_sq += static_cast<double>(row_sq);
+            count += row_cnt;
+        }
+        return count > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count))) : 0.0f;
+    }
+
     DatasetFrameProposal proposeDatasetKeyframes(
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,
@@ -988,11 +1016,13 @@ namespace lfs::slam {
         const bool has_video_source = !state.source_video_path.empty() || !state.source_video_paths.empty();
         const bool is_video_capture = has_video_source && tracked_duration_sec > 0.5;
         const float export_fps = std::clamp(options.default_export_fps, 0.25f, 30.0f);
+        constexpr size_t kAutoMaxVideoFrames = 300;
         size_t auto_target = 0;
         if (is_video_capture && units.size() > 2) {
             const double raw_count = std::max(2.0, std::round(tracked_duration_sec * double(export_fps)));
+            const size_t capped = std::min<size_t>(static_cast<size_t>(raw_count), kAutoMaxVideoFrames);
             auto_target = std::clamp<size_t>(
-                static_cast<size_t>(raw_count),
+                capped,
                 std::min<size_t>(units.size(), 2),
                 units.size());
         }
@@ -1177,15 +1207,36 @@ namespace lfs::slam {
             proposal.median_sharpness = valid_unit_scores[valid_unit_scores.size() / 2];
         }
 
-        // Step 1: Reject motion-blurred keyframes below min_sharpness_ratio * median_sharpness.
+        // Step 1: Reject motion-blurred frames below min_sharpness_ratio * median_sharpness, plus
+        // localized temporal motion-blur dips on dense tracked video trajectories.
         std::vector<size_t> sharp_unit_indices;
         sharp_unit_indices.reserve(units.size());
         if (options.sharp_only && proposal.median_sharpness > 0.0f && options.min_sharpness_ratio > 0.0f) {
             const float floor_score =
                 std::clamp(options.min_sharpness_ratio, 0.0f, 1.5f) * proposal.median_sharpness;
+            const bool check_local_dips = is_video_capture && units.size() >= 30;
+            constexpr size_t kLocalHalfWin = 15;
+            std::vector<float> win_buf;
+            win_buf.reserve(2 * kLocalHalfWin + 1);
             for (size_t i = 0; i < units.size(); ++i) {
-                if (units[i].sharpness >= floor_score)
-                    sharp_unit_indices.push_back(i);
+                if (units[i].sharpness < floor_score)
+                    continue;
+                if (check_local_dips && units[i].sharpness > 0.0f) {
+                    win_buf.clear();
+                    const size_t lo = i > kLocalHalfWin ? (i - kLocalHalfWin) : 0;
+                    const size_t hi = std::min(units.size(), i + kLocalHalfWin + 1);
+                    for (size_t k = lo; k < hi; ++k) {
+                        if (units[k].clip_index == units[i].clip_index && units[k].sharpness > 0.0f)
+                            win_buf.push_back(units[k].sharpness);
+                    }
+                    if (win_buf.size() >= 7) {
+                        const size_t mid = win_buf.size() / 2;
+                        std::nth_element(win_buf.begin(), win_buf.begin() + static_cast<std::ptrdiff_t>(mid), win_buf.end());
+                        if (units[i].sharpness < 0.82f * win_buf[mid])
+                            continue;
+                    }
+                }
+                sharp_unit_indices.push_back(i);
             }
             if (sharp_unit_indices.size() < 2) {
                 sharp_unit_indices.resize(units.size());
@@ -1227,12 +1278,14 @@ namespace lfs::slam {
                 }
                 float scene_radius = 1.0f;
                 const float path_len = computeTrajectoryPathLength(all_spatial, all_starts, scene_radius);
-                // Cap effective path length against scene diameter so multi-loop revisits around the
-                // same object do not inflate reference spacing and prematurely truncate Auto budgets.
-                const float eff_path = std::min(path_len, 4.0f * scene_radius);
+                // Cap effective path length generously so multi-ring orbits around a subject retain
+                // their full ~240-view Auto budget; scale ref_spacing by 0.55 so target spacing lands
+                // comfortably below the 70% Auto overlap cutoff (~40%) while stationary pauses (~100%)
+                // still terminate immediately.
+                const float eff_path = std::min(path_len, 10.0f * scene_radius);
                 const float ref_spacing = std::max({
-                    eff_path / std::max<float>(float(desired_budget), 1.0f),
-                    scene_radius * 0.025f,
+                    0.55f * eff_path / std::max<float>(float(desired_budget), 1.0f),
+                    scene_radius * 0.004f,
                     1e-5f,
                 });
                 const float cutoff_dist_sq = (6.0f * ref_spacing) * (6.0f * ref_spacing);
@@ -1292,8 +1345,8 @@ namespace lfs::slam {
                             continue;
                         const auto& u = units[sharp_unit_indices[j]];
                         const float norm_s = u.sharpness / max_sharp;
-                        const float kf_bonus = u.is_keyframe ? 0.5f : 0.0f;
-                        const float cost = max_ov[j] - 2.5f * norm_s - kf_bonus;
+                        const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
+                        const float cost = max_ov[j] - 6.0f * norm_s - kf_bonus;
                         if (cost < best_cost) {
                             best_cost = cost;
                             best_j = j;
@@ -2089,13 +2142,23 @@ namespace lfs::slam {
                     confidence_boost.push_back(conf);
                 }
 
+                // For visual-only (non-LiDAR) default COLMAP export (>=100k budget), combine our full
+                // multi-view triangulated SfM landmark skeleton (~30k-55k exact points across foreground
+                // and far background) with a clean ~45k planar/foreground MoGe fill so 3DGS starts with
+                // ~75k-95k balanced points (never slamming into 5M splats early or starving the background).
+                // LiDAR mode (state.visual_points valid) stays 100% metric LiDAR and is never altered here.
+                const bool mono_hybrid_export =
+                    use_depth && !state.visual_points.is_valid() && state.lens_count != 2 &&
+                    effective_max_points >= 100'000 &&
+                    state.points.is_valid() && state.points.ndim() == 2 &&
+                    state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
                 PointCloudPruneOptions prune_opts;
-                prune_opts.target_max_points = effective_max_points;
+                prune_opts.target_max_points = mono_hybrid_export ? 45'000 : effective_max_points;
                 const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
                 PruneCandidateMetrics pmetrics;
                 const auto kept_indices = selectGeometryAwareIndices(
                     candidates, confidence_boost, cam_centroid, scene_ref_r, prune_opts, &pmetrics);
-                exported_points.reserve(kept_indices.size());
+                exported_points.reserve(kept_indices.size() + (mono_hybrid_export ? 32768 : 0));
                 for (const size_t idx : kept_indices) {
                     auto pt = candidates[idx];
                     pt.id = static_cast<uint64_t>(exported_points.size() + 1);
@@ -2106,21 +2169,20 @@ namespace lfs::slam {
                              exported_points.size(), candidates.size(), pmetrics.flat_pruned, pmetrics.budget_pruned);
                 }
 
-                // Supplement visual-SLAM dense clouds with uncovered, well-triangulated, cluster-supported
-                // sparse landmarks (trees, distant buildings, hills beyond dense depth range) so 3DGS
-                // has clean geometric anchors in the background without sky confetti or carved-interior floaters.
-                // Skip when state.visual_points is present (LiDAR mode keeps points3D LiDAR-only).
+                // Supplement visual-SLAM dense clouds with multi-view triangulated sparse landmarks
+                // (COLMAP-style exact foreground + far-background geometry in hybrid mode, or uncovered
+                // background anchors otherwise). Skipped completely in LiDAR mode (state.visual_points valid).
                 if (use_depth && !state.visual_points.is_valid() &&
                     state.points.is_valid() && state.points.ndim() == 2 &&
                     state.points.shape()[1] == 3 && state.points.shape()[0] > 0 &&
                     state.points.dtype() == core::DataType::Float32) {
                     const double scene_ref = std::max({dense_p98_r, cam_span, 1e-2});
-                    const double occ_cell = std::max(1e-3, 0.025 * scene_ref);
+                    const double occ_cell = std::max(1e-3, 0.012 * scene_ref);
                     const double inv_occ_cell = 1.0 / occ_cell;
-                    const double cluster_cell = std::max(4e-3, 0.075 * scene_ref);
+                    const double cluster_cell = std::max(4e-3, 0.12 * scene_ref);
                     const double inv_cluster_cell = 1.0 / cluster_cell;
                     const double sparse_max_r = dense_p98_r > 0.0
-                                                    ? std::max(8.0 * dense_p98_r, 12.0 * cam_span)
+                                                    ? std::max(12.0 * dense_p98_r, 20.0 * cam_span)
                                                     : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq) : std::numeric_limits<double>::infinity());
                     const double sparse_max_dist_sq =
                         std::isfinite(sparse_max_r) ? (sparse_max_r * sparse_max_r) : max_dist_sq;
@@ -2181,12 +2243,11 @@ namespace lfs::slam {
                     for (size_t k = 0; k < sn; ++k) {
                         const int32_t track_len = trk_i32 ? trk_i32[k] : 0;
                         const float parallax = par_f32 ? par_f32[k] : 0.f;
-                        // Require multi-view track length and genuine parallax so 2-frame SIFT
-                        // noise and distant cloud/sky silhouettes never seed floating confetti,
-                        // while preserving crisp retriangulated far-background structures.
+                        // Require multi-view track length (>=3) and genuine parallax (>=0.75 deg) so
+                        // 2-frame SIFT noise never seeds floaters while preserving far background structures.
                         if (trk_i32 && track_len < 3)
                             continue;
-                        if (par_f32 && (!std::isfinite(parallax) || parallax < 1.0f))
+                        if (par_f32 && (!std::isfinite(parallax) || parallax < 0.75f))
                             continue;
                         const float rx = sp[3 * k + 0];
                         const float ry = sp[3 * k + 1];
@@ -2200,20 +2261,18 @@ namespace lfs::slam {
                         const double dc_sq = glm::dot(dc, dc);
                         if (dc_sq > sparse_max_dist_sq)
                             continue;
-                        // Never re-populate carved indoor/corridor interior space inside the camera envelope.
-                        if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
-                            continue;
-                        const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
-                        const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
-                        const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
-                        // Check 3x3x3 dense neighborhood so sparse landmarks never re-populate carved/consolidated surfaces.
-                        bool near_dense = false;
-                        for (int64_t dz = -1; dz <= 1 && !near_dense; ++dz)
-                            for (int64_t dy = -1; dy <= 1 && !near_dense; ++dy)
-                                for (int64_t dx = -1; dx <= 1 && !near_dense; ++dx)
-                                    near_dense = dense_voxels.contains(pack_voxel(ox + dx, oy + dy, oz + dz));
-                        if (near_dense)
-                            continue;
+                        // In hybrid visual-SLAM export, retain ALL clean triangulated multi-view landmarks
+                        // across both foreground and far background (exact COLMAP-style geometry); otherwise
+                        // supplement only uncovered exterior background regions.
+                        if (!mono_hybrid_export) {
+                            if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
+                                continue;
+                            const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
+                            const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
+                            const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
+                            if (dense_voxels.contains(pack_voxel(ox, oy, oz)))
+                                continue;
+                        }
                         std::array<uint8_t, 3> rgb{166, 166, 166};
                         if (sc_f32) {
                             for (int ch = 0; ch < 3; ++ch) {
@@ -2224,8 +2283,8 @@ namespace lfs::slam {
                         } else if (sc_u8) {
                             rgb = {sc_u8[3 * k + 0], sc_u8[3 * k + 1], sc_u8[3 * k + 2]};
                         }
-                        // Reject high-elevation bright overcast / sky-blue sparse silhouettes (leaf-sky
-                        // corners and cloud edges) so white sky confetti never floats above the canopy.
+                        // Reject high-elevation bright overcast / sky-blue sparse silhouettes while
+                        // preserving distant light-colored buildings and signage near the horizon.
                         if (have_gravity_up) {
                             const double dist_c = std::sqrt(std::max(1e-12, dc_sq));
                             const double sin_elev = (-dc.y) / dist_c; // OpenCV gravity-leveled: -Y is up.
@@ -2233,9 +2292,9 @@ namespace lfs::slam {
                             const int min_c = std::min({r, g, b});
                             const int max_c = std::max({r, g, b});
                             const int mean_c = (r + g + b) / 3;
-                            const bool sky_bright = mean_c >= 200 && min_c >= 180 && (max_c - min_c) <= 45;
-                            const bool sky_blue = b >= 165 && b >= r + 18 && b >= g + 5;
-                            if ((sky_bright && sin_elev > 0.22) || (sky_blue && sin_elev > 0.16))
+                            const bool sky_bright = mean_c >= 215 && min_c >= 200 && (max_c - min_c) <= 40;
+                            const bool sky_blue = b >= 170 && b >= r + 20 && b >= g + 8;
+                            if ((sky_bright && sin_elev > 0.30) || (sky_blue && sin_elev > 0.24))
                                 continue;
                         }
                         std::array<float, 3> out_normal{0.f, 0.f, 1.f};
@@ -2275,20 +2334,20 @@ namespace lfs::slam {
                     accepted_sparse.reserve(cands.size());
                     for (const auto& c : cands) {
                         uint32_t neighbors = 0;
-                        for (int64_t dz = -1; dz <= 1 && neighbors < 3; ++dz)
-                            for (int64_t dy = -1; dy <= 1 && neighbors < 3; ++dy)
-                                for (int64_t dx = -1; dx <= 1 && neighbors < 3; ++dx)
+                        for (int64_t dz = -1; dz <= 1 && neighbors < 2; ++dz)
+                            for (int64_t dy = -1; dy <= 1 && neighbors < 2; ++dy)
+                                for (int64_t dx = -1; dx <= 1 && neighbors < 2; ++dx)
                                     if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
                                         it != cluster_counts.end())
                                         neighbors += it->second;
-                        if (neighbors < 3)
+                        if (neighbors < 2)
                             continue;
                         accepted_sparse.push_back(c);
                     }
                     const size_t sparse_cap =
-                        effective_max_points == 0
-                            ? accepted_sparse.size()
-                            : std::min(effective_max_points / 2, std::max<size_t>(2048, effective_max_points / 10));
+                        (effective_max_points == 0 || mono_hybrid_export)
+                            ? std::min<size_t>(accepted_sparse.size(), 60'000)
+                            : std::min(effective_max_points / 2, std::max<size_t>(25000, effective_max_points / 4));
                     const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
                     if (max_sparse_budget > 0) {
                         if (effective_max_points > 0 && exported_points.size() + max_sparse_budget > effective_max_points) {
@@ -3346,11 +3405,21 @@ namespace lfs::slam {
             }
 
             const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
+            // For visual-only (non-LiDAR) in-memory 3DGS handoff, build a balanced hybrid seed:
+            // ALL clean multi-view triangulated SfM landmarks (exact foreground + complete far
+            // background) + ~45k geometry-ranked MoGe planar/foreground fill points.
+            // LiDAR mode (state.visual_points valid) stays 100% metric LiDAR and is never altered.
+            PointCloudPruneOptions effective_prune_options = prune_options;
+            const bool mono_dense_auto_seed =
+                use_depth && !state.visual_points.is_valid() && state.lens_count != 2 &&
+                prune_options.enable_geometry_pruning && prune_options.target_max_points == 0;
+            if (mono_dense_auto_seed)
+                effective_prune_options.target_max_points = 45'000;
             PruneCandidateMetrics pmetrics;
             const auto kept_indices = selectGeometryAwareIndices(
-                candidates, confidence_boost, cam_centroid, scene_ref_r, prune_options, &pmetrics);
+                candidates, confidence_boost, cam_centroid, scene_ref_r, effective_prune_options, &pmetrics);
             std::vector<ColmapPoint3D> selected;
-            selected.reserve(kept_indices.size() + 4096);
+            selected.reserve(kept_indices.size() + 32768);
             for (const size_t idx : kept_indices)
                 selected.push_back(candidates[idx]);
 
@@ -3360,12 +3429,12 @@ namespace lfs::slam {
                 state.points.is_valid() && state.points.ndim() == 2 &&
                 state.points.shape()[1] == 3 && state.points.shape()[0] > 0 &&
                 state.points.dtype() == core::DataType::Float32) {
-                const double occ_cell = std::max(1e-3, 0.025 * scene_ref_r);
+                const double occ_cell = std::max(1e-3, 0.012 * scene_ref_r);
                 const double inv_occ_cell = 1.0 / occ_cell;
-                const double cluster_cell = std::max(4e-3, 0.075 * scene_ref_r);
+                const double cluster_cell = std::max(4e-3, 0.12 * scene_ref_r);
                 const double inv_cluster_cell = 1.0 / cluster_cell;
                 const double sparse_max_r = dense_p98_r > 0.0
-                                                ? std::max(8.0 * dense_p98_r, 12.0 * cam_span)
+                                                ? std::max(12.0 * dense_p98_r, 20.0 * cam_span)
                                                 : (std::isfinite(max_dist_sq) ? std::sqrt(max_dist_sq)
                                                                               : std::numeric_limits<double>::infinity());
                 const double sparse_max_dist_sq =
@@ -3429,7 +3498,7 @@ namespace lfs::slam {
                     const float parallax = spar_f32 ? spar_f32[k] : 0.f;
                     if (strk_i32 && track_len < 3)
                         continue;
-                    if (spar_f32 && (!std::isfinite(parallax) || parallax < 1.0f))
+                    if (spar_f32 && (!std::isfinite(parallax) || parallax < 0.75f))
                         continue;
                     const float rx = sp[3 * k + 0];
                     const float ry = sp[3 * k + 1];
@@ -3443,18 +3512,15 @@ namespace lfs::slam {
                     const double dc_sq = glm::dot(dc, dc);
                     if (dc_sq > sparse_max_dist_sq)
                         continue;
-                    if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
-                        continue;
-                    const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
-                    const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
-                    const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
-                    bool near_dense = false;
-                    for (int64_t dz = -1; dz <= 1 && !near_dense; ++dz)
-                        for (int64_t dy = -1; dy <= 1 && !near_dense; ++dy)
-                            for (int64_t dx = -1; dx <= 1 && !near_dense; ++dx)
-                                near_dense = dense_voxels.contains(pack_voxel(ox + dx, oy + dy, oz + dz));
-                    if (near_dense)
-                        continue;
+                    if (!mono_dense_auto_seed) {
+                        if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
+                            continue;
+                        const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
+                        const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
+                        const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
+                        if (dense_voxels.contains(pack_voxel(ox, oy, oz)))
+                            continue;
+                    }
                     std::array<uint8_t, 3> rgb{166, 166, 166};
                     if (sc_f32) {
                         for (int ch = 0; ch < 3; ++ch) {
@@ -3472,9 +3538,9 @@ namespace lfs::slam {
                         const int min_c = std::min({r, g, b});
                         const int max_c = std::max({r, g, b});
                         const int mean_c = (r + g + b) / 3;
-                        const bool sky_bright = mean_c >= 200 && min_c >= 180 && (max_c - min_c) <= 45;
-                        const bool sky_blue = b >= 165 && b >= r + 18 && b >= g + 5;
-                        if ((sky_bright && sin_elev > 0.22) || (sky_blue && sin_elev > 0.16))
+                        const bool sky_bright = mean_c >= 215 && min_c >= 200 && (max_c - min_c) <= 40;
+                        const bool sky_blue = b >= 170 && b >= r + 20 && b >= g + 8;
+                        if ((sky_bright && sin_elev > 0.30) || (sky_blue && sin_elev > 0.24))
                             continue;
                     }
                     std::array<float, 3> out_normal{0.f, 0.f, 1.f};
@@ -3514,21 +3580,21 @@ namespace lfs::slam {
                 accepted_sparse.reserve(sparse_cands.size());
                 for (const auto& c : sparse_cands) {
                     uint32_t neighbors = 0;
-                    for (int64_t dz = -1; dz <= 1 && neighbors < 3; ++dz)
-                        for (int64_t dy = -1; dy <= 1 && neighbors < 3; ++dy)
-                            for (int64_t dx = -1; dx <= 1 && neighbors < 3; ++dx)
+                    for (int64_t dz = -1; dz <= 1 && neighbors < 2; ++dz)
+                        for (int64_t dy = -1; dy <= 1 && neighbors < 2; ++dy)
+                            for (int64_t dx = -1; dx <= 1 && neighbors < 2; ++dx)
                                 if (const auto it = cluster_counts.find(pack_voxel(c.cx + dx, c.cy + dy, c.cz + dz));
                                     it != cluster_counts.end())
                                     neighbors += it->second;
-                    if (neighbors < 3)
+                    if (neighbors < 2)
                         continue;
                     accepted_sparse.push_back(c);
                 }
                 const size_t max_budget = prune_options.target_max_points;
                 const size_t sparse_cap =
                     max_budget == 0
-                        ? accepted_sparse.size()
-                        : std::min(max_budget / 2, std::max<size_t>(2048, max_budget / 10));
+                        ? std::min<size_t>(accepted_sparse.size(), mono_dense_auto_seed ? 60'000 : accepted_sparse.size())
+                        : std::min(max_budget / 2, std::max<size_t>(25000, max_budget / 4));
                 const size_t max_sparse_budget = std::min(accepted_sparse.size(), sparse_cap);
                 if (max_sparse_budget > 0) {
                     if (max_budget > 0 && selected.size() + max_sparse_budget > max_budget) {
