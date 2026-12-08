@@ -2209,3 +2209,99 @@ TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffMatchesExportWithoutWritingColmap
     EXPECT_FALSE(loaded.cameras[0]->mask_path().empty());
     EXPECT_TRUE(fs::exists(loaded.cameras[0]->mask_path()));
 }
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffEnforcesImageMaskCameraDimensionParity) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_dim_parity";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto thumb_dir = root / "thumbs";
+    const auto mask_dir = root / "src_masks";
+    const auto cache_dir = root / "cache";
+    fs::create_directories(thumb_dir);
+    fs::create_directories(mask_dir);
+    struct Cleanup {
+        std::vector<fs::path> dirs;
+        ~Cleanup() {
+            for (const auto& d : dirs) {
+                std::error_code e;
+                fs::remove_all(d, e);
+            }
+        }
+    } cleanup{{root}};
+
+    // Simulate portrait 90-deg video where staged thumbnail is low-res (64x48 raw -> 48x64 rotated),
+    // while camera intrinsics and AutoDynamicMasker native_valid_mask are 3x higher (192x144 raw -> 144x192 rotated).
+    auto low_res_rgb = lfs::core::Tensor::full({48, 64, 3}, 120, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto hi_res_mask = lfs::core::Tensor::full({144, 192}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    for (int y = 0; y < 24; ++y)
+        for (int x = 0; x < 32; ++x)
+            hi_res_mask.ptr<uint8_t>()[y * 192 + x] = 0;
+
+    // Also save an external PNG mask at full raw sensor resolution (192x144) to verify rotation + resize.
+    const auto src_mask_path = mask_dir / "ext_mask.png";
+    ASSERT_TRUE(lfs::core::save_png(src_mask_path, hi_res_mask.ptr<uint8_t>(), 192, 144, 1, 8, 1));
+
+    Snapshot snap;
+    snap.image_width = 192;
+    snap.image_height = 144;
+    snap.source_image_width = 192;
+    snap.source_image_height = 144;
+    snap.display_rotation = 90;
+    snap.fx = 180.0;
+    snap.fy = 180.0;
+    snap.cx = 95.5;
+    snap.cy = 71.5;
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto p = thumb_dir / std::format("thumb_{:02}.jpg", i);
+        lfs::core::save_image_u8(p, low_res_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.4, 0.0, 0.0);
+        c.image_path = p;
+        c.image_width = 192;
+        c.image_height = 144;
+        if (i == 0)
+            c.native_valid_mask = hi_res_mask;
+        else if (i == 1)
+            c.source_mask_path = src_mask_path;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    ASSERT_EQ(handoff.camera_count, 3u);
+    EXPECT_EQ(handoff.mask_count, 2u);
+
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 3u);
+    for (size_t i = 0; i < loaded.cameras.size(); ++i) {
+        const auto& cam = *loaded.cameras[i];
+        const auto [iw, ih, ic] = lfs::core::get_image_info(cam.image_path());
+        (void)ic;
+        // Rotated 90 deg CW from 64x48 -> 48x64 portrait!
+        EXPECT_EQ(iw, 48);
+        EXPECT_EQ(ih, 64);
+        EXPECT_EQ(cam.image_width(), iw);
+        EXPECT_EQ(cam.image_height(), ih);
+        // Intrinsics scaled proportionally by 1/3 (180 -> 60).
+        EXPECT_NEAR(cam.focal_x(), 60.0, 1e-3);
+        EXPECT_NEAR(cam.focal_y(), 60.0, 1e-3);
+        if (!cam.mask_path().empty()) {
+            const auto [mw, mh, mc] = lfs::core::get_image_info(cam.mask_path());
+            (void)mc;
+            EXPECT_EQ(mw, iw) << "camera " << i;
+            EXPECT_EQ(mh, ih) << "camera " << i;
+        }
+    }
+
+    // Empty image_cache_dir must allocate unique per-handoff directories (no cross-session collision).
+    const auto h1 = buildLoadedSceneFromSnapshot(snap);
+    const auto h2 = buildLoadedSceneFromSnapshot(snap);
+    cleanup.dirs.push_back(h1.staging_root);
+    cleanup.dirs.push_back(h2.staging_root);
+    EXPECT_NE(h1.staging_root, h2.staging_root);
+}
