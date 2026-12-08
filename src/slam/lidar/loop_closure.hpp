@@ -132,4 +132,24 @@ namespace lfs::slam::lidar {
         Eigen::Matrix3d& R_io,
         Eigen::Vector3d& p_io);
 
+    struct CalmImuGravitySample {
+        uint64_t t_ns = 0;
+        Eigen::Vector3d body_up = Eigen::Vector3d::UnitZ();
+    };
+
+    struct GravityLevelingResult {
+        bool applied = false;
+        double tilt_deg = 0.0;
+        size_t samples_used = 0;
+    };
+
+    // Estimates trajectory-wide pitch/roll tilt from calm IMU windows and applies a single
+    // global SO(3) leveling rotation to continuous poses, LiDAR keyframes, and rig pairs.
+    GravityLevelingResult applyGlobalGravityLeveling(
+        const std::vector<CalmImuGravitySample>& calm_samples,
+        std::vector<TimedPose>& continuous_poses,
+        std::vector<LidarKeyframe>& lidar_kfs,
+        std::vector<CapturedRigPair>& rig_pairs,
+        uint64_t pose_interp_tolerance_ns);
+
 } // namespace lfs::slam::lidar

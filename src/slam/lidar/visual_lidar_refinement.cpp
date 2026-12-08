@@ -50,21 +50,65 @@ namespace lfs::slam::lidar {
         std::vector<CapturedRigPair>& rig_pairs,
         const std::vector<TersusCameraCalibration>& factory_cameras,
         std::vector<VisualTrack>& tracks,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const VoxelSurfelMap* global_surfel_map) {
         VisualRefinementStats stats;
         if (rig_pairs.empty() || factory_cameras.size() < 2 || tracks.empty())
             return stats;
 
         const size_t Np = rig_pairs.size();
-        const int cam_dim = int(6 * (Np + 2));
+        constexpr int kGlobDim = 28; // [0..5] ext0, [6..11] ext1, [12..19] intr0, [20..27] intr1
+        const int glob_base = int(6 * Np);
+        const int cam_dim = glob_base + kGlobDim;
+        const size_t num_chunks = std::clamp<size_t>(tracks.size() / 512, 1, 32);
 
         std::array<TersusCameraCalibration, 2> opt_cams = {factory_cameras[0], factory_cameras[1]};
-        const std::array<Eigen::Matrix3d, 2> R_ci_factory = {factory_cameras[0].R_cam_imu, factory_cameras[1].R_cam_imu};
-        const std::array<Eigen::Vector3d, 2> t_ci_factory = {factory_cameras[0].t_cam_imu, factory_cameras[1].t_cam_imu};
-        stats.refined_R_cam_imu = R_ci_factory;
-        stats.refined_t_cam_imu = t_ci_factory;
+        const std::array<TersusCameraCalibration, 2> fac_cams = {factory_cameras[0], factory_cameras[1]};
+        stats.refined_cameras = fac_cams;
+        stats.refined_R_cam_imu = {fac_cams[0].R_cam_imu, fac_cams[1].R_cam_imu};
+        stats.refined_t_cam_imu = {fac_cams[0].t_cam_imu, fac_cams[1].t_cam_imu};
 
-        auto computeReprojStats = [&](double& median_out, double& rmse_out, size_t& count_out) {
+        size_t init_active = 0;
+        for (const auto& tr : tracks)
+            if (tr.active)
+                ++init_active;
+        const bool refine_intrinsics = (init_active >= 200 && Np >= 10);
+        stats.intrinsics_refined = refine_intrinsics;
+
+        auto attachLidarSurfelPriors = [&]() -> size_t {
+            if (!global_surfel_map || global_surfel_map->voxelCount() < 50) {
+                for (auto& tr : tracks)
+                    tr.has_lidar_plane = false;
+                return 0;
+            }
+            std::vector<size_t> chunk_hits(num_chunks, 0);
+            tbb::parallel_for(size_t(0), num_chunks, [&](const size_t ci) {
+                const size_t t0 = (ci * tracks.size()) / num_chunks;
+                const size_t t1 = ((ci + 1) * tracks.size()) / num_chunks;
+                size_t hits = 0;
+                for (size_t ti = t0; ti < t1; ++ti) {
+                    auto& tr = tracks[ti];
+                    tr.has_lidar_plane = false;
+                    if (!tr.active || !tr.X.allFinite())
+                        continue;
+                    Eigen::Vector3d c, n;
+                    if (global_surfel_map->findNearestPlane(tr.X, 0.45 * 0.45, c, n) &&
+                        std::abs(n.dot(tr.X - c)) < 0.25) {
+                        tr.has_lidar_plane = true;
+                        tr.lidar_c = c;
+                        tr.lidar_n = n;
+                        ++hits;
+                    }
+                }
+                chunk_hits[ci] = hits;
+            });
+            size_t total = 0;
+            for (const size_t h : chunk_hits)
+                total += h;
+            return total;
+        };
+
+        auto computeReprojStats = [&](double& median_out, double& p95_out, double& rmse_out, size_t& count_out) {
             std::vector<double> errs;
             errs.reserve(tracks.size() * 4);
             double sq_sum = 0.0;
@@ -89,243 +133,403 @@ namespace lfs::slam::lidar {
             count_out = errs.size();
             if (errs.empty()) {
                 median_out = 0.0;
+                p95_out = 0.0;
                 rmse_out = 0.0;
                 return;
             }
             rmse_out = std::sqrt(sq_sum / double(errs.size()));
-            std::nth_element(errs.begin(), errs.begin() + ptrdiff_t(errs.size() / 2), errs.end());
-            median_out = errs[errs.size() / 2];
+            const size_t p50_idx = errs.size() / 2;
+            std::nth_element(errs.begin(), errs.begin() + ptrdiff_t(p50_idx), errs.end());
+            median_out = errs[p50_idx];
+            const size_t p95_idx = std::min(errs.size() - 1, size_t(std::floor(0.95 * double(errs.size() - 1))));
+            std::nth_element(errs.begin(), errs.begin() + ptrdiff_t(p95_idx), errs.end());
+            p95_out = errs[p95_idx];
         };
 
-        double med_init = 0.0, rmse_init = 0.0;
+        double med_init = 0.0, p95_init = 0.0, rmse_init = 0.0;
         size_t obs_init = 0;
-        computeReprojStats(med_init, rmse_init, obs_init);
+        computeReprojStats(med_init, p95_init, rmse_init, obs_init);
         stats.reproj_before_median_px = med_init;
 
         double lambda = 1e-2;
         constexpr double kHuberPx = 1.5;
         constexpr double kGatePx = 12.0;
         constexpr double kCappedObsCost = kHuberPx * (kGatePx - 0.5 * kHuberPx);
-        constexpr double kPriorSigmaT = 0.030; // 3 cm metric LiDAR rig prior
-        constexpr double kPriorSigmaR = 0.006; // 0.34 deg metric LiDAR rig prior
-        constexpr double kExtSigmaT = 0.006;   // 6 mm factory extrinsic prior
-        constexpr double kExtSigmaR = 0.005;   // 0.29 deg factory extrinsic prior
+        constexpr double kPriorSigmaT = 0.030;       // 3 cm metric LiDAR rig prior
+        constexpr double kPriorSigmaR = 0.006;       // 0.34 deg metric LiDAR rig prior
+        constexpr double kExtSigmaT = 0.006;         // 6 mm factory extrinsic prior
+        constexpr double kExtSigmaR = 0.005;         // 0.29 deg factory extrinsic prior
+        constexpr double kSurfelSigmaM = 0.075;      // 0.25 * 0.30 m surfel voxel resolution
+        constexpr double kSurfelHuberSigma = 1.3333; // 0.10 m / 0.075 m
         const double wr_rig = 1.0 / (kPriorSigmaR * kPriorSigmaR);
         const double wt_rig = 1.0 / (kPriorSigmaT * kPriorSigmaT);
         const double wr_ext = 1.0 / (kExtSigmaR * kExtSigmaR);
         const double wt_ext = 1.0 / (kExtSigmaT * kExtSigmaT);
+        const double inv_surfel_var = 1.0 / (kSurfelSigmaM * kSurfelSigmaM);
+
+        std::array<std::array<double, 8>, 2> intr_inv_var{};
+        std::array<double, 2> asp_inv_var{};
+        for (size_t l = 0; l < 2; ++l) {
+            const double sf_x = std::max(5.0, 0.015 * fac_cams[l].fx);
+            const double sf_y = std::max(5.0, 0.015 * fac_cams[l].fy);
+            const double s_asp = std::max(1.0, 0.003 * fac_cams[l].fx);
+            const std::array<double, 8> sigmas{sf_x, sf_y, 10.0, 10.0, 0.03, 0.02, 0.01, 0.005};
+            for (size_t j = 0; j < 8; ++j)
+                intr_inv_var[l][j] = 1.0 / (sigmas[j] * sigmas[j]);
+            asp_inv_var[l] = 1.0 / (s_asp * s_asp);
+        }
+
+        auto intrDelta = [&](const size_t l) -> Eigen::Matrix<double, 8, 1> {
+            Eigen::Matrix<double, 8, 1> d;
+            d << (opt_cams[l].fx - fac_cams[l].fx),
+                (opt_cams[l].fy - fac_cams[l].fy),
+                (opt_cams[l].cx - fac_cams[l].cx),
+                (opt_cams[l].cy - fac_cams[l].cy),
+                (opt_cams[l].k[0] - fac_cams[l].k[0]),
+                (opt_cams[l].k[1] - fac_cams[l].k[1]),
+                (opt_cams[l].k[2] - fac_cams[l].k[2]),
+                (opt_cams[l].k[3] - fac_cams[l].k[3]);
+            return d;
+        };
 
         auto evaluateObjective = [&]() -> double {
-            double cost = 0.0;
+            double prior_cost = 0.0;
             for (size_t k = 0; k < Np; ++k) {
                 const Eigen::Vector3d er = engine::logSO3(rig_pairs[k].R_WI_lidar.transpose() * rig_pairs[k].R_WI);
                 const Eigen::Vector3d et = rig_pairs[k].p_WI - rig_pairs[k].p_WI_lidar;
-                cost += 0.5 * (wr_rig * er.squaredNorm() + wt_rig * et.squaredNorm());
+                prior_cost += 0.5 * (wr_rig * er.squaredNorm() + wt_rig * et.squaredNorm());
             }
             for (size_t l = 0; l < 2; ++l) {
-                const Eigen::Vector3d er = engine::logSO3(opt_cams[l].R_cam_imu * R_ci_factory[l].transpose());
-                const Eigen::Vector3d et = opt_cams[l].t_cam_imu - t_ci_factory[l];
-                cost += 0.5 * (wr_ext * er.squaredNorm() + wt_ext * et.squaredNorm());
-            }
-            for (const auto& tr : tracks) {
-                if (!tr.active)
-                    continue;
-                for (const auto& o : tr.obs) {
-                    if (o.pair_idx >= Np || o.lens_idx >= 2)
-                        continue;
-                    const auto& rp = rig_pairs[o.pair_idx];
-                    const auto& cam = opt_cams[o.lens_idx];
-                    const Eigen::Vector3d p_C =
-                        cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
-                    double u = 0.0, v = 0.0;
-                    if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr)) {
-                        cost += kCappedObsCost;
-                        continue;
-                    }
-                    const double e = std::hypot(u - o.uv.x(), v - o.uv.y());
-                    cost += e > kGatePx ? kCappedObsCost : huberCost(e, kHuberPx);
+                const Eigen::Vector3d er = engine::logSO3(opt_cams[l].R_cam_imu * fac_cams[l].R_cam_imu.transpose());
+                const Eigen::Vector3d et = opt_cams[l].t_cam_imu - fac_cams[l].t_cam_imu;
+                prior_cost += 0.5 * (wr_ext * er.squaredNorm() + wt_ext * et.squaredNorm());
+                if (refine_intrinsics) {
+                    const auto di = intrDelta(l);
+                    for (int j = 0; j < 8; ++j)
+                        prior_cost += 0.5 * intr_inv_var[l][size_t(j)] * di(j) * di(j);
+                    const double dasp = di(0) - di(1);
+                    prior_cost += 0.5 * asp_inv_var[l] * dasp * dasp;
                 }
             }
-            return cost;
+            std::vector<double> chunk_costs(num_chunks, 0.0);
+            tbb::parallel_for(size_t(0), num_chunks, [&](const size_t ci) {
+                const size_t t0 = (ci * tracks.size()) / num_chunks;
+                const size_t t1 = ((ci + 1) * tracks.size()) / num_chunks;
+                double c = 0.0;
+                for (size_t ti = t0; ti < t1; ++ti) {
+                    const auto& tr = tracks[ti];
+                    if (!tr.active)
+                        continue;
+                    if (tr.has_lidar_plane) {
+                        const double e_s = std::abs(tr.lidar_n.dot(tr.X - tr.lidar_c)) / kSurfelSigmaM;
+                        c += huberCost(e_s, kSurfelHuberSigma);
+                    }
+                    for (const auto& o : tr.obs) {
+                        if (o.pair_idx >= Np || o.lens_idx >= 2)
+                            continue;
+                        const auto& rp = rig_pairs[o.pair_idx];
+                        const auto& cam = opt_cams[o.lens_idx];
+                        const Eigen::Vector3d p_C =
+                            cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
+                        double u = 0.0, v = 0.0;
+                        if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr)) {
+                            c += kCappedObsCost;
+                            continue;
+                        }
+                        const double e = std::hypot(u - o.uv.x(), v - o.uv.y());
+                        c += e > kGatePx ? kCappedObsCost : huberCost(e, kHuberPx);
+                    }
+                }
+                chunk_costs[ci] = c;
+            });
+            double total = prior_cost;
+            for (const double c : chunk_costs)
+                total += c;
+            return total;
+        };
+
+        struct TrackCache {
+            Eigen::Matrix3d Hpp_inv = Eigen::Matrix3d::Zero();
+            Eigen::Vector3d gp = Eigen::Vector3d::Zero();
+            Eigen::Matrix<double, kGlobDim, 3> Hgp = Eigen::Matrix<double, kGlobDim, 3>::Zero();
+            std::vector<std::pair<uint32_t, Eigen::Matrix<double, 6, 3>>> Jcp;
+            bool valid = false;
+        };
+
+        struct ChunkAccum {
+            std::unordered_map<uint64_t, Eigen::Matrix<double, 6, 6>> rig_upper;
+            std::vector<Eigen::Matrix<double, 6, kGlobDim>> rig_glob;
+            Eigen::Matrix<double, kGlobDim, kGlobDim> glob_glob = Eigen::Matrix<double, kGlobDim, kGlobDim>::Zero();
+            Eigen::VectorXd g_cam;
         };
 
         auto runBaStage = [&](const int max_iters) {
+            std::vector<TrackCache> caches(tracks.size());
+            std::vector<ChunkAccum> chunks(num_chunks);
+            for (auto& ch : chunks) {
+                ch.rig_glob.resize(Np, Eigen::Matrix<double, 6, kGlobDim>::Zero());
+                ch.g_cam = Eigen::VectorXd::Zero(cam_dim);
+            }
+
             for (int iter = 0; iter < max_iters; ++iter) {
                 if (stop.stop_requested())
                     return;
 
-                struct BlockKey {
-                    uint32_t i, j;
-                    bool operator==(const BlockKey& o) const noexcept { return i == o.i && j == o.j; }
-                };
-                struct BlockHash {
-                    size_t operator()(const BlockKey& k) const noexcept {
-                        return std::hash<uint64_t>{}((uint64_t(k.i) << 32) | k.j);
+                const double total_cost = evaluateObjective();
+
+                tbb::parallel_for(size_t(0), num_chunks, [&](const size_t ci) {
+                    auto& ch = chunks[ci];
+                    ch.rig_upper.clear();
+                    if (ch.rig_upper.bucket_count() < Np * 2)
+                        ch.rig_upper.reserve(Np * 4);
+                    for (auto& rg : ch.rig_glob)
+                        rg.setZero();
+                    ch.glob_glob.setZero();
+                    ch.g_cam.setZero();
+
+                    auto addRigUpper = [&](const uint32_t bi, const uint32_t bj, const Eigen::Matrix<double, 6, 6>& M) {
+                        const uint64_t key = (uint64_t(bi) << 32) | uint64_t(bj);
+                        ch.rig_upper.try_emplace(key, Eigen::Matrix<double, 6, 6>::Zero()).first->second.noalias() += M;
+                    };
+
+                    const size_t t0 = (ci * tracks.size()) / num_chunks;
+                    const size_t t1 = ((ci + 1) * tracks.size()) / num_chunks;
+
+                    std::vector<uint32_t> blk_ids;
+                    std::vector<Eigen::Matrix<double, 6, 3>> blk_Hcp;
+                    blk_ids.reserve(16);
+                    blk_Hcp.reserve(16);
+
+                    for (size_t ti = t0; ti < t1; ++ti) {
+                        caches[ti].valid = false;
+                        caches[ti].Jcp.clear();
+                        const auto& tr = tracks[ti];
+                        if (!tr.active)
+                            continue;
+
+                        Eigen::Matrix3d Hpp = Eigen::Matrix3d::Zero();
+                        Eigen::Vector3d gp = Eigen::Vector3d::Zero();
+                        Eigen::Matrix<double, kGlobDim, 3> Hgp = Eigen::Matrix<double, kGlobDim, 3>::Zero();
+                        blk_ids.clear();
+                        blk_Hcp.clear();
+
+                        auto findOrAdd = [&](const uint32_t bid) -> size_t {
+                            for (size_t i = 0; i < blk_ids.size(); ++i)
+                                if (blk_ids[i] == bid)
+                                    return i;
+                            blk_ids.push_back(bid);
+                            blk_Hcp.push_back(Eigen::Matrix<double, 6, 3>::Zero());
+                            return blk_ids.size() - 1;
+                        };
+
+                        size_t valid_obs = 0;
+                        for (const auto& o : tr.obs) {
+                            if (o.pair_idx >= Np || o.lens_idx >= 2)
+                                continue;
+                            const auto& rp = rig_pairs[o.pair_idx];
+                            const auto& cam = opt_cams[o.lens_idx];
+                            const Eigen::Vector3d p_I = rp.R_WI.transpose() * (tr.X - rp.p_WI);
+                            const Eigen::Vector3d p_C = cam.R_cam_imu * p_I + cam.t_cam_imu;
+                            double u = 0.0, v = 0.0;
+                            Eigen::Matrix<double, 2, 3> J_proj;
+                            Eigen::Matrix<double, 2, 8> J_intr;
+                            if (!projectFisheyeWithJacobian(cam, p_C, u, v, &J_proj,
+                                                            refine_intrinsics ? &J_intr : nullptr))
+                                continue;
+                            const Eigen::Vector2d res(u - o.uv.x(), v - o.uv.y());
+                            const double e = res.norm();
+                            if (e > kGatePx)
+                                continue;
+                            const double w = e <= kHuberPx ? 1.0 : (kHuberPx / e);
+
+                            const Eigen::Matrix3d dpc_dX = cam.R_cam_imu * rp.R_WI.transpose();
+                            const Eigen::Matrix<double, 2, 3> Jp = J_proj * dpc_dX;
+
+                            Eigen::Matrix<double, 2, 6> Jrig;
+                            Jrig.leftCols<3>() = J_proj * (cam.R_cam_imu * engine::skew(p_I));
+                            Jrig.rightCols<3>() = -Jp;
+
+                            const Eigen::Vector3d RpI = cam.R_cam_imu * p_I;
+                            Eigen::Matrix<double, 2, 6> Jext;
+                            Jext.leftCols<3>() = -J_proj * engine::skew(RpI);
+                            Jext.rightCols<3>() = J_proj;
+
+                            const uint32_t b_rig = uint32_t(o.pair_idx);
+                            const int ext_off = int(6 * o.lens_idx);
+                            const int intr_off = int(12 + 8 * o.lens_idx);
+
+                            addRigUpper(b_rig, b_rig, w * (Jrig.transpose() * Jrig));
+                            ch.rig_glob[b_rig].middleCols<6>(ext_off).noalias() += w * (Jrig.transpose() * Jext);
+                            ch.glob_glob.block<6, 6>(ext_off, ext_off).noalias() += w * (Jext.transpose() * Jext);
+                            ch.g_cam.segment<6>(int(6 * b_rig)).noalias() += w * (Jrig.transpose() * res);
+                            ch.g_cam.segment<6>(glob_base + ext_off).noalias() += w * (Jext.transpose() * res);
+
+                            Hpp.noalias() += w * (Jp.transpose() * Jp);
+                            gp.noalias() += w * (Jp.transpose() * res);
+                            const size_t ir = findOrAdd(b_rig);
+                            blk_Hcp[ir].noalias() += w * (Jrig.transpose() * Jp);
+                            Hgp.middleRows<6>(ext_off).noalias() += w * (Jext.transpose() * Jp);
+
+                            if (refine_intrinsics) {
+                                ch.rig_glob[b_rig].middleCols<8>(intr_off).noalias() += w * (Jrig.transpose() * J_intr);
+                                ch.glob_glob.block<8, 8>(intr_off, intr_off).noalias() += w * (J_intr.transpose() * J_intr);
+                                const Eigen::Matrix<double, 6, 8> H_ei = w * (Jext.transpose() * J_intr);
+                                ch.glob_glob.block<6, 8>(ext_off, intr_off).noalias() += H_ei;
+                                ch.glob_glob.block<8, 6>(intr_off, ext_off).noalias() += H_ei.transpose();
+                                ch.g_cam.segment<8>(glob_base + intr_off).noalias() += w * (J_intr.transpose() * res);
+                                Hgp.middleRows<8>(intr_off).noalias() += w * (J_intr.transpose() * Jp);
+                            }
+                            ++valid_obs;
+                        }
+
+                        if (valid_obs < 2)
+                            continue;
+
+                        if (tr.has_lidar_plane) {
+                            const double r_s = tr.lidar_n.dot(tr.X - tr.lidar_c);
+                            const double e_s = std::abs(r_s) / kSurfelSigmaM;
+                            const double hw = e_s <= kSurfelHuberSigma ? 1.0 : (kSurfelHuberSigma / e_s);
+                            const double ws = hw * inv_surfel_var;
+                            Hpp.noalias() += ws * (tr.lidar_n * tr.lidar_n.transpose());
+                            gp.noalias() += (ws * r_s) * tr.lidar_n;
+                        }
+
+                        Hpp.diagonal().array() += lambda + 1e-4;
+                        Eigen::LLT<Eigen::Matrix3d> llt(Hpp);
+                        if (llt.info() != Eigen::Success)
+                            continue;
+                        const Eigen::Matrix3d Hpp_inv = llt.solve(Eigen::Matrix3d::Identity());
+                        const Eigen::Vector3d Hpp_inv_gp = Hpp_inv * gp;
+
+                        for (size_t a = 0; a < blk_ids.size(); ++a) {
+                            const uint32_t ba = blk_ids[a];
+                            const Eigen::Matrix<double, 6, 3> Ha_inv = blk_Hcp[a] * Hpp_inv;
+                            ch.g_cam.segment<6>(int(6 * ba)).noalias() -= blk_Hcp[a] * Hpp_inv_gp;
+                            ch.rig_glob[ba].noalias() -= Ha_inv * Hgp.transpose();
+                            for (size_t b = a; b < blk_ids.size(); ++b) {
+                                const uint32_t bb = blk_ids[b];
+                                const Eigen::Matrix<double, 6, 6> sub = Ha_inv * blk_Hcp[b].transpose();
+                                if (ba <= bb)
+                                    addRigUpper(ba, bb, -sub);
+                                else
+                                    addRigUpper(bb, ba, -sub.transpose());
+                            }
+                        }
+                        ch.g_cam.segment<kGlobDim>(glob_base).noalias() -= Hgp * Hpp_inv_gp;
+                        ch.glob_glob.noalias() -= (Hgp * Hpp_inv) * Hgp.transpose();
+
+                        caches[ti].Hpp_inv = Hpp_inv;
+                        caches[ti].gp = gp;
+                        caches[ti].Hgp = Hgp;
+                        caches[ti].Jcp.reserve(blk_ids.size());
+                        for (size_t a = 0; a < blk_ids.size(); ++a)
+                            caches[ti].Jcp.emplace_back(blk_ids[a], blk_Hcp[a]);
+                        caches[ti].valid = true;
                     }
-                };
-                std::unordered_map<BlockKey, Eigen::Matrix<double, 6, 6>, BlockHash> S_blocks;
-                S_blocks.reserve(Np * 16);
-                auto getSBlock = [&](const uint32_t bi, const uint32_t bj) -> Eigen::Matrix<double, 6, 6>& {
-                    return S_blocks.try_emplace(BlockKey{bi, bj}, Eigen::Matrix<double, 6, 6>::Zero()).first->second;
-                };
+                });
+
+                // Deterministic sequential merge of fixed chunks.
+                std::unordered_map<uint64_t, Eigen::Matrix<double, 6, 6>> S_rig_upper;
+                S_rig_upper.reserve(Np * 10);
+                std::vector<Eigen::Matrix<double, 6, kGlobDim>> S_rig_glob(
+                    Np, Eigen::Matrix<double, 6, kGlobDim>::Zero());
+                Eigen::Matrix<double, kGlobDim, kGlobDim> S_glob_glob =
+                    Eigen::Matrix<double, kGlobDim, kGlobDim>::Zero();
                 Eigen::VectorXd g_cam = Eigen::VectorXd::Zero(cam_dim);
 
-                struct TrackCache {
-                    Eigen::Matrix3d Hpp_inv = Eigen::Matrix3d::Zero();
-                    Eigen::Vector3d gp = Eigen::Vector3d::Zero();
-                    std::vector<std::pair<uint32_t, Eigen::Matrix<double, 6, 3>>> Jcp;
-                    bool valid = false;
-                };
-                std::vector<TrackCache> caches(tracks.size());
-
-                const double total_cost = evaluateObjective();
+                for (size_t ci = 0; ci < num_chunks; ++ci) {
+                    const auto& ch = chunks[ci];
+                    for (const auto& [key, M] : ch.rig_upper)
+                        S_rig_upper.try_emplace(key, Eigen::Matrix<double, 6, 6>::Zero()).first->second.noalias() += M;
+                    for (size_t k = 0; k < Np; ++k)
+                        S_rig_glob[k].noalias() += ch.rig_glob[k];
+                    S_glob_glob.noalias() += ch.glob_glob;
+                    g_cam.noalias() += ch.g_cam;
+                }
 
                 // 1. Metric LiDAR rig pose priors.
                 for (size_t k = 0; k < Np; ++k) {
                     const Eigen::Vector3d er = engine::logSO3(rig_pairs[k].R_WI_lidar.transpose() * rig_pairs[k].R_WI);
                     const Eigen::Vector3d et = rig_pairs[k].p_WI - rig_pairs[k].p_WI_lidar;
-                    auto& B = getSBlock(uint32_t(k), uint32_t(k));
+                    const uint64_t dkey = (uint64_t(uint32_t(k)) << 32) | uint64_t(uint32_t(k));
+                    auto& B = S_rig_upper.try_emplace(dkey, Eigen::Matrix<double, 6, 6>::Zero()).first->second;
                     B.topLeftCorner<3, 3>().diagonal().array() += wr_rig;
                     B.bottomRightCorner<3, 3>().diagonal().array() += wt_rig;
                     g_cam.segment<3>(int(6 * k)) += wr_rig * er;
                     g_cam.segment<3>(int(6 * k + 3)) += wt_rig * et;
                 }
 
-                // 2. Factory camera-to-IMU extrinsic priors.
+                // 2. Factory camera-to-IMU extrinsic and OPENCV_FISHEYE intrinsic priors.
                 for (size_t l = 0; l < 2; ++l) {
-                    const uint32_t blk = uint32_t(Np + l);
-                    const Eigen::Vector3d er = engine::logSO3(opt_cams[l].R_cam_imu * R_ci_factory[l].transpose());
-                    const Eigen::Vector3d et = opt_cams[l].t_cam_imu - t_ci_factory[l];
-                    auto& B = getSBlock(blk, blk);
-                    B.topLeftCorner<3, 3>().diagonal().array() += wr_ext;
-                    B.bottomRightCorner<3, 3>().diagonal().array() += wt_ext;
-                    g_cam.segment<3>(int(6 * blk)) += wr_ext * er;
-                    g_cam.segment<3>(int(6 * blk + 3)) += wt_ext * et;
-                }
+                    const int ext_off = int(6 * l);
+                    const Eigen::Vector3d er = engine::logSO3(opt_cams[l].R_cam_imu * fac_cams[l].R_cam_imu.transpose());
+                    const Eigen::Vector3d et = opt_cams[l].t_cam_imu - fac_cams[l].t_cam_imu;
+                    S_glob_glob.block<3, 3>(ext_off, ext_off).diagonal().array() += wr_ext;
+                    S_glob_glob.block<3, 3>(ext_off + 3, ext_off + 3).diagonal().array() += wt_ext;
+                    g_cam.segment<3>(glob_base + ext_off) += wr_ext * er;
+                    g_cam.segment<3>(glob_base + ext_off + 3) += wt_ext * et;
 
-                // 3. Visual reprojection factors with Schur-complement landmark elimination.
-                for (size_t ti = 0; ti < tracks.size(); ++ti) {
-                    const auto& tr = tracks[ti];
-                    if (!tr.active)
-                        continue;
-
-                    Eigen::Matrix3d Hpp = Eigen::Matrix3d::Zero();
-                    Eigen::Vector3d gp = Eigen::Vector3d::Zero();
-                    std::vector<uint32_t> blk_ids;
-                    std::vector<Eigen::Matrix<double, 6, 3>> blk_Hcp;
-                    blk_ids.reserve(tr.obs.size() + 2);
-                    blk_Hcp.reserve(tr.obs.size() + 2);
-
-                    auto findOrAddBlk = [&](const uint32_t bid) -> size_t {
-                        for (size_t i = 0; i < blk_ids.size(); ++i)
-                            if (blk_ids[i] == bid)
-                                return i;
-                        blk_ids.push_back(bid);
-                        blk_Hcp.push_back(Eigen::Matrix<double, 6, 3>::Zero());
-                        return blk_ids.size() - 1;
-                    };
-
-                    size_t valid_obs = 0;
-                    for (const auto& o : tr.obs) {
-                        if (o.pair_idx >= Np || o.lens_idx >= 2)
-                            continue;
-                        const auto& rp = rig_pairs[o.pair_idx];
-                        const auto& cam = opt_cams[o.lens_idx];
-                        const Eigen::Vector3d p_I = rp.R_WI.transpose() * (tr.X - rp.p_WI);
-                        const Eigen::Vector3d p_C = cam.R_cam_imu * p_I + cam.t_cam_imu;
-                        double u = 0.0, v = 0.0;
-                        Eigen::Matrix<double, 2, 3> J_proj;
-                        if (!projectFisheyeWithJacobian(cam, p_C, u, v, &J_proj))
-                            continue;
-                        const Eigen::Vector2d res(u - o.uv.x(), v - o.uv.y());
-                        const double e = res.norm();
-                        if (e > kGatePx)
-                            continue;
-                        const double w = e <= kHuberPx ? 1.0 : (kHuberPx / e);
-
-                        const Eigen::Matrix3d dpc_dX = cam.R_cam_imu * rp.R_WI.transpose();
-                        const Eigen::Matrix<double, 2, 3> Jp = J_proj * dpc_dX;
-
-                        Eigen::Matrix<double, 2, 6> Jrig;
-                        Jrig.leftCols<3>() = J_proj * (cam.R_cam_imu * engine::skew(p_I));
-                        Jrig.rightCols<3>() = -Jp;
-
-                        const Eigen::Vector3d RpI = cam.R_cam_imu * p_I;
-                        Eigen::Matrix<double, 2, 6> Jext;
-                        Jext.leftCols<3>() = -J_proj * engine::skew(RpI);
-                        Jext.rightCols<3>() = J_proj;
-
-                        const uint32_t b_rig = uint32_t(o.pair_idx);
-                        const uint32_t b_ext = uint32_t(Np + o.lens_idx);
-
-                        getSBlock(b_rig, b_rig).noalias() += w * (Jrig.transpose() * Jrig);
-                        getSBlock(b_ext, b_ext).noalias() += w * (Jext.transpose() * Jext);
-                        const Eigen::Matrix<double, 6, 6> H_re = w * (Jrig.transpose() * Jext);
-                        getSBlock(b_rig, b_ext).noalias() += H_re;
-                        getSBlock(b_ext, b_rig).noalias() += H_re.transpose();
-
-                        g_cam.segment<6>(int(6 * b_rig)).noalias() += w * (Jrig.transpose() * res);
-                        g_cam.segment<6>(int(6 * b_ext)).noalias() += w * (Jext.transpose() * res);
-
-                        Hpp.noalias() += w * (Jp.transpose() * Jp);
-                        gp.noalias() += w * (Jp.transpose() * res);
-
-                        const size_t ir = findOrAddBlk(b_rig);
-                        const size_t ie = findOrAddBlk(b_ext);
-                        blk_Hcp[ir].noalias() += w * (Jrig.transpose() * Jp);
-                        blk_Hcp[ie].noalias() += w * (Jext.transpose() * Jp);
-                        ++valid_obs;
-                    }
-
-                    if (valid_obs < 2)
-                        continue;
-                    Hpp.diagonal().array() += lambda + 1e-4;
-                    Eigen::LLT<Eigen::Matrix3d> llt(Hpp);
-                    if (llt.info() != Eigen::Success)
-                        continue;
-                    const Eigen::Matrix3d Hpp_inv = llt.solve(Eigen::Matrix3d::Identity());
-
-                    const Eigen::Vector3d Hpp_inv_gp = Hpp_inv * gp;
-                    for (size_t a = 0; a < blk_ids.size(); ++a) {
-                        const uint32_t ba = blk_ids[a];
-                        const Eigen::Matrix<double, 6, 3> Ha_inv = blk_Hcp[a] * Hpp_inv;
-                        g_cam.segment<6>(int(6 * ba)).noalias() -= blk_Hcp[a] * Hpp_inv_gp;
-                        for (size_t b = a; b < blk_ids.size(); ++b) {
-                            const uint32_t bb = blk_ids[b];
-                            const Eigen::Matrix<double, 6, 6> sub = Ha_inv * blk_Hcp[b].transpose();
-                            getSBlock(ba, bb).noalias() -= sub;
-                            if (a != b)
-                                getSBlock(bb, ba).noalias() -= sub.transpose();
+                    const int intr_off = int(12 + 8 * l);
+                    if (refine_intrinsics) {
+                        const auto di = intrDelta(l);
+                        for (int j = 0; j < 8; ++j) {
+                            S_glob_glob(intr_off + j, intr_off + j) += intr_inv_var[l][size_t(j)];
+                            g_cam(glob_base + intr_off + j) += intr_inv_var[l][size_t(j)] * di(j);
                         }
+                        const double dasp = di(0) - di(1);
+                        const double wa = asp_inv_var[l];
+                        S_glob_glob(intr_off + 0, intr_off + 0) += wa;
+                        S_glob_glob(intr_off + 1, intr_off + 1) += wa;
+                        S_glob_glob(intr_off + 0, intr_off + 1) -= wa;
+                        S_glob_glob(intr_off + 1, intr_off + 0) -= wa;
+                        g_cam(glob_base + intr_off + 0) += wa * dasp;
+                        g_cam(glob_base + intr_off + 1) -= wa * dasp;
+                    } else {
+                        for (int j = 0; j < 8; ++j)
+                            S_glob_glob(intr_off + j, intr_off + j) = 1e12;
                     }
-
-                    caches[ti].Hpp_inv = Hpp_inv;
-                    caches[ti].gp = gp;
-                    caches[ti].Jcp.reserve(blk_ids.size());
-                    for (size_t a = 0; a < blk_ids.size(); ++a)
-                        caches[ti].Jcp.emplace_back(blk_ids[a], blk_Hcp[a]);
-                    caches[ti].valid = true;
                 }
 
+                // Assemble strictly upper-triangular sparse matrix for fast Eigen CPU SimplicialLDLT<Upper>.
                 std::vector<Eigen::Triplet<double>> triplets;
-                triplets.reserve(S_blocks.size() * 36);
-                for (const auto& [key, M] : S_blocks) {
-                    const int bi = int(6 * key.i);
-                    const int bj = int(6 * key.j);
+                triplets.reserve(S_rig_upper.size() * 36 + Np * 6 * kGlobDim + kGlobDim * kGlobDim);
+                for (const auto& [key, M] : S_rig_upper) {
+                    const uint32_t ui = uint32_t(key >> 32);
+                    const uint32_t uj = uint32_t(key & 0xffffffffu);
+                    const int bi = int(6 * ui);
+                    const int bj = int(6 * uj);
                     for (int r = 0; r < 6; ++r) {
-                        for (int c = 0; c < 6; ++c) {
+                        const int c0 = (ui == uj) ? r : 0;
+                        for (int c = c0; c < 6; ++c) {
                             double val = M(r, c);
-                            if (key.i == key.j && r == c)
+                            if (ui == uj && r == c)
                                 val += lambda * std::max(1.0, std::abs(val)) + 1e-4;
                             if (val != 0.0)
                                 triplets.emplace_back(bi + r, bj + c, val);
                         }
                     }
                 }
+                for (size_t k = 0; k < Np; ++k) {
+                    const int bi = int(6 * k);
+                    const auto& RG = S_rig_glob[k];
+                    for (int r = 0; r < 6; ++r)
+                        for (int c = 0; c < kGlobDim; ++c)
+                            if (RG(r, c) != 0.0)
+                                triplets.emplace_back(bi + r, glob_base + c, RG(r, c));
+                }
+                for (int r = 0; r < kGlobDim; ++r) {
+                    for (int c = r; c < kGlobDim; ++c) {
+                        double val = S_glob_glob(r, c);
+                        if (r == c)
+                            val += lambda * std::max(1.0, std::abs(val)) + 1e-4;
+                        if (val != 0.0)
+                            triplets.emplace_back(glob_base + r, glob_base + c, val);
+                    }
+                }
 
                 Eigen::SparseMatrix<double> S_mat(cam_dim, cam_dim);
                 S_mat.setFromTriplets(triplets.begin(), triplets.end());
-                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Upper> solver;
                 solver.compute(S_mat);
                 if (solver.info() != Eigen::Success) {
                     lambda = std::min(lambda * 10.0, 1e4);
@@ -333,6 +537,43 @@ namespace lfs::slam::lidar {
                 }
                 const Eigen::VectorXd dx_cam = -solver.solve(g_cam);
                 if (solver.info() != Eigen::Success || !dx_cam.allFinite()) {
+                    lambda = std::min(lambda * 10.0, 1e4);
+                    continue;
+                }
+
+                // Validate proposed intrinsics & lens monotonicity before mutating poses/points.
+                std::array<TersusCameraCalibration, 2> cand_cams = opt_cams;
+                bool intr_ok = true;
+                for (size_t l = 0; l < 2; ++l) {
+                    const int ext_off = glob_base + int(6 * l);
+                    cand_cams[l].R_cam_imu =
+                        engine::orthonormalizeSO3(engine::expSO3(dx_cam.segment<3>(ext_off)) * opt_cams[l].R_cam_imu);
+                    cand_cams[l].t_cam_imu = opt_cams[l].t_cam_imu + dx_cam.segment<3>(ext_off + 3);
+                    if (refine_intrinsics) {
+                        const int intr_off = glob_base + int(12 + 8 * l);
+                        cand_cams[l].fx += dx_cam(intr_off + 0);
+                        cand_cams[l].fy += dx_cam(intr_off + 1);
+                        cand_cams[l].cx += dx_cam(intr_off + 2);
+                        cand_cams[l].cy += dx_cam(intr_off + 3);
+                        for (int j = 0; j < 4; ++j)
+                            cand_cams[l].k[size_t(j)] += dx_cam(intr_off + 4 + j);
+                        if (!(cand_cams[l].fx > 0.6 * fac_cams[l].fx && cand_cams[l].fx < 1.4 * fac_cams[l].fx) ||
+                            !(cand_cams[l].fy > 0.6 * fac_cams[l].fy && cand_cams[l].fy < 1.4 * fac_cams[l].fy) ||
+                            std::abs(cand_cams[l].cx - fac_cams[l].cx) > 35.0 ||
+                            std::abs(cand_cams[l].cy - fac_cams[l].cy) > 35.0) {
+                            intr_ok = false;
+                            break;
+                        }
+                        cand_cams[l].theta_max = computeFisheyeThetaMax(
+                            cand_cams[l].k, std::min(cand_cams[l].fx, cand_cams[l].fy),
+                            std::min(cand_cams[l].width, cand_cams[l].height));
+                        if (!(cand_cams[l].theta_max >= 1.35) || !std::isfinite(cand_cams[l].theta_max)) {
+                            intr_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!intr_ok) {
                     lambda = std::min(lambda * 10.0, 1e4);
                     continue;
                 }
@@ -346,27 +587,26 @@ namespace lfs::slam::lidar {
                         engine::orthonormalizeSO3(rig_pairs[k].R_WI * engine::expSO3(dx_cam.segment<3>(int(6 * k))));
                     rig_pairs[k].p_WI += dx_cam.segment<3>(int(6 * k + 3));
                 }
-                const std::array<Eigen::Matrix3d, 2> R_ext_bak = {opt_cams[0].R_cam_imu, opt_cams[1].R_cam_imu};
-                const std::array<Eigen::Vector3d, 2> t_ext_bak = {opt_cams[0].t_cam_imu, opt_cams[1].t_cam_imu};
-                for (size_t l = 0; l < 2; ++l) {
-                    const int off = int(6 * (Np + l));
-                    opt_cams[l].R_cam_imu =
-                        engine::orthonormalizeSO3(engine::expSO3(dx_cam.segment<3>(off)) * opt_cams[l].R_cam_imu);
-                    opt_cams[l].t_cam_imu += dx_cam.segment<3>(off + 3);
-                }
+                const auto cams_bak = opt_cams;
+                opt_cams = cand_cams;
 
                 std::vector<Eigen::Vector3d> X_bak(tracks.size());
-                for (size_t ti = 0; ti < tracks.size(); ++ti) {
-                    X_bak[ti] = tracks[ti].X;
-                    if (!caches[ti].valid)
-                        continue;
-                    Eigen::Vector3d rhs = caches[ti].gp;
-                    for (const auto& [bid, Hcp] : caches[ti].Jcp)
-                        rhs.noalias() += Hcp.transpose() * dx_cam.segment<6>(int(6 * bid));
-                    const Eigen::Vector3d dX = -(caches[ti].Hpp_inv * rhs);
-                    if (dX.allFinite() && dX.norm() < 5.0)
-                        tracks[ti].X += dX;
-                }
+                const Eigen::Matrix<double, kGlobDim, 1> dx_glob = dx_cam.segment<kGlobDim>(glob_base);
+                tbb::parallel_for(size_t(0), num_chunks, [&](const size_t ci) {
+                    const size_t t0 = (ci * tracks.size()) / num_chunks;
+                    const size_t t1 = ((ci + 1) * tracks.size()) / num_chunks;
+                    for (size_t ti = t0; ti < t1; ++ti) {
+                        X_bak[ti] = tracks[ti].X;
+                        if (!caches[ti].valid)
+                            continue;
+                        Eigen::Vector3d rhs = caches[ti].gp + caches[ti].Hgp.transpose() * dx_glob;
+                        for (const auto& [bid, Hcp] : caches[ti].Jcp)
+                            rhs.noalias() += Hcp.transpose() * dx_cam.segment<6>(int(6 * bid));
+                        const Eigen::Vector3d dX = -(caches[ti].Hpp_inv * rhs);
+                        if (dX.allFinite() && dX.norm() < 5.0)
+                            tracks[ti].X += dX;
+                    }
+                });
 
                 const double new_cost = evaluateObjective();
                 if (new_cost < total_cost) {
@@ -378,10 +618,7 @@ namespace lfs::slam::lidar {
                         rig_pairs[k].R_WI = R_bak[k];
                         rig_pairs[k].p_WI = p_bak[k];
                     }
-                    for (size_t l = 0; l < 2; ++l) {
-                        opt_cams[l].R_cam_imu = R_ext_bak[l];
-                        opt_cams[l].t_cam_imu = t_ext_bak[l];
-                    }
+                    opt_cams = cams_bak;
                     for (size_t ti = 0; ti < tracks.size(); ++ti)
                         tracks[ti].X = X_bak[ti];
                     lambda = std::min(lambda * 5.0, 1e4);
@@ -389,9 +626,10 @@ namespace lfs::slam::lidar {
             }
         };
 
+        (void)attachLidarSurfelPriors();
         runBaStage(10);
 
-        // Outlier pruning (> 3.0 px) followed by a polish stage.
+        // Outlier pruning (> 3.0 px) followed by surfel re-attachment and a polish stage.
         for (auto& tr : tracks) {
             if (!tr.active)
                 continue;
@@ -415,11 +653,12 @@ namespace lfs::slam::lidar {
             else
                 tr.active = false;
         }
+        stats.lidar_surfel_priors = attachLidarSurfelPriors();
         runBaStage(8);
 
-        double med_after = 0.0, rmse_after = 0.0;
+        double med_after = 0.0, p95_after = 0.0, rmse_after = 0.0;
         size_t obs_after = 0;
-        computeReprojStats(med_after, rmse_after, obs_after);
+        computeReprojStats(med_after, p95_after, rmse_after, obs_after);
 
         double max_shift_mm = 0.0;
         for (const auto& rp : rig_pairs)
@@ -431,13 +670,19 @@ namespace lfs::slam::lidar {
                 ++active_tracks;
 
         for (size_t l = 0; l < 2; ++l) {
+            stats.refined_cameras[l] = opt_cams[l];
             stats.refined_R_cam_imu[l] = opt_cams[l].R_cam_imu;
             stats.refined_t_cam_imu[l] = opt_cams[l].t_cam_imu;
-            stats.extrinsic_shift_mm[l] = (opt_cams[l].t_cam_imu - t_ci_factory[l]).norm() * 1000.0;
+            stats.extrinsic_shift_mm[l] = (opt_cams[l].t_cam_imu - fac_cams[l].t_cam_imu).norm() * 1000.0;
             stats.extrinsic_rot_deg[l] =
-                engine::logSO3(opt_cams[l].R_cam_imu * R_ci_factory[l].transpose()).norm() * (180.0 / std::numbers::pi);
+                engine::logSO3(opt_cams[l].R_cam_imu * fac_cams[l].R_cam_imu.transpose()).norm() * (180.0 / std::numbers::pi);
+            stats.intrinsics_dfx_pct[l] =
+                fac_cams[l].fx > 0.0 ? 100.0 * (opt_cams[l].fx - fac_cams[l].fx) / fac_cams[l].fx : 0.0;
+            stats.intrinsics_dcx_px[l] = opt_cams[l].cx - fac_cams[l].cx;
+            stats.intrinsics_dcy_px[l] = opt_cams[l].cy - fac_cams[l].cy;
         }
         stats.reproj_after_median_px = med_after;
+        stats.reproj_after_p95_px = p95_after;
         stats.reproj_after_rmse_px = rmse_after;
         stats.num_tracks = active_tracks;
         stats.num_observations = obs_after;
@@ -455,7 +700,8 @@ namespace lfs::slam::lidar {
         const std::array<int, 2>& mask_h,
         const LioParams& params,
         const std::stop_token stop,
-        const CaptureMaskSpec* capture_masks) {
+        const CaptureMaskSpec* capture_masks,
+        const VoxelSurfelMap* global_surfel_map) {
         VisualRefinementStats stats;
         if (rig_pairs.size() < 4 || cam_frames.size() < 4 || cap.cameras.size() < 2)
             return stats;
@@ -879,7 +1125,7 @@ namespace lfs::slam::lidar {
                 const Eigen::Vector3d X = tri.position;
                 const Eigen::Vector3d p_ca = R_caw * (X - C_a);
                 const Eigen::Vector3d p_cb = R_cbw * (X - C_b);
-                if (p_ca.norm() < 0.5 || p_ca.norm() > 50.0 || p_cb.norm() < 0.5 || p_cb.norm() > 50.0)
+                if (p_ca.norm() < 0.5 || p_ca.norm() > 150.0 || p_cb.norm() < 0.5 || p_cb.norm() > 150.0)
                     continue;
                 double ua = 0.0, va = 0.0, ub = 0.0, vb = 0.0;
                 if (!projectFisheyeWithJacobian(cam_a, p_ca, ua, va, nullptr) ||
@@ -958,7 +1204,7 @@ namespace lfs::slam::lidar {
                 const Eigen::Vector3d p_C =
                     cam.R_cam_imu * (rp.R_WI.transpose() * (X - rp.p_WI)) + cam.t_cam_imu;
                 const double dist = p_C.norm();
-                if (dist < 0.5 || dist > 120.0)
+                if (dist < 0.5 || dist > 150.0)
                     continue;
                 double u = 0.0, v = 0.0;
                 if (projectFisheyeWithJacobian(cam, p_C, u, v, nullptr) &&
@@ -995,21 +1241,21 @@ namespace lfs::slam::lidar {
             return stats;
         }
 
-        // Cap tracks at 25,000 keeping longest multi-view tracks first.
-        if (tracks.size() > 25000) {
-            std::nth_element(tracks.begin(), tracks.begin() + 25000, tracks.end(),
+        // Cap tracks at 40,000 keeping longest multi-view tracks first.
+        if (tracks.size() > 40000) {
+            std::nth_element(tracks.begin(), tracks.begin() + 40000, tracks.end(),
                              [](const VisualTrack& a, const VisualTrack& b) { return a.obs.size() > b.obs.size(); });
-            tracks.resize(25000);
+            tracks.resize(40000);
         }
 
-        // 5. Run LiDAR-anchored Schur-complement fisheye BA.
-        auto ba_stats = optimizeVisualLidarBa(rig_pairs, cap.cameras, tracks, stop);
+        // 5. Run LiDAR-anchored split-Schur fisheye BA with optional surfel plane priors.
+        auto ba_stats = optimizeVisualLidarBa(rig_pairs, cap.cameras, tracks, stop, global_surfel_map);
         ba_stats.optimal_dt_ms = stats.optimal_dt_ms;
         ba_stats.masked_keypoints_rejected = stats.masked_keypoints_rejected;
         ba_stats.masked_keypoints_in_mask = stats.masked_keypoints_in_mask;
 
         // Retain well-conditioned BA-refined visual landmarks (>=3 views, parallax >= 1.5 deg,
-        // range 6..120 m, mean reprojection < 3.0 px) for optional Zone-B sidecar export.
+        // range 6..150 m, mean reprojection < 3.0 px) for optional Zone-B sidecar export.
         constexpr double kMaxCosParallax = 0.9996573249755573; // cos(1.5 deg)
         ba_stats.visual_points.reserve(tracks.size());
         ba_stats.visual_colors.reserve(tracks.size());
@@ -1023,10 +1269,7 @@ namespace lfs::slam::lidar {
             rays_w.reserve(tr.obs.size());
             for (const auto& o : tr.obs) {
                 const auto& rp = rig_pairs[o.pair_idx];
-                const auto& cam_base = cap.cameras[o.lens_idx];
-                auto cam = cam_base;
-                cam.R_cam_imu = ba_stats.refined_R_cam_imu[o.lens_idx];
-                cam.t_cam_imu = ba_stats.refined_t_cam_imu[o.lens_idx];
+                const auto& cam = ba_stats.refined_cameras[o.lens_idx];
                 const Eigen::Vector3d p_C =
                     cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
                 const double d = p_C.norm();
@@ -1048,7 +1291,7 @@ namespace lfs::slam::lidar {
                 if (rn > 1e-6)
                     rays_w.push_back(r / rn);
             }
-            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 120.0 || (err_sum / double(valid_obs)) >= 3.0)
+            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 150.0 || (err_sum / double(valid_obs)) >= 3.0)
                 continue;
             bool parallax_ok = false;
             for (size_t a = 0; a < rays_w.size() && !parallax_ok; ++a) {
@@ -1066,14 +1309,17 @@ namespace lfs::slam::lidar {
         }
 
         const double elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
-        LOG_INFO("LiDAR-Visual BA complete in {:.2f}s: {} tracks ({} obs), "
-                 "median reproj {:.3f} px -> {:.3f} px (RMSE {:.3f} px), max rig shift {:.1f} mm, "
-                 "ext delta L=({:.1f}mm, {:.3f}deg) R=({:.1f}mm, {:.3f}deg)",
-                 elapsed, ba_stats.num_tracks, ba_stats.num_observations,
+        LOG_INFO("LiDAR-Visual BA complete in {:.2f}s: {} tracks ({} obs, {} surfel priors), "
+                 "median reproj {:.3f} px -> {:.3f} px (p95 {:.3f} px, RMSE {:.3f} px), max rig shift {:.1f} mm, "
+                 "ext delta L=({:.1f}mm, {:.3f}deg) R=({:.1f}mm, {:.3f}deg), "
+                 "intr L=(dfx={:+.2f}%,dcx={:+.2f},dcy={:+.2f}) R=(dfx={:+.2f}%,dcx={:+.2f},dcy={:+.2f})",
+                 elapsed, ba_stats.num_tracks, ba_stats.num_observations, ba_stats.lidar_surfel_priors,
                  ba_stats.reproj_before_median_px, ba_stats.reproj_after_median_px,
-                 ba_stats.reproj_after_rmse_px, ba_stats.max_rig_shift_mm,
+                 ba_stats.reproj_after_p95_px, ba_stats.reproj_after_rmse_px, ba_stats.max_rig_shift_mm,
                  ba_stats.extrinsic_shift_mm[0], ba_stats.extrinsic_rot_deg[0],
-                 ba_stats.extrinsic_shift_mm[1], ba_stats.extrinsic_rot_deg[1]);
+                 ba_stats.extrinsic_shift_mm[1], ba_stats.extrinsic_rot_deg[1],
+                 ba_stats.intrinsics_dfx_pct[0], ba_stats.intrinsics_dcx_px[0], ba_stats.intrinsics_dcy_px[0],
+                 ba_stats.intrinsics_dfx_pct[1], ba_stats.intrinsics_dcx_px[1], ba_stats.intrinsics_dcy_px[1]);
         return ba_stats;
     }
 

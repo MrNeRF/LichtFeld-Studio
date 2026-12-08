@@ -150,7 +150,8 @@ namespace lfs::slam::lidar {
         const Eigen::Vector3d& p_cam,
         double& u,
         double& v,
-        Eigen::Matrix<double, 2, 3>* J_out = nullptr) {
+        Eigen::Matrix<double, 2, 3>* J_out = nullptr,
+        Eigen::Matrix<double, 2, 8>* J_intr_out = nullptr) {
         const double x = p_cam.x();
         const double y = p_cam.y();
         const double z = p_cam.z();
@@ -207,6 +208,31 @@ namespace lfs::slam::lidar {
                 J(1, 0) = 0.0;
                 J(1, 1) = cam.fy * iz;
                 J(1, 2) = -cam.fy * y * iz2;
+            }
+        }
+        if (J_intr_out) {
+            Eigen::Matrix<double, 2, 8>& Ji = *J_intr_out;
+            Ji.setZero();
+            Ji(0, 0) = xd;
+            Ji(1, 1) = yd;
+            Ji(0, 2) = 1.0;
+            Ji(1, 3) = 1.0;
+            if (r > 1e-8) {
+                const double inv_r = 1.0 / r;
+                const double ax = cam.fx * x * inv_r;
+                const double ay = cam.fy * y * inv_r;
+                const double t3 = theta * t2;
+                const double t5 = t3 * t2;
+                const double t7 = t5 * t2;
+                const double t9 = t7 * t2;
+                Ji(0, 4) = ax * t3;
+                Ji(0, 5) = ax * t5;
+                Ji(0, 6) = ax * t7;
+                Ji(0, 7) = ax * t9;
+                Ji(1, 4) = ay * t3;
+                Ji(1, 5) = ay * t5;
+                Ji(1, 6) = ay * t7;
+                Ji(1, 7) = ay * t9;
             }
         }
         return true;

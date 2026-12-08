@@ -196,6 +196,14 @@ namespace lfs::slam::lidar {
             imu_buffer.pop_front();
             const double dt = double(imu.timestamp_ns - t_cursor) * 1e-9;
             propagateImuStep(nav, imu, accel_scale, dt);
+            const Eigen::Vector3d wm = Eigen::Vector3d(imu.gyro[0], imu.gyro[1], imu.gyro[2]) - nav.bg;
+            const Eigen::Vector3d am =
+                Eigen::Vector3d(imu.accel[0], imu.accel[1], imu.accel[2]) * accel_scale - nav.ba;
+            const double am_norm = am.norm();
+            if (wm.norm() < 0.35 && std::abs(am_norm - params.gravity_mag) < 1.5 && am_norm > 1.0) {
+                res.calm_accel_body_sum += am / am_norm;
+                ++res.calm_accel_count;
+            }
             t_cursor = imu.timestamp_ns;
             res.scan_imu_poses.push_back({t_cursor, nav.R, nav.p});
             last_imu = imu;

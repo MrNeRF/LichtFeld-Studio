@@ -1008,3 +1008,273 @@ TEST(LidarDenseAccumulationTest, SampleColorFromImageSupportsUpTo65MetersAndKeep
     EXPECT_DOUBLE_EQ(params.far_cloud_voxel_m, 0.08);
     EXPECT_DOUBLE_EQ(params.far_preserve_range_m, 8.0);
 }
+
+TEST(LidarGeometryTest, FisheyeIntrinsicsJacobianMatchesFiniteDiff) {
+    TersusCameraCalibration cam;
+    cam.width = 2000;
+    cam.height = 2000;
+    cam.fx = 550.0;
+    cam.fy = 552.0;
+    cam.cx = 1000.0;
+    cam.cy = 1000.0;
+    cam.k = {0.08, -0.009, -0.005, 0.0005};
+    cam.theta_max = computeFisheyeThetaMax(cam.k, cam.fx, cam.width);
+
+    const std::vector<Eigen::Vector3d> test_pts = {
+        {1.0, -0.5, 2.0},
+        {2.5, 1.2, 0.3},
+        {3.0, -0.4, -0.15}, // > 90 deg
+    };
+    for (const auto& p : test_pts) {
+        double u = 0.0, v = 0.0;
+        Eigen::Matrix<double, 2, 3> J_p;
+        Eigen::Matrix<double, 2, 8> J_intr;
+        ASSERT_TRUE(projectFisheyeWithJacobian(cam, p, u, v, &J_p, &J_intr));
+
+        auto evalWithParam = [&](const int idx, const double delta, double& uo, double& vo) {
+            auto c = cam;
+            switch (idx) {
+            case 0: c.fx += delta; break;
+            case 1: c.fy += delta; break;
+            case 2: c.cx += delta; break;
+            case 3: c.cy += delta; break;
+            case 4: c.k[0] += delta; break;
+            case 5: c.k[1] += delta; break;
+            case 6: c.k[2] += delta; break;
+            case 7: c.k[3] += delta; break;
+            default: break;
+            }
+            return projectFisheyeWithJacobian(c, p, uo, vo);
+        };
+
+        Eigen::Matrix<double, 2, 8> J_num;
+        for (int idx = 0; idx < 8; ++idx) {
+            const double eps = idx < 4 ? 1e-4 : 1e-6;
+            double up = 0.0, vp = 0.0, um = 0.0, vm = 0.0;
+            ASSERT_TRUE(evalWithParam(idx, eps, up, vp));
+            ASSERT_TRUE(evalWithParam(idx, -eps, um, vm));
+            J_num(0, idx) = (up - um) / (2.0 * eps);
+            J_num(1, idx) = (vp - vm) / (2.0 * eps);
+        }
+        EXPECT_LT((J_intr - J_num).norm(), 1e-3);
+    }
+}
+
+TEST(LoopClosureAndGravityTest, GlobalGravityLevelingRemovesTrajectoryTiltAndGuardsBounds) {
+    // 4 deg combined pitch/roll tilt of the world frame.
+    const Eigen::Matrix3d R_tilt = engine::expSO3(Eigen::Vector3d(0.05, -0.048, 0.0));
+    const double expected_tilt_deg =
+        std::acos(std::clamp((R_tilt * Eigen::Vector3d::UnitZ()).z(), -1.0, 1.0)) * (180.0 / std::numbers::pi);
+
+    std::vector<TimedPose> poses;
+    std::vector<LidarKeyframe> kfs;
+    std::vector<CapturedRigPair> pairs;
+    std::vector<CalmImuGravitySample> samples;
+    for (size_t i = 0; i < 30; ++i) {
+        const uint64_t t_ns = 1'000'000'000ULL + uint64_t(i) * 100'000'000ULL;
+        const Eigen::Matrix3d R_true = engine::expSO3(Eigen::Vector3d(0.0, 0.0, 0.05 * double(i)));
+        const Eigen::Vector3d p_true(0.2 * double(i), 0.1 * double(i), 0.0);
+
+        // Store tilted world poses; calm body_up is R_true^T * UnitZ (world vertical in IMU body frame).
+        const Eigen::Matrix3d R_tilted = engine::orthonormalizeSO3(R_tilt * R_true);
+        const Eigen::Vector3d p_tilted = R_tilt * p_true;
+        poses.push_back({t_ns, R_tilted, p_tilted});
+
+        LidarKeyframe kf;
+        kf.id = i;
+        kf.t_ns = t_ns;
+        kf.R_WI = R_tilted;
+        kf.p_WI = p_tilted;
+        kfs.push_back(kf);
+
+        CapturedRigPair rp;
+        rp.pair_index = i;
+        rp.timestamp_ns = t_ns;
+        rp.R_WI_lidar = rp.R_WI = R_tilted;
+        rp.p_WI_lidar = rp.p_WI = p_tilted;
+        pairs.push_back(rp);
+
+        samples.push_back({t_ns, R_true.transpose() * Eigen::Vector3d::UnitZ()});
+    }
+
+    const auto res = applyGlobalGravityLeveling(samples, poses, kfs, pairs, 50'000'000ULL);
+    ASSERT_TRUE(res.applied);
+    EXPECT_EQ(res.samples_used, 30u);
+    EXPECT_NEAR(res.tilt_deg, expected_tilt_deg, 1e-2);
+
+    // After leveling, world up inferred from calm IMU samples aligns with +Z to < 0.01 deg.
+    for (size_t i = 0; i < 30; ++i) {
+        const Eigen::Vector3d up_after = poses[i].R * samples[i].body_up;
+        EXPECT_GT(up_after.z(), 0.999999);
+        EXPECT_NEAR(kfs[i].p_WI.z(), 0.0, 1e-6);
+        EXPECT_NEAR(pairs[i].p_WI.z(), 0.0, 1e-6);
+    }
+
+    // Re-running on already leveled poses is a no-op (below 1e-3 rad threshold).
+    const auto noop = applyGlobalGravityLeveling(samples, poses, kfs, pairs, 50'000'000ULL);
+    EXPECT_FALSE(noop.applied);
+}
+
+TEST(LoopClosureAndGravityTest, MultiCandidateLoopClosureFindsValidEarlierPassWhenNearestIsDegenerate) {
+    const auto room = makeSyntheticRoomCloud();
+    std::vector<Eigen::Vector3d> single_plane;
+    for (int i = -10; i <= 10; ++i)
+        for (int j = -10; j <= 10; ++j)
+            single_plane.emplace_back(0.2 * double(i), 0.2 * double(j), -1.5);
+
+    std::vector<LidarKeyframe> kfs(61);
+    for (size_t i = 0; i < kfs.size(); ++i) {
+        kfs[i].id = i;
+        kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+        kfs[i].R_WI = Eigen::Matrix3d::Identity();
+        // Place most keyframes far away (> 30 m) so only two clusters are within 9 m of cur_id=60.
+        kfs[i].p_WI = Eigen::Vector3d(40.0 + double(i), 0.0, 0.0);
+        kfs[i].scan_imu_icp = single_plane;
+    }
+
+    // Earlier pass #1 around kf 10 (2.0 m from kf 60): full 6-plane room geometry in world frame (valid ICP!).
+    for (size_t k = 5; k <= 15; ++k) {
+        kfs[k].p_WI = Eigen::Vector3d(2.0 + 0.05 * double(int(k) - 10), 0.0, 0.0);
+        kfs[k].scan_imu_icp.clear();
+        kfs[k].scan_imu_icp.reserve(room.size());
+        for (const auto& pw : room) {
+            kfs[k].scan_imu_icp.push_back(kfs[k].R_WI.transpose() * (pw - kfs[k].p_WI));
+        }
+    }
+
+    // Nearest pass #2 around kf 35 (0.4 m from kf 60): degenerate single plane (ICP must reject!).
+    for (size_t k = 30; k <= 40; ++k) {
+        kfs[k].p_WI = Eigen::Vector3d(0.4 + 0.02 * double(int(k) - 35), 0.0, 0.0);
+        kfs[k].scan_imu_icp = single_plane;
+    }
+
+    // Current keyframe 60: drifted pose estimate at origin, while true world pose is (true_R_60, true_p_60).
+    const Eigen::Matrix3d true_R_60 = engine::expSO3(Eigen::Vector3d(0.01, -0.01, 0.04));
+    const Eigen::Vector3d true_p_60(0.15, 0.12, -0.05);
+    kfs[60].p_WI = Eigen::Vector3d(0.0, 0.0, 0.0);
+    kfs[60].R_WI = Eigen::Matrix3d::Identity();
+    kfs[60].scan_imu_icp.clear();
+    kfs[60].scan_imu_icp.reserve(room.size());
+    for (const auto& pw : room) {
+        kfs[60].scan_imu_icp.push_back(true_R_60.transpose() * (pw - true_p_60));
+    }
+
+    IcpResult icp;
+    bool had_cand = false;
+    const auto edge = tryLoopClosure(kfs, 60, 20, 9.0, &icp, &had_cand);
+    ASSERT_TRUE(had_cand);
+    ASSERT_TRUE(edge.has_value());
+    EXPECT_TRUE(icp.accepted);
+    // Must skip degenerate nearest cluster (~35) and match valid earlier cluster (~5..15).
+    EXPECT_GE(edge->from, 5u);
+    EXPECT_LE(edge->from, 15u);
+    EXPECT_EQ(edge->to, 60u);
+    const Eigen::Vector3d est_p_60 = kfs[edge->from].R_WI * edge->t_from_to + kfs[edge->from].p_WI;
+    const Eigen::Matrix3d est_R_60 = kfs[edge->from].R_WI * edge->R_from_to;
+    EXPECT_LT((est_p_60 - true_p_60).norm(), 0.03);
+    EXPECT_LT(engine::logSO3(est_R_60.transpose() * true_R_60).norm(), 0.01);
+}
+
+TEST(VisualLidarBaTest, SplitSchurBaRecoversIntrinsicsAndCouplesLiDARSurfelPriors) {
+    // 12 rig pairs + >= 220 tracks on planar walls in a VoxelSurfelMap so both surfel priors
+    // and factory-regularized OPENCV_FISHEYE intrinsics refinement activate jointly.
+    std::vector<TersusCameraCalibration> true_cams(2);
+    for (size_t l = 0; l < 2; ++l) {
+        true_cams[l].name = l == 0 ? "left" : "right";
+        true_cams[l].width = 1600;
+        true_cams[l].height = 1600;
+        true_cams[l].fx = 480.0;
+        true_cams[l].fy = 480.0;
+        true_cams[l].cx = 800.0;
+        true_cams[l].cy = 800.0;
+        true_cams[l].k = {0.05, -0.01, 0.0, 0.0};
+        true_cams[l].theta_max = computeFisheyeThetaMax(true_cams[l].k, true_cams[l].fx, true_cams[l].width);
+        true_cams[l].R_cam_imu = engine::expSO3(Eigen::Vector3d(0.0, l == 0 ? -0.35 : 0.35, 0.0));
+        true_cams[l].t_cam_imu = Eigen::Vector3d(l == 0 ? -0.05 : 0.05, 0.0, 0.0);
+    }
+
+    auto perturbed_cams = true_cams;
+    perturbed_cams[0].fx += 5.0;
+    perturbed_cams[0].fy += 5.0;
+    perturbed_cams[0].cx += 4.0;
+    perturbed_cams[0].cy -= 3.0;
+    perturbed_cams[0].k[0] += 0.008;
+    perturbed_cams[1].fx -= 4.0;
+    perturbed_cams[1].fy -= 4.0;
+    perturbed_cams[1].cx -= 3.0;
+    perturbed_cams[1].cy += 2.5;
+
+    std::vector<CapturedRigPair> pairs(12);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        pairs[k].pair_index = k;
+        pairs[k].R_WI_lidar = engine::expSO3(Eigen::Vector3d(0.01 * double(k % 3), -0.01 * double(k % 2), 0.03 * double(k)));
+        pairs[k].p_WI_lidar = Eigen::Vector3d(0.15 * std::sin(0.5 * double(k)), 0.05 * double(k), 0.35 * double(k));
+        pairs[k].R_WI = pairs[k].R_WI_lidar;
+        pairs[k].p_WI = pairs[k].p_WI_lidar;
+    }
+
+    // Build two planar LiDAR walls at x = -2.5 m and x = +2.5 m, plus a back wall at z = 7.5 m.
+    VoxelSurfelMap surfel_map(0.30, 20, 0.10, 200'000);
+    std::vector<Eigen::Vector3d> wall_pts;
+    for (int iy = -18; iy <= 18; ++iy) {
+        for (int iz = 0; iz <= 30; ++iz) {
+            const double y = 0.12 * double(iy);
+            const double z = 1.0 + 0.22 * double(iz);
+            wall_pts.emplace_back(-2.5, y, z);
+            wall_pts.emplace_back(2.5, y, z);
+        }
+    }
+    for (int ix = -15; ix <= 15; ++ix) {
+        for (int iy = -15; iy <= 15; ++iy) {
+            wall_pts.emplace_back(0.16 * double(ix), 0.14 * double(iy), 7.5);
+        }
+    }
+    surfel_map.insert(wall_pts);
+    surfel_map.finalizePlanes();
+
+    std::vector<VisualTrack> tracks;
+    auto addTrack = [&](const Eigen::Vector3d& X_true, const Eigen::Vector3d& init_noise) {
+        VisualTrack tr;
+        tr.X = X_true + init_noise;
+        for (size_t k = 0; k < pairs.size(); ++k) {
+            for (size_t l = 0; l < 2; ++l) {
+                const Eigen::Vector3d p_C =
+                    true_cams[l].R_cam_imu * (pairs[k].R_WI.transpose() * (X_true - pairs[k].p_WI)) +
+                    true_cams[l].t_cam_imu;
+                double u = 0.0, v = 0.0;
+                if (projectFisheyeWithJacobian(true_cams[l], p_C, u, v, nullptr))
+                    tr.obs.push_back({k, l, Eigen::Vector2d(u, v)});
+            }
+        }
+        if (tr.obs.size() >= 4)
+            tracks.push_back(std::move(tr));
+    };
+
+    for (int iy = -5; iy <= 5; ++iy) {
+        for (int iz = 0; iz < 10; ++iz) {
+            const double y = 0.35 * double(iy);
+            const double z = 1.8 + 0.55 * double(iz);
+            addTrack(Eigen::Vector3d(-2.5, y, z), Eigen::Vector3d(0.06, -0.01, 0.01));
+            addTrack(Eigen::Vector3d(2.5, y, z), Eigen::Vector3d(-0.06, 0.01, -0.01));
+        }
+    }
+    for (int ix = -4; ix <= 4; ++ix) {
+        for (int iy = -4; iy <= 4; ++iy) {
+            addTrack(Eigen::Vector3d(0.5 * double(ix), 0.4 * double(iy), 7.5), Eigen::Vector3d(0.01, -0.01, -0.07));
+        }
+    }
+    ASSERT_GE(tracks.size(), 220u);
+
+    const auto stats = optimizeVisualLidarBa(pairs, perturbed_cams, tracks, {}, &surfel_map);
+    EXPECT_TRUE(stats.intrinsics_refined);
+    EXPECT_GE(stats.lidar_surfel_priors, 150u);
+    EXPECT_GT(stats.reproj_before_median_px, 1.0);
+    EXPECT_LT(stats.reproj_after_median_px, 0.25);
+    EXPECT_LT(stats.reproj_after_p95_px, 0.50);
+    // Intrinsics recovered toward true values and lens remains strictly monotonic.
+    EXPECT_LT(std::abs(stats.refined_cameras[0].fx - true_cams[0].fx), 2.5);
+    EXPECT_LT(std::abs(stats.refined_cameras[0].cx - true_cams[0].cx), 2.0);
+    EXPECT_LT(std::abs(stats.refined_cameras[0].cy - true_cams[0].cy), 1.5);
+    EXPECT_GE(stats.refined_cameras[0].theta_max, 1.35);
+    EXPECT_GE(stats.refined_cameras[1].theta_max, 1.35);
+}
