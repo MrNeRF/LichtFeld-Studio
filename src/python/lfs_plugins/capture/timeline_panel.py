@@ -42,6 +42,11 @@ class CaptureTimelinePanel(Panel):
         self._drag = None
         self._playing = False
         self._play_last = 0.0
+        self._transport = None
+        self._transport_source = None
+        self._transport_clip = None
+        self._transport_snapshot = None
+        self._transport_seek = None
         self._film = None
         self._film_n = 0
         self._film_source = None
@@ -132,6 +137,8 @@ class CaptureTimelinePanel(Panel):
         self._playhead_left = None
 
     def on_unmount(self, doc):
+        self._close_transport()
+        self._playing = False
         s = controller_mod.get()
         self._finish_drag(s, commit=False)
         self._cancel_film()
@@ -158,7 +165,15 @@ class CaptureTimelinePanel(Panel):
         if s.loading:
             self._playing = False
             self._cancel_film()
-        if self._playing and s.frame_count > 0:
+        if self._transport is not None:
+            if not self._uses_transport(s) or s.source is not self._transport_source:
+                if s.source is self._transport_source and s.stage == 3:
+                    s.request_frame_decode(s.frame)
+                self._close_transport()
+                self._playing = False
+            else:
+                self._poll_transport(s)
+        if self._playing and self._transport is None and s.frame_count > 0:
             now = time.monotonic()
             dt = min(0.1, now - self._play_last)
             self._play_last = now
@@ -237,6 +252,16 @@ class CaptureTimelinePanel(Panel):
         if mode == "match":
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
+        scrub_active = self._drag is not None and self._drag[0] == "scrub"
+        snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active) else None
+        if snapshot is not None and lens < snapshot.lens_count:
+            key = ("transport", self._transport, snapshot.revision, lens)
+            if key == self._well_key[lens]:
+                return key, None, self._well_aspect[lens]
+            frame = snapshot.preview[lens]
+            if frame is not None:
+                aspect = float(frame.shape[1]) / max(1.0, float(frame.shape[0]))
+                return key, frame, aspect
         idx, left, right = s.displayed
         frame = left if lens == 0 else right
         if frame is None:
@@ -538,7 +563,7 @@ class CaptureTimelinePanel(Panel):
                 self._drag = ("out",)
                 return
         self._drag = ("scrub",)
-        s.seek(t)
+        self._scrub_to(s, t)
 
     def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
         el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None
@@ -607,7 +632,7 @@ class CaptureTimelinePanel(Panel):
         kind = self._drag[0]
         if kind == "scrub":
             t, _, _ = self._lane_time(event)
-            s.seek(t)
+            self._scrub_to(s, t)
         elif kind == "in":
             t, _, _ = self._lane_time(event)
             s.set_in(t)
@@ -646,7 +671,9 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
-        if drag[0] == "brush":
+        if drag[0] == "scrub" and self._transport is not None:
+            s.request_frame_decode(s.frame)
+        elif drag[0] == "brush":
             if drag[-1][0] is s.source:
                 s.brush_end()
         elif drag[0] == "box":
@@ -655,10 +682,93 @@ class CaptureTimelinePanel(Panel):
                 s.mask_box(*drag[1:6])
             self._request_update()
 
+    @staticmethod
+    def _uses_transport(s):
+        return not s.loading and s.source_kind == "video" and bool(s.clips) and s.stage in (1, 2) and s.timeline_mode == "range"
+
+    def _close_transport(self):
+        if self._transport is not None:
+            self._transport.pause()
+            controller_mod.get().pool.submit(self._transport.close)
+        self._transport = self._transport_source = self._transport_clip = None
+        self._transport_snapshot = self._transport_seek = None
+
+    def _seek_transport(self, s, seconds):
+        s.seek(seconds, decode_preview=False)
+        index = s.active_clip_index()
+        clip = s.clips[index]
+        local_time = max(0.0, s.playhead - float(clip["start_time"]))
+        if self._transport_source is not s.source:
+            self._close_transport()
+            self._transport = lf.slam.RecordingPlayback()
+            self._transport_source = s.source
+        if self._transport_clip != index:
+            self._transport.open(clip["path"], width=640)
+            self._transport_clip = index
+            self._transport_snapshot = None
+        self._transport_seek = (local_time, self._transport.snapshot().revision)
+        if self._playing:
+            self._transport.play()
+        self._transport.seek(local_time)
+
+    def _poll_transport(self, s):
+        snapshot = self._transport.snapshot()
+        if snapshot.error:
+            self._close_transport()
+            self._playing = False
+            s.request_frame_decode(s.frame)
+            s.touch(rail=False)
+            return
+        if snapshot.loading or not snapshot.lens_count:
+            return
+        if self._transport_seek is not None:
+            target, revision = self._transport_seek
+            if snapshot.revision == revision or (snapshot.timestamp + 0.002 < target and not snapshot.finished):
+                return
+            self._transport_seek = None
+        self._transport_snapshot = snapshot
+        if not self._playing:
+            return
+        clip = s.clips[self._transport_clip]
+        timestamp = float(clip["start_time"]) + snapshot.timestamp
+        if timestamp >= s.range_out:
+            self._playing = False
+            self._transport.pause()
+            s.seek(s.range_out, decode_preview=False)
+            s.request_frame_decode(s.frame)
+        elif snapshot.finished:
+            next_index = self._transport_clip + 1
+            if next_index < len(s.clips) and s.clips[next_index]["start_time"] < s.range_out:
+                self._seek_transport(s, s.clips[next_index]["start_time"])
+            else:
+                self._playing = False
+                s.seek(timestamp, decode_preview=False)
+                s.request_frame_decode(s.frame)
+        elif timestamp != s.playhead:
+            s.seek(timestamp, decode_preview=False)
+
+    def _scrub_to(self, s, seconds):
+        if not self._uses_transport(s):
+            s.seek(seconds)
+            return
+        if self._playing:
+            self._playing = False
+            if self._transport is not None:
+                self._transport.pause()
+        self._seek_transport(s, seconds)
+
     def _toggle_play(self):
+        s = controller_mod.get()
         self._playing = not self._playing
         self._play_last = time.monotonic()
-        controller_mod.get().touch(rail=False)
+        if self._uses_transport(s):
+            if self._playing:
+                start = max(s.range_in, s.playhead) if s.playhead < s.range_out else s.range_in
+                self._seek_transport(s, start)
+            elif self._transport is not None:
+                self._transport.pause()
+                s.request_frame_decode(s.frame)
+        s.touch(rail=False)
 
     # ------------------------------------------------------------------ Text helpers
     @staticmethod

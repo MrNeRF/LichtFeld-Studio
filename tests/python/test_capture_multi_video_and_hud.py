@@ -53,6 +53,51 @@ def capture_modules():
         )
 
 
+def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(),
+        source_kind="video",
+        timeline_mode="range",
+        stage=2,
+        playhead=0.5,
+        range_in=0.0,
+        range_out=3.0,
+        clips=[{"path": "a.mp4", "start_time": 0.0}, {"path": "b.mp4", "start_time": 2.0}],
+        frame=0,
+        request_frame_decode=Mock(),
+        touch=Mock(),
+    )
+    state.active_clip_index = lambda: int(state.playhead >= 2.0)
+    state.seek = Mock(side_effect=lambda time, **_kw: setattr(state, "playhead", time))
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    transport.open.assert_called_once_with("a.mp4", width=640)
+    transport.seek.assert_called_once_with(0.5)
+    transport.play.assert_called_once()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
+    )
+    panel._poll_transport(state)
+    transport.open.assert_called_with("b.mp4", width=640)
+    transport.seek.assert_called_with(0.0)
+    assert state.playhead == 2.0
+    state.request_frame_decode.assert_not_called()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.0, finished=False, revision=2,
+    )
+    panel._poll_transport(state)
+    assert state.playhead == state.range_out
+    transport.pause.assert_called_once()
+    state.request_frame_decode.assert_called_once_with(state.frame)
+
+
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
     hud = capture_modules.hud.CaptureHudOverlay
     ctrl = capture_modules.controller.CaptureController()
