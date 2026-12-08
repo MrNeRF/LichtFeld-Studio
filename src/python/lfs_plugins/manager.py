@@ -402,6 +402,7 @@ class PluginManager:
             plugin_api=lf["plugin_api"].strip(),
             lichtfeld_version=lf["lichtfeld_version"].strip(),
             required_features=list(lf["required_features"]),
+            display_name=lf["display_name"].strip() if isinstance(lf.get("display_name"), str) else "",
         )
 
     @staticmethod
