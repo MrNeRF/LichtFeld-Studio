@@ -5269,8 +5269,8 @@ namespace lfs::slam::engine {
         }
 
         SiftMatchConfig cfg;
-        cfg.max_ratio = 0.78f;
-        cfg.max_distance = 0.64f;
+        cfg.max_ratio = 0.84f;
+        cfg.max_distance = 0.72f;
         cfg.cross_check = true;
         cfg.min_num_matches = 12;
         const auto batch = matchSiftGpuBatch(items, pairs, cfg);
@@ -6273,7 +6273,7 @@ namespace lfs::slam::engine {
                 if (lm && !lm->erased)
                     existing_ids.push_back(lm_id);
             }
-            filter_and_refine_landmarks(existing_ids, 2.5, 0.8, 0.5, part1_removed_obs, part1_erased_lms);
+            filter_and_refine_landmarks(existing_ids, 2.5, 0.8, 0.35, part1_removed_obs, part1_erased_lms);
 
             kfs.reserve(map_.keyframe_order.size());
             std::vector<double> depths;
@@ -6327,7 +6327,7 @@ namespace lfs::slam::engine {
                         continue;
                 }
                 const auto cov_it = ka.kf->covisibility.find(kb.id);
-                if (cov_it != ka.kf->covisibility.end() && cov_it->second >= 180)
+                if (cov_it != ka.kf->covisibility.end() && cov_it->second >= 600)
                     continue;
                 if (d >= 0.30 * median_depth || (j - i) >= 12)
                     wide_cands.push_back({i, j, std::abs(d - ideal_wide)});
@@ -6346,8 +6346,8 @@ namespace lfs::slam::engine {
         std::sort(wide_cands.begin(), wide_cands.end(), by_score);
         std::sort(near_cands.begin(), near_cands.end(), by_score);
 
-        constexpr size_t kMaxRetriPairs = 1200;
-        constexpr size_t kWideReserved = 650;
+        constexpr size_t kMaxRetriPairs = 3200;
+        constexpr size_t kWideReserved = 1800;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxRetriPairs);
         std::vector<uint8_t> kf_deg(kfs.size(), 0);
@@ -6362,10 +6362,10 @@ namespace lfs::slam::engine {
                 ++kf_deg[c.b];
             }
         };
-        add_from(wide_cands, kWideReserved, 10);
-        add_from(near_cands, kMaxRetriPairs, 14);
+        add_from(wide_cands, kWideReserved, 20);
+        add_from(near_cands, kMaxRetriPairs, 26);
         if (candidates.size() < kMaxRetriPairs)
-            add_from(wide_cands, kMaxRetriPairs, 14);
+            add_from(wide_cands, kMaxRetriPairs, 26);
 
         if (candidates.empty() || stop_.stop_requested())
             return 0;
@@ -6388,8 +6388,8 @@ namespace lfs::slam::engine {
         }
 
         SiftMatchConfig cfg;
-        cfg.max_ratio = 0.78f;
-        cfg.max_distance = 0.64f;
+        cfg.max_ratio = 0.84f;
+        cfg.max_distance = 0.72f;
         cfg.cross_check = true;
         cfg.min_num_matches = 12;
         const auto batch = matchSiftGpuBatch(items, pairs, cfg);
@@ -6508,7 +6508,7 @@ namespace lfs::slam::engine {
                         continue;
                     const double par_deg =
                         std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
-                    if (par_deg < 0.8 || par_deg > 160.0)
+                    if (par_deg < 0.40 || par_deg > 160.0)
                         continue;
                     Eigen::Vector2d uva, uvb;
                     if (!camera_.projectRig(oa.sensor, kfa->pose_cw * tri.position, uva, true) ||
@@ -6533,7 +6533,7 @@ namespace lfs::slam::engine {
         size_t part3_erased_lms = 0;
         if (!touched_lms.empty()) {
             std::vector<uint32_t> touched_vec(touched_lms.begin(), touched_lms.end());
-            filter_and_refine_landmarks(touched_vec, 2.0, 1.0, 0.6, part3_removed_obs, part3_erased_lms);
+            filter_and_refine_landmarks(touched_vec, 2.0, 0.8, 0.35, part3_removed_obs, part3_erased_lms);
         }
         for (const uint32_t id : touched_kfs)
             map_.updateCovisibility(id);
@@ -6629,7 +6629,8 @@ namespace lfs::slam::engine {
         auto run_global_ba_pass = [&](double budget_seconds, int max_iters, int second_pass_iters,
                                       double pre_ba_max_err_sq, bool opt_mono,
                                       double gps_sigma_m, double gimbal_sigma_deg,
-                                      double initial_lambda) -> BaStats {
+                                      double initial_lambda,
+                                      double outlier_chi2 = 5.991) -> BaStats {
             BaStats pass_stats;
             if (!(budget_seconds > 0.25) || stop_.stop_requested())
                 return pass_stats;
@@ -6847,7 +6848,7 @@ namespace lfs::slam::engine {
             opts.max_iterations = max_iters;
             opts.second_pass_iterations = second_pass_iters;
             opts.huber_delta_px = 2.447;
-            opts.outlier_chi2 = 5.991;
+            opts.outlier_chi2 = outlier_chi2;
             opts.budget_seconds = budget_seconds;
             opts.reject_outliers = true;
             opts.optimize_mono_intrinsics = opt_mono;
@@ -7037,23 +7038,25 @@ namespace lfs::slam::engine {
 
         // Stage 3D: Post-BA filter & wide-baseline multi-view retriangulation using final locked poses
         // and refined intrinsics. Prunes stale/drifted online observations and recovers dense foreground
-        // and far-background landmarks with verified multi-view parallax.
+        // and far-background landmarks with verified multi-view parallax, then runs a tight final BA
+        // polish (jointly refining monocular intrinsics on the clean wide-baseline track set).
         if (stats.applied && !stop_.stop_requested()) {
             const size_t retri_links = retriangulateAndFilterMap();
-            if (retri_links >= 500 && !stop_.stop_requested()) {
+            if (retri_links >= 200 && !stop_.stop_requested()) {
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                const double retri_budget = std::min(2.5, std::max(0.0, total_budget - elapsed_r));
+                const double retri_budget = std::min(4.0, std::max(0.0, total_budget - elapsed_r));
                 if (retri_budget > 0.6) {
                     const auto pass_r = run_global_ba_pass(
                         retri_budget,
-                        10,
-                        5,
+                        opt_mono_intrinsics ? 30 : 12,
+                        opt_mono_intrinsics ? 12 : 6,
                         16.0,
-                        /*opt_mono=*/false,
+                        opt_mono_intrinsics,
                         1.5,
                         3.0,
-                        1e-5);
+                        1e-5,
+                        4.0);
                     if (pass_r.applied) {
                         stats.iterations += pass_r.iterations;
                         stats.outlier_edges += pass_r.outlier_edges;

@@ -289,6 +289,7 @@ namespace lfs::slam::engine {
         void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
         void truncateTrajectory(size_t new_size);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
+        [[nodiscard]] std::vector<SE3> resolveTrajectoryPoses() const;
 
         struct MemoryStats {
             size_t total_keyframes = 0;

@@ -1644,7 +1644,7 @@ namespace lfs::vis {
                     ++dense_cells_revision_;
                     return;
                 }
-                dense_cell_inv_ = 120.0f / span;
+                dense_cell_inv_ = 300.0f / span;
                 dense_cells_.reserve(std::min<size_t>(total, 262144));
                 for (size_t i = 0; i < total; ++i) {
                     const float x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];

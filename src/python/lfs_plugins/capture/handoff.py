@@ -138,6 +138,9 @@ class SlamHandoffMixin:
     def slam_step_index(self) -> int:
         if self.slam_phase == "done":
             return len(SLAM_STEPS)
+        state_str = str(self.snap.get("state", "")).lower()
+        if state_str in ("draining depth", "adding depth"):
+            return 3
         phase = str(self.snap.get("phase", "")).lower()
         for i, (_label, phases) in enumerate(SLAM_STEPS):
             if phase in phases:

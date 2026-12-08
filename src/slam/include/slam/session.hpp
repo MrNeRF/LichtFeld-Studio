@@ -640,8 +640,8 @@ namespace lfs::slam {
         float min_sharpness_ratio = 0.80f;  // Relative sharpness floor (0.0..1.5; default 0.80).
         bool spatial_select = true;         // Sharpness-prioritized spatial-angular overlap selection.
         float max_overlap_pct = 70.0f;      // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
-        size_t target_max_frames = 0;       // Target image count (0 = Auto: lsfm-comparable ~default_export_fps for video).
-        float default_export_fps = 2.0f;    // Matches lsfm default 2.0 fps video extraction rate when target_max_frames == 0.
+        size_t target_max_frames = 0;       // Target image count (0 = Auto: ~default_export_fps for video, capped at 300).
+        float default_export_fps = 6.0f;    // Default sharp-frame video extraction rate (~240 frames on a 40s clip) when target_max_frames == 0.
         bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
     };
 
@@ -651,8 +651,8 @@ namespace lfs::slam {
         size_t proposed_keyframes = 0;             // Surviving proposed frames (or rig pairs).
         size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
         size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target budget.
-        float median_sharpness = 0.0f;             // Median COMBINED sharpness score across all candidates.
-        size_t auto_target_frames = 0;             // Computed lsfm-comparable Auto target count for video captures (0 if non-video).
+        float median_sharpness = 0.0f;             // Median optical Laplacian sharpness score across all candidates.
+        size_t auto_target_frames = 0;             // Computed Auto target count for video captures (0 if non-video).
         size_t total_tracked_frames = 0;           // Total tracked frames in the candidate pool.
     };
 

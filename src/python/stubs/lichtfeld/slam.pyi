@@ -47,9 +47,9 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.8, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 2.0, use_tracked_trajectory: bool = True) -> dict:
+    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.8, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 6.0, use_tracked_trajectory: bool = True) -> dict:
         """
-        Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to lsfm-comparable ~2 fps target).
+        Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).
         """
 
     def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None) -> str:

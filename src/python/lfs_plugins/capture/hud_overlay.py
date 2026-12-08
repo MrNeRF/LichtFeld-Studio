@@ -106,7 +106,10 @@ class CaptureHudOverlay(lf.ui.Panel):
                 f"{state}{vid_tag}   {clock}",
                 f"{kept} kept  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}",
             )
-        if s.slam_phase == "finishing":
+        if s.slam_phase == "finishing" or state.lower() in ("draining depth", "adding depth"):
+            dm = str(snap.get("depth_message") or "").strip()
+            if state.lower() in ("draining depth", "adding depth") and dm:
+                return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  Loops {loops}  |  {dm}"
             ba_label = "visual-LiDAR BA" if is_lidar else "global BA"
             return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  Loops {loops}  |  Cloud {cloud}  |  {ba_label}"
         ms = float(snap.get("processing_ms", 0.0) or 0.0)
