@@ -5,6 +5,8 @@
 #include "app/application.hpp"
 #include "app/headless_recovery_document.hpp"
 #include "app/headless_run_coordinator.hpp"
+#include "app/slam_cli_progress.hpp"
+#include "app/terminal_progress_bar.hpp"
 #include "control/command_api.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/crash_handler.hpp"
@@ -1081,6 +1083,10 @@ namespace lfs::app {
         }
 
         int runHeadlessSlam(const lfs::core::param::TrainingParameters& params) {
+            if (!params.slam_capture_path) {
+                LOG_ERROR("SLAM mode requires a SLAM capture --data-path");
+                return 1;
+            }
             const auto& capture_path = *params.slam_capture_path;
             if (!lfs::core::native_fs::exists(capture_path)) {
                 LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(capture_path));
@@ -1098,18 +1104,60 @@ namespace lfs::app {
                     slam_options.video = discovered.front();
                 }
             }
+            const bool will_export_colmap = !params.dataset.output_path.empty();
+            TerminalProgressBar progress_bar("SLAM");
+            float progress = 0.0f;
+            int last_percent = -1;
+            auto last_phase = lfs::slam::SlamPhase::Idle;
+            auto last_refresh = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+            progress_bar.report(0.0f, "Opening capture...");
+
             lfs::slam::Session session;
             session.start(slam_options);
+
+            auto toProgressSample = [](const lfs::slam::Snapshot& snap) -> SlamCliProgressSample {
+                return SlamCliProgressSample{
+                    .phase = static_cast<SlamCliPhase>(static_cast<uint8_t>(snap.phase)),
+                    .startup_progress = snap.startup_progress,
+                    .timestamp = snap.timestamp,
+                    .duration = snap.duration,
+                    .progress_start_time = snap.progress_start_time,
+                    .progress_end_time = snap.progress_end_time,
+                    .frames = snap.frames,
+                    .tracked_frames = snap.tracked_frames,
+                    .keyframes = snap.keyframes,
+                    .map_points = snap.map_points,
+                    .depth_point_count = snap.depth_point_count,
+                    .depth_views = snap.depth_views,
+                    .depth_total = snap.depth_total,
+                    .loop_closures = snap.loop_closures,
+                    .state = snap.state,
+                };
+            };
 
             bool stop_sent = false;
             while (true) {
                 if (!stop_sent && coordinator.stop_token().stop_requested()) {
                     stop_sent = true;
+                    progress_bar.abort();
                     LOG_INFO("Stopping SLAM reconstruction...");
                     session.stop();
                     break;
                 }
                 const auto snap = session.snapshot();
+                const auto sample = toProgressSample(*snap);
+                progress = computeSlamCliProgress(sample, progress, will_export_colmap);
+                const int percent = static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f);
+                const auto now = std::chrono::steady_clock::now();
+                const bool phase_changed = snap->phase != last_phase;
+                const bool percent_changed = percent != last_percent;
+                const bool refresh_due = (now - last_refresh) >= std::chrono::milliseconds(250);
+                if (phase_changed || percent_changed || refresh_due) {
+                    progress_bar.report(progress, formatSlamCliStage(sample));
+                    last_percent = percent;
+                    last_phase = snap->phase;
+                    last_refresh = now;
+                }
                 if (!snap->running)
                     break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1117,19 +1165,32 @@ namespace lfs::app {
             session.stop();
             const auto final_snap = session.snapshot();
             if (!final_snap->error.empty()) {
+                progress_bar.abort();
                 LOG_ERROR("SLAM reconstruction failed: {}", final_snap->error);
                 return 1;
             }
             if (final_snap->state == "Stopped" || coordinator.stop_token().stop_requested()) {
+                progress_bar.abort();
                 LOG_WARN("SLAM reconstruction stopped before completion");
                 return 130;
             }
+            if (will_export_colmap) {
+                progress_bar.report(0.99f, "Exporting COLMAP...");
+                try {
+                    session.exportColmap(params.dataset.output_path);
+                } catch (const std::exception& e) {
+                    progress_bar.abort();
+                    LOG_ERROR("Failed to export COLMAP dataset to {}: {}",
+                              lfs::core::path_to_utf8(params.dataset.output_path), e.what());
+                    return 1;
+                }
+            }
+            progress_bar.complete();
             LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
                      final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
                      final_snap->image_rmse, final_snap->message);
-            if (!params.dataset.output_path.empty()) {
-                LOG_INFO("Exporting COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
-                session.exportColmap(params.dataset.output_path);
+            if (will_export_colmap) {
+                LOG_INFO("Exported COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
             }
             return 0;
         }
@@ -2185,6 +2246,15 @@ namespace lfs::app {
 
         if (params->evaluate_only) {
             return runHeadlessEvaluation(std::move(params));
+        }
+
+        if (params->slam_only) {
+            const int result = runHeadlessSlam(*params);
+            if (result == 0) {
+                core::teardown_gpu_before_exit();
+                core::mark_clean_exit();
+            }
+            return result;
         }
 
         if (params->dataset_project) {
