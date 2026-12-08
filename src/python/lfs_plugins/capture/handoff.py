@@ -393,12 +393,60 @@ class SlamHandoffMixin:
         return ("Fit", "—")
 
     # ------------------------------------------------------------------ Stage 5: Regular Trainer Handoff
+    def _configure_training_params_for_handoff(self, has_masks: bool) -> None:
+        self.camera.mode = "idle"
+        settings = lf.get_render_settings()
+        if settings is not None:
+            settings.point_cloud_mode = False
+        params = lf.optimization_params()
+        if params and params.has_params():
+            is_lidar = bool(
+                self.source_kind in ("lidar_rig_mcap", "tersus_mcap")
+                or float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+                or int((self.report or {}).get("lidar_scans", 0) or 0) > 0
+                or (getattr(self, "info", None) or {}).get("has_lidar", False)
+            )
+            if hasattr(params, "apply_training_profile"):
+                if is_lidar:
+                    params.apply_training_profile("lidar")
+                elif getattr(params, "training_profile", "sfm") == "lidar":
+                    params.apply_training_profile("sfm")
+            params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
+            params.gut = False
+            params.undistort = True
+            params.pose_opt = True
+            params.bg_mode = lf.BackgroundMode.SKYBOX
+
     def train(self, output_dir: str | None = None) -> None:
         if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()
         self.error = ""
+        explicit_export = bool(output_dir or self._cli_output_path)
+        if not explicit_export and self.session is not None and callable(getattr(self.session, "handoff_to_scene", None)):
+            # Fast zero-copy in-memory SLAM -> 3DGS handoff skipping disk COLMAP round-trip.
+            try:
+                self._configure_training_params_for_handoff(has_masks=False)
+                res = self.session.handoff_to_scene() or {}
+                mask_count = int(res.get("masks", 0) or 0)
+                if mask_count > 0:
+                    params = lf.optimization_params()
+                    if params and params.has_params():
+                        params.mask_mode = lf.MaskMode.IGNORE
+                self.dataset_dir = str(res.get("staging_root", "") or "")
+                self.handoff_counts["masks"] = mask_count
+                self.handoff_counts["in_memory"] = True
+                self.status[5] = "running"
+                self.timeline_visible = False
+                self._sync_timeline_dock(force=True)
+                self.handoff_phase = "loading"
+                self.handoff_t = time.monotonic()
+                self.touch()
+                return
+            except Exception as exc:
+                lf.log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
+
         target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
         self.dataset_dir = str(target)
         if os.path.isdir(self.dataset_dir):
@@ -429,31 +477,11 @@ class SlamHandoffMixin:
                 self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
                 self.touch()
                 return
-            self.camera.mode = "idle"
-            settings = lf.get_render_settings()
-            if settings is not None:
-                settings.point_cloud_mode = False
-            params = lf.optimization_params()
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
-            if params and params.has_params():
-                is_lidar = bool(
-                    self.source_kind in ("lidar_rig_mcap", "tersus_mcap")
-                    or float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
-                    or int((self.report or {}).get("lidar_scans", 0) or 0) > 0
-                    or (getattr(self, "info", None) or {}).get("has_lidar", False)
-                )
-                if hasattr(params, "apply_training_profile"):
-                    if is_lidar:
-                        params.apply_training_profile("lidar")
-                    elif getattr(params, "training_profile", "sfm") == "lidar":
-                        params.apply_training_profile("sfm")
-                params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
-                params.gut = False
-                params.undistort = True
-                params.pose_opt = True
-                params.bg_mode = lf.BackgroundMode.SKYBOX
+            self._configure_training_params_for_handoff(has_masks=has_masks)
             self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
+            self.handoff_counts["in_memory"] = False
             self.timeline_visible = False
             self._sync_timeline_dock(force=True)
             lf.load_file(

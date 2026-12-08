@@ -5,6 +5,8 @@
 #include "py_slam_scene.hpp"
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
+#include "visualizer/core/parameter_manager.hpp"
+#include "visualizer/scene/scene_manager.hpp"
 #include <cmath>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
@@ -206,7 +208,8 @@ namespace lfs::python {
                    const std::vector<std::string>& videos,
                    double bulk_publish_interval,
                    int parallel_submap_workers,
-                   bool auto_order_clips) {
+                   bool auto_order_clips,
+                   bool auto_dynamic_mask) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -293,6 +296,7 @@ namespace lfs::python {
                     options.bulk_publish_interval = bulk_publish_interval;
                     options.parallel_submap_workers = parallel_submap_workers;
                     options.auto_order_clips = auto_order_clips;
+                    options.auto_dynamic_mask = auto_dynamic_mask;
                     if (capture_range)
                         options.range = *capture_range;
                     options.capture_masks = std::move(capture_masks);
@@ -349,7 +353,8 @@ namespace lfs::python {
                 nb::arg("videos") = std::vector<std::string>{},
                 nb::arg("bulk_publish_interval") = 0.2,
                 nb::arg("parallel_submap_workers") = 0,
-                nb::arg("auto_order_clips") = true)
+                nb::arg("auto_order_clips") = true,
+                nb::arg("auto_dynamic_mask") = true)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -378,6 +383,36 @@ namespace lfs::python {
                         session.exportColmap(path, max_points);
                     }
                     return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
+            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points) {
+                    auto* sm = get_scene_manager();
+                    if (!sm)
+                        throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");
+                    const auto cache_path = image_cache_dir.empty()
+                                                ? std::filesystem::path{}
+                                                : core::utf8_to_path(image_cache_dir);
+                    slam::Session::InMemoryDatasetResult built;
+                    {
+                        nb::gil_scoped_release release;
+                        built = session.buildInMemoryDataset(cache_path, max_points);
+                    }
+                    core::param::TrainingParameters train_params;
+                    if (auto* pm = get_parameter_manager()) {
+                        train_params.optimization = pm->getActiveParams();
+                    }
+                    train_params.dataset.data_path = built.staging_root;
+                    train_params.dataset.min_track_length = 0;
+                    if (auto applied = sm->applyLoadedDataset(
+                            built.staging_root, train_params, std::move(built.load_result));
+                        !applied) {
+                        throw std::runtime_error(applied.error());
+                    }
+                    nb::dict out;
+                    out["cameras"] = built.camera_count;
+                    out["points"] = built.point_count;
+                    out["masks"] = built.mask_count;
+                    out["staging_root"] = core::path_to_utf8(built.staging_root);
+                    out["in_memory"] = true;
+                    return out; }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {

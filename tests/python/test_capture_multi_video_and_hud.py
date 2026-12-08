@@ -675,3 +675,65 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     assert kwargs["calibration"] == str(calib2.resolve())
     assert len(loaded_static_files) == 1
     assert len(loaded_mask_dirs) == 1
+
+
+def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    handoff_calls = []
+    export_calls = []
+    load_file_calls = []
+
+    class FakeSession:
+        def handoff_to_scene(self):
+            handoff_calls.append(True)
+            return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
+
+        def export_colmap(self, out_dir):
+            export_calls.append(out_dir)
+            return out_dir
+
+    fake_params = SimpleNamespace(
+        has_params=lambda: True,
+        mask_mode=None,
+        gut=True,
+        undistort=False,
+        pose_opt=False,
+        bg_mode=None,
+    )
+    fake_lf.MaskMode = SimpleNamespace(IGNORE="ignore", NONE="none")
+    fake_lf.BackgroundMode = SimpleNamespace(SKYBOX="skybox")
+    fake_lf.get_render_settings = lambda: SimpleNamespace(point_cloud_mode=True)
+    fake_lf.optimization_params = lambda: fake_params
+    fake_lf.load_file = lambda *a, **kw: load_file_calls.append((a, kw))
+    fake_lf.ui.set_panel_enabled = lambda *_: None
+    fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
+    fake_lf.ui.activate_bottom_dock_tab = lambda *_: None
+    fake_lf.ui.set_bottom_dock_height = lambda *_: None
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.session = FakeSession()
+
+    # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
+    ctrl.train()
+    assert len(handoff_calls) == 1
+    assert len(export_calls) == 0
+    assert len(load_file_calls) == 0
+    assert ctrl.handoff_phase == "loading"
+    assert ctrl.handoff_counts.get("in_memory") is True
+    assert ctrl.handoff_counts.get("masks") == 4
+    assert fake_params.mask_mode == "ignore"
+
+    # 2. Explicit output_dir still triggers disk COLMAP export cleanly.
+    ctrl.handoff_phase = "ready"
+    submitted = []
+    ctrl.pool = SimpleNamespace(submit=lambda fn, *args: (submitted.append((fn, args)), SimpleNamespace(add_done_callback=lambda _cb: None))[1])
+    explicit_dir = tmp_path / "explicit_colmap_out"
+    ctrl.train(output_dir=str(explicit_dir))
+    assert ctrl.handoff_phase == "exporting"
+    assert len(submitted) == 1
+    assert submitted[0][1] == (str(explicit_dir),)

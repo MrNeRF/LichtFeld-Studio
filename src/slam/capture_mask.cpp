@@ -337,4 +337,411 @@ namespace lfs::slam {
         return out;
     }
 
+    namespace {
+        bool downsampleRgbToGray(const core::Tensor& rgb, int dst_w, int dst_h, std::vector<uint8_t>& out) {
+            if (!rgb.is_valid() || dst_w <= 4 || dst_h <= 4)
+                return false;
+            core::Tensor cpu = rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
+            if (cpu.dtype() != core::DataType::UInt8 || cpu.ndim() < 2)
+                return false;
+            cpu = cpu.contiguous();
+            const int src_h = static_cast<int>(cpu.shape()[0]);
+            const int src_w = static_cast<int>(cpu.shape()[1]);
+            const int channels = cpu.ndim() >= 3 ? static_cast<int>(cpu.shape()[2]) : 1;
+            if (src_w <= 0 || src_h <= 0 || channels < 1)
+                return false;
+            const uint8_t* src = cpu.ptr<uint8_t>();
+            out.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h));
+            for (int y = 0; y < dst_h; ++y) {
+                const int sy = std::clamp(int((double(y) + 0.5) * double(src_h) / double(dst_h)), 0, src_h - 1);
+                const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(src_w) * static_cast<size_t>(channels);
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w);
+                for (int x = 0; x < dst_w; ++x) {
+                    const int sx = std::clamp(int((double(x) + 0.5) * double(src_w) / double(dst_w)), 0, src_w - 1);
+                    const uint8_t* p = srow + static_cast<size_t>(sx) * static_cast<size_t>(channels);
+                    if (channels >= 3) {
+                        drow[x] = static_cast<uint8_t>((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                    } else {
+                        drow[x] = p[0];
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Binary morphological erosion/dilation on foreground (1 = masked, 0 = valid).
+        void morphFilterForeground(std::vector<uint8_t>& fg, int w, int h, int radius, bool dilate) {
+            if (radius <= 0 || w <= 0 || h <= 0)
+                return;
+            std::vector<uint8_t> tmp(fg.size(), 0);
+            for (int y = 0; y < h; ++y) {
+                const int y0 = std::max(0, y - radius);
+                const int y1 = std::min(h - 1, y + radius);
+                for (int x = 0; x < w; ++x) {
+                    const int x0 = std::max(0, x - radius);
+                    const int x1 = std::min(w - 1, x + radius);
+                    uint8_t acc = dilate ? 0 : 1;
+                    for (int ny = y0; ny <= y1; ++ny) {
+                        const uint8_t* row = fg.data() + static_cast<size_t>(ny) * static_cast<size_t>(w);
+                        for (int nx = x0; nx <= x1; ++nx) {
+                            if (dilate)
+                                acc |= row[nx];
+                            else
+                                acc &= row[nx];
+                        }
+                    }
+                    tmp[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = acc;
+                }
+            }
+            fg.swap(tmp);
+        }
+
+        size_t filterConnectedBlobs(std::vector<uint8_t>& fg, int w, int h, size_t min_area) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            std::vector<uint8_t> visited(total, 0);
+            std::vector<int> queue;
+            queue.reserve(256);
+            size_t kept_pixels = 0;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t seed = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (!fg[seed] || visited[seed])
+                        continue;
+                    queue.clear();
+                    queue.push_back(static_cast<int>(seed));
+                    visited[seed] = 1;
+                    size_t head = 0;
+                    while (head < queue.size()) {
+                        const int cur = queue[head++];
+                        const int cy = cur / w;
+                        const int cx = cur % w;
+                        const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+                        const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+                        for (int d = 0; d < 4; ++d) {
+                            const int nx = nx_arr[d];
+                            const int ny = ny_arr[d];
+                            if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+                                continue;
+                            const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                            if (fg[nidx] && !visited[nidx]) {
+                                visited[nidx] = 1;
+                                queue.push_back(static_cast<int>(nidx));
+                            }
+                        }
+                    }
+                    if (queue.size() < min_area) {
+                        for (const int idx : queue)
+                            fg[static_cast<size_t>(idx)] = 0;
+                    } else {
+                        kept_pixels += queue.size();
+                    }
+                }
+            }
+            return kept_pixels;
+        }
+    } // namespace
+
+    core::Tensor detectStaticOperatorTripodMask(
+        const std::vector<core::Tensor>& frames_rgb_u8,
+        const AutoMaskOptions& options) {
+        if (!options.enable_static_operator_tripod || frames_rgb_u8.size() < 4)
+            return {};
+        const int w = std::clamp(options.work_width, 32, 320);
+        const int h = std::clamp(options.work_height, 24, 240);
+        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+
+        std::vector<double> sum(total, 0.0);
+        std::vector<double> sum_sq(total, 0.0);
+        std::vector<uint8_t> gray;
+        size_t used = 0;
+        for (const auto& f : frames_rgb_u8) {
+            if (!downsampleRgbToGray(f, w, h, gray))
+                continue;
+            for (size_t i = 0; i < total; ++i) {
+                const double v = double(gray[i]);
+                sum[i] += v;
+                sum_sq[i] += v * v;
+            }
+            ++used;
+        }
+        if (used < 4)
+            return {};
+
+        // Measure global scene activity across upper half: if the camera itself is completely
+        // stationary (almost zero temporal variance everywhere), do not mask anything.
+        const int upper_rows = std::max(1, int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))));
+        size_t upper_active = 0;
+        const size_t upper_total = static_cast<size_t>(upper_rows) * static_cast<size_t>(w);
+        const double inv_n = 1.0 / double(used);
+        const double std_thresh_sq = double(options.static_std_threshold) * double(options.static_std_threshold);
+        std::vector<uint8_t> low_var(total, 0);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                const double mean = sum[i] * inv_n;
+                const double var = std::max(0.0, sum_sq[i] * inv_n - mean * mean);
+                if (var <= std_thresh_sq) {
+                    low_var[i] = 1;
+                } else if (y < upper_rows) {
+                    ++upper_active;
+                }
+            }
+        }
+        // Require camera motion in the upper scene before classifying persistent bottom silhouettes as tripod/operator.
+        if (double(upper_active) < 0.25 * double(upper_total))
+            return {};
+
+        // Flood-fill low-variance pixels strictly anchored to the bottom border inside the nadir band.
+        std::vector<uint8_t> fg(total, 0);
+        std::vector<int> queue;
+        queue.reserve(total / 4);
+        const int min_y = std::clamp(int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))), 0, h - 1);
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = static_cast<size_t>(h - 1) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (low_var[idx]) {
+                fg[idx] = 1;
+                queue.push_back(static_cast<int>(idx));
+            }
+        }
+        size_t head = 0;
+        while (head < queue.size()) {
+            const int cur = queue[head++];
+            const int cy = cur / w;
+            const int cx = cur % w;
+            const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+            const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+            for (int d = 0; d < 4; ++d) {
+                const int nx = nx_arr[d];
+                const int ny = ny_arr[d];
+                if (nx < 0 || nx >= w || ny < min_y || ny >= h)
+                    continue;
+                const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                if (low_var[nidx] && !fg[nidx]) {
+                    fg[nidx] = 1;
+                    queue.push_back(static_cast<int>(nidx));
+                }
+            }
+        }
+
+        const size_t min_area = std::max<size_t>(8, size_t(double(total) * double(options.min_blob_fraction)));
+        const size_t kept = filterConnectedBlobs(fg, w, h, min_area);
+        if (kept == 0 || double(kept) > double(total) * double(options.max_masked_fraction))
+            return {};
+        morphFilterForeground(fg, w, h, std::max(1, options.dilation_radius), true);
+
+        auto mask = core::Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                        core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = mask.ptr<uint8_t>();
+        for (size_t i = 0; i < total; ++i)
+            dst[i] = fg[i] ? 0 : 255;
+        return mask;
+    }
+
+    core::Tensor detectDynamicMotionMask(
+        const core::Tensor& prev_rgb_u8,
+        const core::Tensor& curr_rgb_u8,
+        const AutoMaskOptions& options) {
+        if (!options.enable_dynamic_motion || !prev_rgb_u8.is_valid() || !curr_rgb_u8.is_valid())
+            return {};
+        const int w = std::clamp(options.work_width, 32, 320);
+        const int h = std::clamp(options.work_height, 24, 240);
+        std::vector<uint8_t> prev_g, curr_g;
+        if (!downsampleRgbToGray(prev_rgb_u8, w, h, prev_g) ||
+            !downsampleRgbToGray(curr_rgb_u8, w, h, curr_g)) {
+            return {};
+        }
+
+        // Estimate dominant global camera shift (dx, dy) via robust median across textured blocks.
+        constexpr int kGridX = 8;
+        constexpr int kGridY = 6;
+        constexpr int kSearchR = 6;
+        const int bw = std::max(6, w / kGridX);
+        const int bh = std::max(6, h / kGridY);
+        std::vector<int> block_dx;
+        std::vector<int> block_dy;
+        block_dx.reserve(kGridX * kGridY);
+        block_dy.reserve(kGridX * kGridY);
+
+        for (int gy = 0; gy < kGridY; ++gy) {
+            const int y0 = std::max(kSearchR, gy * bh);
+            const int y1 = std::min(h - kSearchR, (gy + 1) * bh);
+            for (int gx = 0; gx < kGridX; ++gx) {
+                const int x0 = std::max(kSearchR, gx * bw);
+                const int x1 = std::min(w - kSearchR, (gx + 1) * bw);
+                if (x1 - x0 < 4 || y1 - y0 < 4)
+                    continue;
+                double mean = 0.0, mean_sq = 0.0;
+                int cnt = 0;
+                for (int y = y0; y < y1; y += 2) {
+                    for (int x = x0; x < x1; x += 2) {
+                        const double v = double(curr_g[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]);
+                        mean += v;
+                        mean_sq += v * v;
+                        ++cnt;
+                    }
+                }
+                if (cnt == 0)
+                    continue;
+                mean /= cnt;
+                const double var = mean_sq / cnt - mean * mean;
+                if (var < 25.0)
+                    continue;
+
+                auto block_sad = [&](const int dx, const int dy) -> int64_t {
+                    int64_t sad = 0;
+                    for (int y = y0; y < y1; y += 2) {
+                        const uint8_t* crow = curr_g.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                        const uint8_t* prow = prev_g.data() + static_cast<size_t>(y - dy) * static_cast<size_t>(w);
+                        for (int x = x0; x < x1; x += 2)
+                            sad += std::abs(int(crow[x]) - int(prow[x - dx]));
+                    }
+                    return sad;
+                };
+
+                int best_dx = 0, best_dy = 0;
+                int64_t best_sad = block_sad(0, 0);
+                // Coarse 2-px step then 1-px refine.
+                for (int dy = -kSearchR; dy <= kSearchR; dy += 2) {
+                    for (int dx = -kSearchR; dx <= kSearchR; dx += 2) {
+                        const int64_t s = block_sad(dx, dy);
+                        if (s < best_sad) {
+                            best_sad = s;
+                            best_dx = dx;
+                            best_dy = dy;
+                        }
+                    }
+                }
+                const int cx = best_dx, cy = best_dy;
+                for (int dy = std::max(-kSearchR, cy - 1); dy <= std::min(kSearchR, cy + 1); ++dy) {
+                    for (int dx = std::max(-kSearchR, cx - 1); dx <= std::min(kSearchR, cx + 1); ++dx) {
+                        const int64_t s = block_sad(dx, dy);
+                        if (s < best_sad) {
+                            best_sad = s;
+                            best_dx = dx;
+                            best_dy = dy;
+                        }
+                    }
+                }
+                block_dx.push_back(best_dx);
+                block_dy.push_back(best_dy);
+            }
+        }
+
+        int global_dx = 0, global_dy = 0;
+        if (!block_dx.empty()) {
+            std::nth_element(block_dx.begin(), block_dx.begin() + block_dx.size() / 2, block_dx.end());
+            std::nth_element(block_dy.begin(), block_dy.begin() + block_dy.size() / 2, block_dy.end());
+            global_dx = block_dx[block_dx.size() / 2];
+            global_dy = block_dy[block_dy.size() / 2];
+        }
+
+        // Ego-motion-compensated residual with local gradient tolerance to reject thin static edges.
+        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::vector<uint8_t> fg(total, 0);
+        const float thresh = std::max(8.0f, options.motion_residual_threshold);
+        for (int y = 1; y < h - 1; ++y) {
+            const int py = y - global_dy;
+            if (py < 1 || py >= h - 1)
+                continue;
+            for (int x = 1; x < w - 1; ++x) {
+                const int px = x - global_dx;
+                if (px < 1 || px >= w - 1)
+                    continue;
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+                const float diff = std::abs(float(curr_g[idx]) - float(prev_g[pidx]));
+                const float gx = std::abs(float(curr_g[idx + 1]) - float(curr_g[idx - 1]));
+                const float gy = std::abs(float(curr_g[idx + w]) - float(curr_g[idx - w]));
+                const float grad = 0.5f * std::max(gx, gy);
+                if (diff - 0.35f * grad >= thresh)
+                    fg[idx] = 1;
+            }
+        }
+
+        // Morphological opening removes isolated noise speckles before connected-component filtering.
+        morphFilterForeground(fg, w, h, 1, false);
+        morphFilterForeground(fg, w, h, 1, true);
+        const size_t min_area = std::max<size_t>(8, size_t(double(total) * double(options.min_blob_fraction)));
+        const size_t kept = filterConnectedBlobs(fg, w, h, min_area);
+        if (kept == 0 || double(kept) > double(total) * double(options.max_masked_fraction))
+            return {};
+        morphFilterForeground(fg, w, h, std::max(1, options.dilation_radius), true);
+
+        auto mask = core::Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                        core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = mask.ptr<uint8_t>();
+        for (size_t i = 0; i < total; ++i)
+            dst[i] = fg[i] ? 0 : 255;
+        return mask;
+    }
+
+    AutoDynamicMasker::AutoDynamicMasker(AutoMaskOptions options) : options_(options) {}
+
+    void AutoDynamicMasker::reset() { lenses_.clear(); }
+
+    core::Tensor AutoDynamicMasker::processFrame(const size_t lens,
+                                                 const core::Tensor& rgb_u8,
+                                                 const core::Tensor& existing_valid_mask) {
+        if (!rgb_u8.is_valid() || rgb_u8.ndim() < 2)
+            return existing_valid_mask;
+        if (!options_.enable_static_operator_tripod && !options_.enable_dynamic_motion)
+            return existing_valid_mask;
+        if (lens >= lenses_.size())
+            lenses_.resize(lens + 1);
+
+        auto& st = lenses_[lens];
+        const int native_h = static_cast<int>(rgb_u8.shape()[0]);
+        const int native_w = static_cast<int>(rgb_u8.shape()[1]);
+
+        core::Tensor cpu_rgb = rgb_u8.device() == core::Device::CPU ? rgb_u8 : rgb_u8.cpu();
+        if (options_.enable_static_operator_tripod && !st.static_evaluated) {
+            st.warmup_frames.push_back(cpu_rgb);
+            if (st.warmup_frames.size() >= std::max<size_t>(4, options_.static_warmup_frames)) {
+                st.cached_static_mask = detectStaticOperatorTripodMask(st.warmup_frames, options_);
+                st.warmup_frames.clear();
+                st.warmup_frames.shrink_to_fit();
+                st.static_evaluated = true;
+            }
+        }
+
+        core::Tensor dyn_mask;
+        if (options_.enable_dynamic_motion && st.prev_rgb.is_valid()) {
+            dyn_mask = detectDynamicMotionMask(st.prev_rgb, cpu_rgb, options_);
+        }
+        st.prev_rgb = std::move(cpu_rgb);
+
+        const bool has_static = isValidCpuMaskU8(st.cached_static_mask);
+        const bool has_dyn = isValidCpuMaskU8(dyn_mask);
+        if (!has_static && !has_dyn)
+            return existing_valid_mask;
+
+        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
+        if (isValidCpuMaskU8(existing_valid_mask) &&
+            static_cast<int>(existing_valid_mask.shape()[1]) == native_w &&
+            static_cast<int>(existing_valid_mask.shape()[0]) == native_h) {
+            std::memcpy(dst, existing_valid_mask.ptr<uint8_t>(), total);
+        } else {
+            std::memset(dst, 255, total);
+            if (isValidCpuMaskU8(existing_valid_mask)) {
+                applyMaskAndNearest(dst, native_w, native_h, existing_valid_mask.ptr<uint8_t>(),
+                                    static_cast<int>(existing_valid_mask.shape()[1]),
+                                    static_cast<int>(existing_valid_mask.shape()[0]));
+            }
+        }
+        if (has_static) {
+            applyMaskAndNearest(dst, native_w, native_h, st.cached_static_mask.ptr<uint8_t>(),
+                                static_cast<int>(st.cached_static_mask.shape()[1]),
+                                static_cast<int>(st.cached_static_mask.shape()[0]));
+        }
+        if (has_dyn) {
+            applyMaskAndNearest(dst, native_w, native_h, dyn_mask.ptr<uint8_t>(),
+                                static_cast<int>(dyn_mask.shape()[1]),
+                                static_cast<int>(dyn_mask.shape()[0]));
+        }
+        return out;
+    }
+
 } // namespace lfs::slam
