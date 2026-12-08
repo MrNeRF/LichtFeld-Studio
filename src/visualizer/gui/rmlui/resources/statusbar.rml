@@ -7,10 +7,10 @@
     <div id="status-left">
         <span id="safe-mode-badge" class="hidden" data-class-hidden="!safe_mode" data-attr-title="safe_mode_text">{{ safe_mode_text }}</span>
         <span id="mode-text" data-style-color="mode_color">{{ mode_text }}</span>
-        <div id="training-section" class="hidden" data-class-hidden="!show_training">
+        <div id="training-section" class="hidden" data-class-hidden="!show_progress">
             <span class="separator section-sep">|</span>
             <div id="progress-group" class="status-item">
-                <div id="progress-container" data-class-miner="progress_miner" data-class-tessle="progress_tessle">
+                <div id="progress-container" data-class-miner="progress_miner" data-class-tessle="progress_tessle" data-class-interactive="progress_interactive">
                     <div id="progress-wall"></div>
                     <div id="progress-fill" data-style-width="progress_width"></div>
                     <div id="progress-debris"></div>
@@ -29,11 +29,11 @@
                     <span id="progress-text" data-class-progress-text--miner="progress_miner" data-class-progress-text--tessle="progress_tessle" data-style-left="progress_text_left">{{ progress_text }}</span>
                 </div>
             </div>
-            <div id="step-metric" class="status-item">
+            <div id="step-metric" class="status-item hidden" data-class-hidden="!show_step_metric">
                 <span id="step-label" class="dim metric-label">{{ step_label }}</span>
                 <span id="step-value">{{ step_value }}</span>
             </div>
-            <div id="loss-metric" class="status-item">
+            <div id="loss-metric" class="status-item hidden" data-class-hidden="!show_loss_metric">
                 <span class="separator">|</span>
                 <span id="loss-label" class="dim metric-label">{{ loss_label }}</span>
                 <span id="loss-value">{{ loss_value }}</span>
@@ -42,16 +42,16 @@
                 <span class="separator">|</span>
                 <span id="eval-metrics-value" class="dim">{{ eval_metrics_value }}</span>
             </div>
-            <div id="gaussians-metric" class="status-item">
+            <div id="gaussians-metric" class="status-item hidden" data-class-hidden="!show_gaussians_metric">
                 <span class="separator">|</span>
                 <span id="gaussians-label" class="dim metric-label">{{ gaussians_label }}</span>
                 <span id="gaussians-value">{{ gaussians_value }}</span>
             </div>
-            <div id="time-metric" class="status-item">
+            <div id="time-metric" class="status-item hidden" data-class-hidden="!show_time_metric">
                 <span class="separator">|</span>
                 <span id="time-value">{{ time_value }}</span>
-                <span id="eta-label" class="dim metric-label">{{ eta_label }}</span>
-                <span id="eta-value">{{ eta_value }}</span>
+                <span id="eta-label" class="dim metric-label hidden" data-class-hidden="!show_eta">{{ eta_label }}</span>
+                <span id="eta-value" class="hidden" data-class-hidden="!show_eta">{{ eta_value }}</span>
             </div>
         </div>
         <div id="splat-section" class="hidden" data-class-hidden="!show_splats">

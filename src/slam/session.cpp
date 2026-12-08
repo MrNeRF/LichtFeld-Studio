@@ -1003,6 +1003,7 @@ namespace lfs::slam {
                 applyTrackingBudget(options);
             }
             state.lens_count = 2;
+            state.phase = SlamPhase::Opening;
             state.startup_progress = 0.03;
             state.state = "Opening rig";
             state.message = "Reading camera streams and calibration";
@@ -1029,13 +1030,16 @@ namespace lfs::slam {
                 publish(state);
                 depth = std::make_unique<DepthWorker>(*this, options, stop);
             }
+            const double initial_seek_time =
+                options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
+            state.progress_start_time = initial_seek_time;
+            state.progress_end_time = options.range.out_time;
+            state.phase = SlamPhase::Initializing;
             state.state = "Initializing";
             state.message = "Tracking initial keyframes...";
             state.startup_progress = 0.98;
             publish(state);
             uint64_t submitted_bulk = UINT64_MAX;
-            const double initial_seek_time =
-                options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
             const auto epoch =
                 Clock::now() -
                 std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(initial_seek_time));
@@ -1384,6 +1388,9 @@ namespace lfs::slam {
                     publish(state);
                     depth = std::make_unique<DepthWorker>(*this, options, stop);
                 }
+                state.progress_start_time = initial_seek_time;
+                state.progress_end_time = options.range.out_time;
+                state.phase = SlamPhase::Initializing;
                 state.state = "Initializing";
                 state.message = "Tracking initial keyframes...";
                 state.startup_progress = 0.96;
@@ -1931,11 +1938,13 @@ namespace lfs::slam {
         }
         Snapshot opening;
         opening.running = true;
+        opening.phase = SlamPhase::Opening;
         opening.state = "Opening";
         impl_->publish(opening);
         impl_->worker = std::jthread([this, options](std::stop_token token) { impl_->run(options, token); });
     }
     void Session::pause(bool paused) {
+        std::function<void()> on_update;
         {
             std::lock_guard lock(impl_->mutex);
             if (!impl_->latest->running)
@@ -1956,8 +1965,11 @@ namespace lfs::slam {
             updated->paused = paused;
             ++updated->revision;
             impl_->latest = std::move(updated);
+            on_update = impl_->on_update;
         }
         impl_->condition.notify_all();
+        if (on_update)
+            on_update();
     }
     void Session::stop() {
         if (impl_->worker.joinable()) {

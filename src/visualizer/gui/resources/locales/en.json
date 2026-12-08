@@ -2802,7 +2802,20 @@
     "ui_fps_tooltip": "Interface frames presented per second.",
     "view_fps_tooltip": "3D viewport frames rendered per second. A static view can show 0 while the interface remains responsive.",
     "ui": "UI",
-    "view": "View"
+    "view": "View",
+    "slam": "SLAM",
+    "slam_opening": "Opening",
+    "slam_calibrating": "Calibrating",
+    "slam_initializing": "Initializing",
+    "slam_tracking": "Tracking",
+    "slam_loop_closure": "Loop Closure",
+    "slam_refining": "Refining",
+    "slam_colorizing": "Colorizing",
+    "slam_frames": "Frames",
+    "slam_keyframes": "Keyframes",
+    "slam_points": "Points",
+    "slam_loops": "Loops",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub URL or shorthand:",

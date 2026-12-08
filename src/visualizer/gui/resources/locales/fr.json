@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "Images de l’interface affichées par seconde.",
     "view_fps_tooltip": "Images de la vue 3D calculées par seconde. Une vue statique peut afficher 0 alors que l’interface reste réactive.",
     "ui": "IU",
-    "view": "Vue"
+    "view": "Vue",
+    "slam": "SLAM",
+    "slam_opening": "Ouverture",
+    "slam_calibrating": "Calibration",
+    "slam_initializing": "Initialisation",
+    "slam_tracking": "Suivi",
+    "slam_loop_closure": "Fermeture de boucle",
+    "slam_refining": "Affinage",
+    "slam_colorizing": "Colorisation",
+    "slam_frames": "Images",
+    "slam_keyframes": "Images clés",
+    "slam_points": "Points",
+    "slam_loops": "Boucles",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "URL GitHub ou raccourci :",

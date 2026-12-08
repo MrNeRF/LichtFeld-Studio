@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "1秒あたりに表示されるインターフェースのフレーム数。",
     "view_fps_tooltip": "1秒あたりにレンダリングされる3Dビューのフレーム数。静止したビューでは、インターフェースが応答していても0と表示されることがあります。",
     "ui": "UI",
-    "view": "ビュー"
+    "view": "ビュー",
+    "slam": "SLAM",
+    "slam_opening": "読み込み中",
+    "slam_calibrating": "キャリブレーション中",
+    "slam_initializing": "初期化中",
+    "slam_tracking": "トラッキング中",
+    "slam_loop_closure": "ループ閉じ込み",
+    "slam_refining": "最適化中",
+    "slam_colorizing": "着色中",
+    "slam_frames": "フレーム",
+    "slam_keyframes": "キーフレーム",
+    "slam_points": "点数",
+    "slam_loops": "ループ",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub URL または短縮形式:",

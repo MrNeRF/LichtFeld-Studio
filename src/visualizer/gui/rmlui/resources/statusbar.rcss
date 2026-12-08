@@ -187,6 +187,9 @@ body {
     display: none;
 }
 
+.status-item.hidden,
+#eta-label.hidden,
+#eta-value.hidden,
 #training-section.hidden,
 #splat-section.hidden,
 #split-section.hidden,
@@ -233,6 +236,10 @@ body {
     overflow: hidden;
 
     flex-shrink: 0;
+    cursor: default;
+}
+
+#progress-container.interactive {
     cursor: pointer;
 }
 

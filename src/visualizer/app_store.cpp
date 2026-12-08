@@ -3,7 +3,21 @@
 
 #include "visualizer/app_store.hpp"
 
+#include <mutex>
+
 namespace lfs::vis {
+
+    namespace {
+        std::mutex& slamProgressOwnerMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
+
+        const void*& slamProgressOwner() {
+            static const void* owner = nullptr;
+            return owner;
+        }
+    } // namespace
 
     AppStore::AppStore()
         : iteration(store_, Field::Iteration, "iteration", 0),
@@ -58,7 +72,8 @@ namespace lfs::vis {
           viewport_toolbar_generation(store_, Field::ViewportToolbarGeneration, "viewport_toolbar_generation", 0),
           align_state_generation(store_, Field::AlignStateGeneration, "align_state_generation", 0),
           scale_distance_state_generation(store_, Field::ScaleDistanceStateGeneration, "scale_distance_state_generation", 0),
-          vr_state(store_, Field::VrStateValue, "vr_state", VrState{}) {}
+          vr_state(store_, Field::VrStateValue, "vr_state", VrState{}),
+          slam_progress_state(store_, Field::SlamProgressStateValue, "slam_progress_state", SlamProgressState{}) {}
 
     AppStore& app_store() {
         static AppStore instance;
@@ -83,6 +98,27 @@ namespace lfs::vis {
     void publish_viewport_toolbar_generation() {
         auto& signal = app_store().viewport_toolbar_generation;
         signal.set(signal.get() + 1);
+    }
+
+    void setSlamProgressState(const void* owner, AppStore::SlamProgressState state) {
+        {
+            std::lock_guard lock(slamProgressOwnerMutex());
+            slamProgressOwner() = owner;
+        }
+        app_store().slam_progress_state.set(std::move(state));
+    }
+
+    void clearSlamProgressState(const void* owner) {
+        bool should_clear = false;
+        {
+            std::lock_guard lock(slamProgressOwnerMutex());
+            if (owner == nullptr || slamProgressOwner() == owner) {
+                slamProgressOwner() = nullptr;
+                should_clear = true;
+            }
+        }
+        if (should_clear)
+            app_store().slam_progress_state.set(AppStore::SlamProgressState{});
     }
 
 } // namespace lfs::vis

@@ -10,14 +10,17 @@
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
+#include "gui/status_bar_slam.hpp"
 #include "ipc/view_context.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/camera_frustum_style.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene/slam_viewport_overlay.hpp"
+#include "visualizer/app_store.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -46,6 +49,37 @@ namespace lfs::vis {
         bool sameBuffer(const core::Tensor& a, const core::Tensor& b) {
             return a.is_valid() && b.is_valid() && a.data_ptr() == b.data_ptr() &&
                    a.shape() == b.shape() && a.dtype() == b.dtype();
+        }
+
+        AppStore::SlamStatusPhase toSlamStatusPhase(const slam::SlamPhase phase, const bool running) noexcept {
+            switch (phase) {
+            case slam::SlamPhase::Opening:
+                return AppStore::SlamStatusPhase::Opening;
+            case slam::SlamPhase::Initializing:
+                return AppStore::SlamStatusPhase::Initializing;
+            case slam::SlamPhase::Tracking:
+                return AppStore::SlamStatusPhase::Tracking;
+            case slam::SlamPhase::LoopClosure:
+                return AppStore::SlamStatusPhase::LoopClosure;
+            case slam::SlamPhase::Refining:
+                return AppStore::SlamStatusPhase::Refining;
+            case slam::SlamPhase::Colorizing:
+                return AppStore::SlamStatusPhase::Colorizing;
+            case slam::SlamPhase::Finished:
+                return AppStore::SlamStatusPhase::Finished;
+            case slam::SlamPhase::Stopped:
+                return AppStore::SlamStatusPhase::Stopped;
+            case slam::SlamPhase::Error:
+                return AppStore::SlamStatusPhase::Error;
+            case slam::SlamPhase::Idle:
+            default:
+                return running ? AppStore::SlamStatusPhase::Opening : AppStore::SlamStatusPhase::Idle;
+            }
+        }
+
+        uint64_t nextSlamStatusSessionId() noexcept {
+            static std::atomic<uint64_t> counter{1};
+            return counter.fetch_add(1, std::memory_order_relaxed);
         }
 
         struct ResolvedSlamLens {
@@ -760,11 +794,96 @@ namespace lfs::vis {
         bool started_ = false;
         bool finalized_ = false;
         std::string name_;
+        uint64_t status_session_id_ = 0;
+        uint64_t status_published_revision_ = UINT64_MAX;
+        bool status_published_ = false;
+        bool status_root_published_ = false;
+        bool status_was_running_unpaused_ = false;
+        int64_t status_last_wall_ns_ = 0;
+        float status_elapsed_s_ = 0.0f;
+        float status_progress_max_ = 0.0f;
+        bool status_tracking_started_ = false;
+        float status_tracking_start_elapsed_s_ = 0.0f;
+        float status_tracking_start_ratio_ = 0.0f;
 
         explicit Impl(bool record_presentations) : record_presentations_(record_presentations) {}
 
         ~Impl() {
             clearSlamLiveOverlayData(this);
+            clearSlamProgressState(this);
+        }
+
+        void publishStatusBarProgress(const slam::Snapshot& latest, const core::Scene* scene) {
+            if (started_ && (!scene || scene != scene_ || !scene->getNodeByUuid(root_))) {
+                clearSlamProgressState(this);
+                return;
+            }
+
+            const auto phase = toSlamStatusPhase(latest.phase, latest.running);
+            if (!status_published_ && !latest.running && phase == AppStore::SlamStatusPhase::Idle)
+                return;
+
+            const bool has_root = started_ && !root_.is_nil();
+            if (status_published_ && latest.revision == status_published_revision_ &&
+                has_root == status_root_published_) {
+                return;
+            }
+
+            if (status_session_id_ == 0)
+                status_session_id_ = nextSlamStatusSessionId();
+
+            const int64_t now_ns = steadyClockNs();
+            if (status_was_running_unpaused_ && status_last_wall_ns_ > 0 && now_ns > status_last_wall_ns_) {
+                status_elapsed_s_ += static_cast<float>(now_ns - status_last_wall_ns_) * 1e-9f;
+            }
+            status_last_wall_ns_ = now_ns;
+            status_was_running_unpaused_ = latest.running && !latest.paused;
+
+            const auto est = gui::computeSlamProgress(
+                phase, latest.startup_progress, latest.timestamp, latest.duration,
+                latest.progress_start_time, latest.progress_end_time,
+                latest.frames, latest.depth_views, latest.depth_total,
+                status_progress_max_);
+            status_progress_max_ = est.progress;
+
+            if (phase == AppStore::SlamStatusPhase::Tracking && latest.frames > 0 && !status_tracking_started_) {
+                status_tracking_started_ = true;
+                status_tracking_start_elapsed_s_ = status_elapsed_s_;
+                status_tracking_start_ratio_ = est.track_ratio;
+            }
+
+            const float eta_s = gui::computeSlamEtaSeconds(
+                phase, latest.running, est.track_ratio, status_elapsed_s_,
+                status_tracking_start_elapsed_s_, status_tracking_start_ratio_);
+
+            AppStore::SlamProgressState state;
+            state.active = true;
+            state.running = latest.running;
+            state.paused = latest.paused;
+            state.phase = phase;
+            state.state_label = latest.state;
+            state.root_uuid = has_root ? root_.to_string() : std::string{};
+            state.progress = est.progress;
+            state.frames = latest.frames;
+            state.tracked_frames = latest.tracked_frames;
+            state.keyframes = latest.keyframes;
+            state.map_points = std::max(latest.depth_point_count, latest.map_points);
+            state.loop_closures = latest.loop_closures;
+            state.active_video_index = latest.active_video_index;
+            state.video_count = std::max<size_t>(1, latest.video_count);
+            state.timestamp = latest.timestamp;
+            state.duration = latest.duration;
+            state.reprojection_median_px = latest.reprojection_median_px;
+            state.lidar_rmse_m = latest.lidar_rmse_m;
+            state.elapsed_seconds = status_elapsed_s_;
+            state.estimated_remaining_seconds = eta_s;
+            state.updated_at_ns = now_ns;
+            state.session_id = status_session_id_;
+
+            status_published_ = true;
+            status_published_revision_ = latest.revision;
+            status_root_published_ = has_root;
+            setSlamProgressState(this, std::move(state));
         }
 
         float elapsedSec() const {
@@ -1333,7 +1452,11 @@ namespace lfs::vis {
             auto* scene = python::get_application_scene();
             if (!manager || !scene)
                 return false;
-            return publishImpl(session.snapshot(), &session, manager, scene, publish_dense);
+            const auto latest = session.snapshot();
+            const bool created = publishImpl(latest, &session, manager, scene, publish_dense);
+            if (latest)
+                publishStatusBarProgress(*latest, scene);
+            return created;
         }
 
         bool publishSnapshot(const std::shared_ptr<const slam::Snapshot>& latest, core::Scene* scene,

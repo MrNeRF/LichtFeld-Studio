@@ -2791,7 +2791,20 @@
     "ui_fps_tooltip": "초당 표시되는 인터페이스 프레임 수입니다.",
     "view_fps_tooltip": "초당 렌더링되는 3D 뷰 프레임 수입니다. 정적인 뷰는 인터페이스가 응답하는 동안에도 0으로 표시될 수 있습니다.",
     "ui": "UI",
-    "view": "뷰"
+    "view": "뷰",
+    "slam": "SLAM",
+    "slam_opening": "여는 중",
+    "slam_calibrating": "보정 중",
+    "slam_initializing": "초기화 중",
+    "slam_tracking": "추적 중",
+    "slam_loop_closure": "루프 폐쇄",
+    "slam_refining": "정밀화 중",
+    "slam_colorizing": "색상화 중",
+    "slam_frames": "프레임",
+    "slam_keyframes": "키프레임",
+    "slam_points": "포인트",
+    "slam_loops": "루프",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub URL 또는 단축 형식:",
