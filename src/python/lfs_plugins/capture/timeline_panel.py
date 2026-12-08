@@ -17,7 +17,7 @@ from . import masks as mk
 
 MODEL = "capture_timeline"
 MATCH_ASPECT = 964.0 / 360.0
-LANE_IDS = ("film", "motion", "sharp", "mask", "range", "slam")
+LANE_IDS = ("film", "film2", "motion", "sharp", "mask", "range", "slam")
 
 
 def _show_well_footer(studio):
@@ -88,6 +88,7 @@ class CaptureTimelinePanel(Panel):
         b("chip_text", self._chip_text)
         b("right_text", self._right_text)
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
         b("show_sharp", lambda: st().timeline_mode in ("range", "mask"))
         b("show_mask_lane", lambda: st().timeline_mode == "mask" or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
         b("inset_text", self._inset_text)
@@ -141,7 +142,7 @@ class CaptureTimelinePanel(Panel):
         self._playing = False
         s = controller_mod.get()
         self._finish_drag(s, commit=False)
-        self._cancel_film()
+        self._reset_film()
         if s.timeline_doc is doc:
             s.timeline_doc = None
             s.timeline_handle = None
@@ -164,7 +165,7 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             self._playing = False
-            self._cancel_film()
+            self._reset_film()
         if self._transport is not None:
             if not self._uses_transport(s) or s.source is not self._transport_source:
                 if s.source is self._transport_source and s.stage == 3:
@@ -187,15 +188,15 @@ class CaptureTimelinePanel(Panel):
         self._layout(doc, s)
         self._update_wells(doc, s)
         if s.source is None:
-            self._cancel_film()
+            self._reset_film()
             self._film = self._film_source = None
             self._film_n = 0
             return self._clear_timeline(doc)
-        self._update_lanes(doc, s)
+        lanes_changed = self._update_lanes(doc, s)
         self._update_inset(doc, s)
         self._update_axis(doc, s)
         self._update_playhead(doc, s)
-        return False
+        return lanes_changed
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -330,49 +331,61 @@ class CaptureTimelinePanel(Panel):
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
 
-    def _cancel_film(self):
-        if self._film_job is not None:
+    def _reset_film(self):
+        if self._film_cancel is not None:
             self._film_cancel.set()
             self._film_job.cancel()
-            self._film_job = self._film_cancel = None
+        self._film = self._film_source = self._film_job = self._film_cancel = None
+        self._film_n = 0
 
     def _ensure_film(self, s, n: int):
         if s.loading:
             return self._film
         if self._film_source is not s.source:
-            self._cancel_film()
-            self._film = None
-            self._film_n = 0
-            self._film_job = None
+            self._reset_film()
             self._film_source = s.source
-            self._lane_keys.clear()
-        if s.source is None or s.frame_count <= 0:
-            return None
-        if self._film is not None and self._film_n == n:
-            return self._film
+            self._lane_keys.pop("film", None)
+            self._lane_keys.pop("film2", None)
         if self._film_job is not None:
-            if self._film_job.done():
-                try:
-                    tiles = self._film_job.result()
-                    self._film, self._film_n = tiles, len(tiles)
-                except Exception:
-                    self._film = []
-                self._film_job = self._film_cancel = None
+            if not self._film_job.done():
                 return self._film
+            try:
+                self._film = self._film_job.result()
+            except Exception:
+                self._film = ()
+            self._film_job = self._film_cancel = None
+        if self._film_n == n:
             return self._film
-        fc = s.frame_count
-        idxs = [int(round(k * (fc - 1) / max(1, n - 1))) for k in range(n)] if n > 1 else [0]
-        src = s.source
+
+        src, duration = s.source, s.duration
+        lenses = min(2, s.lens_count)
         cancel = Event()
 
+        def _publish(rows):
+            if self._film_cancel is cancel and not cancel.is_set():
+                self._film = rows
+                self._request_update()
+
         def _work():
-            tiles = []
-            for index in idxs:
+            rows = [[None] * n for _ in range(lenses)]
+            # Cover the timeline first, then fill the gaps in the same rows.
+            order = [*range(0, n, 8), *range(4, n, 8), *range(2, n, 4), *range(1, n, 2)]
+            for completed, k in enumerate(order, 1):
                 if cancel.is_set():
                     break
-                tiles.append((index, src.read_preview(0, index, 160)))
-            return tiles
+                timestamp = duration * (k + 0.5) / n
+                for lens, row in enumerate(rows):
+                    try:
+                        index = src.nearest_frame(lens, timestamp)
+                        row[k] = src.read_preview(lens, index, 160)
+                    except (RuntimeError, ValueError, IndexError):
+                        continue
+                if completed < n and (completed == 1 or completed % 4 == 0):
+                    snapshot = [row.copy() for row in rows]
+                    s.post(lambda snapshot=snapshot: _publish(snapshot))
+            return rows
 
+        self._film_n = n
         self._film_cancel = cancel
         self._film_job = s.pool.submit(_work)
         self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
@@ -387,7 +400,8 @@ class CaptureTimelinePanel(Panel):
         self._tex[key_name].update(tensor)
         src = self._tex[key_name].rml_source
         if src != self._tex_src.get(key_name):
-            el.set_property("decorator", f"image({src} fill)")
+            fit = "contain center" if key_name in ("film", "film2") else "fill"
+            el.set_property("decorator", f"image({src} {fit})")
             self._tex_src[key_name] = src
 
     def _clear_timeline(self, doc):
@@ -413,10 +427,11 @@ class CaptureTimelinePanel(Panel):
 
     def _update_lanes(self, doc, s):
         if s.frame_count <= 0 or s.duration <= 0.0:
-            return
+            return False
         if self._renderer is None:
             self._renderer = lanes_mod.LaneRenderer(s.palette())
         R = self._renderer
+        changed = False
         for lane in LANE_IDS:
             el = doc.get_element_by_id(f"cs-tex-{lane}")
             if el is None:
@@ -424,10 +439,15 @@ class CaptureTimelinePanel(Panel):
             w, h = int(el.absolute_width), int(el.absolute_height)
             if w < 8 or h < 4:
                 continue
-            if lane == "film":
-                n = max(4, int(w // max(1, h)))
-                tiles = self._ensure_film(s, n)
-                key = (w, h, s.range_rev, len(tiles or []), self._film_n)
+            if lane in ("film", "film2"):
+                lens = int(lane == "film2")
+                n = self._film_n if self._film_source is s.source else 0
+                if not n:
+                    scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
+                    n = min(s.frame_count, 32, max(4, int(w / (64.0 * scale))))
+                rows = self._ensure_film(s, n)
+                tiles = rows[lens] if rows and lens < len(rows) else []
+                key = (w, h, s.range_rev, id(tiles) if tiles else None)
             elif lane == "motion":
                 key = (w, h, s.range_rev, s.odometry is not None)
             elif lane == "sharp":
@@ -442,8 +462,8 @@ class CaptureTimelinePanel(Panel):
             if key == self._lane_keys.get(lane):
                 continue
             self._lane_keys[lane] = key
-            if lane == "film":
-                tensor = R.filmstrip(s, w, h, tiles or [])
+            if lane in ("film", "film2"):
+                tensor = R.filmstrip(s, w, h, tiles, lens)
             elif lane == "motion":
                 tensor = R.motion(s, w, h)
             elif lane == "sharp":
@@ -455,6 +475,8 @@ class CaptureTimelinePanel(Panel):
             else:
                 tensor = R.slam_lane(s, w, h)
             self._set_tex(doc, lane, f"cs-tex-{lane}", tensor)
+            changed = True
+        return changed
 
     def _update_inset(self, doc, s):
         el = doc.get_element_by_id("cs-inset")
