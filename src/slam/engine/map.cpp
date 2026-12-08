@@ -558,4 +558,38 @@ namespace lfs::slam::engine {
         return rec.cached_pose_cw;
     }
 
+    size_t SlamMap::compactHistoricalKeyframes(const size_t keep_recent) {
+        if (keyframe_order.size() <= keep_recent)
+            return 0;
+        const size_t cutoff = keyframe_order.size() - keep_recent;
+        size_t compacted = 0;
+        for (size_t i = 0; i < cutoff; ++i) {
+            const auto kf = getKeyframe(keyframe_order[i]);
+            if (!kf || kf->compacted)
+                continue;
+            kf->compactStorage();
+            ++compacted;
+        }
+        return compacted;
+    }
+
+    SlamMap::MemoryStats SlamMap::memoryStats() const {
+        MemoryStats stats;
+        for (const auto& [id, kf] : keyframes) {
+            if (!kf || kf->erased)
+                continue;
+            ++stats.total_keyframes;
+            if (kf->compacted)
+                ++stats.compacted_keyframes;
+            stats.keyframe_descriptor_bytes += kf->descriptors.capacity() * sizeof(uint8_t);
+            stats.keyframe_observation_bytes += kf->observations.capacity() * sizeof(Observation);
+        }
+        for (const auto& [id, lm] : landmarks) {
+            if (!lm || lm->erased)
+                continue;
+            stats.landmark_bytes += sizeof(Landmark) + lm->observations.capacity() * sizeof(std::pair<uint32_t, uint32_t>);
+        }
+        return stats;
+    }
+
 } // namespace lfs::slam::engine

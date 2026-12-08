@@ -146,6 +146,18 @@ namespace lfs::slam::engine {
         uint64_t landmark_revision = 0;
         bool erased = false;
         bool loop_anchor = false;
+        bool compacted = false;
+
+        void compactStorage() {
+            if (compacted)
+                return;
+            descriptors.shrink_to_fit();
+            observations.shrink_to_fit();
+            landmark_ids.shrink_to_fit();
+            for (auto& g : grids)
+                g.indices.shrink_to_fit();
+            compacted = true;
+        }
 
         [[nodiscard]] const uint8_t* descRow(size_t i) const {
             return descriptors.data() + i * kRootSiftDim;
@@ -238,7 +250,17 @@ namespace lfs::slam::engine {
         void truncateTrajectory(size_t new_size);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
 
+        struct MemoryStats {
+            size_t total_keyframes = 0;
+            size_t compacted_keyframes = 0;
+            size_t keyframe_descriptor_bytes = 0;
+            size_t keyframe_observation_bytes = 0;
+            size_t landmark_bytes = 0;
+        };
+
         void bumpGeometryVersion() { ++geometry_version; }
+        size_t compactHistoricalKeyframes(size_t keep_recent = 24);
+        [[nodiscard]] MemoryStats memoryStats() const;
 
         [[nodiscard]] size_t numKeyframes() const { return keyframes.size(); }
         [[nodiscard]] size_t numLandmarks() const { return landmarks.size(); }

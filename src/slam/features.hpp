@@ -92,10 +92,23 @@ namespace lfs::slam {
             rows = static_cast<int>(num_rows);
             cols = static_cast<int>(kRootSiftDim);
             float_data_.clear();
+            float_data_.shrink_to_fit();
             uint8_data_ = std::move(bytes);
         }
 
+        // Convert to compact uint8-only storage (128 B/descriptor instead of 640 B).
+        void compactToQuantized() {
+            ensureQuantized();
+            float_data_.clear();
+            float_data_.shrink_to_fit();
+            uint8_data_.shrink_to_fit();
+        }
+
         [[nodiscard]] bool hasFloat() const { return !float_data_.empty(); }
+
+        [[nodiscard]] size_t memoryBytes() const {
+            return float_data_.capacity() * sizeof(float) + uint8_data_.capacity() * sizeof(uint8_t);
+        }
 
     private:
         std::vector<float> float_data_;

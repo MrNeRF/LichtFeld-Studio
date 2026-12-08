@@ -4,6 +4,7 @@
 #include "features.hpp"
 #include <array>
 #include <memory>
+#include <span>
 #include <vector>
 namespace lfs::core {
     class Tensor;
@@ -40,6 +41,11 @@ namespace lfs::slam {
                          std::array<std::vector<Keypoint>, 2>& points,
                          std::array<DescriptorMatrix, 2>& descriptors,
                          bool canonical_order, std::array<SiftFingerprint, 2>* fingerprints);
+        void extractBatch(std::span<const core::Tensor* const> images,
+                          std::vector<std::vector<Keypoint>>& points,
+                          std::vector<DescriptorMatrix>& descriptors,
+                          bool canonical_order = false,
+                          std::vector<SiftFingerprint>* fingerprints = nullptr);
 
     private:
         struct Impl;
