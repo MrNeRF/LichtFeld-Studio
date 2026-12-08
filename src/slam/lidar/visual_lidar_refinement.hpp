@@ -3,6 +3,7 @@
 #pragma once
 
 #include "lidar/lio_types.hpp"
+#include "lidar/voxel_surfel_map.hpp"
 #include "slam/capture_mask.hpp"
 
 #include <Eigen/Core>
@@ -25,18 +26,28 @@ namespace lfs::slam::lidar {
         std::vector<VisualTrackObs> obs;
         std::array<uint8_t, 3> rgb{128, 128, 128};
         bool active = true;
+        bool has_lidar_plane = false;
+        Eigen::Vector3d lidar_c = Eigen::Vector3d::Zero();
+        Eigen::Vector3d lidar_n = Eigen::Vector3d::UnitZ();
     };
 
     struct VisualRefinementStats {
         double optimal_dt_ms = 0.0;
         double reproj_before_median_px = 0.0;
         double reproj_after_median_px = 0.0;
+        double reproj_after_p95_px = 0.0;
         double reproj_after_rmse_px = 0.0;
         size_t num_tracks = 0;
         size_t num_observations = 0;
+        size_t lidar_surfel_priors = 0;
+        bool intrinsics_refined = false;
         double max_rig_shift_mm = 0.0;
         std::array<double, 2> extrinsic_shift_mm{};
         std::array<double, 2> extrinsic_rot_deg{};
+        std::array<double, 2> intrinsics_dfx_pct{};
+        std::array<double, 2> intrinsics_dcx_px{};
+        std::array<double, 2> intrinsics_dcy_px{};
+        std::array<TersusCameraCalibration, 2> refined_cameras{};
         std::array<Eigen::Matrix3d, 2> refined_R_cam_imu{Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
         std::array<Eigen::Vector3d, 2> refined_t_cam_imu{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
         size_t masked_keypoints_rejected = 0;
@@ -46,18 +57,20 @@ namespace lfs::slam::lidar {
         std::vector<std::array<uint8_t, 3>> visual_colors;
     };
 
-    // Pure CPU LiDAR-anchored Schur-complement fisheye bundle adjuster for a stereo camera rig.
+    // Pure CPU deterministic split-Schur fisheye bundle adjuster for a stereo camera rig.
     // Jointly refines rig poses (anchored to LiDAR poses), per-lens camera-to-IMU extrinsics
-    // (anchored to factory extrinsics), and 3D landmarks with monotone Huber cost acceptance.
+    // and factory-regularized OPENCV_FISHEYE intrinsics, and 3D landmarks constrained by
+    // optional LiDAR surfel plane priors with monotone Huber cost acceptance.
     [[nodiscard]] VisualRefinementStats optimizeVisualLidarBa(
         std::vector<CapturedRigPair>& rig_pairs,
         const std::vector<TersusCameraCalibration>& factory_cameras,
         std::vector<VisualTrack>& tracks,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const VoxelSurfelMap* global_surfel_map = nullptr);
 
     // End-to-end visual-LiDAR calibration and refinement: GPU PopSIFT extraction, spatial-temporal
     // pair matching, camera-to-LiDAR time-offset calibration, track triangulation, and anchored BA.
-    // Returns refined extrinsics in stats without mutating factory capture calibration directly.
+    // Returns refined extrinsics and intrinsics in stats without mutating factory calibration directly.
     [[nodiscard]] VisualRefinementStats runVisualLidarRefinement(
         std::vector<CapturedRigPair>& rig_pairs,
         std::vector<CapturedCameraFrame>& cam_frames,
@@ -68,6 +81,7 @@ namespace lfs::slam::lidar {
         const std::array<int, 2>& mask_h,
         const LioParams& params,
         std::stop_token stop = {},
-        const CaptureMaskSpec* capture_masks = nullptr);
+        const CaptureMaskSpec* capture_masks = nullptr,
+        const VoxelSurfelMap* global_surfel_map = nullptr);
 
 } // namespace lfs::slam::lidar

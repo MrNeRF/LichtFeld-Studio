@@ -395,6 +395,8 @@ namespace lfs::slam {
         std::vector<PoseGraphEdge> pg_edges;
         pg_edges.reserve(600);
         std::vector<std::pair<size_t, size_t>> loop_pairs_found;
+        std::vector<CalmImuGravitySample> calm_gravity_samples;
+        calm_gravity_samples.reserve(4096);
 
         std::vector<CapturedCameraFrame> cam_frames;
         cam_frames.reserve(1400);
@@ -748,6 +750,11 @@ namespace lfs::slam {
 
             for (size_t i = 1; i < upd.scan_imu_poses.size(); ++i)
                 continuous_poses.push_back(upd.scan_imu_poses[i]);
+            if (upd.calm_accel_count >= 5) {
+                const Eigen::Vector3d a_up = upd.calm_accel_body_sum.normalized();
+                if (a_up.allFinite())
+                    calm_gravity_samples.push_back({scan_end_ns, a_up});
+            }
 
             std::vector<Eigen::Vector3d> world_reg;
             world_reg.reserve(upd.scan_reg.size());
@@ -799,7 +806,11 @@ namespace lfs::slam {
                 kf.end_t_ns = scan_end_ns;
                 kf.R_WI = nav.R;
                 kf.p_WI = nav.p;
-                kf.gravity_body_down = nav.R.transpose() * Eigen::Vector3d(0.0, 0.0, -1.0);
+                if (upd.calm_accel_count >= 5 && upd.calm_accel_body_sum.norm() > 1e-3) {
+                    kf.gravity_body_down = -upd.calm_accel_body_sum.normalized();
+                } else {
+                    kf.gravity_body_down = nav.R.transpose() * Eigen::Vector3d(0.0, 0.0, -1.0);
+                }
                 kf.scan_imu_icp = voxelDownsample(upd.deskewed_imu, params.keyframe_icp_voxel_m);
 
                 if (!lidar_kfs.empty()) {
@@ -984,12 +995,17 @@ namespace lfs::slam {
                  state.masked_keypoints_rejected, state.masked_keypoints_in_mask,
                  total_extrapolated_imu, sync_buf.droppedOutOfOrderScans());
 
-        // Stage 3: Global multi-submap loop closure sweep + 6-DOF pose graph optimization.
-        if (lidar_kfs.size() >= 25 && !stop.stop_requested()) {
-            state.phase = SlamPhase::LoopClosure;
-            state.state = "Loop detection";
-            state.message = "Verifying revisiting submap loop closures";
-            publish(state);
+        if (const auto grav = applyGlobalGravityLeveling(
+                calm_gravity_samples, continuous_poses, lidar_kfs, rig_pairs, params.pose_interp_tolerance_ns);
+            grav.applied) {
+            LOG_INFO("Global gravity leveling (pre-loop): {:.2f} deg ({} calm IMU windows)",
+                     grav.tilt_deg, grav.samples_used);
+        }
+
+        // Stage 3: Global multi-submap loop closure sweep (Pass 1 + conditional Pass 2) + 6-DOF PGO.
+        auto runGlobalLoopSweep = [&](const int pass_idx) -> size_t {
+            if (lidar_kfs.size() < 25 || stop.stop_requested())
+                return 0;
 
             auto hasNearLoopTo = [&](const size_t cur_id) -> bool {
                 for (const auto& [a, b] : loop_pairs_found) {
@@ -999,6 +1015,7 @@ namespace lfs::slam {
                 return false;
             };
 
+            size_t added = 0;
             for (size_t cur_id = 20; cur_id < lidar_kfs.size() && !stop.stop_requested(); cur_id += 2) {
                 if (hasNearLoopTo(cur_id))
                     continue;
@@ -1008,14 +1025,24 @@ namespace lfs::slam {
                     pg_edges.push_back(*edge);
                     loop_pairs_found.emplace_back(edge->from, edge->to);
                     ++state.loop_closures;
-                    LOG_INFO("Global LiDAR loop closure: kf {} <-> kf {} (inliers={} {:.1f}%, med={:.3f}m)",
-                             edge->from, edge->to, icp.inliers, 100.0 * icp.inlier_ratio, icp.median_res);
+                    ++added;
+                    LOG_INFO("Global LiDAR loop closure (pass {}): kf {} <-> kf {} (inliers={} {:.1f}%, med={:.3f}m)",
+                             pass_idx, edge->from, edge->to, icp.inliers, 100.0 * icp.inlier_ratio, icp.median_res);
                 }
                 if (had_cand) {
                     ++state.loop_checks;
                     ++state.loop_candidates;
                 }
             }
+            return added;
+        };
+
+        if (lidar_kfs.size() >= 25 && !stop.stop_requested()) {
+            state.phase = SlamPhase::LoopClosure;
+            state.state = "Loop detection";
+            state.message = "Verifying revisiting submap loop closures";
+            publish(state);
+            (void)runGlobalLoopSweep(1);
         }
 
         if (stop.stop_requested()) {
@@ -1046,6 +1073,24 @@ namespace lfs::slam {
                 lidar_kfs[i].R_WI = R_opt[i];
                 lidar_kfs[i].p_WI = p_opt[i];
             }
+
+            // Conditional Pass 2: if Pass 1 moved trajectory significantly, capture loops brought into radius.
+            if (max_pg_corr > 0.15 && !stop.stop_requested()) {
+                const size_t added_pass2 = runGlobalLoopSweep(2);
+                if (added_pass2 > 0) {
+                    state.message = std::format("Re-optimizing 6-DOF pose graph ({} loop closures)",
+                                                loop_pairs_found.size());
+                    publish(state);
+                    optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b);
+                    max_pg_corr = 0.0;
+                    for (size_t i = 0; i < lidar_kfs.size(); ++i) {
+                        max_pg_corr = std::max(max_pg_corr, (p_opt[i] - p_orig[i]).norm());
+                        lidar_kfs[i].R_WI = R_opt[i];
+                        lidar_kfs[i].p_WI = p_opt[i];
+                    }
+                }
+            }
+
             LOG_INFO("Pose graph converged: {} KFs, {} loop edges, max correction {:.3f} m",
                      lidar_kfs.size(), loop_pairs_found.size(), max_pg_corr);
 
@@ -1058,6 +1103,12 @@ namespace lfs::slam {
                     rp.R_WI = rp.R_WI_lidar;
                     rp.p_WI = rp.p_WI_lidar;
                 }
+            }
+            if (const auto grav = applyGlobalGravityLeveling(
+                    calm_gravity_samples, continuous_poses, lidar_kfs, rig_pairs, params.pose_interp_tolerance_ns);
+                grav.applied) {
+                LOG_INFO("Global gravity leveling (post-loop): {:.2f} deg ({} calm IMU windows)",
+                         grav.tilt_deg, grav.samples_used);
             }
         }
 
@@ -1110,15 +1161,32 @@ namespace lfs::slam {
                                              : lowres_masks[l];
             }
 
+            // Build loop-closed global LiDAR surfel map to constrain visual landmarks during Visual-LiDAR BA.
+            VoxelSurfelMap global_ba_surfels(0.30, 20, 0.10, 500'000);
+            for (const auto& kf : lidar_kfs) {
+                std::vector<Eigen::Vector3d> wpts;
+                wpts.reserve(kf.scan_imu_icp.size());
+                for (const auto& pt : kf.scan_imu_icp)
+                    wpts.push_back(kf.R_WI * pt + kf.p_WI);
+                global_ba_surfels.insert(wpts);
+            }
+            global_ba_surfels.finalizePlanes();
+
             // Stage 5: Non-fatal LiDAR-anchored visual refinement (retains LiDAR poses on failure).
             try {
                 const auto ba_stats = runVisualLidarRefinement(
                     rig_pairs, cam_frames, cap, continuous_poses, lowres_masks, mask_w, mask_h,
-                    params, stop, capture_masks);
+                    params, stop, capture_masks, &global_ba_surfels);
                 state.masked_keypoints_rejected += ba_stats.masked_keypoints_rejected;
                 state.masked_keypoints_in_mask += ba_stats.masked_keypoints_in_mask;
                 if (!stop.stop_requested() && ba_stats.num_tracks > 0) {
                     for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
+                        cap.cameras[l].fx = ba_stats.refined_cameras[l].fx;
+                        cap.cameras[l].fy = ba_stats.refined_cameras[l].fy;
+                        cap.cameras[l].cx = ba_stats.refined_cameras[l].cx;
+                        cap.cameras[l].cy = ba_stats.refined_cameras[l].cy;
+                        cap.cameras[l].k = ba_stats.refined_cameras[l].k;
+                        cap.cameras[l].theta_max = ba_stats.refined_cameras[l].theta_max;
                         cap.cameras[l].R_cam_imu = ba_stats.refined_R_cam_imu[l];
                         cap.cameras[l].t_cam_imu = ba_stats.refined_t_cam_imu[l];
                         // Keep R_cam_lidar / t_cam_lidar consistent with refined R_cam_imu / t_cam_imu.
@@ -1127,15 +1195,53 @@ namespace lfs::slam {
                         cap.cameras[l].t_cam_lidar =
                             cap.cameras[l].R_cam_imu * cap.t_imu_lidar + cap.cameras[l].t_cam_imu;
                     }
+
+                    // Smoothly warp LiDAR keyframes by Visual-LiDAR BA rig-pose deltas so the final
+                    // colorized LiDAR cloud and refined cameras stay geometrically aligned.
+                    if (!rig_pairs.empty()) {
+                        for (auto& kf : lidar_kfs) {
+                            const auto it = std::lower_bound(
+                                rig_pairs.begin(), rig_pairs.end(), kf.t_ns,
+                                [](const CapturedRigPair& r, const uint64_t t) { return r.timestamp_ns < t; });
+                            size_t i0 = 0, i1 = 0;
+                            double alpha = 0.0;
+                            if (it == rig_pairs.begin()) {
+                                i0 = i1 = 0;
+                            } else if (it == rig_pairs.end()) {
+                                i0 = i1 = rig_pairs.size() - 1;
+                            } else {
+                                i1 = size_t(it - rig_pairs.begin());
+                                i0 = i1 - 1;
+                                const double den = double(rig_pairs[i1].timestamp_ns - rig_pairs[i0].timestamp_ns);
+                                alpha = den > 0.0
+                                            ? std::clamp(double(kf.t_ns - rig_pairs[i0].timestamp_ns) / den, 0.0, 1.0)
+                                            : 0.0;
+                            }
+                            const Eigen::Matrix3d dR0 = rig_pairs[i0].R_WI * rig_pairs[i0].R_WI_lidar.transpose();
+                            const Eigen::Vector3d dt0 = rig_pairs[i0].p_WI - dR0 * rig_pairs[i0].p_WI_lidar;
+                            const Eigen::Matrix3d dR1 = rig_pairs[i1].R_WI * rig_pairs[i1].R_WI_lidar.transpose();
+                            const Eigen::Vector3d dt1 = rig_pairs[i1].p_WI - dR1 * rig_pairs[i1].p_WI_lidar;
+                            const Eigen::Matrix3d dR =
+                                Eigen::Quaterniond(dR0).slerp(alpha, Eigen::Quaterniond(dR1)).toRotationMatrix();
+                            const Eigen::Vector3d dt = (1.0 - alpha) * dt0 + alpha * dt1;
+                            const Eigen::Vector3d p_new = dR * kf.p_WI + dt;
+                            if ((p_new - kf.p_WI).norm() < 0.40 && engine::logSO3(dR).norm() < 0.08) {
+                                kf.R_WI = engine::orthonormalizeSO3(dR * kf.R_WI);
+                                kf.p_WI = p_new;
+                            }
+                        }
+                    }
+
                     state.final_ba_attempted = true;
                     state.final_ba_applied = true;
                     state.image_rmse = ba_stats.reproj_after_rmse_px;
                     state.reprojection_median_px = ba_stats.reproj_after_median_px;
                     state.rmse = ba_stats.reproj_after_median_px;
                     state.final_ba_status = std::format(
-                        "Visual-LiDAR BA: {:.2f}->{:.2f} px med ({:.2f} px RMSE), dt={:.1f} ms, {} tracks",
+                        "Visual-LiDAR BA: {:.2f}->{:.2f} px med ({:.2f} px RMSE), dt={:.1f} ms, {} tracks ({} surfel priors)",
                         ba_stats.reproj_before_median_px, ba_stats.reproj_after_median_px,
-                        ba_stats.reproj_after_rmse_px, ba_stats.optimal_dt_ms, ba_stats.num_tracks);
+                        ba_stats.reproj_after_rmse_px, ba_stats.optimal_dt_ms, ba_stats.num_tracks,
+                        ba_stats.lidar_surfel_priors);
                     if (!ba_stats.visual_points.empty() &&
                         ba_stats.visual_points.size() == ba_stats.visual_colors.size()) {
                         const size_t vn = ba_stats.visual_points.size();
@@ -1326,6 +1432,40 @@ namespace lfs::slam {
                 }
             }
         }
+        // Phase 3: If Phase 1 hit near_budget while Phase 2 left unused capacity, top up remaining near voxels.
+        const size_t near_topup_budget = params.max_final_dense_voxels > final_far.size()
+                                             ? (params.max_final_dense_voxels - final_far.size())
+                                             : 0;
+        if (final_near.size() >= near_budget && final_near.size() < near_topup_budget) {
+            for (size_t round = 0; round < kInterleaveRounds && final_near.size() < near_topup_budget; ++round) {
+                for (size_t k = 0; k < lidar_kfs.size() && final_near.size() < near_topup_budget; ++k) {
+                    if (stop.stop_requested()) {
+                        finalizeCancelled();
+                        return;
+                    }
+                    const auto& kf = lidar_kfs[k];
+                    const auto [p0, p1] = kf_pair_windows[k];
+                    for (size_t i = round; i < kf.scan_imu_dense.size(); i += kInterleaveRounds) {
+                        if (isFarPoint(kf, i))
+                            continue;
+                        const Eigen::Vector3d pb = kf.scan_imu_dense[i].cast<double>();
+                        const Eigen::Vector3d pw = kf.R_WI * pb + kf.p_WI;
+                        const uint64_t key = voxelKeyFor(pw, kNearInvVoxel);
+                        if (final_near.contains(key) || final_far.contains(voxelKeyFor(pw, kFarInvVoxel)))
+                            continue;
+                        if (final_near.size() >= near_topup_budget)
+                            break;
+                        const Eigen::Vector3f nw = (kf.R_WI * kf.scan_imu_nrm[i].cast<double>()).cast<float>();
+                        auto& v = final_near.emplace(key, ColorVoxel{}).first->second;
+                        v.pos_sum += pw.cast<float>();
+                        v.nrm_sum += nw;
+                        ++v.count;
+                        accumulateVoxelColor(v, pw, p0, p1);
+                    }
+                }
+            }
+        }
+
         near_far_cells.clear();
         const size_t total_final_voxels = final_near.size() + final_far.size();
         LOG_INFO("Final colorized LiDAR cloud: {} voxels (near_3.5cm={}, true_far_8cm={}, cap={})",
