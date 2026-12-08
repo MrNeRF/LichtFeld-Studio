@@ -407,6 +407,178 @@ TEST_F(ColmapImageLayoutTest, FiltersTextPointCloudByMinimumTrackLength) {
     EXPECT_EQ(result->value.point_cloud.size(), 1u);
 }
 
+TEST_F(ColmapImageLayoutTest, SkipsMinTrackLengthFilterForTracklessExportsWhilePreservingSfMGuard) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device required for COLMAP point cloud load";
+    }
+
+    auto write_points3d_bin = [&](const fs::path& path, const std::vector<uint64_t>& track_lengths) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        const uint64_t count = track_lengths.size();
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (size_t i = 0; i < track_lengths.size(); ++i) {
+            const uint64_t pid = static_cast<uint64_t>(i + 1);
+            const double xyz[3] = {static_cast<double>(i), 0.5, 1.0};
+            const uint8_t rgb[3] = {100, 150, 200};
+            const double err = 0.0;
+            const uint64_t tlen = track_lengths[i];
+            out.write(reinterpret_cast<const char*>(&pid), sizeof(pid));
+            out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb), sizeof(rgb));
+            out.write(reinterpret_cast<const char*>(&err), sizeof(err));
+            out.write(reinterpret_cast<const char*>(&tlen), sizeof(tlen));
+            for (uint64_t t = 0; t < tlen; ++t) {
+                const uint32_t img_id = static_cast<uint32_t>(t + 1);
+                const uint32_t pt2d_idx = static_cast<uint32_t>(i);
+                out.write(reinterpret_cast<const char*>(&img_id), sizeof(img_id));
+                out.write(reinterpret_cast<const char*>(&pt2d_idx), sizeof(pt2d_idx));
+            }
+        }
+        out.close();
+        ASSERT_TRUE(out.good());
+    };
+
+    // 1. Trackless text points3D.txt (SLAM/LiDAR export): keep all points even when min_track_length > 0.
+    const fs::path trackless_txt_dir = temp_dir_ / "trackless_txt";
+    write_text_file(trackless_txt_dir / "points3D.txt",
+                    "1 0 0 0 255 0 0 0.0\n"
+                    "2 1 0 0 0 255 0 0.0\n"
+                    "3 2 0 0 0 0 255 0.0\n");
+    const auto txt_trackless = lfs::io::read_colmap_point_cloud_text_with_stats(
+        trackless_txt_dir, lfs::io::LoadOptions{.min_track_length = 3});
+    ASSERT_TRUE(txt_trackless.has_value()) << txt_trackless.error().format();
+    EXPECT_FALSE(txt_trackless->value.track_filter_applied);
+    EXPECT_EQ(txt_trackless->value.total_points, 3u);
+    EXPECT_EQ(txt_trackless->value.points_after_filtering, 3u);
+    EXPECT_EQ(txt_trackless->value.point_cloud.size(), 3u);
+
+    // 2. Trackless binary points3D.bin: keep all points even when min_track_length > 0.
+    const fs::path trackless_bin_dir = temp_dir_ / "trackless_bin";
+    write_points3d_bin(trackless_bin_dir / "points3D.bin", {0, 0, 0});
+    const auto bin_trackless = lfs::io::read_colmap_point_cloud_with_stats(
+        trackless_bin_dir, lfs::io::LoadOptions{.min_track_length = 3});
+    ASSERT_TRUE(bin_trackless.has_value()) << bin_trackless.error().format();
+    EXPECT_FALSE(bin_trackless->value.track_filter_applied);
+    EXPECT_EQ(bin_trackless->value.total_points, 3u);
+    EXPECT_EQ(bin_trackless->value.points_after_filtering, 3u);
+    EXPECT_EQ(bin_trackless->value.point_cloud.size(), 3u);
+
+    // 3. Track-bearing SfM text and binary datasets: filter strictly even when all points fall below threshold.
+    const fs::path sfm_txt_dir = temp_dir_ / "sfm_txt_high_min";
+    write_text_file(sfm_txt_dir / "points3D.txt",
+                    "1 0 0 0 255 0 0 0.1 1 0 2 0\n"
+                    "2 1 0 0 0 255 0 0.2 1 1 2 1\n");
+    const auto txt_sfm = lfs::io::read_colmap_point_cloud_text_with_stats(
+        sfm_txt_dir, lfs::io::LoadOptions{.min_track_length = 5});
+    ASSERT_TRUE(txt_sfm.has_value()) << txt_sfm.error().format();
+    EXPECT_TRUE(txt_sfm->value.track_filter_applied);
+    EXPECT_EQ(txt_sfm->value.total_points, 2u);
+    EXPECT_EQ(txt_sfm->value.points_after_filtering, 0u);
+    EXPECT_EQ(txt_sfm->value.point_cloud.size(), 0u);
+
+    const fs::path sfm_bin_dir = temp_dir_ / "sfm_bin_high_min";
+    write_points3d_bin(sfm_bin_dir / "points3D.bin", {2, 2, 1});
+    const auto bin_sfm = lfs::io::read_colmap_point_cloud_with_stats(
+        sfm_bin_dir, lfs::io::LoadOptions{.min_track_length = 5});
+    ASSERT_TRUE(bin_sfm.has_value()) << bin_sfm.error().format();
+    EXPECT_TRUE(bin_sfm->value.track_filter_applied);
+    EXPECT_EQ(bin_sfm->value.total_points, 3u);
+    EXPECT_EQ(bin_sfm->value.points_after_filtering, 0u);
+    EXPECT_EQ(bin_sfm->value.point_cloud.size(), 0u);
+}
+
+TEST_F(ColmapImageLayoutTest, ColmapLoaderPreservesTracklessPointsAndPlyNormalsUnderMinTrackLength) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device required for COLMAP point cloud load";
+    }
+
+    const fs::path dataset = temp_dir_ / "slam_colmap_export";
+    write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 1 1 100 100 0.5 0.5\n");
+    write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
+    write_png(dataset / "images" / "a.png");
+
+    // Trackless binary points3D.bin (all track_length == 0).
+    {
+        std::ofstream out(dataset / "sparse" / "0" / "points3D.bin", std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        const uint64_t count = 3;
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t pid = i + 1;
+            const double xyz[3] = {static_cast<double>(i), 1.0, 2.0};
+            const uint8_t rgb[3] = {10, 20, 30};
+            const double err = 0.0;
+            const uint64_t tlen = 0;
+            out.write(reinterpret_cast<const char*>(&pid), sizeof(pid));
+            out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb), sizeof(rgb));
+            out.write(reinterpret_cast<const char*>(&err), sizeof(err));
+            out.write(reinterpret_cast<const char*>(&tlen), sizeof(tlen));
+        }
+        out.close();
+        ASSERT_TRUE(out.good());
+    }
+
+    // Companion points3D.ply carrying surface normals (like LiDAR SLAM exports).
+    write_text_file(dataset / "sparse" / "0" / "points3D.ply",
+                    "ply\n"
+                    "format ascii 1.0\n"
+                    "element vertex 3\n"
+                    "property float x\n"
+                    "property float y\n"
+                    "property float z\n"
+                    "property float nx\n"
+                    "property float ny\n"
+                    "property float nz\n"
+                    "property uchar red\n"
+                    "property uchar green\n"
+                    "property uchar blue\n"
+                    "end_header\n"
+                    "0 1 2 0 0 1 10 20 30\n"
+                    "1 1 2 0 0 1 10 20 30\n"
+                    "2 1 2 0 0 1 10 20 30\n");
+
+    lfs::io::ColmapLoader loader;
+    const lfs::io::LoadOptions opts{
+        .min_track_length = 3,
+        .allow_random_seed = true,
+    };
+
+    // With companion points3D.ply: skips track filter, reloads points3D.ply with normals, no random fallback.
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 3u);
+        EXPECT_TRUE(scene.point_cloud->normals.is_valid());
+        EXPECT_TRUE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("min track length filter skipped") != std::string::npos;
+        }));
+        EXPECT_FALSE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("random initialization") != std::string::npos;
+        }));
+    }
+
+    // Without points3D.ply (only trackless points3D.bin): keeps all 3 points, no random fallback.
+    fs::remove(dataset / "sparse" / "0" / "points3D.ply");
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 3u);
+        EXPECT_TRUE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("min track length filter skipped") != std::string::npos;
+        }));
+        EXPECT_FALSE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("random initialization") != std::string::npos;
+        }));
+    }
+}
+
 // Catches a wrong parallax limit or ray centre, resolved points that move, a far point clamped off its ray, depths
 // along the baseline (no resolvable parallax) treated as resolvable, and viewer imports without camera views that
 // clamp. Two cameras 1 apart with a 100 px focal resolve 0.25 px of parallax straight ahead out to 400.

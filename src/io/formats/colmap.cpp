@@ -2037,15 +2037,19 @@ namespace lfs::io {
     ColmapPointCloudLoadStats point3D_records_to_point_cloud_with_stats(
         std::vector<Point3DData> points,
         const LoadOptions& options) {
+        const int min_track_length = options.min_track_length;
+        const bool has_track_data = std::any_of(points.begin(), points.end(), [](const Point3DData& point) {
+            return point.track_count > 0;
+        });
+        const bool apply_track_filter = min_track_length > 0 && has_track_data;
         ColmapPointCloudLoadStats result{
             .point_cloud = {},
             .total_points = points.size(),
             .points_after_filtering = points.size(),
-            .track_filter_applied = options.min_track_length > 0,
+            .track_filter_applied = apply_track_filter,
         };
 
-        const int min_track_length = options.min_track_length;
-        if (min_track_length > 0) {
+        if (apply_track_filter) {
             const auto min_track = static_cast<size_t>(min_track_length);
             std::erase_if(points, [min_track](const Point3DData& point) {
                 return point.track_count < min_track;

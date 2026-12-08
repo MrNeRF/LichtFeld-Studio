@@ -298,6 +298,51 @@ namespace lfs::io {
                         }
                     }
                 }
+                auto finalize_track_filtered_cloud =
+                    [&](ColmapPointCloudLoadStats loaded_pc) -> Result<void> {
+                    if (loaded_pc.track_filter_applied) {
+                        point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
+                        const std::string message = std::format(
+                            "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
+                            options.min_track_length,
+                            loaded_pc.total_points,
+                            loaded_pc.points_after_filtering);
+                        LOG_INFO("{}", message);
+                        warnings.push_back(message);
+                        return {};
+                    }
+                    if (loaded_pc.total_points > 0) {
+                        if (has_points_ply) {
+                            auto ply_result = load_ply_point_cloud(points_ply, options);
+                            if (ply_result) {
+                                point_cloud = std::make_shared<PointCloud>(std::move(*ply_result));
+                            } else if (is_load_cancel_requested(options)) {
+                                return std::unexpected(make_error(ErrorCode::CANCELLED, ply_result.error(), points_ply));
+                            } else {
+                                LOG_WARN("Failed to load points3D.ply after skipping min track length filter: {}",
+                                         ply_result.error());
+                            }
+                        }
+                        if (!point_cloud) {
+                            point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
+                        }
+                        const std::string message = std::format(
+                            "COLMAP min track length filter skipped (points3D contains no track data; min track length {}): keeping all {} points",
+                            options.min_track_length,
+                            point_cloud->size());
+                        LOG_INFO("{}", message);
+                        warnings.push_back(message);
+                        return {};
+                    }
+                    point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
+                    const std::string message = std::format(
+                        "COLMAP min track length filter: min track length {}, total points 0, after filtering 0",
+                        options.min_track_length);
+                    LOG_INFO("{}", message);
+                    warnings.push_back(message);
+                    return {};
+                };
+
                 if (!point_cloud && has_points) {
                     LOG_DEBUG("Loading binary point cloud");
                     LOG_TIMER_DEBUG("COLMAP load binary point cloud");
@@ -307,15 +352,9 @@ namespace lfs::io {
                         if (!pc_result) {
                             return std::unexpected(pc_result.error());
                         }
-                        auto loaded_pc = std::move(pc_result->value);
-                        point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
-                        const std::string message = std::format(
-                            "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
-                            options.min_track_length,
-                            loaded_pc.total_points,
-                            loaded_pc.points_after_filtering);
-                        LOG_INFO("{}", message);
-                        warnings.push_back(message);
+                        if (auto finalized = finalize_track_filtered_cloud(std::move(pc_result->value)); !finalized) {
+                            return std::unexpected(finalized.error());
+                        }
                         for (auto& diagnostic : pc_result->warnings) {
                             warnings.push_back(diagnostic.message);
                         }
@@ -338,15 +377,9 @@ namespace lfs::io {
                         if (!pc_result) {
                             return std::unexpected(pc_result.error());
                         }
-                        auto loaded_pc = std::move(pc_result->value);
-                        point_cloud = std::make_shared<PointCloud>(std::move(loaded_pc.point_cloud));
-                        const std::string message = std::format(
-                            "COLMAP min track length filter: min track length {}, total points {}, after filtering {}",
-                            options.min_track_length,
-                            loaded_pc.total_points,
-                            loaded_pc.points_after_filtering);
-                        LOG_INFO("{}", message);
-                        warnings.push_back(message);
+                        if (auto finalized = finalize_track_filtered_cloud(std::move(pc_result->value)); !finalized) {
+                            return std::unexpected(finalized.error());
+                        }
                         for (auto& diagnostic : pc_result->warnings) {
                             warnings.push_back(diagnostic.message);
                         }
