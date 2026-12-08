@@ -645,7 +645,7 @@ namespace lfs::vis {
         callback_cleanup_.add([] { python::set_sequencer_callbacks(nullptr, nullptr); });
         python::set_show_sequencer_export_callback([]() {
             auto* gm = python::get_gui_manager();
-            if (!gm || !gm->sequencerUI().requestExportSettings())
+            if (!gm || !gm->sequencerUI().openExportSettings())
                 return false;
             gm->panelLayout().setShowSequencer(true);
             gm->activateBottomDockTab(std::string(gui::native_panels::SEQUENCER_PANEL_ID));

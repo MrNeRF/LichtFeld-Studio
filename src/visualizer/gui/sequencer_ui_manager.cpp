@@ -1642,10 +1642,10 @@ namespace lfs::vis::gui {
         modal->enqueue(std::move(request));
     }
 
-    bool SequencerUIManager::requestExportSettings() {
+    bool SequencerUIManager::openExportSettings() {
         if (const auto* sm = viewer_->getSceneManager(); sm && sm->hasVisibleTemporalSplats())
             return false;
-        export_settings_request_ = true;
+        showExportSettings();
         return true;
     }
 
@@ -1923,7 +1923,7 @@ namespace lfs::vis::gui {
             setSequencerEnabled(false);
         }
 
-        if (panel_->consumeExportRequest() || std::exchange(export_settings_request_, false))
+        if (panel_->consumeExportRequest())
             showExportSettings();
 
         showTransportContextMenu(panel_->consumeTransportContextMenu());
