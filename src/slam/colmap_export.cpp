@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <core/camera.hpp>
@@ -33,6 +34,78 @@
 
 namespace lfs::slam {
     namespace {
+        struct VideoExtractGroup {
+            std::filesystem::path video_path;
+            int stream_index = -1;
+            std::vector<size_t> indices;
+        };
+
+        std::vector<uint8_t> resizeMaskNearestU8(
+            const uint8_t* src, const int sw, const int sh, const int dw, const int dh) {
+            std::vector<uint8_t> out(static_cast<size_t>(dw) * static_cast<size_t>(dh), 255);
+            if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+                return out;
+            if (sw == dw && sh == dh) {
+                std::copy_n(src, out.size(), out.begin());
+                return out;
+            }
+            for (int y = 0; y < dh; ++y) {
+                const int sy = std::min(sh - 1, (y * sh) / dh);
+                const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(sw);
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dw);
+                for (int x = 0; x < dw; ++x) {
+                    const int sx = std::min(sw - 1, (x * sw) / dw);
+                    drow[x] = srow[sx] ? 255 : 0;
+                }
+            }
+            return out;
+        }
+
+        std::vector<uint8_t> erodeMaskBoundaryU8(
+            const uint8_t* src, const int w, const int h, const int radius) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            std::vector<uint8_t> tmp(total, 0);
+            std::vector<uint8_t> out(total, 0);
+            if (!src || w <= 0 || h <= 0)
+                return out;
+            if (radius <= 0) {
+                for (size_t i = 0; i < total; ++i)
+                    out[i] = src[i] ? 255 : 0;
+                return out;
+            }
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* row = src + static_cast<size_t>(y) * static_cast<size_t>(w);
+                uint8_t* dst_row = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                int run = radius;
+                for (int x = 0; x < w; ++x) {
+                    run = row[x] ? (run + 1) : 0;
+                    dst_row[x] = (run > radius) ? 255 : 0;
+                }
+                run = radius;
+                for (int x = w - 1; x >= 0; --x) {
+                    run = row[x] ? (run + 1) : 0;
+                    if (run <= radius)
+                        dst_row[x] = 0;
+                }
+            }
+            for (int x = 0; x < w; ++x) {
+                int run = radius;
+                for (int y = 0; y < h; ++y) {
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    run = tmp[idx] ? (run + 1) : 0;
+                    out[idx] = (run > radius) ? 255 : 0;
+                }
+                run = radius;
+                for (int y = h - 1; y >= 0; --y) {
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    run = tmp[idx] ? (run + 1) : 0;
+                    if (run <= radius)
+                        out[idx] = 0;
+                }
+            }
+            return out;
+        }
+
         struct ColmapCameraKey {
             int32_t model_id = 1;
             uint64_t width = 0;
@@ -2003,9 +2076,15 @@ namespace lfs::slam {
         InMemoryHandoffResult result;
         std::filesystem::path cache_dir = image_cache_dir;
         bool cache_created = false;
+        static std::atomic<uint64_t> handoff_serial{0};
         auto ensure_cache_dir = [&]() -> const std::filesystem::path& {
-            if (cache_dir.empty())
-                cache_dir = lfs::core::native_fs::temp_directory_path() / "lichtfeld_slam_handoff_cache";
+            if (cache_dir.empty()) {
+                const auto stamp = static_cast<uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+                const uint64_t seq = handoff_serial.fetch_add(1, std::memory_order_relaxed);
+                cache_dir = lfs::core::native_fs::temp_directory_path() /
+                            std::format("lichtfeld_slam_handoff_{}_{}", stamp, seq);
+            }
             if (!cache_created) {
                 lfs::core::native_fs::create_directories(cache_dir);
                 cache_created = true;
@@ -2013,46 +2092,239 @@ namespace lfs::slam {
             return cache_dir;
         };
 
+        // Pass 1: resolve full-resolution image paths. Never pass a low-res GUI frustum
+        // preview thumbnail (staged_path) when native frames can be extracted from source_video_path!
+        std::vector<std::filesystem::path> resolved_image_paths(images.size());
+        std::vector<int> resolved_widths(images.size(), 0);
+        std::vector<int> resolved_heights(images.size(), 0);
+        std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+
+        for (size_t i = 0; i < images.size(); ++i) {
+            const auto& img = images[i];
+            const auto& cam_rec = cam_records[img.camera_id - 1];
+            const int expected_w = static_cast<int>(cam_rec.width);
+            const int expected_h = static_cast<int>(cam_rec.height);
+            const int expected_raw_w = (img.rotate_cw_turns % 2 != 0) ? expected_h : expected_w;
+            const int expected_raw_h = (img.rotate_cw_turns % 2 != 0) ? expected_w : expected_h;
+
+            if (file_exists(img.source_image_path)) {
+                if (img.rotate_cw_turns == 0) {
+                    resolved_image_paths[i] = img.source_image_path;
+                } else {
+                    const auto dest = ensure_cache_dir() / "images" / core::utf8_to_path(img.name);
+                    lfs::core::native_fs::create_directories(dest.parent_path());
+                    rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
+                    resolved_image_paths[i] = dest;
+                }
+                continue;
+            }
+
+            const bool sample_have_video = file_exists(img.source_video_path);
+            bool staged_is_native = false;
+            int staged_w = 0, staged_h = 0;
+            if (file_exists(img.staged_path)) {
+                try {
+                    const auto [iw, ih, ic] = core::get_image_info(img.staged_path);
+                    (void)ic;
+                    staged_w = iw;
+                    staged_h = ih;
+                    if (!sample_have_video) {
+                        staged_is_native = (iw > 0 && ih > 0);
+                    } else {
+                        staged_is_native = (iw == expected_raw_w && ih == expected_raw_h);
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("In-memory handoff could not inspect staged image '{}': {}",
+                             core::path_to_utf8(img.staged_path), e.what());
+                    staged_is_native = false;
+                }
+            }
+
+            if (staged_is_native) {
+                if (img.rotate_cw_turns == 0) {
+                    resolved_image_paths[i] = img.staged_path;
+                    resolved_widths[i] = staged_w;
+                    resolved_heights[i] = staged_h;
+                } else {
+                    const auto dest = ensure_cache_dir() / "images" / core::utf8_to_path(img.name);
+                    lfs::core::native_fs::create_directories(dest.parent_path());
+                    rotateImageFileClockwise(img.staged_path, dest, img.rotate_cw_turns);
+                    resolved_image_paths[i] = dest;
+                    resolved_widths[i] = (img.rotate_cw_turns % 2 != 0) ? staged_h : staged_w;
+                    resolved_heights[i] = (img.rotate_cw_turns % 2 != 0) ? staged_w : staged_h;
+                }
+            } else if (sample_have_video) {
+                const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
+                auto& group = video_extract_groups[group_key];
+                if (group.video_path.empty()) {
+                    group.video_path = img.source_video_path;
+                    group.stream_index = img.video_stream_index;
+                }
+                group.indices.push_back(i);
+            }
+        }
+
+        // Pass 2: materialize native-resolution video frames into the handoff cache (still zero COLMAP/PLY I/O).
+        if (!video_extract_groups.empty()) {
+            const auto images_dir = ensure_cache_dir() / "images";
+            lfs::core::native_fs::create_directories(images_dir);
+            const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
+            BoundedJpegWriter writer(4, 8, 95);
+            for (const auto& [group_key, group] : video_extract_groups) {
+                (void)group_key;
+                std::vector<NativeFrameRequest> reqs;
+                reqs.reserve(group.indices.size());
+                for (const size_t idx : group.indices)
+                    reqs.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
+                const std::optional<int> stream_opt =
+                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
+                LOG_INFO("In-memory handoff: extracting {} native-resolution frame(s) from stream {} of '{}'",
+                         reqs.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
+                extractNativeVideoFrames(
+                    group.video_path, stream_opt, cm, std::move(reqs),
+                    [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                        const size_t idx = size_t(user_id);
+                        if (idx >= images.size() || !rgb_cpu.is_valid())
+                            return;
+                        const auto oriented = images[idx].rotate_cw_turns
+                                                  ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
+                                                  : rgb_cpu;
+                        const auto dest = images_dir / core::utf8_to_path(images[idx].name);
+                        resolved_image_paths[idx] = dest;
+                        resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
+                        resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
+                        writer.push(dest, oriented);
+                    });
+            }
+            writer.finish();
+            writer.rethrowIfError();
+        }
+
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
         out_cameras.reserve(images.size());
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
+        std::unordered_map<const void*, std::tuple<int, int, std::filesystem::path>> mask_cache;
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
-            const auto decoded = decodeColmapCameraParams(cam_rec);
-
-            std::filesystem::path resolved_image_path;
-            if (file_exists(img.source_image_path) && img.rotate_cw_turns == 0) {
-                resolved_image_path = img.source_image_path;
-            } else if (file_exists(img.staged_path) && img.rotate_cw_turns == 0) {
-                resolved_image_path = img.staged_path;
-            } else if (file_exists(img.source_image_path)) {
-                resolved_image_path = ensure_cache_dir() / "images" / core::utf8_to_path(img.name);
-                lfs::core::native_fs::create_directories(resolved_image_path.parent_path());
-                rotateImageFileClockwise(img.source_image_path, resolved_image_path, img.rotate_cw_turns);
-            } else if (file_exists(img.staged_path)) {
-                resolved_image_path = ensure_cache_dir() / "images" / core::utf8_to_path(img.name);
-                lfs::core::native_fs::create_directories(resolved_image_path.parent_path());
-                rotateImageFileClockwise(img.staged_path, resolved_image_path, img.rotate_cw_turns);
-            } else {
+            const auto& resolved_image_path = resolved_image_paths[i];
+            if (resolved_image_path.empty() || !file_exists(resolved_image_path))
                 continue;
+
+            int actual_w = resolved_widths[i];
+            int actual_h = resolved_heights[i];
+            if (actual_w <= 0 || actual_h <= 0) {
+                try {
+                    const auto [iw, ih, ic] = core::get_image_info(resolved_image_path);
+                    (void)ic;
+                    actual_w = iw;
+                    actual_h = ih;
+                } catch (const std::exception& e) {
+                    LOG_WARN("In-memory handoff could not inspect resolved image '{}': {}",
+                             core::path_to_utf8(resolved_image_path), e.what());
+                    actual_w = static_cast<int>(cam_rec.width);
+                    actual_h = static_cast<int>(cam_rec.height);
+                }
+            }
+            if (actual_w <= 0 || actual_h <= 0)
+                continue;
+
+            auto decoded = decodeColmapCameraParams(cam_rec);
+            if (actual_w != static_cast<int>(cam_rec.width) || actual_h != static_cast<int>(cam_rec.height)) {
+                const double sx = double(actual_w) / std::max(1.0, double(cam_rec.width));
+                const double sy = double(actual_h) / std::max(1.0, double(cam_rec.height));
+                decoded.fx *= sx;
+                decoded.fy *= sy;
+                decoded.cx *= sx;
+                decoded.cy *= sy;
             }
 
+            // Materialize mask guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
-            if (file_exists(img.source_mask_path) && img.rotate_cw_turns == 0) {
-                resolved_mask_path = img.source_mask_path;
-                ++result.mask_count;
+            if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
+                std::string ext = core::path_to_utf8(img.source_mask_path.extension());
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                bool direct_ok = false;
+                if (ext == ".png" && img.rotate_cw_turns == 0) {
+                    try {
+                        const auto [mw, mh, mc] = core::get_image_info(img.source_mask_path);
+                        (void)mc;
+                        direct_ok = (mw == actual_w && mh == actual_h);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("In-memory handoff could not inspect source mask '{}': {}",
+                                 core::path_to_utf8(img.source_mask_path), e.what());
+                        direct_ok = false;
+                    }
+                }
+                if (direct_ok) {
+                    resolved_mask_path = img.source_mask_path;
+                    ++result.mask_count;
+                } else {
+                    auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
+                    if (data && mw > 0 && mh > 0) {
+                        auto gray_t = core::Tensor::empty({size_t(mh), size_t(mw)}, core::Device::CPU, core::DataType::UInt8);
+                        uint8_t* gray = gray_t.ptr<uint8_t>();
+                        for (size_t k = 0; k < size_t(mw) * size_t(mh); ++k)
+                            gray[k] = data[k * size_t(mc)] > 127 ? 255 : 0;
+                        core::free_image(data);
+                        const auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        const int omw = static_cast<int>(oriented.shape()[1]);
+                        const int omh = static_cast<int>(oriented.shape()[0]);
+                        const auto resized = resizeMaskNearestU8(oriented.ptr<uint8_t>(), omw, omh, actual_w, actual_h);
+                        const auto mdir = ensure_cache_dir() / "masks";
+                        lfs::core::native_fs::create_directories(mdir);
+                        resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
+                        if (core::save_png(resolved_mask_path, resized.data(), actual_w, actual_h, 1, 8, 1))
+                            ++result.mask_count;
+                        else
+                            resolved_mask_path.clear();
+                    } else if (data) {
+                        core::free_image(data);
+                    }
+                }
             } else if (img.valid_mask.is_valid()) {
-                const auto mdir = ensure_cache_dir() / "masks";
-                lfs::core::native_fs::create_directories(mdir);
-                resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
-                const auto mask_cpu = img.valid_mask.cpu().contiguous();
-                (void)core::save_png(resolved_mask_path, mask_cpu.ptr<uint8_t>(),
-                                     int(mask_cpu.shape()[1]), int(mask_cpu.shape()[0]), 1, 8, 1);
-                ++result.mask_count;
+                const void* key_ptr = img.valid_mask.data_ptr();
+                auto cached = mask_cache.find(key_ptr);
+                if (cached != mask_cache.end() &&
+                    std::get<0>(cached->second) == actual_w &&
+                    std::get<1>(cached->second) == actual_h) {
+                    if (!std::get<2>(cached->second).empty()) {
+                        resolved_mask_path = std::get<2>(cached->second);
+                        ++result.mask_count;
+                    }
+                } else {
+                    const auto mask_cpu = img.valid_mask.cpu().contiguous();
+                    const int mh = static_cast<int>(mask_cpu.shape()[0]);
+                    const int mw = static_cast<int>(mask_cpu.shape()[1]);
+                    const uint8_t* src = mask_cpu.ptr<uint8_t>();
+                    const size_t total_px = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                    bool has_invalid = false;
+                    for (size_t k = 0; k < total_px; ++k) {
+                        if (src[k] == 0) {
+                            has_invalid = true;
+                            break;
+                        }
+                    }
+                    if (!has_invalid) {
+                        mask_cache[key_ptr] = {actual_w, actual_h, {}};
+                    } else {
+                        constexpr int kErodeRadius = 4;
+                        const auto resized = resizeMaskNearestU8(src, mw, mh, actual_w, actual_h);
+                        const auto eroded = erodeMaskBoundaryU8(resized.data(), actual_w, actual_h, kErodeRadius);
+                        const auto mdir = ensure_cache_dir() / "masks";
+                        lfs::core::native_fs::create_directories(mdir);
+                        resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
+                        if (core::save_png(resolved_mask_path, eroded.data(), actual_w, actual_h, 1, 8, 1)) {
+                            mask_cache[key_ptr] = {actual_w, actual_h, resolved_mask_path};
+                            ++result.mask_count;
+                        } else {
+                            resolved_mask_path.clear();
+                        }
+                    }
+                }
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
@@ -2084,8 +2356,8 @@ namespace lfs::slam {
                 img.name,
                 resolved_image_path,
                 resolved_mask_path,
-                static_cast<int>(cam_rec.width),
-                static_cast<int>(cam_rec.height),
+                actual_w,
+                actual_h,
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
             out_cameras.push_back(std::move(cam_obj));
