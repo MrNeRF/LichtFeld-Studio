@@ -199,11 +199,16 @@ namespace lfs::slam::engine {
         std::unordered_map<uint32_t, uint8_t> landmark_erasures;
         PlaceDatabase place_db;
 
-        // Incremental publication dirty sets (for fast rigMap incremental snapshots).
+        // Incremental publication dirty sets (for fast incremental snapshots).
         std::unordered_set<uint32_t> dirty_landmarks;
         std::unordered_set<uint32_t> removed_landmarks;
         std::unordered_set<uint32_t> dirty_keyframes;
         std::unordered_set<uint32_t> removed_keyframes;
+        std::unordered_set<uint32_t> dirty_pose_keyframes;
+        std::unordered_set<uint32_t> dirty_covisibility_keyframes;
+        std::unordered_set<uint64_t> removed_keyframe_pairs;
+        std::unordered_set<size_t> dirty_trajectory_indices;
+        std::unordered_map<uint32_t, std::vector<size_t>> trajectory_by_ref_kf;
         bool publication_reset = false;
 
         void clear();
@@ -228,6 +233,9 @@ namespace lfs::slam::engine {
         void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
                                const SE3& pose_cw, bool starts_segment, uint32_t clip_id = 0,
                                uint8_t mono_camera_index = 0);
+        void markKeyframePoseDirty(uint32_t kf_id);
+        void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
+        void truncateTrajectory(size_t new_size);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
 
         void bumpGeometryVersion() { ++geometry_version; }

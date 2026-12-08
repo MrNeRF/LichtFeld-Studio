@@ -1111,8 +1111,7 @@ namespace lfs::slam::engine {
                     {
                         std::lock_guard lock(map_.mutex);
                         if (probation_traj_begin_ <= map_.trajectory.size()) {
-                            map_.trajectory.resize(probation_traj_begin_);
-                            map_.publication_reset = true;
+                            map_.truncateTrajectory(probation_traj_begin_);
                         }
                     }
                     LOG_INFO("Relocalization probation failed at frame {} (inliers={}); rolling back trajectory",
@@ -2445,10 +2444,7 @@ namespace lfs::slam::engine {
             }
             map_.updateCovisibility(new_kf_id);
             // Update the trajectory record just pushed for this frame to reference its own KF.
-            if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == frame.frame_id) {
-                map_.trajectory.back().ref_kf_id = new_kf_id;
-                map_.trajectory.back().rel_pose_from_ref = SE3{};
-            }
+            map_.rebindLastTrajectoryKeyframe(frame.frame_id, new_kf_id);
             map_.bumpGeometryVersion();
         }
 
@@ -3094,7 +3090,7 @@ namespace lfs::slam::engine {
                 continue;
             if (auto kf = map_.getKeyframe(bp.kf_id)) {
                 kf->pose_cw = bp.pose_cw;
-                map_.dirty_keyframes.insert(kf->id);
+                map_.markKeyframePoseDirty(kf->id);
             }
         }
         for (const auto& xp : ba_points) {
@@ -3244,7 +3240,7 @@ namespace lfs::slam::engine {
                 continue;
             if (auto kf = map_.getKeyframe(bp.kf_id)) {
                 kf->pose_cw = bp.pose_cw;
-                map_.dirty_keyframes.insert(kf->id);
+                map_.markKeyframePoseDirty(kf->id);
             }
         }
         for (const auto& xp : ba_points) {
@@ -3489,7 +3485,7 @@ namespace lfs::slam::engine {
                             continue;
                         if (auto kf = map_.getKeyframe(bp.kf_id)) {
                             kf->pose_cw = bp.pose_cw;
-                            map_.dirty_keyframes.insert(kf->id);
+                            map_.markKeyframePoseDirty(kf->id);
                         }
                     }
                     for (const auto& xp : ba_points) {
@@ -4470,7 +4466,7 @@ namespace lfs::slam::engine {
                                 if (auto k = map_.getKeyframe(nodes[i].kf_id)) {
                                     k->pose_cw.R = orthonormalizeSO3(nodes[i].S_cw.R);
                                     k->pose_cw.t = nodes[i].S_cw.t / nodes[i].S_cw.s;
-                                    map_.dirty_keyframes.insert(k->id);
+                                    map_.markKeyframePoseDirty(k->id);
                                 }
                             }
                             for (auto& rec : map_.trajectory) {
@@ -4787,7 +4783,7 @@ namespace lfs::slam::engine {
                 if (auto k = map_.getKeyframe(nodes[i].kf_id)) {
                     k->pose_cw.R = orthonormalizeSO3(nodes[i].S_cw.R);
                     k->pose_cw.t = nodes[i].S_cw.t / nodes[i].S_cw.s;
-                    map_.dirty_keyframes.insert(k->id);
+                    map_.markKeyframePoseDirty(k->id);
                 }
             }
             for (auto& rec : map_.trajectory) {
@@ -4944,6 +4940,7 @@ namespace lfs::slam::engine {
                 obs.rig_dir = (camera_.R_sr(obs.sensor).transpose() * (*b)).normalized();
             }
         }
+        map_.publication_reset = true;
         map_.bumpGeometryVersion();
     }
 
@@ -5959,7 +5956,7 @@ namespace lfs::slam::engine {
                             }
                         }
                         map_.updateCovisibility(kf->id);
-                        map_.dirty_keyframes.insert(kf->id);
+                        map_.markKeyframePoseDirty(kf->id);
                         did_repair = true;
                         ++repaired;
                         LOG_INFO("Repaired {} keyframe {} via temporal neighbor P3P ({} inliers, min_nbr_ang={:.1f}deg)",
@@ -6310,7 +6307,7 @@ namespace lfs::slam::engine {
                         continue;
                     if (auto kf = map_.getKeyframe(bp.kf_id)) {
                         kf->pose_cw = bp.pose_cw;
-                        map_.dirty_keyframes.insert(kf->id);
+                        map_.markKeyframePoseDirty(kf->id);
                     }
                 }
                 for (const auto& xp : ba_points) {

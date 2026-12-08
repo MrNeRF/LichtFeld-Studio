@@ -67,6 +67,9 @@ namespace lfs::slam {
         rig::RigTrackingState process(const rig::RigFrontendFrame& frame, Snapshot& state,
                                       const rig::CrossLensSiftMatches* cross_lens_matches = nullptr);
         rig::MapSnapshot rigMap(bool bulk = true, bool include_depth_provenance = true, bool incremental = false) const;
+        void publishSnapshot(Snapshot& state, bool force_bulk = false);
+        engine::SlamMap& map();
+        const engine::SlamMap& map() const;
         std::optional<Eigen::Vector3d> rigImageUp(double timestamp) const;
 
         const std::vector<DisplayPoint>& imagePoints() const;

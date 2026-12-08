@@ -21,6 +21,7 @@ SLAM_STEPS = (
     ("Colouring cloud", ("colorizing",)),
 )
 SCENE_PUBLISH_INTERVAL_S = 0.25
+SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
@@ -57,6 +58,7 @@ class SlamHandoffMixin:
             "save_camera_images": True,
             "capture_range": self.capture_range,
             "capture_masks": mask_spec,
+            "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
