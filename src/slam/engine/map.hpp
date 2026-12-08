@@ -84,6 +84,7 @@ namespace lfs::slam::engine {
         std::filesystem::path source_mask_path;
         int display_rotation = 0;
         int source_image_width = 0, source_image_height = 0;
+        float sharpness = -1.0f;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors; // observations.size() * 128 quantized RootSIFT
         std::vector<SpatialGrid> grids = std::vector<SpatialGrid>(2);
@@ -137,6 +138,7 @@ namespace lfs::slam::engine {
         std::filesystem::path source_mask_path;
         int display_rotation = 0;
         int source_image_width = 0, source_image_height = 0;
+        float sharpness = -1.0f;
         SE3 pose_cw;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
@@ -197,11 +199,30 @@ namespace lfs::slam::engine {
         bool erased = false;
     };
 
+    struct TrackedPoseMeta {
+        double source_local_timestamp = -1.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int source_image_width = 0;
+        int source_image_height = 0;
+        int display_rotation = -1;
+        float sharpness = -1.0f;
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
+    };
+
     struct TrackedPoseRecord {
         uint64_t frame_id = 0;
         uint32_t clip_id = 0;
         uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
+        double source_local_timestamp = -1.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int source_image_width = 0;
+        int source_image_height = 0;
+        int display_rotation = -1;
+        float sharpness = -1.0f;
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
         uint32_t ref_kf_id = 0;
         SE3 rel_pose_from_ref; // T_cw = rel_pose_from_ref * T_ref_cw
         SE3 cached_pose_cw;    // fallback if ref_kf was erased
@@ -263,7 +284,7 @@ namespace lfs::slam::engine {
 
         void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
                                const SE3& pose_cw, bool starts_segment, uint32_t clip_id = 0,
-                               uint8_t mono_camera_index = 0);
+                               uint8_t mono_camera_index = 0, const TrackedPoseMeta* meta = nullptr);
         void markKeyframePoseDirty(uint32_t kf_id);
         void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
         void truncateTrajectory(size_t new_size);

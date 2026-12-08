@@ -122,6 +122,7 @@ class CaptureRailPanel(Panel):
         b("dens_all", lambda: st().density == "all")
         b("dens_every2", lambda: st().density == "every2")
         b("dens_distance", lambda: st().density == "distance")
+        b("dens_sharpest", lambda: st().density == "sharpest")
         b("range_truth", self._range_truth)
         b("export_frames_busy", lambda: st().export_frames_future is not None)
         b("export_frames_status", lambda: st().export_frames_status)
@@ -155,6 +156,8 @@ class CaptureRailPanel(Panel):
 
         # Stage 4: SLAM
         b("engine_text", self._engine_text)
+        model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
+        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} fps")
         b("slam_started", lambda: st().slam_phase != "ready")
         b("slam_running", lambda: st().slam_phase in ("starting", "running", "finishing"))
         for i in range(4):
@@ -192,6 +195,18 @@ class CaptureRailPanel(Panel):
         b("result_line2", self._result_line2)
         b("result_masks", self._result_masks)
         b("result_range", self._result_range)
+        b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
+        b("fs_spatial", lambda: bool(st().frame_sel_spatial))
+        model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
+                   lambda v: st().set_frame_sel_min_sharpness_pct(float(v)))
+        b("fs_min_sharp_text", lambda: f"{int(round(st().frame_sel_min_sharpness_pct))} %")
+        model.bind("fs_max_overlap_pct", lambda: st().frame_sel_max_overlap_pct,
+                   lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
+        b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
+        model.bind("fs_max_frames", lambda: float(st().frame_sel_max_frames),
+                   lambda v: st().set_frame_sel_max_frames(float(v)))
+        b("fs_max_frames_text", self._max_frames_text)
+        b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
         b("handoff_text", self._handoff_text)
@@ -226,6 +241,7 @@ class CaptureRailPanel(Panel):
             "set_dens_all": lambda: st().set_density("all"),
             "set_dens_every2": lambda: st().set_density("every2"),
             "set_dens_distance": lambda: st().set_density("distance"),
+            "set_dens_sharpest": lambda: st().set_density("sharpest"),
             "export_frames": lambda: st().export_frames(),
             "preset_circle": lambda: st().toggle_preset("circle"),
             "preset_rim": lambda: st().toggle_preset("rim"),
@@ -259,6 +275,8 @@ class CaptureRailPanel(Panel):
             "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
             "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
             "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
+            "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "train": lambda: st().train(),
             "open_training_tab": lambda: st().open_training_tab(),
         }
@@ -695,6 +713,41 @@ class CaptureRailPanel(Panel):
         kept = s.kept_count() if s.frame_count else 0
         unit = "pairs" if s.lens_count > 1 else "frames"
         return f"Training range: {kept} / {s.frame_count} {unit}"
+
+    @staticmethod
+    def _max_frames_text() -> str:
+        s = controller_mod.get()
+        if s.frame_sel_max_frames > 0:
+            return str(int(s.frame_sel_max_frames))
+        p = s.frame_proposal
+        auto_n = int(p.get("auto_target_frames", 0) or 0) if isinstance(p, dict) else 0
+        return f"Auto (~{auto_n})" if auto_n > 0 else "Auto"
+
+    @staticmethod
+    def _proposal_text() -> str:
+        s = controller_mod.get()
+        p = s.frame_proposal
+        if p is None:
+            if s._proposal_future is not None:
+                return "Analyzing frame sharpness…"
+            return ""
+        tot = int(p.get("total_keyframes", 0) or 0)
+        prop = int(p.get("proposed_keyframes", 0) or 0)
+        blur = int(p.get("blurry_rejected", 0) or 0)
+        spat = int(p.get("spatial_rejected", 0) or 0)
+        auto_n = int(p.get("auto_target_frames", 0) or 0)
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        if tot <= 0:
+            return ""
+        parts = []
+        if s.frame_sel_max_frames <= 0 and auto_n > 0:
+            parts.append("Auto ~2 fps")
+        if blur > 0:
+            parts.append(f"{blur} blurry")
+        if spat > 0:
+            parts.append(f"{spat} skipped")
+        suffix = f" ({' · '.join(parts)})" if parts else ""
+        return f"Proposed: {prop} / {tot} {unit}{suffix}"
 
     @staticmethod
     def _handoff_progress() -> str:

@@ -808,8 +808,12 @@ namespace lfs::slam {
                         if (const auto cit = cam_idx_remap.find(rec.mono_camera_index); cit != cam_idx_remap.end())
                             new_cam = cit->second;
                     }
+                    const engine::TrackedPoseMeta meta{rec.source_local_timestamp, rec.source_pts,
+                                                       rec.source_image_width, rec.source_image_height,
+                                                       rec.display_rotation, rec.sharpness,
+                                                       rec.source_image_path, rec.source_mask_path};
                     target_map.recordTrackedPose(rec.frame_id, rec.timestamp, new_ref, world_pose,
-                                                 rec.starts_segment, rec.clip_id, new_cam);
+                                                 rec.starts_segment, rec.clip_id, new_cam, &meta);
                 }
 
                 // Append internal provenance links.
@@ -1320,6 +1324,7 @@ namespace lfs::slam {
             c.source_image_width = kf->source_image_width;
             c.source_image_height = kf->source_image_height;
             c.source_pts = kf->source_pts;
+            c.sharpness = kf->sharpness;
             c.spanning_root_id = kf->spanning_root;
             c.map_version = state.map_version;
             c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(
@@ -1409,6 +1414,14 @@ namespace lfs::slam {
         for (const auto& rec : map.trajectory) {
             auto c = makeCameraSampleFromSE3(map.resolvePose(rec), rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
             c.source_video_index = rec.clip_id;
+            c.source_local_timestamp = rec.source_local_timestamp;
+            c.source_pts = rec.source_pts;
+            c.source_image_width = rec.source_image_width;
+            c.source_image_height = rec.source_image_height;
+            c.source_display_rotation = rec.display_rotation;
+            c.sharpness = rec.sharpness;
+            c.source_image_path = rec.source_image_path;
+            c.source_mask_path = rec.source_mask_path;
             c.starts_segment = rec.starts_segment || (prev_clip != rec.clip_id);
             prev_clip = rec.clip_id;
             state.trajectory.push_back(std::move(c));

@@ -27,6 +27,7 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#include <io/sharpness_score.hpp>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -378,6 +379,7 @@ namespace lfs::slam {
                 int display_rotation = 0;
                 int source_image_width = 0;
                 int source_image_height = 0;
+                float sharpness = -1.0f;
                 engine::SE3 pose_cw;
                 std::vector<engine::Observation> obs;
                 std::vector<uint32_t> lm_ids;
@@ -388,6 +390,14 @@ namespace lfs::slam {
                 uint32_t clip_id = 0;
                 uint8_t mono_camera_index = 0;
                 double timestamp = 0.0;
+                double source_local_timestamp = -1.0;
+                int64_t source_pts = std::numeric_limits<int64_t>::min();
+                int source_image_width = 0;
+                int source_image_height = 0;
+                int display_rotation = -1;
+                float sharpness = -1.0f;
+                std::filesystem::path source_image_path;
+                std::filesystem::path source_mask_path;
                 engine::SE3 pose_cw;
                 bool starts_segment = false;
             };
@@ -423,7 +433,7 @@ namespace lfs::slam {
                                    kf.timestamp, kf.source_local_timestamp, kf.source_pts,
                                    kf.source_video_path, kf.source_image_path, kf.source_mask_path,
                                    kf.display_rotation, kf.source_image_width, kf.source_image_height,
-                                   kf.pose_cw, kf.observations, kf.landmark_ids});
+                                   kf.sharpness, kf.pose_cw, kf.observations, kf.landmark_ids});
                 };
 
                 if (complete) {
@@ -442,6 +452,9 @@ namespace lfs::slam {
                     for (size_t i = 0; i < map.trajectory.size(); ++i) {
                         const auto& rec = map.trajectory[i];
                         traj.push_back({i, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
+                                        rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
+                                        rec.source_image_height, rec.display_rotation, rec.sharpness,
+                                        rec.source_image_path, rec.source_mask_path,
                                         map.resolvePose(rec), rec.starts_segment});
                     }
                 } else {
@@ -473,6 +486,9 @@ namespace lfs::slam {
                     for (const size_t idx : dirty_traj) {
                         const auto& rec = map.trajectory[idx];
                         traj.push_back({idx, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
+                                        rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
+                                        rec.source_image_height, rec.display_rotation, rec.sharpness,
+                                        rec.source_image_path, rec.source_mask_path,
                                         map.resolvePose(rec), rec.starts_segment});
                     }
                 }
@@ -556,6 +572,7 @@ namespace lfs::slam {
                 c.source_image_width = k.source_image_width;
                 c.source_image_height = k.source_image_height;
                 c.source_pts = k.source_pts;
+                c.sharpness = k.sharpness;
                 c.source_image_path = k.source_image_path;
                 c.source_mask_path = k.source_mask_path;
                 c.snapshot_ns = snap_ns;
@@ -826,9 +843,22 @@ namespace lfs::slam {
                         mono_prev_traj_clip = tp.clip_id;
                         mono_has_prev_traj = true;
                     }
-                    history->upsert(tp.frame_id,
-                                    {sample.id, sample.timestamp, sample.rotation, sample.center, starts_seg},
-                                    traj_rev);
+                    TrackedCameraPose tcp;
+                    tcp.id = sample.id;
+                    tcp.timestamp = sample.timestamp;
+                    tcp.rotation = sample.rotation;
+                    tcp.center = sample.center;
+                    tcp.starts_segment = starts_seg;
+                    tcp.source_video_index = tp.clip_id;
+                    tcp.source_local_timestamp = tp.source_local_timestamp;
+                    tcp.source_pts = tp.source_pts;
+                    tcp.source_image_width = tp.source_image_width;
+                    tcp.source_image_height = tp.source_image_height;
+                    tcp.source_display_rotation = tp.display_rotation;
+                    tcp.sharpness = tp.sharpness;
+                    tcp.source_image_path = tp.source_image_path;
+                    tcp.source_mask_path = tp.source_mask_path;
+                    history->upsert(tp.frame_id, std::move(tcp), traj_rev);
                 }
                 state.trajectory.clear();
                 state.trajectory_history = std::move(history);
@@ -1117,6 +1147,10 @@ namespace lfs::slam {
         const int tw = have_thumb ? int(thumb.shape()[1]) : 0;
         const int th = have_thumb ? int(thumb.shape()[0]) : 0;
         const uint8_t* tptr = have_thumb ? thumb.ptr<uint8_t>() : nullptr;
+        if (have_thumb && tw >= 3 && th >= 3) {
+            fdata.sharpness = static_cast<float>(
+                io::computeSharpnessScore(tptr, tw, th, io::SharpnessAlgorithm::COMBINED));
+        }
 
         for (size_t i = 0; i < keypoints.size(); ++i) {
             const auto& kp = keypoints[i];

@@ -300,6 +300,12 @@ class SlamPanel(Panel):
         self._metadata_future_key = None
         self._metadata_pending = None
         self._width = "1920"
+        self._target_fps = "30"
+        self._fs_sharp_only = True
+        self._fs_min_sharpness_pct = 80
+        self._fs_spatial = True
+        self._fs_max_overlap_pct = 70
+        self._fs_max_frames = 0
         self._tracking_budget_expanded = False
         self._feature_extract_width = "0"
         self._sift_octaves = "4"
@@ -474,6 +480,15 @@ class SlamPanel(Panel):
                 lambda value, key=vis_key: self._set_visual_option(key, bool(value)),
             )
         model.bind("processing_width", lambda: self._width, lambda value: setattr(self, "_width", str(value)))
+        model.bind("target_fps", lambda: self._target_fps, self._set_target_fps)
+        model.bind("fs_sharp_only", lambda: self._fs_sharp_only, lambda value: setattr(self, "_fs_sharp_only", bool(value)))
+        model.bind("fs_min_sharpness_pct", lambda: self._fs_min_sharpness_pct,
+                   lambda value: setattr(self, "_fs_min_sharpness_pct", max(0, min(100, int(value)))))
+        model.bind("fs_spatial", lambda: self._fs_spatial, lambda value: setattr(self, "_fs_spatial", bool(value)))
+        model.bind("fs_max_overlap_pct", lambda: self._fs_max_overlap_pct,
+                   lambda value: setattr(self, "_fs_max_overlap_pct", max(20, min(100, int(value)))))
+        model.bind("fs_max_frames", lambda: self._fs_max_frames,
+                   lambda value: setattr(self, "_fs_max_frames", max(0, min(2000, int(value)))))
         model.bind_func("tracking_budget_expanded", lambda: self._tracking_budget_expanded)
         model.bind(
             "feature_extract_width",
@@ -993,11 +1008,15 @@ class SlamPanel(Panel):
             self._cloud_bounds = None
             calibration = self._calibration or (self._metadata or {}).get("rig_calibration_path", "")
             tracking_only = self._no_dense
+            try:
+                target_fps = max(1.0, min(60.0, float(self._target_fps)))
+            except (TypeError, ValueError):
+                target_fps = 30.0
             self._session.start(
                 self._video,
                 calibration,
                 int(self._width),
-                30.0,
+                target_fps,
                 True,
                 self._use_orientation,
                 not tracking_only,
@@ -1299,8 +1318,26 @@ class SlamPanel(Panel):
         self._export_dataset_dir = dataset_dir
         if self._export_executor is None:
             self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-export")
-        self._export_future = self._export_executor.submit(self._session.export_colmap, str(dataset_dir))
+        frame_sel = {
+            "enabled": bool(self._fs_sharp_only or self._fs_spatial or self._fs_max_frames > 0),
+            "sharp_only": bool(self._fs_sharp_only),
+            "min_sharpness_ratio": float(self._fs_min_sharpness_pct) / 100.0,
+            "spatial_select": bool(self._fs_spatial),
+            "max_overlap_pct": float(self._fs_max_overlap_pct),
+            "target_max_frames": int(max(0, self._fs_max_frames)),
+        }
+        self._export_future = self._export_executor.submit(
+            self._session.export_colmap, str(dataset_dir), 4000000, frame_sel
+        )
         self._export_future.add_done_callback(lambda _: lf.ui.request_redraw())
+        self._dirty()
+
+    def _set_target_fps(self, value):
+        try:
+            fps = max(1, min(60, int(round(float(value)))))
+            self._target_fps = str(fps)
+        except (TypeError, ValueError):
+            self._target_fps = "30"
         self._dirty()
 
     def _poll_export_3dgs(self):
@@ -1322,15 +1359,11 @@ class SlamPanel(Panel):
                 params = lf.optimization_params()
                 if params and params.has_params():
                     has_masks = (dataset_dir / "masks").is_dir() and any((dataset_dir / "masks").iterdir())
-                    needs_undistort = (
-                        bool(self._state.get("fisheye", False))
-                        or self._state.get("lens_count", 1) == 2
-                    )
                     params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
                     params.gut = False
-                    params.undistort = needs_undistort
+                    params.undistort = True
                     params.pose_opt = True
-                    params.bg_mode = lf.BackgroundMode.SKYBOX
+                    params.bg_mode = lf.BackgroundMode.SOLID_COLOR
                 lf.load_file(
                     str(dataset_dir),
                     is_dataset=True,

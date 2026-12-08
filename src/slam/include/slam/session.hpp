@@ -248,6 +248,7 @@ namespace lfs::slam {
         int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.
         int source_image_width = 0, source_image_height = 0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        float sharpness = -1.0f; // Precomputed COMBINED sharpness score (< 0 = unset).
         int video_stream_index = -1;
         int image_width = 0, image_height = 0;
         unsigned lens_index = 0;
@@ -302,6 +303,15 @@ namespace lfs::slam {
         glm::dmat3 rotation{1};
         glm::dvec3 center{0};
         bool starts_segment = false;
+        uint32_t source_video_index = 0;
+        double source_local_timestamp = -1.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int source_image_width = 0;
+        int source_image_height = 0;
+        int source_display_rotation = -1;
+        float sharpness = -1.0f;
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
     };
 
     // Persistent ordered rows. Writers copy only search paths; readers can
@@ -600,6 +610,15 @@ namespace lfs::slam {
                 sample.rotation = pose.rotation;
                 sample.center = pose.center;
                 sample.starts_segment = pose.starts_segment;
+                sample.source_video_index = pose.source_video_index;
+                sample.source_local_timestamp = pose.source_local_timestamp;
+                sample.source_pts = pose.source_pts;
+                sample.source_image_width = pose.source_image_width;
+                sample.source_image_height = pose.source_image_height;
+                sample.source_display_rotation = pose.source_display_rotation;
+                sample.sharpness = pose.sharpness;
+                sample.source_image_path = pose.source_image_path;
+                sample.source_mask_path = pose.source_mask_path;
                 result.push_back(std::move(sample));
             }
             result.insert(result.end(), trajectory.begin(), trajectory.end());
@@ -614,6 +633,28 @@ namespace lfs::slam {
                                 const std::vector<uint64_t>& removed_pairs);
     void patchCovisibility(Snapshot& state, std::vector<CovisibilityKeyframe> changed,
                            const std::vector<uint64_t>& removed_pairs);
+
+    struct DatasetFrameSelectionOptions {
+        bool enabled = false;               // False preserves all keyframes (backward-compatible default).
+        bool sharp_only = true;             // Drop frames below min_sharpness_ratio * median_sharpness.
+        float min_sharpness_ratio = 0.80f;  // Relative sharpness floor (0.0..1.5; default 0.80).
+        bool spatial_select = true;         // Sharpness-prioritized spatial-angular overlap selection.
+        float max_overlap_pct = 70.0f;      // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
+        size_t target_max_frames = 0;       // Target image count (0 = Auto: lsfm-comparable ~default_export_fps for video).
+        float default_export_fps = 2.0f;    // Matches lsfm default 2.0 fps video extraction rate when target_max_frames == 0.
+        bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
+    };
+
+    struct DatasetFrameProposal {
+        std::vector<uint32_t> selected_camera_ids; // Chronologically ordered selected CameraSample::id values.
+        size_t total_keyframes = 0;                // Total candidate frames (or rig pairs for multi-lens rigs).
+        size_t proposed_keyframes = 0;             // Surviving proposed frames (or rig pairs).
+        size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
+        size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target budget.
+        float median_sharpness = 0.0f;             // Median COMBINED sharpness score across all candidates.
+        size_t auto_target_frames = 0;             // Computed lsfm-comparable Auto target count for video captures (0 if non-video).
+        size_t total_tracked_frames = 0;           // Total tracked frames in the candidate pool.
+    };
 
     class Session {
     public:
@@ -632,7 +673,11 @@ namespace lfs::slam {
         void recordViewportConsumption(size_t frame, size_t batch_size = 1, uint64_t publish_started_ns = 0,
                                        uint64_t sparse_finished_ns = 0, uint64_t surface_finished_ns = 0) const;
         void recordSurfaceConsumption(uint64_t depth_revision) const;
-        void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 4000000) const;
+        [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
+            const DatasetFrameSelectionOptions& options) const;
+        void exportColmap(const std::filesystem::path& output_dir,
+                          size_t max_points = 4000000,
+                          const DatasetFrameSelectionOptions& frame_selection = {}) const;
 
         struct InMemoryDatasetResult {
             io::LoadResult load_result;
@@ -645,7 +690,8 @@ namespace lfs::slam {
         // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.
         [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
             const std::filesystem::path& image_cache_dir = {},
-            size_t max_points = 0) const;
+            size_t max_points = 0,
+            const DatasetFrameSelectionOptions& frame_selection = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

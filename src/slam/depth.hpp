@@ -40,9 +40,9 @@ namespace lfs::slam {
     inline constexpr size_t kDepthRigSparseMinTotal = 4;
     inline constexpr size_t kDepthRigSparseMinPeers = 3;
     inline constexpr double kDepthRigSparsePeerWindowSeconds = 12.0;
-    inline constexpr float kDepthFarFieldMinMask = 0.82f;
-    inline constexpr float kDepthFarFieldNeighbor1MinMask = 0.65f;
-    inline constexpr float kDepthFarFieldNeighbor2MinMask = 0.40f;
+    inline constexpr float kDepthFarFieldMinMask = 0.68f;
+    inline constexpr float kDepthFarFieldNeighbor1MinMask = 0.55f;
+    inline constexpr float kDepthFarFieldNeighbor2MinMask = 0.35f;
     inline constexpr size_t kDepthProvenanceMetadataCapBytes = 200000;
     inline constexpr float kDepthFrontendInformationMin = 1e-4f;
     inline constexpr float kDepthFrontendInformationMax = 16.f;

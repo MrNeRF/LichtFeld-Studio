@@ -4439,6 +4439,13 @@
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
     "err_export_failed": "Export failed: {error}",
-    "slam_hide_options": "Optionen ausblenden"
+    "slam_hide_options": "Optionen ausblenden",
+    "slam_fps": "SLAM-FPS",
+    "dataset_frames_label": "Datensatz-Bildauswahl",
+    "fs_sharp_only": "Nur scharf",
+    "fs_spatial": "Räumliche Verteilung",
+    "fs_min_sharpness": "Schärfe",
+    "fs_max_overlap": "Max. Überlappung",
+    "fs_max_frames": "Max. Bilder"
   }
 }

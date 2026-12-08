@@ -25,6 +25,14 @@
         <button class="btn btn--primary" data-event-click="reconstruct_3dgs" data-if="can_reconstruct" data-attrif-disabled="exporting_3dgs"><span>{{reconstruct_label}}</span></button>
       </div>
 
+      <div class="slam-row" data-if="can_reconstruct">
+        <label><input type="checkbox" data-checked="fs_sharp_only" data-attrif-disabled="exporting_3dgs"/> <span>@tr:capture.fs_sharp_only</span></label>
+        <label data-if="fs_sharp_only"><span>@tr:capture.fs_min_sharpness</span> <input type="number" min="0" max="100" step="5" data-value="fs_min_sharpness_pct" data-attrif-disabled="exporting_3dgs"/><span>%</span></label>
+        <label><input type="checkbox" data-checked="fs_spatial" data-attrif-disabled="exporting_3dgs"/> <span>@tr:capture.fs_spatial</span></label>
+        <label data-if="fs_spatial"><span>@tr:capture.fs_max_overlap</span> <input type="number" min="20" max="100" step="5" data-value="fs_max_overlap_pct" data-attrif-disabled="exporting_3dgs"/><span>%</span></label>
+        <label><span>@tr:capture.fs_max_frames</span> <input type="number" min="0" max="2000" step="10" data-value="fs_max_frames" data-attrif-disabled="exporting_3dgs"/></label>
+      </div>
+
       <div class="slam-row">
         <label for="slam-viewport-mode">@tr:slam.viewport</label>
         <select id="slam-viewport-mode" class="slam-compact-select" data-value="viewport_mode">
@@ -82,6 +90,7 @@
             <option value="1920">@tr:slam.width_1920</option>
             <option value="2560">@tr:slam.width_2560</option>
           </select>
+          <label><span>@tr:capture.slam_fps</span> <input id="slam-target-fps" type="number" min="1" max="60" step="1" data-value="target_fps" data-attrif-disabled="running"/></label>
         </div>
         <div class="slam-row">
           <button class="btn" data-event-click="choose_calibration" data-attrif-disabled="running">@tr:slam.calibration_json</button>

@@ -74,6 +74,29 @@ namespace lfs::python {
             }
             return result;
         }
+
+        slam::DatasetFrameSelectionOptions parseFrameSelection(const nb::object& obj) {
+            slam::DatasetFrameSelectionOptions opts;
+            if (obj.is_none())
+                return opts;
+            const auto d = nb::cast<nb::dict>(obj);
+            opts.enabled = d.contains("enabled") ? nb::cast<bool>(d["enabled"]) : true;
+            if (d.contains("sharp_only"))
+                opts.sharp_only = nb::cast<bool>(d["sharp_only"]);
+            if (d.contains("min_sharpness_ratio"))
+                opts.min_sharpness_ratio = nb::cast<float>(d["min_sharpness_ratio"]);
+            if (d.contains("spatial_select"))
+                opts.spatial_select = nb::cast<bool>(d["spatial_select"]);
+            if (d.contains("max_overlap_pct"))
+                opts.max_overlap_pct = nb::cast<float>(d["max_overlap_pct"]);
+            if (d.contains("target_max_frames"))
+                opts.target_max_frames = nb::cast<size_t>(d["target_max_frames"]);
+            if (d.contains("default_export_fps"))
+                opts.default_export_fps = nb::cast<float>(d["default_export_fps"]);
+            if (d.contains("use_tracked_trajectory"))
+                opts.use_tracked_trajectory = nb::cast<bool>(d["use_tracked_trajectory"]);
+            return opts;
+        }
     } // namespace
 
     void register_slam(nb::module_& module) {
@@ -376,24 +399,54 @@ namespace lfs::python {
             })
             .def("pause", &slam::Session::pause, nb::arg("paused"))
             .def("stop", &slam::Session::stop, nb::call_guard<nb::gil_scoped_release>())
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points) {
-                    const auto path = core::utf8_to_path(output_dir);
+            .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames, const float default_export_fps, const bool use_tracked_trajectory) {
+                    slam::DatasetFrameSelectionOptions opts;
+                    opts.enabled = true;
+                    opts.sharp_only = sharp_only;
+                    opts.min_sharpness_ratio = min_sharpness_ratio;
+                    opts.spatial_select = spatial_select;
+                    opts.max_overlap_pct = max_overlap_pct;
+                    opts.target_max_frames = target_max_frames;
+                    opts.default_export_fps = default_export_fps;
+                    opts.use_tracked_trajectory = use_tracked_trajectory;
+                    slam::DatasetFrameProposal proposal;
                     {
                         nb::gil_scoped_release release;
-                        session.exportColmap(path, max_points);
+                        proposal = session.proposeDatasetKeyframes(opts);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
-            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points) {
+                    nb::dict out;
+                    out["total_keyframes"] = proposal.total_keyframes;
+                    out["proposed_keyframes"] = proposal.proposed_keyframes;
+                    out["blurry_rejected"] = proposal.blurry_rejected;
+                    out["spatial_rejected"] = proposal.spatial_rejected;
+                    out["median_sharpness"] = proposal.median_sharpness;
+                    out["auto_target_frames"] = proposal.auto_target_frames;
+                    out["total_tracked_frames"] = proposal.total_tracked_frames;
+                    nb::list ids;
+                    for (const uint32_t id : proposal.selected_camera_ids)
+                        ids.append(id);
+                    out["selected_camera_ids"] = std::move(ids);
+                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 2.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to lsfm-comparable ~2 fps target).")
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const nb::object& frame_selection) {
+                    const auto path = core::utf8_to_path(output_dir);
+                    const auto sel = parseFrameSelection(frame_selection);
+                    {
+                        nb::gil_scoped_release release;
+                        session.exportColmap(path, max_points, sel);
+                    }
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
+            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const nb::object& frame_selection) {
                     auto* sm = get_scene_manager();
                     if (!sm)
                         throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}
                                                 : core::utf8_to_path(image_cache_dir);
+                    const auto sel = parseFrameSelection(frame_selection);
                     slam::Session::InMemoryDatasetResult built;
                     {
                         nb::gil_scoped_release release;
-                        built = session.buildInMemoryDataset(cache_path, max_points);
+                        built = session.buildInMemoryDataset(cache_path, max_points, sel);
                     }
                     core::param::TrainingParameters train_params;
                     if (auto* pm = get_parameter_manager()) {
@@ -418,7 +471,7 @@ namespace lfs::python {
                     out["masks"] = built.mask_count;
                     out["staging_root"] = core::path_to_utf8(built.staging_root);
                     out["in_memory"] = true;
-                    return out; }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+                    return out; }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {

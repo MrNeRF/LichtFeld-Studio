@@ -56,6 +56,7 @@ class SlamHandoffMixin:
         calib_path = str(getattr(self, "calibration_path", "") or "")
         slam_target = self.resolved_slam_path or self.capture_path
         start_kwargs: dict[str, Any] = {
+            "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": True,
             "capture_range": self.capture_range,
             "capture_masks": mask_spec,
@@ -68,6 +69,8 @@ class SlamHandoffMixin:
             slam_target = vpaths[0]
         self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
+        self.frame_proposal = None
+        self._proposal_future = None
         self.slam_t0 = time.monotonic()
         self.slam_revision = -1
         self.next_publish = 0.0
@@ -258,6 +261,7 @@ class SlamHandoffMixin:
                 self.samples = list(self.session.keyframe_samples())
             except Exception:
                 self.samples = []
+            self.refresh_frame_proposal()
         else:
             self.slam_phase = "stopped" if phase_str == "stopped" else "error"
             self.status[4] = "error" if phase_str == "error" else "ready"
@@ -415,7 +419,9 @@ class SlamHandoffMixin:
             params.gut = False
             params.undistort = True
             params.pose_opt = True
-            params.bg_mode = lf.BackgroundMode.SKYBOX
+            solid_bg = getattr(getattr(lf, "BackgroundMode", None), "SOLID_COLOR", None)
+            if solid_bg is not None:
+                params.bg_mode = solid_bg
 
     def train(self, output_dir: str | None = None) -> None:
         if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
@@ -424,11 +430,15 @@ class SlamHandoffMixin:
         self.sam.close()
         self.error = ""
         explicit_export = bool(output_dir or self._cli_output_path)
+        frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
         if not explicit_export and self.session is not None and callable(getattr(self.session, "handoff_to_scene", None)):
             # Fast zero-copy in-memory SLAM -> 3DGS handoff skipping disk COLMAP round-trip.
             try:
                 self._configure_training_params_for_handoff(has_masks=False)
-                res = self.session.handoff_to_scene() or {}
+                try:
+                    res = self.session.handoff_to_scene(frame_selection=frame_sel) or {}
+                except TypeError:
+                    res = self.session.handoff_to_scene() or {}
                 mask_count = int(res.get("masks", 0) or 0)
                 if mask_count > 0:
                     params = lf.optimization_params()
@@ -445,7 +455,9 @@ class SlamHandoffMixin:
                 self.touch()
                 return
             except Exception as exc:
-                lf.log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
+                log = getattr(lf, "log", None)
+                if log is not None and callable(getattr(log, "info", None)):
+                    log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
 
         target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
         self.dataset_dir = str(target)
@@ -455,7 +467,7 @@ class SlamHandoffMixin:
         self.handoff_phase = "exporting"
         self.status[5] = "running"
         self.handoff_t = time.monotonic()
-        fut = self.pool.submit(self.session.export_colmap, self.dataset_dir)
+        fut = self.pool.submit(self.session.export_colmap, self.dataset_dir, 4000000, frame_sel)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
         self.export_future = fut
         self.touch()
