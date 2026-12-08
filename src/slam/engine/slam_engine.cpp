@@ -466,8 +466,10 @@ namespace lfs::slam::engine {
                 const double avg_s = std::sqrt(nodes[i].S_cw.s * nodes[j].S_cw.s);
                 const double edge_dlog_s = std::abs(std::log(nodes[i].S_cw.s / nodes[j].S_cw.s));
                 const double max_edge_dlog_s =
-                    std::clamp(std::log(1.18) + 0.16 * std::max(0.0, max_node_log_s - std::log(2.5)),
-                               std::log(1.18), std::log(2.0));
+                    (nodes.size() >= 30 && max_node_log_s > std::log(2.5))
+                        ? std::clamp(std::log(1.18) + 0.16 * (max_node_log_s - std::log(2.5)),
+                                     std::log(1.18), std::log(1.85))
+                        : std::log(1.18);
                 if (!seam_edge && (!std::isfinite(edge_dlog_s) || edge_dlog_s > max_edge_dlog_s)) {
                     LOG_WARN("{} sanity reject (scale tear dlog_s={:.3f} > {:.3f} on kf {}->parent {})",
                              label, edge_dlog_s, max_edge_dlog_s, k->id, k->spanning_parent);
@@ -5333,6 +5335,19 @@ namespace lfs::slam::engine {
                 if (large_disagreement && loop_seeds != nullptr &&
                     (is_seam_cand || candidates[ci].b >= candidates[ci].a + 10) &&
                     cnt >= 22 && spread >= 130.0 * enrich_res_scale) {
+                    const auto span_info = analyzeSpanningPath(map_, kfa->id, kfb->id);
+                    const auto scale_plausible_for_chain = [&](const double s_cand) -> bool {
+                        if (!std::isfinite(s_cand) || s_cand <= 0.0)
+                            return false;
+                        if (span_info.connected && span_info.same_clip && span_info.seams == 0) {
+                            // An unbroken tracked odometry chain of H hops cannot physically
+                            // accumulate extreme Sim(3) scale drift in just a handful of keyframes.
+                            const double max_chain_log_s = std::log(1.35) + 0.08 * double(span_info.hops);
+                            if (std::abs(std::log(s_cand)) > max_chain_log_s)
+                                return false;
+                        }
+                        return true;
+                    };
                     std::vector<Sim3Observation> sim3_obs;
                     sim3_obs.reserve(matches.size());
                     for (const auto& [ia, ib] : matches) {
@@ -5366,7 +5381,8 @@ namespace lfs::slam::engine {
                                 !camera_.isRig() && (S_b_from_a.s < 0.125 || S_b_from_a.s > 8.0);
                             const size_t min_seed_inliers = extreme_mono_scale ? 28 : 18;
                             if (seed_inliers >= min_seed_inliers && std::isfinite(S_b_from_a.s) &&
-                                S_b_from_a.s >= min_s && S_b_from_a.s <= max_s) {
+                                S_b_from_a.s >= min_s && S_b_from_a.s <= max_s &&
+                                scale_plausible_for_chain(S_b_from_a.s)) {
                                 const bool wide_scale = std::abs(std::log(S_b_from_a.s)) > std::log(1.55);
                                 const Sim3 S_a_from_b = S_b_from_a.inverse();
                                 std::vector<double> errs_b, errs_a;
@@ -5423,6 +5439,8 @@ namespace lfs::slam::engine {
                             }
                         }
                         double s_est = 0.0;
+                        size_t mode_cnt = 0;
+                        size_t scale_total = 0;
                         if (point_scales.size() >= 6) {
                             std::vector<double> log_scales;
                             log_scales.reserve(point_scales.size());
@@ -5431,11 +5449,12 @@ namespace lfs::slam::engine {
                                     log_scales.push_back(std::log(sv));
                             }
                             std::sort(log_scales.begin(), log_scales.end());
+                            scale_total = log_scales.size();
                             // Find the tightest consensus mode in log-scale (width <= log(1.38))
                             // so poorly triangulated 2-view depth outliers in kfb do not spoil
                             // an otherwise rock-solid multi-view P3P loop seed.
                             const double max_band = std::log(1.38);
-                            size_t best_l = 0, best_r = 0, best_cnt = 0;
+                            size_t best_l = 0, best_cnt = 0;
                             size_t r = 0;
                             for (size_t l = 0; l < log_scales.size(); ++l) {
                                 while (r < log_scales.size() && log_scales[r] - log_scales[l] <= max_band)
@@ -5443,21 +5462,79 @@ namespace lfs::slam::engine {
                                 if (r - l > best_cnt) {
                                     best_cnt = r - l;
                                     best_l = l;
-                                    best_r = r;
                                 }
                             }
                             const size_t min_mode = std::max<size_t>(6, (log_scales.size() * 45 + 99) / 100);
-                            if (best_cnt >= min_mode || (cnt >= 40 && best_cnt >= 8)) {
+                            if (best_cnt >= min_mode ||
+                                (cnt >= 40 && best_cnt >= 10 && best_cnt * 100 >= log_scales.size() * 35)) {
                                 s_est = std::exp(log_scales[best_l + best_cnt / 2]);
+                                mode_cnt = best_cnt;
                             }
                         }
                         const double max_pnp_s = (!camera_.isRig() && cnt >= 30 && point_scales.size() >= 10) ? 50.0 : 4.0;
                         const double min_pnp_s = 1.0 / max_pnp_s;
-                        if (std::isfinite(s_est) && s_est >= min_pnp_s && s_est <= max_pnp_s) {
+                        const bool extreme_pnp_s =
+                            std::isfinite(s_est) && s_est > 0.0 && (s_est < 0.25 || s_est > 4.0);
+                        const bool mode_ok =
+                            !extreme_pnp_s || (mode_cnt >= 10 && mode_cnt * 100 >= scale_total * 45);
+                        if (std::isfinite(s_est) && s_est >= min_pnp_s && s_est <= max_pnp_s &&
+                            mode_ok && scale_plausible_for_chain(s_est)) {
                             const SE3 T_ba = pnp.pose_cw * kfa->pose_cw.inverse();
-                            S_b_from_a = Sim3{s_est, T_ba.R, s_est * T_ba.t};
-                            seed_inliers = cnt;
-                            seed_ok = true;
+                            const Sim3 cand_S{s_est, T_ba.R, s_est * T_ba.t};
+                            const Sim3 cand_S_inv = cand_S.inverse();
+                            // Verify both forward P3P median error and reverse reprojection (kfb -> kfa)
+                            // so single-direction false-positive matches cannot inject extreme-scale loop seeds.
+                            std::vector<double> fwd_errs, rev_errs;
+                            fwd_errs.reserve(cnt);
+                            rev_errs.reserve(point_scales.size());
+                            for (size_t m = 0; m < pnp_obs.size(); ++m) {
+                                if (!pnp.inliers[m])
+                                    continue;
+                                Eigen::Vector2d uvb;
+                                if (camera_.projectRig(pnp_obs[m].sensor, pnp.pose_cw * pnp_obs[m].world, uvb, true)) {
+                                    const double ef = (uvb - pnp_obs[m].pixel).norm();
+                                    if (ef <= 4.5)
+                                        fwd_errs.push_back(ef);
+                                }
+                                const auto [ia, ib] = pnp_match_pairs[m];
+                                const uint32_t lmb = kfb->landmark_ids[ib];
+                                if (lmb == 0)
+                                    continue;
+                                if (const auto pb = map_.getLandmark(lmb)) {
+                                    const Eigen::Vector3d p_b = kfb->pose_cw * pb->position;
+                                    Eigen::Vector2d uva;
+                                    if (camera_.projectRig(kfa->observations[ia].sensor, cand_S_inv * p_b, uva, true)) {
+                                        const double er = (uva - kfa->observations[ia].pixel).norm();
+                                        if (er <= 6.0)
+                                            rev_errs.push_back(er);
+                                    }
+                                }
+                            }
+                            const size_t req_fwd = extreme_pnp_s ? 26 : 22;
+                            const size_t req_rev = extreme_pnp_s ? std::max<size_t>(8, mode_cnt / 2)
+                                                                 : std::max<size_t>(5, mode_cnt / 2);
+                            const double max_fwd_med = extreme_pnp_s ? 2.2 : 2.5;
+                            const double max_rev_med = extreme_pnp_s ? 3.5 : 4.0;
+                            if (fwd_errs.size() >= req_fwd && rev_errs.size() >= req_rev) {
+                                std::nth_element(fwd_errs.begin(), fwd_errs.begin() + fwd_errs.size() / 2, fwd_errs.end());
+                                std::nth_element(rev_errs.begin(), rev_errs.begin() + rev_errs.size() / 2, rev_errs.end());
+                                if (fwd_errs[fwd_errs.size() / 2] <= max_fwd_med &&
+                                    rev_errs[rev_errs.size() / 2] <= max_rev_med) {
+                                    S_b_from_a = cand_S;
+                                    seed_inliers = cnt;
+                                    seed_ok = true;
+                                }
+                            } else if (cnt >= 35) {
+                                LOG_INFO("P3P loop seed rejected by bidirectional reproj: kf {} <-> kf {} "
+                                         "(cnt={}, s={:.3f}, mode={}/{}, fwd={}/{}, rev={}/{})",
+                                         kfb->id, kfa->id, cnt, s_est, mode_cnt, scale_total,
+                                         fwd_errs.size(), req_fwd, rev_errs.size(), req_rev);
+                            }
+                        } else if (cnt >= 35 && scale_total >= 6) {
+                            LOG_INFO("P3P loop seed rejected by scale/mode/chain: kf {} <-> kf {} "
+                                     "(cnt={}, s={:.3f}, mode={}/{}, mode_ok={}, chain_ok={})",
+                                     kfb->id, kfa->id, cnt, s_est, mode_cnt, scale_total,
+                                     mode_ok ? 1 : 0, scale_plausible_for_chain(s_est) ? 1 : 0);
                         }
                     }
                     if (seed_ok) {

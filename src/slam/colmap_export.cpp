@@ -1045,9 +1045,9 @@ namespace lfs::slam {
                     dense_voxels.reserve(exported_points.size() / 4 + 16);
                     for (const auto& pt : exported_points) {
                         dense_voxels.insert(pack_voxel(
-                            static_cast<int64_t>(std::floor(pt.xyz[0] * inv_occ_cell)),
-                            static_cast<int64_t>(std::floor(pt.xyz[1] * inv_occ_cell)),
-                            static_cast<int64_t>(std::floor(pt.xyz[2] * inv_occ_cell))));
+                            static_cast<int64_t>(std::floor((pt.xyz[0] - cam_centroid.x) * inv_occ_cell)),
+                            static_cast<int64_t>(std::floor((pt.xyz[1] - cam_centroid.y) * inv_occ_cell)),
+                            static_cast<int64_t>(std::floor((pt.xyz[2] - cam_centroid.z) * inv_occ_cell))));
                     }
 
                     const auto sp_cpu = state.points.cpu().contiguous();
@@ -1110,9 +1110,9 @@ namespace lfs::slam {
                         // Never re-populate carved indoor/corridor interior space inside the camera envelope.
                         if (min_interior_dist_sq > 0.0 && dc_sq < min_interior_dist_sq)
                             continue;
-                        const int64_t ox = static_cast<int64_t>(std::floor(p_out.x * inv_occ_cell));
-                        const int64_t oy = static_cast<int64_t>(std::floor(p_out.y * inv_occ_cell));
-                        const int64_t oz = static_cast<int64_t>(std::floor(p_out.z * inv_occ_cell));
+                        const int64_t ox = static_cast<int64_t>(std::floor(dc.x * inv_occ_cell));
+                        const int64_t oy = static_cast<int64_t>(std::floor(dc.y * inv_occ_cell));
+                        const int64_t oz = static_cast<int64_t>(std::floor(dc.z * inv_occ_cell));
                         // Check 3x3x3 dense neighborhood so sparse landmarks never re-populate carved/consolidated surfaces.
                         bool near_dense = false;
                         for (int64_t dz = -1; dz <= 1 && !near_dense; ++dz)
@@ -1171,9 +1171,9 @@ namespace lfs::slam {
                                               static_cast<float>(to_cam.z / tc_len)};
                             }
                         }
-                        const int64_t cx = static_cast<int64_t>(std::floor(p_out.x * inv_cluster_cell));
-                        const int64_t cy = static_cast<int64_t>(std::floor(p_out.y * inv_cluster_cell));
-                        const int64_t cz = static_cast<int64_t>(std::floor(p_out.z * inv_cluster_cell));
+                        const int64_t cx = static_cast<int64_t>(std::floor(dc.x * inv_cluster_cell));
+                        const int64_t cy = static_cast<int64_t>(std::floor(dc.y * inv_cluster_cell));
+                        const int64_t cz = static_cast<int64_t>(std::floor(dc.z * inv_cluster_cell));
                         ++cluster_counts[pack_voxel(cx, cy, cz)];
                         cands.push_back({p_out, out_normal, rgb, cx, cy, cz});
                     }

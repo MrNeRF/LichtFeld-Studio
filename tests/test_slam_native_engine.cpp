@@ -1802,6 +1802,175 @@ TEST(NativeSlamEngine, BeginNewClipResetsContinuityAndPreservesMap) {
     EXPECT_FALSE(f1.rotation_enabled);
 }
 
+TEST(NativeSlamEngine, RejectsImpossibleShortChainExtremeScaleDeferredLoopSeed) {
+    // Construct an unbroken 14-KF tracked odometry chain (13 hops, 0 seams, dt = 0.5s, shared >= 30)
+    // and inject an adversarial descriptor match between kf 1 and kf 14 implying a 12x scale jump
+    // and >20 deg rotation jump. enrichSpatialCovisibility's chain-scale and bidirectional checks
+    // (plus verifyPoseGraphSanity's nodes >= 30 gate) must reject this false-positive deferred seed
+    // without tearing the map.
+    const Calibration cal = makePinhole(1280, 720, 900.0);
+    const CameraModel model = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.enable_loop_closure = true;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.final_global_ba_budget_seconds = 2.0;
+    std::stop_source stop;
+    SlamEngine engine(model, cfg, stop.get_token());
+
+    auto make_unique_desc = [](uint32_t seed) {
+        QuantizedDesc d{};
+        std::mt19937 rng(seed * 2654435761u + 17u);
+        std::uniform_real_distribution<float> u(0.05f, 1.0f);
+        float tmp[kRootSiftDim];
+        float norm_sq = 0.0f;
+        for (int i = 0; i < kRootSiftDim; ++i) {
+            tmp[i] = u(rng);
+            norm_sq += tmp[i] * tmp[i];
+        }
+        const float inv = 512.0f / std::sqrt(norm_sq);
+        for (int i = 0; i < kRootSiftDim; ++i)
+            d[i] = uint8_t(std::clamp(int(std::lround(tmp[i] * inv)), 0, 255));
+        return d;
+    };
+
+    constexpr int kNumKfs = 14;
+    std::vector<uint32_t> kf_ids(kNumKfs, 0);
+    std::vector<Eigen::Vector3d> true_centers(kNumKfs);
+    std::vector<std::shared_ptr<Keyframe>> kfs(kNumKfs);
+
+    {
+        std::unique_lock lk(engine.map().mutex);
+        for (int i = 0; i < kNumKfs; ++i) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(i + 1);
+            kf->clip_id = 0;
+            kf->mono_camera_index = 0;
+            kf->timestamp = double(i) * 0.5;
+            true_centers[i] = Eigen::Vector3d(double(i) * 0.12, 0.0, 0.0);
+            kf->pose_cw = SE3{Eigen::Matrix3d::Identity(), -true_centers[i]};
+            auto added = engine.map().addKeyframe(std::move(kf));
+            kf_ids[i] = added->id;
+            kfs[i] = added;
+        }
+
+        // Create 40 well-spread shared scene landmarks visible to every consecutive pair
+        // (and all visible in kf 0..13) with distinct descriptors.
+        std::vector<uint32_t> shared_lms;
+        std::vector<QuantizedDesc> shared_descs;
+        for (int idx = 0; idx < 40; ++idx) {
+            const int gx = idx % 8;
+            const int gy = idx / 8;
+            const Eigen::Vector3d pos(-0.4 + 0.35 * double(gx), -0.6 + 0.30 * double(gy), 3.0 + 0.15 * double(idx % 3));
+            const auto lm = engine.map().createLandmark(pos, kf_ids[0], {0.5f, 0.5f, 0.5f});
+            const auto desc = make_unique_desc(uint32_t(idx + 100));
+            lm->descriptor = desc;
+            shared_lms.push_back(lm->id);
+            shared_descs.push_back(desc);
+        }
+
+        // Populate observations across consecutive keyframes so covisibility >= 35 everywhere.
+        for (int k = 0; k < kNumKfs; ++k) {
+            auto& kf = *kfs[k];
+            for (size_t j = 0; j < shared_lms.size(); ++j) {
+                const auto lm = engine.map().getLandmark(shared_lms[j]);
+                Eigen::Vector2d uv;
+                if (!model.projectRig(0, kf.pose_cw * lm->position, uv, true))
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.sensor = 0;
+                const uint32_t obs_idx = uint32_t(kf.observations.size());
+                kf.observations.push_back(obs);
+                kf.descriptors.insert(kf.descriptors.end(), shared_descs[j].begin(), shared_descs[j].end());
+                kf.landmark_ids.push_back(0);
+                // Keep kf 0 and kf 13 disjoint on shared_lms so kf 13 is a non-covisible enrichment candidate
+                // (while intermediate kfs connect 0->1->...->13 seamlessly with >= 35 shared landmarks each).
+                if (k == 0 && j < 36) {
+                    engine.map().addObservation(kf.id, obs_idx, shared_lms[j]);
+                } else if (k > 0 && k < kNumKfs - 1) {
+                    engine.map().addObservation(kf.id, obs_idx, shared_lms[j]);
+                } else if (k == kNumKfs - 1 && j >= 36) {
+                    engine.map().addObservation(kf.id, obs_idx, shared_lms[j]);
+                }
+            }
+        }
+        // Add 36 dedicated landmarks between kf 12 and kf 13 so the 12->13 edge has shared >= 36.
+        for (int idx = 0; idx < 36; ++idx) {
+            const int gx = idx % 6;
+            const int gy = idx / 6;
+            const Eigen::Vector3d pos(1.1 + 0.22 * double(gx), -0.5 + 0.20 * double(gy), 2.8 + 0.1 * double(idx % 3));
+            const auto lm = engine.map().createLandmark(pos, kf_ids[kNumKfs - 2], {0.4f, 0.6f, 0.4f});
+            const auto desc = make_unique_desc(uint32_t(idx + 500));
+            lm->descriptor = desc;
+            for (int k : {kNumKfs - 2, kNumKfs - 1}) {
+                auto& kf = *kfs[k];
+                Eigen::Vector2d uv;
+                if (!model.projectRig(0, kf.pose_cw * pos, uv, true))
+                    continue;
+                const uint32_t obs_idx = uint32_t(kf.observations.size());
+                Observation obs;
+                obs.pixel = uv;
+                obs.sensor = 0;
+                kf.observations.push_back(obs);
+                kf.descriptors.insert(kf.descriptors.end(), desc.begin(), desc.end());
+                kf.landmark_ids.push_back(0);
+                engine.map().addObservation(kf.id, obs_idx, lm->id);
+            }
+        }
+
+        // Inject 36 adversarial observations into kf 13 with identical descriptors to kf 0's landmarks,
+        // projected from a rotated fake pose AND paired with local landmarks at 12x depth in kf 13.
+        const Eigen::Matrix3d R_fake = Eigen::AngleAxisd(25.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const SE3 fake_pose_cw{R_fake, -(R_fake * Eigen::Vector3d(0.15, 0.05, 0.10))};
+        auto& kf_last = *kfs.back();
+        for (size_t j = 0; j < 36; ++j) {
+            const auto lm0 = engine.map().getLandmark(shared_lms[j]);
+            const Eigen::Vector3d p_fake_c = fake_pose_cw * lm0->position;
+            Eigen::Vector2d uv_fake;
+            if (!model.projectRig(0, p_fake_c, uv_fake, true))
+                continue;
+            // Create a fake landmark in kf 13 at 12x depth along the exact same viewing ray in kf 13.
+            const Eigen::Vector3d p_last_world = kf_last.pose_cw.inverse() * (12.0 * p_fake_c);
+            const auto lm_fake = engine.map().createLandmark(p_last_world, kf_last.id, {0.5f, 0.5f, 0.5f});
+            lm_fake->descriptor = shared_descs[j];
+            const uint32_t obs_idx = uint32_t(kf_last.observations.size());
+            Observation obs;
+            obs.pixel = uv_fake;
+            obs.sensor = 0;
+            kf_last.observations.push_back(obs);
+            kf_last.descriptors.insert(kf_last.descriptors.end(), shared_descs[j].begin(), shared_descs[j].end());
+            kf_last.landmark_ids.push_back(0);
+            engine.map().addObservation(kf_last.id, obs_idx, lm_fake->id);
+        }
+
+        for (int k = 0; k < kNumKfs; ++k) {
+            engine.map().updateCovisibility(kf_ids[k]);
+            if (k > 0) {
+                kfs[k]->spanning_parent = kf_ids[k - 1];
+                kfs[k]->spanning_root = kf_ids[0];
+                kfs[k - 1]->spanning_children.insert(kf_ids[k]);
+            }
+        }
+    }
+
+    (void)engine.finish();
+
+    // The impossible 12x scale jump across a 13-hop unbroken odometry chain must be rejected.
+    EXPECT_EQ(engine.loopClosures(), 0u);
+    {
+        std::unique_lock lk(engine.map().mutex);
+        const auto kf0 = engine.map().getKeyframe(kf_ids.front());
+        const auto kfl = engine.map().getKeyframe(kf_ids.back());
+        ASSERT_NE(kf0, nullptr);
+        ASSERT_NE(kfl, nullptr);
+        EXPECT_TRUE(kf0->loop_edges.empty());
+        EXPECT_TRUE(kfl->loop_edges.empty());
+        const double dist = (kfl->pose_cw.center() - kf0->pose_cw.center()).norm();
+        const double expected_dist = (true_centers.back() - true_centers.front()).norm();
+        EXPECT_NEAR(dist, expected_dist, 0.25);
+    }
+}
+
 TEST(NativeSlamDepthFusion, CarvingTubeRespectsLowClearanceAndSkipsClipJump) {
     // Two orbits around a boulder at origin with ground below and overhead canopy above
     // (making height_valid == true). Clip 1 passes close (clearance ~0.10) to the boulder;
@@ -2563,4 +2732,137 @@ TEST(DepthFusionConsolidation, UnimodalNoisyWallCollapsesInsteadOfSplittingBimod
     std::sort(zs.begin(), zs.end());
     const float iqr = zs[(out_n * 3) / 4] - zs[out_n / 4];
     EXPECT_LT(iqr, 0.02f);
+}
+
+TEST(DepthFusionConsolidation, AsymmetricDistinctColorForegroundOccluderSurvivesConsolidation) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z, float r, float g, float b) {
+        pts.insert(pts.end(), {x, y, z});
+        nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+        cols.insert(cols.end(), {r, g, b});
+    };
+
+    // Dense bright background wall at z = 2.15 (21x21 = 441 pts, ~66% share).
+    constexpr int kBg = 21;
+    for (int iy = -kBg / 2; iy <= kBg / 2; ++iy) {
+        for (int ix = -kBg / 2; ix <= kBg / 2; ++ix) {
+            push_pt(float(ix) * 0.025f, float(iy) * 0.025f, 2.15f, 0.85f, 0.85f, 0.85f);
+        }
+    }
+    // Slightly sparser distinct-color dark-red foreground object (sign/frame) at z = 1.95
+    // (15x15 = 225 pts, ~34% share < minor_mode_share=0.38, overlapping >50% in tangent plane,
+    // separated by 10% of range, with NO see-through carving views contradicting it).
+    constexpr int kFg = 15;
+    for (int iy = -kFg / 2; iy <= kFg / 2; ++iy) {
+        for (int ix = -kFg / 2; ix <= kFg / 2; ++ix) {
+            push_pt(float(ix) * 0.032f, float(iy) * 0.032f, 1.95f, 0.65f, 0.10f, 0.10f);
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    size_t fg_count = 0, bg_count = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::abs(p[3 * i + 2] - 1.95f) < 0.04f)
+            ++fg_count;
+        else if (std::abs(p[3 * i + 2] - 2.15f) < 0.04f)
+            ++bg_count;
+    }
+    EXPECT_GT(fg_count, 160u) << "Distinct-color foreground occluder was erroneously deleted";
+    EXPECT_GT(bg_count, 380u);
+}
+
+TEST(DepthFusionConsolidation, NoisyAndTangentOffsetSameColorDoubledWallCollapsesCleanly) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras = {{0.f, 0.f, 0.f}, {0.2f, 0.f, 0.f}};
+    std::vector<float> pts, nrms, cols;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> z_noise(0.0f, 0.030f); // std0 + std1 ~= 0.86 * sep (> 0.72 * sep!)
+
+    // Patch A (left, x ~ -1.0): noisy same-color doubled wall (z=1.965 vs z=2.035, sep=0.070=3.5% of r=2.0,
+    // std0 + std1 ~= 0.060 >= 0.72 * 0.070 = 0.0504). Previously fell through to spherical mode-seeking
+    // and got sharpened into two parallel crisp sheets!
+    constexpr int kG = 25;
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = -1.0f + float(ix) * 0.020f;
+            const float y = float(iy) * 0.020f;
+            pts.insert(pts.end(), {x, y, 1.965f + std::clamp(z_noise(rng), -0.045f, 0.045f)});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.48f, 0.46f, 0.42f});
+            pts.insert(pts.end(), {x, y, 2.035f + std::clamp(z_noise(rng), -0.045f, 0.045f)});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.52f, 0.50f, 0.46f});
+        }
+    }
+
+    // Patch B (right, x ~ +1.0): partially overlapping tangent-offset same-color doubled wall
+    // (z=1.96 vs z=2.04, sep=0.08=4% of r=2.0, shifted in X by 0.07 so combined two-sheet PCA tilts diagonally).
+    for (int iy = -kG / 2; iy <= kG / 2; ++iy) {
+        for (int ix = -kG / 2; ix <= kG / 2; ++ix) {
+            const float x = 1.0f + float(ix) * 0.020f;
+            const float y = float(iy) * 0.020f;
+            if (ix <= 6) {
+                pts.insert(pts.end(), {x, y, 1.96f});
+                nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+                cols.insert(cols.end(), {0.42f, 0.43f, 0.41f});
+            }
+            if (ix >= -6) {
+                pts.insert(pts.end(), {x, y, 2.04f});
+                nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+                cols.insert(cols.end(), {0.44f, 0.45f, 0.43f});
+            }
+        }
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    const size_t out_n = out_pts.shape()[0];
+    std::vector<float> noisy_z, offset_overlap_z;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (p[3 * i + 0] < -0.5f && std::abs(p[3 * i + 0] + 1.0f) < 0.15f && std::abs(p[3 * i + 1]) < 0.15f)
+            noisy_z.push_back(p[3 * i + 2]);
+        else if (p[3 * i + 0] > 0.5f && std::abs(p[3 * i + 0] - 1.0f) < 0.08f && std::abs(p[3 * i + 1]) < 0.15f)
+            offset_overlap_z.push_back(p[3 * i + 2]);
+    }
+    ASSERT_GT(noisy_z.size(), 200u);
+    ASSERT_GT(offset_overlap_z.size(), 150u);
+    std::sort(noisy_z.begin(), noisy_z.end());
+    std::sort(offset_overlap_z.begin(), offset_overlap_z.end());
+    const float noisy_iqr = noisy_z[(noisy_z.size() * 3) / 4] - noisy_z[noisy_z.size() / 4];
+    const float offset_iqr =
+        offset_overlap_z[(offset_overlap_z.size() * 3) / 4] - offset_overlap_z[offset_overlap_z.size() / 4];
+    EXPECT_LT(noisy_iqr, 0.025f);
+    EXPECT_LT(offset_iqr, 0.025f);
 }

@@ -1074,7 +1074,7 @@ namespace lfs::slam {
             const float c00_1 = uu1 * inv1 - mu1 * mu1;
             const float c01_1 = uv1 * inv1 - mu1 * mv1;
             const float c11_1 = vv1 * inv1 - mv1 * mv1;
-            // Reject small distinct foreground objects (e.g. a small box top or climbing hold
+            // Reject small distinct foreground objects (e.g. a small box top or wall fixture
             // sitting on a much larger background slab) whose 2D tangent spread is far narrower.
             const float tr0 = fmaxf(0.f, c00_0 + c11_0);
             const float tr1 = fmaxf(0.f, c00_1 + c11_1);
@@ -1366,27 +1366,26 @@ namespace lfs::slam {
                 });
                 sep = fabsf(c1 - c2);
                 if (sep > separation_fraction * ranges[i] && count0 >= .15f * normal_count && count1 >= .15f * normal_count) {
-                    // Require genuinely separated modes before splitting or declaring bimodality;
-                    // a single noisy/thick unimodal surface must collapse cleanly instead of being
-                    // artificially cleaved into two parallel planes by k-means.
                     const float std0 = sqrtf(var0 / fmaxf(count0, 1.f));
                     const float std1 = sqrtf(var1 / fmaxf(count1, 1.f));
-                    if ((std0 + std1) < .72f * sep) {
-                        const float3 nm0 = normalize_consolidation(nsum0), nm1 = normalize_consolidation(nsum1);
-                        // Require rotation-invariant 2D tangent overlap (rules out disjoint same-color steps/kerbs)
-                        // plus matching signed normal & exposure-tolerant chromaticity so stacked duplicate sheets merge.
-                        if (colors && dot(nm0, nm1) >= .88f &&
-                            consolidation_colors_match(rgb0, count0, rgb1, count1, .45f, .18f) &&
-                            sep <= normal_radius_fraction * ranges[i] &&
-                            consolidation_tangent_overlap_fisher(count0, u_sum0, v_sum0, uu_sum0, uv_sum0, vv_sum0,
-                                                                 count1, u_sum1, v_sum1, uu_sum1, uv_sum1, vv_sum1,
-                                                                 qocc0, qocc1, .45f, 1.15f)) {
-                            merge_same_color = true;
-                            keep_group = -1;
-                        } else {
-                            bimodal[i] = 1;
-                            keep_group = fabsf(c1) <= fabsf(c2) ? 0 : 1;
-                        }
+                    const float3 nm0 = normalize_consolidation(nsum0), nm1 = normalize_consolidation(nsum1);
+                    // Overlapping same-color parallel sheets (whether already sharp or still noisy/thick)
+                    // must merge onto their shared consensus plane; gating merge on (std0 + std1) < 0.72 * sep
+                    // would drop noisy double walls into mode-seeking spherical projection and sharpen them into
+                    // two crisp parallel sheets.
+                    if (colors && dot(nm0, nm1) >= .85f &&
+                        consolidation_colors_match(rgb0, count0, rgb1, count1, .45f, .18f) &&
+                        sep <= normal_radius_fraction * ranges[i] &&
+                        consolidation_tangent_overlap_fisher(count0, u_sum0, v_sum0, uu_sum0, uv_sum0, vv_sum0,
+                                                             count1, u_sum1, v_sum1, uu_sum1, uv_sum1, vv_sum1,
+                                                             qocc0, qocc1, .45f, 1.15f)) {
+                        merge_same_color = true;
+                        keep_group = -1;
+                    } else if ((std0 + std1) < .72f * sep) {
+                        // Only split/lock onto the closer mode when the two modes are genuinely separated
+                        // (distinct-color occluders or disjoint step kerbs), never on a single noisy wall.
+                        bimodal[i] = 1;
+                        keep_group = fabsf(c1) <= fabsf(c2) ? 0 : 1;
                     }
                 }
             }
@@ -1422,30 +1421,46 @@ namespace lfs::slam {
                 const float scale = merge_same_color ? fmaxf(base_scale, 2.0f * sep) : base_scale;
                 float3 robust_sum = make_float3(0, 0, 0);
                 float robust_weight = 0, robust_covariance[6]{};
-                // Exact single-pass IRLS: accumulate weighted sum and covariance about fit_mean,
-                // then shift covariance to next_mean via the parallel-axis theorem.
-                consolidation_accumulate<true>(points, normals, fit_query, p, n0, origin,
-                                               fit_mean, fitted, c1, c2, keep_group, merge_same_color,
-                                               true, scale, cell_bound,
-                                               robust_sum, robust_weight, robust_covariance);
-                if (!(robust_weight > 0) || !isfinite(robust_weight))
-                    return;
-                const float3 next_mean = mul(robust_sum, 1.f / robust_weight);
-                const float3 dm = sub(next_mean, fit_mean);
-                robust_covariance[0] -= robust_weight * dm.x * dm.x;
-                robust_covariance[1] -= robust_weight * dm.x * dm.y;
-                robust_covariance[2] -= robust_weight * dm.x * dm.z;
-                robust_covariance[3] -= robust_weight * dm.y * dm.y;
-                robust_covariance[4] -= robust_weight * dm.y * dm.z;
-                robust_covariance[5] -= robust_weight * dm.z * dm.z;
-                fit_mean = next_mean;
-                float3 cand_fitted = consolidation_smallest_eigen(robust_covariance);
-                if (dot(cand_fitted, cand_fitted) >= .5f && fabsf(dot(cand_fitted, avg_normal)) >= .85f) {
-                    if (dot(cand_fitted, n0) < 0)
-                        cand_fitted = mul(cand_fitted, -1.f);
-                    fitted = cand_fitted;
-                } else {
+                if (merge_same_color) {
+                    // When collapsing two parallel sheets (possibly slightly offset in tangent space),
+                    // combined two-sheet PCA tilts the smallest eigenvector diagonally through both
+                    // sheets, shrinking dot(fit_mean - p, fitted) toward zero. Project along the
+                    // coherent neighbor normal average (avg_normal) instead; planar sharpening refines
+                    // the single-sheet PCA normal after collapse.
+                    consolidation_accumulate<false>(points, normals, fit_query, p, n0, origin,
+                                                    fit_mean, avg_normal, c1, c2, keep_group, true,
+                                                    true, scale, cell_bound,
+                                                    robust_sum, robust_weight, robust_covariance);
+                    if (!(robust_weight > 0) || !isfinite(robust_weight))
+                        return;
+                    fit_mean = mul(robust_sum, 1.f / robust_weight);
                     fitted = avg_normal;
+                } else {
+                    // Exact single-pass IRLS: accumulate weighted sum and covariance about fit_mean,
+                    // then shift covariance to next_mean via the parallel-axis theorem.
+                    consolidation_accumulate<true>(points, normals, fit_query, p, n0, origin,
+                                                   fit_mean, fitted, c1, c2, keep_group, false,
+                                                   true, scale, cell_bound,
+                                                   robust_sum, robust_weight, robust_covariance);
+                    if (!(robust_weight > 0) || !isfinite(robust_weight))
+                        return;
+                    const float3 next_mean = mul(robust_sum, 1.f / robust_weight);
+                    const float3 dm = sub(next_mean, fit_mean);
+                    robust_covariance[0] -= robust_weight * dm.x * dm.x;
+                    robust_covariance[1] -= robust_weight * dm.x * dm.y;
+                    robust_covariance[2] -= robust_weight * dm.x * dm.z;
+                    robust_covariance[3] -= robust_weight * dm.y * dm.y;
+                    robust_covariance[4] -= robust_weight * dm.y * dm.z;
+                    robust_covariance[5] -= robust_weight * dm.z * dm.z;
+                    fit_mean = next_mean;
+                    float3 cand_fitted = consolidation_smallest_eigen(robust_covariance);
+                    if (dot(cand_fitted, cand_fitted) >= .5f && fabsf(dot(cand_fitted, avg_normal)) >= .85f) {
+                        if (dot(cand_fitted, n0) < 0)
+                            cand_fitted = mul(cand_fitted, -1.f);
+                        fitted = cand_fitted;
+                    } else {
+                        fitted = avg_normal;
+                    }
                 }
             }
             const float delta = dot(sub(fit_mean, p), fitted);
@@ -1728,8 +1743,17 @@ namespace lfs::slam {
             }
             if (drop_group < 0) {
                 const float minor_share = fminf(count0, count1) / fmaxf(count0 + count1, 1.f);
-                if (minor_share < minor_share_limit)
+                if (same_color_sheets || !colors) {
+                    if (minor_share < minor_share_limit)
+                        drop_group = count0 <= count1 ? 0 : 1;
+                } else if (minor_share < fminf(minor_share_limit, .18f) &&
+                           consolidation_tangent_overlap_fisher(count0, u_sum0, v_sum0, uu_sum0, uv_sum0, vv_sum0,
+                                                                count1, u_sum1, v_sum1, uu_sum1, uv_sum1, vv_sum1,
+                                                                qocc0, qocc1, fmaxf(overlap_limit, .75f), .90f)) {
+                    // Distinct-color sheets without visibility/support contradiction represent real
+                    // foreground occluders (signs, railings, posts); only cull tiny nested specks.
                     drop_group = count0 <= count1 ? 0 : 1;
+                }
             }
             if (drop_group < 0 && same_color_sheets) {
                 // Same signed normal, co-centered overlap, sharp separation, and matching chromaticity:
