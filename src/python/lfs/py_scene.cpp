@@ -278,7 +278,6 @@ namespace lfs::python {
             auto& live = node();
             if (live.type != core::NodeType::POINTCLOUD || !live.point_cloud)
                 return std::nullopt;
-            live.point_cloud->render_cache_revision = 0;
             return PyPointCloud(&live, scene_);
         });
     }
@@ -308,9 +307,21 @@ namespace lfs::python {
         });
     }
 
+    namespace {
+        void bump_point_cloud_revision(core::PointCloud& pc, const bool replaced_all_buffers) {
+            if (pc.render_cache_revision != 0) {
+                ++pc.render_cache_revision;
+            } else if (replaced_all_buffers) {
+                pc.render_cache_revision = 1;
+            }
+        }
+    } // namespace
+
     PyTensor PyPointCloud::means() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            // Handing out a mutable view allows in-place Python edits without a setter.
+            pc->render_cache_revision = 0;
             return PyTensor(pc->means, false);
         });
     }
@@ -318,6 +329,7 @@ namespace lfs::python {
     PyTensor PyPointCloud::colors() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             return PyTensor(pc->colors, false);
         });
     }
@@ -400,14 +412,14 @@ namespace lfs::python {
     void PyPointCloud::normalize_colors() {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            return pc->normalize_colors();
+            pc->normalize_colors();
+            bump_point_cloud_revision(*pc, false);
         });
     }
 
     int64_t PyPointCloud::filter(const PyTensor& keep_mask) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& mask = keep_mask.tensor();
             assert(mask.dtype() == core::DataType::Bool && "Mask must be boolean");
             assert(mask.shape().rank() == 1 && "Mask must be 1D");
@@ -426,6 +438,7 @@ namespace lfs::python {
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[mask_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[mask_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[mask_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -438,7 +451,6 @@ namespace lfs::python {
     int64_t PyPointCloud::filter_indices(const PyTensor& indices) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& idx = indices.tensor();
             assert(idx.shape().rank() == 1 && "Indices must be 1D");
 
@@ -454,6 +466,7 @@ namespace lfs::python {
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[idx_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[idx_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[idx_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -466,7 +479,6 @@ namespace lfs::python {
     void PyPointCloud::set_data(const PyTensor& points, const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             const auto& cols = colors.tensor();
@@ -476,6 +488,7 @@ namespace lfs::python {
 
             pc->means = pts.to(core::Device::CUDA);
             pc->colors = cols.to(core::Device::CUDA);
+            bump_point_cloud_revision(*pc, true);
 
             const int64_t n = pc->size();
             if (node) {
@@ -496,11 +509,11 @@ namespace lfs::python {
     void PyPointCloud::set_colors(const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& cols = colors.tensor();
             assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
             assert(cols.shape()[0] == pc->size());
             pc->colors = cols.to(pc->means.device());
+            bump_point_cloud_revision(*pc, false);
             if (scene_) {
                 scene_->setPointCloudModified(true);
                 scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
@@ -511,12 +524,12 @@ namespace lfs::python {
     void PyPointCloud::set_means(const PyTensor& points) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
             assert(pts.shape()[0] == pc->size());
             pc->means = pts.to(pc->colors.device());
+            bump_point_cloud_revision(*pc, false);
             if (node && pc->size() > 0) {
                 auto centroid = pc->means.mean(0).cpu();
                 auto acc = centroid.accessor<float, 1>();
@@ -758,6 +771,7 @@ namespace lfs::python {
             throw nb::value_error("colors must have dtype uint8 or float32");
 
         auto pc = std::make_shared<core::PointCloud>(pts.to(core::Device::CUDA), cols.to(core::Device::CUDA));
+        pc->render_cache_revision = 1;
         const int32_t node_id = scene_->addPointCloud(name, std::move(pc), parent);
         if (node_id == core::NULL_NODE) {
             return core::NULL_NODE;
