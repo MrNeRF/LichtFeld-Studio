@@ -48,6 +48,7 @@
       <div class="cs-stack">
         <div class="cs-labels">
           <span class="cs-lab cs-lab-film" data-if="show_film">@tr:capture.lane_lens1</span>
+          <span class="cs-lab cs-lab-film" data-if="show_film2">@tr:capture.lane_lens2</span>
           <span class="cs-lab cs-lab-motion">@tr:capture.lane_motion</span>
           <span class="cs-lab cs-lab-sharp" data-if="show_sharp">@tr:capture.lane_sharpness</span>
           <span class="cs-lab cs-lab-mask" data-if="show_mask_lane">@tr:capture.lane_mask</span>
@@ -56,6 +57,7 @@
         </div>
         <div id="cs-texcol" class="cs-texcol">
           <div id="cs-tex-film" class="cs-tex cs-tex-film" data-if="show_film"></div>
+          <div id="cs-tex-film2" class="cs-tex cs-tex-film" data-if="show_film2"></div>
           <div id="cs-tex-motion" class="cs-tex cs-tex-motion"></div>
           <div id="cs-tex-sharp" class="cs-tex cs-tex-sharp" data-if="show_sharp"></div>
           <div id="cs-tex-mask" class="cs-tex cs-tex-mask" data-if="show_mask_lane"></div>

@@ -285,6 +285,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     s = SimpleNamespace(
         source=src_a,
         loading=False,
+        lens_count=2,
         frame_count=10,
         frame_times=[float(i) for i in range(10)],
         duration=10.0,
@@ -301,7 +302,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     res = panel._ensure_film(s, 8)
     assert res is None
     assert panel._film is None
-    assert panel._film_n == 0
+    assert panel._film_n == 8
     assert panel._film_source is src_b
     assert "film" not in panel._lane_keys
     assert canceled.is_set()
