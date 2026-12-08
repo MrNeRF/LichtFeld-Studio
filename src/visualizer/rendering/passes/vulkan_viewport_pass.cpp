@@ -2329,6 +2329,7 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] const VulkanDepthBlitParams* surfaceHoverDepth(const VulkanViewportPassParams& params) const {
+            // Meshes can occlude the Gaussian depth used for picking.
             if (!params.surface_hover || !params.mesh_items.empty() || !std::isfinite(params.surface_hover->view_depth) ||
                 params.surface_hover->view_depth <= 0.0f)
                 return nullptr;
@@ -2341,6 +2342,7 @@ namespace lfs::vis {
                  panel.texcoord_offset != glm::vec2(0.0f)))
                 return nullptr;
             const auto& depth = sceneSplitActive(params) ? panel.depth_blit : params.depth_blit;
+            // The halo compares linear depths. Point Cloud mode only provides NDC depth.
             return !depth.depth_is_ndc && depth.external_image_view != VK_NULL_HANDLE ? &depth : nullptr;
         }
 

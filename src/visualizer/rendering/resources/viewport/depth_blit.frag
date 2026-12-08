@@ -14,7 +14,8 @@ layout(push_constant) uniform Push {
     vec2 uv_clamp_max;
     vec4 hover; // framebuffer center and radii
     vec4 hover_color;
-    vec4 hover_center_uv_depth;
+    vec4 hover_viewport;
+    float hover_view_depth;
 } pc;
 
 float view_depth_to_ndc(float z) {
@@ -31,13 +32,16 @@ float sample_depth(vec2 uv) {
 }
 
 void main() {
-    float d = sample_depth(TexCoord);
     if (all(greaterThan(pc.hover.zw, vec2(0.0)))) {
+        // The scene quad can flip its UVs. Sample both positions in the depth viewport's space.
+        vec2 viewport_origin = pc.hover_viewport.xy;
+        vec2 inverse_extent = pc.hover_viewport.zw;
+        float d = sample_depth((gl_FragCoord.xy - viewport_origin) * inverse_extent);
         if (!(d > 0.0 && d < 1e9))
             discard;
         // A superseded depth image or a mismatched panel must not paint an unrelated surface.
-        float center_depth = sample_depth(pc.hover_center_uv_depth.xy);
-        float picked_depth = pc.hover_center_uv_depth.z;
+        float center_depth = sample_depth((pc.hover.xy - viewport_origin) * inverse_extent);
+        float picked_depth = pc.hover_view_depth;
         if (!(center_depth > 0.0 && center_depth < 1e9) ||
             abs(center_depth - picked_depth) > 0.01 * picked_depth)
             discard;
@@ -48,6 +52,7 @@ void main() {
         FragColor = vec4(pc.hover_color.rgb, pc.hover_color.a * radial * surface);
         return;
     }
+    float d = sample_depth(TexCoord);
     FragColor = vec4(0.0);
     float ndc;
     if (pc.params.z > 0.5) {

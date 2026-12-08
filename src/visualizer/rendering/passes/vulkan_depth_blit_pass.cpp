@@ -36,9 +36,10 @@ namespace lfs::vis {
             float uv_clamp_max[2];
             float hover[4]; // framebuffer center and radii
             float hover_color[4];
-            float hover_center_uv_depth[4]; // center UV, picked linear depth, padding
+            float hover_viewport[4]; // framebuffer origin and inverse extent
+            float hover_view_depth;
         };
-        static_assert(sizeof(DepthBlitPush) == 80);
+        static_assert(sizeof(DepthBlitPush) == 84);
 
         [[nodiscard]] const char* waitOutcomeLabel(const lfs::rendering::WaitOutcome outcome) noexcept {
             using lfs::rendering::WaitOutcome;
@@ -1044,9 +1045,11 @@ namespace lfs::vis {
                 push.hover[1] = hover->center.y;
                 push.hover[2] = hover->radius.x;
                 push.hover[3] = hover->radius.y;
-                push.hover_center_uv_depth[0] = (hover->center.x - vp.x) / vp.width;
-                push.hover_center_uv_depth[1] = (hover->center.y - vp.y) / vp.height;
-                push.hover_center_uv_depth[2] = hover->view_depth;
+                push.hover_viewport[0] = vp.x;
+                push.hover_viewport[1] = vp.y;
+                push.hover_viewport[2] = 1.0f / vp.width;
+                push.hover_viewport[3] = 1.0f / vp.height;
+                push.hover_view_depth = hover->view_depth;
                 for (int i = 0; i < 4; ++i)
                     push.hover_color[i] = hover->color[i];
             }
