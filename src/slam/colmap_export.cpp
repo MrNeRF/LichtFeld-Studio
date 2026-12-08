@@ -821,7 +821,7 @@ namespace lfs::slam {
             }
 
             std::string filename;
-            if (state.lens_count == 2 && !sample->depth_rectified) {
+            if (state.lens_count >= 2 && !sample->depth_rectified) {
                 std::string ext = ".jpg";
                 if (!sample->source_image_path.empty() && sample->source_image_path.has_extension())
                     ext = core::path_to_utf8(sample->source_image_path.extension());
@@ -1934,6 +1934,7 @@ namespace lfs::slam {
             if (!matrixFinite(sample->rotation) || !vectorFinite(sample->center))
                 continue;
             const auto sample_video_path = resolve_sample_video(*sample);
+            const bool sample_have_video = file_exists(sample_video_path);
             int width = 0, height = 0, sensor_width = 0, sensor_height = 0;
             const int sample_disp_rot =
                 sample->source_display_rotation >= 0 ? sample->source_display_rotation : state.display_rotation;
@@ -1947,13 +1948,37 @@ namespace lfs::slam {
                 height = sensor_height = sample->colmap_height;
                 key.model_id = sample->colmap_model_id;
                 key.params = sample->colmap_params;
-                if (sample_cw_turns > 0 && key.params.size() >= 4) {
-                    for (int turn = 0; turn < sample_cw_turns; ++turn) {
-                        const double old_cx = key.params[2];
-                        key.params[2] = double(height) - key.params[3];
-                        key.params[3] = old_cx;
-                        std::swap(key.params[0], key.params[1]);
-                        std::swap(width, height);
+                if (sample_cw_turns > 0) {
+                    const bool single_focal =
+                        key.model_id == 0 || key.model_id == 2 || key.model_id == 3 ||
+                        key.model_id == 8 || key.model_id == 9;
+                    const bool dual_focal =
+                        key.model_id == 1 || key.model_id == 4 || key.model_id == 5 ||
+                        key.model_id == 6 || key.model_id == 7 || key.model_id == 10;
+                    const bool has_tangential_67 =
+                        (key.model_id == 4 || key.model_id == 6 || key.model_id == 10) && key.params.size() >= 8;
+                    if (single_focal && key.params.size() >= 3) {
+                        for (int turn = 0; turn < sample_cw_turns; ++turn) {
+                            const double old_cx = key.params[1];
+                            key.params[1] = double(height) - key.params[2];
+                            key.params[2] = old_cx;
+                            std::swap(width, height);
+                        }
+                    } else if (dual_focal && key.params.size() >= 4) {
+                        for (int turn = 0; turn < sample_cw_turns; ++turn) {
+                            const double old_cx = key.params[2];
+                            key.params[2] = double(height) - key.params[3];
+                            key.params[3] = old_cx;
+                            std::swap(key.params[0], key.params[1]);
+                            std::swap(width, height);
+                            if (has_tangential_67) {
+                                const double old_p1 = key.params[6];
+                                key.params[6] = key.params[7];
+                                key.params[7] = -old_p1;
+                            }
+                        }
+                    } else {
+                        continue;
                     }
                 }
                 key.width = static_cast<uint64_t>(width);
@@ -1963,16 +1988,46 @@ namespace lfs::slam {
                 const int base_h = sample->image_height > 0 ? sample->image_height : state.image_height;
                 if (base_w <= 0 || base_h <= 0)
                     continue;
-                width = sensor_width = base_w;
-                height = sensor_height = base_h;
-                double fx = sample->fx > 0.0 ? sample->fx : state.fx;
-                double fy = sample->fy > 0.0 ? sample->fy : state.fy;
-                double cx = sample->fx > 0.0 ? sample->cx : state.cx;
-                double cy = sample->fx > 0.0 ? sample->cy : state.cy;
-                if (!(fx > 0.0) || !(fy > 0.0))
+
+                const int sample_src_w =
+                    sample->source_image_width > 0 ? sample->source_image_width : state.source_image_width;
+                const int sample_src_h =
+                    sample->source_image_height > 0 ? sample->source_image_height : state.source_image_height;
+                const bool upgrade_mono_native =
+                    !sample->depth_rectified &&
+                    (sample_have_video || file_exists(sample->source_image_path)) &&
+                    sample_src_w > 0 && sample_src_h > 0 &&
+                    (sample_src_w > base_w || sample_src_h > base_h);
+                width = sensor_width = upgrade_mono_native ? sample_src_w : base_w;
+                height = sensor_height = upgrade_mono_native ? sample_src_h : base_h;
+
+                double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
+                int intr_w = base_w, intr_h = base_h;
+                if (sample->fx > 0.0 && sample->fy > 0.0) {
+                    fx = sample->fx;
+                    fy = sample->fy;
+                    cx = sample->cx;
+                    cy = sample->cy;
+                    intr_w = sample->image_width > 0 ? sample->image_width : base_w;
+                    intr_h = sample->image_height > 0 ? sample->image_height : base_h;
+                } else if (state.fx > 0.0 && state.fy > 0.0) {
+                    fx = state.fx;
+                    fy = state.fy;
+                    cx = state.cx;
+                    cy = state.cy;
+                    intr_w = state.image_width > 0 ? state.image_width : base_w;
+                    intr_h = state.image_height > 0 ? state.image_height : base_h;
+                } else {
                     continue;
-                double colmap_cx = cx + 0.5;
-                double colmap_cy = cy + 0.5;
+                }
+                if (intr_w <= 0 || intr_h <= 0)
+                    continue;
+                const double sx = double(width) / double(intr_w);
+                const double sy = double(height) / double(intr_h);
+                fx *= sx;
+                fy *= sy;
+                double colmap_cx = (cx + 0.5) * sx;
+                double colmap_cy = (cy + 0.5) * sy;
                 double p1 = state.tangential_distortion[0];
                 double p2 = state.tangential_distortion[1];
                 for (int turn = 0; turn < sample_cw_turns; ++turn) {
@@ -1985,6 +2040,9 @@ namespace lfs::slam {
                     p1 = p2;
                     p2 = -old_p1;
                 }
+                if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(colmap_cx) || !std::isfinite(colmap_cy) ||
+                    !(fx > 0.0) || !(fy > 0.0))
+                    continue;
                 key.width = static_cast<uint64_t>(width);
                 key.height = static_cast<uint64_t>(height);
                 if (sample->depth_rectified) {
@@ -2011,10 +2069,24 @@ namespace lfs::slam {
                 }
             }
 
-            std::string filename =
-                !sample->image_path.empty()          ? core::path_to_utf8(sample->image_path.filename())
-                : !sample->source_image_path.empty() ? core::path_to_utf8(sample->source_image_path.filename())
-                                                     : std::format("frame_{:012}.jpg", sample->id);
+            std::string filename;
+            if (state.lens_count >= 2 && !sample->depth_rectified) {
+                std::string ext = ".jpg";
+                if (!sample->source_image_path.empty() && sample->source_image_path.has_extension())
+                    ext = core::path_to_utf8(sample->source_image_path.extension());
+                filename = multi_video
+                               ? std::format("clip{:02}_rig_{:012}_lens{}{}",
+                                             sample->source_video_index, sample->pair_index, sample->lens_index + 1, ext)
+                               : std::format("rig_{:012}_lens{}{}", sample->pair_index, sample->lens_index + 1, ext);
+            } else if (!sample->image_path.empty()) {
+                filename = core::path_to_utf8(sample->image_path.filename());
+            } else if (!sample->source_image_path.empty()) {
+                filename = core::path_to_utf8(sample->source_image_path.filename());
+            } else {
+                filename = multi_video
+                               ? std::format("clip{:02}_frame_{:012}.jpg", sample->source_video_index, sample->id)
+                               : std::format("frame_{:012}.jpg", sample->id);
+            }
             if (multi_video) {
                 const std::string prefix = std::format("clip{:02}_", sample->source_video_index);
                 if (!filename.starts_with(prefix))

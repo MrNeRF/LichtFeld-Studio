@@ -2305,3 +2305,155 @@ TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffEnforcesImageMaskCameraDimensionP
     cleanup.dirs.push_back(h2.staging_root);
     EXPECT_NE(h1.staging_root, h2.staging_root);
 }
+
+TEST(SlamQualityPolish, AutoDynamicMaskerHandlesCircularFisheyeVignetteAndStationaryStart) {
+    using namespace lfs::slam;
+    constexpr int kW = 240;
+    constexpr int kH = 240;
+
+    // 1. Circular fisheye frames: black corners outside lens circle, moving interior scene,
+    //    and a static nadir tripod stick anchored at bottom-center inside the circle.
+    auto make_fisheye_frame = [&](const int shift_x, const bool with_tripod) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* p = img.ptr<uint8_t>();
+        const double cx = 0.5 * double(kW);
+        const double cy = 0.5 * double(kH);
+        const double r_max = 0.45 * double(kW);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const double dx = double(x) - cx;
+                const double dy = double(y) - cy;
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                if (dx * dx + dy * dy > r_max * r_max) {
+                    p[idx] = p[idx + 1] = p[idx + 2] = 0; // Black outer circular fisheye vignette.
+                    continue;
+                }
+                const int sx = x + shift_x;
+                const int bg = 95 + int(70.0 * std::sin(double(sx) * 0.14) * std::cos(double(y) * 0.11));
+                const uint8_t v = static_cast<uint8_t>(std::clamp(bg, 15, 240));
+                p[idx] = p[idx + 1] = p[idx + 2] = v;
+                if (with_tripod && y >= int(0.72 * kH) && std::abs(x - kW / 2) <= 18) {
+                    p[idx] = 35;
+                    p[idx + 1] = 35;
+                    p[idx + 2] = 35;
+                }
+            }
+        }
+        return img;
+    };
+
+    const auto circle_mask = buildFisheyeCircleMask(kW, kH, 0.5 * kW, 0.5 * kH, 0.45);
+    AutoMaskOptions opts;
+    opts.static_warmup_frames = 6;
+    opts.enable_dynamic_motion = false;
+    AutoDynamicMasker fisheye_masker(opts);
+
+    lfs::core::Tensor last_mask;
+    for (int f = 0; f < 8; ++f) {
+        last_mask = fisheye_masker.processFrame(0, make_fisheye_frame(f * 14, true), circle_mask);
+    }
+    ASSERT_TRUE(last_mask.is_valid());
+    const uint8_t* mp = last_mask.ptr<uint8_t>();
+    // Bottom-center nadir tripod inside circle MUST be masked (0).
+    EXPECT_EQ(mp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 0u);
+    // Valid side scene inside the lower-half circle (away from bottom-center tripod) MUST NOT be falsely masked!
+    EXPECT_EQ(mp[size_t(0.65 * kH) * kW + size_t(0.22 * kW)], 255u);
+    EXPECT_EQ(mp[size_t(0.65 * kH) * kW + size_t(0.78 * kW)], 255u);
+    // Upper-half scene inside the circle remains valid.
+    EXPECT_EQ(mp[size_t(0.25 * kH) * kW + size_t(kW / 2)], 255u);
+
+    // 2. Stationary-start recording: camera stays still for the first 10 frames (> static_warmup_frames),
+    //    then begins panning. Must NOT falsely mask during stationary frames AND must still detect
+    //    the static nadir tripod once camera motion begins (no permanent lockout).
+    AutoMaskOptions retry_opts;
+    retry_opts.static_warmup_frames = 6;
+    retry_opts.enable_dynamic_motion = false;
+    AutoDynamicMasker retry_masker(retry_opts);
+    auto stationary_frame = make_fisheye_frame(0, true);
+    for (int f = 0; f < 10; ++f) {
+        const auto m = retry_masker.processFrame(0, stationary_frame, circle_mask);
+        // During stationary start, no extra pixels inside the circle should be masked.
+        const uint8_t* sp = m.ptr<uint8_t>();
+        EXPECT_EQ(sp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 255u);
+    }
+    lfs::core::Tensor moving_mask;
+    for (int f = 1; f <= 8; ++f) {
+        moving_mask = retry_masker.processFrame(0, make_fisheye_frame(f * 14, true), circle_mask);
+    }
+    ASSERT_TRUE(moving_mask.is_valid());
+    const uint8_t* mmp = moving_mask.ptr<uint8_t>();
+    EXPECT_EQ(mmp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 0u);
+    EXPECT_EQ(mmp[size_t(0.25 * kH) * kW + size_t(kW / 2)], 255u);
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffUpgradesTrackingResolutionToNativeSourceResolution) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_native_upgrade";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto src_dir = root / "native";
+    const auto thumb_dir = root / "thumbs";
+    const auto cache_dir = root / "cache";
+    fs::create_directories(src_dir);
+    fs::create_directories(thumb_dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    // Simulate portrait 90-deg capture where SLAM tracked at 64x48 (fx=50, cx=31.5, cy=23.5)
+    // while native source frames are 3x higher resolution (192x144 raw -> 144x192 rotated).
+    auto native_rgb = lfs::core::Tensor::full({144, 192, 3}, 140, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto thumb_rgb = lfs::core::Tensor::full({48, 64, 3}, 120, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    Snapshot snap;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.source_image_width = 192;
+    snap.source_image_height = 144;
+    snap.display_rotation = 90;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto np = src_dir / std::format("native_{:02}.jpg", i);
+        const auto tp = thumb_dir / std::format("thumb_{:02}.jpg", i);
+        lfs::core::save_image_u8(np, native_rgb, 92);
+        lfs::core::save_image_u8(tp, thumb_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.3, 0.0, 0.0);
+        c.image_path = tp;
+        c.source_image_path = np;
+        c.image_width = 64;
+        c.image_height = 48;
+        c.source_image_width = 192;
+        c.source_image_height = 144;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    ASSERT_EQ(handoff.camera_count, 3u);
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 3u);
+    for (const auto& cam : loaded.cameras) {
+        const auto [iw, ih, ic] = lfs::core::get_image_info(cam->image_path());
+        (void)ic;
+        // Native 192x144 rotated 90 deg CW -> 144x192 portrait (NOT 48x64 thumbnail!).
+        EXPECT_EQ(iw, 144);
+        EXPECT_EQ(ih, 192);
+        EXPECT_EQ(cam->image_width(), 144);
+        EXPECT_EQ(cam->image_height(), 192);
+        // Intrinsics scaled 3x from tracking resolution (50 -> 150).
+        EXPECT_NEAR(cam->focal_x(), 150.0, 1e-3);
+        EXPECT_NEAR(cam->focal_y(), 150.0, 1e-3);
+    }
+}

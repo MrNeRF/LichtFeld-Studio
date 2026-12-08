@@ -397,7 +397,13 @@ namespace lfs::python {
                     }
                     core::param::TrainingParameters train_params;
                     if (auto* pm = get_parameter_manager()) {
-                        train_params.optimization = pm->getActiveParams();
+                        auto& active = pm->getActiveParams();
+                        if (built.mask_count > 0 && active.mask_mode == core::param::MaskMode::None) {
+                            active.mask_mode = core::param::MaskMode::Ignore;
+                        }
+                        train_params.optimization = active;
+                    } else if (built.mask_count > 0) {
+                        train_params.optimization.mask_mode = core::param::MaskMode::Ignore;
                     }
                     train_params.dataset.data_path = built.staging_root;
                     train_params.dataset.min_track_length = 0;

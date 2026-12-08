@@ -339,23 +339,66 @@ namespace lfs::vis {
         EXPECT_NE(failure->error.find("Supported formats"), std::string::npos);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, TwoVideosAreReportedAsSkipped) {
-        expectNoImmediateVideoAction();
+    TEST_F(InputControllerDatasetLoadTest, TwoVideosOpenMultiVideoSlamCapture) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
-        std::vector<core::events::cmd::ChooseVideoDropAction> video_imports;
+        std::vector<core::events::cmd::OpenSlamCapture> opened;
         std::optional<core::events::state::FileDropFailed> failure;
-        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { video_imports.push_back(e); });
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e); });
         core::events::state::FileDropFailed::when([&](const auto& e) { failure = e; });
         const auto first = std::filesystem::temp_directory_path() / "drop_first.mp4";
         const auto second = std::filesystem::temp_directory_path() / "drop_second.MOV";
-        controller.handleFileDrop({lfs::core::path_to_utf8(first), lfs::core::path_to_utf8(second)});
-        EXPECT_TRUE(video_imports.empty());
-        ASSERT_TRUE(failure.has_value());
-        EXPECT_EQ(failure->files,
-                  (std::vector<std::string>{lfs::core::path_to_utf8(first), lfs::core::path_to_utf8(second)}));
-        EXPECT_NE(failure->error.find("separately"), std::string::npos);
-        EXPECT_EQ(failure->error.find("Supported formats"), std::string::npos);
+        controller.handleFileDrop({lfs::core::path_to_utf8(second), lfs::core::path_to_utf8(first)});
+        EXPECT_FALSE(failure.has_value());
+        ASSERT_EQ(opened.size(), 1u);
+        EXPECT_EQ(opened.front().path, first);
+        EXPECT_EQ(opened.front().paths, (std::vector<std::filesystem::path>{first, second}));
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, MixedMultiCameraDropAndSingleCalibrationJsonOpenSlamCapture) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        const auto base = std::filesystem::temp_directory_path() / "lfs_drop_mixed_rig_test";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        std::filesystem::create_directories(base);
+
+        const auto v0 = base / "cam0.mp4";
+        const auto v1 = base / "cam1.mp4";
+        const auto calib = base / "rig_calib.json";
+        const auto mask = base / "cam0_mask.png";
+        std::ofstream(v0).put('\0');
+        std::ofstream(v1).put('\0');
+        std::ofstream(mask).put('\0');
+        {
+            std::ofstream cf(calib);
+            cf << R"({"rig_type":"multi_camera","cameras":[{"width":640,"height":480,"fx":500,"fy":500}]})";
+        }
+
+        std::vector<core::events::cmd::OpenSlamCapture> opened;
+        std::vector<core::events::cmd::LoadConfigFile> configs;
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e); });
+        core::events::cmd::LoadConfigFile::when([&](const auto& e) { configs.push_back(e); });
+
+        controller.handleFileDrop({
+            lfs::core::path_to_utf8(v1),
+            lfs::core::path_to_utf8(calib),
+            lfs::core::path_to_utf8(mask),
+            lfs::core::path_to_utf8(v0),
+        });
+        ASSERT_EQ(opened.size(), 1u);
+        EXPECT_EQ(opened.front().paths, (std::vector<std::filesystem::path>{v0, v1}));
+        EXPECT_EQ(opened.front().calibration_path, calib);
+        EXPECT_EQ(opened.front().mask_paths, (std::vector<std::filesystem::path>{mask}));
+        EXPECT_TRUE(configs.empty());
+
+        opened.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(calib)});
+        ASSERT_EQ(opened.size(), 1u);
+        EXPECT_EQ(opened.front().calibration_path, calib);
+        EXPECT_TRUE(configs.empty());
+
+        std::filesystem::remove_all(base, ec);
     }
 
     TEST_F(InputControllerDatasetLoadTest, UnknownAlongsideSplatIsReported) {

@@ -11,6 +11,7 @@
 #include <core/slam_capture_path.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -369,6 +370,74 @@ namespace lfs::slam {
             return true;
         }
 
+        bool downsampleMaskToValid(const core::Tensor& mask, const int dst_w, const int dst_h,
+                                   std::vector<uint8_t>& out) {
+            if (!isValidCpuMaskU8(mask) || dst_w <= 4 || dst_h <= 4)
+                return false;
+            const int src_h = static_cast<int>(mask.shape()[0]);
+            const int src_w = static_cast<int>(mask.shape()[1]);
+            const uint8_t* src = mask.ptr<uint8_t>();
+            out.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h));
+            for (int y = 0; y < dst_h; ++y) {
+                const int sy = std::clamp(int((double(y) + 0.5) * double(src_h) / double(dst_h)), 0, src_h - 1);
+                const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(src_w);
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w);
+                for (int x = 0; x < dst_w; ++x) {
+                    const int sx = std::clamp(int((double(x) + 0.5) * double(src_w) / double(dst_w)), 0, src_w - 1);
+                    drow[x] = srow[sx] != 0 ? 1 : 0;
+                }
+            }
+            return true;
+        }
+
+        // Excludes constant near-black outer circular fisheye vignette corners (seeded strictly from
+        // the 4 image corners) so black lens borders never masquerade as bottom-anchored scene occluders
+        // or depress upper-scene camera motion statistics.
+        void excludeCornerVignette(const std::vector<uint8_t>& max_gray, const int w, const int h,
+                                   std::vector<uint8_t>& valid) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (max_gray.size() != total || valid.size() != total)
+                return;
+            constexpr uint8_t kVignetteMaxGray = 4;
+            std::vector<int> queue;
+            std::vector<uint8_t> visited(total, 0);
+            const std::array<std::pair<int, int>, 4> corners{{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}};
+            for (const auto& [cx, cy] : corners) {
+                const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx);
+                if (max_gray[idx] <= kVignetteMaxGray && !visited[idx]) {
+                    visited[idx] = 1;
+                    queue.push_back(static_cast<int>(idx));
+                }
+            }
+            if (queue.empty())
+                return;
+            size_t head = 0;
+            while (head < queue.size()) {
+                const int cur = queue[head++];
+                const int cy = cur / w;
+                const int cx = cur % w;
+                const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+                const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = nx_arr[d];
+                    const int ny = ny_arr[d];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+                        continue;
+                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (!visited[nidx] && max_gray[nidx] <= kVignetteMaxGray) {
+                        visited[nidx] = 1;
+                        queue.push_back(static_cast<int>(nidx));
+                    }
+                }
+            }
+            // Only apply corner-vignette exclusion when black corners form a real vignette border
+            // (and never erase an entire all-black frame).
+            if (queue.size() >= 16 && queue.size() < total / 2) {
+                for (const int idx : queue)
+                    valid[static_cast<size_t>(idx)] = 0;
+            }
+        }
+
         // Binary morphological erosion/dilation on foreground (1 = masked, 0 = valid).
         void morphFilterForeground(std::vector<uint8_t>& fg, int w, int h, int radius, bool dilate) {
             if (radius <= 0 || w <= 0 || h <= 0)
@@ -443,13 +512,18 @@ namespace lfs::slam {
             const std::vector<std::vector<uint8_t>>& grays,
             const int w,
             const int h,
-            const AutoMaskOptions& options) {
+            const AutoMaskOptions& options,
+            const std::vector<uint8_t>* external_valid = nullptr,
+            bool* out_stationary_retry = nullptr) {
+            if (out_stationary_retry)
+                *out_stationary_retry = false;
             if (!options.enable_static_operator_tripod || grays.size() < 4)
                 return {};
             const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
 
             std::vector<double> sum(total, 0.0);
             std::vector<double> sum_sq(total, 0.0);
+            std::vector<uint8_t> max_gray(total, 0);
             size_t used = 0;
             for (const auto& gray : grays) {
                 if (gray.size() != total)
@@ -458,23 +532,39 @@ namespace lfs::slam {
                     const double v = double(gray[i]);
                     sum[i] += v;
                     sum_sq[i] += v * v;
+                    if (gray[i] > max_gray[i])
+                        max_gray[i] = gray[i];
                 }
                 ++used;
             }
             if (used < 4)
                 return {};
 
-            // Measure global scene activity across upper half: if the camera itself is completely
-            // stationary (almost zero temporal variance everywhere), do not mask anything.
+            std::vector<uint8_t> valid(total, 1);
+            if (external_valid && external_valid->size() == total) {
+                for (size_t i = 0; i < total; ++i)
+                    valid[i] = (*external_valid)[i] ? 1 : 0;
+            }
+            excludeCornerVignette(max_gray, w, h, valid);
+
+            // Measure global scene activity across valid upper-half pixels: if the camera itself is
+            // stationary (almost zero temporal variance everywhere), signal stationary retry instead
+            // of falsely masking scene background or permanently locking out detection.
             const int upper_rows = std::max(1, int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))));
             size_t upper_active = 0;
-            const size_t upper_total = static_cast<size_t>(upper_rows) * static_cast<size_t>(w);
+            size_t upper_total = 0;
+            size_t valid_total = 0;
             const double inv_n = 1.0 / double(used);
             const double std_thresh_sq = double(options.static_std_threshold) * double(options.static_std_threshold);
             std::vector<uint8_t> low_var(total, 0);
             for (int y = 0; y < h; ++y) {
                 for (int x = 0; x < w; ++x) {
                     const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (!valid[i])
+                        continue;
+                    ++valid_total;
+                    if (y < upper_rows)
+                        ++upper_total;
                     const double mean = sum[i] * inv_n;
                     const double var = std::max(0.0, sum_sq[i] * inv_n - mean * mean);
                     if (var <= std_thresh_sq) {
@@ -484,20 +574,42 @@ namespace lfs::slam {
                     }
                 }
             }
-            // Require camera motion in the upper scene before classifying persistent bottom silhouettes as tripod/operator.
-            if (double(upper_active) < 0.25 * double(upper_total))
+            if (valid_total < 32 || upper_total == 0)
                 return {};
+            // Require camera motion in the upper scene before classifying persistent bottom silhouettes as tripod/operator.
+            if (double(upper_active) < 0.25 * double(upper_total)) {
+                if (out_stationary_retry)
+                    *out_stationary_retry = true;
+                return {};
+            }
 
-            // Flood-fill low-variance pixels strictly anchored to the bottom border inside the nadir band.
+            // Flood-fill valid low-variance pixels strictly anchored to the bottom valid border inside
+            // the nadir band (never traversing through invalid/circular-fisheye vignette pixels).
             std::vector<uint8_t> fg(total, 0);
             std::vector<int> queue;
-            queue.reserve(total / 4);
+            queue.reserve(valid_total / 4);
             const int min_y = std::clamp(int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))), 0, h - 1);
+            const int rim_x0 = int(double(w) * 0.20);
+            const int rim_x1 = int(double(w) * 0.80);
+            const int rim_min_y = std::max(min_y, int(double(h) * 0.82));
             for (int x = 0; x < w; ++x) {
-                const size_t idx = static_cast<size_t>(h - 1) * static_cast<size_t>(w) + static_cast<size_t>(x);
-                if (low_var[idx]) {
-                    fg[idx] = 1;
-                    queue.push_back(static_cast<int>(idx));
+                const size_t bot_idx = static_cast<size_t>(h - 1) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                if (valid[bot_idx] && low_var[bot_idx]) {
+                    fg[bot_idx] = 1;
+                    queue.push_back(static_cast<int>(bot_idx));
+                } else if (x >= rim_x0 && x <= rim_x1) {
+                    // For circular fisheye frames where y = h - 1 sits outside the lens circle,
+                    // anchor strictly at the lowest valid pixel along the bottom nadir arc.
+                    for (int y = h - 2; y >= rim_min_y; --y) {
+                        const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                        if (valid[idx]) {
+                            if (low_var[idx] && !fg[idx]) {
+                                fg[idx] = 1;
+                                queue.push_back(static_cast<int>(idx));
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             size_t head = 0;
@@ -513,16 +625,16 @@ namespace lfs::slam {
                     if (nx < 0 || nx >= w || ny < min_y || ny >= h)
                         continue;
                     const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
-                    if (low_var[nidx] && !fg[nidx]) {
+                    if (valid[nidx] && low_var[nidx] && !fg[nidx]) {
                         fg[nidx] = 1;
                         queue.push_back(static_cast<int>(nidx));
                     }
                 }
             }
 
-            const size_t min_area = std::max<size_t>(8, size_t(double(total) * double(options.min_blob_fraction)));
+            const size_t min_area = std::max<size_t>(8, size_t(double(valid_total) * double(options.min_blob_fraction)));
             const size_t kept = filterConnectedBlobs(fg, w, h, min_area);
-            if (kept == 0 || double(kept) > double(total) * double(options.max_masked_fraction))
+            if (kept == 0 || double(kept) > double(valid_total) * double(options.max_masked_fraction))
                 return {};
             morphFilterForeground(fg, w, h, std::max(1, options.dilation_radius), true);
 
@@ -539,10 +651,15 @@ namespace lfs::slam {
             const std::vector<uint8_t>& curr_g,
             const int w,
             const int h,
-            const AutoMaskOptions& options) {
+            const AutoMaskOptions& options,
+            const std::vector<uint8_t>* external_valid = nullptr) {
             const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
             if (!options.enable_dynamic_motion || prev_g.size() != total || curr_g.size() != total)
                 return {};
+            const bool has_valid = external_valid && external_valid->size() == total;
+            const auto is_valid_px = [&](const size_t idx) -> bool {
+                return !has_valid || (*external_valid)[idx] != 0;
+            };
 
             // Estimate dominant global camera shift (dx, dy) via robust median across textured blocks.
             constexpr int kGridX = 8;
@@ -565,15 +682,20 @@ namespace lfs::slam {
                         continue;
                     double mean = 0.0, mean_sq = 0.0;
                     int cnt = 0;
+                    int block_total = 0;
                     for (int y = y0; y < y1; y += 2) {
                         for (int x = x0; x < x1; x += 2) {
-                            const double v = double(curr_g[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]);
+                            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                            ++block_total;
+                            if (!is_valid_px(idx))
+                                continue;
+                            const double v = double(curr_g[idx]);
                             mean += v;
                             mean_sq += v * v;
                             ++cnt;
                         }
                     }
-                    if (cnt == 0)
+                    if (cnt == 0 || cnt * 2 < block_total)
                         continue;
                     mean /= cnt;
                     const double var = mean_sq / cnt - mean * mean;
@@ -641,6 +763,8 @@ namespace lfs::slam {
                         continue;
                     const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
                     const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+                    if (!is_valid_px(idx) || !is_valid_px(pidx))
+                        continue;
                     const float diff = std::abs(float(curr_g[idx]) - float(prev_g[pidx]));
                     const float gx = std::abs(float(curr_g[idx + 1]) - float(curr_g[idx - 1]));
                     const float gy = std::abs(float(curr_g[idx + w]) - float(curr_g[idx - w]));
@@ -724,21 +848,35 @@ namespace lfs::slam {
         std::vector<uint8_t> curr_gray;
         if (!downsampleRgbToGray(rgb_u8, work_w, work_h, curr_gray))
             return existing_valid_mask;
+        std::vector<uint8_t> valid_lowres;
+        const bool have_valid_lowres =
+            downsampleMaskToValid(existing_valid_mask, work_w, work_h, valid_lowres);
+        const std::vector<uint8_t>* valid_ptr = have_valid_lowres ? &valid_lowres : nullptr;
 
         if (options_.enable_static_operator_tripod && !st.static_evaluated) {
+            const size_t target_warmup = std::max<size_t>(4, options_.static_warmup_frames);
+            if (st.warmup_grays.size() >= target_warmup) {
+                st.warmup_grays.erase(st.warmup_grays.begin());
+            }
             st.warmup_grays.push_back(curr_gray);
-            if (st.warmup_grays.size() >= std::max<size_t>(4, options_.static_warmup_frames)) {
+            if (st.warmup_grays.size() >= target_warmup) {
+                bool stationary_retry = false;
                 st.cached_static_mask = detectStaticOperatorTripodMaskFromGrays(
-                    st.warmup_grays, work_w, work_h, options_);
-                st.warmup_grays.clear();
-                st.warmup_grays.shrink_to_fit();
-                st.static_evaluated = true;
+                    st.warmup_grays, work_w, work_h, options_, valid_ptr, &stationary_retry);
+                ++st.static_warmup_attempts;
+                constexpr size_t kMaxStationaryRetries = 64;
+                if (!stationary_retry || st.static_warmup_attempts >= kMaxStationaryRetries) {
+                    st.warmup_grays.clear();
+                    st.warmup_grays.shrink_to_fit();
+                    st.static_evaluated = true;
+                }
             }
         }
 
         core::Tensor dyn_mask;
         if (options_.enable_dynamic_motion && !st.prev_gray.empty()) {
-            dyn_mask = detectDynamicMotionMaskFromGrays(st.prev_gray, curr_gray, work_w, work_h, options_);
+            dyn_mask = detectDynamicMotionMaskFromGrays(
+                st.prev_gray, curr_gray, work_w, work_h, options_, valid_ptr);
         }
         st.prev_gray = std::move(curr_gray);
 
