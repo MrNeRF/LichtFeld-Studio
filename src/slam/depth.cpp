@@ -5211,10 +5211,6 @@ namespace lfs::slam {
             }
             view.fusion_depth_cpu = {};
             view.fusion_depth_revision = 0;
-            view.rgb_compressed.reset();
-            view.rgb_compressed_width = 0;
-            view.rgb_compressed_height = 0;
-            view.rgb_uncompressed_bytes = 0;
             view.fusion_coverage.valid = false;
             if (ok && keep_fused)
                 view.fused = true;
