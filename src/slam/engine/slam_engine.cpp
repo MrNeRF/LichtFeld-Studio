@@ -6306,7 +6306,8 @@ namespace lfs::slam::engine {
             size_t b = 0;
             double score = 0.0;
         };
-        const double max_dist = 3.0 * median_depth;
+        const bool is_rig = camera_.isRig();
+        const double max_dist = (is_rig ? 3.0 : 4.0) * median_depth;
         const double ideal_wide = 0.75 * median_depth;
         std::vector<PairCand> wide_cands;
         std::vector<PairCand> near_cands;
@@ -6315,7 +6316,8 @@ namespace lfs::slam::engine {
         const size_t stride = std::max<size_t>(1, kfs.size() / 320);
         for (size_t i = 0; i < kfs.size(); i += stride) {
             const auto& ka = kfs[i];
-            for (size_t j = i + 2; j < kfs.size(); j += stride) {
+            const size_t j_start = is_rig ? (i + 2) : (i + 1);
+            for (size_t j = j_start; j < kfs.size(); j += stride) {
                 const auto& kb = kfs[j];
                 const double d = (ka.center - kb.center).norm();
                 if (!std::isfinite(d) || d < 1e-4 || d > max_dist)
@@ -6346,8 +6348,8 @@ namespace lfs::slam::engine {
         std::sort(wide_cands.begin(), wide_cands.end(), by_score);
         std::sort(near_cands.begin(), near_cands.end(), by_score);
 
-        constexpr size_t kMaxRetriPairs = 3200;
-        constexpr size_t kWideReserved = 1800;
+        const size_t kMaxRetriPairs = is_rig ? 3200 : 4800;
+        const size_t kWideReserved = is_rig ? 1800 : 2800;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxRetriPairs);
         std::vector<uint8_t> kf_deg(kfs.size(), 0);
@@ -6362,10 +6364,12 @@ namespace lfs::slam::engine {
                 ++kf_deg[c.b];
             }
         };
-        add_from(wide_cands, kWideReserved, 20);
-        add_from(near_cands, kMaxRetriPairs, 26);
+        const uint8_t wide_deg = is_rig ? 20 : 26;
+        const uint8_t total_deg = is_rig ? 26 : 34;
+        add_from(wide_cands, kWideReserved, wide_deg);
+        add_from(near_cands, kMaxRetriPairs, total_deg);
         if (candidates.size() < kMaxRetriPairs)
-            add_from(wide_cands, kMaxRetriPairs, 26);
+            add_from(wide_cands, kMaxRetriPairs, total_deg);
 
         if (candidates.empty() || stop_.stop_requested())
             return 0;
@@ -6442,7 +6446,8 @@ namespace lfs::slam::engine {
                         const double par_deg =
                             std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
                         Eigen::Vector2d uva, uvb;
-                        if (par_deg >= 0.8 && par_deg <= 160.0 &&
+                        const double min_inlier_par = is_rig ? 0.8 : 0.40;
+                        if (par_deg >= min_inlier_par && par_deg <= 160.0 &&
                             camera_.projectRig(oa.sensor, kfa->pose_cw * tri.position, uva, true) &&
                             camera_.projectRig(ob.sensor, kfb->pose_cw * tri.position, uvb, true) &&
                             (uva - oa.pixel).squaredNorm() <= kRetriGateSq &&

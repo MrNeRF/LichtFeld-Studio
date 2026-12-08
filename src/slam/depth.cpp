@@ -872,6 +872,7 @@ namespace lfs::slam {
             const size_t count = raw_depth.size();
             out_depth.assign(count, 0.f);
             const bool have_dims = width > 0 && height > 0 && count == size_t(width) * size_t(height);
+            const bool coarse_grid = have_dims && std::max(width, height) <= 720;
             const size_t stride = have_dims ? size_t(width) : 0;
             for (size_t i = 0; i < count; ++i) {
                 const float z = scale * raw_depth[i] + shift;
@@ -886,8 +887,9 @@ namespace lfs::slam {
                     const int x = int(i - size_t(y) * stride);
                     if (is_far && (x < 2 || x >= width - 2 || y < 2 || y >= height - 2))
                         continue;
-                    // Erode 2 px around MoGe sky/invalid boundaries at all depths so flying
-                    // depth-interpolated sky halos along tree branches and rooflines never seed points.
+                    // Erode around MoGe sky/invalid boundaries at all depths so flying depth-interpolated
+                    // sky halos along tree branches and rooflines never seed points; keep angular erosion
+                    // consistent on <=720px working grids so thin distant structures remain intact.
                     const float n1_min = is_far ? kDepthFarFieldNeighbor1MinMask : 0.50f;
                     const float n2_min = is_far ? kDepthFarFieldNeighbor2MinMask : 0.30f;
                     const bool near_invalid_1 =
@@ -897,15 +899,18 @@ namespace lfs::slam {
                         (y + 1 < height && raw_mask[i + stride] < n1_min);
                     if (near_invalid_1)
                         continue;
-                    const bool near_invalid_2 =
-                        (x > 1 && raw_mask[i - 2] < n2_min) ||
-                        (x + 2 < width && raw_mask[i + 2] < n2_min) ||
-                        (y > 1 && raw_mask[i - 2 * stride] < n2_min) ||
-                        (y + 2 < height && raw_mask[i + 2 * stride] < n2_min) ||
+                    const bool near_invalid_diag =
                         (x > 0 && y > 0 && raw_mask[i - stride - 1] < n2_min) ||
                         (x + 1 < width && y > 0 && raw_mask[i - stride + 1] < n2_min) ||
                         (x > 0 && y + 1 < height && raw_mask[i + stride - 1] < n2_min) ||
                         (x + 1 < width && y + 1 < height && raw_mask[i + stride + 1] < n2_min);
+                    const bool near_invalid_2 =
+                        near_invalid_diag ||
+                        (!coarse_grid &&
+                         ((x > 1 && raw_mask[i - 2] < n2_min) ||
+                          (x + 2 < width && raw_mask[i + 2] < n2_min) ||
+                          (y > 1 && raw_mask[i - 2 * stride] < n2_min) ||
+                          (y + 2 < height && raw_mask[i + 2 * stride] < n2_min)));
                     if (near_invalid_2)
                         continue;
                 }
@@ -913,10 +918,10 @@ namespace lfs::slam {
             }
             // Reject steep foreground/background occlusion cliffs (flying depth veils between
             // foreground silhouettes and background road/sky) while leaving fine 3-px surface checks
-            // to fuse_kernel so thin bike frame tubes and foliage are never double-eroded.
+            // to fuse_kernel so thin frame tubes and foliage are never double-eroded.
             if (have_dims && width >= 5 && height >= 5) {
-                constexpr float kDepthJumpRejectRel = 0.10f;
-                constexpr float kDepthJumpDilateRel = 0.16f;
+                const float kDepthJumpRejectRel = coarse_grid ? 0.14f : 0.10f;
+                const float kDepthJumpDilateRel = coarse_grid ? 0.22f : 0.16f;
                 std::vector<uint8_t> edge_flag(count, 0);
                 for (int y = 1; y < height - 1; ++y) {
                     const size_t row = size_t(y) * stride;
@@ -2052,7 +2057,7 @@ namespace lfs::slam {
                 return base;
             const double span = request.processed_capture_span.value_or(state.duration);
             if (std::isfinite(span) && span > 0.0)
-                return std::max(base, span / 32.0);
+                return std::max(base, span / 24.0);
             return base;
         }
 
@@ -3651,6 +3656,38 @@ namespace lfs::slam {
                 }
             return restored;
         }
+        static Tensor downscale_rgb_area_u8(const Tensor& src_in, int dst_w, int dst_h) {
+            const Tensor src = src_in.device() == Device::CPU ? src_in.contiguous() : src_in.cpu().contiguous();
+            const int src_h = int(src.shape()[0]);
+            const int src_w = int(src.shape()[1]);
+            auto dst = Tensor::empty({size_t(dst_h), size_t(dst_w), size_t{3}}, Device::CPU, DataType::UInt8);
+            const auto* sp = src.ptr<uint8_t>();
+            auto* dp = dst.ptr<uint8_t>();
+            for (int y = 0; y < dst_h; ++y) {
+                const int y0 = (y * src_h) / dst_h;
+                const int y1 = std::min(src_h, std::max(y0 + 1, ((y + 1) * src_h) / dst_h));
+                for (int x = 0; x < dst_w; ++x) {
+                    const int x0 = (x * src_w) / dst_w;
+                    const int x1 = std::min(src_w, std::max(x0 + 1, ((x + 1) * src_w) / dst_w));
+                    uint32_t r = 0, g = 0, b = 0, n = 0;
+                    for (int sy = y0; sy < y1; ++sy) {
+                        const uint8_t* row = sp + (size_t(sy) * size_t(src_w) + size_t(x0)) * 3;
+                        for (int sx = x0; sx < x1; ++sx, row += 3) {
+                            r += row[0];
+                            g += row[1];
+                            b += row[2];
+                            ++n;
+                        }
+                    }
+                    uint8_t* out = dp + (size_t(y) * size_t(dst_w) + size_t(x)) * 3;
+                    const uint32_t half = n >> 1;
+                    out[0] = uint8_t((r + half) / n);
+                    out[1] = uint8_t((g + half) / n);
+                    out[2] = uint8_t((b + half) / n);
+                }
+            }
+            return dst;
+        }
         void infer_into(CachedView& view, const CameraSample& camera, const Snapshot& state, const DepthStepRequest& req) {
             const auto began = std::chrono::steady_clock::now();
             revise_input(view);
@@ -3668,6 +3705,18 @@ namespace lfs::slam {
             auto raw = rgb_for(camera, req, width, height);
             view.source_rgb = raw.contiguous();
             view.source_rgb_hash = tensor_content_hash(view.source_rgb);
+            // Monocular views evicted to full-resolution JPEGs on disk would otherwise run MoGe upsampling,
+            // undistortion, MVS NCC, and voxel fusion at 9x native pixel count. Keep every monocular depth
+            // view at uniform <=640px working resolution (matching live preview thumbnails) while keeping
+            // calibrated rig/LiDAR paths untouched.
+            if (!camera.depth_rectified && std::max(width, height) > 640) {
+                constexpr int kMonoDepthMaxDim = 640;
+                const int dst_w = width >= height ? kMonoDepthMaxDim : std::max(2, (width * kMonoDepthMaxDim) / height);
+                const int dst_h = width >= height ? std::max(2, (height * kMonoDepthMaxDim) / width) : kMonoDepthMaxDim;
+                view.source_rgb = downscale_rgb_area_u8(view.source_rgb, dst_w, dst_h);
+                width = dst_w;
+                height = dst_h;
+            }
             view.calibration = calibration_signature(state, camera);
             const auto& calibration = view.calibration;
             const unsigned quarter = calibration.quarter_turns;
@@ -3727,8 +3776,15 @@ namespace lfs::slam {
                 model_input = oriented_raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
                 view.rgb = view.source_rgb;
             }
+            // For monocular depth at <=640px working resolution, 1200 ViT tokens (~560x420 encoder grid)
+            // preserves sharp far-field structures while running ~2x faster than 1800 tokens. Explicit
+            // non-default depth_tokens overrides and calibrated rig views keep their requested token count.
+            const int effective_tokens =
+                (!camera.depth_rectified && req.depth_tokens == core::nn::models::kMogeProductionTokens)
+                    ? 1200
+                    : req.depth_tokens;
             auto moge_res = SlamGpuService::instance().inferMoge(
-                MogeInferRequest{weights, std::move(model_input), req.depth_tokens, {}, {}});
+                MogeInferRequest{weights, std::move(model_input), effective_tokens, {}, {}});
             auto point_head = std::move(moge_res.points_cpu);
             auto mask = std::move(moge_res.mask_cpu);
             view.normal = std::move(moge_res.normal_cpu);
@@ -4748,7 +4804,7 @@ namespace lfs::slam {
                     const int refine_max_sources =
                         view->camera.depth_rectified
                             ? request.learned_depth_refinement_sources
-                            : std::min(request.learned_depth_refinement_sources, 4);
+                            : std::min(request.learned_depth_refinement_sources, 3);
                     selection = selectLearnedDepthSources(ref_geom, view->learned_refinement_seed, pool, &after,
                                                           &view->learned_refinement_selection_cache, refine_max_sources,
                                                           request.learned_depth_refinement_diverse);
@@ -4850,12 +4906,12 @@ namespace lfs::slam {
                 try {
                     LearnedDepthRefineOptions refine_options;
                     if (!view->camera.depth_rectified) {
-                        // Monocular MoGe views (~518x388) run fast single-pass native-resolution NCC
-                        // over 17 log-spaced levels [-18%, +22%] across up to 4 wide-baseline sources
-                        // (~0.24s/view) with 3.5% inter-source agreement so textured surfaces lock
-                        // cleanly while hallucinated foreground veils fail MVS cleanly.
+                        // Monocular MoGe views (<=640px) run fast single-pass NCC over 9 log-spaced
+                        // levels [-18%, +22%] across up to 3 wide-baseline sources (~0.02s/view) with
+                        // 3.5% inter-source agreement so textured surfaces lock cleanly while
+                        // hallucinated foreground veils fail MVS cleanly.
                         refine_options.pyramid = false;
-                        refine_options.candidate_count = 17;
+                        refine_options.candidate_count = 9;
                         refine_options.depth_band_min = 0.82f;
                         refine_options.depth_band_max = 1.22f;
                         refine_options.agreement_ratio = 1.035f;
@@ -6152,7 +6208,7 @@ namespace lfs::slam {
                         }
                     }
                     const double refine_sup_pct = refine_sup_n > 0 ? (100.0 * refine_sup_sum / double(refine_sup_n)) : 0.0;
-                    LOG_INFO("Final depth consolidation: {} pts from {} views (graph={}, refine_attempts={} [mean_sup={:.1f}%], anchor_dep={}, see_through_rm={}, tube_rm={}, minor_rm={}, free_rm={}, tube_r={:.4f} [{}], clearance={:.4f}, t_cons={:.2f}s)",
+                    LOG_INFO("Final depth consolidation: {} pts from {} views (graph={}, refine_attempts={} [mean_sup={:.1f}%], anchor_dep={}, see_through_rm={}, tube_rm={}, minor_rm={}, free_rm={}, tube_r={:.4f} [{}], clearance={:.4f}, t_infer={:.2f}s, t_affine={:.2f}s, t_graph={:.2f}s, t_mvs={:.2f}s, t_rebuild={:.2f}s, t_cons={:.2f}s)",
                              result.points.is_valid() ? result.points.shape()[0] : size_t(0),
                              accepted.size(),
                              diag.graph_reason.empty() ? "none" : diag.graph_reason,
@@ -6166,6 +6222,11 @@ namespace lfs::slam {
                              result.surface_consolidation.carving_tube_radius,
                              result.surface_consolidation.carving_tube_radius_source,
                              result.surface_consolidation.carving_clearance,
+                             diag.inference_seconds,
+                             diag.affine_seconds,
+                             diag.graph_seconds + diag.validation_seconds,
+                             diag.learned_depth_refinement_seconds,
+                             diag.fusion_rebuild_seconds,
                              result.surface_consolidation.seconds);
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         // store_surface clears rebuild and support counters; preserve them across consolidation.

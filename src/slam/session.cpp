@@ -627,7 +627,7 @@ namespace lfs::slam {
                 if (snapshot.lens_count != 2) {
                     const double scaled =
                         (std::isfinite(effective_duration) && effective_duration > 0.0)
-                            ? (effective_duration / 32.0)
+                            ? (effective_duration / 24.0)
                             : kDepthAdmissionGapSeconds;
                     return std::max(kDepthAdmissionGapSeconds, scaled);
                 }
@@ -852,9 +852,9 @@ namespace lfs::slam {
                                                            link.origin == ObservationOrigin::Sequential,
                                                            link.origin == ObservationOrigin::Loop, link.empirical_weight});
                             NvtxRange admit_range("depth.admit");
-                            constexpr size_t kMonoMaxAdmittedDepthViews = 48;
+                            constexpr size_t kMonoMaxAdmittedDepthViews = 24;
                             const int admission_slots =
-                                leftover_drain ? (job.state.lens_count == 2 ? int(kDepthDrainInferencesPerStep) : 8) : 2;
+                                leftover_drain ? int(kDepthDrainInferencesPerStep) : 2;
                             for (int slot = 0; slot < admission_slots; ++slot) {
                                 if (job.state.lens_count != 2 && admitted.size() >= kMonoMaxAdmittedDepthViews)
                                     break;
@@ -2387,6 +2387,17 @@ namespace lfs::slam {
                     depth->drain(state, options.final_drain_budget_seconds);
                     state.state = "Tracking";
                     state.final_depth_drain_seconds = seconds(drain_begin);
+                    size_t final_depth_pts = state.depth_point_count;
+                    size_t final_depth_views = state.depth_accepted;
+                    {
+                        std::lock_guard lock(mutex);
+                        if (latest) {
+                            final_depth_pts = latest->depth_point_count;
+                            final_depth_views = latest->depth_accepted;
+                        }
+                    }
+                    LOG_INFO("Monocular depth drain finished in {:.2f}s ({} pts from {} views)",
+                             state.final_depth_drain_seconds, final_depth_pts, final_depth_views);
                     publish(state);
                 } else if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
                     state.state = "Adding depth";

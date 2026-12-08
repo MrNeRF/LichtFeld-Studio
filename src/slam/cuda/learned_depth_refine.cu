@@ -260,25 +260,20 @@ namespace lfs::slam {
                 statistics[pixel] = {0.f, 0.f, 1.f, center};
                 return;
             }
-            float sum = 0, weight_sum = 0;
+            float sum = 0, sum_sq = 0, weight_sum = 0;
             for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy)
                 for (int dx = -kPatchRadius; dx <= kPatchRadius; ++dx) {
                     const float value = tex2DLayered<float>(images, x + dx + .5f, y + dy + .5f, 0);
                     const float weight = bilateral_weight(dy, dx, center, value);
                     const float centered = value - center;
                     sum += weight * centered;
+                    sum_sq += weight * centered * centered;
                     weight_sum += weight;
                 }
-            sum /= weight_sum;
-            float variance = 0;
-            for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy)
-                for (int dx = -kPatchRadius; dx <= kPatchRadius; ++dx) {
-                    const float value = tex2DLayered<float>(images, x + dx + .5f, y + dy + .5f, 0);
-                    const float weight = bilateral_weight(dy, dx, center, value);
-                    const float centered = (value - center) - sum;
-                    variance += weight * centered * centered;
-                }
-            statistics[pixel] = {sum, variance / weight_sum, weight_sum, center};
+            const float inv_w = 1.f / weight_sum;
+            const float mean = sum * inv_w;
+            const float variance = fmaxf(0.f, sum_sq * inv_w - mean * mean);
+            statistics[pixel] = {mean, variance, weight_sum, center};
         }
 
         __device__ float ncc_cost(cudaTextureObject_t images, const Pose& pose, const ReferenceStatistics& reference,
@@ -314,41 +309,41 @@ namespace lfs::slam {
             if (!exposure_bilinear_valid(source_mask, width, height, center_u, center_v))
                 return 2.f;
             const float source_center = tex2DLayered<float>(images, center_u + .5f, center_v + .5f, source + 1);
-            for (int pass = 0; pass < 2; ++pass) {
-                for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy)
-                    for (int dx = -kPatchRadius; dx <= kPatchRadius; ++dx) {
-                        const float qx = rx + dx / pose.reference_intrinsics[0], qy = ry + dy / pose.reference_intrinsics[1];
-                        const float denominator = normal[0] * qx + normal[1] * qy + normal[2];
-                        const float source_denominator = homography[6] * qx + homography[7] * qy + homography[8];
-                        if (fabsf(denominator) < 1e-7f || !(d0 / denominator > 0) || !(source_denominator / denominator > 0))
-                            return 2.f;
-                        const float u = (homography[0] * qx + homography[1] * qy + homography[2]) / source_denominator;
-                        const float v = (homography[3] * qx + homography[4] * qy + homography[5]) / source_denominator;
-                        if (!(u >= 0.f && u <= width - 1.f && v >= 0.f && v <= height - 1.f))
-                            return 2.f;
-                        if (!exposure_bilinear_valid(source_mask, width, height, u, v))
-                            return 2.f;
-                        const float reference_value = tex2DLayered<float>(images, x + dx + .5f, y + dy + .5f, 0);
-                        const float source_value = tex2DLayered<float>(images, u + .5f, v + .5f, source + 1);
-                        const float weight = bilateral_weight(dy, dx, center, reference_value);
-                        if (pass == 0) {
-                            source_sum += weight * (source_value - source_center);
-                        } else {
-                            const float reference_centered = (reference_value - reference.center) - reference.mean;
-                            const float source_centered = (source_value - source_center) - source_sum;
-                            source_square_sum += weight * source_centered * source_centered;
-                            cross_sum += weight * reference_centered * source_centered;
-                        }
-                    }
-                if (pass == 0)
-                    source_sum /= reference.weight;
+            const float inv_fx = 1.f / pose.reference_intrinsics[0];
+            const float inv_fy = 1.f / pose.reference_intrinsics[1];
+            const float ref_bias = reference.center + reference.mean;
+            for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy) {
+                const float qy = ry + dy * inv_fy;
+                for (int dx = -kPatchRadius; dx <= kPatchRadius; ++dx) {
+                    const float qx = rx + dx * inv_fx;
+                    const float denominator = normal[0] * qx + normal[1] * qy + normal[2];
+                    const float source_denominator = homography[6] * qx + homography[7] * qy + homography[8];
+                    if (fabsf(denominator) < 1e-7f || !(d0 / denominator > 0) || !(source_denominator / denominator > 0))
+                        return 2.f;
+                    const float inv_sden = 1.f / source_denominator;
+                    const float u = (homography[0] * qx + homography[1] * qy + homography[2]) * inv_sden;
+                    const float v = (homography[3] * qx + homography[4] * qy + homography[5]) * inv_sden;
+                    if (!(u >= 0.f && u <= width - 1.f && v >= 0.f && v <= height - 1.f))
+                        return 2.f;
+                    if (!exposure_bilinear_valid(source_mask, width, height, u, v))
+                        return 2.f;
+                    const float reference_value = tex2DLayered<float>(images, x + dx + .5f, y + dy + .5f, 0);
+                    const float source_value = tex2DLayered<float>(images, u + .5f, v + .5f, source + 1);
+                    const float weight = bilateral_weight(dy, dx, center, reference_value);
+                    const float source_shifted = source_value - source_center;
+                    const float reference_centered = reference_value - ref_bias;
+                    source_sum += weight * source_shifted;
+                    source_square_sum += weight * source_shifted * source_shifted;
+                    cross_sum += weight * reference_centered * source_shifted;
+                }
             }
-            cross_sum /= reference.weight;
-            const float source_variance = source_square_sum / reference.weight;
+            const float inv_w = 1.f / reference.weight;
+            const float source_mean = source_sum * inv_w;
+            const float source_variance = source_square_sum * inv_w - source_mean * source_mean;
+            const float covariance = cross_sum * inv_w;
             if (reference.variance < kNccVarianceFloor || source_variance < kNccVarianceFloor)
                 return 2.f;
-            return fminf(2.f, fmaxf(0.f, 1.f - cross_sum /
-                                                   sqrtf(reference.variance * source_variance)));
+            return fminf(2.f, fmaxf(0.f, 1.f - covariance * rsqrtf(reference.variance * source_variance)));
         }
 
         __global__ void exhaustive(cudaTextureObject_t images, const Pose* poses, const ReferenceStatistics* statistics,
@@ -363,7 +358,7 @@ namespace lfs::slam {
             if (source == 0 && valid)
                 atomicAdd(counters + 1, 1ull);
             float total = 0;
-            Best winner{seed[pixel], 2.f, 2.f, 17};
+            Best winner{seed[pixel], 2.f, 2.f, candidate_levels / 2};
             for (int candidate = 0; candidate < candidate_levels; ++candidate) {
                 const float depth = fminf(domain_max * domain_seed[pixel], fmaxf(domain_min * domain_seed[pixel], seed[pixel] * expf(levels[candidate])));
                 const float value = valid ? ncc_cost(images, poses[source], statistics[pixel], source, pixel, width, height,
