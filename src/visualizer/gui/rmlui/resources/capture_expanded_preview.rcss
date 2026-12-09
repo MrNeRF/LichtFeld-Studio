@@ -19,5 +19,4 @@
     padding: 0;
 }
 .capture-expanded-time { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.capture-expanded-spacer { flex: 1; }
 .capture-expanded-button img { display: block; width: 14dp; height: 14dp; }
