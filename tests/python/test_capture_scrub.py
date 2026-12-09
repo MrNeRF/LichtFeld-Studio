@@ -287,3 +287,31 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     assert indices() == [0, 1]
     studio.toggle_clip_exclusion(1)
     assert indices() == [0, 1, 3, 4, 5]
+
+def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=Mock())
+    preview = SimpleNamespace(shape=(90, 160, 3))
+    studio = SimpleNamespace(
+        loading=False, source=object(), source_kind="video", stage=3,
+        timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
+        clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
+        displayed=(50, preview, None), seek=Mock(), request_frame_decode=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._doc = SimpleNamespace(get_element_by_id=lambda _: SimpleNamespace(
+        absolute_left=0, absolute_top=0, absolute_width=160, absolute_height=90,
+    ))
+    panel._well_aspect[0] = 160 / 90
+    panel._drag = ("scrub",)
+    panel._scrub_to(studio, 2.0)
+    studio.seek.assert_called_once_with(2.0, decode_preview=False)
+    panel._transport.seek.assert_called_once_with(2.0, approximate=True)
+    panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview])
+    assert panel._well_image(studio, 0)[1] is preview
+
+    event = SimpleNamespace(get_parameter=lambda *_: "40")
+    assert panel._well_norm(0, event) is None
+    panel._on_up(None)
+    studio.request_frame_decode.assert_called_once_with(50)
+    assert panel._well_norm(0, event) is None

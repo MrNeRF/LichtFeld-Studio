@@ -303,8 +303,8 @@ class CaptureTimelinePanel(Panel):
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
         scrub_active = self._drag is not None and self._drag[0] == "scrub"
-        snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active or self._awaiting_exact) else None
-        if mode == "range" and scrub_active:
+        snapshot = self._transport_snapshot if self._playing or scrub_active or self._awaiting_exact else None
+        if scrub_active:
             tile = self._scrub_tile(s, lens, snapshot)
             if tile is not None:
                 key = ("film-scrub", s.source, id(tile), lens)
@@ -817,7 +817,8 @@ class CaptureTimelinePanel(Panel):
             return None
         s = controller_mod.get()
         if s.timeline_mode == "mask":
-            if s.displayed[0] != s.frame:
+            if (s.displayed[0] != s.frame or self._playing or self._awaiting_exact
+                    or (self._drag is not None and self._drag[0] == "scrub")):
                 return None
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
@@ -913,7 +914,9 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _uses_transport(s):
-        return not s.loading and s.source_kind == "video" and bool(s.clips) and s.stage in (1, 2) and s.timeline_mode == "range"
+        return (not s.loading and s.source_kind == "video" and bool(s.clips)
+                and (s.stage in (1, 2) and s.timeline_mode == "range"
+                     or s.stage == 3 and s.timeline_mode == "mask" and s.slam_phase == "ready"))
 
     def _close_transport(self):
         if self._transport is not None:
