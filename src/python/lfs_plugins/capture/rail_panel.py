@@ -434,8 +434,8 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if not s.capture_path:
             return lf.ui.tr("capture.no_source")
-        stages = ("source", "range", "mask", "slam", "train")
-        return f"{s.stage}/5 · {lf.ui.tr('capture.stage_' + stages[s.stage - 1])}"
+        stage = controller_mod.STAGES[s.stage - 1].lower()
+        return f"{s.stage}/5 · {lf.ui.tr('capture.stage_' + stage)}"
 
     @staticmethod
     def _dev_name() -> str:

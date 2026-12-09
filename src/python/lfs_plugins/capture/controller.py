@@ -282,14 +282,15 @@ class CaptureController(SlamHandoffMixin):
         for path in prefs.recent_captures():
             p = Path(path)
             thumb = ""
-            if p.is_dir():
+            is_folder = p.is_dir()
+            if is_folder:
                 cand = p / "Preview.jpg"
                 if cand.is_file():
                     thumb = str(cand)
             rows.append({
                 "path": path,
                 "name": p.name or path,
-                "meta": "Folder" if p.is_dir() else p.suffix.lstrip(".").upper() or "Capture",
+                "meta": lf.ui.tr("projects.gallery.info.folder") if is_folder else p.suffix.lstrip(".").upper(),
                 "thumb": thumb,
             })
         return rows
