@@ -169,7 +169,7 @@ class CaptureTimelinePanel(Panel):
             self._reset_film()
         if self._transport is not None:
             if not self._uses_transport(s) or s.source is not self._transport_source:
-                if s.source is self._transport_source and s.stage == 3:
+                if s.source is self._transport_source and s.displayed[0] != s.frame:
                     s.request_frame_decode(s.frame)
                 self._close_transport()
                 self._playing = False
@@ -344,13 +344,17 @@ class CaptureTimelinePanel(Panel):
         playback = None
         active_clip = None
         failed_seeks = {}
+        # Group samples by clip, preserving progressive order inside each clip.
+        jobs = ((source.clip_index_for_frame(source.nearest_frame(0, timestamp)) if clips else 0,
+                 index, timestamp) for index, timestamp in samples)
+        if len(clips) > 1:
+            jobs = sorted(jobs, key=lambda job: job[0])
         try:
-            for index, timestamp in samples:
+            for clip_index, index, timestamp in jobs:
                 if cancel.is_set():
                     break
                 previews = ()
                 if clips:
-                    clip_index = source.clip_index_for_frame(source.nearest_frame(0, timestamp))
                     if failed_seeks.get(clip_index, 0) < 3:
                         clip = clips[clip_index]
                         try:
