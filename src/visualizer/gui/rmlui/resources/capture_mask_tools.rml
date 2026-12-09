@@ -1,0 +1,22 @@
+<template name="capture-mask-tools" content="capture-mask-tools-content">
+<head></head>
+<body>
+  <div class="capture-mask-tools-row" id="capture-mask-tools-content">
+    <button class="btn btn--secondary" data-event-click="set_tool_sam" data-class-active="tool_sam" data-attr-aria-pressed="tool_sam" data-attrif-disabled="!mask_tools_ready" title="@tr:capture.tool_sam_click">@tr:capture.mask_sam2</button>
+    <button class="btn btn--secondary" data-event-click="set_tool_box" data-class-active="tool_box" data-attr-aria-pressed="tool_box" data-attrif-disabled="!mask_tools_ready">@tr:capture.tool_box</button>
+    <button class="btn btn--secondary" data-event-click="set_tool_paint" data-class-active="tool_paint" data-attr-aria-pressed="tool_paint" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_brush</button>
+    <button class="btn btn--secondary" data-event-click="set_tool_erase" data-class-active="tool_erase" data-attr-aria-pressed="tool_erase" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_erase</button>
+  </div>
+  <div class="capture-mask-tools-row" data-if="tool_brushing">
+    <label for="capture-tool-size" title="@tr:capture.mask_brush_size">{{brush_text}}</label>
+    <input id="capture-tool-size" type="range" min="4" max="48" step="1" data-value="brush_px" data-attrif-disabled="!mask_tools_ready" title="@tr:capture.mask_size"/>
+    <button class="btn btn--secondary" data-event-click="set_scope_static" data-class-active="scope_static" data-attr-aria-pressed="scope_static" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_static</button>
+    <button class="btn btn--secondary" data-event-click="set_scope_frame" data-class-active="scope_frame" data-attr-aria-pressed="scope_frame" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_frame</button>
+    <button class="btn btn--secondary" data-event-click="clear_paint" data-attrif-disabled="!mask_tools_ready">@tr:capture.btn_clear</button>
+  </div>
+  <div class="capture-mask-tools-row">
+    <button class="btn btn--secondary" data-event-click="toggle_overlay" data-class-active="mask_overlay_on" data-attr-aria-pressed="mask_overlay_on">@tr:capture.mask_overlay_short</button>
+    <input type="range" min="0" max="1" step="0.01" data-value="mask_alpha" title="@tr:capture.mask_overlay"/>
+  </div>
+</body>
+</template>

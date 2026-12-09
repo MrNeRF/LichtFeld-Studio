@@ -30,7 +30,14 @@ namespace lfs::slam {
 
         // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Combines tracked SAM 2 masks and per-frame brush touch-ups.
-        std::vector<std::unordered_map<uint64_t, core::Tensor>> frame_valid_masks{2};
+        struct FrameMask {
+            core::Tensor valid;
+            // An edited frame can already include the static contribution after erasing.
+            bool replaces_static = false;
+        };
+        std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
+
+        [[nodiscard]] const FrameMask* frameMask(size_t lens, uint64_t frame) const noexcept;
 
         // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
         // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.

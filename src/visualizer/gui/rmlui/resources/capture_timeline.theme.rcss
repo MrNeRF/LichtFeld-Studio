@@ -24,3 +24,5 @@
 .cs-preview-badge.is-projection { background-color: @{alpha(primary,0.12)}; border-color: @{alpha(primary,0.55)}; color: @{text}; }
 .cs-panorama-toggle.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
 .cs-panorama { background-color: @{background}; }
+
+.capture-brush-cursor { border-color: @{text}; }

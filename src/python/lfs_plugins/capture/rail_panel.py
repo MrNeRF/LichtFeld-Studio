@@ -135,18 +135,6 @@ class CaptureRailPanel(Panel):
         b("circle_on", lambda: bool(st().mask_presets.get("circle", False)))
         b("rim_on", lambda: bool(st().mask_presets.get("rim", False)))
         b("sam_on", lambda: bool(st().mask_presets.get("operator", False)))
-        b("tool_sam", lambda: st().mask_tool == "sam")
-        b("tool_box", lambda: st().mask_tool == "box")
-        b("tool_paint", lambda: st().mask_tool == "paint")
-        b("tool_erase", lambda: st().mask_tool == "erase")
-        b("tool_brushing", lambda: st().mask_tool in ("paint", "erase"))
-        b("scope_static", lambda: st().paint_scope == "static")
-        b("scope_frame", lambda: st().paint_scope == "frame")
-        model.bind("brush_px", lambda: st().brush_px, lambda v: st().set_brush_px(float(v)))
-        b("brush_text", lambda: f"{st().brush_px:.0f} px")
-        model.bind("mask_alpha", lambda: st().mask_alpha, lambda v: st().set_mask_alpha(float(v)))
-        b("alpha_text", lambda: f"{int(round(100.0 * st().mask_alpha))} %")
-        b("overlay_label", lambda: "Hide  M" if st().mask_show else "Show  M")
         b("has_sam_seed", lambda: bool(st().sam_points or st().sam_boxes or st().tracked_mask_count()))
         b("track_running", lambda: st()._active_range_job_lens is not None)
         b("can_track_range", lambda: bool(st().sam_points or st().sam_boxes) and st().slam_phase == "ready")
@@ -248,17 +236,9 @@ class CaptureRailPanel(Panel):
             "preset_circle": lambda: st().toggle_preset("circle"),
             "preset_rim": lambda: st().toggle_preset("rim"),
             "preset_operator": lambda: st().toggle_preset("operator"),
-            "set_tool_sam": lambda: st().set_mask_tool("sam"),
-            "set_tool_box": lambda: st().set_mask_tool("box"),
-            "set_tool_paint": lambda: st().set_mask_tool("paint"),
-            "set_tool_erase": lambda: st().set_mask_tool("erase"),
-            "set_scope_static": lambda: st().set_paint_scope("static"),
-            "set_scope_frame": lambda: st().set_paint_scope("frame"),
-            "clear_paint": lambda: st().clear_paint(),
             "clear_sam": lambda: st().clear_sam(),
             "apply_mask_range": lambda: st().apply_mask_range(),
             "cancel_mask_range": lambda: st().cancel_mask_range(),
-            "toggle_overlay": lambda: st().toggle_mask_overlay(),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),

@@ -1,2 +1,4 @@
 .capture-expanded-media { background-color: @{background}; }
 .capture-expanded-toolbar button.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
+
+.capture-brush-cursor { border-color: @{text}; }

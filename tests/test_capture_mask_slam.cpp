@@ -73,7 +73,7 @@ namespace {
         for (int y = 55; y <= 75; ++y)
             for (int x = 55; x <= 75; ++x)
                 fp[y * kSize + x] = 0;
-        spec.frame_valid_masks[0][3] = std::move(frame_t);
+        spec.frame_valid_masks[0][3] = {std::move(frame_t)};
 
         EXPECT_TRUE(spec.hasExternalMasks());
 
@@ -132,6 +132,26 @@ namespace {
         ASSERT_TRUE(fallback.is_valid());
         ASSERT_EQ(fallback.shape(), unified.shape());
         EXPECT_TRUE(std::equal(up, up + 200 * 200, fallback.ptr<uint8_t>()));
+    }
+
+    TEST(CaptureMaskSlamTest, EditedFrameCanRestoreStaticPaintWithoutRestoringBaseMask) {
+        CaptureMaskSpec spec;
+        const auto all_valid = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto static_mask = all_valid.clone();
+        static_mask.ptr<uint8_t>()[0] = 0;
+        spec.static_lens_valid_mask[0] = std::move(static_mask);
+        spec.frame_valid_masks[0][3] = {all_valid, true};
+        auto base = all_valid.clone();
+        base.ptr<uint8_t>()[1] = 0;
+
+        EXPECT_TRUE(spec.isPixelValid(0, 3, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 4, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 3, 0.75, 0.25, base.ptr<uint8_t>(), 2, 2));
+        EXPECT_EQ(spec.composeLowresValidMask(0, 3, 2, 2, {255, 0, 255, 255}),
+                  (std::vector<uint8_t>{255, 0, 255, 255}));
+        const auto native = spec.composeNativeValidMask(0, 3, 2, 2, base);
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(native.ptr<uint8_t>()[1], 0);
     }
 
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {

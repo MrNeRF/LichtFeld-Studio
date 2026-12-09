@@ -178,6 +178,7 @@ class CaptureController(SlamHandoffMixin):
         self.lanes_rev = 0
         self.range_rev = 0
         self.wells_rev = 0
+        self.paint_rev = [0, 0]
         self.frame_preview_revision = 0
 
         # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
@@ -207,8 +208,6 @@ class CaptureController(SlamHandoffMixin):
         self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
         self.brush_cursor: tuple[int, float, float] | None = None
         self._stroke = None
-        self._last_cov = 0.0
-        self._last_cursor = 0.0
 
         # SLAM state (Stage 4)
         self.session = None
@@ -1125,7 +1124,7 @@ class CaptureController(SlamHandoffMixin):
             self.frame_preview_failed = False
             self.touch()
         with self._frame_lock:
-            self._pending_frame = (source, idx, self.review_preview_dim if self.stage != 3 else 0)
+            self._pending_frame = (source, idx, self.review_preview_dim)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
@@ -1454,16 +1453,14 @@ class CaptureController(SlamHandoffMixin):
     def _lens_shape(self, lens: int) -> tuple[int, int]:
         frame = self.displayed[1] if lens == 0 else self.displayed[2]
         if frame is not None:
-            return int(frame.shape[0]), int(frame.shape[1])
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            limit = mk.PREVIEW_PX if self.lens_count > 1 else MONO_FRAME_PREVIEW_MAX_DIM
+            scale = min(1.0, limit / max(h, w))
+            return max(1, round(h * scale)), max(1, round(w * scale))
         c = self.circles[lens] if lens < len(self.circles) else None
         if c is not None:
             return int(c.shape[0]), int(c.shape[1])
         return (mk.PREVIEW_PX, mk.PREVIEW_PX)
-
-    def brush_preview_radius(self, lens: int) -> float:
-        # Brush size is expressed in pixels at the original preview resolution.
-        extent = max(self._lens_shape(lens))
-        return self._brush_radius_fraction(extent) * extent
 
     def _brush_radius_fraction(self, extent: int) -> float:
         return self.brush_px / max(1, min(extent, mk.PREVIEW_PX))
@@ -1472,17 +1469,25 @@ class CaptureController(SlamHandoffMixin):
         if not self.mask_presets.get("operator", True):
             return None
         h, w = self._lens_shape(lens)
+        key = (lens, frame_idx)
+        single = self.sam_single.get(key)
         job = self.mask_range_jobs.get(lens)
-        if job is not None:
-            pm = job.preview_mask(int(frame_idx))
-            if pm is not None:
-                return mk.valid_to_masked(pm, h, w)
-        return self.sam_single.get((lens, frame_idx))
+        tracked = mk.valid_to_masked(job.preview_mask(int(frame_idx)), h, w) if job is not None else None
+        erase = self.frame_erase.get(key)
+        if tracked is None and erase is None:
+            return single
+        if single is None and erase is None:
+            return tracked
+        return lf.capture.combine_paint_masked_u8(h, w, tracked, single, erase)
 
     def user_paint(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         st = self.static_paint[lens] if lens < len(self.static_paint) else None
         add = self.frame_add.get((lens, frame_idx))
         erase = self.frame_erase.get((lens, frame_idx))
+        if add is None and erase is None:
+            return st
+        if st is None and erase is None:
+            return add
         if st is None and add is None:
             return None
         h, w = self._lens_shape(lens)
@@ -1616,7 +1621,7 @@ class CaptureController(SlamHandoffMixin):
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
         self.brush_cursor = (lens, u, v)
-        self._after_stamp(force=True)
+        self._after_stamp(lens)
 
     def brush_to(self, lens: int, u: float, v: float) -> None:
         if self.loading:
@@ -1628,34 +1633,28 @@ class CaptureController(SlamHandoffMixin):
         self._stamp(slens, last, p)
         self._stroke = (slens, p)
         self.brush_cursor = (slens, u, v)
-        self._after_stamp(force=False)
+        self._after_stamp(slens)
 
     def brush_end(self) -> None:
         if self._stroke is None:
             return
         self._stroke = None
         self.lanes_rev += 1
-        self._after_stamp(force=True)
+        self._update_coverage()
+        self.touch()
 
-    def _after_stamp(self, force: bool = False) -> None:
-        now = time.monotonic()
-        self.wells_rev += 1
-        if force or now - self._last_cov >= 0.033:
-            self._last_cov = now
-            self._update_coverage()
-            self.touch()
-        else:
-            self.touch(rail=False)
+    def _after_stamp(self, lens: int) -> None:
+        self.paint_rev[lens] += 1
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
 
     def set_brush_cursor(self, lens: int | None, u: float, v: float) -> None:
         if self.mask_tool not in ("paint", "erase"):
             return
-        now = time.monotonic()
-        if now - self._last_cursor < 0.03 and self._stroke is None:
+        cursor = None if lens is None else (lens, u, v)
+        if cursor == self.brush_cursor:
             return
-        self._last_cursor = now
-        self.brush_cursor = None if lens is None else (lens, u, v)
-        self.wells_rev += 1
+        self.brush_cursor = cursor
         if self.timeline_handle is not None:
             self.timeline_handle.request_update()
 

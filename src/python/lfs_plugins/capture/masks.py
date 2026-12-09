@@ -16,6 +16,24 @@ PREVIEW_PX = 364
 ENGINE_CIRCLE_FRAC = 0.455
 
 
+def bind_mask_tools(model, state) -> None:
+    model.bind_func("show_mask_tools", lambda: state().stage == 3 and state().timeline_mode == "mask")
+    model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
+    model.bind_func("tool_brushing", lambda: state().mask_tool in ("paint", "erase"))
+    model.bind_func("mask_overlay_on", lambda: state().mask_show)
+    model.bind("brush_px", lambda: state().brush_px, lambda value: state().set_brush_px(float(value)))
+    model.bind("mask_alpha", lambda: state().mask_alpha, lambda value: state().set_mask_alpha(float(value)))
+    model.bind_func("brush_text", lambda: str(round(state().brush_px)))
+    for tool in ("sam", "box", "paint", "erase"):
+        model.bind_func("tool_" + tool, lambda tool=tool: state().mask_tool == tool)
+        model.bind_event(f"set_tool_{tool}", lambda *_args, tool=tool: state().set_mask_tool(tool))
+    for scope in ("static", "frame"):
+        model.bind_func("scope_" + scope, lambda scope=scope: state().paint_scope == scope)
+        model.bind_event(f"set_scope_{scope}", lambda *_args, scope=scope: state().set_paint_scope(scope))
+    model.bind_event("clear_paint", lambda *_args: state().clear_paint())
+    model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
+
+
 def lens_circle(cx: float, cy: float, width: int, height: int,
                 out_w: int = PREVIEW_PX, out_h: int = PREVIEW_PX) -> lf.Tensor:
     """CPU uint8 [out_h, out_w] valid-pixel circle (255=valid, 0=masked)."""
@@ -88,7 +106,6 @@ def compose_mask_well(
     box: tuple[float, float, float, float] | None = None,
     paint_masked: lf.Tensor | None = None,
     static_masked: lf.Tensor | None = None,
-    cursor: tuple[float, float, float, str] | None = None,
 ) -> lf.Tensor:
     return lf.capture.compose_mask_well(
         frame_rgb=frame_rgb,
@@ -104,7 +121,6 @@ def compose_mask_well(
         show_training_view=False,
         points=[(float(x), float(y), bool(p)) for (x, y, p) in points],
         box=[float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None,
-        cursor=(float(cursor[0]), float(cursor[1]), float(cursor[2]), str(cursor[3])) if cursor is not None else None,
     )
 
 
@@ -186,7 +202,10 @@ def build_capture_mask_spec(
                 valid_frame = lf.capture.combine_masks_to_valid_u8(
                     h, w, st if has_erase else None, add, erase, sam_combined
                 )
-                spec.set_frame_mask(lens, int(frame_idx), valid_frame)
+                if has_erase and occ is not None:
+                    painted = valid_to_masked(valid_frame, h, w)
+                    valid_frame = lf.capture.combine_masks_to_valid_u8(h, w, painted, occ, None, None)
+                spec.set_frame_mask(lens, int(frame_idx), valid_frame, replaces_static=has_erase)
 
     return spec
 

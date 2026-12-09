@@ -1056,7 +1056,7 @@ namespace lfs::slam {
             return;
         for (const auto& [src_idx, t] : impl_->preview_masks) {
             if (t.is_valid())
-                spec.frame_valid_masks[impl_->lens][src_idx] = t;
+                spec.frame_valid_masks[impl_->lens][src_idx] = {t};
         }
         for (const auto& [src_idx, p] : impl_->mask_paths) {
             if (!p.empty())

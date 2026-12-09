@@ -1,0 +1,12 @@
+/* Shared Capture mask editor controls. */
+.cs-well-img, .capture-expanded-lens { position: relative; }
+.capture-brush-cursor { display: none; position: absolute; pointer-events: none; border-width: 1dp; border-radius: 50%; }
+.capture-brush-cursor.is-visible { display: block; }
+
+.capture-mask-tools { display: flex; gap: 4dp; flex-shrink: 0; min-height: 0; }
+.capture-mask-tools-row { display: flex; align-items: center; gap: 3dp; }
+.capture-mask-tools-row input { width: 68dp; }
+.capture-mask-tools-row button { min-height: 18dp; padding: 1dp 5dp; white-space: nowrap; }
+.cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 122dp; }
+.cs-dock .capture-mask-tools-row { flex-wrap: wrap; }
+.capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; }

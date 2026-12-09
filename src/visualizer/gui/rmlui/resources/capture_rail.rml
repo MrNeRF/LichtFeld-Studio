@@ -126,30 +126,6 @@
           <span class="cs-chip" data-class-is-on="rim_on" data-event-click="preset_rim">@tr:capture.mask_rim_occluder</span>
           <span class="cs-chip" data-class-is-on="sam_on" data-event-click="preset_operator">@tr:capture.mask_sam2</span>
         </div>
-        <div class="cs-seg cs-tools">
-          <span id="cs-tool-sam" class="cs-seg-item" data-class-is-on="tool_sam" data-event-click="set_tool_sam">@tr:capture.tool_sam_click</span>
-          <span id="cs-tool-box" class="cs-seg-item" data-class-is-on="tool_box" data-event-click="set_tool_box">@tr:capture.tool_box</span>
-          <span id="cs-tool-paint" class="cs-seg-item" data-class-is-on="tool_paint" data-event-click="set_tool_paint">@tr:capture.tool_brush_key</span>
-          <span id="cs-tool-erase" class="cs-seg-item" data-class-is-on="tool_erase" data-event-click="set_tool_erase">@tr:capture.tool_erase_key</span>
-        </div>
-        <div class="cs-mask-row" data-if="tool_brushing">
-          <span class="cs-k">@tr:capture.mask_size</span>
-          <input type="range" id="cs-brush-size" class="cs-alpha" min="4" max="48" step="1" data-value="brush_px"/>
-          <span class="cs-v cs-alpha-v">{{brush_text}}</span>
-        </div>
-        <div class="cs-mask-row" data-if="tool_brushing">
-          <div class="cs-seg cs-scope">
-            <span id="cs-scope-static" class="cs-seg-item" data-class-is-on="scope_static" data-event-click="set_scope_static">@tr:capture.mask_scope_static</span>
-            <span id="cs-scope-frame" class="cs-seg-item" data-class-is-on="scope_frame" data-event-click="set_scope_frame">@tr:capture.mask_scope_frame</span>
-          </div>
-          <button class="btn btn--secondary cs-chip-btn" data-event-click="clear_paint">@tr:capture.btn_clear</button>
-        </div>
-        <div class="cs-mask-row">
-          <span class="cs-k">@tr:capture.mask_overlay_short</span>
-          <input type="range" class="cs-alpha" min="0" max="1" step="0.01" data-value="mask_alpha"/>
-          <span class="cs-v cs-alpha-v">{{alpha_text}}</span>
-          <button class="btn btn--secondary cs-chip-btn" data-event-click="toggle_overlay">{{overlay_label}}</button>
-        </div>
         <div class="cs-btn-row" data-if="has_sam_seed || track_running">
           <button class="btn btn--primary cs-half" data-if="!track_running" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range">@tr:capture.mask_apply_range</button>
           <button class="btn btn--secondary cs-half" data-if="track_running" data-event-click="cancel_mask_range">@tr:capture.mask_cancel_range</button>

@@ -186,6 +186,7 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController.__new__(CaptureController)
+    studio.lens_count = 1
     studio.brush_px = 16.0
     studio.static_paint = [None, None]
     studio.paint_scope, studio.mask_tool, studio.mask_presets = "static", "paint", {"circle": False}
@@ -223,6 +224,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     }.get)
     studio = SimpleNamespace(
         source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False, clips=[],
+        brush_cursor=None, displayed=(0, None, None), frame=0,
     )
     capture_timeline.controller_mod.get = lambda: studio
 
@@ -406,7 +408,7 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     assert studio.review_preview_dim == 1280
 
 
-def test_capture_expanded_preview_keeps_review_quality_out_of_mask_editing(capture_timeline):
+def test_capture_expanded_preview_preserves_review_quality_in_mask_editing(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     preview = object()
     panel.expanded_preview = preview
@@ -421,7 +423,7 @@ def test_capture_expanded_preview_keeps_review_quality_out_of_mask_editing(captu
 
     studio.timeline_mode = "mask"
     panel._sync_review_quality(studio)
-    assert studio.review_preview_dim == 0
+    assert studio.review_preview_dim == 1536
 
     studio.timeline_mode = "range"
     studio.lens_count = 2

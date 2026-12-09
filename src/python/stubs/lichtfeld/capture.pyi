@@ -168,7 +168,7 @@ class CaptureMaskSpec:
 
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
-    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor) -> None:
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
         """
         Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
