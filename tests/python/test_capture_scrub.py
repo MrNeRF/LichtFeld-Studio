@@ -383,19 +383,19 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     studio = SimpleNamespace(
         timeline_mode="range", loading=False,
         clips=[{"projection": "dual_fisheye"}, {"projection": "equirectangular"}],
-        active_clip_index=Mock(return_value=0), panorama_preview_dim=0, frame=3,
+        active_clip_index=Mock(return_value=0), review_preview_dim=0, frame=3,
         request_frame_decode=Mock(), touch=Mock(),
     )
     capture_timeline.controller_mod.get = lambda: studio
     panel._toggle_panorama()
-    assert studio.panorama_preview_dim == 1024
+    assert studio.review_preview_dim == 1024
     studio.request_frame_decode.assert_called_once_with(3)
 
     studio.active_clip_index.return_value = 1
     studio.frame = 20
-    panel._sync_panorama_quality(studio)
-    panel._sync_panorama_quality(studio)
-    assert studio.panorama_preview_dim == 2048
+    panel._sync_review_quality(studio)
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 2048
     assert [call.args for call in studio.request_frame_decode.call_args_list] == [(3,), (20,)]
 
     panel.expanded_preview = object()

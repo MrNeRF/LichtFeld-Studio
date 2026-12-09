@@ -59,8 +59,9 @@ class CaptureExpandedPreview(Panel):
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
             return
         doc.add_event_listener("keydown", self._key_down)
-        for event in ("mousemove", "mousescroll", "dblclick"):
-            self.panorama().add_event_listener(event, lambda _e: self._handle.request_update())
+        panorama = self.panorama()
+        if panorama is not None and self._handle is not None:
+            panorama.add_event_listener("change", lambda _e: self._handle.request_update())
         if lf.ui.is_panel_enabled("lfs.capture_preview"):
             self.on_visibility_changed(True)
 
@@ -104,8 +105,12 @@ class CaptureExpandedPreview(Panel):
         if self._doc is None or self._timeline is None:
             return
         if visible:
-            self._doc.get_element_by_id("capture-expanded-close").focus()
-            self.panorama().remove_property("display")
+            if not self._timeline._can_expand(controller_mod.get()):
+                self._close()
+                return
+            button = self._doc.get_element_by_id("capture-expanded-close")
+            if button is not None:
+                button.focus()
             self._timeline.attach_expanded_preview(self)
             self.sync()
         else:
@@ -115,9 +120,10 @@ class CaptureExpandedPreview(Panel):
     def release_surfaces(self):
         if self._doc is None:
             return
-        self.panorama().set_property("display", "none")
         for lens in range(2):
-            self._doc.get_element_by_id(f"capture-expanded-lens-{lens}").remove_property("decorator")
+            image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
+            if image is not None:
+                image.remove_property("decorator")
         self._urls = ("", "")
         self._frame_key = None
 

@@ -17,7 +17,8 @@
                 data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_expand"
                 data-event-click="expand_preview" data-class-active="preview_expanded"
-                title="@tr:capture.expanded_preview"><img src="../icon/arrows-maximize.png"/></button>
+                data-attr-title="expanded_label" data-attr-aria-label="expanded_label"
+                data-attr-aria-pressed="preview_expanded"><img src="../icon/arrows-maximize.png"/></button>
       </div>
       <div class="cs-panorama-view" data-if="dock_panorama">
         <panorama-preview id="cs-panorama" class="cs-panorama"/>

@@ -77,6 +77,7 @@ class CaptureTimelinePanel(Panel):
         b("show_video_chrome", lambda: self._show_video_chrome(st()) or self._can_expand(st()))
         b("can_expand", lambda: self._can_expand(st()))
         b("preview_expanded", lambda: self.expanded_preview is not None)
+        b("expanded_label", lambda: lf.ui.tr("capture.expanded_preview"))
         b("dock_panorama", lambda: self.expanded_preview is None and self._panorama_active)
         b("dock_wells", lambda: self.expanded_preview is None and not self._panorama_active)
         b("has_video_color", lambda: bool(self._video_clip(st()).get("color")))
@@ -331,7 +332,9 @@ class CaptureTimelinePanel(Panel):
             width = 1024 if s.lens_count > 1 else 1536
         else:
             width = 0
-        previous = s.review_preview_dim
+        previous = getattr(s, "review_preview_dim", 0)
+        if width == previous:
+            return
         s.review_preview_dim = width
         if width > previous and not self._playing and self._drag != ("scrub",):
             s.request_frame_decode(s.frame)
@@ -351,7 +354,9 @@ class CaptureTimelinePanel(Panel):
             return
         if self._doc is not None:
             dock = self._doc.get_element_by_id("cs-panorama")
-            panel.panorama().copy_capture_panorama_view(dock)
+            panorama = panel.panorama()
+            if dock is not None and panorama is not None:
+                panorama.copy_capture_panorama_view(dock)
         self.expanded_preview = panel
         s = controller_mod.get()
         self._sync_review_quality(s)
@@ -362,10 +367,11 @@ class CaptureTimelinePanel(Panel):
             return
         if restore_view and self._doc is not None:
             dock = self._doc.get_element_by_id("cs-panorama")
-            dock.copy_capture_panorama_view(panel.panorama())
+            panorama = panel.panorama()
+            if dock is not None and panorama is not None:
+                dock.copy_capture_panorama_view(panorama)
         self.expanded_preview = None
         s = controller_mod.get()
-        self._sync_review_quality(s)
         self._sync_review_quality(s)
         s.touch(rail=False)
 
