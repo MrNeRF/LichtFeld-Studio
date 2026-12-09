@@ -35,7 +35,7 @@
             <div class="cs-device-text">
               <span class="cs-device-name" data-if="!single_video_clip" data-attr-title="source_path">{{dev_name}}</span>
               <span class="cs-device-product">{{dev_product}}</span>
-              <span class="cs-device-serial" data-if="dev_serial">{{dev_serial}}</span>
+              <span class="cs-device-serial" data-if="dev_serial != ''">{{dev_serial}}</span>
             </div>
           </div>
           <div class="cs-pills">
@@ -54,7 +54,7 @@
           <span class="cs-facts">{{facts}}</span>
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
-          <span class="cs-note" data-if="source_note">{{source_note}}</span>
+          <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
         </div>
         <div class="cs-btn-row cs-source-actions">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_folder" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
@@ -185,7 +185,7 @@
         <span class="cs-num">4</span>
         <div class="cs-card-caption">
           <span class="cs-card-title">@tr:capture.stage_slam</span>
-          <span class="cs-card-subline" data-if="!open4 &amp;&amp; sum4">{{sum4}}</span>
+          <span class="cs-card-subline" data-if="!open4 &amp;&amp; sum4 != ''">{{sum4}}</span>
         </div>
         <span class="cs-dot" data-class-dot-done="done4" data-class-dot-busy="running4" data-class-dot-ready="ready4"></span>
       </div>
@@ -242,7 +242,7 @@
         <span class="cs-num">5</span>
         <div class="cs-card-caption">
           <span class="cs-card-title">@tr:capture.stage_train</span>
-          <span class="cs-card-subline" data-if="!open5 &amp;&amp; sum5">{{sum5}}</span>
+          <span class="cs-card-subline" data-if="!open5 &amp;&amp; sum5 != ''">{{sum5}}</span>
         </div>
         <span class="cs-dot" data-class-dot-done="done5" data-class-dot-busy="busy5" data-class-dot-ready="ready5"></span>
       </div>
