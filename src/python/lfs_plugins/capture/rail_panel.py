@@ -159,6 +159,7 @@ class CaptureRailPanel(Panel):
                                  else "../icon/sequencer/pause.png"))
         b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
         b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
+        b("timeline_tooltip", self._timeline_tooltip)
         b("timeline_visible", lambda: st().timeline_visible)
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
@@ -781,10 +782,19 @@ class CaptureRailPanel(Panel):
         return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
 
     @staticmethod
+    def _timeline_tooltip() -> str:
+        label = lf.ui.tr("capture.timeline_label")
+        keymap = lf.keymap
+        trigger = keymap.get_trigger_description(
+            keymap.Action.CAPTURE_TOGGLE_TIMELINE, keymap.ToolMode.CAPTURE,
+        )
+        return f"{label} ({trigger})" if trigger else label
+
+    @staticmethod
     def _train_label() -> str:
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
-            return "Preparing scene…"
+            return lf.ui.tr("capture.exporting_scene")
         return lf.ui.tr("capture.train_3dgs")
 
     @staticmethod

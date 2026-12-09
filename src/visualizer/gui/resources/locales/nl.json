@@ -4351,7 +4351,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "SLAM stoppen",
     "train_3dgs": "3DGS trainen",
-    "exporting_scene": "Preparing training scene…",
+    "exporting_scene": "Trainingsscène voorbereiden…",
     "export_frames": "Export frames…",
     "export_frames_done": "Exported frames",
     "range_in": "In",

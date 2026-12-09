@@ -164,7 +164,7 @@
                   data-attr-title="visuals_btn" data-attr-aria-label="visuals_btn"><img src="../icon/layout-grid.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-event-click="show_timeline"
                   data-class-is-selected="timeline_visible" data-attr-aria-pressed="timeline_visible"
-                  data-attr-title="timeline_label" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
+                  data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
         </div>
         <div class="cs-seg" data-if="slam_started">
           <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb"><span>@tr:slam.color_live_rgb</span></button>
