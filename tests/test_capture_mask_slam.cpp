@@ -4,11 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include "licht_test_support.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/session.hpp"
+
+#include <core/image_io.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -171,6 +174,35 @@ namespace {
         ASSERT_TRUE(native.is_valid());
         EXPECT_EQ(native.ptr<uint8_t>()[0], 0);
         EXPECT_FALSE(spec.composeNativeValidMask(1, 20, 2, 2, {}).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, ExternalLensMaskPreservesErasureOfClipPaint) {
+        const lfs::test::licht::TemporaryDirectory temporary("lfs-capture-lens-mask");
+        const auto mask_path = temporary.path / "lens.png";
+        using lfs::core::DataType;
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+
+        auto lens = Tensor::full({2, 2, 3}, 255.0f, Device::CPU, DataType::UInt8);
+        std::fill_n(lens.ptr<uint8_t>() + 3, 3, 0);
+        lfs::core::save_image_u8(mask_path, lens);
+
+        CaptureMaskSpec spec;
+        const auto all_valid = Tensor::full({2, 2}, 255.0f, Device::CPU, DataType::UInt8);
+        auto clip = all_valid.clone();
+        clip.ptr<uint8_t>()[0] = 0;
+        spec.clip_masks.push_back({0, 10, 20, clip});
+        spec.frame_valid_masks[0][10] = {all_valid, true};
+        ASSERT_TRUE(spec.setStaticLensMaskFromFile(0, mask_path));
+
+        EXPECT_TRUE(spec.isPixelValid(0, 10, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 11, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 10, 0.75, 0.25));
+        EXPECT_EQ(spec.composeLowresValidMask(0, 10, 2, 2, {}), (std::vector<uint8_t>{255, 0, 255, 255}));
+        const auto native = spec.composeNativeValidMask(0, 10, 2, 2, {});
+        ASSERT_TRUE(native.is_valid());
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(native.ptr<uint8_t>()[1], 0);
     }
 
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {

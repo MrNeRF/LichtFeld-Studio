@@ -194,7 +194,7 @@ namespace lfs::slam {
             isValidCpuMaskU8(static_lens_valid_mask[lens]) &&
             !sampleTensorMaskClear(static_lens_valid_mask[lens], u_norm, v_norm, ref_dim, clearance_px))
             return false;
-        if (!frame || !frame->replaces_static) {
+        if (!frame || !frame->includes_edited_paint) {
             if (const auto* clip = clipMask(lens, source_frame_index);
                 clip && !sampleTensorMaskClear(*clip, u_norm, v_norm, ref_dim, clearance_px))
                 return false;
@@ -222,7 +222,7 @@ namespace lfs::slam {
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
-        if (!frame || !frame->replaces_static) {
+        if (!frame || !frame->includes_edited_paint) {
             if (const auto* clip = clipMask(lens, source_frame_index))
                 applyMaskAndNearest(out.data(), lw, lh, clip->ptr<uint8_t>(),
                                     static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
@@ -257,7 +257,7 @@ namespace lfs::slam {
             has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
         }
 
-        const auto* clip = has_frame_tensor && frame->replaces_static ? nullptr : clipMask(lens, source_frame_index);
+        const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
         if (!has_static && !has_frame_tensor && !has_frame_path && !clip)
             return base_native_mask;
 
@@ -305,7 +305,7 @@ namespace lfs::slam {
                 // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
             }
         }
-        if (has_frame_tensor && (!applied_frame_path || frame->replaces_static)) {
+        if (has_frame_tensor && (!applied_frame_path || frame->includes_edited_paint)) {
             const auto& m = frame->valid;
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));

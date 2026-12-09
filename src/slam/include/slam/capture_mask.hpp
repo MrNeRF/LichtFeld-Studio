@@ -42,6 +42,8 @@ namespace lfs::slam {
             core::Tensor valid;
             // An edited frame can already include the static contribution after erasing.
             bool replaces_static = false;
+            // Keep the baked clip paint even when a separate lens mask is supplied.
+            bool includes_edited_paint = replaces_static;
         };
         std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
 
