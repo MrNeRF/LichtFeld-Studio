@@ -2807,3 +2807,8 @@ TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTar
     const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "handoff_35", {}, opts);
     EXPECT_EQ(handoff.camera_count, 35u);
 }
+
+TEST(SlamQualityPolish, AutoDynamicMaskDisabledByDefault) {
+    const lfs::slam::Options defaults;
+    EXPECT_FALSE(defaults.auto_dynamic_mask);
+}

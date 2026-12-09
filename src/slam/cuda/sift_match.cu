@@ -938,7 +938,11 @@ namespace lfs::sfm::cuda {
 
         ~Impl() {
             if (stream != nullptr && !core::gpu_process_teardown_started()) {
-                (void)cudaStreamSynchronize(stream);
+                try {
+                    core::PinnedMemoryAllocator::instance().release_stream(stream);
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): noexcept CUDA stream teardown
+                }
                 (void)cudaStreamDestroy(stream);
                 stream = nullptr;
             }

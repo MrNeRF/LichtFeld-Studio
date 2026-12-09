@@ -88,7 +88,10 @@ namespace lfs::slam::lidar {
                 continue;
             }
             const Eigen::Vector3d ev = eig.eigenvalues();
-            if (ev(0) < planarity_thresh_ * ev(1) && ev(1) > 1e-4) {
+            const double max_thickness_var = (0.12 * voxel_size_) * (0.12 * voxel_size_);
+            if (ev(0) < planarity_thresh_ * ev(1) &&
+                ev(0) < max_thickness_var &&
+                ev(1) > 1e-4) {
                 v.mean = mean;
                 v.normal = eig.eigenvectors().col(0).normalized();
                 v.valid_plane = true;
@@ -121,24 +124,46 @@ namespace lfs::slam::lidar {
         const Eigen::Vector3d& q,
         const double max_dist_sq,
         Eigen::Vector3d& center_out,
-        Eigen::Vector3d& normal_out) const {
+        Eigen::Vector3d& normal_out,
+        const int max_voxel_radius) const {
         const int64_t ix = static_cast<int64_t>(std::floor(q.x() * inv_voxel_));
         const int64_t iy = static_cast<int64_t>(std::floor(q.y() * inv_voxel_));
         const int64_t iz = static_cast<int64_t>(std::floor(q.z() * inv_voxel_));
+        const int64_t max_rad = std::max<int64_t>(1, max_voxel_radius);
+        const int64_t rad = std::clamp<int64_t>(
+            static_cast<int64_t>(std::ceil(std::sqrt(std::max(max_dist_sq, 0.0)) * inv_voxel_)), 1, max_rad);
         double best_d2 = max_dist_sq;
         bool found = false;
-        for (int64_t dx = -1; dx <= 1; ++dx) {
-            for (int64_t dy = -1; dy <= 1; ++dy) {
-                for (int64_t dz = -1; dz <= 1; ++dz) {
-                    const auto it = map_.find(packVoxelKey(ix + dx, iy + dy, iz + dz));
-                    if (it == map_.end() || !it->second.valid_plane)
-                        continue;
-                    const double d2 = (q - it->second.mean).squaredNorm();
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        center_out = it->second.mean;
-                        normal_out = it->second.normal;
-                        found = true;
+        auto checkVoxel = [&](const int64_t dx, const int64_t dy, const int64_t dz) {
+            const auto it = map_.find(packVoxelKey(ix + dx, iy + dy, iz + dz));
+            if (it == map_.end() || !it->second.valid_plane)
+                return;
+            const double d2 = (q - it->second.mean).squaredNorm();
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                center_out = it->second.mean;
+                normal_out = it->second.normal;
+                found = true;
+            }
+        };
+
+        for (int64_t dx = -1; dx <= 1; ++dx)
+            for (int64_t dy = -1; dy <= 1; ++dy)
+                for (int64_t dz = -1; dz <= 1; ++dz)
+                    checkVoxel(dx, dy, dz);
+
+        for (int64_t r = 2; r <= rad; ++r) {
+            const double min_shell_dist = double(r - 1) * voxel_size_;
+            if (found && best_d2 <= min_shell_dist * min_shell_dist)
+                break;
+            for (int64_t dx = -r; dx <= r; ++dx) {
+                const bool bx = (dx == -r || dx == r);
+                for (int64_t dy = -r; dy <= r; ++dy) {
+                    const bool bxy = bx || (dy == -r || dy == r);
+                    for (int64_t dz = -r; dz <= r; ++dz) {
+                        if (!bxy && dz != -r && dz != r)
+                            continue;
+                        checkVoxel(dx, dy, dz);
                     }
                 }
             }

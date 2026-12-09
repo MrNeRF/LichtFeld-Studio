@@ -3,7 +3,9 @@
 
 #include "core/camera.hpp"
 #include "core/scene.hpp"
+#include "visualizer/core/services.hpp"
 #include "visualizer/scene/scene_manager.hpp"
+#include "visualizer/training/training_manager.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -75,4 +77,77 @@ TEST_F(ColmapCameraImportTest, SecondImportGetsUidsAboveTheFirstAndKeepsItsPoses
         EXPECT_FLOAT_EQ(found->T().to_vector()[2], depth_by_image.at(camera->image_name()));
     }
     EXPECT_EQ(uids.size(), cameras.size());
+}
+
+TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles) {
+    const fs::path staging = temp_dir_ / "lichtfeld_slam_handoff_test_0";
+    fs::create_directories(staging / "images");
+
+    auto makeCam = [&](const int uid, const std::string& name) {
+        auto R = lfs::core::Tensor::eye(3, lfs::core::Device::CPU);
+        auto T = lfs::core::Tensor::from_vector(
+            std::vector<float>{static_cast<float>(uid), 0.0f, 0.0f}, {3}, lfs::core::Device::CPU);
+        return std::make_shared<lfs::core::Camera>(
+            std::move(R), std::move(T), 500.0f, 500.0f, 32.0f, 24.0f,
+            lfs::core::Tensor{}, lfs::core::Tensor{},
+            lfs::core::CameraModelType::PINHOLE,
+            name, staging / "images" / name, fs::path{},
+            64, 48, uid, 1);
+    };
+
+    auto pc = std::make_shared<lfs::core::PointCloud>();
+    pc->means = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+    pc->colors = lfs::core::Tensor::full({4, 3}, uint8_t{128}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    lfs::io::LoadResult handoff{
+        .data = lfs::io::LoadedScene{
+            .cameras = {makeCam(0, "frame_0000.jpg"), makeCam(1, "frame_0001.jpg")},
+            .point_cloud = pc,
+        },
+        .scene_center = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+        .images_have_alpha = false,
+        .loader_used = "slam_in_memory",
+        .load_time = std::chrono::milliseconds{0},
+        .warnings = {},
+    };
+
+    lfs::core::param::TrainingParameters params;
+    params.dataset.data_path = staging;
+    params.dataset.min_track_length = 0;
+
+    lfs::vis::TrainerManager trainer_manager;
+    lfs::vis::SceneManager sm;
+    struct ServiceGuard {
+        lfs::vis::TrainerManager* prev_tm;
+        lfs::vis::SceneManager* prev_sm;
+        ~ServiceGuard() {
+            lfs::vis::services().set(prev_tm);
+            lfs::vis::services().set(prev_sm);
+        }
+    } guard{lfs::vis::services().trainerOrNull(), lfs::vis::services().sceneOrNull()};
+    lfs::vis::services().set(&trainer_manager);
+    lfs::vis::services().set(&sm);
+
+    ASSERT_FALSE(lfs::io::Loader::isDatasetPath(staging));
+    const auto applied = sm.applyLoadedDataset(staging, params, std::move(handoff));
+    ASSERT_TRUE(applied.has_value()) << applied.error();
+    ASSERT_EQ(sm.getScene().getAllCameras().size(), 2u);
+    ASSERT_NE(sm.getScene().getInitialPointCloud(), nullptr);
+    EXPECT_EQ(sm.getScene().getInitialPointCloud()->size(), 4);
+
+    // Simulates Reset Training reloading lichtfeld_slam_handoff_* which has no COLMAP .bin/.txt files.
+    for (int reset_pass = 0; reset_pass < 2; ++reset_pass) {
+        const auto reloaded = sm.loadDataset(staging, params);
+        ASSERT_TRUE(reloaded.has_value()) << "Reset pass " << reset_pass << " failed: " << reloaded.error();
+        EXPECT_EQ(sm.getScene().getAllCameras().size(), 2u);
+        ASSERT_NE(sm.getScene().getInitialPointCloud(), nullptr);
+        EXPECT_EQ(sm.getScene().getInitialPointCloud()->size(), 4);
+    }
+
+    // Clearing the scene drops the in-memory backup so unrelated loads still validate disk paths.
+    ASSERT_TRUE(sm.clear());
+    const auto after_clear = sm.loadDataset(staging, params);
+    EXPECT_FALSE(after_clear.has_value());
 }

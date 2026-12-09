@@ -448,6 +448,43 @@ namespace lfs::vis {
         // Cache for parameters
         std::optional<lfs::core::param::TrainingParameters> cached_params_;
 
+        // Snapshot of an in-memory dataset (such as a zero-copy SLAM handoff whose staging
+        // directory contains extracted images/masks without disk COLMAP sparse files) so
+        // Reset Training can cleanly rebuild the initial scene and trainer without disk reload.
+        struct InMemoryCameraSnapshot {
+            lfs::core::Tensor R;
+            lfs::core::Tensor T;
+            float focal_x = 0.0f;
+            float focal_y = 0.0f;
+            float center_x = 0.0f;
+            float center_y = 0.0f;
+            lfs::core::Tensor radial_distortion;
+            lfs::core::Tensor tangential_distortion;
+            lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+            std::string image_name;
+            std::filesystem::path image_path;
+            std::filesystem::path mask_path;
+            int camera_width = 0;
+            int camera_height = 0;
+            int uid = 0;
+            int camera_id = 0;
+            std::filesystem::path depth_path;
+            std::filesystem::path normal_path;
+            bool has_alpha = false;
+            bool has_image = true;
+            std::optional<double> capture_seconds;
+        };
+        struct InMemoryDatasetBackup {
+            std::filesystem::path staging_root;
+            std::vector<InMemoryCameraSnapshot> cameras;
+            std::shared_ptr<lfs::core::PointCloud> point_cloud;
+            lfs::core::Tensor scene_center;
+            std::optional<lfs::io::ImportGeoreference> georeference;
+            bool images_have_alpha = false;
+            std::string loader_used;
+        };
+        std::optional<InMemoryDatasetBackup> in_memory_dataset_backup_;
+
         SelectionState selection_;
 
         // Clipboard for copy/paste (supports multi-selection)

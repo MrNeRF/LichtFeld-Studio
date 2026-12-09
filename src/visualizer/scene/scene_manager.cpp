@@ -1808,6 +1808,7 @@ namespace lfs::vis {
             colmap_sparse_path_.clear();
             ppisp_path_.clear();
             cached_params_.reset();
+            in_memory_dataset_backup_.reset();
             merged_point_cloud_cache_.reset();
         }
         mask_discovery_cache_.clear();
@@ -3393,6 +3394,64 @@ namespace lfs::vis {
         LOG_TIMER("SceneManager::applyLoadedDataset");
 
         try {
+            auto cloneCpuTensor = [](const lfs::core::Tensor& t) -> lfs::core::Tensor {
+                return t.is_valid() ? t.cpu().contiguous().clone() : lfs::core::Tensor{};
+            };
+
+            std::optional<InMemoryDatasetBackup> captured_backup;
+            const bool retain_in_memory_backup =
+                !params.temporal_training &&
+                std::holds_alternative<lfs::io::LoadedScene>(load_result.data) &&
+                (load_result.loader_used == "slam_in_memory" ||
+                 (!path.empty() && !lfs::io::Loader::isDatasetPath(path)));
+            if (retain_in_memory_backup) {
+                const auto& loaded_scene = std::get<lfs::io::LoadedScene>(load_result.data);
+                InMemoryDatasetBackup backup;
+                backup.staging_root = path;
+                backup.scene_center = cloneCpuTensor(load_result.scene_center);
+                backup.georeference = load_result.georeference;
+                backup.images_have_alpha = load_result.images_have_alpha;
+                backup.loader_used = load_result.loader_used;
+                backup.cameras.reserve(loaded_scene.cameras.size());
+                for (const auto& cam : loaded_scene.cameras) {
+                    if (!cam)
+                        continue;
+                    InMemoryCameraSnapshot snap;
+                    snap.R = cloneCpuTensor(cam->R());
+                    snap.T = cloneCpuTensor(cam->T());
+                    snap.focal_x = cam->focal_x();
+                    snap.focal_y = cam->focal_y();
+                    snap.center_x = cam->center_x();
+                    snap.center_y = cam->center_y();
+                    snap.radial_distortion = cloneCpuTensor(cam->radial_distortion());
+                    snap.tangential_distortion = cloneCpuTensor(cam->tangential_distortion());
+                    snap.camera_model_type = cam->camera_model_type();
+                    snap.image_name = cam->image_name();
+                    snap.image_path = cam->image_path();
+                    snap.mask_path = cam->mask_path();
+                    snap.camera_width = cam->camera_width();
+                    snap.camera_height = cam->camera_height();
+                    snap.uid = cam->uid();
+                    snap.camera_id = cam->camera_id();
+                    snap.depth_path = cam->depth_path();
+                    snap.normal_path = cam->normal_path();
+                    snap.has_alpha = cam->has_alpha();
+                    snap.has_image = cam->has_image();
+                    snap.capture_seconds = cam->capture_seconds();
+                    backup.cameras.push_back(std::move(snap));
+                }
+                if (loaded_scene.point_cloud) {
+                    auto pc_copy = std::make_shared<lfs::core::PointCloud>();
+                    pc_copy->means = cloneCpuTensor(loaded_scene.point_cloud->means);
+                    pc_copy->colors = cloneCpuTensor(loaded_scene.point_cloud->colors);
+                    pc_copy->normals = cloneCpuTensor(loaded_scene.point_cloud->normals);
+                    pc_copy->emit_zero_normals = loaded_scene.point_cloud->emit_zero_normals;
+                    pc_copy->attribute_names = loaded_scene.point_cloud->attribute_names;
+                    backup.point_cloud = std::move(pc_copy);
+                }
+                captured_backup = std::move(backup);
+            }
+
             core::Scene::Transaction txn(scene_);
 
             if (services().trainerOrNull()) {
@@ -3402,6 +3461,11 @@ namespace lfs::vis {
             }
             if (!clear()) {
                 return std::unexpected("Failed to clear existing scene");
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                in_memory_dataset_backup_ = std::move(captured_backup);
             }
 
             auto dataset_params = params;
@@ -3489,6 +3553,82 @@ namespace lfs::vis {
                     .num_points = 0}
                     .emit();
                 return result;
+            }
+
+            if (!dataset_params.temporal_training) {
+                std::optional<InMemoryDatasetBackup> backup_to_replay;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (in_memory_dataset_backup_ &&
+                        path.lexically_normal() == in_memory_dataset_backup_->staging_root.lexically_normal()) {
+                        backup_to_replay = in_memory_dataset_backup_;
+                    }
+                }
+                if (backup_to_replay) {
+                    LOG_INFO("Reloading in-memory dataset '{}' from retained handoff snapshot ({} cameras)",
+                             lfs::core::path_to_utf8(path), backup_to_replay->cameras.size());
+                    auto cloneCpuTensor = [](const lfs::core::Tensor& t) -> lfs::core::Tensor {
+                        return t.is_valid() ? t.cpu().contiguous().clone() : lfs::core::Tensor{};
+                    };
+                    std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+                    cameras.reserve(backup_to_replay->cameras.size());
+                    for (const auto& snap : backup_to_replay->cameras) {
+                        auto cam = std::make_shared<lfs::core::Camera>(
+                            cloneCpuTensor(snap.R),
+                            cloneCpuTensor(snap.T),
+                            snap.focal_x,
+                            snap.focal_y,
+                            snap.center_x,
+                            snap.center_y,
+                            cloneCpuTensor(snap.radial_distortion),
+                            cloneCpuTensor(snap.tangential_distortion),
+                            snap.camera_model_type,
+                            snap.image_name,
+                            snap.image_path,
+                            snap.mask_path,
+                            snap.camera_width,
+                            snap.camera_height,
+                            snap.uid,
+                            snap.camera_id,
+                            snap.depth_path,
+                            snap.normal_path);
+                        cam->set_has_alpha(snap.has_alpha);
+                        cam->set_has_image(snap.has_image);
+                        cam->set_capture_seconds(snap.capture_seconds);
+                        cameras.push_back(std::move(cam));
+                    }
+                    std::shared_ptr<lfs::core::PointCloud> pc_copy;
+                    if (backup_to_replay->point_cloud) {
+                        pc_copy = std::make_shared<lfs::core::PointCloud>();
+                        pc_copy->means = cloneCpuTensor(backup_to_replay->point_cloud->means);
+                        pc_copy->colors = cloneCpuTensor(backup_to_replay->point_cloud->colors);
+                        pc_copy->normals = cloneCpuTensor(backup_to_replay->point_cloud->normals);
+                        pc_copy->emit_zero_normals = backup_to_replay->point_cloud->emit_zero_normals;
+                        pc_copy->attribute_names = backup_to_replay->point_cloud->attribute_names;
+                    }
+                    const size_t num_pts = pc_copy ? static_cast<size_t>(pc_copy->size()) : 0;
+                    lfs::io::LoadResult rebuilt{
+                        .data = lfs::io::LoadedScene{
+                            .cameras = std::move(cameras),
+                            .point_cloud = std::move(pc_copy),
+                        },
+                        .scene_center = cloneCpuTensor(backup_to_replay->scene_center),
+                        .images_have_alpha = backup_to_replay->images_have_alpha,
+                        .loader_used = backup_to_replay->loader_used,
+                        .load_time = std::chrono::milliseconds{0},
+                        .warnings = {},
+                        .georeference = backup_to_replay->georeference,
+                    };
+                    auto result = applyLoadedDataset(path, dataset_params, std::move(rebuilt));
+                    state::DatasetLoadCompleted{
+                        .path = path,
+                        .success = result.has_value(),
+                        .error = result ? std::nullopt : std::optional(result.error()),
+                        .num_images = result ? scene_.getAllCameras().size() : 0,
+                        .num_points = result ? num_pts : 0}
+                        .emit();
+                    return result;
+                }
             }
 
             // Validate dataset BEFORE clearing scene

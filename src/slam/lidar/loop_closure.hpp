@@ -23,6 +23,7 @@ namespace lfs::slam::lidar {
         Eigen::Matrix3d R_WI = Eigen::Matrix3d::Identity();
         Eigen::Vector3d p_WI = Eigen::Vector3d::Zero();
         Eigen::Vector3d gravity_body_down = Eigen::Vector3d(0.0, 0.0, -1.0);
+        bool has_gravity_obs = false;
         std::vector<Eigen::Vector3d> scan_imu_icp;   // 0.20 m downsampled for ICP
         std::vector<Eigen::Vector3f> scan_imu_dense; // Bounded dense points for final cloud
         std::vector<Eigen::Vector3f> scan_imu_nrm;   // IMU-frame normals for final cloud
@@ -102,7 +103,9 @@ namespace lfs::slam::lidar {
         const VoxelSurfelMap& target_map,
         const std::vector<Eigen::Vector3d>& src_pts,
         const Eigen::Matrix3d& init_R,
-        const Eigen::Vector3d& init_t);
+        const Eigen::Vector3d& init_t,
+        double max_trans_corr_m = 3.5,
+        double max_rot_corr_rad = 0.28);
 
     // Unified loop-closure check for keyframe cur_id against revisiting earlier keyframes.
     // Returns a verified PoseGraphEdge if a revisiting submap aligns cleanly.
@@ -112,14 +115,17 @@ namespace lfs::slam::lidar {
         size_t min_kf_gap,
         double max_xy_radius_m,
         IcpResult* icp_out = nullptr,
-        bool* had_candidate_out = nullptr);
+        bool* had_candidate_out = nullptr,
+        double max_dz_m = 5.0,
+        double max_trans_corr_m = 3.5);
 
     // Global 6-DOF SE(3) pose graph optimization with gravity tilt preservation (Eigen SparseLDLT).
     void optimizePoseGraph(
         std::vector<Eigen::Matrix3d>& R_list,
         std::vector<Eigen::Vector3d>& p_list,
         const std::vector<PoseGraphEdge>& edges,
-        const std::vector<Eigen::Vector3d>& gravity_body_down);
+        const std::vector<Eigen::Vector3d>& gravity_body_down,
+        const std::vector<uint8_t>* has_gravity_obs = nullptr);
 
     // Smoothly warps any timestamped pose using left-SE(3) corrections interpolated between keyframes.
     void warpPoseWithKeyframeCorrections(

@@ -1360,3 +1360,189 @@ TEST(VisualLidarBaTest, SingleValidObsTracksDoNotPolluteSchurComplement) {
     EXPECT_LT((stats.refined_t_cam_imu[0] - cams[0].t_cam_imu).norm(), 1e-6);
     EXPECT_LT(engine::logSO3(stats.refined_R_cam_imu[0] * cams[0].R_cam_imu.transpose()).norm(), 1e-6);
 }
+
+TEST(IeskfGravityAndDegeneracyTest, StaticInitLocksGravityAndCorridorDegeneracyPreservesImuPrediction) {
+    LioParams params;
+    const Eigen::Matrix3d R_true = Eigen::Matrix3d::Identity();
+    std::vector<Ros1ImuSample> static_imus;
+    for (int i = 0; i < 100; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = uint64_t(i) * 5'000'000ULL;
+        s.gyro = {0.0, 0.0, 0.0};
+        s.accel = {0.0, 0.0, 1.0};
+        static_imus.push_back(s);
+    }
+
+    NavState nav;
+    const auto init = initImuFromStatic(static_imus, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    ASSERT_TRUE(init.static_verified);
+    EXPECT_TRUE(nav.gravity_locked);
+    EXPECT_LT((nav.g - Eigen::Vector3d(0.0, 0.0, -params.gravity_mag)).norm(), 1e-9);
+
+    // Build a straight featureless corridor map (ground z = -1.5 + side wall y = +2.0)
+    // at 0.10 m spacing so each 0.40 m surfel voxel fits a valid plane; completely unconstrained along X!
+    VoxelSurfelMap corridor_map(0.4, 20, 0.10, 50'000);
+    std::vector<Eigen::Vector3d> map_pts;
+    for (int ix = -40; ix <= 40; ++ix) {
+        for (int iy = -15; iy <= 15; ++iy)
+            map_pts.emplace_back(0.10 * double(ix), 0.10 * double(iy), -1.5);
+        for (int iz = -15; iz <= 15; ++iz)
+            map_pts.emplace_back(0.10 * double(ix), 2.0, 0.10 * double(iz));
+    }
+    corridor_map.insert(map_pts);
+    corridor_map.finalizePlanes();
+
+    // Propagate forward at 1.0 m/s along X for 100 ms with calm IMU samples and scan observing corridor.
+    nav.v = Eigen::Vector3d(1.0, 0.0, 0.0);
+    std::deque<Ros1ImuSample> imu_buf;
+    const uint64_t t0 = 1'000'000'000ULL;
+    for (int i = 1; i <= 20; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = t0 + uint64_t(i) * 5'000'000ULL;
+        s.gyro = {0.0, 0.0, 0.0};
+        s.accel = {0.0, 0.0, 1.0};
+        imu_buf.push_back(s);
+    }
+
+    LivoxLidarScan scan;
+    scan.timebase_ns = t0;
+    const Eigen::Vector3d p_end_true(0.10, 0.0, 0.0);
+    for (const auto& pw : map_pts) {
+        if (std::abs(pw.x()) > 4.0)
+            continue;
+        const Eigen::Vector3d pl = R_true.transpose() * (pw - p_end_true);
+        if (pl.norm() < params.min_range_m || pl.norm() > params.max_range_m)
+            continue;
+        LivoxPoint lp;
+        lp.offset_time_ns = 95'000'000u;
+        lp.x = static_cast<float>(pl.x());
+        lp.y = static_cast<float>(pl.y());
+        lp.z = static_cast<float>(pl.z());
+        lp.tag = 0;
+        scan.points.push_back(lp);
+    }
+
+    uint64_t last_end = t0;
+    const auto upd = propagateDeskewAndUpdateIeskf(
+        scan, imu_buf, last_end, init.accel_scale, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        params, corridor_map, nav);
+    ASSERT_TRUE(upd.accepted);
+    EXPECT_TRUE(upd.degenerate_translation);
+    EXPECT_FALSE(upd.innovation_rejected);
+    // Locked gravity must remain invariant and longitudinal X position must stay true to IMU prediction.
+    EXPECT_LT((nav.g - Eigen::Vector3d(0.0, 0.0, -params.gravity_mag)).norm(), 1e-9);
+    EXPECT_NEAR(nav.p.x(), 0.10, 0.02);
+    EXPECT_NEAR(nav.p.y(), 0.0, 0.02);
+    EXPECT_NEAR(nav.p.z(), 0.0, 0.02);
+}
+
+TEST(LoopClosureAndGravityTest, PoseGraphSkipsUnobservedGravityAndClosesLargeDriftLoop) {
+    // 120-keyframe closed loop (~180 m) where odometry drifts by 3.0 m in X, -1.5 m in Y, 2.0 m in Z.
+    constexpr size_t N = 120;
+    std::vector<Eigen::Matrix3d> R_opt(N, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> p_opt(N);
+    std::vector<Eigen::Vector3d> grav_b(N, Eigen::Vector3d(0.0, 0.0, -1.0));
+    std::vector<uint8_t> has_grav(N, 1);
+    std::vector<PoseGraphEdge> edges;
+
+    for (size_t i = 0; i < N; ++i) {
+        const double frac = double(i) / double(N - 1);
+        const double ang = 2.0 * std::numbers::pi * frac;
+        const Eigen::Vector3d p_true(28.0 * (std::cos(ang) - 1.0), 28.0 * std::sin(ang), 0.0);
+        // Inject smooth cumulative drift (~3.9 m total at loop revisit).
+        p_opt[i] = p_true + Eigen::Vector3d(3.0 * frac, -1.5 * frac, 2.0 * frac);
+        // Corrupt gravity_body_down on unobserved keyframes — optimizePoseGraph must ignore them!
+        if (i % 2 == 1) {
+            grav_b[i] = Eigen::Vector3d(0.6, 0.0, -0.8);
+            has_grav[i] = 0;
+        }
+    }
+    for (size_t i = 0; i + 1 < N; ++i) {
+        PoseGraphEdge oe;
+        oe.from = i;
+        oe.to = i + 1;
+        oe.R_from_to = R_opt[i].transpose() * R_opt[i + 1];
+        oe.t_from_to = R_opt[i].transpose() * (p_opt[i + 1] - p_opt[i]);
+        oe.is_loop = false;
+        edges.push_back(oe);
+    }
+    // Add true loop edge closing kf (N-1) back onto kf 0 (0.0 m offset in ground truth vs 3.9 m drift!).
+    PoseGraphEdge le;
+    le.from = 0;
+    le.to = N - 1;
+    le.R_from_to = Eigen::Matrix3d::Identity();
+    le.t_from_to = Eigen::Vector3d::Zero();
+    le.info_r = 1.0 / (0.006 * 0.006);
+    le.info_t = 1.0 / (0.020 * 0.020);
+    le.is_loop = true;
+    edges.push_back(le);
+
+    optimizePoseGraph(R_opt, p_opt, edges, grav_b, &has_grav);
+
+    // GNC Cauchy schedule must close the 3.9 m drift cleanly to < 10 cm without tilting from unobserved keyframes!
+    EXPECT_LT((p_opt.back() - p_opt.front()).norm(), 0.10);
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_GT((R_opt[i] * Eigen::Vector3d::UnitZ()).z(), 0.999)
+            << "Keyframe " << i << " tilted despite unobserved gravity mask";
+    }
+}
+
+TEST(LoopClosureAndGravityTest, CoarseIcpRecoversLargeOffsetAndRejectsTwoPlaneCorridor) {
+    // 1. Recover 3.8 m offset in a 6-plane room with coarse-to-fine ICP (1.0 m coarse + 0.25 m fine).
+    std::vector<Eigen::Vector3d> big_room;
+    constexpr double kHalf = 6.0;
+    constexpr double kStep = 0.12;
+    for (double a = -kHalf; a <= kHalf; a += kStep) {
+        for (double b = -kHalf; b <= kHalf; b += kStep) {
+            big_room.emplace_back(a, b, -2.5);
+            big_room.emplace_back(a, b, 3.5);
+        }
+        for (double z = -2.5; z <= 3.5; z += kStep) {
+            big_room.emplace_back(-kHalf, a, z);
+            big_room.emplace_back(kHalf, a, z);
+            big_room.emplace_back(a, -kHalf, z);
+            big_room.emplace_back(a, kHalf, z);
+        }
+    }
+
+    VoxelSurfelMap coarse_map(1.0, 40, 0.15, 50'000);
+    coarse_map.insert(big_room);
+    coarse_map.finalizePlanes();
+    VoxelSurfelMap fine_map(0.25, 20, 0.08, 100'000);
+    fine_map.insert(big_room);
+    fine_map.finalizePlanes();
+
+    const Eigen::Matrix3d true_R = engine::expSO3(Eigen::Vector3d(0.01, -0.02, 0.04));
+    const Eigen::Vector3d true_t(2.6, -2.6, 0.3); // ~3.69 m total offset (> 3.5 m default gate!)
+    const auto sampled = voxelDownsample(big_room, 0.25);
+    std::vector<Eigen::Vector3d> src;
+    src.reserve(sampled.size());
+    for (const auto& pw : sampled)
+        src.push_back(true_R.transpose() * (pw - true_t));
+
+    // Default 3.5 m gate must reject, while coarse-to-fine 8.0 m gate must recover!
+    const auto tight = runPointToPlaneIcp(fine_map, src, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    EXPECT_FALSE(tight.accepted);
+    const auto coarse =
+        runPointToPlaneIcp(coarse_map, src, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 8.0, 0.35);
+    const auto refined =
+        runPointToPlaneIcp(fine_map, src, coarse.R_target_from_src, coarse.t_target_from_src, 8.0, 0.35);
+    ASSERT_TRUE(refined.accepted);
+    EXPECT_LT((refined.t_target_from_src - true_t).norm(), 0.05);
+
+    // 2. Two-plane straight corridor (ground + one side wall) must be rejected by eigenvalue ratio gate.
+    VoxelSurfelMap corr_map(0.25, 20, 0.08, 50'000);
+    std::vector<Eigen::Vector3d> corr_pts;
+    for (int ix = -20; ix <= 20; ++ix) {
+        for (int iy = -8; iy <= 8; ++iy)
+            corr_pts.emplace_back(0.2 * double(ix), 0.2 * double(iy), -1.5);
+        for (int iz = -8; iz <= 8; ++iz)
+            corr_pts.emplace_back(0.2 * double(ix), 2.5, 0.2 * double(iz));
+    }
+    corr_map.insert(corr_pts);
+    corr_map.finalizePlanes();
+    const auto corr_icp =
+        runPointToPlaneIcp(corr_map, corr_pts, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 8.0, 0.35);
+    EXPECT_FALSE(corr_icp.accepted);
+}

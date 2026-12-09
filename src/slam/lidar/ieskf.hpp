@@ -21,6 +21,7 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d ba = Eigen::Vector3d::Zero();
         Eigen::Vector3d g = Eigen::Vector3d(0.0, 0.0, -9.80665); // Z-up world gravity
         Eigen::Matrix<double, 18, 18> P = Eigen::Matrix<double, 18, 18>::Identity() * 1e-4;
+        bool gravity_locked = false;
     };
 
     struct ImuInitResult {
@@ -49,6 +50,8 @@ namespace lfs::slam::lidar {
 
     struct ScanUpdateResult {
         bool accepted = false;
+        bool degenerate_translation = false;
+        bool innovation_rejected = false;
         size_t inliers = 0;
         double rmse_m = 0.0;
         size_t extrapolated_imu_steps = 0;

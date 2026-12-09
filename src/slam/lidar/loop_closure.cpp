@@ -18,21 +18,28 @@ namespace lfs::slam::lidar {
         const VoxelSurfelMap& target_map,
         const std::vector<Eigen::Vector3d>& src_pts,
         const Eigen::Matrix3d& init_R,
-        const Eigen::Vector3d& init_t) {
+        const Eigen::Vector3d& init_t,
+        const double max_trans_corr_m,
+        const double max_rot_corr_rad) {
         IcpResult out;
         out.R_target_from_src = engine::orthonormalizeSO3(init_R);
         out.t_target_from_src = init_t;
         if (src_pts.size() < 200 || target_map.voxelCount() < 80)
             return out;
 
-        constexpr std::array<double, 2> kStages = {1.20, 0.50};
+        std::vector<double> stages;
+        if (max_trans_corr_m > 4.0)
+            stages = {3.00, 1.50, 0.75, 0.45};
+        else
+            stages = {1.20, 0.50};
         Eigen::Matrix<double, 6, 6> last_H = Eigen::Matrix<double, 6, 6>::Zero();
         std::vector<double> abs_res;
         abs_res.reserve(src_pts.size());
 
-        for (const double max_dist : kStages) {
+        for (const double max_dist : stages) {
             const double max_dist_sq = max_dist * max_dist;
             const double huber = 0.25 * max_dist;
+            const int search_rad = (max_dist > target_map.voxelSize() * 1.2) ? 3 : 1;
             for (int iter = 0; iter < 10; ++iter) {
                 Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
                 Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
@@ -41,7 +48,7 @@ namespace lfs::slam::lidar {
                 for (const auto& pb : src_pts) {
                     const Eigen::Vector3d pw = out.R_target_from_src * pb + out.t_target_from_src;
                     Eigen::Vector3d c, n;
-                    if (!target_map.findNearestPlane(pw, max_dist_sq, c, n))
+                    if (!target_map.findNearestPlane(pw, max_dist_sq, c, n, search_rad))
                         continue;
                     const double r = n.dot(pw - c);
                     const double ar = std::abs(r);
@@ -94,13 +101,15 @@ namespace lfs::slam::lidar {
         const double trans_corr = (out.t_target_from_src - init_t).norm();
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(last_H.bottomRightCorner<3, 3>());
         const double min_t_eig = eig_t.info() == Eigen::Success ? eig_t.eigenvalues()(0) : 0.0;
+        const double max_t_eig = eig_t.info() == Eigen::Success ? eig_t.eigenvalues()(2) : 0.0;
 
         out.accepted = (out.inliers >= 400 &&
                         out.inlier_ratio >= 0.32 &&
                         out.median_res <= 0.055 &&
-                        trans_corr < 3.5 &&
-                        rot_corr < 0.28 &&
-                        min_t_eig > 25.0);
+                        trans_corr < max_trans_corr_m &&
+                        rot_corr < max_rot_corr_rad &&
+                        min_t_eig > 35.0 &&
+                        min_t_eig > 0.03 * std::max(max_t_eig, 1.0));
         return out;
     }
 
@@ -110,7 +119,9 @@ namespace lfs::slam::lidar {
         const size_t min_kf_gap,
         const double max_xy_radius_m,
         IcpResult* icp_out,
-        bool* had_candidate_out) {
+        bool* had_candidate_out,
+        const double max_dz_m,
+        const double max_trans_corr_m) {
         if (had_candidate_out)
             *had_candidate_out = false;
         if (cur_id < min_kf_gap || cur_id >= lidar_kfs.size())
@@ -121,7 +132,7 @@ namespace lfs::slam::lidar {
         nearby.reserve(64);
         for (size_t j = 0; j + min_kf_gap <= cur_id; ++j) {
             const Eigen::Vector3d d = lidar_kfs[cur_id].p_WI - lidar_kfs[j].p_WI;
-            if (std::abs(d.z()) > 5.0)
+            if (std::abs(d.z()) > max_dz_m)
                 continue;
             const double d2 = d.x() * d.x() + d.y() * d.y();
             if (d2 < max_d2)
@@ -159,8 +170,11 @@ namespace lfs::slam::lidar {
         IcpResult best_icp;
         IcpResult last_icp;
         for (const size_t cand_j : cand_js) {
-            // Build local target submap in keyframe cand_j's local IMU frame.
+            // Build local fine (0.25 m) and optional coarse (1.0 m) target submaps in cand_j's IMU frame.
             VoxelSurfelMap submap(0.25, 20, 0.08, 120'000);
+            std::optional<VoxelSurfelMap> coarse_submap;
+            if (max_trans_corr_m > 4.0)
+                coarse_submap.emplace(1.0, 40, 0.15, 30'000);
             const Eigen::Matrix3d Rj_T = lidar_kfs[cand_j].R_WI.transpose();
             const Eigen::Vector3d& pj = lidar_kfs[cand_j].p_WI;
             const size_t j0 = cand_j > 5 ? cand_j - 5 : 0;
@@ -173,12 +187,40 @@ namespace lfs::slam::lidar {
                 for (const auto& pt : lidar_kfs[k].scan_imu_icp)
                     pts_j.push_back(R_jk * pt + t_jk);
                 submap.insert(pts_j);
+                if (coarse_submap)
+                    coarse_submap->insert(pts_j);
             }
             submap.finalizePlanes();
+            if (coarse_submap)
+                coarse_submap->finalizePlanes();
 
-            const Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
-            const Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
-            const auto icp = runPointToPlaneIcp(submap, lidar_kfs[cur_id].scan_imu_icp, init_R, init_t);
+            Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
+            Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
+            const double rot_gate = max_trans_corr_m > 4.0 ? 0.35 : 0.28;
+            Eigen::Matrix3d seed_R = init_R;
+            Eigen::Vector3d seed_t = init_t;
+            bool coarse_seeded = false;
+            if (coarse_submap && coarse_submap->voxelCount() >= 40) {
+                const auto coarse = runPointToPlaneIcp(
+                    *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, init_R, init_t, max_trans_corr_m, rot_gate);
+                if (coarse.t_target_from_src.allFinite() &&
+                    (coarse.t_target_from_src - init_t).norm() < max_trans_corr_m &&
+                    engine::logSO3(init_R.transpose() * coarse.R_target_from_src).norm() < rot_gate) {
+                    seed_R = coarse.R_target_from_src;
+                    seed_t = coarse.t_target_from_src;
+                    coarse_seeded = true;
+                }
+            }
+            const double fine_trans_gate = coarse_seeded ? std::min(max_trans_corr_m, 4.0) : max_trans_corr_m;
+            auto icp =
+                runPointToPlaneIcp(submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t, fine_trans_gate, rot_gate);
+            // Enforce total displacement gate relative to original odometry init_R/init_t, not just coarse seed.
+            if (icp.accepted) {
+                const double tot_t = (icp.t_target_from_src - init_t).norm();
+                const double tot_r = engine::logSO3(init_R.transpose() * icp.R_target_from_src).norm();
+                if (tot_t >= max_trans_corr_m || tot_r >= rot_gate)
+                    icp.accepted = false;
+            }
             last_icp = icp;
             if (!icp.accepted)
                 continue;
@@ -206,13 +248,17 @@ namespace lfs::slam::lidar {
         std::vector<Eigen::Matrix3d>& R_list,
         std::vector<Eigen::Vector3d>& p_list,
         const std::vector<PoseGraphEdge>& edges,
-        const std::vector<Eigen::Vector3d>& gravity_body_down) {
+        const std::vector<Eigen::Vector3d>& gravity_body_down,
+        const std::vector<uint8_t>* has_gravity_obs) {
         const size_t N = R_list.size();
         if (N < 3 || edges.empty())
             return;
         const int dim = int(6 * N);
 
-        for (int iter = 0; iter < 15; ++iter) {
+        for (int iter = 0; iter < 20; ++iter) {
+            // Graduated non-convexity Cauchy scale: lets valid meter-scale loops pull the graph
+            // together in early iterations before tightening to reject inconsistent outliers.
+            const double loop_cauchy = (iter < 6) ? 1e6 : ((iter < 12) ? 2500.0 : 25.0);
             std::vector<Eigen::Triplet<double>> triplets;
             triplets.reserve(edges.size() * 144 + N * 36);
             Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
@@ -228,8 +274,12 @@ namespace lfs::slam::lidar {
             for (int k = 0; k < 6; ++k)
                 triplets.emplace_back(k, k, 1e9);
 
-            // Gravity tilt anchor preserving Z-up leveling across loops.
+            // Gravity tilt anchor preserving Z-up leveling only on keyframes with calm IMU gravity.
             for (size_t i = 1; i < N; ++i) {
+                if (has_gravity_obs && (i >= has_gravity_obs->size() || (*has_gravity_obs)[i] == 0))
+                    continue;
+                if (i >= gravity_body_down.size() || gravity_body_down[i].squaredNorm() < 0.5)
+                    continue;
                 const Eigen::Vector3d z_w = R_list[i] * gravity_body_down[i];
                 const Eigen::Vector3d err = z_w - Eigen::Vector3d(0.0, 0.0, -1.0);
                 const Eigen::Matrix3d J_r = -R_list[i] * engine::skew(gravity_body_down[i]);
@@ -264,8 +314,7 @@ namespace lfs::slam::lidar {
                 double robust_w = 1.0;
                 if (e.is_loop) {
                     const double n2 = e.info_r * er.squaredNorm() + e.info_t * et.squaredNorm();
-                    constexpr double kCauchy = 25.0;
-                    robust_w = kCauchy / (kCauchy + n2);
+                    robust_w = loop_cauchy / (loop_cauchy + n2);
                 }
 
                 Eigen::Matrix<double, 6, 6> Ji = Eigen::Matrix<double, 6, 6>::Zero();
@@ -317,7 +366,7 @@ namespace lfs::slam::lidar {
                 p_list[i] += dp;
                 max_step = std::max(max_step, std::max(dth.norm(), dp.norm()));
             }
-            if (max_step < 1e-5)
+            if (iter >= 12 && max_step < 1e-5)
                 break;
         }
     }

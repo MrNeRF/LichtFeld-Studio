@@ -12,6 +12,7 @@
 #include <core/nn/models/moge_default.hpp>
 #include <core/path_utils.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
+#include <core/tensor/internal/memory_pool.hpp>
 #include <cuda_runtime.h>
 #include <popsift/features.h>
 #include <popsift/popsift.h>
@@ -362,6 +363,11 @@ namespace lfs::slam {
             if (!core::gpu_process_teardown_started()) {
                 for (cudaStream_t& stream : sift_streams) {
                     if (stream) {
+                        try {
+                            core::CudaMemoryPool::instance().release_stream(stream);
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): noexcept CUDA stream teardown
+                        }
                         (void)cudaStreamDestroy(stream);
                         stream = nullptr;
                     }
@@ -651,8 +657,14 @@ namespace lfs::slam {
             loaded_moge_weights.clear();
             moge_loaded.store(false, std::memory_order_release);
             if (moge_stream) {
-                if (!core::gpu_process_teardown_started())
+                if (!core::gpu_process_teardown_started()) {
+                    try {
+                        core::CudaMemoryPool::instance().release_stream(moge_stream);
+                    } catch (...) {
+                        // LFS-CENSUS-OK(empty-catch): noexcept CUDA stream teardown
+                    }
                     (void)cudaStreamDestroy(moge_stream);
+                }
                 moge_stream = nullptr;
             }
         }
