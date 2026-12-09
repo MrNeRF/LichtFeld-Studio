@@ -73,9 +73,10 @@ body { width: 100%; height: 100%; }
 
 .cs-lab-progress { position: relative; }
 .cs-lab-progress.pending { padding-left: 12dp; }
-.cs-spinner { display: block; position: absolute; box-sizing: border-box; width: 8dp; height: 8dp; border-width: 1dp; border-radius: 5dp; left: 3dp; top: 50%; margin-top: -4dp; }
+.cs-spinner { display: block; position: absolute; width: 10dp; height: 10dp; left: 2dp; top: 50%; margin-top: -5dp; }
+.cs-spinner > progress { width: 100%; height: 100%; fill-image: ../icon/gallery-progress-ring.png; }
 .cs-spinner.spinning { animation: cs-spinner-turn 0.9s linear-in-out infinite; }
-.cs-preview-spinner { left: auto; right: 7dp; top: 25dp; width: 10dp; height: 10dp; }
+.cs-preview-spinner { left: auto; right: 7dp; top: 25dp; width: 13dp; height: 13dp; }
 @keyframes cs-spinner-turn {
     from { transform: rotate(0deg); }
     25% { transform: rotate(90deg); }

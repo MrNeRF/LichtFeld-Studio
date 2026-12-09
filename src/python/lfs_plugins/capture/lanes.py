@@ -216,20 +216,31 @@ class LaneRenderer:
         hi = _percentile(values, 98.0)
         soft = _percentile(values, 12.0)
         duration = max(1e-6, t1 - t0)
+        def y_at(value):
+            fraction = min(1.0, max(0.0, (value - lo) / max(1e-6, hi - lo)))
+            return h - 2 - round(fraction * (h - 3))
+
+        threshold_y = y_at(soft)
+        start_x = self._x(samples[0][0], duration, w, t0)
+        end_x = self._x(samples[-1][0], duration, w, t0)
+        for x in range(start_x, end_x + 1):
+            if (x // 4) % 2 == 0:
+                self._set_px(buf, w, x, threshold_y, self.warning, 0.60)
+
         previous = None
         for timestamp, value in samples:
             x = self._x(timestamp, duration, w, t0)
-            fraction = min(1.0, max(0.0, (value - lo) / max(1e-6, hi - lo)))
-            y = h - 2 - round(fraction * (h - 3))
-            self._set_px(buf, w, x, y, self.warning if value < soft else self.primary, 0.95)
+            y = y_at(value)
             if previous is not None:
                 px, py = previous
                 last_y = py
                 for xx in range(px + 1, x + 1):
                     next_y = round(py + (y - py) * (xx - px) / (x - px))
+                    color = self.warning if next_y > threshold_y else self.text_dim
                     self._fill_rect(buf, w, h, xx, min(last_y, next_y), xx + 1,
-                                    max(last_y, next_y) + 1, self.primary, 0.85)
+                                    max(last_y, next_y) + 1, color, 0.85)
                     last_y = next_y
+            self._set_px(buf, w, x, y, self.warning if value < soft else self.text_dim, 0.95)
             previous = (x, y)
         self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
