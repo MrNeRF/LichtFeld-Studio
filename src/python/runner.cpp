@@ -2517,7 +2517,8 @@ def _lfs_format_code(code, comment_preamble):
                            const bool auto_start,
                            const std::filesystem::path& output_path,
                            const std::filesystem::path& calibration_path,
-                           const std::vector<std::filesystem::path>& mask_paths) {
+                           const std::vector<std::filesystem::path>& mask_paths,
+                           const bool append_videos) {
         if (paths.empty() && calibration_path.empty() && mask_paths.empty())
             return false;
         if (const auto init = ensure_initialized(); !init) {
@@ -2574,6 +2575,8 @@ def _lfs_format_code(code, comment_preamble):
                     PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
                     PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
                     PyObject* py_kwargs = PyDict_New();
+                    if (append_videos)
+                        PyDict_SetItemString(py_kwargs, "append_videos", Py_True);
                     if (!calib_utf8.empty()) {
                         PyObject* py_cal = PyUnicode_FromStringAndSize(calib_utf8.data(), static_cast<Py_ssize_t>(calib_utf8.size()));
                         PyDict_SetItemString(py_kwargs, "calibration_path", py_cal);

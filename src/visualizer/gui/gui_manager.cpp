@@ -9793,7 +9793,7 @@ namespace lfs::vis::gui {
             const std::vector<std::filesystem::path> capture_paths =
                 !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
             const bool ok = lfs::python::open_slam_capture(
-                capture_paths, e.auto_start, {}, e.calibration_path, e.mask_paths);
+                capture_paths, e.auto_start, {}, e.calibration_path, e.mask_paths, true);
             if (!ok) {
                 if (e.paths.size() > 1) {
                     LOG_WARN("Failed to open {} dropped capture files in Capture (first: {})",

@@ -54,6 +54,8 @@ def open_capture(
     initial_stage: int = 1,
     calibration_path: str = "",
     mask_paths: Sequence[str] = (),
+    *,
+    append_videos: bool = False,
 ) -> bool:
     """Open Capture, optionally loading a capture folder, video(s), calibration JSON, masks, or MCAP."""
     import lichtfeld as lf
@@ -66,6 +68,12 @@ def open_capture(
         lf.ui.set_main_panel_active_tab("lfs.capture_rail")
     except Exception:
         pass
+    if append_videos and path and not (auto_start or calibration_path or mask_paths) and st.source_kind == "video":
+        bundle = lf.slam.classify_capture_drop([path] if isinstance(path, str) else list(path))
+        if (bundle["videos"] and bundle["is_clean_slam_drop"] and
+                not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+            st.append_videos(bundle["videos"])
+            return True
     if path or calibration_path or mask_paths:
         st.open(
             path,

@@ -14,7 +14,7 @@ import lichtfeld as lf
 
 from ..panels import panel_class
 from ..types import Panel
-from . import controller as controller_mod
+from . import controller as controller_mod, open_capture
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -57,7 +57,8 @@ class CaptureRailPanel(Panel):
     def __init__(self):
         self._handle = None
         self._doc = None
-        self._shelf_sig = None
+        self._recent_rows = None
+        self._shelf_built = False
         self._clips_sig = None
         self._thumb_path = ""
 
@@ -70,18 +71,24 @@ class CaptureRailPanel(Panel):
 
         b("flow_text", self._flow_text)
         b("has_capture", lambda: bool(st().capture_path))
-        b("has_video_capture", lambda: st().source_kind == "video" and st().slam_phase == "ready")
+        b("has_video_capture", lambda: st().source_kind == "video")
         b("has_multi_video", lambda: len(st().clips) > 1)
         b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
-        b("has_recent", lambda: bool(st().recent_shelf()))
-        b("ready", lambda: st().status[1] == "done")
+        b("has_recent", lambda: bool(self._recent_rows))
+        b("recent_open", lambda: self._recent_rows is not None)
+        b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
+        b("loading", lambda: st().loading)
+        b("can_edit_videos", lambda: st().can_edit_videos())
+        b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
+        b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
+        b("ready", lambda: st().status[1] == "done" and not st().loading)
         for n in range(1, 6):
             idx = str(n)
             b("open" + idx, lambda n=n: st().stage == n and st().status[n] != "locked")
             b("done" + idx, lambda n=n: st().status[n] == "done")
             b("locked" + idx, lambda n=n: st().status[n] == "locked")
             b("ready" + idx, lambda n=n: st().status[n] == "ready")
-        b("busy1", lambda: st().status[1] == "busy")
+        b("busy1", lambda: st().loading)
         b("error1", lambda: st().status[1] == "error")
         b("running4", lambda: st().slam_phase in ("starting", "running", "finishing"))
         b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
@@ -92,6 +99,8 @@ class CaptureRailPanel(Panel):
         b("sum5", self._sum5)
 
         # Stage 1: Source
+        b("source_path", lambda: st().capture_path)
+        b("has_device_thumb", lambda: bool((st().metadata or {}).get("preview_image_path")))
         b("dev_name", self._dev_name)
         b("dev_product", self._dev_product)
         b("dev_serial", self._dev_serial)
@@ -210,17 +219,21 @@ class CaptureRailPanel(Panel):
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
         b("handoff_text", self._handoff_text)
-        b("can_train", lambda: st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
+        b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)
         b("handed_off", lambda: st().handoff_phase == "handed_off")
         b("export_note", self._export_note)
 
-        b("has_error", lambda: bool(st().error) or st().frame_preview_failed)
+        b("has_error", lambda: bool(st().error) or st().has_frame_preview_error)
+        b("close_label", lambda: lf.ui.tr("common.close"))
         b("error_text", lambda: st().error or (
-            lf.ui.tr("image_preview.load_failed") if st().frame_preview_failed else ""
+            lf.ui.tr("capture.err_frame_preview_unavailable") if st().has_frame_preview_error else ""
         ))
 
         events = {
+            "add_video_folder": lambda: st().add_video_folder(),
+            "toggle_recent": self._toggle_recent,
+            "dismiss_error": lambda: st().dismiss_error(),
             "stage1": lambda: st().open_stage(1),
             "stage2": lambda: st().open_stage(2),
             "stage3": lambda: st().open_stage(3),
@@ -288,7 +301,8 @@ class CaptureRailPanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
-        self._shelf_sig = None
+        self._recent_rows = None
+        self._shelf_built = False
         self._clips_sig = None
         self._thumb_path = ""
         s = controller_mod.get()
@@ -309,17 +323,18 @@ class CaptureRailPanel(Panel):
 
     def on_update(self, doc):
         s = controller_mod.get()
+        if self._recent_rows is not None:
+            if s.stage != 1 or s.loading:
+                self._recent_rows = None
+                s.touch(timeline=False)
+            elif not self._shelf_built and doc.get_element_by_id("cs-shelf") is not None:
+                self._build_shelf(doc, self._recent_rows)
+                self._shelf_built = True
         if not s.capture_path:
             self._clips_sig = None
-            rows = s.recent_shelf()
-            sig = tuple(r["path"] for r in rows)
-            if sig != self._shelf_sig:
-                self._build_shelf(doc, rows)
-                self._shelf_sig = sig
         else:
-            self._shelf_sig = None
             clips = list(getattr(s, "clips", ()) or ())
-            can_edit = s.slam_phase == "ready" and len(clips) > 1
+            can_edit = s.can_edit_videos()
             csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips), can_edit)
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit)
@@ -340,19 +355,20 @@ class CaptureRailPanel(Panel):
         el = doc.get_element_by_id("cs-clips")
         if el is None:
             return
-        if len(clips) <= 1:
-            el.set_inner_rml("")
-            return
         html = []
+        remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
         for i, c in enumerate(clips):
-            name = html_lib.escape(str(c.get("display_name") or PurePath(str(c.get("path", ""))).name))
+            path = str(c.get("path", ""))
+            title = html_lib.escape(path, quote=True)
+            name = html_lib.escape(str(c.get("display_name") or PurePath(path).name))
             w = int(c.get("width", 0) or 0)
             h = int(c.get("height", 0) or 0)
             dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
             meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
-            rm_btn = f'<button class="btn btn--secondary cs-clip-rm" id="cs-clip-rm-{i}">×</button>' if can_edit else ""
+            rm_btn = (f'<button type="button" class="cs-clip-rm" id="cs-clip-rm-{i}"'
+                      f' title="{remove}" aria-label="{remove}">×</button>') if can_edit else ""
             html.append(
-                f'<div class="cs-clip-row" id="cs-clip-{i}">'
+                f'<div class="cs-clip-row" id="cs-clip-{i}" title="{title}">'
                 f'<span class="cs-clip-idx">{i + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
                 f'<span class="cs-clip-meta">{meta}</span></div>'
@@ -371,6 +387,18 @@ class CaptureRailPanel(Panel):
                         ev.stop_propagation()
                         controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    def _toggle_recent(self):
+        s = controller_mod.get()
+        self._recent_rows = s.recent_shelf() if self._recent_rows is None else None
+        self._shelf_built = False
+        s.touch(timeline=False)
+
+    def _open_recent(self, path):
+        s = controller_mod.get()
+        self._recent_rows = None
+        s.touch(timeline=False)
+        open_capture(path, append_videos=True)
 
     def _build_shelf(self, doc, rows):
         el = doc.get_element_by_id("cs-shelf")
@@ -392,7 +420,7 @@ class CaptureRailPanel(Panel):
         for i, r in enumerate(rows):
             row = doc.get_element_by_id(f"cs-shelf-{i}")
             if row is not None:
-                row.add_event_listener("click", lambda _e, p=r["path"]: controller_mod.get().open(p))
+                row.add_event_listener("click", lambda _e, p=r["path"]: self._open_recent(p))
 
     @staticmethod
     def _toggle_visuals_drawer():
@@ -405,8 +433,9 @@ class CaptureRailPanel(Panel):
     def _flow_text() -> str:
         s = controller_mod.get()
         if not s.capture_path:
-            return "No capture"
-        return f"{s.stage}/5 · {controller_mod.STAGES[s.stage - 1]}"
+            return lf.ui.tr("capture.no_source")
+        stages = ("source", "range", "mask", "slam", "train")
+        return f"{s.stage}/5 · {lf.ui.tr('capture.stage_' + stages[s.stage - 1])}"
 
     @staticmethod
     def _dev_name() -> str:
@@ -424,13 +453,14 @@ class CaptureRailPanel(Panel):
             model = str((s.metadata or {}).get("device_model") or "MVP-S1")
             return f"Tersus {model} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
-            if len(s.clips) > 1:
-                kind = "Dual-fisheye rig" if s.lens_count > 1 else "Multi-video SLAM"
-                return f"{kind} · {len(s.clips)} videos"
-            return "Dual-fisheye video" if s.lens_count > 1 else "Video recording"
+            if s.is_fisheye and s.lens_count == 2:
+                return lf.ui.tr("capture.source_dual_fisheye")
+            if s.lens_count > 1:
+                return lf.ui.tr("capture.source_rig")
+            return lf.ui.tr("capture.source_video")
         if s.source_kind == "image_folder":
-            return f"Image folder · {s.frame_count:,} frames"
-        return "Reading capture…"
+            return lf.ui.tr("capture.source_image_folder")
+        return lf.ui.tr("capture.inspecting") if s.loading else ""
 
     @staticmethod
     def _dev_serial() -> str:
@@ -439,39 +469,40 @@ class CaptureRailPanel(Panel):
         sn = str(m.get("serial_number") or "")
         fw = str(m.get("firmware") or "")
         if sn and fw:
-            return f"SN {sn} · firmware {fw}"
+            return f"SN {sn} · FW {fw}"
         if sn:
             return f"SN {sn}"
-        return s.capture_path
+        return ""
 
     @staticmethod
     def _pill_cam() -> str:
         s = controller_mod.get()
         if not s.lenses:
             return "…"
-        l0 = s.lenses[0]
-        kind = "fisheye" if l0.get("is_fisheye") else "pinhole"
-        return f"{s.lens_count}× {l0['width']}×{l0['height']} {kind}"
+        resolutions = [f"{lens['width']}×{lens['height']}" for lens in s.lenses]
+        if len(set(resolutions)) == 1:
+            return f"{len(resolutions)}× {resolutions[0]}"
+        return " · ".join(resolutions)
 
     @staticmethod
     def _pill_calib() -> str:
         s = controller_mod.get()
         cal = str((s.metadata or {}).get("calibration_time") or "")
         if cal:
-            return f"Factory · {cal[:10]}"
-        return "Ready" if (s.report or {}).get("tracking_calibration_ready") else "Auto"
+            return lf.ui.tr("capture.calibration_factory").format(date=cal[:10])
+        return lf.ui.tr("status.ready" if (s.report or {}).get("tracking_calibration_ready") else "common.auto")
 
     @staticmethod
     def _pill_mount() -> str:
         s = controller_mod.get()
-        return "Calibrated" if (s.metadata or {}).get("imu_calibrated") else "Nominal"
+        return lf.ui.tr("capture.mount_calibrated" if (s.metadata or {}).get("imu_calibrated") else "capture.mount_nominal")
 
     @staticmethod
     def _pill_rtk() -> str:
         s = controller_mod.get()
         rtk = str((s.metadata or {}).get("rtk_fixed_ratio") or "")
         if not rtk or rtk.startswith("0.00"):
-            return "No fix"
+            return lf.ui.tr("capture.rtk_no_fix")
         return rtk
 
     @staticmethod
@@ -500,21 +531,19 @@ class CaptureRailPanel(Panel):
         dt = controller_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
         if dt:
             parts.append(dt)
-        if len(s.clips) > 1:
-            parts.append(f"{len(s.clips)} videos")
         if s.frame_count > 0:
-            unit = "pairs" if s.lens_count > 1 else "frames"
-            parts.append(f"{s.frame_count:,} {unit}")
+            key = "capture.frame_groups_count" if s.lens_count > 1 else "capture.frames_count"
+            parts.append(lf.ui.tr(key).format(count=f"{s.frame_count:,}"))
         return " · ".join(parts)
 
     @staticmethod
     def _source_note() -> str:
         s = controller_mod.get()
         if s.loading:
-            return "Indexing frames and device preview…"
+            return lf.ui.tr("capture.inspecting")
         if s.preview_cloud:
-            return f"Preview.pcd loaded ({s.preview_point_count / 1e6:.1f} M points) · scrub timeline to inspect"
-        return "Ready — scrub timeline or continue to Range."
+            return lf.ui.tr("capture.source_cloud_ready").format(count=f"{s.preview_point_count / 1e6:.1f}")
+        return ""
 
     @staticmethod
     def _sum1() -> str:
@@ -523,7 +552,8 @@ class CaptureRailPanel(Panel):
             return ""
         name = PurePath(s.capture_path).name
         if len(s.clips) > 1:
-            return f"{name} · {len(s.clips)} videos" if os.path.isdir(s.capture_path) else f"{len(s.clips)} videos"
+            count = lf.ui.tr("capture.videos_count").format(count=len(s.clips))
+            return f"{name} · {count}" if os.path.isdir(s.capture_path) else count
         if s.odometry:
             return f"{name} · {s.odometry['path_length_m']:.0f} m"
         return name

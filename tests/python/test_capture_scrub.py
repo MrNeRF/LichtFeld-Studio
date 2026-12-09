@@ -71,6 +71,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio._scrub_pool = Mock()
     studio._frame_worker_busy = False
     studio._ready_frame = None
+    studio.loading = False
     studio.frame_count = 3
     studio.frame = 1
     studio.frame_preview_failed = False

@@ -1,6 +1,6 @@
 /* Capture stage rail: palette-dependent roles using LichtFeld theme tokens. */
 .cs-rail-title { color: @{text}; }
-.cs-rail-flow, .cs-card-sum, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
+.cs-rail-flow, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
 .cs-pill-k, .cs-note, .cs-k, .cs-step-v, .cs-slam-msg, .cs-engine, .cs-result-dim { color: @{text_dim}; }
 
 .cs-card { background-color: @{surface}; border-color: @{border}; border-radius: @{radius.surface}dp; }
@@ -75,3 +75,8 @@
 .cs-step.step-on .cs-step-v { color: @{primary}; }
 .cs-result { color: @{text}; }
 .cs-error { color: @{error}; border-color: @{error}; border-radius: @{radius.control}dp; background-color: @{alpha(error,0.08)}; }
+
+.cs-clip-rm { color: @{error}; background-color: transparent; border-width: 0; }
+.cs-clip-rm:hover { background-color: @{alpha(error,0.12)}; }
+
+.cs-source-action.is-on { border-color: @{primary}; background-color: @{alpha(primary,0.22)}; }

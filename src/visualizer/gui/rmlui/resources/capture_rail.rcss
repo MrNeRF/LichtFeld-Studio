@@ -1,7 +1,7 @@
 /* Capture stage rail: layout only. Colours live in capture_rail.theme.rcss. */
 body { width: 100%; height: 100%; }
-#content-wrap { overflow: hidden auto; height: 100%; }
-#content { padding: 6dp 8dp 10dp 6dp; box-sizing: border-box; }
+#content-wrap { padding: 0; overflow: hidden auto; height: 100%; }
+#content { padding: 6dp 3dp 10dp; box-sizing: border-box; }
 .cs-rail { display: flex; flex-direction: column; gap: 4dp; }
 .cs-spacer { flex: 1 1 0; min-width: 4dp; }
 
@@ -11,13 +11,13 @@ body { width: 100%; height: 100%; }
 
 .cs-card { display: flex; flex-direction: column; border-width: 1dp; padding: 0; transition: border-color 0.16s quadratic-out, background-color 0.16s quadratic-out; }
 .cs-card.is-locked .cs-card-head { cursor: default; }
-.cs-card-head { display: flex; flex-direction: row; align-items: center; gap: 7dp; height: 26dp; padding: 0 9dp 0 7dp; cursor: pointer; }
-.cs-num { display: block; width: 18dp; height: 18dp; line-height: 18dp; text-align: center; font-size: 10dp; font-weight: 600; border-width: 1dp; }
+.cs-card-head { display: flex; flex-direction: row; align-items: center; gap: 7dp; min-height: 26dp; padding: 3dp 6dp; box-sizing: border-box; cursor: pointer; }
+.cs-num { display: block; flex-shrink: 0; width: 18dp; height: 18dp; line-height: 18dp; text-align: center; font-size: 10dp; font-weight: 600; border-width: 1dp; }
+.cs-card-caption { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .cs-card-title { font-size: 12dp; font-weight: 600; white-space: nowrap; flex-shrink: 0; }
-.cs-card-sum { font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; margin-left: 2dp; }
-.cs-card-subline { display: block; font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 9dp 7dp 32dp; margin-top: -4dp; cursor: pointer; }
+.cs-card-subline { display: block; font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-dot { display: block; width: 8dp; height: 8dp; flex-shrink: 0; border-width: 1dp; }
-.cs-card-body { display: flex; flex-direction: column; gap: 5dp; padding: 2dp 9dp 8dp 9dp; }
+.cs-card-body { display: flex; flex-direction: column; gap: 5dp; padding: 2dp 5dp 8dp; }
 
 .cs-primary { display: block; width: 100%; height: 26dp; line-height: 20dp; font-size: 12dp; font-weight: 600; margin-top: 2dp; box-sizing: border-box; }
 .cs-full { display: block; width: 100%; height: 24dp; box-sizing: border-box; }
@@ -26,14 +26,16 @@ body { width: 100%; height: 100%; }
 .cs-tool-btn { flex: 1 1 0; height: 22dp; line-height: 16dp; font-size: 10.5dp; padding: 0 4dp; }
 
 /* Source */
-.cs-drop { display: flex; flex-direction: column; align-items: center; padding: 12dp 8dp; border-width: 1dp; gap: 5dp; }
+.cs-source-action { display: flex; align-items: center; justify-content: center; flex: 0 0 32dp; width: 32dp; height: 25dp; padding: 0; }
+.cs-source-action img { width: 15dp; height: 15dp; pointer-events: none; }
+.cs-drop { display: flex; flex-direction: column; align-items: center; padding: 7dp 6dp; border-width: 1dp; gap: 5dp; }
 .cs-drop-title { font-size: 11.5dp; text-align: center; }
 .cs-drop-hint { font-size: 10dp; text-align: center; }
-.cs-drop-actions { width: 100%; margin-top: 4dp; }
+.cs-source-actions { justify-content: center; margin: 2dp 0; }
 .cs-section-label { display: block; font-size: 10dp; margin-top: 4dp; letter-spacing: 0.2dp; }
-.cs-shelf { display: flex; flex-direction: column; gap: 4dp; }
-.cs-shelf-row { display: flex; flex-direction: row; align-items: center; gap: 8dp; padding: 4dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out; }
-.cs-shelf-thumb { width: 44dp; height: 44dp; flex-shrink: 0; }
+.cs-shelf { display: flex; flex-direction: column; gap: 2dp; max-height: 150dp; overflow: hidden auto; }
+.cs-shelf-row { display: flex; flex-direction: row; align-items: center; gap: 6dp; padding: 2dp 4dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out; }
+.cs-shelf-thumb { width: 26dp; height: 26dp; flex-shrink: 0; }
 .cs-shelf-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .cs-shelf-name { font-size: 11.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-shelf-meta { font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -43,17 +45,18 @@ body { width: 100%; height: 100%; }
 .cs-clip-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .cs-clip-name { font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-clip-meta { font-size: 9.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cs-clip-rm { width: 18dp; height: 18dp; line-height: 16dp; padding: 0; font-size: 11dp; flex-shrink: 0; text-align: center; }
+.cs-clip-rm { width: 18dp; height: 18dp; line-height: 16dp; padding: 0; font-size: 14dp; flex-shrink: 0; text-align: center; cursor: pointer; }
 
 .cs-device { display: flex; flex-direction: row; gap: 8dp; align-items: center; }
 .cs-device-thumb { width: 52dp; height: 52dp; flex-shrink: 0; border-width: 1dp; }
-.cs-device-text { display: flex; flex-direction: column; min-width: 0; gap: 2dp; }
-.cs-device-name { font-size: 11.5dp; font-weight: 600; word-break: break-all; }
-.cs-device-product { font-size: 10.5dp; }
+.cs-device-text { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; gap: 2dp; }
+.cs-device-name { display: block; font-size: 11.5dp; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-device-product { display: block; font-size: 10.5dp; }
 .cs-device-serial { font-size: 10dp; }
 
-.cs-pills { display: flex; flex-direction: row; flex-wrap: wrap; gap: 4dp; }
-.cs-pill { display: inline-block; font-size: 11dp; padding: 2dp 7dp; border-width: 1dp; white-space: nowrap; }
+.cs-pills { margin-bottom: 6dp; display: flex; flex-direction: row; flex-wrap: wrap; gap: 4dp; }
+.cs-pill { display: inline-block; flex-shrink: 0; font-size: 10.5dp; padding: 2dp 5dp; border-width: 1dp; white-space: nowrap; }
+.cs-pill-cameras { flex-shrink: 1; min-width: 0; white-space: normal; }
 .cs-pill-k { font-size: 10.5dp; margin-right: 5dp; }
 .cs-facts { display: block; font-size: 11dp; }
 .cs-note { display: block; font-size: 10.5dp; }
@@ -98,4 +101,6 @@ body { width: 100%; height: 100%; }
 /* Train */
 .cs-result { display: block; font-size: 11.5dp; }
 .cs-result-dim { display: block; font-size: 10.5dp; }
-.cs-error { display: block; font-size: 10.5dp; padding: 6dp 8dp; border-width: 1dp; }
+.cs-error { display: flex; align-items: flex-start; gap: 6dp; font-size: 10.5dp; padding: 6dp 8dp; border-width: 1dp; }
+.cs-error-message { flex: 1; min-width: 0; }
+.cs-error-close { flex-shrink: 0; width: 20dp; height: 20dp; padding: 0; }

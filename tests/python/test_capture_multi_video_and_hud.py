@@ -567,6 +567,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl = ctrl_mod.CaptureController()
     ctrl.capture_path = "/tmp/sample.insv"
     ctrl.resolved_slam_path = "/tmp/sample.insv"
+    ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
     ctrl.start_slam()
 
@@ -653,11 +654,23 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     fake_lf.ui.request_redraw = lambda *_: None
 
     ctrl = ctrl_mod.CaptureController()
-    ctrl.pool = SimpleNamespace(submit=lambda _fn: SimpleNamespace(add_done_callback=lambda _cb: None))
+    src = SimpleNamespace(kind="video", lens_count=2, duration=1.0, frame_count=lambda _: 24)
+    paths = [str(v1.resolve()), str(v2.resolve())]
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(reset=lambda _: None)
+    fake_lf.Tensor = SimpleNamespace(full=lambda shape, *_a, **_kw: SimpleNamespace(shape=shape))
+    ctrl._sync_range_fields = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl._start_background_analysis = Mock()
+    job = Mock()
+    job.result.return_value = (src, {}, [], [], None, (None, None), paths[0], {}, paths, [])
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    ctrl.request_frame_decode = Mock()
     ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
+    assert ctrl.calibration_path == "" and ctrl.loading
+    assert ctrl._poll_jobs()
 
     assert ctrl.calibration_path == str(calib.resolve())
-    assert ctrl.video_paths == [str(v1.resolve()), str(v2.resolve())]
+    assert ctrl.video_paths == paths
     assert len(ctrl.dropped_mask_paths) == 2
 
     # Dropping an updated calibration JSON onto an active session preserves loaded videos.
@@ -675,6 +688,52 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     assert kwargs["calibration"] == str(calib2.resolve())
     assert len(loaded_static_files) == 1
     assert len(loaded_mask_dirs) == 1
+
+
+@pytest.mark.parametrize("from_recents", [False, True])
+def test_capture_video_drop_and_recents_append_to_active_source(capture_modules, monkeypatch, from_recents):
+    controller = capture_modules.controller.CaptureController()
+    controller.source_kind = "video"
+    controller.slam_phase = "ready"
+    controller.video_paths = [str(Path("rig.insv").resolve())]
+    controller.open = Mock()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: controller)
+    bundle = dict(videos=["single.mp4"], mcap=[], image_sequences=[], calibration="", masks=[],
+                  is_clean_slam_drop=True)
+    capture_modules.lf.slam = SimpleNamespace(classify_capture_drop=Mock(return_value=bundle))
+    capture = importlib.import_module(capture_modules.controller.__package__)
+
+    if from_recents:
+        capture_modules.rail.CaptureRailPanel()._open_recent("single.mp4")
+    else:
+        capture.open_capture("single.mp4", append_videos=True)
+
+    controller.open.assert_called_once_with(
+        [controller.video_paths[0], str(Path("single.mp4").resolve())],
+        calibration_path="", mask_paths=[],
+    )
+
+
+def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.source = source = object()
+    ctrl.capture_path = "original.insv"
+    ctrl.status[1] = "done"
+    ctrl.range_in = 0.25
+    ctrl._confirm_source_change = lambda action: action()
+    ctrl.close_capture = Mock()
+    job = Mock()
+    job.result.side_effect = RuntimeError("Incompatible source")
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    path = tmp_path / "replacement.mp4"
+    path.touch()
+
+    ctrl.open(str(path))
+    assert ctrl._poll_jobs()
+    assert ctrl.source is source and ctrl.capture_path == "original.insv"
+    assert ctrl.status[1] == "done" and not ctrl.loading and ctrl.range_in == 0.25
+    ctrl.close_capture.assert_not_called()
 
 
 def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):

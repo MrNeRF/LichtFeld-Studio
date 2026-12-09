@@ -82,8 +82,6 @@ class CaptureController(SlamHandoffMixin):
         self._last_mask_key = 0.0
         self._pointer_in_timeline = False
         self._cli_output_path = ""
-        self._auto_start_after_load = False
-        self._initial_stage_after_load = 1
         self.reset()
 
     def ensure_hooks(self) -> None:
@@ -145,6 +143,7 @@ class CaptureController(SlamHandoffMixin):
         self.playhead = 0.0
         self.frame = 0
         self.frame_preview_failed = False
+        self._frame_preview_error_dismissed = False
         self.displayed: tuple[int, lf.Tensor | None, lf.Tensor | None] = (-1, None, None)
 
         # Canonical CaptureRange
@@ -308,39 +307,93 @@ class CaptureController(SlamHandoffMixin):
             return
         self.open(picked if len(picked) > 1 else picked[0])
 
-    def add_videos(self) -> None:
-        if self.slam_phase != "ready" or self.source_kind != "video":
-            return
-        from . import pick_capture_paths
+    def can_edit_videos(self) -> bool:
+        return self.source_kind == "video" and self.slam_phase == "ready" and not self._source_change_blocked()
 
-        picked = pick_capture_paths()
-        if not picked:
+    def add_videos(self) -> None:
+        if self.can_edit_videos():
+            from . import pick_capture_paths
+
+            self.append_videos(pick_capture_paths())
+
+    def add_video_folder(self) -> None:
+        if not self.can_edit_videos():
             return
-        existing = list(self.video_paths) if self.video_paths else ([self.capture_path] if self.capture_path else [])
-        seen = {os.path.abspath(logical_path(p)) for p in existing}
-        added: list[str] = []
-        for raw in picked:
-            norm = os.path.abspath(logical_path(raw))
-            if Path(norm).suffix.lower() == ".mcap":
-                continue
-            if norm not in seen:
-                seen.add(norm)
-                added.append(norm)
-        if not added:
+        path = lf.ui.open_folder_dialog()
+        if path:
+            videos = lf.slam.discover_video_files(path)
+            if videos:
+                self.append_videos(videos)
+            else:
+                self.error = lf.ui.tr("capture.folder_no_videos")
+                self.touch()
+
+    def append_videos(self, picked: Sequence[str]) -> None:
+        if not self.can_edit_videos():
+            self.error = lf.ui.tr("runtime.import_scene_busy")
+            self.touch()
             return
-        merged = existing + added
-        self.open(merged if len(merged) > 1 else merged[0])
+        existing = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        merged = list(existing)
+        seen = {os.path.normcase(os.path.abspath(logical_path(path))) for path in existing}
+        for path in picked:
+            normalized = os.path.abspath(logical_path(path))
+            key = os.path.normcase(normalized)
+            if Path(normalized).suffix.lower() != ".mcap" and key not in seen:
+                seen.add(key)
+                merged.append(normalized)
+        if merged != existing:
+            self.open(merged if len(merged) > 1 else merged[0],
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths)
 
     def remove_video(self, index: int) -> None:
-        if self.slam_phase != "ready" or len(self.video_paths) <= 1:
+        if not self.can_edit_videos():
             return
-        idx = int(index)
-        if not (0 <= idx < len(self.video_paths)):
+        paths = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        if not (0 <= index < len(paths)):
             return
-        remaining = [p for i, p in enumerate(self.video_paths) if i != idx]
-        if not remaining:
+        del paths[index]
+        if paths:
+            self.open(paths if len(paths) > 1 else paths[0],
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths)
+        else:
+            self._confirm_source_change(self.close_capture)
+
+    @staticmethod
+    def _default_mask_presets(is_fisheye: bool) -> dict[str, bool]:
+        return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
+
+    def _source_change_blocked(self) -> bool:
+        return (self.loading or self.export_frames_future is not None or self.slam_phase in ("starting", "running", "finishing")
+                or self.handoff_phase in ("exporting", "loading", "settling"))
+
+    def _confirm_source_change(self, action) -> None:
+        source = self.source
+        if self._source_change_blocked():
+            self.error = lf.ui.tr("runtime.import_scene_busy")
+            self.touch()
             return
-        self.open(remaining if len(remaining) > 1 else remaining[0])
+        has_edits = source is not None and (
+            (self.slam_phase == "done" and self.handoff_phase != "handed_off")
+            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all"
+            or self.mask_presets != self._default_mask_presets(self.is_fisheye)
+            or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
+            or self._active_range_job_lens is not None or any(x is not None for x in self.static_paint)
+            or self.frame_add or self.frame_erase
+        )
+        if not has_edits:
+            action()
+            return
+
+        tr = lf.ui.tr
+        discard = tr("exit_popup.discard")
+
+        def confirm(button):
+            if button == discard and self.source is source and not self._source_change_blocked():
+                action()
+
+        lf.ui.confirm_dialog(tr("capture.stage_source"), tr("exit_popup.unsaved_warning"),
+                             [discard, tr("common.cancel")], confirm)
 
     def active_clip_index(self) -> int:
         if len(self.clips) <= 1:
@@ -365,6 +418,10 @@ class CaptureController(SlamHandoffMixin):
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
         if not has_primary and self.capture_path:
+            if self._source_change_blocked():
+                self.error = lf.ui.tr("runtime.import_scene_busy")
+                self.touch()
+                return
             if calibration_path:
                 self.calibration_path = os.path.abspath(logical_path(str(calibration_path)))
             if mask_paths:
@@ -376,10 +433,14 @@ class CaptureController(SlamHandoffMixin):
             self.touch()
             return
 
-        if self.session is not None and self.snap.get("running"):
-            self.stop_slam()
+        paths = tuple(path) if isinstance(path, (list, tuple)) else path
+        masks = tuple(mask_paths or ())
+        self._confirm_source_change(
+            lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks)
+        )
+
+    def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths) -> None:
         self.ensure_hooks()
-        self.close_capture()
 
         resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
         resolved_masks: list[str] = [
@@ -408,7 +469,16 @@ class CaptureController(SlamHandoffMixin):
                     b_mcap = list(bundle.get("mcap", []) or [])
                     b_seq = list(bundle.get("image_sequences", []) or [])
                     if b_videos:
-                        raw_list = b_videos
+                        # Keep explicit selections in timeline order. The classifier
+                        # naturally sorts expanded folder contents.
+                        order = {
+                            os.path.normcase(os.path.abspath(logical_path(p))): i
+                            for i, p in enumerate(raw_list)
+                        }
+                        raw_list = sorted(
+                            b_videos,
+                            key=lambda p: order.get(os.path.normcase(os.path.abspath(logical_path(p))), len(order)),
+                        )
                     elif b_mcap:
                         raw_list = b_mcap
                     elif b_seq:
@@ -423,7 +493,8 @@ class CaptureController(SlamHandoffMixin):
                     n = os.path.abspath(logical_path(item))
                     if not Path(n).exists():
                         self.error = lf.ui.tr("capture.err_not_found").format(path=n)
-                        self.status[1] = "error"
+                        if self.source is None:
+                            self.status[1] = "error"
                         self.touch()
                         return
                     if Path(n).suffix.lower() == ".mcap":
@@ -443,33 +514,27 @@ class CaptureController(SlamHandoffMixin):
 
         if not multi_paths and not Path(norm).exists():
             self.error = lf.ui.tr("capture.err_not_found").format(path=norm)
-            self.status[1] = "error"
+            if self.source is None:
+                self.status[1] = "error"
             self.touch()
             return
 
-        self.capture_path = norm
-        self.calibration_path = resolved_calib
-        self.dropped_mask_paths = resolved_masks
-        self.video_paths = list(multi_paths)
-        self._cli_output_path = str(output_path or "")
-        self._auto_start_after_load = bool(auto_start)
-        self._initial_stage_after_load = int(max(1, min(4, initial_stage)))
-        self.stage = 1
-        self.status[1] = "busy"
+        if self.source is None:
+            self.close_capture()
+            self.capture_path = norm
+            self.status[1] = "busy"
         self.loading = True
-        self.timeline_visible = True
-        self.timeline_mode = "range"
-        if not multi_paths:
-            prefs.record_recent_capture(norm)
+        self.error = ""
 
         try:
             lf.ui.set_main_panel_active_tab("lfs.capture_rail")
             lf.ui.set_panel_enabled("lfs.capture_timeline", True)
             lf.ui.set_bottom_dock_collapsed(False)
             lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
-            lf.ui.set_bottom_dock_height(DOCK_HEIGHT_RANGE, 0)
             self._applied_timeline = True
-            self._applied_dock_height = DOCK_HEIGHT_RANGE
+            if self.source is None:
+                lf.ui.set_bottom_dock_height(DOCK_HEIGHT_RANGE, 0)
+                self._applied_dock_height = DOCK_HEIGHT_RANGE
         except Exception:
             pass
 
@@ -501,7 +566,7 @@ class CaptureController(SlamHandoffMixin):
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self._jobs["open"] = fut
+        self._jobs["open"] = (fut, norm, not multi_paths, initial_stage, auto_start, output_path, resolved_calib, resolved_masks)
         self.touch()
 
     def _start_background_analysis(self) -> None:
@@ -526,6 +591,8 @@ class CaptureController(SlamHandoffMixin):
             if self.is_fisheye and self.frame_count >= 16:
                 occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
                 def _apply_occ(occ_val=occ):
+                    if self.source is not src:
+                        return
                     self.occluders = occ_val
                     self._update_coverage()
                     self.wells_rev += 1
@@ -541,61 +608,89 @@ class CaptureController(SlamHandoffMixin):
 
     def _poll_jobs(self) -> bool:
         changed = False
-        job = self._jobs.get("open")
-        if job is not None and job.done():
+        pending_open = self._jobs.get("open")
+        if pending_open is not None and pending_open[0].done():
             self._jobs.pop("open")
+            job, path, remember, initial_stage, auto_start, output_path, calibration_path, mask_paths = pending_open
+            previous_source = self.source
             try:
                 src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = job.result()
+                duration = float(src.duration)
+                source_kind = str(src.kind).split(".")[-1].lower()
+                frame_count = int(src.frame_count(0))
+                capture_range = lf.capture.CaptureRange()
+                capture_range.reset(duration)
+                circles = [None, None]
+                lens_count = max(1, int(src.lens_count))
+                for lens in range(min(2, lens_count)):
+                    spec = lenses[lens] if lens < len(lenses) else None
+                    frame = first[lens]
+                    h, w = (int(frame.shape[0]), int(frame.shape[1])) if frame is not None else (mk.PREVIEW_PX, mk.PREVIEW_PX)
+                    if spec is not None and spec.get("is_fisheye", False):
+                        circles[lens] = mk.lens_circle(
+                            float(spec["cx"]), float(spec["cy"]), int(spec["width"]), int(spec["height"]), w, h
+                        )
+                    else:
+                        circles[lens] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
+                is_fisheye = any(bool(lens.get("is_fisheye", False)) for lens in lenses)
+                suggestion = None
+                if odo is not None and odo.get("at_rest_spans"):
+                    a, b = odo["at_rest_spans"][0]
+                    suggestion = (float(a), float(b))
+                if previous_source is not None:
+                    self.close_capture()
+            except Exception as error:
+                self.loading = False
+                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
+                if previous_source is None:
+                    self.status[1] = "error"
+            else:
+                self.capture_path = path
+                self.calibration_path = calibration_path
+                self.dropped_mask_paths = mask_paths
+                self._cli_output_path = str(output_path or "")
                 self.source = src
-                self.source_kind = str(src.kind).split(".")[-1].lower()
+                self.source_kind = source_kind
                 self.metadata = meta
                 self.lenses = lenses
                 self.video_paths = vpaths
                 self.clips = clips
-                self.lens_count = max(1, int(src.lens_count))
-                self.is_fisheye = any(bool(l.get("is_fisheye", False)) for l in lenses)
-                self.frame_count = int(src.frame_count(0))
-                self.duration = float(src.duration)
+                self.lens_count = lens_count
+                self.is_fisheye = is_fisheye
+                self.frame_count = frame_count
+                self.duration = duration
                 self.frame_times = times
                 self.odometry = odo
                 self.resolved_slam_path = resolved
                 self.report = rep
-                self.capture_range = lf.capture.CaptureRange()
-                self.capture_range.reset(self.duration)
-                self._sync_range_fields()
-                if odo is not None and odo.get("at_rest_spans"):
-                    a, b = odo["at_rest_spans"][0]
-                    self.suggestion = (float(a), float(b))
-                self.mask_presets["circle"] = self.is_fisheye
-                self.mask_presets["rim"] = self.is_fisheye
-                for lens in range(min(2, self.lens_count)):
-                    L = lenses[lens] if lens < len(lenses) else None
-                    frame_t = first[lens]
-                    fh, fw = (int(frame_t.shape[0]), int(frame_t.shape[1])) if frame_t is not None else (mk.PREVIEW_PX, mk.PREVIEW_PX)
-                    if L is not None and L.get("is_fisheye", False):
-                        self.circles[lens] = mk.lens_circle(
-                            float(L["cx"]), float(L["cy"]), int(L["width"]), int(L["height"]), fw, fh
-                        )
-                    else:
-                        self.circles[lens] = lf.Tensor.full([fh, fw], 255.0, dtype="uint8", device="cpu")
-                self._accept_frame_preview(src, 0, *first)
-                self._update_coverage()
-                self.lanes_rev += 1
-                self.range_rev += 1
+                self.capture_range = capture_range
+                self.suggestion = suggestion
+                self.mask_presets = self._default_mask_presets(self.is_fisheye)
+                self.circles = circles
                 self.loading = False
                 self.status[1] = "done"
-                for s in (2, 3, 4):
-                    self.status[s] = "ready"
-                self._start_background_analysis()
-                if self._initial_stage_after_load > 1:
-                    self.open_stage(self._initial_stage_after_load)
-                if self._auto_start_after_load:
-                    self._auto_start_after_load = False
-                    self.start_slam()
-            except Exception as error:
-                self.loading = False
-                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
-                self.status[1] = "error"
+                for stage in (2, 3, 4):
+                    self.status[stage] = "ready"
+                try:
+                    self._sync_range_fields()
+                    self._accept_frame_preview(src, 0, *first)
+                    if source_kind == "video" and self.frame_preview_failed:
+                        self.request_frame_decode(0)
+                    self._update_coverage()
+                    self.lanes_rev += 1
+                    self.range_rev += 1
+                    self._start_background_analysis()
+                    if initial_stage > 1:
+                        self.open_stage(min(4, int(initial_stage)))
+                    if auto_start:
+                        self.start_slam()
+                except Exception as error:
+                    self.error = lf.ui.tr("capture.err_activate_failed").format(error=error)
+                if remember:
+                    try:
+                        prefs.record_recent_capture(path)
+                    except OSError as error:
+                        lf.log.warn(f"Capture: could not save recent source ({error})")
             changed = True
 
         job = self._jobs.get("cloud")
@@ -721,6 +816,8 @@ class CaptureController(SlamHandoffMixin):
 
     # ------------------------------------------------------------------ Stage Navigation
     def open_stage(self, n: int) -> None:
+        if self.loading:
+            return
         n = int(n)
         if self.status.get(n) == "locked":
             return
@@ -763,6 +860,15 @@ class CaptureController(SlamHandoffMixin):
         self.excluded = [(float(sp.start), float(sp.end)) for sp in self.capture_range.excluded_spans]
         self.range_rev += 1
         self.lanes_rev += 1
+
+    @property
+    def has_frame_preview_error(self) -> bool:
+        return self.frame_preview_failed and not self._frame_preview_error_dismissed
+
+    def dismiss_error(self) -> None:
+        self.error = ""
+        self._frame_preview_error_dismissed = self.frame_preview_failed
+        self.touch(timeline=False)
 
     def request_frame_decode(self, idx: int) -> None:
         source = self.source
@@ -818,6 +924,7 @@ class CaptureController(SlamHandoffMixin):
             if index != self.frame or self.frame_preview_failed:
                 return False
             self.frame_preview_failed = True
+            self._frame_preview_error_dismissed = False
             return True
         # Range scrubbing can display the latest decoded image while the
         # playhead moves. Mask controls require the exact selected frame.
@@ -832,7 +939,7 @@ class CaptureController(SlamHandoffMixin):
         return True
 
     def seek(self, seconds: float) -> None:
-        if self.source is None or self.frame_count <= 0:
+        if self.loading or self.source is None or self.frame_count <= 0:
             return
         self.playhead = float(max(0.0, min(self.duration, seconds)))
         idx = int(self.source.nearest_frame(0, self.playhead))
