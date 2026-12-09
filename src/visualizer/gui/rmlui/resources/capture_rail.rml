@@ -88,7 +88,7 @@
       <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
         <div id="cs-range-clips" class="cs-clips" data-if="has_multi_video"></div>
         <div class="cs-kv-row">
-          <div class="cs-kv"><span class="cs-k">@tr:video_extractor.frames_unit</span><span class="cs-v">{{range_total}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:status_bar.slam_frames</span><span class="cs-v">{{range_total}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
           <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" title="@tr:capture.btn_reset"><img src="../icon/reset.png"/></button>
         </div>
