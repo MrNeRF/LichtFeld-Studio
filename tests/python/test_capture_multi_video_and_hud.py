@@ -8,6 +8,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -277,6 +278,37 @@ def test_legacy_preferences_migrate_to_capture_json(tmp_path, monkeypatch):
     assert loaded["use_legacy_windows"] is True
     assert loaded["recent_captures"] == ["/tmp/sample_a.mp4", "/tmp/sample_b.mp4"]
     assert (tmp_path / "capture.json").is_file()
+
+
+def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
+    fallback = object()
+    fresh = object()
+    first, second = Mock(), Mock()
+    first.snapshot.side_effect = [
+        SimpleNamespace(revision=1), SimpleNamespace(revision=2, error="seek failed"),
+    ]
+    second.snapshot.side_effect = [
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=2, error="", lens_count=1, loading=False,
+                        preview=[Mock(cpu=Mock(return_value=fresh))]),
+    ]
+    first.has_pending_seek.return_value = second.has_pending_seek.return_value = False
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=Mock(side_effect=[first, second]))
+    source = Mock()
+    source.clip_index_for_frame.return_value = 0
+    source.nearest_frame.side_effect = lambda _lens, ts: ts
+    source.read_preview.return_value = fallback
+    panel = capture_modules.timeline.CaptureTimelinePanel
+
+    samples = list(panel._film_samples(source, [{"path": "clip.insv", "start_time": 0}],
+                                       1, [(0, 0.1), (1, 0.5)], Event()))
+
+    assert samples == [(0, [fallback]), (1, [fresh])]
+    second.seek.assert_called_once_with(0.5, approximate=True)
+    source.read_preview.assert_called_once_with(0, 0.1, 160)
+    first.close.assert_called_once()
+    second.close.assert_called_once()
 
 
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
