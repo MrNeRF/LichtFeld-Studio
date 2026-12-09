@@ -248,7 +248,6 @@ class CaptureTimelinePanel(Panel):
         dock.set_class("cs-dock--match", s.timeline_mode == "match")
         dock.set_class("cs-dock--short", H < 145 * scale)
         dock.set_class("cs-dock--minimal", H < 108 * scale)
-        dock.set_class("cs-dock--tall", H >= 340 * scale)
         well_h = max(40.0, H - (0.0 if compact else 19.0 * scale))
         chrome_h = (18.0 + (16.0 if has_footer else 0.0)) * scale
         gap = 6.0 * scale if wells_n == 2 else 0.0
@@ -279,6 +278,25 @@ class CaptureTimelinePanel(Panel):
         self._lane_keys = {}
         self._request_update()
 
+    def _scrub_tile(self, s, lens, snapshot):
+        if self._film_source is not s.source or not self._film or lens >= len(self._film):
+            return None
+        start, end = self._view(s)
+        if self._film_view != (start, end) or end <= start:
+            return None
+        row = self._film[lens]
+        step = (end - start) / max(1, len(row))
+        nearest = min(len(row) - 1, max(0, int((s.playhead - start) / step)))
+        if nearest < 0 or row[nearest] is None:
+            return None
+        if snapshot is not None and self._transport_clip is not None:
+            clip_start = float(s.clips[self._transport_clip]["start_time"])
+            snapshot_error = abs(s.playhead - clip_start - snapshot.timestamp)
+            tile_error = abs(s.playhead - (start + (nearest + 0.5) * step))
+            if snapshot_error <= max(0.10, tile_error):
+                return None
+        return row[nearest]
+
     def _well_image(self, s, lens: int):
         mode = s.timeline_mode
         if mode == "match":
@@ -286,6 +304,14 @@ class CaptureTimelinePanel(Panel):
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
         scrub_active = self._drag is not None and self._drag[0] == "scrub"
         snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active or self._awaiting_exact) else None
+        if mode == "range" and scrub_active:
+            tile = self._scrub_tile(s, lens, snapshot)
+            if tile is not None:
+                key = ("film-scrub", s.source, id(tile), lens)
+                if key == self._well_key[lens]:
+                    return key, None, self._well_aspect[lens]
+                aspect = float(tile.shape[1]) / max(1.0, float(tile.shape[0]))
+                return key, tile, aspect
         if snapshot is not None and lens < snapshot.lens_count:
             key = ("transport", self._transport, snapshot.revision, lens)
             if key == self._well_key[lens]:
@@ -510,8 +536,12 @@ class CaptureTimelinePanel(Panel):
         if not rows:
             return []
         n = len(rows[0])
-        aspect = (1.0 if lens.get("is_fisheye") else
-                  max(1, lens.get("width", 1)) / max(1, lens.get("height", 1)))
+        aspect = 1.0
+        if not lens.get("is_fisheye"):
+            frame = next((frame for frame in rows[0] if frame is not None), None)
+            width_px, height_px = ((frame.shape[1], frame.shape[0]) if frame is not None
+                                   else (lens.get("width", 1), lens.get("height", 1)))
+            aspect = max(1, width_px) / max(1, height_px)
         pitch = max(1.0, (height - 2) * aspect + 2.0)
         count = min(n, max(1, round(width / pitch)))
         slots = []

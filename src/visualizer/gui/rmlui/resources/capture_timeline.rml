@@ -46,45 +46,47 @@
         <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
         <span class="cs-tdim" data-if="!show_chip">{{right_text}}</span>
       </div>
-      <div class="cs-stack">
-        <div class="cs-lane cs-lane-film" data-if="show_film">
-          <span class="cs-lab">@tr:capture.lane_lens1</span>
-          <div id="cs-tex-film" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-film" data-if="show_film2">
-          <span class="cs-lab">@tr:capture.lane_lens2</span>
-          <div id="cs-tex-film2" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-motion">
-          <span class="cs-lab">@tr:capture.lane_motion</span>
-          <div id="cs-tex-motion" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
-          <span class="cs-lab">@tr:capture.lane_sharpness</span>
-          <div id="cs-tex-sharp" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
-          <span class="cs-lab">@tr:capture.lane_mask</span>
-          <div id="cs-tex-mask" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-range" data-if="show_range">
-          <span class="cs-lab">@tr:capture.lane_range</span>
-          <div id="cs-tex-range" class="cs-tex"></div>
-        </div>
-        <div class="cs-lane cs-lane-slam" data-if="show_slam_lane">
-          <span class="cs-lab">SLAM</span>
-          <div id="cs-tex-slam" class="cs-tex"></div>
-        </div>
-        <div id="cs-texcol" class="cs-track-overlay">
-          <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
-          <div id="cs-hit" class="cs-hit"></div>
-          <div id="cs-inset" class="cs-inset">
-            <div id="cs-inset-tex" class="cs-inset-tex"></div>
-            <span class="cs-inset-label">{{inset_text}}</span>
+      <div class="cs-stack" data-class-has-film="show_film" data-class-has-second-film="show_film2" data-class-has-range="show_range" data-class-has-mask="show_mask_lane">
+        <div class="cs-tracks">
+          <div class="cs-lane cs-lane-film" data-if="show_film">
+            <span class="cs-lab">@tr:capture.lane_lens1</span>
+            <div id="cs-tex-film" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-film" data-if="show_film2">
+            <span class="cs-lab">@tr:capture.lane_lens2</span>
+            <div id="cs-tex-film2" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-motion">
+            <span class="cs-lab">@tr:capture.lane_motion</span>
+            <div id="cs-tex-motion" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
+            <span class="cs-lab">@tr:capture.lane_sharpness</span>
+            <div id="cs-tex-sharp" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
+            <span class="cs-lab">@tr:capture.lane_mask</span>
+            <div id="cs-tex-mask" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-range" data-if="show_range">
+            <span class="cs-lab">@tr:capture.lane_range</span>
+            <div id="cs-tex-range" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-slam" data-if="show_slam_lane">
+            <span class="cs-lab">SLAM</span>
+            <div id="cs-tex-slam" class="cs-tex"></div>
+          </div>
+          <div id="cs-texcol" class="cs-track-overlay">
+            <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
+            <div id="cs-hit" class="cs-hit"></div>
+            <div id="cs-inset" class="cs-inset">
+              <div id="cs-inset-tex" class="cs-inset-tex"></div>
+              <span class="cs-inset-label">{{inset_text}}</span>
+            </div>
           </div>
         </div>
+        <div id="cs-axis" class="cs-axis"></div>
       </div>
-      <div id="cs-axis" class="cs-axis"></div>
       <span class="cs-status">{{status_text}}</span>
     </div>
   </div>

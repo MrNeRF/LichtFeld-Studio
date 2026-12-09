@@ -32,22 +32,28 @@ body { width: 100%; height: 100%; }
 .cs-state-dot { display: block; width: 8dp; height: 8dp; flex-shrink: 0; }
 .cs-suggest-chip { display: inline-block; font-size: 11dp; font-weight: 600; padding: 1dp 10dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out; }
 
-.cs-stack { position: relative; display: flex; flex-direction: column; flex: 0 0 auto; gap: 2dp; margin-top: 3dp; }
+.cs-stack { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 3dp; border-width: 1dp; overflow: hidden; }
+.cs-stack.has-film { max-height: 118dp; }
+.cs-stack.has-film.has-range { max-height: 153dp; }
+.cs-stack.has-film.has-mask { max-height: 134dp; }
+.cs-stack.has-second-film { max-height: 191dp; }
+.cs-stack.has-second-film.has-range { max-height: 226dp; }
+.cs-stack.has-second-film.has-mask { max-height: 207dp; }
+.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; gap: 1dp; overflow: hidden; }
 .cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; }
 .cs-lab { display: block; width: 62dp; box-sizing: border-box; flex-shrink: 0; font-size: 10dp; text-align: right; padding-right: 7dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-tex { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .cs-track-overlay { position: absolute; left: 62dp; right: 0; top: 0; bottom: 0; }
-.cs-lane-film { height: 48dp; line-height: 48dp; }
+.cs-lane-film { flex: 2 1 42dp; min-height: 10dp; max-height: 72dp; }
+.cs-lane-film .cs-lab { align-self: center; }
 .cs-lane-motion { height: 28dp; line-height: 28dp; }
 .cs-lane-sharp { height: 18dp; line-height: 18dp; }
 .cs-lane-mask { height: 15dp; line-height: 15dp; }
 .cs-lane-range { height: 16dp; line-height: 16dp; }
 .cs-lane-slam { height: 15dp; line-height: 15dp; }
-.cs-dock--compact .cs-lane-film { height: 23dp; line-height: 23dp; }
 .cs-dock--compact .cs-lane-motion, .cs-dock--compact .cs-lane-sharp,
 .cs-dock--compact .cs-lane-mask, .cs-dock--compact .cs-lane-range,
 .cs-dock--compact .cs-lane-slam { height: 12dp; line-height: 12dp; }
-.cs-dock--tall .cs-lane-film { height: 70dp; line-height: 70dp; }
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
 .cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
 .cs-hit { position: absolute; z-index: 4; left: 0; right: 0; top: 0; bottom: 0; cursor: pointer; }
