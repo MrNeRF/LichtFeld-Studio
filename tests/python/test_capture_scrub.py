@@ -404,3 +404,32 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     studio.active_clip_index.return_value = 0
     panel._sync_review_quality(studio)
     assert studio.review_preview_dim == 1280
+
+
+def test_capture_expanded_preview_keeps_review_quality_out_of_mask_editing(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    preview = object()
+    panel.expanded_preview = preview
+    studio = SimpleNamespace(
+        timeline_mode="range", lens_count=1, review_preview_dim=0, frame=3,
+        request_frame_decode=Mock(), touch=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 1536
+    studio.request_frame_decode.assert_called_once_with(3)
+
+    studio.timeline_mode = "mask"
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 0
+
+    studio.timeline_mode = "range"
+    studio.lens_count = 2
+    panel._playing = True
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 1024
+    studio.request_frame_decode.assert_called_once_with(3)
+
+    panel.detach_expanded_preview(preview, restore_view=False)
+    assert panel.expanded_preview is None
+    assert studio.review_preview_dim == 0
