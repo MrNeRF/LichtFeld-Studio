@@ -13,6 +13,7 @@
 #include <tbb/task_arena.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -192,15 +193,20 @@ namespace lfs::slam {
                     }
                 }
             }
-            if (out.width <= 0 || out.height <= 0 || K.size() < 9 || !(K[0] > 0.0) || !(K[4] > 0.0))
+            if (out.width <= 0 || out.height <= 0 || K.size() < 9 ||
+                !std::isfinite(K[0]) || !std::isfinite(K[4]) || !std::isfinite(K[2]) || !std::isfinite(K[5]) ||
+                !(K[0] > 0.0) || !(K[4] > 0.0))
                 return false;
             out.fx = K[0];
             out.fy = K[4];
             out.cx = K[2];
             out.cy = K[5];
             out.k = {0.0, 0.0, 0.0, 0.0};
-            for (size_t i = 0; i < std::min<size_t>(4, D.size()); ++i)
+            for (size_t i = 0; i < std::min<size_t>(4, D.size()); ++i) {
+                if (!std::isfinite(D[i]))
+                    return false;
                 out.k[i] = D[i];
+            }
             out.has_intrinsics = true;
             return true;
         }
@@ -298,7 +304,8 @@ namespace lfs::slam {
                                               uint64_t fallback_log_ns,
                                               uint64_t& timestamp_ns_out,
                                               std::span<const uint8_t>& image_bytes_out) noexcept {
-            if (payload.size() < 24)
+            // Require standard ROS 2 CDR little-endian encapsulation header (0x00, 0x01).
+            if (payload.size() < 24 || payload[0] != 0x00 || payload[1] != 0x01)
                 return false;
             CdrReader r{payload, 4};
             int32_t sec = 0;
@@ -310,14 +317,17 @@ namespace lfs::slam {
                 return false;
             if (data_len == 0 || data_len > payload.size() - r.pos)
                 return false;
-            timestamp_ns_out = (sec >= 0) ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec)) : fallback_log_ns;
+            timestamp_ns_out = (sec > 0 || (sec == 0 && nsec > 0))
+                                   ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                                   : fallback_log_ns;
             image_bytes_out = payload.subspan(r.pos, data_len);
             return true;
         }
 
         bool decode_ros2_imu_cdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
                                  ViImuSample& out) noexcept {
-            if (payload.size() < 120)
+            // Require standard ROS 2 CDR little-endian encapsulation header (0x00, 0x01).
+            if (payload.size() < 120 || payload[0] != 0x00 || payload[1] != 0x01)
                 return false;
             CdrReader r{payload, 4};
             int32_t sec = 0;
@@ -338,8 +348,12 @@ namespace lfs::slam {
             for (int i = 0; i < 3; ++i)
                 if (!r.read(out.accel_mps2[i]))
                     return false;
-            out.timestamp_ns = (sec >= 0) ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec)) : fallback_log_ns;
-            return std::isfinite(out.gyro_radps[0]) && std::isfinite(out.accel_mps2[0]);
+            out.timestamp_ns = (sec > 0 || (sec == 0 && nsec > 0))
+                                   ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                                   : fallback_log_ns;
+            return std::isfinite(out.gyro_radps[0]) && std::isfinite(out.gyro_radps[1]) &&
+                   std::isfinite(out.gyro_radps[2]) && std::isfinite(out.accel_mps2[0]) &&
+                   std::isfinite(out.accel_mps2[1]) && std::isfinite(out.accel_mps2[2]);
         }
 
         bool decode_json_imu(std::span<const uint8_t> payload, uint64_t log_ns, ViImuSample& out) noexcept {
@@ -476,6 +490,7 @@ namespace lfs::slam {
             const auto summary = io::readMcapSummary(path);
             return detect_vi_channels(summary).valid;
         } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): noexcept format probe returns false on malformed or unreadable MCAP
             return false;
         }
     }
@@ -511,6 +526,7 @@ namespace lfs::slam {
             wanted.push_back(*layout.floorplan_pose_id);
 
         vi->imu.reserve(size_t(vi->summary.channelMessageCount(layout.imu_id)) + 16);
+        std::array<bool, 2> tf_from_imu_parent{false, false};
         io::streamMcapMessages(
             path, vi->summary, wanted,
             [&](const io::McapMessageView& msg) -> bool {
@@ -531,19 +547,29 @@ namespace lfs::slam {
                     DecodedFrameTransform tf;
                     if (decode_foxglove_frame_transform_proto(msg.data, tf)) {
                         const Eigen::Quaterniond q_p_c(tf.quat_xyzw[3], tf.quat_xyzw[0], tf.quat_xyzw[1], tf.quat_xyzw[2]);
-                        const Eigen::Matrix3d R_p_c = q_p_c.normalized().toRotationMatrix();
                         const Eigen::Vector3d t_p_c(tf.translation[0], tf.translation[1], tf.translation[2]);
-                        const Eigen::Matrix3d R_c_p = R_p_c.transpose();
-                        const Eigen::Vector3d t_c_p = -R_c_p * t_p_c;
-                        int lens = -1;
-                        if (tf.child_frame == "cam0")
-                            lens = 0;
-                        else if (tf.child_frame == "cam1")
-                            lens = 1;
-                        if (lens >= 0) {
-                            vi->cameras[size_t(lens)].R_cam_imu = eigen_to_row_major(R_c_p);
-                            vi->cameras[size_t(lens)].t_cam_imu = {t_c_p.x(), t_c_p.y(), t_c_p.z()};
-                            vi->cameras[size_t(lens)].has_extrinsics = true;
+                        if (q_p_c.coeffs().allFinite() && q_p_c.squaredNorm() > 1e-12 && t_p_c.allFinite()) {
+                            const Eigen::Matrix3d R_p_c = q_p_c.normalized().toRotationMatrix();
+                            const Eigen::Matrix3d R_c_p = R_p_c.transpose();
+                            const Eigen::Vector3d t_c_p = -R_c_p * t_p_c;
+                            int lens = -1;
+                            if (tf.child_frame == "cam0")
+                                lens = 0;
+                            else if (tf.child_frame == "cam1")
+                                lens = 1;
+                            if (lens >= 0) {
+                                std::string parent_lower = tf.parent_frame;
+                                std::transform(parent_lower.begin(), parent_lower.end(), parent_lower.begin(),
+                                               [](unsigned char ch) { return char(std::tolower(ch)); });
+                                const bool is_imu_parent = (parent_lower.find("imu") != std::string::npos);
+                                if (is_imu_parent || !tf_from_imu_parent[size_t(lens)]) {
+                                    vi->cameras[size_t(lens)].R_cam_imu = eigen_to_row_major(R_c_p);
+                                    vi->cameras[size_t(lens)].t_cam_imu = {t_c_p.x(), t_c_p.y(), t_c_p.z()};
+                                    vi->cameras[size_t(lens)].has_extrinsics = true;
+                                    if (is_imu_parent)
+                                        tf_from_imu_parent[size_t(lens)] = true;
+                                }
+                            }
                         }
                     }
                 } else if (layout.floorplan_pose_id && msg.channel_id == *layout.floorplan_pose_id &&
@@ -589,11 +615,17 @@ namespace lfs::slam {
                                         ? decode_foxglove_compressed_image_proto(payload, 0, ts, jpeg)
                                         : decode_ros2_compressed_image_cdr(payload, 0, ts, jpeg);
                     if (ok) {
-                        auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
-                        if (px) {
-                            vi->cameras[lens].width = w;
-                            vi->cameras[lens].height = h;
-                            core::free_image(px);
+                        try {
+                            auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
+                            if (px) {
+                                if (w > 0 && h > 0) {
+                                    vi->cameras[lens].width = w;
+                                    vi->cameras[lens].height = h;
+                                }
+                                core::free_image(px);
+                            }
+                        } catch (const std::exception& e) {
+                            LOG_WARN("Failed to probe VI-MCAP cam{} frame dimensions: {}", lens, e.what());
                         }
                     }
                 }
@@ -729,9 +761,19 @@ namespace lfs::slam {
                                 : decode_ros2_compressed_image_cdr(payload, index.entries[idx].log_time_ns, ts, jpeg);
             if (!ok)
                 continue;
-            auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
-            if (!px || w <= 0 || h <= 0)
+            unsigned char* px = nullptr;
+            int w = 0, h = 0, ch = 0;
+            try {
+                std::tie(px, w, h, ch) = core::load_image_from_memory(jpeg.data(), jpeg.size());
+            } catch (const std::exception& e) {
+                LOG_WARN("Skipping corrupt native VI-MCAP frame for request {}: {}", req.user_id, e.what());
                 continue;
+            }
+            if (!px || w <= 0 || h <= 0) {
+                if (px)
+                    core::free_image(px);
+                continue;
+            }
             auto rgb = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
             if (ch == 3) {
                 std::memcpy(rgb.ptr<uint8_t>(), px, size_t(w) * size_t(h) * 3);
@@ -779,136 +821,162 @@ namespace lfs::slam {
     }
 
     bool ViMcapRigReader::next(RigVideoFrame& output, const double minimum_timestamp) {
-        output = {};
         auto& d = *impl_;
-        if (d.stop.stop_requested())
-            return false;
-        while (d.cursor < d.meta->pairs.size() && d.meta->pairs[d.cursor].timestamp_s < minimum_timestamp)
-            ++d.cursor;
-        if (d.cursor >= d.meta->pairs.size())
-            return false;
+        while (true) {
+            output = {};
+            if (d.stop.stop_requested())
+                return false;
+            while (d.cursor < d.meta->pairs.size() && d.meta->pairs[d.cursor].timestamp_s < minimum_timestamp)
+                ++d.cursor;
+            if (d.cursor >= d.meta->pairs.size())
+                return false;
 
-        const auto& pair = d.meta->pairs[d.cursor++];
-        const std::array<size_t, 2> entry_indices{pair.cam0_entry_idx, pair.cam1_entry_idx};
-        const std::array<uint64_t, 2> pair_ts{pair.cam0_ts_ns, pair.cam1_ts_ns};
+            const auto& pair = d.meta->pairs[d.cursor++];
+            const std::array<size_t, 2> entry_indices{pair.cam0_entry_idx, pair.cam1_entry_idx};
+            const std::array<uint64_t, 2> pair_ts{pair.cam0_ts_ns, pair.cam1_ts_ns};
 
-        std::array<bool, 2> ok{false, false};
-        std::array<std::exception_ptr, 2> errs{};
-        d.pair_arena.execute([&] {
-            tbb::parallel_invoke(
-                [&] {
-                    try {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        std::vector<uint8_t> payload;
-                        const auto& loc = d.meta->cam_indices[0].entries[entry_indices[0]];
-                        if (!d.reader.readMessagePayload(loc, payload))
-                            return;
-                        uint64_t ts = 0;
-                        std::span<const uint8_t> jpeg;
-                        const bool parsed = d.meta->cam_is_foxglove[0]
-                                                ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, ts, jpeg)
-                                                : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, ts, jpeg);
-                        if (!parsed)
-                            return;
-                        auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
-                        if (!px || w <= 0 || h <= 0)
-                            return;
-                        const int out_w = (d.processing_width > 0 && d.processing_width < w) ? d.processing_width : w;
-                        const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
-                        std::vector<uint8_t> rgb_tmp;
-                        const uint8_t* rgb_src = px;
-                        if (ch != 3) {
-                            rgb_tmp.resize(size_t(w) * size_t(h) * 3);
-                            for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-                                rgb_tmp[3 * i + 0] = px[i * size_t(ch) + 0];
-                                rgb_tmp[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
-                                rgb_tmp[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+            std::array<bool, 2> ok{false, false};
+            std::array<std::exception_ptr, 2> errs{};
+            d.pair_arena.execute([&] {
+                tbb::parallel_invoke(
+                    [&] {
+                        try {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            std::vector<uint8_t> payload;
+                            const auto& loc = d.meta->cam_indices[0].entries[entry_indices[0]];
+                            if (!d.reader.readMessagePayload(loc, payload))
+                                return;
+                            uint64_t ts = 0;
+                            std::span<const uint8_t> jpeg;
+                            const bool parsed = d.meta->cam_is_foxglove[0]
+                                                    ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, ts, jpeg)
+                                                    : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, ts, jpeg);
+                            if (!parsed)
+                                return;
+                            unsigned char* px = nullptr;
+                            int w = 0, h = 0, ch = 0;
+                            try {
+                                std::tie(px, w, h, ch) = core::load_image_from_memory(jpeg.data(), jpeg.size());
+                            } catch (const std::exception& e) {
+                                LOG_WARN("VI-MCAP cam0 image decode failed on pair {}: {}", pair.pair_index, e.what());
+                                return;
                             }
-                            rgb_src = rgb_tmp.data();
-                        }
-                        auto& vf = output.cameras[0];
-                        vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
-                        const int pw = std::min(640, out_w);
-                        const int ph = std::max(2, (out_h * pw) / out_w);
-                        vf.preview_rgb = resize_rgb_bilinear(rgb_src, w, h, pw, ph);
-                        core::free_image(px);
-                        vf.timestamp = pair.timestamp_s;
-                        vf.source_pts = int64_t(pair_ts[0]);
-                        vf.source_time_base_num = 1;
-                        vf.source_time_base_den = 1000000000;
-                        vf.source_image_width = w;
-                        vf.source_image_height = h;
-                        vf.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        vf.counters.decoded_frames = ++d.decoded_counts[0];
-                        vf.counters.cpu_frames = d.decoded_counts[0];
-                        ok[0] = true;
-                    } catch (...) {
-                        errs[0] = std::current_exception();
-                    }
-                },
-                [&] {
-                    try {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        std::vector<uint8_t> payload;
-                        const auto& loc = d.meta->cam_indices[1].entries[entry_indices[1]];
-                        if (!d.reader.readMessagePayload(loc, payload))
-                            return;
-                        uint64_t ts = 0;
-                        std::span<const uint8_t> jpeg;
-                        const bool parsed = d.meta->cam_is_foxglove[1]
-                                                ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, ts, jpeg)
-                                                : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, ts, jpeg);
-                        if (!parsed)
-                            return;
-                        auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
-                        if (!px || w <= 0 || h <= 0)
-                            return;
-                        const int out_w = (d.processing_width > 0 && d.processing_width < w) ? d.processing_width : w;
-                        const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
-                        std::vector<uint8_t> rgb_tmp;
-                        const uint8_t* rgb_src = px;
-                        if (ch != 3) {
-                            rgb_tmp.resize(size_t(w) * size_t(h) * 3);
-                            for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-                                rgb_tmp[3 * i + 0] = px[i * size_t(ch) + 0];
-                                rgb_tmp[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
-                                rgb_tmp[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+                            if (!px || w <= 0 || h <= 0) {
+                                if (px)
+                                    core::free_image(px);
+                                return;
                             }
-                            rgb_src = rgb_tmp.data();
+                            const int out_w = (d.processing_width > 0 && d.processing_width < w) ? d.processing_width : w;
+                            const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
+                            std::vector<uint8_t> rgb_tmp;
+                            const uint8_t* rgb_src = px;
+                            if (ch != 3) {
+                                rgb_tmp.resize(size_t(w) * size_t(h) * 3);
+                                for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+                                    rgb_tmp[3 * i + 0] = px[i * size_t(ch) + 0];
+                                    rgb_tmp[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
+                                    rgb_tmp[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+                                }
+                                rgb_src = rgb_tmp.data();
+                            }
+                            auto& vf = output.cameras[0];
+                            vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
+                            const int pw = std::min(640, out_w);
+                            const int ph = std::max(2, (out_h * pw) / out_w);
+                            vf.preview_rgb = resize_rgb_bilinear(rgb_src, w, h, pw, ph);
+                            core::free_image(px);
+                            vf.timestamp = pair.timestamp_s;
+                            vf.source_pts = int64_t(pair_ts[0]);
+                            vf.source_time_base_num = 1;
+                            vf.source_time_base_den = 1000000000;
+                            vf.source_image_width = w;
+                            vf.source_image_height = h;
+                            vf.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            vf.counters.decoded_frames = ++d.decoded_counts[0];
+                            vf.counters.cpu_frames = d.decoded_counts[0];
+                            ok[0] = true;
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): capture worker exception to rethrow after tbb::parallel_invoke
+                            errs[0] = std::current_exception();
                         }
-                        auto& vf = output.cameras[1];
-                        vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
-                        const int pw = std::min(640, out_w);
-                        const int ph = std::max(2, (out_h * pw) / out_w);
-                        vf.preview_rgb = resize_rgb_bilinear(rgb_src, w, h, pw, ph);
-                        core::free_image(px);
-                        vf.timestamp = pair.timestamp_s;
-                        vf.source_pts = int64_t(pair_ts[1]);
-                        vf.source_time_base_num = 1;
-                        vf.source_time_base_den = 1000000000;
-                        vf.source_image_width = w;
-                        vf.source_image_height = h;
-                        vf.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        vf.counters.decoded_frames = ++d.decoded_counts[1];
-                        vf.counters.cpu_frames = d.decoded_counts[1];
-                        ok[1] = true;
-                    } catch (...) {
-                        errs[1] = std::current_exception();
-                    }
-                });
-        });
-        if (errs[0])
-            std::rethrow_exception(errs[0]);
-        if (errs[1])
-            std::rethrow_exception(errs[1]);
-        if (!ok[0] || !ok[1])
-            return false;
+                    },
+                    [&] {
+                        try {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            std::vector<uint8_t> payload;
+                            const auto& loc = d.meta->cam_indices[1].entries[entry_indices[1]];
+                            if (!d.reader.readMessagePayload(loc, payload))
+                                return;
+                            uint64_t ts = 0;
+                            std::span<const uint8_t> jpeg;
+                            const bool parsed = d.meta->cam_is_foxglove[1]
+                                                    ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, ts, jpeg)
+                                                    : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, ts, jpeg);
+                            if (!parsed)
+                                return;
+                            unsigned char* px = nullptr;
+                            int w = 0, h = 0, ch = 0;
+                            try {
+                                std::tie(px, w, h, ch) = core::load_image_from_memory(jpeg.data(), jpeg.size());
+                            } catch (const std::exception& e) {
+                                LOG_WARN("VI-MCAP cam1 image decode failed on pair {}: {}", pair.pair_index, e.what());
+                                return;
+                            }
+                            if (!px || w <= 0 || h <= 0) {
+                                if (px)
+                                    core::free_image(px);
+                                return;
+                            }
+                            const int out_w = (d.processing_width > 0 && d.processing_width < w) ? d.processing_width : w;
+                            const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
+                            std::vector<uint8_t> rgb_tmp;
+                            const uint8_t* rgb_src = px;
+                            if (ch != 3) {
+                                rgb_tmp.resize(size_t(w) * size_t(h) * 3);
+                                for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+                                    rgb_tmp[3 * i + 0] = px[i * size_t(ch) + 0];
+                                    rgb_tmp[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
+                                    rgb_tmp[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+                                }
+                                rgb_src = rgb_tmp.data();
+                            }
+                            auto& vf = output.cameras[1];
+                            vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
+                            const int pw = std::min(640, out_w);
+                            const int ph = std::max(2, (out_h * pw) / out_w);
+                            vf.preview_rgb = resize_rgb_bilinear(rgb_src, w, h, pw, ph);
+                            core::free_image(px);
+                            vf.timestamp = pair.timestamp_s;
+                            vf.source_pts = int64_t(pair_ts[1]);
+                            vf.source_time_base_num = 1;
+                            vf.source_time_base_den = 1000000000;
+                            vf.source_image_width = w;
+                            vf.source_image_height = h;
+                            vf.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            vf.counters.decoded_frames = ++d.decoded_counts[1];
+                            vf.counters.cpu_frames = d.decoded_counts[1];
+                            ok[1] = true;
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): capture worker exception to rethrow after tbb::parallel_invoke
+                            errs[1] = std::current_exception();
+                        }
+                    });
+            });
+            if (errs[0])
+                std::rethrow_exception(errs[0]);
+            if (errs[1])
+                std::rethrow_exception(errs[1]);
+            if (!ok[0] || !ok[1]) {
+                LOG_WARN("Skipping corrupt/unreadable VI-MCAP frame pair {} at t={:.3f}s", pair.pair_index, pair.timestamp_s);
+                continue;
+            }
 
-        output.pair_index = pair.pair_index;
-        output.timestamp = pair.timestamp_s;
-        output.source_in_rig_clock_ns = {int64_t(pair_ts[0]), int64_t(pair_ts[1])};
-        output.pair_skew_ns = int64_t(pair_ts[1]) - int64_t(pair_ts[0]);
-        return true;
+            output.pair_index = pair.pair_index;
+            output.timestamp = pair.timestamp_s;
+            output.source_in_rig_clock_ns = {int64_t(pair_ts[0]), int64_t(pair_ts[1])};
+            output.pair_skew_ns = int64_t(pair_ts[1]) - int64_t(pair_ts[0]);
+            return true;
+        }
     }
 
 } // namespace lfs::slam

@@ -52,7 +52,7 @@ namespace lfs::slam {
                     continue;
                 if (!samples.empty() && s.time <= samples.back().time)
                     continue;
-                if (!samples.empty() && s.time - samples.back().time < 0.005) {
+                if (!samples.empty() && s.time - samples.back().time < 0.025) {
                     for (int axis = 0; axis < 3; ++axis) {
                         gyro_diffs.push_back(std::abs(s.angular_velocity[axis] - samples.back().angular_velocity[axis]));
                         accel_diffs.push_back(std::abs(s.acceleration[axis] - samples.back().acceleration[axis]));

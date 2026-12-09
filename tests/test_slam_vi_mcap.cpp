@@ -1,15 +1,24 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "capture_motion.hpp"
 #include "engine/optimizer.hpp"
+#include "recording_metadata.hpp"
+#include "rig_frontend.hpp"
+#include "vi_mcap.hpp"
 #include "vi_metric_align.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
+#include <core/native_fs.hpp>
 #include <gtest/gtest.h>
 #include <stb_image_write.h>
 
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
 #include <numbers>
 #include <random>
 #include <vector>
@@ -485,6 +494,297 @@ namespace lfs::slam {
             opt_span += (ba_poses[size_t(i)].pose_cw.center() - ba_poses[size_t(i - 1)].pose_cw.center()).norm();
         }
         EXPECT_NEAR(opt_span / true_span, 1.0, 0.01);
+    }
+
+    TEST(SlamViMetricAlignTest, BridgeTrajectoryRespectsCustomGravityMagnitude) {
+        const Eigen::Vector3d bg_true(0.001, -0.002, 0.0015);
+        const Eigen::Vector3d ba_true(0.02, -0.03, 0.01);
+        constexpr double kShiftTrue = -0.004;
+        constexpr double kTrueScale = 1.5;
+        constexpr double kCustomG = 9.818;
+
+        // Build synthetic capture with custom local gravity magnitude.
+        SyntheticCapture cap = buildSyntheticCapture(30.0, 0.2, kTrueScale, kShiftTrue, bg_true, ba_true);
+        // Shift accel along gravity by (kCustomG - 9.80665) in body frame by regenerating imu samples cleanly.
+        constexpr double t_base = 10000.0;
+        const Eigen::Vector3d g_custom(0.0, 0.0, -kCustomG);
+        cap.imu.clear();
+        for (int i = 0; i <= 30 * 250; ++i) {
+            const double t = double(i) / 250.0;
+            Eigen::Vector3d p, v, a_w, w_i;
+            Eigen::Matrix3d R_w_i;
+            evalSyntheticMotion(t, p, v, a_w, R_w_i, w_i);
+            const Eigen::Vector3d a_imu = R_w_i.transpose() * (a_w - g_custom) + ba_true;
+            const Eigen::Vector3d g_imu = w_i + bg_true;
+            ViImuSample s;
+            s.timestamp_ns = uint64_t(std::llround((t_base + t) * 1e9));
+            s.accel_mps2 = {a_imu.x(), a_imu.y(), a_imu.z()};
+            s.gyro_radps = {g_imu.x(), g_imu.y(), g_imu.z()};
+            cap.imu.push_back(s);
+        }
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = true;
+        opts.gravity_magnitude = kCustomG;
+        const auto align = alignVisualInertialMetric(cap.kfs, cap.imu, cap.R_c0_i, cap.t_c0_i, opts);
+        ASSERT_TRUE(align.valid);
+        const Eigen::Vector3d g_out(align.gravity_world[0], align.gravity_world[1], align.gravity_world[2]);
+        EXPECT_NEAR(g_out.norm(), kCustomG, 1e-4);
+
+        std::vector<uint64_t> target_ts;
+        for (int i = 0; i <= 600; ++i)
+            target_ts.push_back(uint64_t(std::llround((t_base + 1.0 + double(i) / 30.0) * 1e9)));
+        const auto bridged = bridgeTrajectoryImu(cap.kfs, align, cap.imu, cap.R_c0_i, cap.t_c0_i, target_ts);
+        ASSERT_EQ(bridged.size(), target_ts.size());
+        EXPECT_LT(align.pos_residual_rms_m, 0.01);
+    }
+
+    TEST(SlamViMcapRos2CdrTest, DecodesRos2CdrStreamsRejectsInvalidCdrSkipsCorruptPairAndQualifies200HzImu) {
+        auto append_le = [](std::vector<uint8_t>& buf, auto val) {
+            const size_t off = buf.size();
+            buf.resize(off + sizeof(val));
+            std::memcpy(buf.data() + off, &val, sizeof(val));
+        };
+        auto append_str = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            append_le(buf, static_cast<uint32_t>(s.size()));
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        auto append_record = [&](std::vector<uint8_t>& buf, uint8_t op, const std::vector<uint8_t>& body) {
+            append_le(buf, op);
+            append_le(buf, static_cast<uint64_t>(body.size()));
+            buf.insert(buf.end(), body.begin(), body.end());
+        };
+        auto cdr_align = [](std::vector<uint8_t>& buf, size_t a) {
+            const size_t rem = (buf.size() - 4) % a;
+            if (rem != 0)
+                buf.resize(buf.size() + (a - rem), 0);
+        };
+        auto cdr_write_str = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            cdr_align(buf, 4);
+            append_le(buf, static_cast<uint32_t>(s.size() + 1));
+            buf.insert(buf.end(), s.begin(), s.end());
+            buf.push_back(0);
+        };
+        auto encode_cdr_image = [&](int32_t sec, uint32_t nsec, const std::vector<uint8_t>& img_bytes,
+                                    bool little_endian = true) {
+            std::vector<uint8_t> b{0x00, static_cast<uint8_t>(little_endian ? 0x01 : 0x00), 0x00, 0x00};
+            append_le(b, sec);
+            append_le(b, nsec);
+            cdr_write_str(b, "cam");
+            cdr_write_str(b, "png");
+            cdr_align(b, 4);
+            append_le(b, static_cast<uint32_t>(img_bytes.size()));
+            b.insert(b.end(), img_bytes.begin(), img_bytes.end());
+            return b;
+        };
+        auto encode_cdr_imu = [&](int32_t sec, uint32_t nsec, const std::array<double, 3>& gyro,
+                                  const std::array<double, 3>& accel, bool little_endian = true) {
+            std::vector<uint8_t> b{0x00, static_cast<uint8_t>(little_endian ? 0x01 : 0x00), 0x00, 0x00};
+            append_le(b, sec);
+            append_le(b, nsec);
+            cdr_write_str(b, "imu");
+            cdr_align(b, 8);
+            for (int i = 0; i < 13; ++i)
+                append_le(b, 0.0);
+            for (double v : gyro)
+                append_le(b, v);
+            for (int i = 0; i < 9; ++i)
+                append_le(b, 0.0);
+            for (double v : accel)
+                append_le(b, v);
+            for (int i = 0; i < 9; ++i)
+                append_le(b, 0.0);
+            return b;
+        };
+
+        // Synthesize a tiny valid 16x12 RGB PNG in memory.
+        std::vector<uint8_t> rgb(16u * 12u * 3u, 128u);
+        std::vector<uint8_t> valid_png;
+        auto png_cb = [](void* ctx, void* data, int size) {
+            auto* v = static_cast<std::vector<uint8_t>*>(ctx);
+            const auto* p = static_cast<const uint8_t*>(data);
+            v->insert(v->end(), p, p + size);
+        };
+        ASSERT_NE(stbi_write_png_to_func(png_cb, &valid_png, 16, 12, 3, rgb.data(), 16 * 3), 0);
+        ASSERT_GT(valid_png.size(), 16u);
+        const std::vector<uint8_t> corrupt_bytes{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02};
+
+        struct Msg {
+            uint16_t ch = 0;
+            uint64_t ts = 0;
+            std::vector<uint8_t> data;
+        };
+        std::vector<Msg> msgs;
+        constexpr uint64_t t0 = 100'000'000'000ULL;
+        // 3 synchronized camera pairs: pair 0 valid, pair 1 corrupt image payload, pair 2 valid with (0,0) CDR header ts.
+        msgs.push_back({1, t0 + 0, encode_cdr_image(100, 0, valid_png)});
+        msgs.push_back({2, t0 + 1'000'000ULL, encode_cdr_image(100, 1'000'000u, valid_png)});
+        msgs.push_back({1, t0 + 100'000'000ULL, encode_cdr_image(100, 100'000'000u, corrupt_bytes)});
+        msgs.push_back({2, t0 + 100'000'000ULL, encode_cdr_image(100, 100'000'000u, valid_png)});
+        msgs.push_back({1, t0 + 200'000'000ULL, encode_cdr_image(0, 0, valid_png)});
+        msgs.push_back({2, t0 + 200'000'000ULL, encode_cdr_image(0, 0, valid_png)});
+
+        // 28 valid 200 Hz IMU samples (dt = 5 ms -> previously rejected by < 0.005s bug!)
+        // plus 1 big-endian CDR_BE sample and 1 NaN-accel sample that must be rejected.
+        for (int i = 0; i < 28; ++i) {
+            const uint64_t ts = t0 + uint64_t(i) * 5'000'000ULL;
+            const double ripple = 0.002 * double(i % 3);
+            msgs.push_back({3, ts,
+                            encode_cdr_imu(int32_t(ts / 1'000'000'000ULL), uint32_t(ts % 1'000'000'000ULL),
+                                           {0.01 + ripple, -0.005, 0.002}, {0.1, -0.2, 9.81 + ripple})});
+        }
+        msgs.push_back({3, t0 + 28ULL * 5'000'000ULL,
+                        encode_cdr_imu(100, 140'000'000u, {0.0, 0.0, 0.0}, {0.0, 0.0, 9.81}, /*little_endian=*/false)});
+        msgs.push_back({3, t0 + 29ULL * 5'000'000ULL,
+                        encode_cdr_imu(100, 145'000'000u, {0.0, 0.0, 0.0},
+                                       {0.0, std::numeric_limits<double>::quiet_NaN(), 9.81})});
+
+        // Build uncompressed MCAP file with schemas, channels, single chunk, summary, and footer.
+        constexpr std::array<uint8_t, 8> kMagic = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+        std::vector<uint8_t> mcap;
+        mcap.insert(mcap.end(), kMagic.begin(), kMagic.end());
+        {
+            std::vector<uint8_t> hdr;
+            append_str(hdr, "ros2");
+            append_str(hdr, "lfs_test");
+            append_record(mcap, 0x01, hdr);
+        }
+        std::vector<uint8_t> inner;
+        uint64_t min_t = std::numeric_limits<uint64_t>::max(), max_t = 0;
+        std::map<uint16_t, uint64_t> counts;
+        uint32_t seq = 0;
+        for (const auto& m : msgs) {
+            std::vector<uint8_t> mb;
+            append_le(mb, m.ch);
+            append_le(mb, ++seq);
+            append_le(mb, m.ts);
+            append_le(mb, m.ts);
+            mb.insert(mb.end(), m.data.begin(), m.data.end());
+            append_record(inner, 0x05, mb);
+            min_t = std::min(min_t, m.ts);
+            max_t = std::max(max_t, m.ts);
+            ++counts[m.ch];
+        }
+        const uint64_t chunk_off = mcap.size();
+        {
+            std::vector<uint8_t> cb;
+            append_le(cb, min_t);
+            append_le(cb, max_t);
+            append_le(cb, static_cast<uint64_t>(inner.size()));
+            append_le(cb, uint32_t(0));
+            append_str(cb, "");
+            append_le(cb, static_cast<uint64_t>(inner.size()));
+            cb.insert(cb.end(), inner.begin(), inner.end());
+            append_record(mcap, 0x06, cb);
+        }
+        const uint64_t chunk_len = mcap.size() - chunk_off;
+        {
+            std::vector<uint8_t> de;
+            append_le(de, uint32_t(0));
+            append_record(mcap, 0x0F, de);
+        }
+        const uint64_t summary_start = mcap.size();
+        auto write_schema = [&](uint16_t id, const std::string& name) {
+            std::vector<uint8_t> sb;
+            append_le(sb, id);
+            append_str(sb, name);
+            append_str(sb, "ros2msg");
+            append_str(sb, "");
+            append_record(mcap, 0x03, sb);
+        };
+        auto write_channel = [&](uint16_t id, uint16_t sid, const std::string& topic) {
+            std::vector<uint8_t> cb;
+            append_le(cb, id);
+            append_le(cb, sid);
+            append_str(cb, topic);
+            append_str(cb, "cdr");
+            append_le(cb, uint32_t(0));
+            append_record(mcap, 0x04, cb);
+        };
+        write_schema(1, "sensor_msgs/msg/CompressedImage");
+        write_schema(2, "sensor_msgs/msg/Imu");
+        write_channel(1, 1, "/cam0/image_raw/compressed");
+        write_channel(2, 1, "/cam1/image_raw/compressed");
+        write_channel(3, 2, "/imu/data_raw");
+        {
+            std::vector<uint8_t> st;
+            append_le(st, static_cast<uint64_t>(msgs.size()));
+            append_le(st, uint16_t(2));
+            append_le(st, uint32_t(3));
+            append_le(st, uint32_t(0));
+            append_le(st, uint32_t(0));
+            append_le(st, uint32_t(1));
+            append_le(st, min_t);
+            append_le(st, max_t);
+            append_le(st, static_cast<uint32_t>(counts.size() * 10));
+            for (const auto& [cid, cnt] : counts) {
+                append_le(st, cid);
+                append_le(st, cnt);
+            }
+            append_record(mcap, 0x0B, st);
+        }
+        {
+            std::vector<uint8_t> ci;
+            append_le(ci, min_t);
+            append_le(ci, max_t);
+            append_le(ci, chunk_off);
+            append_le(ci, chunk_len);
+            append_le(ci, uint32_t(0));
+            append_le(ci, uint64_t(0));
+            append_str(ci, "");
+            append_le(ci, static_cast<uint64_t>(inner.size()));
+            append_le(ci, static_cast<uint64_t>(inner.size()));
+            append_record(mcap, 0x08, ci);
+        }
+        {
+            std::vector<uint8_t> ft;
+            append_le(ft, summary_start);
+            append_le(ft, uint64_t(0));
+            append_le(ft, uint32_t(0));
+            append_record(mcap, 0x02, ft);
+        }
+        mcap.insert(mcap.end(), kMagic.begin(), kMagic.end());
+
+        const auto tmp_mcap = std::filesystem::temp_directory_path() / "test_slam_vi_ros2_cdr.mcap";
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(tmp_mcap), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(bool(out));
+            out.write(reinterpret_cast<const char*>(mcap.data()), static_cast<std::streamsize>(mcap.size()));
+            ASSERT_TRUE(bool(out));
+        }
+
+        EXPECT_TRUE(isViMcapCapture(tmp_mcap));
+        auto meta = readViMcapMetadata(tmp_mcap);
+        ASSERT_NE(meta.vi_mcap, nullptr);
+        EXPECT_EQ(meta.vi_mcap->pairs.size(), 3u);
+        EXPECT_EQ(meta.vi_mcap->imu.size(), 28u); // rejected CDR_BE and NaN accel samples!
+        EXPECT_NEAR(meta.vi_mcap->imu.front().accel_mps2[2], 9.81, 1e-6);
+        EXPECT_EQ(meta.vi_mcap->cameras[0].width, 16);
+        EXPECT_EQ(meta.vi_mcap->cameras[0].height, 12);
+
+        // Verify ViMcapRigReader::next skips corrupt pair 1 and still decodes pair 2.
+        ViMcapRigReader reader(meta.vi_mcap, 16, std::stop_token{});
+        RigVideoFrame f0, f2, fend;
+        ASSERT_TRUE(reader.next(f0));
+        EXPECT_EQ(f0.pair_index, 0u);
+        ASSERT_TRUE(reader.next(f2));
+        EXPECT_EQ(f2.pair_index, 2u);
+        EXPECT_FALSE(reader.next(fend));
+
+        // Verify 200 Hz (dt = 5 ms) IMU is qualified by CaptureMotion instead of silently disabled.
+        auto mutable_vi = std::make_shared<ViMcapMetadata>(*meta.vi_mcap);
+        mutable_vi->cameras[0].has_extrinsics = true;
+        meta.vi_mcap = mutable_vi;
+        rig::RigFrontendOptions rig_opts;
+        CaptureMotion motion(/*enabled=*/true, &meta, &rig_opts);
+        const auto fm = motion.frame(0.05);
+        ASSERT_NE(fm.source, nullptr);
+        EXPECT_TRUE(fm.rotation_enabled);
+        EXPECT_TRUE(fm.source->has_calibrated_accel);
+        EXPECT_EQ(fm.source->samples.size(), 28u);
+
+        std::error_code ec;
+        std::filesystem::remove(tmp_mcap, ec);
     }
 
 } // namespace lfs::slam

@@ -315,11 +315,13 @@ namespace lfs::slam::engine {
         bool early_mono_calibrated_ = false;
         int early_mono_calib_passes_ = 0;
         bool early_vi_rescaled_ = false;
+        size_t next_early_vi_kf_attempt_ = 25;
         struct LiveViState {
             bool valid = false;
             uint32_t clip_id = 0;
             std::shared_ptr<const ImuMeasurements> imu_src;
             double timeshift_s = 0.0;
+            double gyro_med_deg = 0.15;
             Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);

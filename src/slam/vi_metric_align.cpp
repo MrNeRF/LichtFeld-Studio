@@ -785,7 +785,9 @@ namespace lfs::slam {
         const Eigen::Vector3d t_c0_i = to_vec3(t_cam0_imu_arr);
         const Eigen::Vector3d bg = to_vec3(align.gyro_bias_radps);
         const Eigen::Vector3d ba = to_vec3(align.accel_bias_mps2);
-        const Eigen::Vector3d g_zup(0.0, 0.0, -9.80665);
+        const double g_norm = to_vec3(align.gravity_world).norm();
+        const double g_mag = (align.valid && std::isfinite(g_norm) && g_norm > 1.0) ? g_norm : 9.80665;
+        const Eigen::Vector3d g_zup(0.0, 0.0, -g_mag);
         const double s = align.valid ? align.metres_per_unit : 1.0;
         const double shift = align.timeshift_cam_imu_s;
 
@@ -976,8 +978,8 @@ namespace lfs::slam {
     bool writeTumTrajectory(const std::filesystem::path& path, std::span<const TumPose> poses) {
         std::error_code ec;
         if (path.has_parent_path())
-            core::native_fs::create_directories(path.parent_path(), ec);
-        std::ofstream out(core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
+            lfs::core::native_fs::create_directories(path.parent_path(), ec);
+        std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::trunc);
         if (!out)
             return false;
         out << std::fixed;
@@ -1264,9 +1266,8 @@ namespace lfs::slam {
             }
 
             // Wall-lock quality gate: if the scene is dominated by unmapped clutter/temporary
-            // partitions (final median distance to drawn walls > 25 cm), reject large XY translations
-            // away from the initial floorplan pose prior to prevent jumping across corridor walls,
-            // while still permitting small heading/scale refinement around the known initial position.
+            // partitions (final median distance to drawn walls > 15 cm), reject large XY shifts
+            // (> 30 cm) away from the initial floorplan pose prior to prevent jumping across walls.
             const double opt_wall_med = eval_wall_median(dx, dy, dyaw, ds);
             if (opt_wall_med > 0.15 && std::hypot(dx, dy) > 0.30) {
                 dx = 0.0;
