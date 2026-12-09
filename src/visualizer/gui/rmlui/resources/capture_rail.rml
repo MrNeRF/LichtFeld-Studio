@@ -86,6 +86,7 @@
         <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
       </div>
       <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
+        <span class="cs-section-label" data-if="has_multi_video">@tr:capture.range_full_capture</span>
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>

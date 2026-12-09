@@ -4354,6 +4354,7 @@
     "range_out": "Out",
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
+    "range_full_capture": "Full capture range",
     "range_density": "Frame density",
     "density_all": "All frames",
     "density_every_nth": "Every Nth",
