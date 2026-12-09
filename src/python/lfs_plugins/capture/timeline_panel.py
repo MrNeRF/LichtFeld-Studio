@@ -884,10 +884,10 @@ class CaptureTimelinePanel(Panel):
             self._scrub_to(s, t)
         elif kind == "in" and s.stage == 2:
             t, _, _ = self._lane_time(event)
-            s.set_in(t)
+            s.set_clip_edge("in", t)
         elif kind == "out" and s.stage == 2:
             t, _, _ = self._lane_time(event)
-            s.set_out(t)
+            s.set_clip_edge("out", t)
         elif kind == "brush":
             lens = self._drag[1]
             uv = self._well_norm(lens, event)

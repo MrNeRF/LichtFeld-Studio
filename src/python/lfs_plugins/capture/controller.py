@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 import math
 import os
@@ -445,13 +446,86 @@ class CaptureController(SlamHandoffMixin):
                 return i
         return len(self.clips) - 1
 
-    def review_clip_span(self):
+    def review_clip_span(self, index=None):
         if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
             return None
-        clip = self.clips[self.active_clip_index()]
+        clip = self.clips[self.active_clip_index() if index is None else index]
         first = int(clip["start_frame"])
         stop = min(len(self.frame_times), first + int(clip["frame_count"]))
         return (first, stop) if 0 <= first < stop else None
+
+    def clip_kept_frames(self, span):
+        first, stop = span
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[first]):
+            first += 1
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[stop - 1]):
+            stop -= 1
+        return (first, stop) if first < stop else None
+
+    def _frame_boundary(self, index):
+        if index <= 0:
+            return 0.0
+        if index >= len(self.frame_times):
+            return self.duration
+        return (self.frame_times[index - 1] + self.frame_times[index]) / 2.0
+
+    def _use_clip_exclusions(self):
+        # Keep the canonical range shared by masks, SLAM and export. Convert
+        # any older global trim to frame-safe exclusions before editing a clip.
+        if self.range_in == 0.0 and self.range_out == self.duration:
+            return
+        first = bisect_left(self.frame_times, self.range_in - 1e-6)
+        stop = bisect_right(self.frame_times, self.range_out + 1e-6)
+        rng = self.capture_range
+        rng.in_time, rng.out_time = 0.0, self.duration
+        if first > 0:
+            rng.exclude_span(0.0, self._frame_boundary(first), self.duration)
+        if stop < len(self.frame_times):
+            rng.exclude_span(self._frame_boundary(stop), self.duration, self.duration)
+
+    def toggle_clip_exclusion(self, index):
+        if self.loading or self.stage != 2 or not 0 <= index < len(self.clips):
+            return
+        span = self.review_clip_span(index)
+        if span is None:
+            return
+        keep = self.clip_kept_frames(span) is None
+        self._use_clip_exclusions()
+        a, b = map(self._frame_boundary, span)
+        if keep:
+            self.capture_range.restore_span(a, b)
+        else:
+            self.capture_range.exclude_span(a, b, self.duration)
+        self._sync_range_fields()
+        self.touch()
+
+    def set_clip_edge(self, edge, seconds):
+        if self.loading or self.stage != 2:
+            return
+        span = self.review_clip_span()
+        if span is None:
+            (self.set_in if edge == "in" else self.set_out)(seconds)
+            return
+        kept = self.clip_kept_frames(span)
+        if kept is None:
+            return
+        first, stop = span
+        current_first, current_stop = kept
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
+        self._use_clip_exclusions()
+        rng = self.capture_range
+        if edge == "in":
+            frame = min(frame, current_stop - 1)
+            rng.restore_span(self._frame_boundary(first), self._frame_boundary(current_first))
+            if frame > first:
+                rng.exclude_span(self._frame_boundary(first), self._frame_boundary(frame), self.duration)
+        else:
+            frame = max(frame, current_first)
+            rng.restore_span(self._frame_boundary(current_stop), self._frame_boundary(stop))
+            if frame + 1 < stop:
+                rng.exclude_span(self._frame_boundary(frame + 1), self._frame_boundary(stop), self.duration)
+        self._sync_range_fields()
+        self.touch()
 
     def review_frame_counts(self) -> tuple[int, int]:
         span = self.review_clip_span()
@@ -1777,10 +1851,10 @@ class CaptureController(SlamHandoffMixin):
                 return True
             if self.slam_phase == "ready" and self.source is not None and mods == 0:
                 if logical_key == int(lf.ui.Key.I) and self.stage == 2:
-                    self.set_in(self.playhead)
+                    self.set_clip_edge("in", self.playhead)
                     return True
                 if logical_key == int(lf.ui.Key.O) and self.stage == 2:
-                    self.set_out(self.playhead)
+                    self.set_clip_edge("out", self.playhead)
                     return True
         except Exception:
             pass
@@ -1816,10 +1890,10 @@ class CaptureController(SlamHandoffMixin):
                 return
             if self.slam_phase == "ready" and mods == 0 and self.stage == 2:
                 if code == ord("I"):
-                    self.set_in(self.playhead)
+                    self.set_clip_edge("in", self.playhead)
                     event.stop_propagation()
                 elif code == ord("O"):
-                    self.set_out(self.playhead)
+                    self.set_clip_edge("out", self.playhead)
                     event.stop_propagation()
         except Exception:
             pass

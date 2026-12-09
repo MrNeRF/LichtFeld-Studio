@@ -48,6 +48,14 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def visible_range_handles(studio, view):
+    span = studio.review_clip_span()
+    if span is not None:
+        kept = studio.clip_kept_frames(span)
+        if kept is None:
+            return ()
+        first, stop = kept
+        return ("in", studio.frame_times[first]), ("out", studio.frame_times[stop - 1])
+
     start, end = view
     times = studio.frame_times
     next_frame = bisect.bisect_right(times, end)

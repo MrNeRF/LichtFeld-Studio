@@ -86,12 +86,11 @@
         <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
       </div>
       <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
-        <span class="cs-section-label" data-if="has_multi_video">@tr:capture.range_full_capture</span>
+        <div id="cs-range-clips" class="cs-clips" data-if="has_multi_video"></div>
         <div class="cs-kv-row">
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:video_extractor.frames_unit</span><span class="cs-v">{{range_total}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
         </div>
-        <div class="cs-btn-row"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{kept_text}}</span></div>
         <div class="cs-btn-row">
           <button class="btn btn--secondary cs-tool-btn" data-event-click="exclude_here">@tr:capture.btn_exclude_key</button>
           <button class="btn btn--secondary cs-tool-btn" data-event-click="reset_range">@tr:capture.btn_reset</button>
