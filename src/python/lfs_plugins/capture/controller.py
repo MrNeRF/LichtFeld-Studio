@@ -689,6 +689,7 @@ class CaptureController(SlamHandoffMixin):
                 self.loading = False
                 self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
                 if previous_source is None:
+                    self.capture_path = ""
                     self.status[1] = "error"
             else:
                 self.capture_path = path

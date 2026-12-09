@@ -814,6 +814,14 @@ def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp
     assert ctrl.status[1] == "done" and not ctrl.loading and ctrl.range_in == 0.25
     ctrl.close_capture.assert_not_called()
 
+    empty = module.CaptureController()
+    empty.close_capture = Mock()
+    empty.pool = SimpleNamespace(submit=lambda *_a: job)
+    empty.open(str(path))
+    assert empty._poll_jobs()
+    assert empty.source is None and not empty.capture_path
+    assert empty.status[1] == "error" and not empty.loading
+
 
 def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
     ctrl_mod = capture_modules.controller

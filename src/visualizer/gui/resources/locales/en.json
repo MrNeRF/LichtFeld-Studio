@@ -4443,7 +4443,7 @@
     "lane_mask": "Mask",
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
-    "err_not_found": "Capture not found: {path}",
+    "err_not_found": "Source not found: {path}",
     "err_source_busy": "Wait for the current Capture operation to finish.",
     "err_open_failed": "Could not open capture: {error}",
     "add_video_folder": "Add videos from folder…",
