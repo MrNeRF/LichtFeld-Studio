@@ -626,7 +626,8 @@ namespace lfs::slam {
             impl_->playback_preview_frame.reset();
             const uint64_t before_rev = impl_->playback->snapshot()->revision;
             impl_->playback->seek(target_t);
-            const auto deadline = Clock::now() + std::chrono::milliseconds(800);
+            // An exact preview near the end can require decoding a full GOP.
+            const auto deadline = Clock::now() + std::chrono::seconds(2);
             while (Clock::now() < deadline) {
                 const auto snap = impl_->playback->snapshot();
                 if (snap->revision != before_rev && !impl_->playback->hasPendingSeek(snap->revision)) {

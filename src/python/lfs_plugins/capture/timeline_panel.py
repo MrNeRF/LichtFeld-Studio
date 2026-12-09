@@ -843,7 +843,7 @@ class CaptureTimelinePanel(Panel):
             self._playing = False
             self._transport.pause()
             s.seek(s.range_out, decode_preview=False)
-            s.request_frame_decode(s.frame)
+            self._finish_transport_preview(s)
         elif snapshot.finished:
             next_index = self._transport_clip + 1
             if next_index < len(s.clips) and s.clips[next_index]["start_time"] < s.range_out:
@@ -851,7 +851,7 @@ class CaptureTimelinePanel(Panel):
             else:
                 self._playing = False
                 s.seek(timestamp, decode_preview=False)
-                s.request_frame_decode(s.frame)
+                self._finish_transport_preview(s)
         elif timestamp != s.playhead:
             s.seek(timestamp, decode_preview=False)
 
