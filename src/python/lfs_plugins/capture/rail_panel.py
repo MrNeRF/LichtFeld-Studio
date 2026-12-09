@@ -337,7 +337,8 @@ class CaptureRailPanel(Panel):
         else:
             clips = list(getattr(s, "clips", ()) or ())
             can_edit = s.can_edit_videos()
-            csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips), can_edit)
+            csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips),
+                    can_edit, tuple(s.dropped_mask_paths))
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit)
                 self._clips_sig = csig
@@ -359,6 +360,7 @@ class CaptureRailPanel(Panel):
             return
         html = []
         remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
+        state = controller_mod.get()
         for i, c in enumerate(clips):
             path = str(c.get("path", ""))
             title = html_lib.escape(path, quote=True)
@@ -367,8 +369,9 @@ class CaptureRailPanel(Panel):
             h = int(c.get("height", 0) or 0)
             dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
             meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
+            can_remove = can_edit and state.can_remove_video(i)
             rm_btn = (f'<button type="button" class="cs-clip-rm" id="cs-clip-rm-{i}"'
-                      f' title="{remove}" aria-label="{remove}">×</button>') if can_edit else ""
+                      f' title="{remove}" aria-label="{remove}">×</button>') if can_remove else ""
             html.append(
                 f'<div class="cs-clip-row" id="cs-clip-{i}" title="{title}">'
                 f'<span class="cs-clip-idx">{i + 1}</span>'

@@ -179,6 +179,19 @@ def test_multi_video_controller_pick_add_remove_and_size(capture_modules, tmp_pa
     ctrl.remove_video(0)
     assert ctrl.open.call_args.args[0] == merged[1]
 
+    # Removing a leading clip would shift external per-frame mask indices.
+    ctrl.open.reset_mock()
+    ctrl.video_paths = merged[:2]
+    mask_dir = tmp_path / "frame-masks"
+    mask_dir.mkdir()
+    ctrl.dropped_mask_paths = [str(mask_dir)]
+    ctrl.remove_video(0)
+    ctrl.open.assert_not_called()
+    ctrl.remove_video(1)
+    ctrl.open.assert_called_once_with(merged[0], calibration_path="",
+                                     mask_paths=[str(mask_dir)], video_paths_only=True)
+    ctrl.dropped_mask_paths = []
+
     # Refuses removal while SLAM is running.
     ctrl.open.reset_mock()
     ctrl.slam_phase = "running"

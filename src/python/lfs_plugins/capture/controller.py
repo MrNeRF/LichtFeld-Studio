@@ -368,12 +368,19 @@ class CaptureController(SlamHandoffMixin):
                       calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
                       video_paths_only=True)
 
+    def _has_frame_mask_directory(self) -> bool:
+        # External mask directories use global frame indices.
+        return any(Path(path).is_dir() for path in self.dropped_mask_paths)
+
+    def can_remove_video(self, index: int) -> bool:
+        count = len(self.video_paths or self.clips)
+        return (self.can_edit_videos() and 0 <= index < count
+                and (index == count - 1 or not self._has_frame_mask_directory()))
+
     def remove_video(self, index: int) -> None:
-        if not self.can_edit_videos():
+        if not self.can_remove_video(index):
             return
         paths = list(self.video_paths) or [clip["path"] for clip in self.clips]
-        if not (0 <= index < len(paths)):
-            return
         del paths[index]
         if paths:
             self.open(paths if len(paths) > 1 else paths[0],
