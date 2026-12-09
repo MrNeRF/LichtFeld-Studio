@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 from collections import OrderedDict
 from threading import Event
+from _lfs_path_io import Path
 
 import lichtfeld as lf
 
@@ -60,6 +61,7 @@ class CaptureTimelinePanel(Panel):
         self._film_source = None
         self._film_view = None
         self._film_cache = OrderedDict()
+        self._film_clips = {}
         self._film_job = None
         self._film_draining = None
         self._film_cancel = None
@@ -227,8 +229,9 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if not self._can_transport(s):
             self._playing = False
-        if s.loading:
-            self._reset_film()
+        if s.loading and self._film_job is not None:
+            self._cancel_film_work()
+            self._film_view = None
         if self._transport is not None:
             if (not self._uses_transport(s) or s.source is not self._transport_source or
                     (not self._awaiting_exact and s.active_clip_index() != self._transport_clip)):
@@ -574,6 +577,46 @@ class CaptureTimelinePanel(Panel):
         self._film = self._film_source = self._film_view = None
         self._film_n = 0
         self._film_cache.clear()
+        self._film_clips.clear()
+
+    def _sync_film_source(self, s):
+        self._cancel_film_work()
+        self._film = self._film_view = None
+        self._film_source = s.source
+        self._film_n = 0
+        self._film_clips = {}
+        if getattr(s, "source_kind", "") == "video":
+            for clip in s.clips:
+                path = clip["path"]
+                try:
+                    stat = Path(path).stat()
+                except OSError:
+                    continue
+                self._film_clips[path] = (
+                    path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+                    tuple(clip.get("stream_indices", ())), s.lens_count,
+                )
+        retained = set(self._film_clips.values())
+        for key in tuple(self._film_cache):
+            if key[0] not in retained:
+                del self._film_cache[key]
+        self._lane_keys.pop("film", None)
+        self._lane_keys.pop("film2", None)
+
+    def _film_sampling_view(self, s):
+        start, end = self._view(s)
+        if self._film_clips and (len(s.clips) == 1 or self._local_clip(s)):
+            index = s.active_clip_index()
+            clip = s.clips[index]
+            fingerprint = self._film_clips.get(clip["path"])
+            span = s._clip_span(index)
+            if fingerprint is not None and span is not None:
+                first, stop = span
+                start, end = s.frame_times[first], s.frame_times[stop - 1]
+                # Samples are evenly spaced inside this clip. A composite offset
+                # change must not invalidate them when another clip is removed.
+                return (fingerprint, stop - first, round(end - start, 9)), start, end
+        return (None, start, end), start, end
 
     @staticmethod
     def _film_samples(source, clips, lenses, samples, cancel):
@@ -641,10 +684,7 @@ class CaptureTimelinePanel(Panel):
         if s.loading:
             return self._film
         if self._film_source is not s.source:
-            self._reset_film()
-            self._film_source = s.source
-            self._lane_keys.pop("film", None)
-            self._lane_keys.pop("film2", None)
+            self._sync_film_source(s)
         if self._film_job is not None and self._film_job.done():
             try:
                 self._film = self._film_job.result()
@@ -656,7 +696,7 @@ class CaptureTimelinePanel(Panel):
                 self._film = ()
             self._film_job = self._film_cancel = None
             self._film_revision += 1
-        view = self._view(s)
+        view, start, end = self._film_sampling_view(s)
         if self._film_view != view:
             self._cancel_film_work()
             self._film_view = view
@@ -674,7 +714,6 @@ class CaptureTimelinePanel(Panel):
             self._film_draining = None
 
         src = s.source
-        start, end = view
         clips = tuple(s.clips) if s.source_kind == "video" else ()
         lenses = min(2, s.lens_count)
         cancel = Event()

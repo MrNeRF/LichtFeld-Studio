@@ -435,6 +435,50 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert s.pool.submit.call_count == 2
 
 
+def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):
+    from concurrent.futures import Future
+
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    s = capture_modules.controller.CaptureController()
+    s.source = object()
+    s.source_kind = "video"
+    s.lens_count = 1
+    s.timeline_mode = "range"
+    s.frame = 2
+    s.frame_times = [0.0, 0.5, 1.0, 1.5]
+    s.duration = 2.0
+    s.pool = Mock()
+    first, second = tmp_path / "first.mp4", tmp_path / "second.mp4"
+    for path in (first, second):
+        path.write_bytes(b"capture")
+    original = [{"path": str(first), "start_frame": 0, "frame_count": 2},
+                {"path": str(second), "start_frame": 2, "frame_count": 2}]
+    s.clips = original.copy()
+    job = Future()
+    s.pool.submit.return_value = job
+    panel._ensure_film(s, 2)
+    rows = [[object(), object()]]
+    job.set_result(rows)
+    assert panel._ensure_film(s, 2) is rows
+
+    s.loading = True
+    assert panel._ensure_film(s, 2) is rows
+    s.loading = False
+    s.source = object()
+    s.clips = [dict(original[1], start_frame=0)]
+    s.frame = 0
+    s.frame_times = [0.0, 0.5]
+    s.duration = 1.0
+    assert panel._ensure_film(s, 2) is rows
+    assert s.pool.submit.call_count == 1
+
+    second.write_bytes(b"replacement clip")
+    s.source = object()
+    s.pool.submit.return_value = Future()
+    assert panel._ensure_film(s, 2) is None
+    assert s.pool.submit.call_count == 2
+
+
 def test_file_menu_routes_slam_capture_to_capture_not_legacy():
     package = ModuleType("_file_menu_route_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
