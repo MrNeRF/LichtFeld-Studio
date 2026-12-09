@@ -261,7 +261,10 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     studio.lanes_rev = 0
     studio.capture_range = lf.capture.CaptureRange()
     studio.capture_range.reset(6.0)
-    studio._excluded_clip_edits = {}
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    module.lf.capture = lf.capture
     studio.touch = Mock()
     module.get = lambda: studio
 
@@ -284,9 +287,22 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     panel._on_up(None)
     assert indices() == [0, 1, 3, 4]
 
-    studio.capture_range.exclude_span(3.75, 4.25, studio.duration)
+    studio.exclude_span(3.75, 4.25)
     assert indices() == [0, 1, 3]
     studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1]
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1, 3]
+
+    studio.set_clip_edge("out", 3.0)
+    studio.set_clip_edge("out", 5.0)
+    assert indices() == [0, 1, 3, 5]
+    studio.set_clip_edge("in", 5.0)
+    studio.set_clip_edge("in", 3.0)
+    assert indices() == [0, 1, 3, 5]
+
+    studio.toggle_clip_exclusion(1)
+    studio.exclude_span(4.75, 5.25)
     assert indices() == [0, 1]
     studio.toggle_clip_exclusion(1)
     assert indices() == [0, 1, 3]

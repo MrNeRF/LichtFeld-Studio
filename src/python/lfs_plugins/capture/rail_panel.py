@@ -369,12 +369,14 @@ class CaptureRailPanel(Panel):
                 kept = s.clip_kept_frames(span) if span is not None else None
                 if kept is None:
                     meta = lf.ui.tr("capture.clip_excluded")
-                    action, glyph = lf.ui.tr("capture.clip_include_action"), "+"
                 else:
                     origin = s.frame_times[span[0]]
                     a = controller_mod.fmt_clock(s.frame_times[kept[0]] - origin)
                     b = controller_mod.fmt_clock(s.frame_times[kept[1] - 1] - origin)
                     meta = f"{a} – {b}"
+                if s.clip_is_excluded(i):
+                    action, glyph = lf.ui.tr("capture.clip_include_action"), "+"
+                else:
                     action = lf.ui.tr("capture.clip_exclude_action")
                 action = html_lib.escape(action, quote=True)
             selected = " is-active" if i == active else ""

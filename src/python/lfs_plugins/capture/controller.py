@@ -127,7 +127,9 @@ class CaptureController(SlamHandoffMixin):
         self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
-        self._excluded_clip_edits: dict[int, list[tuple[float, float]]] = {}
+        self._clip_trims: dict[int, tuple[int, int]] = {}
+        self._excluded_clips: set[int] = set()
+        self._manual_exclusions: list[lf.capture.CaptureSpan] | None = None
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
@@ -450,10 +452,22 @@ class CaptureController(SlamHandoffMixin):
     def review_clip_span(self, index=None):
         if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
             return None
-        clip = self.clips[self.active_clip_index() if index is None else index]
+        return self._clip_span(self.active_clip_index() if index is None else index)
+
+    def _clip_span(self, index):
+        clip = self.clips[index]
         first = int(clip["start_frame"])
         stop = min(len(self.frame_times), first + int(clip["frame_count"]))
         return (first, stop) if 0 <= first < stop else None
+
+    def clip_is_excluded(self, index):
+        return index in self._excluded_clips
+
+    def clip_trim_frames(self, span):
+        index = self.active_clip_index()
+        if self.clip_is_excluded(index):
+            return None
+        return self._clip_trims.get(index, span)
 
     def clip_kept_frames(self, span):
         first, stop = span
@@ -484,29 +498,49 @@ class CaptureController(SlamHandoffMixin):
         if stop < len(self.frame_times):
             rng.exclude_span(self._frame_boundary(stop), self.duration, self.duration)
 
+    def _begin_clip_edits(self):
+        if self._manual_exclusions is None:
+            self._use_clip_exclusions()
+            self._manual_exclusions = self.capture_range.excluded_spans
+
+    def _apply_clip_edits(self):
+        if self._manual_exclusions is None:
+            return
+        spans = list(self._manual_exclusions)
+        for index in self._clip_trims.keys() | self._excluded_clips:
+            first, stop = self._clip_span(index)
+            if index in self._excluded_clips:
+                spans.append(lf.capture.CaptureSpan(self._frame_boundary(first), self._frame_boundary(stop)))
+                continue
+            begin, end = self._clip_trims[index]
+            for a, b in ((first, begin), (end, stop)):
+                if a < b:
+                    spans.append(lf.capture.CaptureSpan(self._frame_boundary(a), self._frame_boundary(b)))
+        self.capture_range.excluded_spans = spans
+
+    def _edit_manual_range(self, operation, *args):
+        if self._manual_exclusions is None:
+            operation(*args)
+            return
+        self.capture_range.excluded_spans = self._manual_exclusions
+        try:
+            operation(*args)
+            self._manual_exclusions = self.capture_range.excluded_spans
+        finally:
+            self._apply_clip_edits()
+            self.capture_range.normalize(self.duration)
+
     def toggle_clip_exclusion(self, index):
         if self.loading or self.stage != 2 or not 0 <= index < len(self.clips):
             return
-        span = self.review_clip_span(index)
-        if span is None:
+        if self.review_clip_span(index) is None:
             return
-        keep = self.clip_kept_frames(span) is None
-        self._use_clip_exclusions()
-        a, b = map(self._frame_boundary, span)
-        if keep:
-            saved = self._excluded_clip_edits.pop(index, ())
-            self.capture_range.restore_span(a, b)
-            for start, stop in saved:
-                self.capture_range.exclude_span(start, stop, self.duration)
+        self._begin_clip_edits()
+        if index in self._excluded_clips:
+            self._excluded_clips.remove(index)
         else:
-            # Keep the pre-toggle edits for this clip while CaptureRange
-            # continues to expose the effective exclusions to every caller.
-            self._excluded_clip_edits[index] = [
-                (max(a, item.start), min(b, item.end))
-                for item in self.capture_range.excluded_spans
-                if max(a, item.start) < min(b, item.end)
-            ]
-            self.capture_range.exclude_span(a, b, self.duration)
+            self._excluded_clips.add(index)
+        self._apply_clip_edits()
         self._sync_range_fields()
         self.touch()
 
@@ -517,24 +551,19 @@ class CaptureController(SlamHandoffMixin):
         if span is None:
             (self.set_in if edge == "in" else self.set_out)(seconds)
             return
-        kept = self.clip_kept_frames(span)
-        if kept is None:
+        index = self.active_clip_index()
+        if index in self._excluded_clips:
             return
+        self._begin_clip_edits()
         first, stop = span
-        current_first, current_stop = kept
+        begin, end = self._clip_trims.get(index, span)
         frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
-        self._use_clip_exclusions()
-        rng = self.capture_range
         if edge == "in":
-            frame = min(frame, current_stop - 1)
-            rng.restore_span(self._frame_boundary(first), self._frame_boundary(current_first))
-            if frame > first:
-                rng.exclude_span(self._frame_boundary(first), self._frame_boundary(frame), self.duration)
+            begin = min(frame, end - 1)
         else:
-            frame = max(frame, current_first)
-            rng.restore_span(self._frame_boundary(current_stop), self._frame_boundary(stop))
-            if frame + 1 < stop:
-                rng.exclude_span(self._frame_boundary(frame + 1), self._frame_boundary(stop), self.duration)
+            end = max(frame + 1, begin + 1)
+        self._clip_trims[index] = (begin, end)
+        self._apply_clip_edits()
         self._sync_range_fields()
         self.touch()
 
@@ -1173,21 +1202,21 @@ class CaptureController(SlamHandoffMixin):
     def set_in(self, seconds: float) -> None:
         if self.loading:
             return
-        self.capture_range.set_in(float(seconds), self.duration)
+        self._edit_manual_range(self.capture_range.set_in, float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def set_out(self, seconds: float) -> None:
         if self.loading:
             return
-        self.capture_range.set_out(float(seconds), self.duration)
+        self._edit_manual_range(self.capture_range.set_out, float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def exclude_span(self, start_s: float, end_s: float) -> None:
         if self.loading:
             return
-        self.capture_range.exclude_span(float(start_s), float(end_s), self.duration)
+        self._edit_manual_range(self.capture_range.exclude_span, float(start_s), float(end_s), self.duration)
         self._sync_range_fields()
         self.touch()
 
@@ -1203,7 +1232,9 @@ class CaptureController(SlamHandoffMixin):
         if self.loading:
             return
         self.capture_range.reset(self.duration)
-        self._excluded_clip_edits.clear()
+        self._clip_trims.clear()
+        self._excluded_clips.clear()
+        self._manual_exclusions = None
         self.suggestion_accepted = False
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
@@ -1216,7 +1247,7 @@ class CaptureController(SlamHandoffMixin):
         if self.suggestion is None or self.suggestion_accepted:
             return
         a, b = self.suggestion
-        self.capture_range.exclude_span(a, b, self.duration)
+        self._edit_manual_range(self.capture_range.exclude_span, a, b, self.duration)
         self.suggestion_accepted = True
         self._sync_range_fields()
         self.touch()
@@ -1226,7 +1257,7 @@ class CaptureController(SlamHandoffMixin):
             return
         if self.suggestion is not None:
             a, b = self.suggestion
-            self.capture_range.restore_span(a, b)
+            self._edit_manual_range(self.capture_range.restore_span, a, b)
         self.suggestion_accepted = False
         self._sync_range_fields()
         self.touch()
