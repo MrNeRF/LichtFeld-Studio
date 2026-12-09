@@ -106,6 +106,17 @@ class CaptureTimelinePanel(Panel):
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
         b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
         b("show_slam_lane", lambda: st().timeline_mode == "match")
+        b("show_motion", lambda: bool(st().odometry and st().odometry.get("times_s")))
+        b("film_pending", lambda: self._film_job is not None)
+        b("sharp_pending", lambda: st().sharpness_pending)
+        b("preview_pending", lambda: (
+            st().timeline_mode != "match" and (
+                st().loading or self._awaiting_exact or (
+                    st().source is not None and st().displayed[0] != st().frame and not st().frame_preview_failed
+                    and not self._playing and self._drag != ("scrub",)
+                )
+            )
+        ))
         b("show_sharp", lambda: st().timeline_mode == "range" and st().stage == 2)
         b("show_mask_lane", lambda: st().timeline_mode == "mask")
         b("inset_text", self._inset_text)
@@ -223,6 +234,8 @@ class CaptureTimelinePanel(Panel):
                 self._request_update()
         if self._awaiting_exact and (s.displayed[0] == s.frame or s.frame_preview_failed):
             self._awaiting_exact = False
+            if self._handle is not None:
+                self._handle.dirty("preview_pending")
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
@@ -613,6 +626,7 @@ class CaptureTimelinePanel(Panel):
             self._renderer = lanes_mod.LaneRenderer(s.palette())
         R = self._renderer
         changed = False
+        film_pending = self._film_job is not None
         film_rows = None
         film_slots = []
         view = self._view(s)
@@ -659,6 +673,8 @@ class CaptureTimelinePanel(Panel):
                 tensor = R.slam_lane(s, w, h)
             self._set_tex(doc, lane, f"cs-tex-{lane}", tensor)
             changed = True
+        if film_pending != (self._film_job is not None) and self._handle is not None:
+            self._handle.dirty("film_pending")
         return changed
 
     def _update_inset(self, doc, s):
@@ -1032,6 +1048,8 @@ class CaptureTimelinePanel(Panel):
 
     def _finish_transport_preview(self, s):
         self._awaiting_exact = True
+        if self._handle is not None:
+            self._handle.dirty("preview_pending")
         s.request_frame_decode(s.frame)
 
     def _toggle_play(self):

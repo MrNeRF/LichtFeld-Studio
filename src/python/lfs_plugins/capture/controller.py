@@ -728,6 +728,10 @@ class CaptureController(SlamHandoffMixin):
 
         self._start_preview_analysis()
 
+    @property
+    def sharpness_pending(self) -> bool:
+        return self._preview_analysis is not None and self._preview_analysis[0] is self.source
+
     def _start_preview_analysis(self) -> None:
         src = self.source
         if src is None or self._preview_analysis is not None:
@@ -735,9 +739,19 @@ class CaptureController(SlamHandoffMixin):
 
         estimate_occluders = self.is_fisheye and self.frame_count >= 16
 
+        frame_count = src.frame_count(0)
+        stride = max(1, frame_count // 48)
+        self.sharpness = [math.nan] * frame_count
+
+        def _publish_sharpness(first, scores):
+            if self.source is src:
+                self.sharpness[first:first + len(scores)] = scores
+                self.lanes_rev += 1
+                self.touch(rail=False)
+
         def _analysis_job():
             if self.source is not src:
-                return []
+                return
             if estimate_occluders:
                 occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
                 def _apply_occ(occ_val=occ):
@@ -748,11 +762,11 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.touch()
                 self.post(_apply_occ)
-            if self.source is not src:
-                return []
-            stride = max(1, src.frame_count(0) // 48)
-            sharp = [float(v) for v in src.compute_sharpness(0, 160, stride)]
-            return sharp
+            for first in range(0, frame_count, 4 * stride):
+                if self.source is not src:
+                    return
+                scores = src.compute_sharpness(0, 160, stride, first, min(frame_count, first + 4 * stride))
+                self.post(lambda first=first, scores=scores: _publish_sharpness(first, scores))
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -875,11 +889,12 @@ class CaptureController(SlamHandoffMixin):
                 self._preview_analysis = None
                 if analyzed_source is self.source:
                     try:
-                        self.sharpness = job.result()
-                        self.lanes_rev += 1
-                        changed = True
+                        job.result()
                     except Exception:
-                        pass
+                        self.sharpness = []
+                        self.lanes_rev += 1
+                    self.touch(rail=False)
+                    changed = True
                 elif not self.loading:
                     self._start_preview_analysis()
 
@@ -1345,7 +1360,8 @@ class CaptureController(SlamHandoffMixin):
                 (_interp1d(ot, ox, t), _interp1d(ot, oy, t), _interp1d(ot, oz, t))
                 for t in self.frame_times
             ]
-        sharp = list(self.sharpness) if len(self.sharpness) == len(self.frame_times) else []
+        sharp = (list(self.sharpness)
+                 if not self.sharpness_pending and len(self.sharpness) == len(self.frame_times) else [])
         return [int(i) for i in self.capture_range.select_frame_indices(self.frame_times, positions, [], sharp)]
 
     def kept_count(self) -> int:

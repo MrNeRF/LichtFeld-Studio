@@ -18,3 +18,4 @@
 .cs-lab, .cs-axis { background-color: @{surface}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
+.cs-spinner { border-color: @{text_dim}; border-top-color: @{primary}; }
