@@ -742,6 +742,10 @@ class CaptureController(SlamHandoffMixin):
         frame_count = src.frame_count(0)
         stride = max(1, frame_count // 48)
         self.sharpness = [math.nan] * frame_count
+        spans = tuple(
+            (int(clip["start_frame"]), min(frame_count, int(clip["start_frame"]) + int(clip["frame_count"])))
+            for clip in self.clips
+        ) or ((0, frame_count),)
 
         def _publish_sharpness(first, scores):
             if self.source is src:
@@ -762,11 +766,16 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.touch()
                 self.post(_apply_occ)
-            for first in range(0, frame_count, 4 * stride):
-                if self.source is not src:
-                    return
-                scores = src.compute_sharpness(0, 160, stride, first, min(frame_count, first + 4 * stride))
-                self.post(lambda first=first, scores=scores: _publish_sharpness(first, scores))
+            for start, stop in spans:
+                for first in range(start, stop, 2 * stride):
+                    if self.source is not src:
+                        return
+                    end = min(stop, first + 2 * stride)
+                    scores = src.compute_sharpness(0, 160, stride, first, end)
+                    if end == stop and (stop - first - 1) % stride:
+                        # Measure the actual last frame, even when it misses the sample grid.
+                        scores[-1] = src.compute_sharpness(0, 160, 1, stop - 1, stop)[0]
+                    self.post(lambda first=first, scores=scores: _publish_sharpness(first, scores))
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
