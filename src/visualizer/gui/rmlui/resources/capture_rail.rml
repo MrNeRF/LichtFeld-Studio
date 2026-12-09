@@ -108,15 +108,13 @@
           <span class="cs-spacer"></span>
           <button class="btn btn--primary cs-chip-btn" data-event-click="accept_suggestion">@tr:capture.suggestion_accept</button>
         </div>
-        <span class="cs-section-label">@tr:capture.range_density</span>
-        <div class="cs-seg">
-          <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="set_dens_all">@tr:capture.density_all</span>
-          <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="set_dens_every2">@tr:capture.density_every2</span>
-        </div>
-        <div class="cs-seg">
-          <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="set_dens_distance">@tr:capture.density_half_m</span>
-          <span class="cs-seg-item" data-class-is-on="dens_sharpest" data-event-click="set_dens_sharpest">@tr:capture.density_sharpest</span>
-        </div>
+        <label for="cs-range-density" class="cs-section-label">@tr:capture.range_density</label>
+        <select id="cs-range-density" class="control cs-range-density" data-value="range_density">
+          <option value="all">@tr:capture.density_all</option>
+          <option value="every2">@tr:capture.density_every2</option>
+          <option value="distance">@tr:capture.density_half_m</option>
+          <option value="sharpest">@tr:capture.density_sharpest</option>
+        </select>
         <span class="cs-truth">{{range_truth}}</span>
         <span class="cs-note" data-if="export_frames_status">{{export_frames_status}}</span>
         <div class="cs-btn-row">

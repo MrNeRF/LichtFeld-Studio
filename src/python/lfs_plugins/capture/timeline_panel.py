@@ -81,6 +81,13 @@ class CaptureTimelinePanel(Panel):
         b("legend_left", self._legend_left)
         b("legend_right", self._legend_right)
         b("scrub_mode", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_range", lambda: st().timeline_mode == "range" and st().stage == 2)
+        b("density_text", lambda: lf.ui.tr({
+            "all": "capture.density_all",
+            "every2": "capture.density_every2",
+            "distance": "capture.density_half_m",
+            "sharpest": "capture.density_sharpest",
+        }[st().density]))
         b("slam_live", lambda: st().slam_phase in ("starting", "running", "finishing"))
         b("slam_state", self._slam_state)
         b("step_back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
@@ -98,9 +105,9 @@ class CaptureTimelinePanel(Panel):
         b("right_text", self._right_text)
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
         b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
-        b("show_slam_lane", lambda: not self._local_clip(st()))
-        b("show_sharp", lambda: st().timeline_mode in ("range", "mask"))
-        b("show_mask_lane", lambda: st().timeline_mode in ("range", "mask") or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
+        b("show_slam_lane", lambda: st().timeline_mode == "match")
+        b("show_sharp", lambda: st().timeline_mode == "range" and st().stage == 2)
+        b("show_mask_lane", lambda: st().timeline_mode == "mask")
         b("inset_text", self._inset_text)
         b("status_text", self._status_text)
 
@@ -572,9 +579,9 @@ class CaptureTimelinePanel(Panel):
                     film_rows = self._ensure_film(s, min(s.frame_count, 64))
                     film_slots = self._film_slots(film_rows, w, h, s.lenses[0] if s.lenses else {})
                 row = film_rows[lens] if film_rows and lens < len(film_rows) else []
-                key = (w, h, s.range_rev, self._film_revision)
+                key = (w, h, s.range_rev, self._film_revision, s.stage)
             elif lane == "motion":
-                key = (w, h, s.range_rev, s.odometry is not None)
+                key = (w, h, s.range_rev, s.odometry is not None, s.stage)
             elif lane == "sharp":
                 key = (w, h, s.range_rev, s.lanes_rev)
             elif lane == "mask":
@@ -720,7 +727,7 @@ class CaptureTimelinePanel(Panel):
                 self._finish_transport_preview(s)
 
     def _range_handle_at(self, s, t, y, width):
-        if s.timeline_mode != "range" or self._doc is None:
+        if s.timeline_mode != "range" or s.stage != 2 or self._doc is None:
             return None
         row = self._doc.get_element_by_id("cs-tex-range")
         if row is None or not row.absolute_top <= y < row.absolute_top + row.absolute_height:
@@ -825,10 +832,10 @@ class CaptureTimelinePanel(Panel):
         if kind == "scrub":
             t, _, _ = self._lane_time(event)
             self._scrub_to(s, t)
-        elif kind == "in":
+        elif kind == "in" and s.stage == 2:
             t, _, _ = self._lane_time(event)
             s.set_in(t)
-        elif kind == "out":
+        elif kind == "out" and s.stage == 2:
             t, _, _ = self._lane_time(event)
             s.set_out(t)
         elif kind == "brush":
