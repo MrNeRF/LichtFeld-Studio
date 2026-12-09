@@ -172,9 +172,10 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
     rgb = np.empty((48, 64, 3), dtype=np.uint8)
     rgb[:] = (160, 80, 20)
     right = lf.Tensor.from_numpy(rgb)
-    source = types.SimpleNamespace(kind="video", read_encoded=Mock(return_value=b""))
+    source = types.SimpleNamespace(kind="video", lens_count=2, read_encoded=Mock(return_value=b""))
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = source
+    controller.lens_count = source.lens_count
     controller.displayed = (3, left, right)
     controller.sam = bridge
     controller.sam_points = {(1, 3): [(0.5, 0.5, True)]}
@@ -208,6 +209,7 @@ def test_queued_video_sam_preview_is_discarded_after_source_change():
     callbacks = []
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = types.SimpleNamespace(kind="video")
+    controller.lens_count = 1
     controller.displayed = (3, types.SimpleNamespace(shape=(48, 64, 3)), None)
     controller.sam = Mock()
     controller.sam_points = {(0, 3): [(0.5, 0.5, True)]}
@@ -245,6 +247,7 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     work_dir = tmp_path / "sam"
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
     controller.source = source
+    controller.lens_count = source.lens_count
     controller.displayed = (0, source.read_preview(0, 0, 64), None)
     controller.sam = masks.SamBridge(str(work_dir))
     controller.sam_points = {(0, 0): [(0.5, 0.5, True)]}
