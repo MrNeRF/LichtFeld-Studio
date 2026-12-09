@@ -42,7 +42,7 @@ from .handoff import (
     SlamHandoffMixin,
 )
 
-STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
+STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_train")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
@@ -778,6 +778,7 @@ class CaptureController(SlamHandoffMixin):
             return
 
         estimate_occluders = self.is_fisheye and self.frame_count >= 16
+        is_video = self.source_kind == "video"
 
         frame_count = src.frame_count(0)
         stride = max(1, frame_count // 48)
@@ -806,6 +807,11 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.touch()
                 self.post(_apply_occ)
+            if not is_video:
+                if self.source is src:
+                    scores = src.compute_sharpness(0, 160, stride)
+                    self.post(lambda: _publish_sharpness(0, scores))
+                return
             for start, stop in spans:
                 indices = list(range(start, stop, stride))
                 if indices and indices[-1] != stop - 1:
@@ -1048,7 +1054,7 @@ class CaptureController(SlamHandoffMixin):
 
     # ------------------------------------------------------------------ Stage Navigation
     def stage_title(self) -> str:
-        return lf.ui.tr("capture.stage_" + STAGES[self.stage - 1].lower())
+        return lf.ui.tr(STAGES[self.stage - 1])
 
     def flow_text(self) -> str:
         if not self.capture_path:

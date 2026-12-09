@@ -817,8 +817,8 @@ class CaptureTimelinePanel(Panel):
         if handle:
             self._drag = (handle,)
             return
-        self._scrub_to(s, t)
         self._drag = ("scrub",)
+        self._scrub_to(s, t)
 
     def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
         el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None

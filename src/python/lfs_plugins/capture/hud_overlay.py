@@ -84,7 +84,9 @@ class CaptureHudOverlay(lf.ui.Panel):
             kept = s.kept_count() if s.frame_count else 0
             clips = getattr(s, "clips", ()) or ()
             clip_tag = f"  |  {len(clips)} videos" if len(clips) > 1 else ""
-            return f"{controller_mod.STAGES[s.stage - 1]}{clip_tag}  |  {kept} / {s.frame_count} kept", s.mask_summary()
+            stage = lf.ui.tr(controller_mod.STAGES[s.stage - 1])
+            kept_label = lf.ui.tr("capture.range_kept")
+            return f"{stage}{clip_tag}  |  {kept_label} {kept} / {s.frame_count}", s.mask_summary()
 
         state = "Tracking done" if s.slam_phase == "done" else str(snap.get("state") or "Starting")
         dur = float(snap.get("duration", s.duration) or s.duration)
