@@ -101,6 +101,25 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     state.request_frame_decode.assert_called_once_with(state.frame)
 
 
+def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.open.side_effect = RuntimeError("cannot open clip")
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(), clips=[{"path": "clip.insv", "start_time": 0.0}],
+        frame=3, playhead=0.1, active_clip_index=lambda: 0,
+        seek=Mock(), pool=Mock(), request_frame_decode=Mock(), touch=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._seek_transport(state, 0.1)
+
+    state.request_frame_decode.assert_called_once_with(3)
+    state.pool.submit.assert_called_once_with(transport.close)
+    assert panel._transport is None
+
+
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
     hud = capture_modules.hud.CaptureHudOverlay
     ctrl = capture_modules.controller.CaptureController()
