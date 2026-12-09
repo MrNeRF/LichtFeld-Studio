@@ -65,7 +65,7 @@ namespace lfs::slam {
             const auto& rgb = frame.preview_rgb.is_valid() ? frame.preview_rgb : frame.rgb;
             if (!rgb.is_valid())
                 throw std::runtime_error("Decoded camera image is unavailable");
-            state.preview[lens] = orientPlaybackPreview(rgb, rotation);
+            state.preview[lens] = rotation == 0 ? rgb : orientPlaybackPreview(rgb, rotation);
             state.source_pts[lens] = frame.source_pts;
             state.source_time_base_num[lens] = frame.source_time_base_num;
             state.source_time_base_den[lens] = frame.source_time_base_den;
@@ -230,6 +230,7 @@ namespace lfs::slam {
             std::optional<RecordingPlaybackSnapshot> pending;
             uint64_t input_generation = 0, input_timeline = 0;
             bool ready = false, playing = false, finished = false;
+            bool interactive_preview = false;
             Clock::time_point epoch{};
             double source_epoch = 0;
             for (;;) {
@@ -266,6 +267,7 @@ namespace lfs::slam {
                     playing = false;
                     finished = false;
                     input_generation = input->generation;
+                    interactive_preview = input->allow_proxy;
                     input_timeline = input->timeline;
                     current = {};
                     try {
@@ -293,7 +295,7 @@ namespace lfs::slam {
                         decode.decoder = VideoDecoder::Auto;
                         decode.allow_cpu_fallback = true;
                         decode.tonemap_preview = true;
-                        decode.retain_cpu_preview = true;
+                        decode.retain_cpu_preview = !interactive_preview;
                         decode.preview_max_width = input->width;
                         if (tracks.size() == 1) {
                             decode.video_stream_index = current.stream_indices[0];
@@ -458,7 +460,16 @@ namespace lfs::slam {
                     auto decoded = current;
                     bool ok = false;
                     try {
-                        const double minimum = current.timestamp + 1e-9;
+                        double minimum = current.timestamp + 1e-9;
+                        if (interactive_preview) {
+                            // Drop stale presentation frames before converting pixels.
+                            // The decoder still consumes the intervening reference frames.
+                            constexpr double max_preview_delay = 0.08;
+                            const double wall_time = std::chrono::duration<double>(Clock::now() - epoch).count();
+                            minimum = std::max(minimum, source_epoch + wall_time - max_preview_delay);
+                            if (current.duration > 0.0 && minimum >= current.duration - max_preview_delay)
+                                minimum = current.timestamp + 1e-9;
+                        }
                         if (proxy && !proxy_scrub_only) {
                             try {
                                 ok = nextProxy(*proxy, minimum, decoded, true);
