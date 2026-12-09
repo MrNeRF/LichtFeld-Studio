@@ -108,7 +108,7 @@ namespace lfs::slam {
         bool learned_depth_refinement_pyramid = true;
         std::string surface_policy = "balanced";
         SurfaceConsolidationMode surface_consolidation = SurfaceConsolidationMode::On;
-        double final_sparse_ba_budget_seconds = 30; // Bounded EOF sparse GBA; 0 disables.
+        double final_sparse_ba_budget_seconds = 85; // Bounded EOF sparse GBA; 0 disables.
         std::string depth_calibration = "scale";    // affine: z' = a*z+b. scale: z' = a*z, b = 0.
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;

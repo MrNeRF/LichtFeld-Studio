@@ -208,13 +208,16 @@ namespace lfs::slam::engine {
         if (it == samples.end())
             return out;
 
+        const double gap_limit = std::max(0.05, imu.max_gap);
         double t_cur = ta;
         while (t_cur < tb && it != samples.end()) {
             const auto& l = *(it - 1);
             const auto& r = *it;
             const double t_end = std::min(r.time, tb);
             const double dt = t_end - t_cur;
-            if (dt > 0.0 && r.time > l.time && (r.time - l.time) <= std::max(0.05, imu.max_gap)) {
+            if (dt > 0.0 && r.time > l.time) {
+                if ((r.time - l.time) > gap_limit)
+                    return ImuPreintInterval{};
                 const double u = std::clamp((0.5 * (t_cur + t_end) - l.time) / (r.time - l.time), 0.0, 1.0);
                 const Eigen::Vector3d w = (1.0 - u) * l.angular_velocity + u * r.angular_velocity - gyro_bias;
                 const Eigen::Vector3d a = (1.0 - u) * l.acceleration + u * r.acceleration - accel_bias;
@@ -229,7 +232,7 @@ namespace lfs::slam::engine {
             if (t_end >= r.time - 1e-12)
                 ++it;
         }
-        out.valid = (out.dt > 0.75 * (tb - ta) && out.dt > 1e-4 && out.dp.allFinite() && out.dv.allFinite());
+        out.valid = (out.dt >= 0.95 * (tb - ta) && out.dt > 1e-4 && out.dp.allFinite() && out.dv.allFinite());
         return out;
     }
 

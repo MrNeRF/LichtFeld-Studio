@@ -860,4 +860,157 @@ namespace lfs::slam {
         EXPECT_NEAR(rc.fy, true_cal.fy, 15.0);
     }
 
+    TEST(SlamViMetricAlignTest, RefinesPerturbedCameraImuExtrinsicRotation) {
+        const Eigen::Vector3d bg_true(0.002, -0.003, 0.001);
+        const Eigen::Vector3d ba_true(-0.04, 0.03, -0.05);
+        constexpr double kTrueScale = 2.4;
+        constexpr double kShiftTrue = -0.005;
+        const auto cap = buildSyntheticCapture(35.0, 0.2, kTrueScale, kShiftTrue, bg_true, ba_true);
+
+        // Perturb nominal R_cam0_imu by ~1.1 deg (within the 1.5 deg refinement prior).
+        Eigen::Matrix3d R_true;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                R_true(r, c) = cap.R_c0_i[size_t(3 * r + c)];
+        const Eigen::Vector3d delta_rad(0.012, -0.010, 0.011); // ~1.09 deg total
+        const Eigen::Matrix3d R_pert = R_true * engine::expSO3(delta_rad);
+        const auto R_pert_arr = mat3ToArr(R_pert);
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = true;
+        const auto align = alignVisualInertialMetric(cap.kfs, cap.imu, R_pert_arr, cap.t_c0_i, opts);
+        ASSERT_TRUE(align.valid);
+        ASSERT_TRUE(align.has_refined_extrinsic);
+
+        Eigen::Matrix3d R_est;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                R_est(r, c) = align.R_cam0_imu_refined[size_t(3 * r + c)];
+        const double init_err_deg = Eigen::AngleAxisd(R_true.transpose() * R_pert).angle() * (180.0 / std::numbers::pi);
+        const double err_deg = Eigen::AngleAxisd(R_true.transpose() * R_est).angle() * (180.0 / std::numbers::pi);
+        EXPECT_LT(err_deg, 0.55 * init_err_deg);
+        EXPECT_LT(align.gyro_median_error_deg, 0.10);
+        EXPECT_NEAR(align.metres_per_unit, kTrueScale, 0.01 * kTrueScale);
+    }
+
+    TEST(SlamViMetricAlignTest, RejectsImuDropoutGapsWithoutCorruptingScale) {
+        const Eigen::Vector3d bg_true(-0.002, 0.004, -0.001);
+        const Eigen::Vector3d ba_true(0.03, -0.02, 0.04);
+        constexpr double kTrueScale = 1.75;
+        auto cap = buildSyntheticCapture(36.0, 0.2, kTrueScale, 0.0, bg_true, ba_true);
+
+        // Drop a 250 ms block of IMU samples in the middle of the capture (exceeds 50 ms gap limit).
+        const uint64_t t_gap_lo = cap.imu[cap.imu.size() / 2].timestamp_ns;
+        const uint64_t t_gap_hi = t_gap_lo + 250'000'000ULL;
+        cap.imu.erase(std::remove_if(cap.imu.begin(), cap.imu.end(),
+                                     [&](const ViImuSample& s) {
+                                         return s.timestamp_ns > t_gap_lo && s.timestamp_ns < t_gap_hi;
+                                     }),
+                      cap.imu.end());
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = false;
+        const auto align = alignVisualInertialMetric(cap.kfs, cap.imu, cap.R_c0_i, cap.t_c0_i, opts);
+        ASSERT_TRUE(align.valid);
+        EXPECT_NEAR(align.metres_per_unit, kTrueScale, 0.01 * kTrueScale);
+        EXPECT_LT(align.gyro_median_error_deg, 0.10);
+    }
+
+    TEST(SlamViMetricAlignTest, ThreeHzKeyframesAvoidDoubleStepAliasing) {
+        const Eigen::Vector3d bg_true(0.001, -0.001, 0.002);
+        const Eigen::Vector3d ba_true(-0.02, 0.02, -0.03);
+        constexpr double kTrueScale = 2.1;
+        // 3.33 Hz (0.30 s) keyframes: previously aliased to 0.60 s under strict dt >= 0.35 s!
+        const auto cap = buildSyntheticCapture(36.0, 0.30, kTrueScale, -0.003, bg_true, ba_true);
+        ASSERT_GE(cap.kfs.size(), 100u);
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = true;
+        const auto align = alignVisualInertialMetric(cap.kfs, cap.imu, cap.R_c0_i, cap.t_c0_i, opts);
+        ASSERT_TRUE(align.valid);
+        EXPECT_NEAR(align.metres_per_unit, kTrueScale, 0.008 * kTrueScale);
+        EXPECT_GE(align.intervals_used, 90u);
+    }
+
+    TEST(SlamBaBlockedCholeskyTest, DenseMultiPoseLoopConvergesAccurately) {
+        using namespace engine;
+        // 88 poses (> 80 threshold) observing a shared ring of landmarks produces a dense
+        // multi-loop Schur complement that exercises the TBB-parallel blocked Cholesky path.
+        Calibration cal;
+        cal.width = 800;
+        cal.height = 600;
+        cal.fx = 450.0;
+        cal.fy = 450.0;
+        cal.cx = 400.0;
+        cal.cy = 300.0;
+        const CameraModel cam = CameraModel::fromMono(cal);
+
+        constexpr int kNumPoses = 88;
+        std::vector<SE3> true_poses(kNumPoses);
+        for (int i = 0; i < kNumPoses; ++i) {
+            const double ang = 2.0 * std::numbers::pi * double(i) / double(kNumPoses);
+            const Eigen::Vector3d c(6.0 * std::cos(ang), 0.25 * std::sin(2.0 * ang), 6.0 * std::sin(ang));
+            // Look roughly inward toward the origin so every landmark is observed across many poses.
+            const Eigen::Vector3d z_axis = (-c).normalized();
+            const Eigen::Vector3d x_axis = Eigen::Vector3d::UnitY().cross(z_axis).normalized();
+            const Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+            Eigen::Matrix3d R_cw;
+            R_cw.row(0) = x_axis.transpose();
+            R_cw.row(1) = y_axis.transpose();
+            R_cw.row(2) = z_axis.transpose();
+            true_poses[size_t(i)] = SE3(R_cw, -(R_cw * c));
+        }
+
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<double> u_pt(-2.5, 2.5);
+        std::vector<BaPoint> ba_points;
+        std::vector<BaEdge> ba_edges;
+        for (int p = 0; p < 180; ++p) {
+            const Eigen::Vector3d X(u_pt(rng), u_pt(rng) * 0.6, u_pt(rng));
+            std::vector<std::pair<int, Eigen::Vector2d>> obs;
+            for (int i = 0; i < kNumPoses; ++i) {
+                const Eigen::Vector3d pc = true_poses[size_t(i)] * X;
+                Eigen::Vector2d uv;
+                if (pc.z() > 1.0 && cam.projectRig(0u, pc, uv, true))
+                    obs.emplace_back(i, uv);
+            }
+            if (obs.size() < 20)
+                continue;
+            const int pid = int(ba_points.size());
+            ba_points.push_back({uint32_t(pid + 1), X + Eigen::Vector3d(0.03 * u_pt(rng), 0.03 * u_pt(rng), 0.03 * u_pt(rng)), false});
+            for (const auto& [pi, uv] : obs)
+                ba_edges.push_back({pi, pid, 0u, 0u, uv, 1.0, false});
+        }
+        ASSERT_GE(ba_points.size(), 80u);
+
+        std::normal_distribution<double> n_pos(0.0, 0.04);
+        std::normal_distribution<double> n_rot(0.0, 0.01);
+        std::vector<BaPose> ba_poses;
+        ba_poses.reserve(kNumPoses);
+        for (int i = 0; i < kNumPoses; ++i) {
+            SE3 pose = true_poses[size_t(i)];
+            const bool fixed = (i == 0 || i == kNumPoses / 2);
+            if (!fixed) {
+                const Eigen::Vector3d c_pert = pose.center() + Eigen::Vector3d(n_pos(rng), n_pos(rng), n_pos(rng));
+                const Eigen::Matrix3d R_pert = expSO3(Eigen::Vector3d(n_rot(rng), n_rot(rng), n_rot(rng))) * pose.R;
+                pose = SE3(R_pert, -(R_pert * c_pert));
+            }
+            ba_poses.push_back({uint32_t(i + 1), pose, fixed});
+        }
+
+        BaOptions opts;
+        opts.max_iterations = 20;
+        opts.second_pass_iterations = 5;
+        opts.initial_lambda = 1e-3;
+        std::stop_token stop;
+        const auto stats = optimizeBundleAdjustment(cam, ba_poses, ba_points, ba_edges, {}, opts, stop);
+        ASSERT_TRUE(stats.applied);
+        EXPECT_LT(stats.final_cost, stats.initial_cost * 1e-4);
+
+        double max_pos_err = 0.0;
+        for (int i = 0; i < kNumPoses; ++i)
+            max_pos_err = std::max(max_pos_err, (ba_poses[size_t(i)].pose_cw.center() - true_poses[size_t(i)].center()).norm());
+        EXPECT_LT(max_pos_err, 0.005);
+    }
+
 } // namespace lfs::slam

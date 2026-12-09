@@ -2738,7 +2738,8 @@ namespace lfs::slam {
                                          rig::RigFrontendOptions& cameras,
                                          const bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report,
-                                         std::stop_token stop) {
+                                         std::stop_token stop,
+                                         const bool factory_calibrated_priors) {
         if (stop.stop_requested())
             return false;
 
@@ -2843,6 +2844,7 @@ namespace lfs::slam {
         }
 
         const bool concentric = cameras.cameras[1].t_sr.norm() < 1e-4;
+        const bool fix_trans = concentric || factory_calibrated_priors;
         const bool can_opt_intr =
             optimize_intrinsics &&
             cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
@@ -2852,12 +2854,31 @@ namespace lfs::slam {
         opts.optimize_intrinsics = can_opt_intr;
         opts.optimize_k3_k4 = can_opt_intr;
         opts.optimize_extrinsics = true;
-        opts.fix_extrinsic_translation = concentric;
+        opts.fix_extrinsic_translation = fix_trans;
         opts.optimize_poses = true;
         opts.optimize_points = true;
         opts.max_iterations = 40;
         opts.huber_delta_px = 2.0;
-        if (concentric && can_opt_intr) {
+        if (factory_calibrated_priors) {
+            // Preserve calibrated physical baseline t_sr and anchor R_sr + principal points tightly
+            // around factory calibration while absorbing small residual lens/mount mismatches.
+            opts.use_intrinsic_regularization = can_opt_intr;
+            opts.use_twin_lens_prior =
+                can_opt_intr &&
+                (cameras.cameras[0].calibration.width == cameras.cameras[1].calibration.width &&
+                 cameras.cameras[0].calibration.height == cameras.cameras[1].calibration.height);
+            opts.use_extrinsic_rot_prior = true;
+            opts.extrinsic_rot_prior_tilt_only = false;
+            opts.extrinsic_rot_prior = cameras.cameras[1].R_sr;
+            opts.extrinsic_rot_prior_sigma_rad = 0.015; // ~0.85 deg prior around factory R_10
+            opts.use_principal_point_prior = can_opt_intr;
+            opts.principal_point_prior_sigma_px = 4.0;
+            for (unsigned s = 0; s < 2; ++s) {
+                opts.principal_point_prior[s] = Eigen::Vector2d(
+                    cameras.cameras[s].calibration.camera_matrix(0, 2),
+                    cameras.cameras[s].calibration.camera_matrix(1, 2));
+            }
+        } else if (concentric && can_opt_intr) {
             const Eigen::Matrix3d R_flip_y = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
             const Eigen::Matrix3d R_flip_x = Eigen::DiagonalMatrix<double, 3>(1.0, -1.0, -1.0).toDenseMatrix();
             const double err_y = engine::logSO3(cameras.cameras[1].R_sr * R_flip_y.transpose()).norm();
@@ -2945,11 +2966,17 @@ namespace lfs::slam {
                 const auto& prev_cal = cameras.cameras[s].calibration;
                 const double f_min = std::min(cal.camera_matrix(0, 0), cal.camera_matrix(1, 1));
                 const double prev_f = std::min(prev_cal.camera_matrix(0, 0), prev_cal.camera_matrix(1, 1));
-                const double r_nat = 0.48 * double(std::min(cal.width, cal.height));
-                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, 2.02);
-                if (!cal.valid() || cal.theta_max < 1.65 ||
-                    (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > 0.12))
+                const double r_nat =
+                    (factory_calibrated_priors ? 0.56 : 0.48) * double(std::max(cal.width, cal.height));
+                const double max_th = factory_calibrated_priors ? std::max(1.90, prev_cal.theta_max) : 2.02;
+                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, max_th);
+                const double min_th = factory_calibrated_priors ? std::min(1.50, prev_cal.theta_max * 0.90) : 1.65;
+                if (!cal.valid() || cal.theta_max < min_th ||
+                    (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > (factory_calibrated_priors ? 0.04 : 0.12))) {
+                    LOG_INFO("Post-SLAM rig calibration polish rejected (cam{} valid={}, theta_max={:.3f} vs {:.3f}, f={:.1f} vs {:.1f})",
+                             s, cal.valid() ? 1 : 0, cal.theta_max, min_th, f_min, prev_f);
                     return false;
+                }
             }
         }
         if (!problem.cameras[1].R_sr.allFinite() || !problem.cameras[1].t_sr.allFinite())
@@ -2957,13 +2984,15 @@ namespace lfs::slam {
 
         const double before_med = 0.5 * (before_res.median_reproj_px[0] + before_res.median_reproj_px[1]);
         const double after_med = 0.5 * (after_res.median_reproj_px[0] + after_res.median_reproj_px[1]);
-        if (!(after_med > 0.0) || !(after_med < 2.0) || after_med > before_med + 0.05)
+        if (!(after_med > 0.0) || !(after_med < 2.0) || after_med > before_med + 0.05) {
+            LOG_INFO("Post-SLAM rig calibration polish rejected (reproj {:.3f} -> {:.3f} px)", before_med, after_med);
             return false;
+        }
 
         cameras.cameras[0].calibration = problem.cameras[0].calibration;
         cameras.cameras[1].calibration = problem.cameras[1].calibration;
         cameras.cameras[1].R_sr = engine::orthonormalizeSO3(problem.cameras[1].R_sr);
-        if (!concentric)
+        if (!fix_trans)
             cameras.cameras[1].t_sr = problem.cameras[1].t_sr;
 
         if (report) {

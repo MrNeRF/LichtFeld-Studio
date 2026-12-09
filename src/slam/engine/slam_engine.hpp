@@ -322,6 +322,7 @@ namespace lfs::slam::engine {
             std::shared_ptr<const ImuMeasurements> imu_src;
             double timeshift_s = 0.0;
             double gyro_med_deg = 0.15;
+            Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
             Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
