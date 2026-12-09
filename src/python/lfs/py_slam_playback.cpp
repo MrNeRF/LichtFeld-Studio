@@ -38,6 +38,7 @@ namespace lfs::python {
             .def("stop", &slam::RecordingPlayback::stop, nb::call_guard<nb::gil_scoped_release>())
             .def("seek", &slam::RecordingPlayback::seek)
             .def("close", &slam::RecordingPlayback::close, nb::call_guard<nb::gil_scoped_release>())
+            .def("has_pending_seek", &slam::RecordingPlayback::hasPendingSeek, nb::arg("displayed_revision"))
             .def("snapshot", [](const slam::RecordingPlayback& p) { return p.snapshot(); });
     }
 } // namespace lfs::python

@@ -46,7 +46,8 @@ class CaptureTimelinePanel(Panel):
         self._transport_source = None
         self._transport_clip = None
         self._transport_snapshot = None
-        self._transport_seek = None
+        self._awaiting_exact = False
+        self._film_revision = 0
         self._film = None
         self._film_n = 0
         self._film_source = None
@@ -184,13 +185,13 @@ class CaptureTimelinePanel(Panel):
             s.seek(min(nxt, s.range_out))
             if self._playing:
                 self._request_update()
+        if self._awaiting_exact and (s.displayed[0] == s.frame or s.frame_preview_failed):
+            self._awaiting_exact = False
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
         if s.source is None:
             self._reset_film()
-            self._film = self._film_source = None
-            self._film_n = 0
             return self._clear_timeline(doc)
         lanes_changed = self._update_lanes(doc, s)
         self._update_inset(doc, s)
@@ -254,7 +255,7 @@ class CaptureTimelinePanel(Panel):
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
         scrub_active = self._drag is not None and self._drag[0] == "scrub"
-        snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active) else None
+        snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active or self._awaiting_exact) else None
         if snapshot is not None and lens < snapshot.lens_count:
             key = ("transport", self._transport, snapshot.revision, lens)
             if key == self._well_key[lens]:
@@ -338,6 +339,60 @@ class CaptureTimelinePanel(Panel):
         self._film = self._film_source = self._film_job = self._film_cancel = None
         self._film_n = 0
 
+    @staticmethod
+    def _film_samples(source, clips, lenses, samples, cancel):
+        playback = None
+        active_clip = None
+        failed_clips = set()
+        try:
+            for index, timestamp in samples:
+                if cancel.is_set():
+                    break
+                previews = ()
+                if clips:
+                    clip_index = source.clip_index_for_frame(source.nearest_frame(0, timestamp))
+                    if clip_index not in failed_clips:
+                        clip = clips[clip_index]
+                        try:
+                            if playback is None:
+                                playback = lf.slam.RecordingPlayback()
+                            if clip_index != active_clip:
+                                playback.open(clip["path"], width=160)
+                                active_clip = clip_index
+                            playback.seek(max(0.0, timestamp - float(clip["start_time"])))
+                            deadline = time.monotonic() + 2.0
+                            while not cancel.is_set() and time.monotonic() < deadline:
+                                snapshot = playback.snapshot()
+                                if snapshot.error:
+                                    break
+                                if snapshot.lens_count and not snapshot.loading and not playback.has_pending_seek(snapshot.revision):
+                                    previews = snapshot.preview
+                                    break
+                                cancel.wait(0.005)
+                        except (RuntimeError, ValueError):
+                            active_clip = None
+                        if not previews:
+                            failed_clips.add(clip_index)
+                            if playback is not None:
+                                playback.close()
+                                playback = None
+                                active_clip = None
+                if cancel.is_set():
+                    break
+                frames = []
+                for lens in range(lenses):
+                    frame = previews[lens] if lens < len(previews) else None
+                    if frame is None:
+                        try:
+                            frame = source.read_preview(lens, source.nearest_frame(lens, timestamp), 160)
+                        except (RuntimeError, ValueError, IndexError):
+                            pass
+                    frames.append(frame)
+                yield index, frames
+        finally:
+            if playback is not None:
+                playback.close()
+
     def _ensure_film(self, s, n: int):
         if s.loading:
             return self._film
@@ -354,32 +409,29 @@ class CaptureTimelinePanel(Panel):
             except Exception:
                 self._film = ()
             self._film_job = self._film_cancel = None
+            self._film_revision += 1
         if self._film_n == n:
             return self._film
 
         src, duration = s.source, s.duration
+        clips = tuple(s.clips) if s.source_kind == "video" else ()
         lenses = min(2, s.lens_count)
         cancel = Event()
 
         def _publish(rows):
             if self._film_cancel is cancel and not cancel.is_set():
                 self._film = rows
+                self._film_revision += 1
                 self._request_update()
 
         def _work():
             rows = [[None] * n for _ in range(lenses)]
             # Cover the timeline first, then fill the gaps in the same rows.
             order = [*range(0, n, 8), *range(4, n, 8), *range(2, n, 4), *range(1, n, 2)]
-            for completed, k in enumerate(order, 1):
-                if cancel.is_set():
-                    break
-                timestamp = duration * (k + 0.5) / n
-                for lens, row in enumerate(rows):
-                    try:
-                        index = src.nearest_frame(lens, timestamp)
-                        row[k] = src.read_preview(lens, index, 160)
-                    except (RuntimeError, ValueError, IndexError):
-                        continue
+            samples = ((k, duration * (k + 0.5) / n) for k in order)
+            for completed, (k, frames) in enumerate(self._film_samples(src, clips, lenses, samples, cancel), 1):
+                for row, frame in zip(rows, frames):
+                    row[k] = frame
                 if completed < n and (completed == 1 or completed % 4 == 0):
                     snapshot = [row.copy() for row in rows]
                     s.post(lambda snapshot=snapshot: _publish(snapshot))
@@ -390,6 +442,23 @@ class CaptureTimelinePanel(Panel):
         self._film_job = s.pool.submit(_work)
         self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
+
+    @staticmethod
+    def _film_slots(rows, width, height, lens):
+        if not rows:
+            return []
+        n = len(rows[0])
+        aspect = (1.0 if lens.get("is_fisheye") else
+                  max(1, lens.get("width", 1)) / max(1, lens.get("height", 1)))
+        pitch = max(1.0, (height - 2) * aspect + 2.0)
+        count = min(n, max(1, round(width / pitch)))
+        slots = []
+        for slot in range(count):
+            start, end = slot * n // count, (slot + 1) * n // count
+            center = (start + end - 1) * 0.5
+            available = (i for i in range(start, end) if any(row[i] is not None for row in rows))
+            slots.append(min(available, key=lambda i: abs(i - center), default=start))
+        return slots
 
     def _set_tex(self, doc, key_name: str, el_id: str, tensor: lf.Tensor) -> None:
         el = doc.get_element_by_id(el_id)
@@ -432,6 +501,8 @@ class CaptureTimelinePanel(Panel):
             self._renderer = lanes_mod.LaneRenderer(s.palette())
         R = self._renderer
         changed = False
+        film_rows = None
+        film_slots = []
         for lane in LANE_IDS:
             el = doc.get_element_by_id(f"cs-tex-{lane}")
             if el is None:
@@ -441,13 +512,11 @@ class CaptureTimelinePanel(Panel):
                 continue
             if lane in ("film", "film2"):
                 lens = int(lane == "film2")
-                n = self._film_n if self._film_source is s.source else 0
-                if not n:
-                    scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
-                    n = min(s.frame_count, 32, max(4, int(w / (64.0 * scale))))
-                rows = self._ensure_film(s, n)
-                tiles = rows[lens] if rows and lens < len(rows) else []
-                key = (w, h, s.range_rev, id(tiles) if tiles else None)
+                if lens == 0:
+                    film_rows = self._ensure_film(s, min(s.frame_count, 64))
+                    film_slots = self._film_slots(film_rows, w, h, s.lenses[0] if s.lenses else {})
+                row = film_rows[lens] if film_rows and lens < len(film_rows) else []
+                key = (w, h, s.range_rev, self._film_revision)
             elif lane == "motion":
                 key = (w, h, s.range_rev, s.odometry is not None)
             elif lane == "sharp":
@@ -463,7 +532,7 @@ class CaptureTimelinePanel(Panel):
                 continue
             self._lane_keys[lane] = key
             if lane in ("film", "film2"):
-                tensor = R.filmstrip(s, w, h, tiles, lens)
+                tensor = R.filmstrip(s, w, h, [row[i] for i in film_slots] if row else [], lens)
             elif lane == "motion":
                 tensor = R.motion(s, w, h)
             elif lane == "sharp":
@@ -694,7 +763,7 @@ class CaptureTimelinePanel(Panel):
             return
         drag, self._drag = self._drag, None
         if drag[0] == "scrub" and self._transport is not None:
-            s.request_frame_decode(s.frame)
+            self._finish_transport_preview(s)
         elif drag[0] == "brush":
             if drag[-1][0] is s.source:
                 s.brush_end()
@@ -713,7 +782,8 @@ class CaptureTimelinePanel(Panel):
             self._transport.pause()
             controller_mod.get().pool.submit(self._transport.close)
         self._transport = self._transport_source = self._transport_clip = None
-        self._transport_snapshot = self._transport_seek = None
+        self._transport_snapshot = None
+        self._awaiting_exact = False
 
     def _seek_transport(self, s, seconds):
         s.seek(seconds, decode_preview=False)
@@ -728,7 +798,7 @@ class CaptureTimelinePanel(Panel):
             self._transport.open(clip["path"], width=640)
             self._transport_clip = index
             self._transport_snapshot = None
-        self._transport_seek = (local_time, self._transport.snapshot().revision)
+        self._awaiting_exact = False
         if self._playing:
             self._transport.play()
         self._transport.seek(local_time)
@@ -743,11 +813,8 @@ class CaptureTimelinePanel(Panel):
             return
         if snapshot.loading or not snapshot.lens_count:
             return
-        if self._transport_seek is not None:
-            target, revision = self._transport_seek
-            if snapshot.revision == revision or (snapshot.timestamp + 0.002 < target and not snapshot.finished):
-                return
-            self._transport_seek = None
+        if self._transport.has_pending_seek(snapshot.revision):
+            return
         self._transport_snapshot = snapshot
         if not self._playing:
             return
@@ -779,6 +846,10 @@ class CaptureTimelinePanel(Panel):
                 self._transport.pause()
         self._seek_transport(s, seconds)
 
+    def _finish_transport_preview(self, s):
+        self._awaiting_exact = True
+        s.request_frame_decode(s.frame)
+
     def _toggle_play(self):
         s = controller_mod.get()
         self._playing = not self._playing
@@ -789,7 +860,7 @@ class CaptureTimelinePanel(Panel):
                 self._seek_transport(s, start)
             elif self._transport is not None:
                 self._transport.pause()
-                s.request_frame_decode(s.frame)
+                self._finish_transport_preview(s)
         s.touch(rail=False)
 
     # ------------------------------------------------------------------ Text helpers

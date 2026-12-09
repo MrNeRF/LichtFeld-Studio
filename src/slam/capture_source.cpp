@@ -194,6 +194,7 @@ namespace lfs::slam {
         mutable std::unique_ptr<RecordingPlayback> playback;
         mutable size_t playback_clip_index = std::numeric_limits<size_t>::max();
         int video_playback_width = 0;
+        std::optional<size_t> playback_preview_frame;
         std::vector<int> video_stream_indices;
         double video_fps = 30.0;
 
@@ -618,19 +619,26 @@ namespace lfs::slam {
                 impl_->playback->open(clip.path, impl_->video_vendor, dim);
                 impl_->video_playback_width = dim;
                 impl_->playback_clip_index = clip_idx;
+                impl_->playback_preview_frame.reset();
             }
+            if (impl_->playback_preview_frame == local_frame)
+                return impl_->playback->snapshot()->preview[lens];
+            impl_->playback_preview_frame.reset();
             const uint64_t before_rev = impl_->playback->snapshot()->revision;
             impl_->playback->seek(target_t);
             const auto deadline = Clock::now() + std::chrono::milliseconds(800);
             while (Clock::now() < deadline) {
                 const auto snap = impl_->playback->snapshot();
-                if (snap->revision != before_rev && snap->preview[lens].is_valid())
-                    return snap->preview[lens];
+                if (snap->revision != before_rev && !impl_->playback->hasPendingSeek(snap->revision)) {
+                    if (!snap->error.empty())
+                        return {};
+                    if (snap->preview[lens].is_valid()) {
+                        impl_->playback_preview_frame = local_frame;
+                        return snap->preview[lens];
+                    }
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            const auto snap = impl_->playback->snapshot();
-            if (snap->preview[lens].is_valid())
-                return snap->preview[lens];
         }
         return {};
     }

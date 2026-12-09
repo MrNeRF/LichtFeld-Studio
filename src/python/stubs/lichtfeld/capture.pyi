@@ -153,9 +153,7 @@ class CaptureMaskSpec:
         """
 
     def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
-        """
-        Load a static per-lens valid-pixel mask image from disk.
-        """
+        """Load a static per-lens valid-pixel mask image from disk."""
 
     def load_mask_directory(self, lens: int, dir_path: str) -> int:
         """

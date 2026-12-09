@@ -47,17 +47,17 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.8, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 6.0, use_tracked_trajectory: bool = True) -> dict:
+    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.800000011920929, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 6.0, use_tracked_trajectory: bool = True) -> dict:
         """
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: object | None = None) -> str:
         """
         Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: object | None = None) -> dict:
         """
         Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
         """
@@ -181,5 +181,7 @@ class RecordingPlayback:
     def seek(self, arg: float, /) -> None: ...
 
     def close(self) -> None: ...
+
+    def has_pending_seek(self, displayed_revision: int) -> bool: ...
 
     def snapshot(self) -> RecordingPlaybackSnapshot: ...
