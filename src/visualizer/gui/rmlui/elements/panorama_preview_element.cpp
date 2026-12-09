@@ -259,8 +259,7 @@ namespace lfs::vis::gui {
         pitch_ = std::clamp(pitch_ - tilt, -0.5f * kPi, 0.5f * kPi);
         dirty_ = true;
         event.StopPropagation();
-        if (on_view_changed)
-            on_view_changed();
+        DispatchEvent("change", {});
     }
 
     void PanoramaPreviewElement::setSource(const Rml::String& source, const int rotation) {
@@ -356,8 +355,7 @@ namespace lfs::vis::gui {
         }
         dirty_ = true;
         event.StopPropagation();
-        if (on_view_changed)
-            on_view_changed();
+        DispatchEvent("change", {});
     }
 
 } // namespace lfs::vis::gui

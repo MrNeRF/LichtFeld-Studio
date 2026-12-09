@@ -164,8 +164,7 @@ class CaptureTimelinePanel(Panel):
             media.add_event_listener("animationend", lambda _e: self._request_update())
         panorama = doc.get_element_by_id("cs-panorama")
         if panorama is not None:
-            for event in ("mousemove", "mousescroll", "dblclick"):
-                panorama.add_event_listener(event, lambda _e: self._request_update())
+            panorama.add_event_listener("change", lambda _e: self._request_update())
         hit = doc.get_element_by_id("cs-hit")
         if hit is not None:
             hit.add_event_listener("mousedown", self._on_lane_down)

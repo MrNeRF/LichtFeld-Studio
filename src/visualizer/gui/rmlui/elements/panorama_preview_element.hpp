@@ -10,7 +10,6 @@
 #include <core/export.hpp>
 
 #include <array>
-#include <functional>
 #include <slam/recording.hpp>
 
 namespace lfs::vis::gui {
@@ -23,7 +22,6 @@ namespace lfs::vis::gui {
         void setLenses(const std::array<Rml::String, 2>& sources,
                        const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration);
         void resetView();
-        std::function<void()> on_view_changed;
 
     protected:
         void OnRender() override;
