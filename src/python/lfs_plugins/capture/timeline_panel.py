@@ -343,7 +343,7 @@ class CaptureTimelinePanel(Panel):
     def _film_samples(source, clips, lenses, samples, cancel):
         playback = None
         active_clip = None
-        failed_clips = set()
+        failed_seeks = {}
         try:
             for index, timestamp in samples:
                 if cancel.is_set():
@@ -351,7 +351,7 @@ class CaptureTimelinePanel(Panel):
                 previews = ()
                 if clips:
                     clip_index = source.clip_index_for_frame(source.nearest_frame(0, timestamp))
-                    if clip_index not in failed_clips:
+                    if failed_seeks.get(clip_index, 0) < 3:
                         clip = clips[clip_index]
                         try:
                             if playback is None:
@@ -359,20 +359,24 @@ class CaptureTimelinePanel(Panel):
                             if clip_index != active_clip:
                                 playback.open(clip["path"], width=160, allow_proxy=True)
                                 active_clip = clip_index
-                            playback.seek(max(0.0, timestamp - float(clip["start_time"])))
+                            before = playback.snapshot().revision
+                            playback.seek(max(0.0, timestamp - float(clip["start_time"])), approximate=True)
                             deadline = time.monotonic() + 2.0
                             while not cancel.is_set() and time.monotonic() < deadline:
                                 snapshot = playback.snapshot()
-                                if snapshot.error:
-                                    break
-                                if snapshot.lens_count and not snapshot.loading and not playback.has_pending_seek(snapshot.revision):
-                                    previews = [frame.cpu() if frame is not None else None for frame in snapshot.preview]
-                                    break
+                                if snapshot.revision != before and not playback.has_pending_seek(snapshot.revision):
+                                    if snapshot.error:
+                                        break
+                                    if snapshot.lens_count and not snapshot.loading:
+                                        previews = [frame.cpu() if frame is not None else None for frame in snapshot.preview]
+                                        break
                                 cancel.wait(0.005)
                         except (RuntimeError, ValueError):
                             active_clip = None
-                        if not previews:
-                            failed_clips.add(clip_index)
+                        if any(frame is not None for frame in previews):
+                            failed_seeks.pop(clip_index, None)
+                        else:
+                            failed_seeks[clip_index] = failed_seeks.get(clip_index, 0) + 1
                             if playback is not None:
                                 playback.close()
                                 playback = None
