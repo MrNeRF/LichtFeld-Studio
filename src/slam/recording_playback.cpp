@@ -206,6 +206,7 @@ namespace lfs::slam {
                     continue;
                 }
                 if (seek) {
+                    const bool had_prefetched_frame = pending.has_value();
                     pending.reset();
                     playing = false;
                     finished = false;
@@ -213,12 +214,21 @@ namespace lfs::slam {
                         if (!ready)
                             throw std::runtime_error("Open a recording before seeking");
                         const double target = current.duration > 0 ? std::min(*seek, current.duration) : *seek;
-                        if (rig)
-                            rig->seek(target);
-                        else
-                            video->seek(target);
                         auto selected = current;
-                        if (!next(video, rig, target, selected)) {
+                        const bool current_frame_matches = current.error.empty() &&
+                                                           std::abs(target - current.timestamp) <= 1e-6;
+                        // Reuse the decoder for nearby forward requests; jumps and
+                        // backward requests still need a container seek.
+                        const double advance = target - current.timestamp;
+                        const bool decode_forward = !had_prefetched_frame && current.error.empty() && !current.finished &&
+                                                    advance > 0.0 && advance <= 0.25;
+                        if (!current_frame_matches && !decode_forward) {
+                            if (rig)
+                                rig->seek(target);
+                            else
+                                video->seek(target);
+                        }
+                        if (!current_frame_matches && !next(video, rig, target, selected)) {
                             // The duration is the end of the final frame, not
                             // its presentation timestamp. At the slider's end
                             // retain that last frame rather than report an error.

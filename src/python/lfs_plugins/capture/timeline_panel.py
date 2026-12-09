@@ -802,6 +802,7 @@ class CaptureTimelinePanel(Panel):
         if self._playing:
             self._transport.play()
         self._transport.seek(local_time)
+        self._request_update()
 
     def _poll_transport(self, s):
         snapshot = self._transport.snapshot()
@@ -811,9 +812,10 @@ class CaptureTimelinePanel(Panel):
             s.request_frame_decode(s.frame)
             s.touch(rail=False)
             return
-        if snapshot.loading or not snapshot.lens_count:
+        if snapshot.loading or self._transport.has_pending_seek(snapshot.revision):
+            self._request_update()
             return
-        if self._transport.has_pending_seek(snapshot.revision):
+        if not snapshot.lens_count:
             return
         self._transport_snapshot = snapshot
         if not self._playing:
