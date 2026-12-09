@@ -98,7 +98,7 @@ PANEL_SPECS = {
     "capture_preview": _PanelSpec(
         "lfs_plugins.capture.expanded_preview", "CaptureExpandedPreview", "lfs.capture_preview",
         "capture.expanded_preview", "FLOATING", 26, "rmlui/capture_expanded_preview.rml",
-        "FILL", (960, 540),
+        "FILL", (960, 540), options=("DEFAULT_CLOSED", "FILL_VIEWPORT"),
     ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",

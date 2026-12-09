@@ -92,6 +92,7 @@ namespace lfs::vis::gui {
         HIDE_HEADER = 1 << 1,
         SELF_MANAGED = 1 << 2,
         FLOAT_IN_VIEWPORT = 1 << 3,
+        FILL_VIEWPORT = 1 << 4,
     };
 
     using PollDependency = lfs::vis::op::PollDependency;

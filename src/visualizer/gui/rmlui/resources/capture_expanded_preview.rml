@@ -20,6 +20,9 @@
       <button class="btn btn--secondary" data-event-click="panorama" data-if="can_panorama"
               data-class-active="panoramic" data-attr-aria-pressed="panoramic"
               data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+      <span class="capture-expanded-spacer"></span>
+      <button id="capture-expanded-close" class="btn btn--secondary" data-event-click="close" data-attr-title="close_label"
+              data-attr-aria-label="close_label">&#215;</button>
     </div>
   </div>
 </body>
