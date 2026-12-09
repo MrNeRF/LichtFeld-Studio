@@ -33,6 +33,7 @@ namespace lfs::slam {
         std::optional<Input> requested_input;
         std::optional<double> requested_seek;
         uint64_t generation = 0, timeline = 0;
+        uint64_t settled_timeline = 0, settled_seek_revision = 0;
         bool closed = false, requested_play = false;
         std::function<void()> on_update;
         // Start in the constructor body, after every field is initialized.
@@ -238,6 +239,7 @@ namespace lfs::slam {
                             selected.running = false;
                             finished = true;
                         }
+                        selected.error.clear();
                         current = std::move(selected);
                         current.paused = true;
                     } catch (const std::exception& error) {
@@ -255,6 +257,8 @@ namespace lfs::slam {
                         if (finished)
                             requested_play = false;
                         publish_locked(current);
+                        settled_timeline = timeline;
+                        settled_seek_revision = latest->revision;
                     }
                     notify();
                     continue;
@@ -376,6 +380,8 @@ namespace lfs::slam {
             ++d.generation;
             ++d.timeline;
             d.requested_input = Impl::Input{video, vendor, width, d.generation, d.timeline};
+            d.settled_timeline = d.timeline;
+            d.settled_seek_revision = 0;
             d.requested_seek.reset();
             d.requested_play = false;
             RecordingPlaybackSnapshot state;
@@ -428,6 +434,11 @@ namespace lfs::slam {
     }
     void RecordingPlayback::stop() { close(); }
     void RecordingPlayback::close() { impl_->close(); }
+    bool RecordingPlayback::hasPendingSeek(const uint64_t displayed_revision) const {
+        std::lock_guard lock(impl_->mutex);
+        return !impl_->closed &&
+               (impl_->timeline != impl_->settled_timeline || displayed_revision < impl_->settled_seek_revision);
+    }
     std::shared_ptr<const RecordingPlaybackSnapshot> RecordingPlayback::snapshot() const {
         std::lock_guard lock(impl_->mutex);
         return impl_->latest;

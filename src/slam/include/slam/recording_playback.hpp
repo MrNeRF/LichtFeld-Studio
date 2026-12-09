@@ -45,6 +45,7 @@ namespace lfs::slam {
         void seek(double timestamp);
         void stop();
         void close();
+        [[nodiscard]] bool hasPendingSeek(uint64_t displayed_revision) const;
         [[nodiscard]] std::shared_ptr<const RecordingPlaybackSnapshot> snapshot() const;
 
     private:

@@ -55,10 +55,12 @@ def capture_modules():
 
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
+    transport.has_pending_seek.return_value = False
     transport.snapshot.return_value = SimpleNamespace(revision=0)
     capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     state = SimpleNamespace(
         source=object(),
+        loading=False,
         source_kind="video",
         timeline_mode="range",
         stage=2,
@@ -284,6 +286,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        source_kind="images",
         loading=False,
         lens_count=2,
         frame_count=10,
