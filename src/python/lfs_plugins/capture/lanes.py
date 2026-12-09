@@ -49,17 +49,18 @@ def _percentile(values: list[float], pct: float) -> float:
 
 def visible_range_handles(studio, view):
     start, end = view
-    if studio.range_in > end or studio.range_out < start:
-        return ()
-    result = []
-    if start <= studio.range_in <= end:
-        result.append(("in", studio.range_in))
-    if start <= studio.range_out <= end:
-        result.append(("out", studio.range_out))
-    elif (studio.range_out == studio.duration and studio.frame_times
-          and end == studio.frame_times[-1]):
-        result.append(("out", end))
-    return result
+    times = studio.frame_times
+    next_frame = bisect.bisect_right(times, end)
+    boundary = times[next_frame] if next_frame < len(times) else None
+
+    def belongs_here(timestamp):
+        return start <= timestamp and (boundary is None or timestamp < boundary)
+
+    return tuple(
+        (name, min(end, timestamp))
+        for name, timestamp in (("in", studio.range_in), ("out", studio.range_out))
+        if belongs_here(timestamp)
+    )
 
 
 class LaneRenderer:
