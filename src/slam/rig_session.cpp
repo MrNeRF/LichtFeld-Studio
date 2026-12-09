@@ -2558,13 +2558,19 @@ namespace lfs::slam {
     void RigTrackingPipeline::finish(Snapshot& state, const std::function<void()>& publish) {
         impl_->stopPersist();
         const auto refine_cb = [&](engine::SlamMap& map, engine::CameraModel& cam) -> bool {
-            if (!impl_->self_calib_report.performed)
+            const bool is_vi_rig =
+                impl_->primary_vi_mcap != nullptr && impl_->cameras.single_lens < 0 &&
+                impl_->cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
+                impl_->cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
+            if (!impl_->self_calib_report.performed && !is_vi_rig)
                 return false;
             const bool optimize_intrinsics =
+                is_vi_rig ||
                 impl_->self_calib_report.mode == "image_sequence_fisheye" ||
                 impl_->self_calib_report.mode == "dual_fisheye_video";
+            const bool factory_priors = !impl_->self_calib_report.performed && is_vi_rig;
             if (!refineRigCalibrationFromSlamMap(map, impl_->cameras, optimize_intrinsics,
-                                                 &impl_->self_calib_report, impl_->stop))
+                                                 &impl_->self_calib_report, impl_->stop, factory_priors))
                 return false;
             cam = engine::CameraModel::fromRig(impl_->cameras);
             impl_->refreshNativeCalibration();
