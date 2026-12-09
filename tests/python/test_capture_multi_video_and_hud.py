@@ -980,6 +980,27 @@ def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkey
     assert ctrl.source is not source and action.call_count == 1
 
 
+def test_capture_refreshes_sharpest_range_after_analysis(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.density = "sharpest"
+    ctrl.sharpness = [0.1, 0.9]
+    ctrl.frame_count = 2
+    ctrl.frame_times = [0.0, 0.5]
+    ctrl.capture_range.select_frame_indices = lambda _times, _positions, _masks, sharp: [1] if sharp else [0]
+    ctrl._preview_analysis = (ctrl.source, Mock())
+    ctrl.rail_handle = Mock()
+
+    assert ctrl.kept_indices() == [0]
+    revision = ctrl.range_rev
+
+    assert ctrl._poll_jobs()
+
+    assert ctrl.kept_indices() == [1]
+    assert ctrl.range_rev == revision + 1
+    ctrl.rail_handle.dirty_all.assert_called_once()
+
+
 def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):
     module = capture_modules.controller
     ctrl = module.CaptureController()
