@@ -357,7 +357,7 @@ class CaptureTimelinePanel(Panel):
                             if playback is None:
                                 playback = lf.slam.RecordingPlayback()
                             if clip_index != active_clip:
-                                playback.open(clip["path"], width=160)
+                                playback.open(clip["path"], width=160, allow_proxy=True)
                                 active_clip = clip_index
                             playback.seek(max(0.0, timestamp - float(clip["start_time"])))
                             deadline = time.monotonic() + 2.0
@@ -366,7 +366,7 @@ class CaptureTimelinePanel(Panel):
                                 if snapshot.error:
                                     break
                                 if snapshot.lens_count and not snapshot.loading and not playback.has_pending_seek(snapshot.revision):
-                                    previews = snapshot.preview
+                                    previews = [frame.cpu() if frame is not None else None for frame in snapshot.preview]
                                     break
                                 cancel.wait(0.005)
                         except (RuntimeError, ValueError):
@@ -795,7 +795,7 @@ class CaptureTimelinePanel(Panel):
             self._transport = lf.slam.RecordingPlayback()
             self._transport_source = s.source
         if self._transport_clip != index:
-            self._transport.open(clip["path"], width=640)
+            self._transport.open(clip["path"], width=320, allow_proxy=True)
             self._transport_clip = index
             self._transport_snapshot = None
         self._awaiting_exact = False

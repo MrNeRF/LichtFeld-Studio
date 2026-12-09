@@ -32,7 +32,7 @@ namespace lfs::python {
             .def("__init__", [](slam::RecordingPlayback* self) {
                 new (self) slam::RecordingPlayback([] { request_redraw(); });
             })
-            .def("open", [](slam::RecordingPlayback& p, const std::string& path, const std::string& vendor, int width) { nb::gil_scoped_release r; p.open(core::utf8_to_path(path), slam::cameraVendorFromString(vendor), width); }, nb::arg("video"), nb::arg("vendor") = "auto", nb::arg("width") = 640)
+            .def("open", [](slam::RecordingPlayback& p, const std::string& path, const std::string& vendor, int width, bool allow_proxy) { nb::gil_scoped_release r; p.open(core::utf8_to_path(path), slam::cameraVendorFromString(vendor), width, allow_proxy); }, nb::arg("video"), nb::arg("vendor") = "auto", nb::arg("width") = 640, nb::arg("allow_proxy") = false)
             .def("play", &slam::RecordingPlayback::play)
             .def("pause", &slam::RecordingPlayback::pause)
             .def("stop", &slam::RecordingPlayback::stop, nb::call_guard<nb::gil_scoped_release>())

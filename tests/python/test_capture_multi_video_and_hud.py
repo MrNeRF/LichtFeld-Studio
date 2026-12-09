@@ -78,7 +78,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     panel = capture_modules.timeline.CaptureTimelinePanel()
 
     panel._toggle_play()
-    transport.open.assert_called_once_with("a.mp4", width=640)
+    transport.open.assert_called_once_with("a.mp4", width=320, allow_proxy=True)
     transport.seek.assert_called_once_with(0.5)
     transport.play.assert_called_once()
 
@@ -86,7 +86,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
         error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
     )
     panel._poll_transport(state)
-    transport.open.assert_called_with("b.mp4", width=640)
+    transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
     transport.seek.assert_called_with(0.0)
     assert state.playhead == 2.0
     state.request_frame_decode.assert_not_called()
