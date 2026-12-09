@@ -62,7 +62,8 @@ namespace lfs::slam::engine {
         const FrameMotion& previous,
         const FrameMotion& current,
         const Eigen::Vector3d& gyro_bias,
-        const double max_dt) {
+        const double max_dt,
+        const double time_offset_s) {
         const double dt_total = current.timestamp - previous.timestamp;
         if (!std::isfinite(dt_total) || dt_total <= 1e-6 || dt_total > max_dt)
             return std::nullopt;
@@ -89,8 +90,8 @@ namespace lfs::slam::engine {
         if (src.samples.size() < 2)
             return std::nullopt;
         const auto& samples = src.samples;
-        const double t0 = previous.timestamp;
-        const double t1 = current.timestamp;
+        const double t0 = previous.timestamp + time_offset_s;
+        const double t1 = current.timestamp + time_offset_s;
 
         auto it = std::lower_bound(samples.begin(), samples.end(), t0,
                                    [](const ImuSample& s, double t) { return s.time < t; });
@@ -139,6 +140,96 @@ namespace lfs::slam::engine {
         out.current_from_previous = R_rig_curr_from_prev;
         out.dt = dt_total;
         out.sigma_rad = std::max(0.002, std::sqrt(var_acc) + 0.002 * dt_total);
+        return out;
+    }
+
+    std::optional<Eigen::Vector3d> sampleAngularVelocity(
+        const ImuMeasurements& imu,
+        const double t_s,
+        const Eigen::Vector3d& gyro_bias,
+        const double window_half_s) {
+        const auto& samples = imu.samples;
+        if (samples.size() < 2 || !std::isfinite(t_s))
+            return std::nullopt;
+        if (t_s < samples.front().time - imu.max_gap || t_s > samples.back().time + imu.max_gap)
+            return std::nullopt;
+        const double t_lo = t_s - std::max(0.0, window_half_s);
+        const double t_hi = t_s + std::max(0.0, window_half_s);
+        auto it = std::lower_bound(samples.begin(), samples.end(), t_lo,
+                                   [](const ImuSample& s, double t) { return s.time < t; });
+        Eigen::Vector3d w_sum = Eigen::Vector3d::Zero();
+        double weight_sum = 0.0;
+        const double inv_half = window_half_s > 1e-6 ? (1.0 / window_half_s) : 0.0;
+        for (; it != samples.end() && it->time <= t_hi; ++it) {
+            const double u = std::abs(it->time - t_s) * inv_half;
+            const double w = std::max(0.1, 1.0 - 0.5 * u);
+            w_sum += w * (it->angular_velocity - gyro_bias);
+            weight_sum += w;
+        }
+        if (weight_sum > 0.0) {
+            const Eigen::Vector3d avg = w_sum / weight_sum;
+            return avg.allFinite() ? std::optional<Eigen::Vector3d>(avg) : std::nullopt;
+        }
+        auto nearest = std::lower_bound(samples.begin(), samples.end(), t_s,
+                                        [](const ImuSample& s, double t) { return s.time < t; });
+        if (nearest == samples.end())
+            --nearest;
+        else if (nearest != samples.begin() &&
+                 std::abs(std::prev(nearest)->time - t_s) < std::abs(nearest->time - t_s))
+            --nearest;
+        if (std::abs(nearest->time - t_s) > imu.max_gap)
+            return std::nullopt;
+        const Eigen::Vector3d w = nearest->angular_velocity - gyro_bias;
+        return w.allFinite() ? std::optional<Eigen::Vector3d>(w) : std::nullopt;
+    }
+
+    ImuPreintInterval preintegrateImuInterval(
+        const ImuMeasurements& imu,
+        const double t0_s,
+        const double t1_s,
+        const Eigen::Vector3d& gyro_bias,
+        const Eigen::Vector3d& accel_bias) {
+        ImuPreintInterval out;
+        const auto& samples = imu.samples;
+        if (samples.size() < 2 || !std::isfinite(t0_s) || !std::isfinite(t1_s) || !(t1_s > t0_s) ||
+            (t1_s - t0_s) > 4.0)
+            return out;
+        if (t0_s < samples.front().time - imu.max_gap || t1_s > samples.back().time + imu.max_gap)
+            return out;
+        const double ta = std::max(t0_s, samples.front().time);
+        const double tb = std::min(t1_s, samples.back().time);
+        if (!(tb > ta))
+            return out;
+
+        auto it = std::lower_bound(samples.begin(), samples.end(), ta,
+                                   [](const ImuSample& s, double t) { return s.time < t; });
+        if (it == samples.begin())
+            ++it;
+        if (it == samples.end())
+            return out;
+
+        double t_cur = ta;
+        while (t_cur < tb && it != samples.end()) {
+            const auto& l = *(it - 1);
+            const auto& r = *it;
+            const double t_end = std::min(r.time, tb);
+            const double dt = t_end - t_cur;
+            if (dt > 0.0 && r.time > l.time && (r.time - l.time) <= std::max(0.05, imu.max_gap)) {
+                const double u = std::clamp((0.5 * (t_cur + t_end) - l.time) / (r.time - l.time), 0.0, 1.0);
+                const Eigen::Vector3d w = (1.0 - u) * l.angular_velocity + u * r.angular_velocity - gyro_bias;
+                const Eigen::Vector3d a = (1.0 - u) * l.acceleration + u * r.acceleration - accel_bias;
+                const Eigen::Matrix3d dR_half = expSO3(0.5 * w * dt);
+                const Eigen::Matrix3d dR_mid = out.dR * dR_half;
+                out.dp += out.dv * dt + 0.5 * (dR_mid * a) * dt * dt;
+                out.dv += (dR_mid * a) * dt;
+                out.dR = out.dR * (dR_half * dR_half);
+                out.dt += dt;
+            }
+            t_cur = t_end;
+            if (t_end >= r.time - 1e-12)
+                ++it;
+        }
+        out.valid = (out.dt > 0.75 * (tb - ta) && out.dt > 1e-4 && out.dp.allFinite() && out.dv.allFinite());
         return out;
     }
 

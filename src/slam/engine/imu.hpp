@@ -32,22 +32,36 @@ namespace lfs::slam::engine {
     struct ImuMeasurements {
         std::vector<ImuSample> samples;
         Eigen::Matrix3d rig_from_imu = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d t_rig_imu = Eigen::Vector3d::Zero(); // IMU origin in rig frame (meters)
         double gyro_noise = 0.005;
         double accel_noise = 0.05;
         double max_gap = 0.02;
+        bool has_calibrated_accel = false; // true when accelerometer is calibrated metric m/s^2
         std::string provenance;
 
         ImuMeasurements() = default;
         ImuMeasurements(std::vector<ImuSample> s, Eigen::Matrix3d r_fi,
-                        double g_noise, double a_noise, double gap, std::string prov)
+                        double g_noise, double a_noise, double gap, std::string prov,
+                        Eigen::Vector3d t_ri = Eigen::Vector3d::Zero(),
+                        bool calibrated_accel = false)
             : samples(std::move(s)),
               rig_from_imu(std::move(r_fi)),
+              t_rig_imu(std::move(t_ri)),
               gyro_noise(g_noise),
               accel_noise(a_noise),
               max_gap(gap),
+              has_calibrated_accel(calibrated_accel),
               provenance(std::move(prov)) {}
 
         [[nodiscard]] size_t sampleCountThrough(double time) const;
+    };
+
+    struct ImuPreintInterval {
+        bool valid = false;
+        double dt = 0.0;
+        Eigen::Matrix3d dR = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+        Eigen::Vector3d dv = Eigen::Vector3d::Zero();
     };
 
     struct FrameMotion {
@@ -67,7 +81,23 @@ namespace lfs::slam::engine {
         const FrameMotion& previous,
         const FrameMotion& current,
         const Eigen::Vector3d& gyro_bias = Eigen::Vector3d::Zero(),
-        double max_dt = 2.0);
+        double max_dt = 2.0,
+        double time_offset_s = 0.0);
+
+    // Sample smoothed IMU angular velocity (rad/s in IMU frame) around t_s.
+    [[nodiscard]] std::optional<Eigen::Vector3d> sampleAngularVelocity(
+        const ImuMeasurements& imu,
+        double t_s,
+        const Eigen::Vector3d& gyro_bias = Eigen::Vector3d::Zero(),
+        double window_half_s = 0.008);
+
+    // Midpoint SO(3)+R^3 IMU preintegration over [t0_s, t1_s] with calibrated biases.
+    [[nodiscard]] ImuPreintInterval preintegrateImuInterval(
+        const ImuMeasurements& imu,
+        double t0_s,
+        double t1_s,
+        const Eigen::Vector3d& gyro_bias = Eigen::Vector3d::Zero(),
+        const Eigen::Vector3d& accel_bias = Eigen::Vector3d::Zero());
 
     // Exact SO(3) exponential map (Rodrigues formula).
     [[nodiscard]] Eigen::Matrix3d expSO3(const Eigen::Vector3d& omega);

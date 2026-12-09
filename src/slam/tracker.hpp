@@ -72,6 +72,15 @@ namespace lfs::slam {
         const engine::SlamMap& map() const;
         std::optional<Eigen::Vector3d> rigImageUp(double timestamp) const;
 
+        struct SlamKeyframePose {
+            uint64_t pair_index = 0;
+            double timestamp = 0.0;
+            Eigen::Matrix3d R_cw = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d t_cw = Eigen::Vector3d::Zero();
+        };
+        std::vector<SlamKeyframePose> slamKeyframePoses() const;
+        std::vector<SlamKeyframePose> trackedTrajectoryPoses() const;
+
         const std::vector<DisplayPoint>& imagePoints() const;
         MatchPreviewInput matchPreviewInput(unsigned sensor = 0) const;
         void cacheRigPreview(double timestamp, unsigned sensor, const core::Tensor& preview_rgb);

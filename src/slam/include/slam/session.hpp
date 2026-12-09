@@ -122,6 +122,9 @@ namespace lfs::slam {
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
         bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
+        std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
+        std::filesystem::path floorplan_path;                 // Optional 2D architectural floorplan PNG for metric localization.
+        double floorplan_resolution = 0.01;                   // Meters per floorplan pixel.
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
 

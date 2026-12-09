@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
+#include "vi_mcap.hpp"
 #include <Eigen/LU>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -298,6 +299,68 @@ namespace lfs::slam {
 
     rig::RigFrontendOptions loadRecordingRigConfiguration(const RecordingMetadata& metadata,
                                                           const std::filesystem::path& path, int width) {
+        if (metadata.vi_mcap && (path.empty() || !lfs::core::native_fs::is_regular_file(path))) {
+            const auto& vi = *metadata.vi_mcap;
+            if (!vi.cameras[0].has_intrinsics || !vi.cameras[1].has_intrinsics)
+                throw std::invalid_argument("Visual-inertial MCAP is missing embedded dual-camera intrinsics");
+            const int src_w0 = vi.cameras[0].width;
+            const int src_h0 = vi.cameras[0].height;
+            const int proc_w = (width > 0 && width < src_w0) ? width : src_w0;
+            const int proc_h = (proc_w == src_w0) ? src_h0 : std::max(2, (src_h0 * proc_w) / std::max(1, src_w0));
+
+            auto to_mat3 = [](const std::array<double, 9>& a) {
+                Eigen::Matrix3d m;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        m(r, c) = a[size_t(3 * r + c)];
+                return m;
+            };
+            const Eigen::Matrix3d R_c0_i = to_mat3(vi.cameras[0].R_cam_imu);
+            const Eigen::Matrix3d R_c1_i = to_mat3(vi.cameras[1].R_cam_imu);
+            const Eigen::Vector3d t_c0_i(vi.cameras[0].t_cam_imu[0], vi.cameras[0].t_cam_imu[1], vi.cameras[0].t_cam_imu[2]);
+            const Eigen::Vector3d t_c1_i(vi.cameras[1].t_cam_imu[0], vi.cameras[1].t_cam_imu[1], vi.cameras[1].t_cam_imu[2]);
+            const Eigen::Matrix3d R_c1_c0 = R_c1_i * R_c0_i.transpose();
+            const Eigen::Vector3d t_c1_c0 = t_c1_i - R_c1_c0 * t_c0_i;
+
+            rig::RigFrontendOptions result;
+            result.processing_width_per_camera = proc_w;
+            result.processing_height_per_camera = proc_h;
+            for (size_t lens = 0; lens < 2; ++lens) {
+                const auto& vc = vi.cameras[lens];
+                rig::LensCalibration cal;
+                cal.model = rig::LensModel::ThetaPolynomial4;
+                cal.width = vc.width;
+                cal.height = vc.height;
+                cal.camera_matrix = Eigen::Matrix3d::Identity();
+                cal.camera_matrix(0, 0) = vc.fx;
+                cal.camera_matrix(1, 1) = vc.fy;
+                cal.camera_matrix(0, 2) = vc.cx;
+                cal.camera_matrix(1, 2) = vc.cy;
+                cal.theta_polynomial = vc.k;
+                cal.theta_max = 1.65;
+                cal.provenance = "Embedded visual-inertial MCAP equidistant calibration";
+
+                auto& cam = result.cameras[lens];
+                cam.video_stream_index = int(lens);
+                cam.calibration = cal;
+                cam.image.scale_x = double(proc_w) / double(cal.width);
+                cam.image.scale_y = double(proc_h) / double(cal.height);
+                cam.image.offset_x = 0.5 * cam.image.scale_x - 0.5;
+                cam.image.offset_y = 0.5 * cam.image.scale_y - 0.5;
+                cam.image.output_width = proc_w;
+                cam.image.output_height = proc_h;
+                cam.inverse_branch = rig::InverseBranch::RejectAmbiguous;
+                if (lens == 0) {
+                    cam.R_sr = Eigen::Matrix3d::Identity();
+                    cam.t_sr = Eigen::Vector3d::Zero();
+                } else {
+                    cam.R_sr = R_c1_c0;
+                    cam.t_sr = t_c1_c0;
+                }
+                cam.provenance = cal.provenance;
+            }
+            return result;
+        }
         if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024)
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
         std::ifstream input(lfs::core::native_fs::native_path(path));
