@@ -207,30 +207,30 @@ class LaneRenderer:
         t0, t1 = view if view is not None else (0.0, studio.duration)
         first = bisect.bisect_left(studio.frame_times, t0)
         end = min(len(s), bisect.bisect_right(studio.frame_times, t1))
-        valid_vals = [v for v in s[first:end] if math.isfinite(v) and v > 0.0]
-        if not valid_vals:
+        samples = [(studio.frame_times[i], s[i]) for i in range(first, end)
+                   if math.isfinite(s[i]) and s[i] >= 0.0]
+        if not samples:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
-        lo = _percentile(valid_vals, 2.0)
-        hi = _percentile(valid_vals, 98.0)
-        soft = _percentile(valid_vals, 12.0)
-        d = max(1e-6, t1 - t0)
-        for i in range(first, end):
-            val = s[i]
-            if not math.isfinite(val) or val <= 0.0:
-                continue
-            v = min(1.0, max(0.08, (val - lo) / max(1e-6, hi - lo)))
-            bh = max(2, int(round(v * (h - 2))))
-            x = self._x(studio.frame_times[i], d, w, t0)
-            if val < soft:
-                bh = max(bh, h // 2)
-                self._fill_rect(buf, w, h, x, h - bh, x + 1, h, self.warning, 1.0)
-            else:
-                self._fill_rect(buf, w, h, x, h - bh, x + 1, h, self.text_dim, 0.30 + 0.45 * v)
-        ty = h - max(2, int(round(min(1.0, max(0.08, (soft - lo) / max(1e-6, hi - lo))) * (h - 2))))
-        ty = max(0, min(h - 1, ty))
-        for x in range(w):
-            if (x // 4) % 2 == 0:
-                self._set_px(buf, w, x, ty, self.warning, 0.85)
+        values = [value for _, value in samples]
+        lo = _percentile(values, 2.0)
+        hi = _percentile(values, 98.0)
+        soft = _percentile(values, 12.0)
+        duration = max(1e-6, t1 - t0)
+        previous = None
+        for timestamp, value in samples:
+            x = self._x(timestamp, duration, w, t0)
+            fraction = min(1.0, max(0.0, (value - lo) / max(1e-6, hi - lo)))
+            y = h - 2 - round(fraction * (h - 3))
+            self._set_px(buf, w, x, y, self.warning if value < soft else self.primary, 0.95)
+            if previous is not None:
+                px, py = previous
+                last_y = py
+                for xx in range(px + 1, x + 1):
+                    next_y = round(py + (y - py) * (xx - px) / (x - px))
+                    self._fill_rect(buf, w, h, xx, min(last_y, next_y), xx + 1,
+                                    max(last_y, next_y) + 1, self.primary, 0.85)
+                    last_y = next_y
+            previous = (x, y)
         self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 

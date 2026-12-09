@@ -432,9 +432,9 @@ namespace lfs::python {
                     if (!res.first.is_valid() || !res.second.is_valid())
                         return nb::none();
                     return nb::make_tuple(PyTensor(std::move(res.first)), PyTensor(std::move(res.second))); }, nb::arg("keep_every") = 1)
-            .def("compute_sharpness", [](const slam::CaptureSource& s, const size_t lens, const int max_dim, const int stride) {
+            .def("compute_sharpness", [](const slam::CaptureSource& s, const size_t lens, const int max_dim, const int stride, const size_t first, const size_t stop) {
                     nb::gil_scoped_release release;
-                    return s.computeSharpness(lens, max_dim, stride); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1)
+                    return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
             .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality) {
                     slam::CaptureExportResult res;
                     {

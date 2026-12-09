@@ -70,3 +70,16 @@ body { width: 100%; height: 100%; }
 .cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp { display: none; }
 .cs-dock--minimal .cs-lane-film { display: none; }
 .cs-dock--match .cs-status { display: block; }
+
+.cs-lab-progress { position: relative; }
+.cs-lab-progress.pending { padding-left: 12dp; }
+.cs-spinner { display: block; position: absolute; box-sizing: border-box; width: 8dp; height: 8dp; border-width: 1dp; border-radius: 5dp; left: 3dp; top: 50%; margin-top: -4dp; }
+.cs-spinner.spinning { animation: cs-spinner-turn 0.9s linear-in-out infinite; }
+.cs-preview-spinner { left: auto; right: 7dp; top: 25dp; width: 10dp; height: 10dp; }
+@keyframes cs-spinner-turn {
+    from { transform: rotate(0deg); }
+    25% { transform: rotate(90deg); }
+    50% { transform: rotate(180deg); }
+    75% { transform: rotate(270deg); }
+    to { transform: rotate(360deg); }
+}

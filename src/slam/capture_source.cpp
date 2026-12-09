@@ -663,15 +663,18 @@ namespace lfs::slam {
         return {std::move(cloud.positions), std::move(cloud.colors)};
     }
 
-    std::vector<double> CaptureSource::computeSharpness(const size_t lens, const int max_dim, int stride) const {
+    std::vector<double> CaptureSource::computeSharpness(const size_t lens, const int max_dim, int stride,
+                                                        size_t first, size_t stop) const {
         stride = std::max(1, stride);
-        const size_t n = frameCount(lens);
+        stop = std::min(stop, frameCount(lens));
+        first = std::min(first, stop);
+        const size_t n = stop - first;
         std::vector<double> scores(n, std::numeric_limits<double>::quiet_NaN());
         if (n == 0)
             return scores;
         if (impl_->kind == CaptureSourceKind::Video) {
             for (size_t i = 0; i < n; i += size_t(stride))
-                scores[i] = frameSharpnessScore(readPreview(lens, i, max_dim));
+                scores[i] = frameSharpnessScore(readPreview(lens, first + i, max_dim));
             return scores;
         }
         std::vector<size_t> indices;
@@ -680,7 +683,7 @@ namespace lfs::slam {
             indices.push_back(i);
         tbb::parallel_for(size_t(0), indices.size(), [&](const size_t k) {
             const size_t idx = indices[k];
-            scores[idx] = frameSharpnessScore(readPreview(lens, idx, max_dim));
+            scores[idx] = frameSharpnessScore(readPreview(lens, first + idx, max_dim));
         });
         return scores;
     }
