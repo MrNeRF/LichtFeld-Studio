@@ -335,7 +335,7 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     studio = SimpleNamespace(
         loading=False, source=SimpleNamespace(nearest_frame=lambda _lens, timestamp: round(timestamp * 25)),
         source_kind="video", stage=3, timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
-        frame_times=[i / 25 for i in range(51)],
+        frame_count=51, frame_times=[i / 25 for i in range(51)],
         clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
         displayed=(50, preview, None), frame_preview_revision=0,
         seek=Mock(), request_frame_decode=Mock(),
@@ -345,10 +345,19 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
         absolute_left=0, absolute_top=0, absolute_width=160, absolute_height=90,
     ))
     panel._well_aspect[0] = 160 / 90
-    panel._drag = ("scrub",)
-    panel._scrub_to(studio, 2.0)
-    studio.seek.assert_called_once_with(2.0, decode_preview=False)
-    panel._transport.seek.assert_called_once_with(2.0, approximate=True)
+    panel._lane_time = Mock(side_effect=[(0.48, 0, 100), (2.0, 0, 100)])
+
+    def seek(seconds, *, decode_preview):
+        assert not decode_preview
+        studio.playhead = seconds
+        studio.frame = round(seconds * 25)
+
+    studio.seek.side_effect = seek
+    panel._on_lane_down(None)
+    studio.request_frame_decode.assert_not_called()
+    panel._on_move(None)
+    assert studio.seek.call_count == 2
+    panel._transport.seek.assert_called_with(2.0, approximate=True)
     panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview], timestamp=1.6)
     key, image, aspect = panel._well_image(studio, 0)
     assert image is preview
