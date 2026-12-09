@@ -113,37 +113,47 @@ def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
     assert bridge.phase == "idle"
 
 
-def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
-    fake_lf, _ = _install_fake_lf([])
-    monkeypatch.setitem(sys.modules, "lichtfeld", fake_lf)
-
+def test_open_and_remember_capture_at_long_logical_path(lf, tmp_path, monkeypatch):
     from _lfs_path_io import Path as IoPath
     from _lfs_path_io import native_path
     from lfs_plugins.capture import controller as controller_mod
     from lfs_plugins.capture import preferences
 
-    monkeypatch.setattr(controller_mod, "lf", fake_lf)
     settings = tmp_path / "settings"
     settings.mkdir()
     monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(settings))
     capture = IoPath(tmp_path).joinpath(*(["capture_" + "x" * 50] * 6), "測試")
     capture.mkdir(parents=True)
+    pixels = lf.Tensor.full([8, 8, 3], 0.5, device="cpu", dtype="float32")
+    sample = tmp_path / "sample.png"
+    lf.io.save_image(str(sample), pixels, include_provenance=False)
+    for index in range(2):
+        IoPath(capture / f"frame_{index:03d}.png").write_bytes(sample.read_bytes())
+
     missing = capture / "missing"
-    controller = Mock(session=None, status={}, _jobs={})
+    controller = controller_mod.CaptureController()
+    monkeypatch.setattr(controller, "ensure_hooks", lambda: None)
+    monkeypatch.setattr(controller, "_start_background_analysis", lambda: None)
+    try:
+        controller.open(str(missing))
+        assert "open" not in controller._jobs
+        assert preferences.recent_captures() == []
 
-    controller_mod.CaptureController.open(controller, str(missing))
-    controller.pool.submit.assert_not_called()
-    assert preferences.recent_captures() == []
+        controller.open(native_path(capture))
+        assert controller.loading
+        assert preferences.recent_captures() == []
+        controller._jobs["open"][0].result(timeout=10)
+        controller._poll_jobs()
+        assert controller.source is not None
+        assert controller.capture_path == str(capture)
+        assert preferences.recent_captures() == [str(capture)]
 
-    controller_mod.CaptureController.open(controller, native_path(capture))
-    controller.pool.submit.assert_called_once()
-    assert controller.capture_path == str(capture)
-    assert preferences.recent_captures() == [str(capture)]
-
-    preferences.record_recent_capture(str(missing))
-    assert preferences.recent_captures() == [str(capture)]
+        preferences.record_recent_capture(str(missing))
+        assert preferences.recent_captures() == [str(capture)]
+    finally:
+        controller.close_capture()
+        controller.pool.shutdown(wait=True)
+        controller._scrub_pool.shutdown(wait=True)
 
 
 def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path, monkeypatch):
