@@ -362,7 +362,9 @@ namespace lfs::python {
                     d["size_bytes"] = c.size_bytes;
                     d["color"] = c.preview.color;
                     d["hdr_type"] = c.preview.hdr_type;
+                    d["assumed_sdr"] = c.preview.assumed_sdr;
                     d["projection"] = c.preview.projection;
+                    d["projection_calibrated"] = bool(c.preview.calibration);
                     out.append(d);
                 }
                 return out;

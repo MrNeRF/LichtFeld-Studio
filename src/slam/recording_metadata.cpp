@@ -406,13 +406,15 @@ namespace lfs::slam {
             return info;
         const auto all = [&](const auto predicate) { return std::ranges::all_of(tracks, predicate); };
         const auto hdr = [](const auto& track) { return track.value("hdr", false); };
-        if (all(hdr)) {
+        if (std::ranges::any_of(tracks, hdr)) {
             info.color = "HDR";
             const auto type = tracks.front().value("hdr_type", std::string{});
             if (all([&](const auto& track) { return track.value("hdr_type", std::string{}) == type; }))
                 info.hdr_type = type;
-        } else if (all([&](const auto& track) { return track.value("color_known", false) && !hdr(track); })) {
+        } else {
+            // The preview decoder uses the SDR path when it detects no HDR transfer.
             info.color = "SDR";
+            info.assumed_sdr = !all([](const auto& track) { return track.value("color_known", false); });
         }
         info.projection = metadata.report.value("spherical_projection", std::string{});
         if (tracks.size() == 2 && metadata.detected_vendor != CameraVendor::Auto &&

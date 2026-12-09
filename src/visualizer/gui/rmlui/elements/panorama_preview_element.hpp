@@ -28,16 +28,17 @@ namespace lfs::vis::gui {
     protected:
         void OnRender() override;
         void OnResize() override;
-        void ProcessDefaultAction(Rml::Event& event) override;
 
     private:
         void ProcessEvent(Rml::Event& event) override;
+        void zoom(Rml::Event& event);
         Rml::String source_;
         std::array<Rml::String, 2> lenses_;
         std::array<Rml::Geometry, 2> geometry_;
         bool dual_ = false;
         std::shared_ptr<const slam::RecordingPreviewCalibration> calibration_;
         Rml::Vector2f pointer_;
+        int orbit_button_ = -1;
         float yaw_ = 0.0f;
         float pitch_ = 0.0f;
         float fov_ = 1.4f;

@@ -1213,7 +1213,7 @@ namespace lfs::vis {
         const auto double_click_action = is_general_double_click
                                              ? bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, true)
                                              : input::Action::NONE;
-        const auto drag_action = bindings_.getActionForDrag(tool_mode, mouse_btn, mods, held_keys_);
+        const auto drag_action = dragActionForPointer(mouse_btn, mods);
         const auto single_click_action = bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, false);
         auto bound_action = double_click_action;
         if (bound_action == input::Action::NONE) {
@@ -4603,6 +4603,10 @@ namespace lfs::vis {
             local_y,
             rendering->getFocalLengthMm());
         return {camera_pos, world_dir};
+    }
+
+    input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {
+        return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_);
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {

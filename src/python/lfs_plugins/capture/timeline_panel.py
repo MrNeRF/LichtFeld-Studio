@@ -78,9 +78,9 @@ class CaptureTimelinePanel(Panel):
         b("has_video_projection", lambda: bool(self._projection_badge(st())))
         b("video_is_hdr", lambda: self._video_clip(st()).get("color") == "HDR")
         b("video_color", lambda: self._video_clip(st()).get("color", ""))
-        b("video_color_detail", lambda: self._video_clip(st()).get("hdr_type", ""))
+        b("video_color_detail", lambda: self._video_color_detail(st()))
         b("video_projection", lambda: self._projection_badge(st()))
-        b("panorama_label", lambda: lf.ui.tr("video_extractor.panorama_preview"))
+        b("panorama_label", lambda: self._panorama_label(st()))
         b("can_panorama", lambda: self._can_panorama(st()))
         b("panorama_active", lambda: self._panorama_active)
         b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
@@ -164,7 +164,7 @@ class CaptureTimelinePanel(Panel):
             media.add_event_listener("animationend", lambda _e: self._request_update())
         panorama = doc.get_element_by_id("cs-panorama")
         if panorama is not None:
-            for event in ("drag", "mousescroll", "dblclick"):
+            for event in ("mousemove", "mousescroll", "dblclick"):
                 panorama.add_event_listener(event, lambda _e: self._request_update())
         hit = doc.get_element_by_id("cs-hit")
         if hit is not None:
@@ -272,6 +272,12 @@ class CaptureTimelinePanel(Panel):
             return {}
         return s.clips[s.active_clip_index()]
 
+    def _video_color_detail(self, s):
+        clip = self._video_clip(s)
+        if clip.get("assumed_sdr"):
+            return lf.ui.tr("capture.assumed_sdr")
+        return clip.get("hdr_type", "")
+
     def _projection_badge(self, s):
         projection = self._video_clip(s).get("projection")
         if projection in ("equirectangular", "dual_fisheye", "cubemap"):
@@ -280,6 +286,12 @@ class CaptureTimelinePanel(Panel):
 
     def _show_video_chrome(self, s):
         return bool(self._video_clip(s).get("color") or self._projection_badge(s))
+
+    def _panorama_label(self, s):
+        clip = self._video_clip(s)
+        if clip.get("projection") == "dual_fisheye" and not clip.get("projection_calibrated"):
+            return lf.ui.tr("capture.approximate_panorama")
+        return lf.ui.tr("video_extractor.panorama_preview")
 
     def _can_panorama(self, s):
         return self._video_clip(s).get("projection") in ("equirectangular", "dual_fisheye")

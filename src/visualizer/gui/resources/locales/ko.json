@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "루프 링"
   },
   "capture": {
+    "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",
+    "approximate_panorama": "근사 360° 보기",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "Lusringen"
   },
   "capture": {
+    "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",
+    "approximate_panorama": "Geschatte 360°-weergave",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

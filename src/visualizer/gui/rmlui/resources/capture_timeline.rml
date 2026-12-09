@@ -9,11 +9,11 @@
     <div id="cs-media" class="cs-media">
       <div class="cs-preview-chrome" data-if="show_video_chrome">
         <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
-        <span class="cs-preview-badge is-projection" data-if="has_video_projection">{{video_projection}}</span>
+        <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_panorama"
                 data-event-click="panorama" data-class-active="panorama_active"
-                data-attr-aria-pressed="panorama_active" title="@tr:video_extractor.panorama_preview"
+                data-attr-aria-pressed="panorama_active" data-attr-title="panorama_label"
                 data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
       </div>
       <div class="cs-panorama-view" data-if="panorama_active">

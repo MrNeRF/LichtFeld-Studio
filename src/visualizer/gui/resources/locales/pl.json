@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "Pierścienie pętli"
   },
   "capture": {
+    "assumed_sdr": "Brak metadanych koloru. Obraz wyświetlany jako SDR.",
+    "approximate_panorama": "Przybliżony widok 360°",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

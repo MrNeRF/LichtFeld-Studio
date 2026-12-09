@@ -4,6 +4,9 @@
 
 #include "gui/rmlui/elements/panorama_preview_element.hpp"
 #include "rendering/environment_math.hpp"
+#include "visualizer/core/services.hpp"
+#include "visualizer/input/input_controller.hpp"
+#include "visualizer/window/window_manager.hpp"
 
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/RenderManager.h>
@@ -231,14 +234,18 @@ namespace lfs::vis::gui {
     } // namespace
 
     PanoramaPreviewElement::PanoramaPreviewElement(const Rml::String& tag) : Element(tag) {
-        AddEventListener(Rml::EventId::Mousescroll, this);
+        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup, Rml::EventId::Mouseout,
+                              Rml::EventId::Mousemove, Rml::EventId::Dblclick, Rml::EventId::Mousescroll})
+            AddEventListener(id, this);
     }
 
     PanoramaPreviewElement::~PanoramaPreviewElement() {
-        RemoveEventListener(Rml::EventId::Mousescroll, this);
+        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup, Rml::EventId::Mouseout,
+                              Rml::EventId::Mousemove, Rml::EventId::Dblclick, Rml::EventId::Mousescroll})
+            RemoveEventListener(id, this);
     }
 
-    void PanoramaPreviewElement::ProcessEvent(Rml::Event& event) {
+    void PanoramaPreviewElement::zoom(Rml::Event& event) {
         const float wheel = event.GetParameter("wheel_delta_y", 0.0f);
         if (!std::isfinite(wheel) || wheel == 0.0f)
             return;
@@ -303,16 +310,43 @@ namespace lfs::vis::gui {
         }
     }
 
-    void PanoramaPreviewElement::ProcessDefaultAction(Rml::Event& event) {
-        Element::ProcessDefaultAction(event);
+    void PanoramaPreviewElement::ProcessEvent(Rml::Event& event) {
         const auto id = event.GetId();
-        const Rml::Vector2f position{event.GetParameter("mouse_x", 0.0f),
-                                     event.GetParameter("mouse_y", 0.0f)};
-        if (id == Rml::EventId::Mousedown && event.GetParameter("button", 0) == 0) {
-            pointer_ = position;
+        if (id == Rml::EventId::Mousescroll) {
+            zoom(event);
             return;
         }
-        if (id == Rml::EventId::Drag) {
+        const Rml::Vector2f position{event.GetParameter("mouse_x", 0.0f),
+                                     event.GetParameter("mouse_y", 0.0f)};
+        if (id == Rml::EventId::Mousedown) {
+            const int button = event.GetParameter("button", -1);
+            const auto* const window = services().windowOrNull();
+            const auto* const controller = window ? window->inputController() : nullptr;
+            const int mods =
+                (event.GetParameter("shift_key", 0) ? input::MODIFIER_SHIFT : 0) |
+                (event.GetParameter("ctrl_key", 0) ? input::MODIFIER_CTRL : 0) |
+                (event.GetParameter("alt_key", 0) ? input::MODIFIER_ALT : 0) |
+                (event.GetParameter("meta_key", 0) ? input::MODIFIER_SUPER : 0);
+            if (controller && button >= 0 && button < 3 &&
+                controller->dragActionForPointer(static_cast<input::MouseButton>(button), mods) ==
+                    input::Action::CAMERA_ORBIT) {
+                orbit_button_ = button;
+                pointer_ = position;
+                event.StopPropagation();
+            }
+            return;
+        }
+        if (id == Rml::EventId::Mouseout || (id == Rml::EventId::Mouseup &&
+                                             event.GetParameter("button", -1) == orbit_button_)) {
+            orbit_button_ = -1;
+            return;
+        }
+        if (id == Rml::EventId::Mousemove && orbit_button_ >= 0) {
+            const auto* const window = services().windowOrNull();
+            if (!window || !window->frameInput().mouse_down[orbit_button_]) {
+                orbit_button_ = -1;
+                return;
+            }
             const auto delta = position - std::exchange(pointer_, position);
             const auto size = GetBox().GetSize(Rml::BoxArea::Content);
             const float scale = std::min(fov_, kPi * 0.67f) / std::max({size.x, size.y, 1.0f});

@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "Loop rings"
   },
   "capture": {
+    "assumed_sdr": "Color metadata unavailable. Displayed as SDR.",
+    "approximate_panorama": "Approximate 360° view",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

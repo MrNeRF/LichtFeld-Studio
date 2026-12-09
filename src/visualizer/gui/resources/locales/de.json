@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "Schleifenringe"
   },
   "capture": {
+    "assumed_sdr": "Farbmetadaten fehlen. Anzeige als SDR.",
+    "approximate_panorama": "Ungefähre 360°-Ansicht",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

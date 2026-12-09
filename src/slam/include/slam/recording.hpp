@@ -26,6 +26,7 @@ namespace lfs::slam {
     struct RecordingPreviewInfo {
         std::string color;
         std::string hdr_type;
+        bool assumed_sdr = false;
         std::string projection;
         std::shared_ptr<const RecordingPreviewCalibration> calibration;
     };

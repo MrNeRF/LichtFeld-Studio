@@ -4312,6 +4312,8 @@
     "vis_loop_rings": "闭环波纹"
   },
   "capture": {
+    "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",
+    "approximate_panorama": "近似 360° 视图",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
