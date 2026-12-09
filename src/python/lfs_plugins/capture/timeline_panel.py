@@ -985,6 +985,8 @@ class CaptureTimelinePanel(Panel):
                 element.set_property("top", f"{ry - image.absolute_top + rh * v - radius:.2f}px")
                 element.set_property("width", f"{2 * radius:.2f}px")
                 element.set_property("height", f"{2 * radius:.2f}px")
+                for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
+                    element.set_property(f"border-{corner}-radius", f"{radius:.2f}px")
             element.set_class("is-visible", rect is not None)
 
     def bind_mask_images(self, doc, prefix):

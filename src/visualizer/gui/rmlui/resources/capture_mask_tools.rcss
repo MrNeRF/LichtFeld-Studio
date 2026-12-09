@@ -1,6 +1,6 @@
 /* Shared Capture mask editor controls. */
 .cs-well-img, .capture-expanded-lens { position: relative; }
-.capture-brush-cursor { display: none; position: absolute; pointer-events: none; border-width: 1dp; border-radius: 50%; }
+.capture-brush-cursor { display: none; position: absolute; pointer-events: none; border-width: 1dp; }
 .capture-brush-cursor.is-visible { display: block; }
 
 .capture-mask-tools { display: flex; gap: 4dp; flex-shrink: 0; min-height: 0; }
