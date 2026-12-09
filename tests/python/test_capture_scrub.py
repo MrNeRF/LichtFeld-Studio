@@ -261,6 +261,7 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     studio.lanes_rev = 0
     studio.capture_range = lf.capture.CaptureRange()
     studio.capture_range.reset(6.0)
+    studio._excluded_clip_edits = {}
     studio.touch = Mock()
     module.get = lambda: studio
 
@@ -283,10 +284,12 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     panel._on_up(None)
     assert indices() == [0, 1, 3, 4]
 
+    studio.capture_range.exclude_span(3.75, 4.25, studio.duration)
+    assert indices() == [0, 1, 3]
     studio.toggle_clip_exclusion(1)
     assert indices() == [0, 1]
     studio.toggle_clip_exclusion(1)
-    assert indices() == [0, 1, 3, 4, 5]
+    assert indices() == [0, 1, 3]
 
 
 def test_capture_range_draws_ticks_for_kept_frames(capture_timeline):
