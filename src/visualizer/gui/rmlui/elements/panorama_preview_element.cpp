@@ -234,13 +234,14 @@ namespace lfs::vis::gui {
     } // namespace
 
     PanoramaPreviewElement::PanoramaPreviewElement(const Rml::String& tag) : Element(tag) {
-        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup, Rml::EventId::Mouseout,
+        SetAttribute("data-pointer-drag", "any");
+        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup,
                               Rml::EventId::Mousemove, Rml::EventId::Dblclick, Rml::EventId::Mousescroll})
             AddEventListener(id, this);
     }
 
     PanoramaPreviewElement::~PanoramaPreviewElement() {
-        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup, Rml::EventId::Mouseout,
+        for (const auto id : {Rml::EventId::Mousedown, Rml::EventId::Mouseup,
                               Rml::EventId::Mousemove, Rml::EventId::Dblclick, Rml::EventId::Mousescroll})
             RemoveEventListener(id, this);
     }
@@ -319,6 +320,7 @@ namespace lfs::vis::gui {
         const Rml::Vector2f position{event.GetParameter("mouse_x", 0.0f),
                                      event.GetParameter("mouse_y", 0.0f)};
         if (id == Rml::EventId::Mousedown) {
+            orbit_button_ = -1;
             const int button = event.GetParameter("button", -1);
             const auto* const window = services().windowOrNull();
             const auto* const controller = window ? window->inputController() : nullptr;
@@ -336,17 +338,12 @@ namespace lfs::vis::gui {
             }
             return;
         }
-        if (id == Rml::EventId::Mouseout || (id == Rml::EventId::Mouseup &&
-                                             event.GetParameter("button", -1) == orbit_button_)) {
+        if (id == Rml::EventId::Mouseup && event.GetParameter("button", -1) == orbit_button_) {
             orbit_button_ = -1;
             return;
         }
-        if (id == Rml::EventId::Mousemove && orbit_button_ >= 0) {
-            const auto* const window = services().windowOrNull();
-            if (!window || !window->frameInput().mouse_down[orbit_button_]) {
-                orbit_button_ = -1;
-                return;
-            }
+        if (id == Rml::EventId::Mousemove && orbit_button_ >= 0 &&
+            event.GetParameter("captured_button", -1) == orbit_button_) {
             const auto delta = position - std::exchange(pointer_, position);
             const auto size = GetBox().GetSize(Rml::BoxArea::Content);
             const float scale = std::min(fov_, kPi * 0.67f) / std::max({size.x, size.y, 1.0f});
