@@ -1120,9 +1120,9 @@ class CaptureController(SlamHandoffMixin):
         idx = int(self.source.nearest_frame(0, self.playhead))
         if idx != self.frame:
             self.frame = idx
-            if decode_preview or self.stage == 3:
+            if decode_preview:
                 self.request_frame_decode(idx)
-            if self.stage == 3:
+            if self.stage == 3 and decode_preview:
                 self._update_coverage()
                 self.wells_rev += 1
         elif self.frame_preview_failed and decode_preview:
