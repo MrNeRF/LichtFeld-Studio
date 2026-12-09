@@ -380,16 +380,15 @@ namespace lfs::slam {
                         const bool decode_forward = !had_prefetched_frame && current.error.empty() &&
                                                     !current.finished && advance > 0.0 && advance <= 0.25;
                         bool use_proxy = false;
-                        if (proxy) {
+                        if (proxy && (!proxy_scrub_only || seek->approximate)) {
                             try {
                                 if (!current_from_proxy || !decode_forward)
                                     proxy->seek(target);
                                 use_proxy = nextProxy(*proxy, target, selected, !proxy_scrub_only, deadline);
                             } catch (const std::exception& error) {
                                 LOG_DEBUG("Recording playback proxy seek failed: {}", error.what());
-                            }
-                            if (!use_proxy)
                                 proxy.reset();
+                            }
                         }
                         const bool current_frame_matches = !current_from_proxy && current.error.empty() &&
                                                            std::abs(target - current.timestamp) <= 1e-6;
@@ -473,6 +472,7 @@ namespace lfs::slam {
                 if (!pending) {
                     auto decoded = current;
                     bool ok = false;
+                    bool used_proxy = false;
                     try {
                         double minimum = current.timestamp + 1e-9;
                         if (interactive_preview) {
@@ -486,20 +486,21 @@ namespace lfs::slam {
                         }
                         if (proxy && !proxy_scrub_only) {
                             try {
-                                ok = nextProxy(*proxy, minimum, decoded, true);
+                                if (!current_from_proxy)
+                                    proxy->seek(current.timestamp);
+                                used_proxy = nextProxy(*proxy, minimum, decoded, true);
                             } catch (const std::exception& error) {
                                 LOG_DEBUG("Recording playback proxy decode failed: {}", error.what());
-                            }
-                            if (!ok) {
                                 proxy.reset();
                             }
                         }
+                        ok = used_proxy;
                         if (!ok) {
                             if (current_from_proxy)
                                 rig->seek(current.timestamp);
                             ok = next(video, rig, minimum, decoded);
                         }
-                        current_from_proxy = proxy && !proxy_scrub_only && ok;
+                        current_from_proxy = used_proxy;
                     } catch (const std::exception& error) {
                         LOG_WARN("Recording playback decode failed: {}", error.what());
                         decoded.error = error.what();
