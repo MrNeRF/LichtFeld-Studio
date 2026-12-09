@@ -80,6 +80,8 @@ class LaneRenderer:
             if t < studio.range_in or t > studio.range_out:
                 cols[x] = 1
         for a, b in studio.excluded:
+            if b < t0 or a > t1:
+                continue
             x0 = self._x(a, d, w, t0)
             x1 = min(w, self._x(b, d, w, t0) + 1)
             if x1 - x0 < 8:
@@ -134,8 +136,8 @@ class LaneRenderer:
                 for x in range(x0, x1):
                     self._set_px(buf, w, x, y, rgb, alpha)
 
-    def filmstrip(self, studio, w: int, h: int, tiles, lens: int) -> lf.Tensor:
-        cols = self._excluded_cols(studio, w)
+    def filmstrip(self, studio, w: int, h: int, tiles, lens: int, view=None) -> lf.Tensor:
+        cols = self._excluded_cols(studio, w, view)
         fisheye = lens < len(studio.lenses) and studio.lenses[lens].get("is_fisheye", False)
         return lf.capture.render_filmstrip_lane(
             tiles, int(w), int(h), fisheye,
@@ -173,24 +175,26 @@ class LaneRenderer:
     def motion(self, studio, w: int, h: int, view=None) -> lf.Tensor:
         return lf.capture.tensor_from_bytes(bytes(self.motion_bytes(studio, w, h, view)), [h, w, 4])
 
-    def sharpness(self, studio, w: int, h: int) -> lf.Tensor:
+    def sharpness(self, studio, w: int, h: int, view=None) -> lf.Tensor:
         buf = self._canvas(w, h)
         s = studio.sharpness
-        valid_vals = [v for v in s if math.isfinite(v) and v > 0.0]
+        t0, t1 = view if view is not None else (0.0, studio.duration)
+        first = bisect.bisect_left(studio.frame_times, t0)
+        end = min(len(s), bisect.bisect_right(studio.frame_times, t1))
+        valid_vals = [v for v in s[first:end] if math.isfinite(v) and v > 0.0]
         if not valid_vals:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
         lo = _percentile(valid_vals, 2.0)
         hi = _percentile(valid_vals, 98.0)
         soft = _percentile(valid_vals, 12.0)
-        d = max(1e-6, studio.duration)
-        n = min(len(s), len(studio.frame_times))
-        for i in range(n):
+        d = max(1e-6, t1 - t0)
+        for i in range(first, end):
             val = s[i]
             if not math.isfinite(val) or val <= 0.0:
                 continue
             v = min(1.0, max(0.08, (val - lo) / max(1e-6, hi - lo)))
             bh = max(2, int(round(v * (h - 2))))
-            x = self._x(studio.frame_times[i], d, w)
+            x = self._x(studio.frame_times[i], d, w, t0)
             if val < soft:
                 bh = max(bh, h // 2)
                 self._fill_rect(buf, w, h, x, h - bh, x + 1, h, self.warning, 1.0)
@@ -201,12 +205,13 @@ class LaneRenderer:
         for x in range(w):
             if (x // 4) % 2 == 0:
                 self._set_px(buf, w, x, ty, self.warning, 0.85)
-        self._dim_excluded(buf, studio, w, h, 0.55)
+        self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
-    def mask_lane(self, studio, w: int, h: int) -> lf.Tensor:
+    def mask_lane(self, studio, w: int, h: int, view=None) -> lf.Tensor:
         buf = self._canvas(w, h)
-        d = max(1e-6, studio.duration)
+        t0, t1 = view if view is not None else (0.0, studio.duration)
+        d = max(1e-6, t1 - t0)
         if studio.has_static_paint():
             self._fill_rect(buf, w, h, 0, max(0, h - 4), w, max(0, h - 1), self.warning, 0.55)
         cov_entries = studio.mask_range_coverage_entries()
@@ -214,10 +219,12 @@ class LaneRenderer:
             bar_w = max(2, int(round(w / max(1, len(studio.frame_times)))) + 1)
             for item in cov_entries:
                 t = float(item.get("time_s", 0.0))
+                if not t0 <= t <= t1:
+                    continue
                 found = bool(item.get("found", False))
                 score = float(item.get("score", 0.0))
                 frac = float(item.get("masked_fraction", 0.0))
-                x0 = self._x(t, d, w)
+                x0 = self._x(t, d, w, t0)
                 x1 = min(w, x0 + bar_w)
                 if found:
                     bh = max(3, int(round(min(1.0, max(0.25, frac * 4.0)) * (h - 4))))
@@ -226,10 +233,10 @@ class LaneRenderer:
                 else:
                     self._fill_rect(buf, w, h, x0, 2, x1, min(h, 5), self.error, 1.0)
         for (_lens, frame_idx) in studio.per_frame_mask_keys():
-            if 0 <= frame_idx < len(studio.frame_times):
-                x = self._x(studio.frame_times[frame_idx], d, w)
+            if 0 <= frame_idx < len(studio.frame_times) and t0 <= studio.frame_times[frame_idx] <= t1:
+                x = self._x(studio.frame_times[frame_idx], d, w, t0)
                 self._fill_rect(buf, w, h, x, 2, min(w, x + 2), max(3, h - 2), self.error, 1.0)
-        self._dim_excluded(buf, studio, w, h, 0.55)
+        self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
     def range_bytes(self, studio, w: int, h: int, show_handles: bool = True, view=None) -> bytearray:
@@ -240,11 +247,14 @@ class LaneRenderer:
         x_out = self._x(studio.range_out, d, w, t0)
         y_top = min(h - 1, 3)
         y_bot = max(y_top + 1, h - 3)
-        self._fill_rect(buf, w, h, x_in, y_top, x_out + 1, y_bot, self.primary, 0.38)
-        self._fill_rect(buf, w, h, x_in, y_top, x_out + 1, y_top + 1, self.primary, 1.0)
-        self._fill_rect(buf, w, h, x_in, max(0, y_bot - 1), x_out + 1, y_bot, self.primary, 1.0)
+        if studio.range_in <= t1 and studio.range_out >= t0:
+            self._fill_rect(buf, w, h, x_in, y_top, x_out + 1, y_bot, self.primary, 0.38)
+            self._fill_rect(buf, w, h, x_in, y_top, x_out + 1, y_top + 1, self.primary, 1.0)
+            self._fill_rect(buf, w, h, x_in, max(0, y_bot - 1), x_out + 1, y_bot, self.primary, 1.0)
 
         for a, b in studio.excluded:
+            if b < t0 or a > t1:
+                continue
             x0 = self._x(a, d, w, t0)
             x1 = min(w, self._x(b, d, w, t0) + 1)
             if x1 - x0 < 8:
@@ -255,7 +265,8 @@ class LaneRenderer:
                     if ((x + y) % 6) < 2:
                         self._set_px(buf, w, x, y, self.warning, 0.85)
 
-        if studio.suggestion is not None and not studio.suggestion_accepted:
+        if (studio.suggestion is not None and not studio.suggestion_accepted and
+                studio.suggestion[0] <= t1 and studio.suggestion[1] >= t0):
             a, b = studio.suggestion
             x0 = max(0, self._x(a, d, w, t0) - 2)
             x1 = min(w - 1, self._x(b, d, w, t0) + 2)
@@ -268,7 +279,7 @@ class LaneRenderer:
                     self._set_px(buf, w, x0, y, self.warning, 1.0)
                     self._set_px(buf, w, x1, y, self.warning, 1.0)
 
-        if show_handles:
+        if show_handles and studio.range_in <= t1 and studio.range_out >= t0:
             mid = h // 2
             for x in (x_in, x_out):
                 self._fill_rect(buf, w, h, x - 1, 0, x + 2, h, self.text, 1.0)
