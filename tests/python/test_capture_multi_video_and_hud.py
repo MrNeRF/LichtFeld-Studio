@@ -993,8 +993,14 @@ def test_capture_refreshes_sharpest_range_after_analysis(capture_modules):
 
     assert ctrl.kept_indices() == [0]
     revision = ctrl.range_rev
+    final_sample = Mock()
+    ctrl.post(final_sample)
 
+    assert not ctrl._poll_jobs()
+    assert ctrl.kept_indices() == [0]
+    ctrl._posted.pop(0)()
     assert ctrl._poll_jobs()
+    final_sample.assert_called_once()
 
     assert ctrl.kept_indices() == [1]
     assert ctrl.range_rev == revision + 1
