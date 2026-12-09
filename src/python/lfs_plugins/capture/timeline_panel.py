@@ -785,7 +785,7 @@ class CaptureTimelinePanel(Panel):
         self._transport_snapshot = None
         self._awaiting_exact = False
 
-    def _seek_transport(self, s, seconds):
+    def _seek_transport(self, s, seconds, *, scrubbing=False):
         s.seek(seconds, decode_preview=False)
         index = s.active_clip_index()
         clip = s.clips[index]
@@ -801,7 +801,10 @@ class CaptureTimelinePanel(Panel):
         self._awaiting_exact = False
         if self._playing:
             self._transport.play()
-        self._transport.seek(local_time)
+        if scrubbing:
+            self._transport.seek(local_time, approximate=True)
+        else:
+            self._transport.seek(local_time)
         self._request_update()
 
     def _poll_transport(self, s):
@@ -812,9 +815,13 @@ class CaptureTimelinePanel(Panel):
             s.request_frame_decode(s.frame)
             s.touch(rail=False)
             return
-        if snapshot.loading or self._transport.has_pending_seek(snapshot.revision):
+        if snapshot.loading:
             self._request_update()
             return
+        if self._transport.has_pending_seek(snapshot.revision):
+            self._request_update()
+            if self._drag is None or self._drag[0] != "scrub":
+                return
         if not snapshot.lens_count:
             return
         self._transport_snapshot = snapshot
@@ -847,7 +854,7 @@ class CaptureTimelinePanel(Panel):
             self._playing = False
             if self._transport is not None:
                 self._transport.pause()
-        self._seek_transport(s, seconds)
+        self._seek_transport(s, seconds, scrubbing=self._drag is not None and self._drag[0] == "scrub")
 
     def _finish_transport_preview(self, s):
         self._awaiting_exact = True

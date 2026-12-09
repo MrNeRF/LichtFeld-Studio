@@ -32,7 +32,11 @@ namespace lfs::slam {
         std::condition_variable_any condition;
         std::shared_ptr<const RecordingPlaybackSnapshot> latest = std::make_shared<RecordingPlaybackSnapshot>();
         std::optional<Input> requested_input;
-        std::optional<double> requested_seek;
+        struct Seek {
+            double timestamp;
+            bool approximate;
+        };
+        std::optional<Seek> requested_seek;
         uint64_t generation = 0, timeline = 0;
         uint64_t settled_timeline = 0, settled_seek_revision = 0;
         bool closed = false, requested_play = false;
@@ -71,7 +75,8 @@ namespace lfs::slam {
             state.source_time_base_den[lens] = frame.source_time_base_den;
         }
         static bool next(std::unique_ptr<Video>& video, std::unique_ptr<RigVideo>& rig,
-                         double minimum, RecordingPlaybackSnapshot& state) {
+                         double minimum, RecordingPlaybackSnapshot& state,
+                         Clock::time_point deadline = Clock::time_point::max()) {
             if (rig) {
                 RigVideoFrame frame;
                 if (!rig->next(frame, minimum))
@@ -82,7 +87,7 @@ namespace lfs::slam {
                 state.pair_skew_ns = frame.pair_skew_ns;
             } else if (video) {
                 VideoFrame frame;
-                if (!video->next(frame, minimum))
+                if (!video->next(frame, minimum, deadline))
                     return false;
                 fill(frame, 0, state, frame.display_rotation);
                 state.timestamp = frame.timestamp;
@@ -196,9 +201,10 @@ namespace lfs::slam {
             }
         }
 
-        static bool nextProxy(Video& video, const double minimum, RecordingPlaybackSnapshot& state, bool reverse_lenses) {
+        static bool nextProxy(Video& video, const double minimum, RecordingPlaybackSnapshot& state, bool reverse_lenses,
+                              Clock::time_point deadline = Clock::time_point::max()) {
             VideoFrame frame;
-            if (!video.next(frame, minimum))
+            if (!video.next(frame, minimum, deadline))
                 return false;
             const auto& rgb = frame.rgb;
             const size_t half = rgb.size(1) / 2;
@@ -235,7 +241,7 @@ namespace lfs::slam {
             double source_epoch = 0;
             for (;;) {
                 std::optional<Input> input;
-                std::optional<double> seek;
+                std::optional<Seek> seek;
                 bool transition = false;
                 {
                     std::unique_lock lock(mutex);
@@ -364,7 +370,9 @@ namespace lfs::slam {
                     try {
                         if (!ready)
                             throw std::runtime_error("Open a recording before seeking");
-                        const double target = current.duration > 0 ? std::min(*seek, current.duration) : *seek;
+                        const double target = current.duration > 0 ? std::min(seek->timestamp, current.duration) : seek->timestamp;
+                        const auto deadline = seek->approximate ? Clock::now() + std::chrono::milliseconds(25)
+                                                                : Clock::time_point::max();
                         auto selected = current;
                         // Nearby forward requests can consume the open decoder's
                         // frames. Backward requests and jumps reposition it.
@@ -376,7 +384,7 @@ namespace lfs::slam {
                             try {
                                 if (!current_from_proxy || !decode_forward)
                                     proxy->seek(target);
-                                use_proxy = nextProxy(*proxy, target, selected, !proxy_scrub_only);
+                                use_proxy = nextProxy(*proxy, target, selected, !proxy_scrub_only, deadline);
                             } catch (const std::exception& error) {
                                 LOG_DEBUG("Recording playback proxy seek failed: {}", error.what());
                             }
@@ -391,7 +399,7 @@ namespace lfs::slam {
                             else
                                 video->seek(target);
                         }
-                        if (!use_proxy && !current_frame_matches && !next(video, rig, target, selected)) {
+                        if (!use_proxy && !current_frame_matches && !next(video, rig, target, selected, deadline)) {
                             // The duration is the end of the final frame, not
                             // its presentation timestamp. At the slider's end
                             // retain that last frame rather than report an error.
@@ -426,13 +434,19 @@ namespace lfs::slam {
                     }
                     {
                         std::lock_guard lock(mutex);
-                        if (generation != input_generation || timeline != input_timeline || closed)
+                        if (generation != input_generation || closed)
                             continue;
-                        if (finished)
+                        const bool current_seek = timeline == input_timeline;
+                        if (!current_seek && !(seek->approximate && requested_seek &&
+                                               requested_seek->approximate && current.error.empty()))
+                            continue;
+                        if (finished && current_seek)
                             requested_play = false;
                         publish_locked(current);
-                        settled_timeline = timeline;
-                        settled_seek_revision = latest->revision;
+                        if (current_seek) {
+                            settled_timeline = timeline;
+                            settled_seek_revision = latest->revision;
+                        }
                     }
                     notify();
                     continue;
@@ -598,7 +612,7 @@ namespace lfs::slam {
             if (!d.latest->loading && !d.latest->lens_count)
                 throw std::runtime_error("Open a recording before playback");
             if (d.latest->finished && d.latest->lens_count) {
-                d.requested_seek = 0.0;
+                d.requested_seek = Impl::Seek{0.0, false};
                 ++d.timeline;
             }
             d.requested_play = true;
@@ -618,7 +632,7 @@ namespace lfs::slam {
         }
         d.notify();
     }
-    void RecordingPlayback::seek(double timestamp) {
+    void RecordingPlayback::seek(double timestamp, const bool approximate) {
         if (!std::isfinite(timestamp) || timestamp < 0)
             throw std::invalid_argument("Invalid playback timestamp");
         auto& d = *impl_;
@@ -626,7 +640,7 @@ namespace lfs::slam {
             std::lock_guard lock(d.mutex);
             if (d.closed || (!d.latest->loading && !d.latest->lens_count))
                 throw std::runtime_error("Open a recording before seeking");
-            d.requested_seek = timestamp;
+            d.requested_seek = Impl::Seek{timestamp, approximate};
             ++d.timeline;
         }
         d.notify();

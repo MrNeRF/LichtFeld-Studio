@@ -851,7 +851,8 @@ namespace lfs::slam {
         d.motion = Motion{};
     }
 
-    bool Video::next(VideoFrame& output, const double minimum_timestamp) {
+    bool Video::next(VideoFrame& output, const double minimum_timestamp,
+                     const std::chrono::steady_clock::time_point preview_deadline) {
         pinVideoWorkerIfConfigured();
         auto& d = *impl_;
         output = VideoFrame{};
@@ -941,7 +942,7 @@ namespace lfs::slam {
                 // This aggregate includes every decoded source frame,
                 // including the 120-fps frames skipped before conversion.
                 d.diagnostics.decode_seconds += frame_decode_seconds;
-                if (time + 1e-6 < minimum_timestamp)
+                if (time + 1e-6 < minimum_timestamp && std::chrono::steady_clock::now() < preview_deadline)
                     continue;
                 if (d.options.causal_replay &&
                     d.options.source_epoch.time_since_epoch().count() != 0 &&
