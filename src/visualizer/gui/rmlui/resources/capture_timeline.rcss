@@ -21,7 +21,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-step-icon { width: 12dp; height: 12dp; }
 .cs-clip-arrow-back { transform: rotate(90deg); }
 .cs-clip-arrow-forward { transform: rotate(-90deg); }
-.cs-phase { overflow: hidden; text-overflow: ellipsis; max-width: 145dp; }
+.cs-phase { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: center; font-weight: 600; }
 .cs-time { font-size: 12dp; font-weight: 600; margin-left: 3dp; }
 .cs-tsep { display: block; width: 1dp; height: 13dp; margin: 0 3dp; }
 .cs-tk { font-size: 10dp; }
