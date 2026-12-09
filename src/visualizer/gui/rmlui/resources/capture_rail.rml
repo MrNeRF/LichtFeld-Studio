@@ -167,9 +167,9 @@
                   data-attr-title="timeline_label" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
         </div>
         <div class="cs-seg" data-if="slam_started">
-          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb">@tr:slam.color_live_rgb</button>
-          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb">@tr:slam.color_rgb</button>
-          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar">@tr:slam.color_lidar</button>
+          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb"><span>@tr:slam.color_live_rgb</span></button>
+          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb"><span>@tr:slam.color_rgb</span></button>
+          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar"><span>@tr:slam.color_lidar</span></button>
         </div>
         <div class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">

@@ -74,7 +74,7 @@ body { width: 100%; height: 100%; }
 .cs-suggest-text { font-size: 11dp; white-space: nowrap; }
 .cs-chip-btn { padding: 1dp 9dp; font-size: 11dp; }
 .cs-seg { display: flex; flex-direction: row; border-width: 1dp; }
-.cs-seg-item { flex: 1 1 0; text-align: center; font-size: 10.5dp; min-width: 0; min-height: 22dp; padding: 3dp 4dp; cursor: pointer; white-space: normal; transition: background-color 0.12s quadratic-out; }
+.cs-seg-item { display: flex; align-items: center; justify-content: center; flex: 1 1 0; text-align: center; font-size: 10.5dp; min-width: 0; min-height: 22dp; padding: 3dp 4dp; cursor: pointer; white-space: normal; transition: background-color 0.12s quadratic-out; }
 .cs-scope { flex: 1 1 0; }
 .cs-seg-item + .cs-seg-item { border-left-width: 1dp; }
 .cs-truth { display: block; font-size: 10dp; padding-left: 7dp; border-left-width: 2dp; }
