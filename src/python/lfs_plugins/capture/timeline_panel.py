@@ -820,6 +820,7 @@ class CaptureTimelinePanel(Panel):
         self._transport_snapshot = snapshot
         if not self._playing:
             return
+        self._request_update()
         clip = s.clips[self._transport_clip]
         timestamp = float(clip["start_time"]) + snapshot.timestamp
         if timestamp >= s.range_out:
