@@ -47,6 +47,21 @@ def _percentile(values: list[float], pct: float) -> float:
     return s[idx]
 
 
+def visible_range_handles(studio, view):
+    start, end = view
+    if studio.range_in > end or studio.range_out < start:
+        return ()
+    result = []
+    if start <= studio.range_in <= end:
+        result.append(("in", studio.range_in))
+    if start <= studio.range_out <= end:
+        result.append(("out", studio.range_out))
+    elif (studio.range_out == studio.duration and studio.frame_times
+          and end == studio.frame_times[-1]):
+        result.append(("out", end))
+    return result
+
+
 class LaneRenderer:
     """Renders shared-axis timeline lanes into CPU uint8 [H, W, 4] lf.Tensors."""
 
@@ -279,9 +294,10 @@ class LaneRenderer:
                     self._set_px(buf, w, x0, y, self.warning, 1.0)
                     self._set_px(buf, w, x1, y, self.warning, 1.0)
 
-        if show_handles and studio.range_in <= t1 and studio.range_out >= t0:
+        if show_handles:
             mid = h // 2
-            for x in (x_in, x_out):
+            for _, timestamp in visible_range_handles(studio, (t0, t1)):
+                x = self._x(timestamp, d, w, t0)
                 self._fill_rect(buf, w, h, x - 1, 0, x + 2, h, self.text, 1.0)
                 self._fill_rect(buf, w, h, x - 3, mid - 3, x + 4, mid + 3, self.text, 1.0)
         clips = getattr(studio, "clips", ()) or ()

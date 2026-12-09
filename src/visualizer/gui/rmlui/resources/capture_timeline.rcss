@@ -59,3 +59,7 @@ body { width: 100%; height: 100%; }
 .cs-status { display: block; height: 15dp; line-height: 15dp; font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
 
 .cs-dock--compact .cs-legend, .cs-dock--compact .cs-status, .cs-dock--compact .cs-well-foot { display: none; }
+
+.cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp,
+.cs-dock--short .cs-lane-mask { display: none; }
+.cs-dock--minimal .cs-lane-film, .cs-dock--minimal .cs-lane-slam { display: none; }

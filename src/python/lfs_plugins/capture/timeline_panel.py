@@ -41,6 +41,7 @@ class CaptureTimelinePanel(Panel):
         self._well_aspect = [1.0, 1.0]
         self._layout_key = None
         self._drag = None
+        self._hit_cursor = None
         self._playing = False
         self._play_last = 0.0
         self._transport = None
@@ -89,9 +90,9 @@ class CaptureTimelinePanel(Panel):
         b("can_clip_back", lambda: st().active_clip_index() > 0)
         b("can_clip_fwd", lambda: st().active_clip_index() + 1 < len(st().clips))
         b("clip_number", lambda: f"{st().active_clip_index() + 1}/{len(st().clips)}")
-        b("in_text", lambda: controller_mod.fmt_clock(self._local_bounds(st())[0]))
-        b("out_text", lambda: controller_mod.fmt_clock(self._local_bounds(st())[1]))
-        b("show_inout", lambda: st().timeline_mode == "range" and st().frame_count > 0 and not (st().suggestion is not None and not st().suggestion_accepted and st().stage == 2))
+        b("in_text", lambda: controller_mod.fmt_clock(st().review_range()[0]))
+        b("out_text", lambda: controller_mod.fmt_clock(st().review_range()[1]))
+        b("show_inout", lambda: st().timeline_mode in ("range", "mask") and st().frame_count > 0 and not (st().suggestion is not None and not st().suggestion_accepted and st().stage == 2))
         b("show_kept", lambda: st().timeline_mode != "match" and st().frame_count > 0)
         b("kept_text", self._kept_text)
         b("show_chip", lambda: st().suggestion is not None and not st().suggestion_accepted and st().timeline_mode == "range" and st().stage == 2)
@@ -101,7 +102,7 @@ class CaptureTimelinePanel(Panel):
         b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
         b("show_slam_lane", lambda: not self._local_clip(st()))
         b("show_sharp", lambda: st().timeline_mode in ("range", "mask"))
-        b("show_mask_lane", lambda: st().timeline_mode == "mask" or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
+        b("show_mask_lane", lambda: st().timeline_mode in ("range", "mask") or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
         b("inset_text", self._inset_text)
         b("status_text", self._status_text)
 
@@ -243,7 +244,7 @@ class CaptureTimelinePanel(Panel):
             for frame in s.displayed[1:1 + wells_n]
         )
         scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
-        compact = H < 235 * scale
+        compact = H < 260 * scale
         has_footer = not compact and _show_well_footer(s)
         key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer)
         if key == self._layout_key:
@@ -251,6 +252,8 @@ class CaptureTimelinePanel(Panel):
         first = self._layout_key is None
         self._layout_key = key
         dock.set_class("cs-dock--compact", compact)
+        dock.set_class("cs-dock--short", H < 145 * scale)
+        dock.set_class("cs-dock--minimal", H < 108 * scale)
         dock.set_class("cs-dock--tall", H >= 340 * scale)
         well_h = max(40.0, H - (0.0 if compact else 19.0 * scale))
         chrome_h = (18.0 + (16.0 if has_footer else 0.0)) * scale
@@ -452,6 +455,17 @@ class CaptureTimelinePanel(Panel):
             self._film_source = s.source
             self._lane_keys.pop("film", None)
             self._lane_keys.pop("film2", None)
+        if self._film_job is not None and self._film_job.done():
+            try:
+                self._film = self._film_job.result()
+                if any(any(frame is not None for frame in row) for row in self._film):
+                    self._film_cache[self._film_view] = (self._film, self._film_n)
+                    while len(self._film_cache) > 4:
+                        self._film_cache.popitem(last=False)
+            except Exception:
+                self._film = ()
+            self._film_job = self._film_cancel = None
+            self._film_revision += 1
         view = self._view(s)
         if self._film_view != view:
             if self._film_job is not None:
@@ -464,18 +478,7 @@ class CaptureTimelinePanel(Panel):
                 self._film_cache.move_to_end(view)
             self._film_revision += 1
         if self._film_job is not None:
-            if not self._film_job.done():
-                return self._film
-            try:
-                self._film = self._film_job.result()
-                if any(any(frame is not None for frame in row) for row in self._film):
-                    self._film_cache[view] = (self._film, self._film_n)
-                    while len(self._film_cache) > 4:
-                        self._film_cache.popitem(last=False)
-            except Exception:
-                self._film = ()
-            self._film_job = self._film_cancel = None
-            self._film_revision += 1
+            return self._film
         if self._film_n == n:
             return self._film
 
@@ -573,7 +576,7 @@ class CaptureTimelinePanel(Panel):
         view = self._view(s)
         for lane in LANE_IDS:
             el = doc.get_element_by_id(f"cs-tex-{lane}")
-            if el is None:
+            if el is None or el.parent().get_property("display") == "none":
                 continue
             w, h = int(el.absolute_width), int(el.absolute_height)
             if w < 8 or h < 4:
@@ -705,6 +708,8 @@ class CaptureTimelinePanel(Panel):
         w = max(1.0, float(hit.absolute_width))
         frac = max(0.0, min(1.0, (mx - x0) / w))
         start, end = self._view(s)
+        if mx >= x0 + w - 1.0:
+            return end, my, w
         return start + frac * (end - start), my, w
 
     @staticmethod
@@ -714,18 +719,11 @@ class CaptureTimelinePanel(Panel):
     @classmethod
     def _view(cls, s):
         if cls._local_clip(s):
-            clip = s.clips[s.active_clip_index()]
-            first = int(clip["start_frame"])
-            last = min(len(s.frame_times), first + int(clip["frame_count"])) - 1
-            if 0 <= first <= last:
-                return s.frame_times[first], s.frame_times[last]
+            span = s.review_clip_span()
+            if span is not None:
+                first, stop = span
+                return s.frame_times[first], s.frame_times[stop - 1]
         return 0.0, s.duration
-
-    @classmethod
-    def _local_bounds(cls, s):
-        start, end = cls._view(s)
-        return (max(start, min(end, s.range_in)) - start,
-                max(start, min(end, s.range_out)) - start)
 
     def _switch_clip(self, s, delta):
         if s.loading or not self._local_clip(s):
@@ -743,15 +741,12 @@ class CaptureTimelinePanel(Panel):
         if row is None or not row.absolute_top <= y < row.absolute_top + row.absolute_height:
             return None
         start, end = self._view(s)
-        if s.range_in > end or s.range_out < start:
+        handles = lanes_mod.visible_range_handles(s, (start, end))
+        if not handles:
             return None
-        in_time = max(start, s.range_in)
-        out_time = min(end, s.range_out)
-        dist_in, dist_out = abs(t - in_time), abs(t - out_time)
+        name, timestamp = min(handles, key=lambda handle: abs(t - handle[1]))
         tolerance = (end - start) * 10.0 / max(1.0, width)
-        if min(dist_in, dist_out) > tolerance:
-            return None
-        return "in" if dist_in < dist_out else "out"
+        return name if abs(t - timestamp) <= tolerance else None
 
     def _on_lane_hover(self, event):
         s = controller_mod.get()
@@ -760,7 +755,10 @@ class CaptureTimelinePanel(Panel):
             return
         dragging_range = self._drag is not None and self._drag[0] in ("in", "out")
         handle = not s.loading and self._range_handle_at(s, *self._lane_time(event))
-        hit.set_property("cursor", "ew-resize" if dragging_range or handle else "pointer")
+        cursor = "ew-resize" if dragging_range or handle else "pointer"
+        if cursor != self._hit_cursor:
+            hit.set_property("cursor", cursor)
+            self._hit_cursor = cursor
 
     def _on_lane_down(self, event):
         s = controller_mod.get()
@@ -1062,14 +1060,8 @@ class CaptureTimelinePanel(Panel):
     @staticmethod
     def _kept_text() -> str:
         s = controller_mod.get()
-        if CaptureTimelinePanel._local_clip(s):
-            clip = s.clips[s.active_clip_index()]
-            first = int(clip["start_frame"])
-            count = int(clip["frame_count"])
-            kept = sum(first <= frame < first + count for frame in s.kept_indices())
-            return f"{kept}/{count}"
-        kept = s.kept_count() if s.frame_count else 0
-        return f"{kept}/{s.frame_count}"
+        kept, total = s.review_frame_counts()
+        return f"{kept}/{total}"
 
     @staticmethod
     def _chip_text() -> str:

@@ -32,7 +32,6 @@ from .camera_director import (
     fmt_clock,
 )
 from .handoff import (
-    DOCK_HEIGHT_MASK,
     DOCK_HEIGHT_MATCH,
     DOCK_HEIGHT_RANGE,
     PATH_NODE,
@@ -445,6 +444,30 @@ class CaptureController(SlamHandoffMixin):
             if self.frame < start + count:
                 return i
         return len(self.clips) - 1
+
+    def review_clip_span(self):
+        if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
+            return None
+        clip = self.clips[self.active_clip_index()]
+        first = int(clip["start_frame"])
+        stop = min(len(self.frame_times), first + int(clip["frame_count"]))
+        return (first, stop) if 0 <= first < stop else None
+
+    def review_range(self) -> tuple[float, float]:
+        span = self.review_clip_span()
+        if span is None:
+            return self.range_in, self.range_out
+        first, stop = span
+        start, end = self.frame_times[first], self.frame_times[stop - 1]
+        return (max(start, min(end, self.range_in)) - start,
+                max(start, min(end, self.range_out)) - start)
+
+    def review_frame_counts(self) -> tuple[int, int]:
+        span = self.review_clip_span()
+        if span is None:
+            return self.kept_count() if self.frame_count else 0, self.frame_count
+        first, stop = span
+        return sum(first <= frame < stop for frame in self.kept_indices()), stop - first
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
@@ -926,14 +949,12 @@ class CaptureController(SlamHandoffMixin):
 
     def set_timeline_mode(self, mode: str) -> None:
         if mode != self.timeline_mode:
+            match_layout_changed = (self.timeline_mode == "match") != (mode == "match")
             self.timeline_mode = mode
             self.wells_rev += 1
-            self.lanes_rev += 1
-            target_h = (
-                DOCK_HEIGHT_MASK if mode == "mask"
-                else (DOCK_HEIGHT_MATCH if mode == "match" else DOCK_HEIGHT_RANGE)
-            )
-            if self.timeline_visible and self._applied_dock_height != target_h:
+            target_h = DOCK_HEIGHT_MATCH if mode == "match" else DOCK_HEIGHT_RANGE
+            if (match_layout_changed and self.timeline_visible
+                    and self._applied_dock_height != target_h):
                 self._applied_dock_height = target_h
                 try:
                     lf.ui.set_bottom_dock_height(target_h, 220)

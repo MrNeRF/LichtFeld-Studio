@@ -255,8 +255,10 @@ def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
         frame_times=[0.0, 1.0, 2.0, 3.0],
         clips=[{"start_frame": 0, "frame_count": 2}, {"start_frame": 2, "frame_count": 2}],
         active_clip_index=lambda: 0,
+        review_clip_span=lambda: (0, 2),
         range_in=0.0,
         range_out=4.0,
+        duration=4.0,
         set_out=Mock(),
     )
     capture_timeline.controller_mod.get = lambda: studio
@@ -264,7 +266,15 @@ def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
     def event(x):
         return SimpleNamespace(get_parameter=lambda name, default: str(x if name == "mouse_x" else 30))
 
+    panel._scrub_to = Mock()
+    panel._on_lane_down(event(299))
+    panel._on_up(None)
+    studio.set_out.assert_not_called()
+    panel._scrub_to.assert_called_once_with(studio, 1.0)
+
+    studio.active_clip_index = lambda: 1
+    studio.review_clip_span = lambda: (2, 4)
     panel._on_lane_down(event(299))
     panel._on_move(event(250))
     panel._on_up(None)
-    studio.set_out.assert_called_once_with(0.75)
+    studio.set_out.assert_called_once_with(2.75)
