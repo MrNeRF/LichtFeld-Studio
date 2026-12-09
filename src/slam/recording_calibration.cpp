@@ -188,9 +188,13 @@ namespace lfs::slam {
         if (!metadata.insta360 || !metadata.insta360->maker)
             return {};
         const auto& maker = *metadata.insta360->maker;
-        // The lens ordering, rotation and window mapping below are qualified
-        // for the X6 standard dual-track recording with lens type 193.
-        if (maker.camera_type != "Insta360 X6")
+        // These V6 layouts share the same opposed-lens axes and centered crop.
+        int lens_type;
+        if (maker.camera_type == "Insta360 X6")
+            lens_type = 193;
+        else if (maker.camera_type == "Insta360 X5")
+            lens_type = 113;
+        else
             return {};
         const auto& tracks = metadata.report.at("video_tracks");
         if (tracks.size() != 2 || tracks[0].at("stream_index") != 0 || tracks[1].at("stream_index") != 1)
@@ -213,7 +217,7 @@ namespace lfs::slam {
         RecordingPreviewCalibration result;
         for (size_t i = 0; i < result.size(); ++i) {
             const auto& lens = profile->lenses[i];
-            if (!lens.distortion_v6 || lens.lens_type != 193 || lens.xi <= 1.0 ||
+            if (!lens.distortion_v6 || lens.lens_type != lens_type || lens.xi <= 1.0 ||
                 lens.width != 2 * static_cast<int>(sensor) || lens.height != static_cast<int>(sensor))
                 return {};
             const double sensor_size = static_cast<double>(sensor);
