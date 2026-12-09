@@ -39,7 +39,7 @@ namespace lfs::slam {
         RecordingPlayback(const RecordingPlayback&) = delete;
         RecordingPlayback& operator=(const RecordingPlayback&) = delete;
 
-        void open(const std::filesystem::path& video, CameraVendor vendor = CameraVendor::Auto, int width = 640);
+        void open(const std::filesystem::path& video, CameraVendor vendor = CameraVendor::Auto, int width = 640, bool allow_proxy = false);
         void play();
         void pause();
         void seek(double timestamp);

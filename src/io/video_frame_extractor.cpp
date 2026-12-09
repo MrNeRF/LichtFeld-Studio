@@ -16,6 +16,7 @@
 #include "video/frame_color_range.hpp"
 #include "video/probed_stream_rewind.hpp"
 #include "video/sws_packed_rgb.hpp"
+#include "video/video_metadata.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -126,34 +127,6 @@ namespace lfs::io {
                        context, sws_getCoefficients(source_matrix), source_range,
                        sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16,
                        1 << 16) >= 0;
-        }
-
-        void inheritStreamColorimetry(AVFrame* const frame, const AVCodecParameters* const parameters,
-                                      const HdrFormat hdr_format) {
-            if (!frame || !parameters)
-                return;
-            if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
-                frame->colorspace = parameters->color_space != AVCOL_SPC_UNSPECIFIED
-                                        ? parameters->color_space
-                                        : AVCOL_SPC_BT2020_NCL;
-            if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
-                frame->color_range = parameters->color_range != AVCOL_RANGE_UNSPECIFIED
-                                         ? parameters->color_range
-                                         : AVCOL_RANGE_MPEG;
-            if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED)
-                frame->color_primaries = parameters->color_primaries != AVCOL_PRI_UNSPECIFIED
-                                             ? parameters->color_primaries
-                                             : AVCOL_PRI_BT2020;
-            if (frame->color_trc == AVCOL_TRC_UNSPECIFIED) {
-                frame->color_trc = parameters->color_trc != AVCOL_TRC_UNSPECIFIED
-                                       ? parameters->color_trc
-                                       : (hdr_format == HdrFormat::HLG ||
-                                                  hdr_format == HdrFormat::DOLBY_VISION_HLG
-                                              ? AVCOL_TRC_ARIB_STD_B67
-                                              : AVCOL_TRC_SMPTE2084);
-            }
-            if (frame->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
-                frame->chroma_location = parameters->chroma_location;
         }
 
         struct ExtractionCancelled final : std::exception {
@@ -1483,7 +1456,7 @@ namespace lfs::io {
                 double jpeg_write_seconds = 0.0;
                 const auto convert_frame_to_rgb8 = [&](AVFrame* source) {
                     if (convert_hdr_to_sdr) {
-                        inheritStreamColorimetry(source, video_stream->codecpar, hdr_format);
+                        video::inheritHdrStreamColorimetry(source, video_stream->codecpar, hdr_format);
                         if (!hdr_renderer)
                             hdr_renderer = std::make_unique<HdrLibplaceboRenderer>();
                         std::string renderer_error;

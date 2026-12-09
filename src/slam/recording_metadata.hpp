@@ -13,6 +13,11 @@
 namespace lfs::slam {
     struct ViMcapMetadata;
 
+    struct DjiRecordingIdentity {
+        std::string serial;
+        uint64_t clip_timestamp_us;
+    };
+
     struct RecordingMetadata {
         std::filesystem::path source;
         CameraVendor detected_vendor = CameraVendor::Auto;
@@ -20,6 +25,7 @@ namespace lfs::slam {
         std::shared_ptr<const InsvMetadata> insta360;
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
+        std::optional<DjiRecordingIdentity> dji_identity;
         nlohmann::json report;
     };
 

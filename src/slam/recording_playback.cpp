@@ -24,6 +24,7 @@ namespace lfs::slam {
             std::filesystem::path path;
             CameraVendor vendor;
             int width;
+            bool allow_proxy;
             uint64_t generation, timeline;
         };
         mutable std::mutex mutex;
@@ -93,9 +94,138 @@ namespace lfs::slam {
             state.running = true;
             return true;
         }
+        static std::unique_ptr<Video> openProxyVideo(const std::filesystem::path& path, int width,
+                                                     int stream, std::stop_token stop) {
+            VideoOptions decode;
+            decode.video_stream_index = stream;
+            decode.allow_cpu_fallback = true;
+            decode.retain_cpu_preview = false;
+            return std::make_unique<Video>(path, 2 * width, stop, decode);
+        }
+
+        static std::unique_ptr<Video> openDjiScrubProxy(const RecordingMetadata& source, const int width,
+                                                        std::stop_token stop) {
+            // Validate the side-by-side Avata layout and recording identity.
+            if (!source.dji_identity)
+                return {};
+            auto path = source.source;
+            path.replace_extension(".LRF");
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(path, ec)) {
+                path.replace_extension(".lrf");
+                if (!core::native_fs::is_regular_file(path, ec))
+                    return {};
+            }
+            const auto proxy = readRecordingMetadata(path, CameraVendor::DJI, stop);
+            if (!proxy.dji_identity || proxy.dji_identity->serial != source.dji_identity->serial)
+                return {};
+            const auto original_clock = source.dji_identity->clip_timestamp_us;
+            const auto proxy_clock = proxy.dji_identity->clip_timestamp_us;
+            // This proxy starts one original frame later on verified 50 fps clips.
+            if (proxy_clock < original_clock || proxy_clock - original_clock > 40'000)
+                return {};
+            const auto& tracks = proxy.report.at("video_tracks");
+            if (tracks.size() != 1)
+                return {};
+            const auto& track = tracks[0];
+            const int height = track.at("height").get<int>();
+            const double duration = track.at("duration_seconds").get<double>();
+            if (height <= 0 || height > 1024 || track.at("width").get<int>() != 2 * height ||
+                duration <= 0.0 || track.value("hdr", false) ||
+                !std::ranges::all_of(source.report.at("video_tracks"), [&](const auto& reference) {
+                    return std::abs(duration - reference.at("duration_seconds").template get<double>()) <= 0.04;
+                }))
+                return {};
+            return openProxyVideo(path, width, track.at("stream_index").get<int>(), stop);
+        }
+
+        // X6 LRV uses a single side-by-side stream, with the original second
+        // lens on the left. Only use it when the embedded recording identity
+        // and timing agree. An arbitrary neighbouring movie is not a proxy.
+        static std::unique_ptr<Video> openPlaybackProxy(const RecordingMetadata& source,
+                                                        const int width, std::stop_token stop) {
+            if (source.detected_vendor == CameraVendor::DJI) {
+                try {
+                    return openDjiScrubProxy(source, width, stop);
+                } catch (const std::exception& error) {
+                    LOG_DEBUG("DJI recording playback proxy unavailable: {}", error.what());
+                    return {};
+                }
+            }
+            if (!source.insta360 || !source.insta360->maker)
+                return {};
+            const auto& original = *source.insta360->maker;
+            if (original.camera_type != "Insta360 X6" ||
+                !original.creation_time_raw || !original.first_frame_timestamp_raw)
+                return {};
+            const auto filename = core::path_to_utf8(source.source.filename());
+            const auto lens_tag = filename.rfind("_00_");
+            if (!filename.starts_with("VID_") || lens_tag == std::string::npos)
+                return {};
+            auto proxy_name = filename.substr(4, lens_tag - 4) + "_01_" + filename.substr(lens_tag + 4);
+            const auto path = source.source.parent_path() / core::utf8_to_path("LRV_" + proxy_name).replace_extension(".lrv");
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(path, ec))
+                return {};
+            try {
+                const auto proxy = readRecordingMetadata(path, CameraVendor::Insta360, stop);
+                if (!proxy.insta360 || !proxy.insta360->maker)
+                    return {};
+                const auto& maker = *proxy.insta360->maker;
+                if (maker.camera_type != original.camera_type ||
+                    maker.creation_time_raw != original.creation_time_raw ||
+                    maker.first_frame_timestamp_raw != original.first_frame_timestamp_raw)
+                    return {};
+                const auto& tracks = proxy.report.at("video_tracks");
+                if (tracks.size() != 1)
+                    return {};
+                const auto& track = tracks[0];
+                const auto& original_tracks = source.report.at("video_tracks");
+                if (track.at("width") != 2048 || track.at("height") != 1024 ||
+                    !std::ranges::all_of(original_tracks, [&](const auto& reference) {
+                        return track.at("time_base") == reference.at("time_base") &&
+                               track.at("average_frame_rate") == reference.at("average_frame_rate") &&
+                               track.at("duration_seconds") == reference.at("duration_seconds");
+                    }))
+                    return {};
+
+                return openProxyVideo(path, width, track.at("stream_index").get<int>(), stop);
+            } catch (const std::exception& error) {
+                LOG_DEBUG("Recording playback proxy unavailable: {}", error.what());
+                return {};
+            }
+        }
+
+        static bool nextProxy(Video& video, const double minimum, RecordingPlaybackSnapshot& state, bool reverse_lenses) {
+            VideoFrame frame;
+            if (!video.next(frame, minimum))
+                return false;
+            const auto& rgb = frame.rgb;
+            const size_t half = rgb.size(1) / 2;
+            if (half == 0 || rgb.size(1) != 2 * half || rgb.size(0) != half)
+                throw std::runtime_error("Recording playback proxy has an unexpected layout");
+            for (size_t lens = 0; lens < 2; ++lens) {
+                const size_t start = (reverse_lenses ? 1 - lens : lens) * half;
+                state.preview[lens] = rgb.slice(1, start, start + half).contiguous();
+                state.source_pts[lens] = frame.source_pts;
+                state.source_time_base_num[lens] = frame.source_time_base_num;
+                state.source_time_base_den[lens] = frame.source_time_base_den;
+            }
+            state.timestamp = frame.timestamp;
+            state.pair_skew_ns = 0;
+            state.error.clear();
+            state.loading = false;
+            state.finished = false;
+            state.running = true;
+            return true;
+        }
+
         void run(std::stop_token stop) {
             std::unique_ptr<Video> video;
             std::unique_ptr<RigVideo> rig;
+            std::unique_ptr<Video> proxy;
+            bool proxy_scrub_only = false;
+            bool current_from_proxy = false;
             RecordingPlaybackSnapshot current;
             std::optional<RecordingPlaybackSnapshot> pending;
             uint64_t input_generation = 0, input_timeline = 0;
@@ -129,6 +259,8 @@ namespace lfs::slam {
                 if (input) {
                     video.reset();
                     rig.reset();
+                    proxy.reset();
+                    proxy_scrub_only = current_from_proxy = false;
                     pending.reset();
                     ready = false;
                     playing = false;
@@ -160,6 +292,7 @@ namespace lfs::slam {
                         VideoOptions decode;
                         decode.decoder = VideoDecoder::Auto;
                         decode.allow_cpu_fallback = true;
+                        decode.tonemap_preview = true;
                         decode.retain_cpu_preview = true;
                         decode.preview_max_width = input->width;
                         if (tracks.size() == 1) {
@@ -167,6 +300,11 @@ namespace lfs::slam {
                             video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
+                            if (input->allow_proxy && std::ranges::none_of(tracks, [](const auto& track) {
+                                    return track.value("hdr", false);
+                                }))
+                                proxy = openPlaybackProxy(metadata, input->width, stop);
+                            proxy_scrub_only = proxy && metadata.detected_vendor == CameraVendor::DJI;
                             RigVideoOptions options;
                             options.processing_width_per_camera = input->width;
                             options.decoding = decode;
@@ -182,7 +320,17 @@ namespace lfs::slam {
                         }
                         if (!std::isfinite(current.duration) || current.duration < 0)
                             current.duration = 0;
-                        if (!next(video, rig, 0.0, current))
+                        if (proxy && !proxy_scrub_only) {
+                            try {
+                                if (!nextProxy(*proxy, 0.0, current, true))
+                                    proxy.reset();
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("Recording playback proxy unavailable: {}", error.what());
+                                proxy.reset();
+                            }
+                        }
+                        current_from_proxy = proxy && !proxy_scrub_only;
+                        if (!current_from_proxy && !next(video, rig, 0.0, current))
                             throw std::runtime_error("Recording has no decodable camera frame");
                         current.paused = true;
                         ready = true;
@@ -190,6 +338,7 @@ namespace lfs::slam {
                         LOG_WARN("Failed to open recording playback: {}", error.what());
                         video.reset();
                         rig.reset();
+                        proxy.reset();
                         current = {};
                         current.error = error.what();
                         current.finished = true;
@@ -215,20 +364,32 @@ namespace lfs::slam {
                             throw std::runtime_error("Open a recording before seeking");
                         const double target = current.duration > 0 ? std::min(*seek, current.duration) : *seek;
                         auto selected = current;
-                        const bool current_frame_matches = current.error.empty() &&
-                                                           std::abs(target - current.timestamp) <= 1e-6;
-                        // Reuse the decoder for nearby forward requests; jumps and
-                        // backward requests still need a container seek.
+                        // Nearby forward requests can consume the open decoder's
+                        // frames. Backward requests and jumps reposition it.
                         const double advance = target - current.timestamp;
-                        const bool decode_forward = !had_prefetched_frame && current.error.empty() && !current.finished &&
-                                                    advance > 0.0 && advance <= 0.25;
-                        if (!current_frame_matches && !decode_forward) {
+                        const bool decode_forward = !had_prefetched_frame && current.error.empty() &&
+                                                    !current.finished && advance > 0.0 && advance <= 0.25;
+                        bool use_proxy = false;
+                        if (proxy) {
+                            try {
+                                if (!current_from_proxy || !decode_forward)
+                                    proxy->seek(target);
+                                use_proxy = nextProxy(*proxy, target, selected, !proxy_scrub_only);
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("Recording playback proxy seek failed: {}", error.what());
+                            }
+                            if (!use_proxy)
+                                proxy.reset();
+                        }
+                        const bool current_frame_matches = !current_from_proxy && current.error.empty() &&
+                                                           std::abs(target - current.timestamp) <= 1e-6;
+                        if (!use_proxy && !current_frame_matches && (current_from_proxy || !decode_forward)) {
                             if (rig)
                                 rig->seek(target);
                             else
                                 video->seek(target);
                         }
-                        if (!current_frame_matches && !next(video, rig, target, selected)) {
+                        if (!use_proxy && !current_frame_matches && !next(video, rig, target, selected)) {
                             // The duration is the end of the final frame, not
                             // its presentation timestamp. At the slider's end
                             // retain that last frame rather than report an error.
@@ -249,6 +410,7 @@ namespace lfs::slam {
                             selected.running = false;
                             finished = true;
                         }
+                        current_from_proxy = use_proxy;
                         selected.error.clear();
                         current = std::move(selected);
                         current.paused = true;
@@ -296,7 +458,23 @@ namespace lfs::slam {
                     auto decoded = current;
                     bool ok = false;
                     try {
-                        ok = next(video, rig, current.timestamp + 1e-9, decoded);
+                        const double minimum = current.timestamp + 1e-9;
+                        if (proxy && !proxy_scrub_only) {
+                            try {
+                                ok = nextProxy(*proxy, minimum, decoded, true);
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("Recording playback proxy decode failed: {}", error.what());
+                            }
+                            if (!ok) {
+                                proxy.reset();
+                            }
+                        }
+                        if (!ok) {
+                            if (current_from_proxy)
+                                rig->seek(current.timestamp);
+                            ok = next(video, rig, minimum, decoded);
+                        }
+                        current_from_proxy = proxy && !proxy_scrub_only && ok;
                     } catch (const std::exception& error) {
                         LOG_WARN("Recording playback decode failed: {}", error.what());
                         decoded.error = error.what();
@@ -372,7 +550,7 @@ namespace lfs::slam {
 
     RecordingPlayback::RecordingPlayback(std::function<void()> callback) : impl_(std::make_unique<Impl>(std::move(callback))) {}
     RecordingPlayback::~RecordingPlayback() = default;
-    void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width) {
+    void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy) {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
@@ -389,7 +567,7 @@ namespace lfs::slam {
                 throw std::runtime_error("Playback object is closed");
             ++d.generation;
             ++d.timeline;
-            d.requested_input = Impl::Input{video, vendor, width, d.generation, d.timeline};
+            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, d.generation, d.timeline};
             d.settled_timeline = d.timeline;
             d.settled_seek_revision = 0;
             d.requested_seek.reset();
