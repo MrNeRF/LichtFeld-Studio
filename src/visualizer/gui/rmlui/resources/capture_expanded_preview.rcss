@@ -8,6 +8,16 @@
 .capture-expanded-lenses { display: flex; flex-direction: row; gap: 6dp; }
 .capture-expanded-lens { flex: 1 1 0; min-width: 0; overflow: hidden; }
 .capture-expanded-toolbar { display: flex; flex-direction: row; align-items: center; gap: 6dp; flex-shrink: 0; }
-.capture-expanded-toolbar button { width: 26dp; height: 23dp; padding: 0; }
+.capture-expanded-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    width: 26dp;
+    height: 26dp;
+    padding: 0;
+}
+.capture-expanded-time { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .capture-expanded-spacer { flex: 1; }
-.capture-expanded-toolbar img { width: 12dp; height: 12dp; vertical-align: middle; }
+.capture-expanded-button img { display: block; width: 14dp; height: 14dp; }

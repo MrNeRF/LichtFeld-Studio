@@ -30,7 +30,10 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
         model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
-        model.bind_func("play_glyph", lambda: "❚❚" if self._timeline and self._timeline._playing else "▶")
+        model.bind_func("back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
+        model.bind_func("forward_label", lambda: lf.ui.tr("video_extractor.step_forward"))
+        model.bind_func("play_label", self._play_label)
+        model.bind_func("play_icon", self._play_icon)
         model.bind_func("frame_time", lambda: self._timeline._time_text() if self._timeline else "")
         model.bind_func("panorama_label", lambda: self._timeline._panorama_label(controller_mod.get()) if self._timeline else "")
         for name, callback in (
@@ -42,6 +45,12 @@ class CaptureExpandedPreview(Panel):
         ):
             model.bind_event(name, lambda *_event, callback=callback: callback())
         self._handle = model.get_handle()
+
+    def _play_label(self):
+        return lf.ui.tr("slam.pause_preview" if self._timeline and self._timeline._playing else "slam.resume_preview")
+
+    def _play_icon(self):
+        return "../icon/sequencer/pause.png" if self._timeline and self._timeline._playing else "../icon/sequencer/play.png"
 
     def on_mount(self, doc):
         self._doc = doc
