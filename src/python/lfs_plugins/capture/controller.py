@@ -127,6 +127,7 @@ class CaptureController(SlamHandoffMixin):
         self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
+        self._excluded_clip_edits: dict[int, list[tuple[float, float]]] = {}
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
@@ -493,8 +494,18 @@ class CaptureController(SlamHandoffMixin):
         self._use_clip_exclusions()
         a, b = map(self._frame_boundary, span)
         if keep:
+            saved = self._excluded_clip_edits.pop(index, ())
             self.capture_range.restore_span(a, b)
+            for start, stop in saved:
+                self.capture_range.exclude_span(start, stop, self.duration)
         else:
+            # Keep the pre-toggle edits for this clip while CaptureRange
+            # continues to expose the effective exclusions to every caller.
+            self._excluded_clip_edits[index] = [
+                (max(a, item.start), min(b, item.end))
+                for item in self.capture_range.excluded_spans
+                if max(a, item.start) < min(b, item.end)
+            ]
             self.capture_range.exclude_span(a, b, self.duration)
         self._sync_range_fields()
         self.touch()
@@ -1192,6 +1203,7 @@ class CaptureController(SlamHandoffMixin):
         if self.loading:
             return
         self.capture_range.reset(self.duration)
+        self._excluded_clip_edits.clear()
         self.suggestion_accepted = False
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
