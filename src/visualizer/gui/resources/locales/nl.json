@@ -4359,6 +4359,7 @@
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
     "clip_excluded": "Uitgesloten",
+    "reorder_clip": "Sleep om de video’s te ordenen",
     "clip_include_action": "Clip opnemen",
     "clip_exclude_action": "Clip uitsluiten",
     "range_density": "Framedichtheid",

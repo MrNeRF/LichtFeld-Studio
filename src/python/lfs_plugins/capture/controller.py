@@ -363,7 +363,7 @@ class CaptureController(SlamHandoffMixin):
             self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
-        existing = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        existing = self._ordered_clip_paths()
         merged = list(existing)
         seen = {os.path.normcase(os.path.abspath(logical_path(path))) for path in existing}
         for path in picked:
@@ -381,15 +381,34 @@ class CaptureController(SlamHandoffMixin):
         # External mask directories use global frame indices.
         return any(Path(path).is_dir() for path in self.dropped_mask_paths)
 
+    def can_reorder_videos(self) -> bool:
+        return (self.stage == 1 and len(self.clips) > 1 and self.can_edit_videos()
+                and not self._has_frame_mask_directory())
+
+    def _ordered_clip_paths(self) -> list[str]:
+        if self.clips:
+            return [clip["path"] for clip in self.clips]
+        return list(self.video_paths)
+
     def can_remove_video(self, index: int) -> bool:
-        count = len(self.video_paths or self.clips)
+        count = len(self.clips or self.video_paths)
         return (self.can_edit_videos() and 0 <= index < count
                 and (index == count - 1 or not self._has_frame_mask_directory()))
+
+    def move_video(self, source_index: int, target_index: int) -> None:
+        if not self.can_reorder_videos() or source_index == target_index:
+            return
+        paths = self._ordered_clip_paths()
+        if not (0 <= source_index < len(paths) and 0 <= target_index < len(paths)):
+            return
+        paths.insert(target_index, paths.pop(source_index))
+        self.open(paths, calibration_path=self.calibration_path,
+                  mask_paths=self.dropped_mask_paths, video_paths_only=True)
 
     def remove_video(self, index: int) -> None:
         if not self.can_remove_video(index):
             return
-        paths = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        paths = self._ordered_clip_paths()
         del paths[index]
         if paths:
             self.open(paths if len(paths) > 1 else paths[0],
@@ -741,11 +760,12 @@ class CaptureController(SlamHandoffMixin):
                     resolved = lf.slam.resolve_capture_path(norm) or norm
                 except Exception:
                     pass
-            rep = {}
-            try:
-                rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
-            except Exception:
-                pass
+            rep = meta if src.kind == "video" else {}
+            if not rep:
+                try:
+                    rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
+                except Exception:
+                    pass
             return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips
 
         fut = self.pool.submit(_open_job)

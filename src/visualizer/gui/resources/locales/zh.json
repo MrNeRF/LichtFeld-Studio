@@ -4359,6 +4359,7 @@
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
     "clip_excluded": "已排除",
+    "reorder_clip": "拖动以调整视频顺序",
     "clip_include_action": "包含片段",
     "clip_exclude_action": "排除片段",
     "range_density": "帧密度",

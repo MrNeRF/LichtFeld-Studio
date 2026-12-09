@@ -96,6 +96,34 @@ def test_capture_sam_tracking_keeps_lens_jobs_and_windows_per_clip(capture_modul
     assert studio.mask_range_jobs == {(0, 0): left_job, (1, 0): right_job}
 
 
+def test_capture_source_edits_preserve_external_masks_indexed_by_frame(capture_modules, tmp_path):
+    cls = capture_modules.controller.CaptureController
+    state = cls.__new__(cls)
+    state.stage = 1
+    state.clips = [{"path": "b.insv"}, {"path": "a.insv"}]
+    state.video_paths = ["unresolved-folder"]
+    state.calibration_path = ""
+    state.can_edit_videos = Mock(return_value=True)
+    state.open = Mock()
+    mask_dir = tmp_path / "masks"
+    mask_dir.mkdir()
+    state.dropped_mask_paths = [str(mask_dir)]
+    state.move_video(1, 0)
+    state.remove_video(0)
+    state.open.assert_not_called()
+
+    state.remove_video(1)
+    state.open.assert_called_once_with("b.insv", calibration_path="",
+                                       mask_paths=[str(mask_dir)], video_paths_only=True)
+    state.open.reset_mock()
+
+    static_mask = str(tmp_path / "lens.png")
+    state.dropped_mask_paths = [static_mask]
+    state.move_video(1, 0)
+    state.open.assert_called_once_with(["a.insv", "b.insv"], calibration_path="",
+                                       mask_paths=[static_mask], video_paths_only=True)
+
+
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
     transport.has_pending_seek.return_value = False

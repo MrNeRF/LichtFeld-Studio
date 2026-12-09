@@ -57,6 +57,7 @@ class CaptureRailPanel(Panel):
     def __init__(self):
         self._handle = None
         self._doc = None
+        self._clip_drag = None
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
@@ -296,7 +297,8 @@ class CaptureRailPanel(Panel):
         else:
             clips = s.clips
             can_edit = not s.loading and (reviewing or s.can_edit_videos())
-            csig = (list_id, s.source, can_edit, s.active_clip_index(), s.range_rev if reviewing else tuple(s.dropped_mask_paths))
+            csig = (list_id, s.source, can_edit, s.active_clip_index(),
+                    s.range_rev if reviewing else tuple(s.dropped_mask_paths))
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
                 self._clips_sig = csig
@@ -316,12 +318,14 @@ class CaptureRailPanel(Panel):
         el = doc.get_element_by_id(list_id)
         if el is None:
             return
+        self._clip_drag = None
         html = []
         s = controller_mod.get()
+        reorder = can_edit and not reviewing and s.can_reorder_videos()
+        drag_label = html_lib.escape(lf.ui.tr("capture.reorder_clip"), quote=True) if reorder else ""
         prefix = "cs-range-clip" if reviewing else "cs-clip"
         active = s.active_clip_index()
         remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
-        state = controller_mod.get()
         for i, c in enumerate(clips):
             path = str(c.get("path", ""))
             title = html_lib.escape(path, quote=True)
@@ -347,11 +351,15 @@ class CaptureRailPanel(Panel):
                     action = lf.ui.tr("capture.clip_exclude_action")
                 action = html_lib.escape(action, quote=True)
             selected = " is-active" if i == active else ""
+            can_remove = can_edit and (reviewing or s.can_remove_video(i))
             rm_btn = (f'<button type="button" class="cs-clip-rm" id="{prefix}-rm-{i}"'
-                      f' title="{action}" aria-label="{action}">{glyph}</button>') if can_edit and (reviewing or s.can_remove_video(i)) else ""
+                      f' title="{action}" aria-label="{action}">{glyph}</button>') if can_remove else ""
+            grip = (f'<span class="cs-clip-grip" id="{prefix}-grip-{i}"'
+                    f' title="{drag_label}" aria-label="{drag_label}">'
+                    '<img src="../icon/scene/grip.png"/></span>') if reorder else ""
             html.append(
                 f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
-                f'<span class="cs-clip-idx">{i + 1}</span>'
+                f'{grip}<span class="cs-clip-idx">{i + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
                 f'<span class="cs-clip-meta">{meta}</span></div>'
                 f'{rm_btn}</div>'
@@ -362,6 +370,14 @@ class CaptureRailPanel(Panel):
             if row is not None:
                 start_t = float(c.get("start_time", 0.0) or 0.0)
                 row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
+            if reorder and row is not None:
+                grip = doc.get_element_by_id(f"{prefix}-grip-{i}")
+                if grip is not None:
+                    grip.add_event_listener("dragstart", lambda _e, idx=i: self._start_clip_drag(idx))
+                    grip.add_event_listener("dragend", self._end_clip_drag)
+                row.add_event_listener("dragover", lambda ev: self._mark_clip_drop(ev, True))
+                row.add_event_listener("dragout", lambda ev: self._mark_clip_drop(ev, False))
+                row.add_event_listener("dragdrop", lambda ev, idx=i: self._drop_clip(ev, idx))
             if can_edit:
                 rm = doc.get_element_by_id(f"{prefix}-rm-{i}")
                 if rm is not None:
@@ -372,6 +388,23 @@ class CaptureRailPanel(Panel):
                         else:
                             controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    def _start_clip_drag(self, index):
+        self._clip_drag = (controller_mod.get().source, index)
+
+    def _end_clip_drag(self, _event):
+        self._clip_drag = None
+
+    def _mark_clip_drop(self, event, active):
+        event.current_target().set_class("is-drop-target", active and self._clip_drag is not None)
+
+    def _drop_clip(self, event, target):
+        self._mark_clip_drop(event, False)
+        drag, self._clip_drag = self._clip_drag, None
+        s = controller_mod.get()
+        if drag is not None and drag[0] is s.source:
+            event.stop_propagation()
+            s.move_video(drag[1], target)
 
     def _toggle_recent(self):
         s = controller_mod.get()
