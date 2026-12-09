@@ -1,6 +1,11 @@
 <template name="capture-mask-tools" content="capture-mask-tools-content">
 <head></head>
 <body>
+  <div class="capture-mask-options">
+    <label data-if="fisheye_masks"><input type="checkbox" data-checked="preset_circle" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_lens_circle</span></label>
+    <label data-if="fisheye_masks" data-attr-title="rim_help_label"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
+    <label><input type="checkbox" data-checked="preset_operator" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_sam2</span></label>
+  </div>
   <div class="capture-mask-tool-picker" id="capture-mask-tools-content">
     <div class="capture-mask-tools-row">
       <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_sam_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
@@ -22,11 +27,6 @@
     <button class="btn capture-mask-icon btn--secondary" data-if="!track_running &amp;&amp; has_sam_edit" data-event-click="clear_sam" data-attrif-disabled="!mask_tools_ready" data-attr-title="clear_sam_label" data-attr-aria-label="clear_sam_label"><img src="../icon/scene/trash.png"/></button>
     <progress max="1" data-attr-value="track_mask_progress" data-if="track_running"></progress>
     <span class="capture-mask-status" data-if="sam_tool_status != ''">{{sam_tool_status}}</span>
-  </div>
-  <div class="capture-mask-options">
-    <label data-if="fisheye_masks"><input type="checkbox" data-checked="preset_circle" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_lens_circle</span></label>
-    <label data-if="fisheye_masks" data-attr-title="rim_help_label"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
-    <label><input type="checkbox" data-checked="preset_operator" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_sam2</span></label>
   </div>
   <div class="capture-mask-tools-row" data-if="tool_brushing">
     <button class="btn btn--secondary" data-event-click="set_scope_static" title="@tr:capture.mask_scope_static_hint" data-class-is-selected="scope_static" data-attr-aria-pressed="scope_static" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_static</button>
