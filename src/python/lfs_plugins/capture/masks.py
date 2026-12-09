@@ -17,6 +17,19 @@ ENGINE_CIRCLE_FRAC = 0.455
 
 
 def bind_mask_tools(model, state, *, available=lambda: True) -> None:
+    for name, key in (
+        ("set_tool_sam", "capture.tool_sam_click"),
+        ("set_tool_box", "capture.tool_box"),
+        ("set_tool_paint", "capture.mask_brush"),
+        ("set_tool_erase", "capture.mask_erase"),
+        ("apply_mask_range", "capture.mask_apply_range"),
+        ("cancel_mask_range", "capture.mask_cancel_range"),
+        ("clear_sam", "capture.btn_clear_sam"),
+        ("clear_paint", "capture.btn_clear"),
+        ("toggle_overlay", "capture.mask_overlay"),
+        ("rim_help", "capture.mask_rim_hint"),
+    ):
+        model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
     model.bind_func("tool_brushing", lambda: state().mask_tool in ("paint", "erase"))

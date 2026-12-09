@@ -5,3 +5,4 @@
 
 .capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
 .capture-mask-status { color: @{text_dim}; }
+.capture-expanded-body .capture-mask-tools > div { border-right-color: @{border}; }

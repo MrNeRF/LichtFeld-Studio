@@ -1,22 +1,22 @@
 <template name="capture-mask-tools" content="capture-mask-tools-content">
 <head></head>
 <body>
-  <div class="capture-mask-tools-row" id="capture-mask-tools-content">
-    <button class="btn btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam" data-attrif-disabled="!mask_tools_ready" title="@tr:capture.tool_sam_click">@tr:capture.tool_sam_click</button>
-    <button class="btn btn--secondary" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box" data-attrif-disabled="!mask_tools_ready">@tr:capture.tool_box</button>
-    <button class="btn btn--secondary" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_brush</button>
-    <button class="btn btn--secondary" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_erase</button>
+  <div class="capture-mask-tools-row capture-mask-tool-picker" id="capture-mask-tools-content">
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_sam_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_box_label" data-attr-aria-label="set_tool_box_label"><img src="../icon/rectangle.png"/></button>
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_paint_label" data-attr-aria-label="set_tool_paint_label"><img src="../icon/brush.png"/></button>
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_erase_label" data-attr-aria-label="set_tool_erase_label"><img src="../icon/cursor/select-remove.png"/></button>
   </div>
   <div class="capture-mask-sam" data-if="has_sam_edit || track_running || sam_tool_status != ''">
-    <button class="btn btn--primary" data-if="!track_running &amp;&amp; has_sam_edit" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range">@tr:capture.mask_apply_range</button>
-    <button class="btn btn--secondary" data-if="track_running" data-event-click="cancel_mask_range">@tr:capture.mask_cancel_range</button>
-    <button class="btn btn--secondary" data-if="!track_running &amp;&amp; has_sam_edit" data-event-click="clear_sam" data-attrif-disabled="!mask_tools_ready">@tr:capture.btn_clear_sam</button>
+    <button class="btn capture-mask-icon btn--primary" data-if="!track_running &amp;&amp; has_sam_edit" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range" data-attr-title="apply_mask_range_label" data-attr-aria-label="apply_mask_range_label"><img src="../icon/sequencer/film-strip.png"/></button>
+    <button class="btn capture-mask-icon btn--secondary" data-if="track_running" data-event-click="cancel_mask_range" data-attr-title="cancel_mask_range_label" data-attr-aria-label="cancel_mask_range_label"><img src="../icon/sequencer/stop.png"/></button>
+    <button class="btn capture-mask-icon btn--secondary" data-if="!track_running &amp;&amp; has_sam_edit" data-event-click="clear_sam" data-attrif-disabled="!mask_tools_ready" data-attr-title="clear_sam_label" data-attr-aria-label="clear_sam_label"><img src="../icon/scene/trash.png"/></button>
     <progress max="1" data-attr-value="track_mask_progress" data-if="track_running"></progress>
     <span class="capture-mask-status" data-if="sam_tool_status != ''">{{sam_tool_status}}</span>
   </div>
   <div class="capture-mask-options">
     <label data-if="fisheye_masks"><input type="checkbox" data-checked="preset_circle" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_lens_circle</span></label>
-    <label data-if="fisheye_masks"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
+    <label data-if="fisheye_masks" data-attr-title="rim_help_label"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
     <label><input type="checkbox" data-checked="preset_operator" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_sam2</span></label>
   </div>
   <div class="capture-mask-tools-row" data-if="tool_brushing">
@@ -24,10 +24,10 @@
     <input id="capture-tool-size" type="range" min="4" max="48" step="1" data-value="brush_px" data-attrif-disabled="!mask_tools_ready" title="@tr:capture.mask_size"/>
     <button class="btn btn--secondary" data-event-click="set_scope_static" data-class-is-selected="scope_static" data-attr-aria-pressed="scope_static" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_static</button>
     <button class="btn btn--secondary" data-event-click="set_scope_frame" data-class-is-selected="scope_frame" data-attr-aria-pressed="scope_frame" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_frame</button>
-    <button class="btn btn--secondary" data-event-click="clear_paint" data-attrif-disabled="!mask_tools_ready">@tr:capture.btn_clear</button>
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="clear_paint" data-attrif-disabled="!mask_tools_ready" data-attr-title="clear_paint_label" data-attr-aria-label="clear_paint_label"><img src="../icon/scene/trash.png"/></button>
   </div>
   <div class="capture-mask-tools-row">
-    <button class="btn btn--secondary" data-event-click="toggle_overlay" data-class-is-selected="mask_overlay_on" data-attr-aria-pressed="mask_overlay_on">@tr:capture.mask_overlay_short</button>
+    <button class="btn capture-mask-icon btn--secondary" data-event-click="toggle_overlay" data-class-is-selected="mask_overlay_on" data-attr-aria-pressed="mask_overlay_on" data-attr-title="toggle_overlay_label" data-attr-aria-label="toggle_overlay_label"><img src="../icon/sequencer/preview.png"/></button>
     <input type="range" min="0" max="1" step="0.01" data-value="mask_alpha" title="@tr:capture.mask_overlay"/>
   </div>
 </body>
