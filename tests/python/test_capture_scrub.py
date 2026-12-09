@@ -30,7 +30,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
     module = capture_timeline
 
     studio = SimpleNamespace(
-        source=object(), frame=1, displayed=(1, "frame", None), stage=3,
+        source=object(), loading=False, frame=1, displayed=(1, "frame", None), stage=3,
         timeline_mode="mask", slam_phase="ready", mask_tool="paint" if gesture == "brush" else "box",
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
         touch=Mock(),

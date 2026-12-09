@@ -4444,6 +4444,7 @@
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
     "err_not_found": "Bron niet gevonden: {path}",
+    "err_source_busy": "Wacht tot de huidige bewerking in Capture klaar is.",
     "err_open_failed": "Opname kon niet worden geopend: {error}",
     "add_video_folder": "Video’s uit map toevoegen…",
     "folder_no_videos": "Deze map bevat geen ondersteunde video’s.",

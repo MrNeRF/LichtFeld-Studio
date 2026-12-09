@@ -4444,6 +4444,7 @@
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
     "err_not_found": "소스를 찾을 수 없습니다: {path}",
+    "err_source_busy": "Capture 작업이 완료될 때까지 기다리세요.",
     "err_open_failed": "캡처를 열 수 없습니다: {error}",
     "add_video_folder": "폴더에서 동영상 추가…",
     "folder_no_videos": "이 폴더에 지원되는 동영상이 없습니다.",

@@ -4444,6 +4444,7 @@
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
     "err_not_found": "找不到来源：{path}",
+    "err_source_busy": "请等待 Capture 中的当前操作完成。",
     "err_open_failed": "无法打开采集数据：{error}",
     "add_video_folder": "从文件夹添加视频…",
     "folder_no_videos": "此文件夹中没有受支持的视频。",

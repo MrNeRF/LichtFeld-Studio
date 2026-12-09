@@ -57,10 +57,10 @@
           <span class="cs-note" data-if="source_note">{{source_note}}</span>
         </div>
         <div class="cs-btn-row cs-source-actions">
-          <button type="button" class="btn btn--secondary cs-source-action" data-if="!has_video_capture" data-event-click="pick_folder" data-attrif-disabled="loading" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
-          <button type="button" class="btn btn--secondary cs-source-action" data-if="!has_video_capture" data-event-click="pick_file" data-attrif-disabled="loading" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
-          <button type="button" class="btn btn--secondary cs-source-action" data-if="has_video_capture" data-event-click="add_video_folder" data-attrif-disabled="!can_edit_videos" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
-          <button type="button" class="btn btn--secondary cs-source-action" data-if="has_video_capture" data-event-click="add_videos" data-attrif-disabled="!can_edit_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_folder" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-tooltip="capture.recent_captures" title="@tr:capture.recent_captures"><img src="../icon/layout-list.png"/></button>
         </div>
         <div data-if="recent_open">
@@ -82,7 +82,7 @@
         </div>
         <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
       </div>
-      <div class="cs-card-body" data-if="open2">
+      <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
@@ -132,8 +132,7 @@
         </div>
         <span class="cs-dot" data-class-dot-done="done3" data-class-dot-busy="mask_busy" data-class-dot-ready="ready3"></span>
       </div>
-      <span class="cs-card-subline" data-if="!open3 &amp;&amp; has_capture" data-event-click="stage3">{{sum3}}</span>
-      <div class="cs-card-body" data-if="open3">
+      <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
         <div class="cs-chips">
           <span class="cs-chip" data-class-is-on="circle_on" data-event-click="preset_circle">@tr:capture.mask_lens_circle</span>
           <span class="cs-chip" data-class-is-on="rim_on" data-event-click="preset_rim">@tr:capture.mask_rim_occluder</span>
@@ -283,7 +282,7 @@
     <div class="cs-error" data-if="has_error">
       <span class="cs-error-message">{{error_text}}</span>
       <button class="btn btn--secondary cs-error-close" type="button" data-event-click="dismiss_error"
-              data-tooltip="common.close" title="@tr:common.close" aria-label="{{close_label}}">&#215;</button>
+              data-tooltip="common.close" title="@tr:common.close" data-attr-aria-label="close_label">&#215;</button>
     </div>
   </div>
 </body>

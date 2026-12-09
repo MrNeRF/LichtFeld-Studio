@@ -71,7 +71,6 @@ class CaptureRailPanel(Panel):
 
         b("flow_text", self._flow_text)
         b("has_capture", lambda: bool(st().capture_path))
-        b("has_video_capture", lambda: st().source_kind == "video")
         b("has_multi_video", lambda: len(st().clips) > 1)
         b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
         b("has_recent", lambda: bool(self._recent_rows))
@@ -79,6 +78,7 @@ class CaptureRailPanel(Panel):
         b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
         b("loading", lambda: st().loading)
         b("can_edit_videos", lambda: st().can_edit_videos())
+        b("source_change_blocked", lambda: st().source_change_blocked())
         b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
         b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
         b("ready", lambda: st().status[1] == "done" and not st().loading)
@@ -133,7 +133,7 @@ class CaptureRailPanel(Panel):
         b("dens_distance", lambda: st().density == "distance")
         b("dens_sharpest", lambda: st().density == "sharpest")
         b("range_truth", self._range_truth)
-        b("export_frames_busy", lambda: st().export_frames_future is not None)
+        b("export_frames_busy", lambda: st().loading or st().export_frames_future is not None)
         b("export_frames_status", lambda: st().export_frames_status)
 
         # Stage 3: Unified Mask
@@ -330,7 +330,7 @@ class CaptureRailPanel(Panel):
             elif not self._shelf_built and doc.get_element_by_id("cs-shelf") is not None:
                 self._build_shelf(doc, self._recent_rows)
                 self._shelf_built = True
-        if not s.capture_path:
+        if not s.capture_path or doc.get_element_by_id("cs-clips") is None:
             self._clips_sig = None
         else:
             clips = list(getattr(s, "clips", ()) or ())

@@ -4444,6 +4444,7 @@
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
     "err_not_found": "Sorgente non trovata: {path}",
+    "err_source_busy": "Attendi il completamento dell’operazione in Capture.",
     "err_open_failed": "Impossibile aprire l’acquisizione: {error}",
     "add_video_folder": "Aggiungi video da cartella…",
     "folder_no_videos": "La cartella non contiene video supportati.",

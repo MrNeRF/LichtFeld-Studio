@@ -4444,6 +4444,7 @@
     "lane_range": "Range",
     "err_sam_failed": "SAM 2 preview failed",
     "err_not_found": "ソースが見つかりません: {path}",
+    "err_source_busy": "Capture の処理が完了するまでお待ちください。",
     "err_open_failed": "キャプチャを開けませんでした: {error}",
     "add_video_folder": "フォルダーから動画を追加…",
     "folder_no_videos": "このフォルダーに対応する動画がありません。",

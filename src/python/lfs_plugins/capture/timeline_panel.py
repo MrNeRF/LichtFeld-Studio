@@ -520,7 +520,7 @@ class CaptureTimelinePanel(Panel):
 
     def _on_lane_down(self, event):
         s = controller_mod.get()
-        if s.frame_count <= 0 or s.timeline_mode == "match":
+        if s.loading or s.frame_count <= 0 or s.timeline_mode == "match":
             return
         t, my, w = self._lane_time(event)
         tol = max(1.5, s.duration * (10.0 / max(1.0, w)))
@@ -569,6 +569,8 @@ class CaptureTimelinePanel(Panel):
 
     def _on_well_down(self, lens: int, event):
         s = controller_mod.get()
+        if s.loading:
+            return
         if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
         uv = self._well_norm(lens, event)

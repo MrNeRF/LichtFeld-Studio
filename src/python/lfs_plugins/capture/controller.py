@@ -177,7 +177,7 @@ class CaptureController(SlamHandoffMixin):
         # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
         self.mask_show = True
         self.mask_alpha = 0.55
-        self.mask_presets = {"circle": True, "rim": True, "operator": False}
+        self.mask_presets = self._default_mask_presets(True)
         self.circles: list[lf.Tensor | None] = [None, None]
         self.occluders: list[lf.Tensor | None] = [None, None]
         self.sam_single: dict[tuple[int, int], lf.Tensor] = {}
@@ -296,17 +296,21 @@ class CaptureController(SlamHandoffMixin):
             rows.append({
                 "path": path,
                 "name": p.name or path,
-                "meta": lf.ui.tr("projects.gallery.info.folder") if is_folder else p.suffix.lstrip(".").upper(),
+                "meta": lf.ui.tr("projects.gallery.info.folder") if is_folder else (p.suffix.lstrip(".").upper() or lf.ui.tr("capture.tab_label")),
                 "thumb": thumb,
             })
         return rows
 
     def pick_folder(self) -> None:
+        if self.source_change_blocked():
+            return
         path = lf.ui.open_folder_dialog()
         if path:
             self.open(path)
 
     def pick_file(self) -> None:
+        if self.source_change_blocked():
+            return
         from . import pick_capture_paths
 
         picked = pick_capture_paths()
@@ -315,7 +319,7 @@ class CaptureController(SlamHandoffMixin):
         self.open(picked if len(picked) > 1 else picked[0])
 
     def can_edit_videos(self) -> bool:
-        return self.source_kind == "video" and self.slam_phase == "ready" and not self._source_change_blocked()
+        return self.source_kind == "video" and self.slam_phase == "ready" and not self.source_change_blocked()
 
     def add_videos(self) -> None:
         if self.can_edit_videos():
@@ -337,7 +341,7 @@ class CaptureController(SlamHandoffMixin):
 
     def append_videos(self, picked: Sequence[str]) -> None:
         if not self.can_edit_videos():
-            self.error = lf.ui.tr("runtime.import_scene_busy")
+            self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
         existing = list(self.video_paths) or [clip["path"] for clip in self.clips]
@@ -351,7 +355,8 @@ class CaptureController(SlamHandoffMixin):
                 merged.append(normalized)
         if merged != existing:
             self.open(merged if len(merged) > 1 else merged[0],
-                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths)
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
+                      video_paths_only=True)
 
     def remove_video(self, index: int) -> None:
         if not self.can_edit_videos():
@@ -362,7 +367,8 @@ class CaptureController(SlamHandoffMixin):
         del paths[index]
         if paths:
             self.open(paths if len(paths) > 1 else paths[0],
-                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths)
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
+                      video_paths_only=True)
         else:
             self._confirm_source_change(self.close_capture)
 
@@ -370,14 +376,14 @@ class CaptureController(SlamHandoffMixin):
     def _default_mask_presets(is_fisheye: bool) -> dict[str, bool]:
         return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
 
-    def _source_change_blocked(self) -> bool:
+    def source_change_blocked(self) -> bool:
         return (self.loading or self.export_frames_future is not None or self.slam_phase in ("starting", "running", "finishing")
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
     def _confirm_source_change(self, action) -> None:
         source = self.source
-        if self._source_change_blocked():
-            self.error = lf.ui.tr("runtime.import_scene_busy")
+        if self.source_change_blocked():
+            self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
         has_edits = source is not None and (
@@ -396,7 +402,7 @@ class CaptureController(SlamHandoffMixin):
         discard = tr("exit_popup.discard")
 
         def confirm(button):
-            if button == discard and self.source is source and not self._source_change_blocked():
+            if button == discard and self.source is source and not self.source_change_blocked():
                 action()
 
         lf.ui.confirm_dialog(tr("capture.stage_source"), tr("exit_popup.unsaved_warning"),
@@ -420,13 +426,13 @@ class CaptureController(SlamHandoffMixin):
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
-             mask_paths: Sequence[str] = ()) -> None:
+             mask_paths: Sequence[str] = (), video_paths_only: bool = False) -> None:
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
         if not has_primary and self.capture_path:
-            if self._source_change_blocked():
-                self.error = lf.ui.tr("runtime.import_scene_busy")
+            if self.source_change_blocked():
+                self.error = lf.ui.tr("capture.err_source_busy")
                 self.touch()
                 return
             if calibration_path:
@@ -443,10 +449,12 @@ class CaptureController(SlamHandoffMixin):
         paths = tuple(path) if isinstance(path, (list, tuple)) else path
         masks = tuple(mask_paths or ())
         self._confirm_source_change(
-            lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks)
+            lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                      video_paths_only)
         )
 
-    def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths) -> None:
+    def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
+                     video_paths_only) -> None:
         self.ensure_hooks()
 
         resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
@@ -463,7 +471,7 @@ class CaptureController(SlamHandoffMixin):
                 return
             # Automatically classify mixed multi-camera drops (videos + calibration JSON + masks + folders).
             classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
-            if callable(classify_fn) and len(raw_list) > 1:
+            if not video_paths_only and callable(classify_fn) and len(raw_list) > 1:
                 try:
                     bundle = classify_fn(raw_list) or {}
                     if not resolved_calib and bundle.get("calibration"):
@@ -990,16 +998,22 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def set_in(self, seconds: float) -> None:
+        if self.loading:
+            return
         self.capture_range.set_in(float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def set_out(self, seconds: float) -> None:
+        if self.loading:
+            return
         self.capture_range.set_out(float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def exclude_span(self, start_s: float, end_s: float) -> None:
+        if self.loading:
+            return
         self.capture_range.exclude_span(float(start_s), float(end_s), self.duration)
         self._sync_range_fields()
         self.touch()
@@ -1013,6 +1027,8 @@ class CaptureController(SlamHandoffMixin):
             self.exclude_span(a, b)
 
     def reset_range(self) -> None:
+        if self.loading:
+            return
         self.capture_range.reset(self.duration)
         self.suggestion_accepted = False
         self.density = "all"
@@ -1021,6 +1037,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def accept_suggestion(self) -> None:
+        if self.loading:
+            return
         if self.suggestion is None or self.suggestion_accepted:
             return
         a, b = self.suggestion
@@ -1030,6 +1048,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def restore_excluded(self) -> None:
+        if self.loading:
+            return
         if self.suggestion is not None:
             a, b = self.suggestion
             self.capture_range.restore_span(a, b)
@@ -1038,6 +1058,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def set_density(self, mode: str) -> None:
+        if self.loading:
+            return
         self.density = mode
         if mode == "every2":
             self.capture_range.density = lf.capture.CaptureDensityMode.EVERY_NTH
@@ -1189,13 +1211,13 @@ class CaptureController(SlamHandoffMixin):
         return set(self.kept_indices())
 
     def export_frames(self, output_dir: str | None = None) -> None:
-        if self.source is None or self.export_frames_future is not None:
+        src = self.source
+        if self.loading or src is None or self.export_frames_future is not None:
             return
         if not output_dir:
             output_dir = lf.ui.open_folder_dialog()
-        if not output_dir:
+        if not output_dir or self.loading or self.source is not src or self.export_frames_future is not None:
             return
-        src = self.source
         rng = lf.capture.CaptureRange()
         rng.in_time = self.capture_range.in_time
         rng.out_time = self.capture_range.out_time
@@ -1311,6 +1333,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_paint(self) -> None:
+        if self.loading:
+            return
         if self.paint_scope == "static":
             self.static_paint = [None, None]
         else:
@@ -1323,6 +1347,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_sam(self) -> None:
+        if self.loading:
+            return
         self.cancel_mask_range()
         self.sam.close()
         self.sam_points.clear()
@@ -1365,6 +1391,8 @@ class CaptureController(SlamHandoffMixin):
                     mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
     def brush_start(self, lens: int, u: float, v: float) -> None:
+        if self.loading:
+            return
         p = (u, v)
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
@@ -1372,6 +1400,8 @@ class CaptureController(SlamHandoffMixin):
         self._after_stamp(force=True)
 
     def brush_to(self, lens: int, u: float, v: float) -> None:
+        if self.loading:
+            return
         if self._stroke is None:
             return
         slens, last = self._stroke
@@ -1411,6 +1441,8 @@ class CaptureController(SlamHandoffMixin):
             self.timeline_handle.request_update()
 
     def toggle_preset(self, name: str) -> None:
+        if self.loading:
+            return
         if name not in self.mask_presets:
             return
         self.mask_presets[name] = not self.mask_presets[name]
@@ -1430,6 +1462,8 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def mask_click(self, lens: int, x: float, y: float, positive: bool = True) -> None:
+        if self.loading:
+            return
         if self.source is None or self.slam_phase != "ready":
             return
         key = (lens, self.frame)
@@ -1441,6 +1475,8 @@ class CaptureController(SlamHandoffMixin):
         self._submit_sam_preview(lens, self.frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
+        if self.loading:
+            return
         if self.source is None or self.slam_phase != "ready":
             return
         bx0, bx1 = sorted((max(0.0, min(1.0, float(x0))), max(0.0, min(1.0, float(x1)))))
@@ -1524,7 +1560,7 @@ class CaptureController(SlamHandoffMixin):
         frame_window: tuple[int, int] | None = None,
         direction: str = "both",
     ) -> bool:
-        if self.source is None or self.slam_phase != "ready":
+        if self.loading or self.source is None or self.slam_phase != "ready":
             return False
         if self._active_range_job_lens is not None:
             return False

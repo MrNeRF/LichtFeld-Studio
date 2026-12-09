@@ -694,10 +694,11 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
 
 
 @pytest.mark.parametrize("from_recents", [False, True])
-def test_capture_video_drop_and_recents_append_to_active_source(capture_modules, monkeypatch, from_recents):
+@pytest.mark.parametrize("phase", ["ready", "done"])
+def test_capture_video_drop_and_recents_append_to_active_source(capture_modules, monkeypatch, from_recents, phase):
     controller = capture_modules.controller.CaptureController()
     controller.source_kind = "video"
-    controller.slam_phase = "ready"
+    controller.slam_phase = phase
     controller.video_paths = [str(Path("rig.insv").resolve())]
     controller.open = Mock()
     monkeypatch.setattr(capture_modules.controller, "get", lambda: controller)
@@ -711,10 +712,55 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     else:
         capture.open_capture("single.mp4", append_videos=True)
 
+    if phase == "done":
+        assert controller.open.call_args.args == ("single.mp4",)
+        return
     controller.open.assert_called_once_with(
         [controller.video_paths[0], str(Path("single.mp4").resolve())],
-        calibration_path="", mask_paths=[],
+        calibration_path="", mask_paths=[], video_paths_only=True,
     )
+
+
+def test_capture_replacement_blocks_export_and_edits(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = Mock()
+    ctrl.capture_range = Mock()
+    ctrl.loading = True
+    ctrl.set_in(1.0)
+    ctrl.clear_sam()
+    ctrl.export_frames("output")
+
+    ctrl.capture_range.set_in.assert_not_called()
+    ctrl.source.export_frames.assert_not_called()
+    assert ctrl.export_frames_future is None
+
+    ctrl.loading = False
+    ctrl.pool = Mock()
+
+    def choose_folder():
+        ctrl.source = Mock()
+        return "output"
+
+    capture_modules.lf.ui.open_folder_dialog = choose_folder
+    ctrl.export_frames()
+    ctrl.pool.submit.assert_not_called()
+
+
+def test_capture_discard_confirmation_is_bound_to_source(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = source = object()
+    ctrl.range_in = 1.0
+    confirm = capture_modules.lf.ui.confirm_dialog = Mock()
+    action = Mock()
+    ctrl._confirm_source_change(action)
+    done = confirm.call_args.args[-1]
+    done("common.cancel")
+    action.assert_not_called()
+    done("exit_popup.discard")
+    action.assert_called_once()
+    ctrl.source = object()
+    done("exit_popup.discard")
+    assert ctrl.source is not source and action.call_count == 1
 
 
 def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):

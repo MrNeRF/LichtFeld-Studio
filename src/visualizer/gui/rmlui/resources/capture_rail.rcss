@@ -19,6 +19,8 @@ body { width: 100%; height: 100%; }
 .cs-dot { display: block; width: 8dp; height: 8dp; flex-shrink: 0; border-width: 1dp; }
 .cs-card-body { display: flex; flex-direction: column; gap: 5dp; padding: 2dp 5dp 8dp; }
 
+.cs-card-body.source-loading { opacity: 0.6; pointer-events: none; }
+
 .cs-primary { display: block; width: 100%; height: 26dp; line-height: 20dp; font-size: 12dp; font-weight: 600; margin-top: 2dp; box-sizing: border-box; }
 .cs-full { display: block; width: 100%; height: 24dp; box-sizing: border-box; }
 .cs-btn-row { display: flex; flex-direction: row; gap: 6dp; margin-top: 2dp; }
