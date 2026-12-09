@@ -226,6 +226,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        loading=False,
         frame_count=10,
         frame_times=[float(i) for i in range(10)],
         duration=10.0,
@@ -233,7 +234,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
         pool=Mock(),
         post=Mock(),
     )
-    panel._film_source = src_a
+    panel._ensure_film(s, 8)
+    canceled = panel._film_cancel
     panel._film = [(0, "stale_thumb")]
     panel._film_n = 8
     panel._lane_keys["film"] = (200, 24, 1, 8, 8)
@@ -244,7 +246,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert panel._film_n == 0
     assert panel._film_source is src_b
     assert "film" not in panel._lane_keys
-    s.pool.submit.assert_called_once()
+    assert canceled.is_set()
+    assert s.pool.submit.call_count == 2
 
 
 def test_file_menu_routes_slam_capture_to_capture_not_legacy():

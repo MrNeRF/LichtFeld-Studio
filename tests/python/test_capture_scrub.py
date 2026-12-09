@@ -221,7 +221,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
         "cs-inset-tex": SimpleNamespace(absolute_width=0, absolute_height=0),
     }.get)
     studio = SimpleNamespace(
-        timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
+        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
     )
     capture_timeline.controller_mod.get = lambda: studio
 

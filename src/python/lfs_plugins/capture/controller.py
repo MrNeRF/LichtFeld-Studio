@@ -67,6 +67,7 @@ class CaptureController(SlamHandoffMixin):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
+        self._preview_analysis = None
         self._frame_lock = threading.Lock()
         self._pending_frame: tuple[lf.capture.CaptureSource, int] | None = None
         self._ready_frame: tuple[lf.capture.CaptureSource, int, lf.Tensor | None, lf.Tensor | None] | None = None
@@ -111,6 +112,11 @@ class CaptureController(SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        cloud = getattr(self, "_jobs", {}).get("cloud")
+        if cloud is not None:
+            cloud.cancel()
+        if self._preview_analysis is not None:
+            self._preview_analysis[1].cancel()
         with self._frame_lock:
             self._pending_frame = None
             self._ready_frame = None
@@ -588,8 +594,19 @@ class CaptureController(SlamHandoffMixin):
             fut.add_done_callback(lambda _f: lf.ui.request_redraw())
             self._jobs["cloud"] = fut
 
+        self._start_preview_analysis()
+
+    def _start_preview_analysis(self) -> None:
+        src = self.source
+        if src is None or self._preview_analysis is not None:
+            return
+
+        estimate_occluders = self.is_fisheye and self.frame_count >= 16
+
         def _analysis_job():
-            if self.is_fisheye and self.frame_count >= 16:
+            if self.source is not src:
+                return []
+            if estimate_occluders:
                 occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
                 def _apply_occ(occ_val=occ):
                     if self.source is not src:
@@ -599,13 +616,15 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.touch()
                 self.post(_apply_occ)
+            if self.source is not src:
+                return []
             stride = max(1, src.frame_count(0) // 48)
             sharp = [float(v) for v in src.compute_sharpness(0, 160, stride)]
             return sharp
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self._jobs["analysis"] = afut
+        self._preview_analysis = (src, afut)
 
     def _poll_jobs(self) -> bool:
         changed = False
@@ -706,15 +725,19 @@ class CaptureController(SlamHandoffMixin):
                 self.error = lf.ui.tr("capture.err_preview_unavailable").format(error=error)
             changed = True
 
-        job = self._jobs.get("analysis")
-        if job is not None and job.done():
-            self._jobs.pop("analysis")
-            try:
-                self.sharpness = job.result()
-                self.lanes_rev += 1
-            except Exception:
-                pass
-            changed = True
+        if self._preview_analysis is not None:
+            analyzed_source, job = self._preview_analysis
+            if job.done():
+                self._preview_analysis = None
+                if analyzed_source is self.source:
+                    try:
+                        self.sharpness = job.result()
+                        self.lanes_rev += 1
+                        changed = True
+                    except Exception:
+                        pass
+                elif not self.loading:
+                    self._start_preview_analysis()
 
         if self.export_frames_future is not None and self.export_frames_future.done():
             fut, self.export_frames_future = self.export_frames_future, None
@@ -1733,7 +1756,6 @@ class CaptureController(SlamHandoffMixin):
 
         busy = (
             self.loading
-            or "analysis" in self._jobs
             or self.camera.mode in ("tween", "orbit", "chase")
             or self.sam.busy
             or self._active_range_job_lens is not None

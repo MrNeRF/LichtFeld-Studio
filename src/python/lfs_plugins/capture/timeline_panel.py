@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from threading import Event
 
 import lichtfeld as lf
 
@@ -45,6 +46,7 @@ class CaptureTimelinePanel(Panel):
         self._film_n = 0
         self._film_source = None
         self._film_job = None
+        self._film_cancel = None
         self._renderer = None
         self._axis_key = None
         self._playhead_left = None
@@ -132,6 +134,7 @@ class CaptureTimelinePanel(Panel):
     def on_unmount(self, doc):
         s = controller_mod.get()
         self._finish_drag(s, commit=False)
+        self._cancel_film()
         if s.timeline_doc is doc:
             s.timeline_doc = None
             s.timeline_handle = None
@@ -152,6 +155,9 @@ class CaptureTimelinePanel(Panel):
 
     def on_update(self, doc):
         s = controller_mod.get()
+        if s.loading:
+            self._playing = False
+            self._cancel_film()
         if self._playing and s.frame_count > 0:
             now = time.monotonic()
             dt = min(0.1, now - self._play_last)
@@ -165,6 +171,11 @@ class CaptureTimelinePanel(Panel):
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
+        if s.source is None:
+            self._cancel_film()
+            self._film = self._film_source = None
+            self._film_n = 0
+            return self._clear_timeline(doc)
         self._update_lanes(doc, s)
         self._update_inset(doc, s)
         self._update_axis(doc, s)
@@ -294,15 +305,24 @@ class CaptureTimelinePanel(Panel):
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
 
+    def _cancel_film(self):
+        if self._film_job is not None:
+            self._film_cancel.set()
+            self._film_job.cancel()
+            self._film_job = self._film_cancel = None
+
     def _ensure_film(self, s, n: int):
-        if s.source is None or s.frame_count <= 0:
-            return None
+        if s.loading:
+            return self._film
         if self._film_source is not s.source:
+            self._cancel_film()
             self._film = None
             self._film_n = 0
             self._film_job = None
             self._film_source = s.source
             self._lane_keys.clear()
+        if s.source is None or s.frame_count <= 0:
+            return None
         if self._film is not None and self._film_n == n:
             return self._film
         if self._film_job is not None:
@@ -312,16 +332,23 @@ class CaptureTimelinePanel(Panel):
                     self._film, self._film_n = tiles, len(tiles)
                 except Exception:
                     self._film = []
-                self._film_job = None
+                self._film_job = self._film_cancel = None
                 return self._film
             return self._film
         fc = s.frame_count
         idxs = [int(round(k * (fc - 1) / max(1, n - 1))) for k in range(n)] if n > 1 else [0]
         src = s.source
+        cancel = Event()
 
         def _work():
-            return [(i, src.read_preview(0, i, 160)) for i in idxs]
+            tiles = []
+            for index in idxs:
+                if cancel.is_set():
+                    break
+                tiles.append((index, src.read_preview(0, index, 160)))
+            return tiles
 
+        self._film_cancel = cancel
         self._film_job = s.pool.submit(_work)
         self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
@@ -337,6 +364,27 @@ class CaptureTimelinePanel(Panel):
         if src != self._tex_src.get(key_name):
             el.set_property("decorator", f"image({src} fill)")
             self._tex_src[key_name] = src
+
+    def _clear_timeline(self, doc):
+        changed = bool(self._tex_src) or self._axis_key is not None or self._playhead_left is not None
+        for key in self._tex_src:
+            el = doc.get_element_by_id(f"cs-tex-{key}" if key != "inset" else "cs-inset-tex")
+            if el is not None:
+                el.remove_property("decorator")
+        self._tex_src.clear()
+        self._lane_keys.clear()
+        self._inset_key = None
+        if self._axis_key is not None:
+            axis = doc.get_element_by_id("cs-axis")
+            if axis is not None:
+                axis.set_inner_rml("")
+            self._axis_key = None
+        if self._playhead_left is not None:
+            playhead = doc.get_element_by_id("cs-playhead")
+            if playhead is not None:
+                playhead.set_property("display", "none")
+            self._playhead_left = None
+        return changed
 
     def _update_lanes(self, doc, s):
         if s.frame_count <= 0 or s.duration <= 0.0:
@@ -452,6 +500,8 @@ class CaptureTimelinePanel(Panel):
         frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
         left = f"{frac * w:.1f}px"
         if left != self._playhead_left:
+            if self._playhead_left is None:
+                ph.remove_property("display")
             ph.set_property("left", left)
             self._playhead_left = left
 
