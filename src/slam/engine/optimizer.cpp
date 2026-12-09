@@ -442,7 +442,11 @@ namespace lfs::slam::engine {
         const bool opt_dist = opt_mono && options.optimize_distortion;
         CameraModel active_cam = camera;
         const Calibration cal0 = camera.monoCalibration();
-        const double f0 = std::max(50.0, 0.5 * (cal0.fx + cal0.fy));
+        const double fx0 = std::max(50.0, cal0.fx);
+        const double fy0 = std::max(50.0, cal0.fy);
+        const double f0 = 0.5 * (fx0 + fy0);
+        const double fx_scale0 = fx0 / f0;
+        const double fy_scale0 = fy0 / f0;
         const bool auto_pinhole_cal = cal0.source.find("Automatic pinhole") != std::string::npos;
         const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width) : cal0.cx;
         const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height) : cal0.cy;
@@ -476,8 +480,8 @@ namespace lfs::slam::engine {
                 opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
             const double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -0.8, 0.8) : c.k[0];
             const double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -0.8, 0.8) : c.k[1];
-            c.fx = f_new;
-            c.fy = f_new;
+            c.fx = f_new * fx_scale0;
+            c.fy = f_new * fy_scale0;
             c.cx = cx_new;
             c.cy = cy_new;
             c.k[0] = k1_new;
@@ -489,8 +493,9 @@ namespace lfs::slam::engine {
             return CameraModel::fromMono(c);
         };
 
-        auto mono_intrinsics_jacobian = [opt_pp, opt_dist](const CameraModel& cam, const Eigen::Vector3d& p_rig,
-                                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+        auto mono_intrinsics_jacobian = [opt_pp, opt_dist, fx_scale0, fy_scale0](
+                                            const CameraModel& cam, const Eigen::Vector3d& p_rig,
+                                            Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
             if (p_rig.z() <= 1e-6)
                 return false;
             const auto& c = cam.monoCalibration();
@@ -504,17 +509,16 @@ namespace lfs::slam::engine {
             const double radial = 1.0 + r2 * (c.k[0] + r2 * (c.k[1] + r2 * c.k[2]));
             const double dx = a * radial + 2.0 * c.p1 * a * b + c.p2 * (r2 + 2.0 * a * a);
             const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
-            const double f = 0.5 * (c.fx + c.fy);
-            J_i(0, 0) = dx;
+            J_i(0, 0) = fx_scale0 * dx;
             J_i(0, 1) = opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
-            J_i(0, 3) = opt_dist ? (f * a * r2) : 0.0;
-            J_i(0, 4) = opt_dist ? (f * a * r4) : 0.0;
-            J_i(1, 0) = dy;
+            J_i(0, 3) = opt_dist ? (c.fx * a * r2) : 0.0;
+            J_i(0, 4) = opt_dist ? (c.fx * a * r4) : 0.0;
+            J_i(1, 0) = fy_scale0 * dy;
             J_i(1, 1) = 0.0;
             J_i(1, 2) = opt_pp ? 1.0 : 0.0;
-            J_i(1, 3) = opt_dist ? (f * b * r2) : 0.0;
-            J_i(1, 4) = opt_dist ? (f * b * r4) : 0.0;
+            J_i(1, 3) = opt_dist ? (c.fy * b * r2) : 0.0;
+            J_i(1, 4) = opt_dist ? (c.fy * b * r4) : 0.0;
             return J_i.allFinite();
         };
 
@@ -647,7 +651,7 @@ namespace lfs::slam::engine {
         };
 
         double current_cost = eval_total_cost(poses, points, active_cam);
-        if (!imu_triplets.empty()) {
+        if (!imu_triplets.empty() && core::Logger::get().is_enabled(core::LogLevel::Debug)) {
             double c_vis = 0.0, c_rot = 0.0, c_imu = 0.0;
             for (const auto& e : edges) {
                 if (e.outlier || points[e.point_idx].outlier)

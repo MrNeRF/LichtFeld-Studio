@@ -357,6 +357,23 @@ namespace lfs::slam {
             return kept;
         }
 
+        bool isPathInsideOrEqual(const std::filesystem::path& candidate,
+                                 const std::filesystem::path& target_dir) {
+            if (candidate.empty() || target_dir.empty())
+                return false;
+            std::error_code ec1, ec2;
+            const auto norm_cand = lfs::core::native_fs::weakly_canonical(candidate, ec1);
+            const auto norm_dir = lfs::core::native_fs::weakly_canonical(target_dir, ec2);
+            if (ec1 || ec2 || norm_cand.empty() || norm_dir.empty())
+                return false;
+            const auto rel = norm_cand.lexically_relative(norm_dir);
+            if (rel.empty())
+                return false;
+            if (rel == ".")
+                return true;
+            return *rel.begin() != "..";
+        }
+
         void clearDirectoryEntries(const std::filesystem::path& dir) {
             std::error_code ec;
             if (!lfs::core::native_fs::is_directory(dir, ec))
@@ -1739,6 +1756,22 @@ namespace lfs::slam {
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
+        const std::array<std::filesystem::path, 3> protected_targets = {images_dir, masks_dir, sparse_dir};
+        for (const auto& img : images) {
+            const std::array<const std::filesystem::path*, 4> source_paths = {
+                &img.source_image_path, &img.staged_path, &img.source_video_path, &img.source_mask_path};
+            for (const auto* src : source_paths) {
+                if (src->empty())
+                    continue;
+                for (const auto& target : protected_targets) {
+                    if (isPathInsideOrEqual(*src, target)) {
+                        throw std::runtime_error(std::format(
+                            "Refusing to export COLMAP dataset into '{}': output directory overlaps input/staged file '{}'",
+                            core::path_to_utf8(output_dir), core::path_to_utf8(*src)));
+                    }
+                }
+            }
+        }
         clearDirectoryEntries(images_dir);
         clearDirectoryEntries(masks_dir);
         clearDirectoryEntries(sparse_dir);
