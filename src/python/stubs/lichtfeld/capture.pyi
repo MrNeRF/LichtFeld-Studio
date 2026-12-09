@@ -233,6 +233,11 @@ class CaptureSource:
     @property
     def clip_count(self) -> int: ...
 
+    def without_video(self, index: int) -> CaptureSource:
+        """
+        Rebuild a video source without the selected clip, reusing unchanged clip metadata.
+        """
+
     @property
     def video_paths(self) -> list[str]: ...
 

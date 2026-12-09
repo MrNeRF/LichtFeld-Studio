@@ -741,8 +741,22 @@ class CaptureController(SlamHandoffMixin):
         except Exception:
             pass
 
+        previous = self.source if video_paths_only and self.source_kind == "video" else None
+        removed_index = None
+        if previous is not None:
+            current_paths = self._ordered_clip_paths()
+            next_paths = multi_paths or [norm]
+            if len(current_paths) == len(next_paths) + 1:
+                index = next((i for i, (old, new) in enumerate(zip(current_paths, next_paths))
+                              if old != new), len(next_paths))
+                if current_paths[index + 1:] == next_paths[index:]:
+                    removed_index = index
+
         def _open_job():
-            src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
+            if removed_index is not None:
+                src = previous.without_video(removed_index)
+            else:
+                src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             times = [float(t) for t in src.frame_times(0)]

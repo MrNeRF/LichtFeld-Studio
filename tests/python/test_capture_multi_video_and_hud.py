@@ -561,6 +561,15 @@ def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):
         assert report["video_count"] == 2
         assert len(report["video_paths"]) == 2
 
+        remaining_path = src.video_paths[1]
+        trimmed = src.without_video(0)
+        fresh = lf.capture.open(remaining_path)
+        assert src.clip_count == 2
+        assert trimmed.video_paths == [remaining_path]
+        assert trimmed.metadata() == fresh.metadata()
+        assert trimmed.frame_times(0) == fresh.frame_times(0)
+        assert trimmed.clip_index_for_frame(0) == 0
+
 
 def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     import re
