@@ -1096,6 +1096,11 @@ namespace lfs::app {
             lfs::slam::Options slam_options;
             slam_options.video = capture_path;
             slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
+            slam_options.realtime = false;
+            slam_options.no_dense = params.slam_no_dense;
+            slam_options.trajectory_output_dir = params.dataset.output_path;
+            slam_options.floorplan_path = params.slam_floorplan;
+            slam_options.floorplan_resolution = params.slam_floorplan_resolution;
             if (lfs::core::native_fs::is_directory(capture_path)) {
                 const auto discovered = lfs::core::discover_slam_video_files(capture_path);
                 if (discovered.size() >= 2) {

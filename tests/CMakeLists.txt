@@ -2523,6 +2523,13 @@ if(TARGET lfs_slam)
     add_test(NAME slam_lidar_tests COMMAND $<TARGET_FILE:slam_lidar_tests> --gtest_color=no)
     set_tests_properties(slam_lidar_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
 
+    add_executable(slam_vi_mcap_tests test_slam_vi_mcap.cpp)
+    target_include_directories(slam_vi_mcap_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_vi_mcap_tests PRIVATE lfs_slam lfs_io GTest::gtest_main)
+    target_compile_features(slam_vi_mcap_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_vi_mcap_tests COMMAND $<TARGET_FILE:slam_vi_mcap_tests> --gtest_color=no)
+    set_tests_properties(slam_vi_mcap_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
+
     add_executable(capture_io_tests
         test_capture_range.cpp
         test_mcap_random_access.cpp

@@ -5,6 +5,7 @@
 #include "image_sequence.hpp"
 #include "io/video/stream_display_rotation.hpp"
 #include "motion.hpp"
+#include "vi_mcap.hpp"
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
@@ -1321,6 +1322,10 @@ namespace lfs::slam {
         std::stop_token stop) {
         if (requests.empty() || !on_frame || stop.stop_requested())
             return;
+        if (isViMcapCapture(source)) {
+            extractNativeViMcapFrames(source, video_stream_index, std::move(requests), on_frame, stop);
+            return;
+        }
         std::sort(requests.begin(), requests.end(), [](const NativeFrameRequest& a, const NativeFrameRequest& b) {
             if (a.timestamp != b.timestamp)
                 return a.timestamp < b.timestamp;

@@ -710,6 +710,9 @@ namespace lfs::core {
             // dataset.output_path without launching the GUI or starting 3DGS training.
             bool slam_only = false;
             double slam_fps = 30.0;
+            bool slam_no_dense = false;
+            std::filesystem::path slam_floorplan;
+            double slam_floorplan_resolution = 0.01;
             bool slam_frame_select = false;
             bool slam_sharp_only = true;
             float slam_min_sharpness_ratio = 0.80f;
