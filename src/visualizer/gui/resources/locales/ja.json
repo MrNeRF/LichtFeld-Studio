@@ -4447,6 +4447,7 @@
     "err_source_busy": "Capture の処理が完了するまでお待ちください。",
     "err_open_failed": "キャプチャを開けませんでした: {error}",
     "add_video_folder": "フォルダーから動画を追加…",
+    "clear_source": "ソースを解除",
     "folder_no_videos": "このフォルダーに対応する動画がありません。",
     "err_activate_failed": "キャプチャを読み込みましたが、準備に失敗しました: {error}",
     "err_frame_preview_unavailable": "フレームのプレビューを表示できません。別のフレームをお試しください。",

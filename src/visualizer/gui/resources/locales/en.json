@@ -4447,6 +4447,7 @@
     "err_source_busy": "Wait for the current Capture operation to finish.",
     "err_open_failed": "Could not open capture: {error}",
     "add_video_folder": "Add videos from folder…",
+    "clear_source": "Clear source",
     "folder_no_videos": "This folder contains no supported videos.",
     "err_activate_failed": "Capture loaded, but setup failed: {error}",
     "err_frame_preview_unavailable": "Frame preview unavailable. Try another frame.",

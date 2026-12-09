@@ -4447,6 +4447,7 @@
     "err_source_busy": "Capture 작업이 완료될 때까지 기다리세요.",
     "err_open_failed": "캡처를 열 수 없습니다: {error}",
     "add_video_folder": "폴더에서 동영상 추가…",
+    "clear_source": "소스 제거",
     "folder_no_videos": "이 폴더에 지원되는 동영상이 없습니다.",
     "err_activate_failed": "캡처를 불러왔지만 준비에 실패했습니다: {error}",
     "err_frame_preview_unavailable": "프레임 미리 보기를 표시할 수 없습니다. 다른 프레임을 선택해 보세요.",

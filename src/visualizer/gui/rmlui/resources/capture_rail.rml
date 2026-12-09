@@ -61,6 +61,9 @@
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="has_capture"
+                  data-event-click="clear_source" data-attrif-disabled="source_change_blocked"
+                  data-attr-title="clear_source_label" data-attr-aria-label="clear_source_label"><img src="../icon/scene/x.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-tooltip="capture.recent_captures" title="@tr:capture.recent_captures"><img src="../icon/layout-list.png"/></button>
         </div>
         <div data-if="recent_open">

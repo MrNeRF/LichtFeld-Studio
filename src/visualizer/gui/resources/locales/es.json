@@ -4447,6 +4447,7 @@
     "err_source_busy": "Espera a que termine la operación en Capture.",
     "err_open_failed": "No se pudo abrir la captura: {error}",
     "add_video_folder": "Añadir vídeos de una carpeta…",
+    "clear_source": "Quitar fuente",
     "folder_no_videos": "Esta carpeta no contiene vídeos compatibles.",
     "err_activate_failed": "Se cargó la captura, pero falló la preparación: {error}",
     "err_frame_preview_unavailable": "Vista previa del fotograma no disponible. Prueba con otro fotograma.",

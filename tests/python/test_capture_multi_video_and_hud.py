@@ -700,11 +700,12 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     controller.source_kind = "video"
     controller.slam_phase = phase
     controller.video_paths = [str(Path("rig.insv").resolve())]
-    controller.open = Mock()
+    controller._open_source = Mock()
     monkeypatch.setattr(capture_modules.controller, "get", lambda: controller)
     bundle = dict(videos=["single.mp4"], mcap=[], image_sequences=[], calibration="", masks=[],
                   is_clean_slam_drop=True)
-    capture_modules.lf.slam = SimpleNamespace(classify_capture_drop=Mock(return_value=bundle))
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
     capture = importlib.import_module(capture_modules.controller.__package__)
 
     if from_recents:
@@ -713,15 +714,43 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
         capture.open_capture("single.mp4", append_videos=True)
 
     if phase == "done":
-        assert controller.open.call_args.args == ("single.mp4",)
+        classify.assert_not_called()
+        assert controller._open_source.call_args.args[0] == "single.mp4"
         return
-    controller.open.assert_called_once_with(
-        [controller.video_paths[0], str(Path("single.mp4").resolve())],
-        calibration_path="", mask_paths=[], video_paths_only=True,
-    )
+    classify.assert_called_once_with(["single.mp4"])
+    args = controller._open_source.call_args.args
+    assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
+    assert args[-2:] == (True, None)
 
 
-def test_capture_replacement_blocks_export_and_edits(capture_modules):
+def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    video = tmp_path / "source.mp4"
+    video.touch()
+    calibration = tmp_path / "rig.json"
+    calibration.touch()
+    bundle = dict(videos=[str(video)], mcap=[], image_sequences=[], calibration=str(calibration),
+                  masks=[], is_clean_slam_drop=True)
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    ctrl.pool = Mock()
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    classify.assert_called_once_with([str(video), str(calibration)])
+    assert ctrl._jobs["open"][-2] == str(calibration.resolve())
+    assert ctrl.source is active
+
+    ctrl.loading = False
+    classify.side_effect = RuntimeError("Probe failure")
+    ctrl.pool.reset_mock()
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    ctrl.pool.submit.assert_not_called()
+    assert ctrl.error and ctrl.source is active
+
+
+def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
     ctrl.capture_range = Mock()
@@ -741,18 +770,19 @@ def test_capture_replacement_blocks_export_and_edits(capture_modules):
         ctrl.source = Mock()
         return "output"
 
-    capture_modules.lf.ui.open_folder_dialog = choose_folder
+    monkeypatch.setattr(capture_modules.lf.ui, "open_folder_dialog", choose_folder, raising=False)
     ctrl.export_frames()
     ctrl.pool.submit.assert_not_called()
 
 
-def test_capture_discard_confirmation_is_bound_to_source(capture_modules):
+def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = source = object()
     ctrl.range_in = 1.0
-    confirm = capture_modules.lf.ui.confirm_dialog = Mock()
-    action = Mock()
-    ctrl._confirm_source_change(action)
+    confirm = Mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "confirm_dialog", confirm, raising=False)
+    action = ctrl.close_capture = Mock()
+    ctrl.clear_source()
     done = confirm.call_args.args[-1]
     done("common.cancel")
     action.assert_not_called()

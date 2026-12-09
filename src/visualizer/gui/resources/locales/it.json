@@ -4447,6 +4447,7 @@
     "err_source_busy": "Attendi il completamento dell’operazione in Capture.",
     "err_open_failed": "Impossibile aprire l’acquisizione: {error}",
     "add_video_folder": "Aggiungi video da cartella…",
+    "clear_source": "Rimuovi sorgente",
     "folder_no_videos": "La cartella non contiene video supportati.",
     "err_activate_failed": "Acquisizione caricata, ma la preparazione non è riuscita: {error}",
     "err_frame_preview_unavailable": "Anteprima del fotogramma non disponibile. Prova con un altro fotogramma.",

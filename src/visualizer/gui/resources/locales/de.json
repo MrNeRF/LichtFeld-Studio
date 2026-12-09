@@ -4447,6 +4447,7 @@
     "err_source_busy": "Warte, bis der laufende Vorgang in Capture abgeschlossen ist.",
     "err_open_failed": "Aufnahme konnte nicht geöffnet werden: {error}",
     "add_video_folder": "Videos aus Ordner hinzufügen…",
+    "clear_source": "Quelle entfernen",
     "folder_no_videos": "Dieser Ordner enthält keine unterstützten Videos.",
     "err_activate_failed": "Aufnahme geladen, aber die Einrichtung ist fehlgeschlagen: {error}",
     "err_frame_preview_unavailable": "Keine Vorschau für dieses Einzelbild verfügbar. Wähle ein anderes Einzelbild.",

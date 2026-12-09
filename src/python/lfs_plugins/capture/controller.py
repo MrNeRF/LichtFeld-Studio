@@ -370,6 +370,10 @@ class CaptureController(SlamHandoffMixin):
                       calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
                       video_paths_only=True)
         else:
+            self.clear_source()
+
+    def clear_source(self) -> None:
+        if self.source is not None:
             self._confirm_source_change(self.close_capture)
 
     @staticmethod
@@ -426,7 +430,8 @@ class CaptureController(SlamHandoffMixin):
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
-             mask_paths: Sequence[str] = (), video_paths_only: bool = False) -> None:
+             mask_paths: Sequence[str] = (), video_paths_only: bool = False,
+             append_videos: bool = False) -> None:
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
@@ -447,14 +452,26 @@ class CaptureController(SlamHandoffMixin):
             return
 
         paths = tuple(path) if isinstance(path, (list, tuple)) else path
+        bundle = None
+        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
+            try:
+                bundle = lf.slam.classify_capture_drop([paths] if isinstance(paths, str) else list(paths))
+            except Exception as error:
+                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
+                self.touch()
+                return
+            if (bundle["videos"] and bundle["is_clean_slam_drop"] and
+                    not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+                self.append_videos(bundle["videos"])
+                return
         masks = tuple(mask_paths or ())
         self._confirm_source_change(
             lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
-                                      video_paths_only)
+                                      video_paths_only, bundle)
         )
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
-                     video_paths_only) -> None:
+                     video_paths_only, bundle=None) -> None:
         self.ensure_hooks()
 
         resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
@@ -473,7 +490,8 @@ class CaptureController(SlamHandoffMixin):
             classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
             if not video_paths_only and callable(classify_fn) and len(raw_list) > 1:
                 try:
-                    bundle = classify_fn(raw_list) or {}
+                    if bundle is None:
+                        bundle = classify_fn(raw_list) or {}
                     if not resolved_calib and bundle.get("calibration"):
                         resolved_calib = os.path.abspath(logical_path(str(bundle["calibration"])))
                     for mp in bundle.get("masks", []) or []:

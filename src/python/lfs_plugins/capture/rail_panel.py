@@ -78,6 +78,7 @@ class CaptureRailPanel(Panel):
         b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
         b("loading", lambda: st().loading)
         b("can_edit_videos", lambda: st().can_edit_videos())
+        b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
         b("source_change_blocked", lambda: st().source_change_blocked())
         b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
         b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
@@ -242,6 +243,7 @@ class CaptureRailPanel(Panel):
             "pick_folder": lambda: st().pick_folder(),
             "pick_file": lambda: st().pick_file(),
             "add_videos": lambda: st().add_videos(),
+            "clear_source": lambda: st().clear_source(),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),

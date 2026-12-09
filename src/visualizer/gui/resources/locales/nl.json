@@ -4447,6 +4447,7 @@
     "err_source_busy": "Wacht tot de huidige bewerking in Capture klaar is.",
     "err_open_failed": "Opname kon niet worden geopend: {error}",
     "add_video_folder": "Video’s uit map toevoegen…",
+    "clear_source": "Bron verwijderen",
     "folder_no_videos": "Deze map bevat geen ondersteunde video’s.",
     "err_activate_failed": "Opname geladen, maar de voorbereiding is mislukt: {error}",
     "err_frame_preview_unavailable": "Voorbeeld van dit frame niet beschikbaar. Probeer een ander frame.",
