@@ -216,38 +216,27 @@ class LaneRenderer:
         hi = _percentile(values, 98.0)
         soft = _percentile(values, 12.0)
         duration = max(1e-6, t1 - t0)
-        def y_at(value):
-            fraction = min(1.0, max(0.0, (value - lo) / max(1e-6, hi - lo)))
-            return h - 2 - fraction * (h - 3)
 
-        def plot(x, y, color):
-            row = int(y)
-            weight = y - row
-            self._set_px(buf, w, x, row, color, 0.95 * (1.0 - weight))
-            if weight:
-                self._set_px(buf, w, x, row + 1, color, 0.95 * weight)
+        def bar_height(value):
+            fraction = min(1.0, max(0.08, (value - lo) / max(1e-6, hi - lo)))
+            return max(2, round(fraction * (h - 2)))
 
-        if end == len(s) and math.isfinite(s[end - 1]) and samples[-1][0] < t1:
+        if end == len(s) and math.isfinite(s[end - 1]):
             # The last measured frame covers the remaining display time.
-            samples.append((t1, samples[-1][1]))
+            samples[-1] = (t1, samples[-1][1])
 
-        threshold_y = round(y_at(soft))
+        for timestamp, value in samples:
+            x = self._x(timestamp, duration, w, t0)
+            height = bar_height(value)
+            color = self.warning if value < soft else self.text_dim
+            self._fill_rect(buf, w, h, x, h - height, x + 1, h, color, 0.9)
+
+        threshold_y = h - bar_height(soft)
         start_x = self._x(samples[0][0], duration, w, t0)
         end_x = self._x(samples[-1][0], duration, w, t0)
         for x in range(start_x, end_x + 1):
             if (x // 4) % 2 == 0:
                 self._set_px(buf, w, x, threshold_y, self.warning, 0.45)
-
-        previous = None
-        for timestamp, value in samples:
-            x = self._x(timestamp, duration, w, t0)
-            if previous is not None:
-                px, pv = previous
-                for xx in range(px + 1, x):
-                    interpolated = pv + (value - pv) * (xx - px) / (x - px)
-                    plot(xx, y_at(interpolated), self.warning if interpolated < soft else self.text_dim)
-            plot(x, y_at(value), self.warning if value < soft else self.text_dim)
-            previous = (x, value)
         self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 

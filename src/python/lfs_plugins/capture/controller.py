@@ -767,15 +767,14 @@ class CaptureController(SlamHandoffMixin):
                     self.touch()
                 self.post(_apply_occ)
             for start, stop in spans:
-                for first in range(start, stop, 2 * stride):
+                indices = list(range(start, stop, stride))
+                if indices and indices[-1] != stop - 1:
+                    indices.append(stop - 1)
+                for index in indices:
                     if self.source is not src:
                         return
-                    end = min(stop, first + 2 * stride)
-                    scores = src.compute_sharpness(0, 160, stride, first, end)
-                    if end == stop and (stop - first - 1) % stride:
-                        # Measure the actual last frame, even when it misses the sample grid.
-                        scores[-1] = src.compute_sharpness(0, 160, 1, stop - 1, stop)[0]
-                    self.post(lambda first=first, scores=scores: _publish_sharpness(first, scores))
+                    score = src.compute_sharpness(0, 160, 1, index, index + 1)
+                    self.post(lambda index=index, score=score: _publish_sharpness(index, score))
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
