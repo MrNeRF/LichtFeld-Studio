@@ -212,6 +212,29 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     assert result[y, w // 4] and not result[y, x]
 
 
+def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.paint_scope = "frame"
+    studio.mask_tool = "paint"
+    studio.mask_presets["circle"] = False
+    studio._record_mask_edit = Mock()
+    studio._update_coverage = Mock()
+    image = lf.Tensor.zeros([80, 120, 3], device="cpu", dtype="uint8")
+    studio.frame = 0
+    studio.displayed = (0, image, None)
+    studio.brush_start(0, 0.25, 0.5)
+
+    studio.frame = 1
+    studio.displayed = (1, image, None)
+    studio.brush_to(0, 0.75, 0.5)
+
+    assert set(studio.frame_add) == {(0, 0)}
+    assert studio._stroke is None
+    studio._record_mask_edit.assert_called_once()
+
+
 def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     panel._renderer = Mock()

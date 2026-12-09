@@ -1725,6 +1725,11 @@ class CaptureController(SlamHandoffMixin):
             return
         if self._stroke is None:
             return
+        scope, _, frame, label, _ = self._stroke_history
+        tool_label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        if frame != self.frame or scope != self.paint_scope or label != tool_label:
+            self.brush_end()
+            return
         slens, last = self._stroke
         p = (u, v)
         self._stamp(slens, last, p)
