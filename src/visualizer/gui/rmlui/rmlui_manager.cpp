@@ -1845,7 +1845,7 @@ namespace lfs::vis::gui {
             }
         }
         const bool may_have_pointer_drag = pointer &&
-            (event.type == SDL_EVENT_MOUSE_BUTTON_UP || std::ranges::contains(input_mouse_down_, true));
+                                           (event.type == SDL_EVENT_MOUSE_BUTTON_UP || std::ranges::contains(input_mouse_down_, true));
         auto* const captured_pointer = may_have_pointer_drag ? pointerDragOwner(dispatch_window) : nullptr;
         // Compound controls can reserve a native wheel/key gesture before a
         // focused child or another context consumes it. Use current coordinates
