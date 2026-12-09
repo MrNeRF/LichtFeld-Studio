@@ -1056,11 +1056,13 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
+    def stage_title(self) -> str:
+        return lf.ui.tr("capture.stage_" + STAGES[self.stage - 1].lower())
+
     def flow_text(self) -> str:
         if not self.capture_path:
             return lf.ui.tr("capture.no_source")
-        stage = STAGES[self.stage - 1].lower()
-        return f"{self.stage}/5 · {lf.ui.tr('capture.stage_' + stage)}"
+        return f"{self.stage}/5 · {self.stage_title()}"
 
     def open_stage(self, n: int) -> None:
         if self.loading:

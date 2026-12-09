@@ -92,7 +92,7 @@ class CaptureTimelinePanel(Panel):
         b("playing", lambda: self._playing)
         b("can_transport", lambda: self._can_transport(st()))
         b("play_label", lambda: lf.ui.tr("slam.pause_preview" if self._playing else "slam.resume_preview"))
-        b("capture_phase", lambda: st().flow_text())
+        b("capture_phase", lambda: st().stage_title())
         b("time_text", self._time_text)
         b("show_clip_selector", lambda: self._local_clip(st()) and not st().loading)
         b("can_clip_back", lambda: st().active_clip_index() > 0)
