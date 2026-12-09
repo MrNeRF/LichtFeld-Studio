@@ -453,15 +453,6 @@ class CaptureController(SlamHandoffMixin):
         stop = min(len(self.frame_times), first + int(clip["frame_count"]))
         return (first, stop) if 0 <= first < stop else None
 
-    def review_range(self) -> tuple[float, float]:
-        span = self.review_clip_span()
-        if span is None:
-            return self.range_in, self.range_out
-        first, stop = span
-        start, end = self.frame_times[first], self.frame_times[stop - 1]
-        return (max(start, min(end, self.range_in)) - start,
-                max(start, min(end, self.range_out)) - start)
-
     def review_frame_counts(self) -> tuple[int, int]:
         span = self.review_clip_span()
         if span is None:

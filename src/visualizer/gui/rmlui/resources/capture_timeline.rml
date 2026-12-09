@@ -36,9 +36,6 @@
         <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
         <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
         <span class="cs-time">{{time_text}}</span>
-        <span class="cs-tsep" data-if="show_inout"></span>
-        <span class="cs-tk" data-if="show_inout">@tr:capture.range_in</span><span class="cs-tv" data-if="show_inout">{{in_text}}</span>
-        <span class="cs-tk" data-if="show_inout">@tr:capture.range_out</span><span class="cs-tv" data-if="show_inout">{{out_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}}</span>
         <span class="cs-spacer"></span>

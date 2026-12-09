@@ -56,6 +56,7 @@ class CaptureTimelinePanel(Panel):
         self._film_view = None
         self._film_cache = OrderedDict()
         self._film_job = None
+        self._film_draining = None
         self._film_cancel = None
         self._renderer = None
         self._axis_key = None
@@ -90,9 +91,6 @@ class CaptureTimelinePanel(Panel):
         b("can_clip_back", lambda: st().active_clip_index() > 0)
         b("can_clip_fwd", lambda: st().active_clip_index() + 1 < len(st().clips))
         b("clip_number", lambda: f"{st().active_clip_index() + 1}/{len(st().clips)}")
-        b("in_text", lambda: controller_mod.fmt_clock(st().review_range()[0]))
-        b("out_text", lambda: controller_mod.fmt_clock(st().review_range()[1]))
-        b("show_inout", lambda: st().timeline_mode in ("range", "mask") and st().frame_count > 0 and not (st().suggestion is not None and not st().suggestion_accepted and st().stage == 2))
         b("show_kept", lambda: st().timeline_mode != "match" and st().frame_count > 0)
         b("kept_text", self._kept_text)
         b("show_chip", lambda: st().suggestion is not None and not st().suggestion_accepted and st().timeline_mode == "range" and st().stage == 2)
@@ -240,6 +238,7 @@ class CaptureTimelinePanel(Panel):
         first = self._layout_key is None
         self._layout_key = key
         dock.set_class("cs-dock--compact", compact)
+        dock.set_class("cs-dock--match", s.timeline_mode == "match")
         dock.set_class("cs-dock--short", H < 145 * scale)
         dock.set_class("cs-dock--minimal", H < 108 * scale)
         dock.set_class("cs-dock--tall", H >= 340 * scale)
@@ -356,13 +355,18 @@ class CaptureTimelinePanel(Panel):
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
 
+    def _cancel_film_work(self):
+        if self._film_job is None:
+            return
+        self._film_cancel.set()
+        if not self._film_job.cancel() and not self._film_job.done():
+            self._film_draining = self._film_job
+        self._film_job = self._film_cancel = None
+
     def _reset_film(self):
-        if self._film_cancel is not None:
-            self._film_cancel.set()
-            self._film_job.cancel()
-        self._film = self._film_source = self._film_job = self._film_cancel = None
+        self._cancel_film_work()
+        self._film = self._film_source = self._film_view = None
         self._film_n = 0
-        self._film_view = None
         self._film_cache.clear()
 
     @staticmethod
@@ -448,10 +452,7 @@ class CaptureTimelinePanel(Panel):
             self._film_revision += 1
         view = self._view(s)
         if self._film_view != view:
-            if self._film_job is not None:
-                self._film_cancel.set()
-                self._film_job.cancel()
-            self._film_job = self._film_cancel = None
+            self._cancel_film_work()
             self._film_view = view
             self._film, self._film_n = self._film_cache.get(view, (None, 0))
             if view in self._film_cache:
@@ -461,6 +462,10 @@ class CaptureTimelinePanel(Panel):
             return self._film
         if self._film_n == n:
             return self._film
+        if self._film_draining is not None:
+            if not self._film_draining.done():
+                return self._film
+            self._film_draining = None
 
         src = s.source
         start, end = view

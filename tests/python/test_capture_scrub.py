@@ -272,6 +272,15 @@ def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
     studio.set_out.assert_not_called()
     panel._scrub_to.assert_called_once_with(studio, 1.0)
 
+    # A saved Out between two clip timestamps belongs to the preceding clip.
+    studio.range_out = 1.5
+    panel._on_lane_down(event(299))
+    panel._on_move(event(250))
+    panel._on_up(None)
+    studio.set_out.assert_called_once_with(0.75)
+    studio.set_out.reset_mock()
+
+    studio.range_out = 3.5
     studio.active_clip_index = lambda: 1
     studio.review_clip_span = lambda: (2, 4)
     panel._on_lane_down(event(299))
