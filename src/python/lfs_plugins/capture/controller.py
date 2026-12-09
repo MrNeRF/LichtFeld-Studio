@@ -893,7 +893,8 @@ class CaptureController(SlamHandoffMixin):
 
         if self._preview_analysis is not None:
             analyzed_source, job = self._preview_analysis
-            if job.done():
+            # The worker posts its last samples before marking the future done.
+            if job.done() and not self._posted:
                 self._preview_analysis = None
                 if analyzed_source is self.source:
                     try:

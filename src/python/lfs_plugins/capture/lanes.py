@@ -319,7 +319,7 @@ class LaneRenderer:
                 if 0 <= index < len(times) and t0 <= times[index] <= t1
             }
             for x in columns:
-                self._fill_rect(buf, w, x, max(y_top + 1, y_bot - 4), x + 1, y_bot, self.text, 0.8)
+                self._fill_rect(buf, w, h, x, max(y_top + 1, y_bot - 4), x + 1, y_bot, self.text, 0.8)
 
         if show_handles:
             mid = h // 2

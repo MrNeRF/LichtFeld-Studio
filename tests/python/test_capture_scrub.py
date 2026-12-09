@@ -288,6 +288,26 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     studio.toggle_clip_exclusion(1)
     assert indices() == [0, 1, 3, 4, 5]
 
+
+def test_capture_range_draws_ticks_for_kept_frames(capture_timeline):
+    renderer = capture_timeline.lanes_mod.LaneRenderer(dict.fromkeys(
+        ("primary", "primary_dim", "warning", "success", "error", "text", "text_dim", "border"),
+        (0.8, 0.8, 0.8),
+    ))
+    studio = SimpleNamespace(
+        duration=2.0, range_in=0.0, range_out=2.0, excluded=[],
+        suggestion=None, density="all", frame_times=[0.0, 0.5, 1.0, 1.5],
+        kept_indices=lambda: [0, 2], review_clip_span=lambda: None,
+    )
+    base = renderer.range_bytes(studio, 40, 12)
+    studio.density = "every2"
+    sampled = renderer.range_bytes(studio, 40, 12)
+    kept_pixel = (7 * 40 + 20) * 4
+    dropped_pixel = (7 * 40 + 10) * 4
+    assert sampled[kept_pixel] > base[kept_pixel]
+    assert sampled[dropped_pixel] == base[dropped_pixel]
+
+
 def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=Mock())
