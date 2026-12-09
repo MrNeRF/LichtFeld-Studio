@@ -23,6 +23,9 @@
 .cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 142dp; }
 .cs-dock .capture-mask-tools-row { flex-wrap: wrap; }
 .capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
+.capture-expanded-body .capture-mask-size { flex-direction: row; align-items: center; gap: 6dp; }
+.capture-expanded-body .capture-mask-size-value { margin-left: 0; }
+.capture-expanded-body .capture-mask-size input { width: 56dp; flex-shrink: 0; }
 .cs-dock.mask-preview-expanded .cs-media { display: none; }
 .capture-mask-options, .capture-mask-sam { display: flex; flex-wrap: wrap; align-items: center; gap: 4dp; }
 .capture-mask-options label { display: flex; align-items: center; gap: 4dp; min-height: 18dp; }
