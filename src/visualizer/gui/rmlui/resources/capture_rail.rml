@@ -154,18 +154,22 @@
           <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" step="1" data-value="slam_fps"/>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam">@tr:capture.start_slam</button>
-        <div class="cs-btn-row cs-stage-actions" data-if="slam_running">
-          <button class="btn cs-half" data-event-click="pause_slam">{{pause_label}}</button>
-          <button class="btn btn--secondary cs-half" data-event-click="stop_slam">@tr:capture.stop_slam</button>
+        <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
+                  data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
+                  data-event-click="stop_slam" data-attr-title="stop_slam_label" data-attr-aria-label="stop_slam_label"><img src="../icon/sequencer/stop.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action cs-slam-view-action" data-event-click="toggle_visuals"
+                  data-class-is-selected="show_visuals" data-attr-aria-expanded="show_visuals"
+                  data-attr-title="visuals_btn" data-attr-aria-label="visuals_btn"><img src="../icon/layout-grid.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-event-click="show_timeline"
+                  data-class-is-selected="timeline_visible" data-attr-aria-pressed="timeline_visible"
+                  data-attr-title="timeline_label" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
         </div>
         <div class="cs-seg" data-if="slam_started">
           <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb">@tr:slam.color_live_rgb</button>
           <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb">@tr:slam.color_rgb</button>
           <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar">@tr:slam.color_lidar</button>
-        </div>
-        <div class="cs-btn-row cs-stage-actions" data-if="slam_started">
-          <button class="btn btn--secondary cs-half" data-event-click="toggle_visuals" data-attr-aria-expanded="show_visuals">{{visuals_btn}}</button>
-          <button class="btn btn--secondary cs-half" data-event-click="show_timeline" data-class-is-selected="timeline_visible" data-attr-aria-pressed="timeline_visible">@tr:capture.timeline_label</button>
         </div>
         <div class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">

@@ -24,7 +24,6 @@ body { width: 100%; height: 100%; }
 .cs-primary { display: block; width: 100%; height: 26dp; line-height: 20dp; font-size: 12dp; font-weight: 600; margin-top: 2dp; box-sizing: border-box; }
 .cs-full { display: block; width: 100%; height: 24dp; box-sizing: border-box; }
 .cs-btn-row { display: flex; flex-direction: row; gap: 6dp; margin-top: 2dp; }
-.cs-half { flex: 1 1 0; height: 24dp; line-height: 18dp; }
 .cs-tool-btn { flex: 1 1 0; height: 22dp; line-height: 16dp; font-size: 10.5dp; padding: 0 4dp; }
 
 /* Source */
@@ -113,7 +112,8 @@ body { width: 100%; height: 100%; }
 
 .cs-mask-readout { white-space: normal; text-overflow: clip; }
 
-.cs-stage-actions .cs-half { min-width: 0; min-height: 24dp; height: auto; line-height: 1.2; white-space: normal; }
+.cs-slam-toolbar { align-items: center; }
+.cs-slam-view-action { margin-left: auto; }
 .cs-stage-slider { display: flex; flex-direction: column; gap: 2dp; }
 .cs-stage-slider-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6dp; }
 .cs-stage-slider-head .cs-alpha-v { width: auto; flex-shrink: 0; white-space: nowrap; }
