@@ -222,8 +222,9 @@ namespace lfs::slam {
                 return {};
             const double sensor_size = static_cast<double>(sensor);
             const double window_size = static_cast<double>(window);
-            const double cx = (lens.cx - static_cast<double>(i) * sensor_size) / sensor_size;
-            const double cy = lens.cy / sensor_size;
+            const double crop_margin = (sensor_size - window_size) * 0.5;
+            const double cx = (lens.cx - static_cast<double>(i) * sensor_size - crop_margin) / window_size;
+            const double cy = (lens.cy - crop_margin) / window_size;
             if (!(cx > 0.4 && cx < 0.6 && cy > 0.4 && cy < 0.6))
                 return {};
 

@@ -194,6 +194,8 @@ class CaptureTimelinePanel(Panel):
         if restore_frame:
             s.request_frame_decode(s.frame)
         s.panorama_preview_dim = 0
+        self._panorama_active = False
+        self._panorama_key = None
         self._finish_drag(s, commit=False)
         self._reset_film()
         if s.timeline_doc is doc:
@@ -255,6 +257,7 @@ class CaptureTimelinePanel(Panel):
             s.panorama_preview_dim = 0
             if self._handle is not None:
                 self._handle.dirty("panorama_active")
+        self._sync_panorama_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
         if s.source is None:
@@ -301,13 +304,16 @@ class CaptureTimelinePanel(Panel):
         if not self._can_panorama(s):
             return
         self._panorama_active = not self._panorama_active
-        projection = self._video_clip(s)["projection"]
-        s.panorama_preview_dim = (
-            (1024 if projection == "dual_fisheye" else 2048) if self._panorama_active else 0
-        )
-        if self._panorama_active and not self._playing and self._drag != ("scrub",):
-            s.request_frame_decode(s.frame)
+        self._sync_panorama_quality(s)
         s.touch(rail=False)
+
+    def _sync_panorama_quality(self, s):
+        projection = self._video_clip(s).get("projection") if self._panorama_active else None
+        dim = {"dual_fisheye": 1024, "equirectangular": 2048}.get(projection, 0)
+        if dim != getattr(s, "panorama_preview_dim", 0):
+            s.panorama_preview_dim = dim
+            if dim and not self._playing and self._drag != ("scrub",):
+                s.request_frame_decode(s.frame)
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")

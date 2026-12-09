@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include "recording_calibration.hpp"
+#include "recording_metadata.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/session.hpp"
@@ -16,6 +18,39 @@
 namespace {
 
     using namespace lfs::slam;
+
+    TEST(CaptureMaskSlamTest, PanoramaIntrinsicsUseTheCenteredRecordingWindow) {
+        auto insv = std::make_shared<InsvMetadata>();
+        auto& maker = insv->maker.emplace();
+        maker.camera_type = "Insta360 X6";
+        maker.window_crop_info = {{1, {1000}}, {2, {1000}}, {3, {800}}, {4, {800}}, {5, {0}}, {6, {0}}};
+        auto& profile = maker.calibration_profiles.emplace_back();
+        profile.protobuf_field = 111;
+        for (int i = 0; i < 2; ++i) {
+            auto& lens = profile.lenses.emplace_back();
+            lens.width = 2000;
+            lens.height = 1000;
+            lens.lens_type = 193;
+            lens.xi = 2.4;
+            lens.fx = lens.fy = 720;
+            lens.cx = 540 + i * 1000;
+            lens.cy = 460;
+            lens.distortion_v6.emplace();
+        }
+        RecordingMetadata metadata;
+        metadata.insta360 = insv;
+        metadata.report["video_tracks"] = {{{"stream_index", 0}}, {{"stream_index", 1}}};
+
+        const auto calibrated = recordingPreviewCalibration(metadata);
+        ASSERT_TRUE(calibrated);
+        for (const auto& lens : *calibrated) {
+            EXPECT_DOUBLE_EQ(lens.cx, 0.55);
+            EXPECT_DOUBLE_EQ(lens.cy, 0.45);
+            EXPECT_DOUBLE_EQ(lens.fx, 0.9);
+        }
+        maker.window_crop_info[5] = {1};
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+    }
 
     TEST(CaptureMaskSlamTest, UnifiedMaskRejectsEveryMaskedPixelAndComposesNativeMask) {
         constexpr int kSize = 100;
