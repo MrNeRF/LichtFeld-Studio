@@ -1591,17 +1591,24 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_paint(self) -> None:
-        if self.loading:
+        if self.loading or self.source is None or self.slam_phase != "ready":
             return
-        if self.paint_scope == "static":
-            if len(self.clips) > 1:
-                self.clip_paint.pop(self.active_clip_index(), None)
-            else:
-                self.static_paint = [None, None]
-        else:
-            for lens in range(2):
-                self.frame_add.pop((lens, self.frame), None)
-                self.frame_erase.pop((lens, self.frame), None)
+        self.brush_end()
+        scope, frame = self.paint_scope, self.frame
+        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(self.lens_count))
+        if not any(buffer is not None for buffers in before for buffer in buffers):
+            return
+        after = tuple((None,) * len(buffers) for buffers in before)
+
+        def restore(owner, values):
+            for lens, buffers in enumerate(values):
+                owner._restore_brush_stroke(scope, lens, frame, buffers)
+
+        restore(self, after)
+        self._record_mask_edit(
+            "capture.btn_clear", restore, before, after,
+            sum(buffer.numel for buffers in before for buffer in buffers if buffer is not None),
+        )
         self._update_coverage()
         self.wells_rev += 1
         self.lanes_rev += 1
@@ -1685,7 +1692,10 @@ class CaptureController(SlamHandoffMixin):
 
     def _set_brush_buffers(self, scope, lens, frame, buffers):
         if scope == "static":
-            self._static_paint_for(frame, create=True)[lens] = buffers[0]
+            paint = self._static_paint_for(frame, create=True)
+            paint[lens] = buffers[0]
+            if len(self.clips) > 1 and not any(mask is not None for mask in paint):
+                self.clip_paint.pop(self._mask_clip(frame), None)
             return
         key = (lens, frame)
         for masks, buffer in zip((self.frame_add, self.frame_erase), buffers):
@@ -1766,7 +1776,10 @@ class CaptureController(SlamHandoffMixin):
             clip = self._mask_clip(self.frame)
             if self.sam_clip_enabled.get(clip, False) == enabled:
                 return
-            self.sam_clip_enabled[clip] = enabled
+            if enabled:
+                self.sam_clip_enabled[clip] = True
+            else:
+                self.sam_clip_enabled.pop(clip, None)
         elif self.mask_presets[name] == enabled:
             return
         else:
