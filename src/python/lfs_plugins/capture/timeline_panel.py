@@ -650,7 +650,9 @@ class CaptureTimelinePanel(Panel):
             if lane in ("film", "film2"):
                 lens = int(lane == "film2")
                 if lens == 0:
-                    film_rows = self._ensure_film(s, min(s.frame_count, 64))
+                    span = s.review_clip_span() if self._local_clip(s) else None
+                    frame_count = span[1] - span[0] if span is not None else s.frame_count
+                    film_rows = self._ensure_film(s, min(frame_count, 64))
                     film_slots = self._film_slots(film_rows, w, h, s.lenses[0] if s.lenses else {})
                 row = film_rows[lens] if film_rows and lens < len(film_rows) else []
                 key = (w, h, s.range_rev, self._film_revision, s.stage)
