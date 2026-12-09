@@ -1542,11 +1542,28 @@ namespace lfs::vis::gui {
                 setManualDropdownHover(manual_dropdown_option);
                 had_input = true;
             } else {
-                auto* const prev_hover = rml_context_->GetHoverElement();
-                rml_context_->ProcessMouseMove(rml_mx, rml_my, mods);
-                auto* const next_hover = rml_context_->GetHoverElement();
-                if (pointer_active || next_hover != prev_hover)
+                Rml::Element* drag_target = nullptr;
+                int drag_button = -1;
+                for (int button = 0; button < 3 && !drag_target; ++button) {
+                    if (mouse_captured_[button] && pointer_press_target_[button]) {
+                        drag_target = rml_input::pointerDragTarget(pointer_press_target_[button].get(), button);
+                        drag_button = button;
+                    }
+                }
+                if (drag_target) {
+                    Rml::Dictionary parameters;
+                    parameters["mouse_x"] = rml_mx;
+                    parameters["mouse_y"] = rml_my;
+                    parameters["captured_button"] = drag_button;
+                    drag_target->DispatchEvent(Rml::EventId::Mousemove, parameters);
                     had_input = true;
+                } else {
+                    auto* const prev_hover = rml_context_->GetHoverElement();
+                    rml_context_->ProcessMouseMove(rml_mx, rml_my, mods);
+                    auto* const next_hover = rml_context_->GetHoverElement();
+                    if (pointer_active || next_hover != prev_hover)
+                        had_input = true;
+                }
             }
         } else if (manual_dropdown_option_route) {
             if (rml_context_->GetHoverElement())
@@ -1576,7 +1593,9 @@ namespace lfs::vis::gui {
             // Mouseup goes to the hover element, and a click only when that hover
             // is still the pressed element. Outside the panel the hover is empty,
             // so deliver mouseup to the pressed element and leave the click out.
-            if (pressed && rml_context_->GetHoverElement() == nullptr) {
+            auto* const drag_target = pressed ? rml_input::pointerDragTarget(pressed.get(), button) : nullptr;
+            auto* const hover = rml_context_->GetHoverElement();
+            if (pressed && (!hover || (drag_target && hover != pressed.get()))) {
                 Rml::Dictionary parameters;
                 parameters["mouse_x"] = x;
                 parameters["mouse_y"] = y;
@@ -1588,9 +1607,12 @@ namespace lfs::vis::gui {
                 parameters["caps_lock_key"] = static_cast<int>((mods & Rml::Input::KM_CAPSLOCK) != 0);
                 parameters["num_lock_key"] = static_cast<int>((mods & Rml::Input::KM_NUMLOCK) != 0);
                 parameters["scroll_lock_key"] = static_cast<int>((mods & Rml::Input::KM_SCROLLLOCK) != 0);
-                pressed->DispatchEvent(Rml::EventId::Mouseup, parameters);
+                (drag_target ? drag_target : pressed.get())->DispatchEvent(Rml::EventId::Mouseup, parameters);
             }
-            rml_context_->ProcessMouseButtonUp(button, mods);
+            if (drag_target && hover != pressed.get())
+                rml_context_->ProcessMouseButtonCancel(button, mods);
+            else
+                rml_context_->ProcessMouseButtonUp(button, mods);
             mouse_captured_[button] = false;
             had_input = true;
         };
@@ -1693,7 +1715,7 @@ namespace lfs::vis::gui {
 
         // Forward release regardless of hover so a drag begun on the scrollbar
         // ends when the user lets go anywhere on screen.
-        for (int button = 0; button < 2; ++button) {
+        for (int button = 0; button < 3; ++button) {
             if (mouse_captured_[button] &&
                 (input.mouse_released[button] || !input.mouse_down[button])) {
                 deliver_button_up(button, rml_mx, rml_my);

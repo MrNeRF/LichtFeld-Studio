@@ -1440,6 +1440,7 @@ namespace lfs::vis::gui {
             if (registered.pointer_presses[button] == PointerPressState::Accepted)
                 registered.pointer_presses[button] = PointerPressState::Blocked;
             registered.pointer_documents[button] = nullptr;
+            registered.pointer_drag_targets[button] = nullptr;
             registered.input.mouse_down[button] = false;
             registered.input.mouse_clicked[button] = false;
             registered.input.mouse_released[button] = false;
@@ -1498,9 +1499,12 @@ namespace lfs::vis::gui {
         if (it != input_handlers_.end()) {
             if (event.GetType() == "mousedown") {
                 const int button = event.GetParameter("button", -1);
-                if (button >= 0 && button < 3 && it->second.pointer_presses[button] == PointerPressState::Accepted)
+                if (button >= 0 && button < 3 && it->second.pointer_presses[button] == PointerPressState::Accepted) {
                     if (auto* document = element->GetOwnerDocument())
                         it->second.pointer_documents[button] = document->GetObserverPtr();
+                    if (auto* target = rml_input::pointerDragTarget(element, button))
+                        it->second.pointer_drag_targets[button] = target->GetObserverPtr();
+                }
             } else if (event.GetType() == "dragstart") {
                 it->second.drag_element = element->GetObserverPtr();
                 current_drag_context_id_ = context_ids_.at(context);
@@ -1522,6 +1526,16 @@ namespace lfs::vis::gui {
             if (!accepts_text_activation_)
                 rejected_focus_.push_back(element->GetObserverPtr());
         }
+    }
+
+    Rml::Context* RmlUIManager::pointerDragOwner(SDL_Window* window) const {
+        for (const auto& [context, handler] : input_handlers_) {
+            if (handler.enabled && (handler.persistent || handler.frame == input_frame_) &&
+                contextWindow(context) == window &&
+                std::ranges::any_of(handler.pointer_drag_targets, [](const auto& target) { return bool(target); }))
+                return context;
+        }
+        return nullptr;
     }
 
     bool RmlUIManager::registerInput(Rml::Context* context, const PanelInputState& input,
@@ -1581,7 +1595,17 @@ namespace lfs::vis::gui {
         registered.exclusive = exclusive;
         registered.enabled = true;
         dispatching_input_ = true;
-        handler(passive);
+        const auto* drag_owner = std::ranges::contains(input_mouse_down_, true)
+                                     ? pointerDragOwner(contextWindow(context))
+                                     : nullptr;
+        if (drag_owner && drag_owner != context) {
+            auto masked = passive;
+            masked.mouse_x = masked.mouse_y = -1e9f;
+            std::ranges::fill(masked.mouse_down, false);
+            handler(masked);
+        } else {
+            handler(passive);
+        }
         dispatching_input_ = false;
         context = contextById(context_id);
         if (!context)
@@ -1820,10 +1844,13 @@ namespace lfs::vis::gui {
                 }
             }
         }
+        const bool may_have_pointer_drag = pointer &&
+            (event.type == SDL_EVENT_MOUSE_BUTTON_UP || std::ranges::contains(input_mouse_down_, true));
+        auto* const captured_pointer = may_have_pointer_drag ? pointerDragOwner(dispatch_window) : nullptr;
         // Compound controls can reserve a native wheel/key gesture before a
         // focused child or another context consumes it. Use current coordinates
         // for wheel input and the context's last pointer position for keys.
-        if (event.type == SDL_EVENT_MOUSE_WHEEL || event.type == SDL_EVENT_KEY_DOWN) {
+        if ((!captured_pointer && event.type == SDL_EVENT_MOUSE_WHEEL) || event.type == SDL_EVENT_KEY_DOWN) {
             std::vector<uint64_t> interceptors;
             for (const auto& [context, handler] : input_handlers_) {
                 if (contextWindow(context) == dispatch_window && handler.enabled && handler.interceptor &&
@@ -1935,6 +1962,7 @@ namespace lfs::vis::gui {
                     if (single.mouse_released[button]) {
                         current->second.pointer_presses[button] = PointerPressState::None;
                         current->second.pointer_documents[button] = nullptr;
+                        current->second.pointer_drag_targets[button] = nullptr;
                     }
             auto& remaining = current->second.input;
             remaining.input_events.clear();
@@ -1957,7 +1985,15 @@ namespace lfs::vis::gui {
                 return tracked_context_frames_[contextById(a)].order < tracked_context_frames_[contextById(b)].order;
             });
             const auto owner = input_handlers_.find(keyboard_context_);
-            if (owner != input_handlers_.end() && contextWindow(keyboard_context_) == dispatch_window && owner->second.enabled && owner->second.exclusive) {
+            if (captured_pointer) {
+                const auto& targets = input_handlers_.at(captured_pointer).pointer_drag_targets;
+                const bool owned_release = std::ranges::any_of(single.mouse_button_events, [&](const auto& button) {
+                    return !button.down && bool(targets[button.button]);
+                });
+                if (event.type == SDL_EVENT_MOUSE_MOTION || owned_release)
+                    invoke(context_ids_.at(captured_pointer));
+                result.consumed = true;
+            } else if (owner != input_handlers_.end() && contextWindow(keyboard_context_) == dispatch_window && owner->second.enabled && owner->second.exclusive) {
                 const auto exclusive_context = context_ids_.at(keyboard_context_);
                 for (const auto id : contexts) {
                     if (id == exclusive_context)
@@ -1978,6 +2014,10 @@ namespace lfs::vis::gui {
             } else {
                 for (const auto id : contexts) {
                     invoke(id);
+                    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && pointerDragOwner(dispatch_window)) {
+                        result.consumed = true;
+                        break;
+                    }
                     const auto current = input_handlers_.find(keyboard_context_);
                     if (current != input_handlers_.end() && current->second.enabled && current->second.exclusive)
                         break;
