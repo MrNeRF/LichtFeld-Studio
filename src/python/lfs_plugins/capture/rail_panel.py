@@ -243,7 +243,6 @@ class CaptureRailPanel(Panel):
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
-            "exclude_here": lambda: st().exclude_around_playhead(),
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
@@ -449,11 +448,7 @@ class CaptureRailPanel(Panel):
     # ------------------------------------------------------------------ Text helpers
     @staticmethod
     def _flow_text() -> str:
-        s = controller_mod.get()
-        if not s.capture_path:
-            return lf.ui.tr("capture.no_source")
-        stage = controller_mod.STAGES[s.stage - 1].lower()
-        return f"{s.stage}/5 · {lf.ui.tr('capture.stage_' + stage)}"
+        return controller_mod.get().flow_text()
 
     @staticmethod
     def _dev_name() -> str:

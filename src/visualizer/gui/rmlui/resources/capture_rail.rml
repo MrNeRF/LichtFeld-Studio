@@ -90,10 +90,7 @@
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:video_extractor.frames_unit</span><span class="cs-v">{{range_total}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
-        </div>
-        <div class="cs-btn-row">
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="exclude_here">@tr:capture.btn_exclude_key</button>
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="reset_range">@tr:capture.btn_reset</button>
+          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" title="@tr:capture.btn_reset"><img src="../icon/reset.png"/></button>
         </div>
         <div class="cs-suggest" data-if="suggestion_accepted">
           <span class="cs-suggest-icon">&#x25CB;</span>

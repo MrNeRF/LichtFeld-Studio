@@ -54,6 +54,20 @@ def capture_modules():
         )
 
 
+def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
+    state = SimpleNamespace(loading=False, source=None, frame_count=0, step=Mock(), touch=Mock())
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    panel._step_frame(1)
+
+    assert not panel._can_transport(state)
+    assert not panel._playing
+    state.step.assert_not_called()
+    state.touch.assert_not_called()
+
+
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
     transport.has_pending_seek.return_value = False
@@ -70,6 +84,8 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
         range_out=3.0,
         clips=[{"path": "a.mp4", "start_time": 0.0}, {"path": "b.mp4", "start_time": 2.0}],
         frame=0,
+        frame_count=90,
+        frame_preview_revision=0,
         request_frame_decode=Mock(),
         touch=Mock(),
     )
