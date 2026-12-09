@@ -143,7 +143,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
 def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, dock_width, expected_width):
     capture_timeline.lf.ui.get_ui_scale = lambda: scale
     panel = capture_timeline.CaptureTimelinePanel()
-    dock = SimpleNamespace(absolute_width=1600, absolute_height=420)
+    dock = SimpleNamespace(absolute_width=1600, absolute_height=420, set_class=Mock())
     media = Mock()
     doc = SimpleNamespace(get_element_by_id={"cs-dock": dock, "cs-media": media}.get)
     studio = SimpleNamespace(lens_count=1, timeline_mode="match", displayed=(0, None, None))
@@ -221,7 +221,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
         "cs-inset-tex": SimpleNamespace(absolute_width=0, absolute_height=0),
     }.get)
     studio = SimpleNamespace(
-        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
+        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False, clips=[],
     )
     capture_timeline.controller_mod.get = lambda: studio
 
@@ -241,3 +241,30 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     assert not panel.on_update(doc)
     inset.set_property.assert_called_once_with("display", "block")
     panel._handle.request_update.assert_called_once_with()
+
+
+def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    timeline = SimpleNamespace(absolute_left=100, absolute_width=200)
+    range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
+    studio = SimpleNamespace(
+        loading=False,
+        timeline_mode="range",
+        frame_count=4,
+        frame_times=[0.0, 1.0, 2.0, 3.0],
+        clips=[{"start_frame": 0, "frame_count": 2}, {"start_frame": 2, "frame_count": 2}],
+        active_clip_index=lambda: 0,
+        range_in=0.0,
+        range_out=4.0,
+        set_out=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+
+    def event(x):
+        return SimpleNamespace(get_parameter=lambda name, default: str(x if name == "mouse_x" else 30))
+
+    panel._on_lane_down(event(299))
+    panel._on_move(event(250))
+    panel._on_up(None)
+    studio.set_out.assert_called_once_with(0.75)

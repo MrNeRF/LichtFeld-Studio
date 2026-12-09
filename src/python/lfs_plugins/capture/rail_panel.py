@@ -247,8 +247,6 @@ class CaptureRailPanel(Panel):
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
-            "set_in_here": lambda: st().set_in(st().playhead),
-            "set_out_here": lambda: st().set_out(st().playhead),
             "exclude_here": lambda: st().exclude_around_playhead(),
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),

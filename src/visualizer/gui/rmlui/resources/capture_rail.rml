@@ -89,11 +89,9 @@
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{kept_text}}</span></div>
         </div>
+        <div class="cs-btn-row"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{kept_text}}</span></div>
         <div class="cs-btn-row">
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_in_here">@tr:capture.btn_in_key</button>
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_out_here">@tr:capture.btn_out_key</button>
           <button class="btn btn--secondary cs-tool-btn" data-event-click="exclude_here">@tr:capture.btn_exclude_key</button>
           <button class="btn btn--secondary cs-tool-btn" data-event-click="reset_range">@tr:capture.btn_reset</button>
         </div>
@@ -113,6 +111,8 @@
         <div class="cs-seg">
           <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="set_dens_all">@tr:capture.density_all</span>
           <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="set_dens_every2">@tr:capture.density_every2</span>
+        </div>
+        <div class="cs-seg">
           <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="set_dens_distance">@tr:capture.density_half_m</span>
           <span class="cs-seg-item" data-class-is-on="dens_sharpest" data-event-click="set_dens_sharpest">@tr:capture.density_sharpest</span>
         </div>
