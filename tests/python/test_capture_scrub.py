@@ -54,12 +54,12 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         studio.brush_end.assert_called_once_with()
 
 
-@pytest.mark.parametrize(("switch_source", "stage", "show_intermediate"), [
-    (True, 2, False),
-    (False, 3, False),
-    (False, 2, True),
+@pytest.mark.parametrize(("switch_source", "stage"), [
+    (True, 2),
+    (False, 3),
+    (False, 2),
 ])
-def test_capture_scrub_handles_result_after_navigation(switch_source, stage, show_intermediate):
+def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
     package = ModuleType("_capture_scrub_test")
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
     fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None))
@@ -78,6 +78,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio.stage = stage
     studio._update_coverage = Mock()
     studio.wells_rev = 0
+    studio.frame_preview_revision = 0
     studio.displayed = (-1, None, None)
 
     def finish_old_decode(*_args):
@@ -93,9 +94,9 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio.request_frame_decode(1)
     studio._drain_frame_decode()
 
-    assert studio._poll_frame_decode() == show_intermediate
-    assert studio.displayed == ((1, "old", None) if show_intermediate else (-1, None, None))
-    assert studio.wells_rev == int(show_intermediate)
+    assert not studio._poll_frame_decode()
+    assert studio.displayed == (-1, None, None)
+    assert studio.wells_rev == 0
 
     if not switch_source:
         first.read_preview.side_effect = None
@@ -105,7 +106,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
 
     assert studio._poll_frame_decode()
     assert studio.displayed == (studio.frame, "current", None)
-    assert studio.wells_rev == 1 + int(show_intermediate)
+    assert studio.wells_rev == 1
 
     if stage == 3:
         studio.frame = 0
@@ -335,7 +336,8 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
         loading=False, source=object(), source_kind="video", stage=3,
         timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
         clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
-        displayed=(50, preview, None), seek=Mock(), request_frame_decode=Mock(),
+        displayed=(50, preview, None), frame_preview_revision=0,
+        seek=Mock(), request_frame_decode=Mock(),
     )
     capture_timeline.controller_mod.get = lambda: studio
     panel._doc = SimpleNamespace(get_element_by_id=lambda _: SimpleNamespace(
@@ -347,10 +349,13 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     studio.seek.assert_called_once_with(2.0, decode_preview=False)
     panel._transport.seek.assert_called_once_with(2.0, approximate=True)
     panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview])
-    assert panel._well_image(studio, 0)[1] is preview
+    key, image, aspect = panel._well_image(studio, 0)
+    assert image is preview
+    panel._well_key[0] = key
 
     event = SimpleNamespace(get_parameter=lambda *_: "40")
     assert panel._well_norm(0, event) is None
     panel._on_up(None)
     studio.request_frame_decode.assert_called_once_with(50)
+    assert panel._well_image(studio, 0) == (key, None, aspect)
     assert panel._well_norm(0, event) is None

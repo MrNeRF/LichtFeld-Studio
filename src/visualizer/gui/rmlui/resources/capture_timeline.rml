@@ -32,15 +32,17 @@
 
     <div id="cs-lanes" class="cs-lanes">
       <div class="cs-transport">
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
-        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode">{{play_glyph}}</button>
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
+        <span class="cs-tv cs-phase" data-if="can_transport">{{capture_phase}}</span>
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
+        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode" data-attrif-disabled="!can_transport" data-attr-title="play_label" data-attr-aria-label="play_label"><img class="cs-step-icon" data-if="!playing" src="../icon/sequencer/play.png"/><img class="cs-step-icon" data-if="playing" src="../icon/sequencer/pause.png"/></button>
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
         <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
         <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
         <span class="cs-time">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}}</span>
         <span class="cs-tv cs-density-text" data-if="show_range" title="@tr:capture.range_density">{{density_text}}</span>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_range" data-event-click="exclude_here" data-attrif-disabled="!can_transport" title="@tr:capture.btn_exclude_key">X</button>
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous">&#x25C0;</button>
         <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
@@ -79,7 +81,7 @@
             <div id="cs-tex-slam" class="cs-tex"></div>
           </div>
           <div id="cs-texcol" class="cs-track-overlay">
-            <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
+            <div id="cs-playhead" class="cs-playhead" data-if="can_transport"><div class="cs-playhead-cap"></div></div>
             <div id="cs-hit" class="cs-hit" data-pointer-drag="0"></div>
             <div id="cs-inset" class="cs-inset">
               <div id="cs-inset-tex" class="cs-inset-tex"></div>

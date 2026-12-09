@@ -107,3 +107,6 @@ body { width: 100%; height: 100%; }
 .cs-error { display: flex; align-items: flex-start; gap: 6dp; font-size: 10.5dp; padding: 6dp 8dp; border-width: 1dp; }
 .cs-error-message { flex: 1; min-width: 0; }
 .cs-error-close { flex-shrink: 0; width: 20dp; height: 20dp; padding: 0; }
+
+.cs-range-reset { display: flex; align-items: center; justify-content: center; align-self: flex-end; width: 23dp; height: 20dp; padding: 0; }
+.cs-range-reset img { width: 12dp; height: 12dp; }

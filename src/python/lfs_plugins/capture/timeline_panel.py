@@ -49,6 +49,7 @@ class CaptureTimelinePanel(Panel):
         self._transport_clip = None
         self._transport_snapshot = None
         self._awaiting_exact = False
+        self._exact_preview_revision = 0
         self._film_revision = 0
         self._film = None
         self._film_n = 0
@@ -92,7 +93,10 @@ class CaptureTimelinePanel(Panel):
         b("slam_state", self._slam_state)
         b("step_back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
         b("step_fwd_label", lambda: lf.ui.tr("video_extractor.step_forward"))
-        b("play_glyph", lambda: "❚❚" if self._playing else "▶")
+        b("playing", lambda: self._playing)
+        b("can_transport", lambda: self._can_transport(st()))
+        b("play_label", lambda: lf.ui.tr("slam.pause_preview" if self._playing else "slam.resume_preview"))
+        b("capture_phase", lambda: st().flow_text())
         b("time_text", self._time_text)
         b("show_clip_selector", lambda: self._local_clip(st()) and not st().loading)
         b("can_clip_back", lambda: st().active_clip_index() > 0)
@@ -123,11 +127,12 @@ class CaptureTimelinePanel(Panel):
         b("status_text", self._status_text)
 
         events = {
-            "step_back": lambda: st().step(-1),
-            "step_fwd": lambda: st().step(1),
+            "step_back": lambda: self._step_frame(-1),
+            "step_fwd": lambda: self._step_frame(1),
             "play": self._toggle_play,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
+            "exclude_here": lambda: st().exclude_around_playhead(),
             "accept_suggestion": lambda: st().accept_suggestion(),
         }
         for name, fn in events.items():
@@ -210,17 +215,18 @@ class CaptureTimelinePanel(Panel):
 
     def on_update(self, doc):
         s = controller_mod.get()
-        if s.loading:
+        if not self._can_transport(s):
             self._playing = False
+        if s.loading:
             self._reset_film()
         if self._transport is not None:
             if (not self._uses_transport(s) or s.source is not self._transport_source or
-                    s.active_clip_index() != self._transport_clip):
+                    (not self._awaiting_exact and s.active_clip_index() != self._transport_clip)):
                 if s.source is self._transport_source and s.displayed[0] != s.frame:
                     s.request_frame_decode(s.frame)
                 self._close_transport()
                 self._playing = False
-            else:
+            elif not self._awaiting_exact:
                 self._poll_transport(s)
         if self._playing and self._transport is None and s.frame_count > 0:
             now = time.monotonic()
@@ -232,8 +238,13 @@ class CaptureTimelinePanel(Panel):
             s.seek(min(nxt, s.range_out))
             if self._playing:
                 self._request_update()
-        if self._awaiting_exact and (s.displayed[0] == s.frame or s.frame_preview_failed):
+        if self._awaiting_exact and (
+            s.frame_preview_failed or (s.displayed[0] == s.frame
+                and s.frame_preview_revision != self._exact_preview_revision)
+        ):
             self._awaiting_exact = False
+            if not s.frame_preview_failed and 0 <= s.frame < len(s.frame_times):
+                s.playhead = s.frame_times[s.frame]
             if self._handle is not None:
                 self._handle.dirty("preview_pending")
         self._cancel_stale_mask_drag(s)
@@ -299,7 +310,7 @@ class CaptureTimelinePanel(Panel):
         for lens in range(2):
             well = doc.get_element_by_id(f"cs-well-{lens}")
             if well is not None:
-                well.set_property("height", f"{wells_h:.0f}px")
+                well.set_property("height", f"{wells_h:.0f}px" if s.timeline_mode == "match" else "100%")
         self._lane_keys = {}
         self._request_update()
 
@@ -327,8 +338,11 @@ class CaptureTimelinePanel(Panel):
         if mode == "match":
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
+        if self._awaiting_exact:
+            # Keep the texture visible at release until the exact decode is published.
+            return self._well_key[lens], None, self._well_aspect[lens]
         scrub_active = self._drag is not None and self._drag[0] == "scrub"
-        snapshot = self._transport_snapshot if self._playing or scrub_active or self._awaiting_exact else None
+        snapshot = self._transport_snapshot if self._playing or scrub_active else None
         if scrub_active:
             tile = self._scrub_tile(s, lens, snapshot)
             if tile is not None:
@@ -388,7 +402,7 @@ class CaptureTimelinePanel(Panel):
                 cursor=cur,
             )
             return key, comp, aspect
-        return ("raw", s.source, idx, lens), frame, aspect
+        return ("raw", s.source, idx, lens, s.frame_preview_revision), frame, aspect
 
     def _update_wells(self, doc, s):
         for lens in range(2):
@@ -594,8 +608,7 @@ class CaptureTimelinePanel(Panel):
         self._tex[key_name].update(tensor)
         src = self._tex[key_name].rml_source
         if src != self._tex_src.get(key_name):
-            fit = "contain center" if key_name in ("film", "film2") else "fill"
-            el.set_property("decorator", f"image({src} {fit})")
+            el.set_property("decorator", f"image({src} fill)")
             self._tex_src[key_name] = src
 
     def _clear_timeline(self, doc):
@@ -789,8 +802,6 @@ class CaptureTimelinePanel(Panel):
         index = s.active_clip_index() + delta
         if 0 <= index < len(s.clips):
             self._scrub_to(s, float(s.clips[index]["start_time"]))
-            if self._uses_transport(s):
-                self._finish_transport_preview(s)
 
     def _range_handle_at(self, s, t, y, width):
         if s.timeline_mode != "range" or s.stage != 2 or self._doc is None:
@@ -827,8 +838,8 @@ class CaptureTimelinePanel(Panel):
         if handle:
             self._drag = (handle,)
             return
-        self._drag = ("scrub",)
         self._scrub_to(s, t)
+        self._drag = ("scrub",)
 
     def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
         el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None
@@ -937,7 +948,7 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
-        if drag[0] == "scrub" and self._transport is not None:
+        if drag[0] == "scrub" and self._transport is not None and not self._awaiting_exact:
             self._finish_transport_preview(s)
         elif drag[0] == "brush":
             if drag[-1][0] is s.source:
@@ -1044,16 +1055,32 @@ class CaptureTimelinePanel(Panel):
             self._playing = False
             if self._transport is not None:
                 self._transport.pause()
-        self._seek_transport(s, seconds, scrubbing=self._drag is not None and self._drag[0] == "scrub")
+        if self._drag is not None and self._drag[0] == "scrub":
+            self._seek_transport(s, seconds, scrubbing=True)
+        else:
+            s.seek(seconds, decode_preview=False)
+            self._finish_transport_preview(s)
 
     def _finish_transport_preview(self, s):
         self._awaiting_exact = True
+        self._exact_preview_revision = s.frame_preview_revision
         if self._handle is not None:
             self._handle.dirty("preview_pending")
         s.request_frame_decode(s.frame)
 
+    @staticmethod
+    def _can_transport(s):
+        return not s.loading and s.source is not None and s.frame_count > 0
+
+    def _step_frame(self, delta):
+        s = controller_mod.get()
+        if self._can_transport(s):
+            s.step(delta)
+
     def _toggle_play(self):
         s = controller_mod.get()
+        if not self._can_transport(s):
+            return
         self._playing = not self._playing
         self._play_last = time.monotonic()
         if self._uses_transport(s):

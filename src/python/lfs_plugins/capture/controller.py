@@ -177,6 +177,7 @@ class CaptureController(SlamHandoffMixin):
         self.lanes_rev = 0
         self.range_rev = 0
         self.wells_rev = 0
+        self.frame_preview_revision = 0
 
         # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
         self.mask_show = True
@@ -1059,6 +1060,12 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
+    def flow_text(self) -> str:
+        if not self.capture_path:
+            return lf.ui.tr("capture.no_source")
+        stage = STAGES[self.stage - 1].lower()
+        return f"{self.stage}/5 · {lf.ui.tr('capture.stage_' + stage)}"
+
     def open_stage(self, n: int) -> None:
         if self.loading:
             return
@@ -1160,21 +1167,17 @@ class CaptureController(SlamHandoffMixin):
         return self._accept_frame_preview(*ready)
 
     def _accept_frame_preview(self, source, index, left, right) -> bool:
-        if source is not self.source:
+        if source is not self.source or index != self.frame:
             return False
         if left is None or (source.lens_count > 1 and right is None):
-            if index != self.frame or self.frame_preview_failed:
+            if self.frame_preview_failed:
                 return False
             self.frame_preview_failed = True
             self._frame_preview_error_dismissed = False
             return True
-        # Range scrubbing can display the latest decoded image while the
-        # playhead moves. Mask controls require the exact selected frame.
-        if self.stage == 3 and index != self.frame:
-            return False
         self.displayed = (index, left, right)
-        if index == self.frame:
-            self.frame_preview_failed = False
+        self.frame_preview_failed = False
+        self.frame_preview_revision += 1
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
