@@ -287,6 +287,24 @@ def test_capture_global_mask_summary_includes_masks_on_inactive_clips(lf):
     assert studio.mask_summary(all_clips=True) == "None"
 
 
+def test_capture_eraser_on_empty_clip_does_not_create_mask_edit(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.clips = [{}, {}]
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda _frame: 0)
+    studio.paint_scope = "static"
+    studio.mask_tool = "erase"
+    studio._record_mask_edit = Mock()
+
+    studio.brush_start(0, 0.25, 0.5)
+    studio.brush_to(0, 0.75, 0.5)
+    studio.brush_end()
+
+    assert studio.clip_paint == {}
+    studio._record_mask_edit.assert_not_called()
+
+
 def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     panel._renderer = Mock()

@@ -1714,6 +1714,8 @@ class CaptureController(SlamHandoffMixin):
         scope, frame = self.paint_scope, self.frame
         label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
         before = self._brush_buffers(scope, lens, frame)
+        if scope == "static" and self.mask_tool == "erase" and before[0] is None:
+            return
         # Later strokes edit private copies so the shared undo entries stay immutable.
         self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
         self._stroke_history = (scope, lens, frame, label, before)
