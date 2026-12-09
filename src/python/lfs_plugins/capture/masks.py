@@ -37,7 +37,11 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("mask_overlay_on", lambda: state().mask_show)
     model.bind("brush_px", lambda: state().brush_px, lambda value: state().set_brush_px(float(value)))
     model.bind("mask_alpha", lambda: state().mask_alpha, lambda value: state().set_mask_alpha(float(value)))
-    model.bind_func("brush_text", lambda: str(round(state().brush_px)))
+    model.bind_func("brush_text", lambda: lf.ui.tr("capture.mask_size_pixels").format(size=round(state().brush_px)))
+    model.bind_func("brush_tool_label", lambda: lf.ui.tr(
+        "capture.mask_erase" if state().mask_tool == "erase" else "capture.mask_brush"))
+    model.bind_func("apply_mask_range_hint", lambda: lf.ui.tr(
+        "capture.mask_apply_range" if state().has_sam_edit() else "capture.err_need_sam_seed"))
     for tool in ("sam", "box", "paint", "erase"):
         model.bind_func("tool_" + tool, lambda tool=tool: state().mask_tool == tool)
         model.bind_event(f"set_tool_{tool}", lambda *_args, tool=tool: state().set_mask_tool(tool))

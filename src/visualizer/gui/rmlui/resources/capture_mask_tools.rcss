@@ -4,6 +4,18 @@
 .capture-brush-cursor.is-visible { display: block; }
 
 .capture-mask-tools { display: flex; gap: 4dp; flex-shrink: 0; min-height: 0; }
+.capture-mask-tool-picker, .capture-mask-size { display: flex; flex-direction: column; gap: 3dp; }
+.capture-mask-size-value { margin-left: auto; }
+.capture-mask-size input { width: 100%; }
+.capture-mask-propagate {
+    display: flex;
+    align-items: center;
+    gap: 4dp;
+    min-height: 23dp;
+    padding: 1dp 5dp;
+}
+.capture-mask-propagate img { width: 13dp; height: 13dp; flex-shrink: 0; }
+.cs-dock .capture-mask-propagate { max-width: 100%; }
 .capture-mask-tools-row { display: flex; align-items: center; gap: 3dp; }
 .capture-mask-tools-row input { width: 68dp; }
 .capture-mask-tools-row button { min-height: 18dp; padding: 1dp 5dp; white-space: nowrap; }

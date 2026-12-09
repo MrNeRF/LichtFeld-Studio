@@ -4382,6 +4382,7 @@
     "mask_scope_frame": "Ta klatka",
     "mask_scope_frame_hint": "Tylko bieżąca klatka i obiektyw",
     "mask_brush_size": "Brush size",
+    "mask_size_pixels": "{size} px",
     "mask_apply_range": "Apply to range",
     "mask_cancel_range": "Cancel tracking",
     "mask_clear_frame": "Clear frame",
