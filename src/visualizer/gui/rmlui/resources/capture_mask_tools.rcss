@@ -11,8 +11,9 @@
     display: flex;
     align-items: center;
     gap: 4dp;
-    min-height: 23dp;
-    padding: 1dp 5dp;
+    padding: 0 5dp;
+    white-space: nowrap;
+    font-size: 11dp;
 }
 .capture-mask-propagate img { width: 13dp; height: 13dp; flex-shrink: 0; }
 .cs-dock .capture-mask-propagate { max-width: 100%; }
@@ -26,17 +27,16 @@
 .capture-mask-options, .capture-mask-sam { display: flex; flex-wrap: wrap; align-items: center; gap: 4dp; }
 .capture-mask-options label { display: flex; align-items: center; gap: 4dp; min-height: 18dp; }
 .capture-mask-options label input { flex-shrink: 0; }
-.capture-mask-tools .capture-mask-icon {
+.capture-mask-tools .capture-mask-icon, .capture-mask-tools .capture-mask-propagate {
     display: flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
     flex-shrink: 0;
-    width: 23dp;
     height: 23dp;
     min-height: 23dp;
-    padding: 0;
 }
+.capture-mask-tools .capture-mask-icon { width: 23dp; padding: 0; }
 .capture-mask-icon img { display: block; width: 13dp; height: 13dp; }
 .capture-mask-status { font-size: 10dp; white-space: normal; }
 .cs-dock .capture-mask-options { flex-direction: column; align-items: stretch; }
