@@ -333,8 +333,9 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=Mock())
     preview = SimpleNamespace(shape=(90, 160, 3))
     studio = SimpleNamespace(
-        loading=False, source=object(), source_kind="video", stage=3,
-        timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
+        loading=False, source=SimpleNamespace(nearest_frame=lambda _lens, timestamp: round(timestamp * 25)),
+        source_kind="video", stage=3, timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
+        frame_times=[i / 25 for i in range(51)],
         clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
         displayed=(50, preview, None), frame_preview_revision=0,
         seek=Mock(), request_frame_decode=Mock(),
@@ -348,7 +349,7 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     panel._scrub_to(studio, 2.0)
     studio.seek.assert_called_once_with(2.0, decode_preview=False)
     panel._transport.seek.assert_called_once_with(2.0, approximate=True)
-    panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview])
+    panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview], timestamp=1.6)
     key, image, aspect = panel._well_image(studio, 0)
     assert image is preview
     panel._well_key[0] = key
@@ -357,5 +358,12 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     assert panel._well_norm(0, event) is None
     panel._on_up(None)
     studio.request_frame_decode.assert_called_once_with(50)
+    panel._transport.has_pending_seek.return_value = False
     assert panel._well_image(studio, 0) == (key, None, aspect)
+    target = SimpleNamespace(shape=(90, 160, 3))
+    panel._transport.snapshot.return_value = SimpleNamespace(
+        revision=2, lens_count=1, preview=[target], timestamp=2.0, error="", loading=False,
+    )
+    panel._poll_transport(studio)
+    assert panel._well_image(studio, 0)[1] is target
     assert panel._well_norm(0, event) is None

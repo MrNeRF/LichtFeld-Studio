@@ -226,7 +226,7 @@ class CaptureTimelinePanel(Panel):
                     s.request_frame_decode(s.frame)
                 self._close_transport()
                 self._playing = False
-            elif not self._awaiting_exact:
+            else:
                 self._poll_transport(s)
         if self._playing and self._transport is None and s.frame_count > 0:
             now = time.monotonic()
@@ -338,11 +338,13 @@ class CaptureTimelinePanel(Panel):
         if mode == "match":
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
-        if self._awaiting_exact:
-            # Keep the texture visible at release until the exact decode is published.
-            return self._well_key[lens], None, self._well_aspect[lens]
-        scrub_active = self._drag is not None and self._drag[0] == "scrub"
+        scrub_active = self._drag == ("scrub",) and not self._awaiting_exact
         snapshot = self._transport_snapshot if self._playing or scrub_active else None
+        if self._awaiting_exact:
+            snapshot = self._settled_proxy_preview(s)
+            if snapshot is None or lens >= snapshot.lens_count or snapshot.preview[lens] is None:
+                # The last visible texture stays in place until the target is decoded.
+                return self._well_key[lens], None, self._well_aspect[lens]
         if scrub_active:
             tile = self._scrub_tile(s, lens, snapshot)
             if tile is not None:
@@ -977,7 +979,8 @@ class CaptureTimelinePanel(Panel):
         s.seek(seconds, decode_preview=False)
         index = s.active_clip_index()
         clip = s.clips[index]
-        local_time = max(0.0, s.playhead - float(clip["start_time"]))
+        timestamp = s.frame_times[s.frame] if scrubbing else s.playhead
+        local_time = max(0.0, timestamp - float(clip["start_time"]))
         if self._transport_source is not s.source:
             self._close_transport()
             self._transport = lf.slam.RecordingPlayback()
@@ -1011,8 +1014,23 @@ class CaptureTimelinePanel(Panel):
         s.request_frame_decode(s.frame)
         s.touch(rail=False)
 
+    def _settled_proxy_preview(self, s):
+        if self._transport is None or self._transport_source is not s.source:
+            return None
+        if self._transport_clip != s.active_clip_index():
+            return None
+        snapshot = self._transport_snapshot
+        if snapshot is None or self._transport.has_pending_seek(snapshot.revision):
+            return None
+        clip_start = float(s.clips[self._transport_clip]["start_time"])
+        return snapshot if s.source.nearest_frame(0, clip_start + snapshot.timestamp) == s.frame else None
+
     def _poll_transport(self, s):
         snapshot = self._transport.snapshot()
+        if self._awaiting_exact:
+            if not snapshot.error and not snapshot.loading and snapshot.lens_count:
+                self._transport_snapshot = snapshot
+            return
         if snapshot.error:
             self._recover_transport(s)
             return
@@ -1055,10 +1073,8 @@ class CaptureTimelinePanel(Panel):
             self._playing = False
             if self._transport is not None:
                 self._transport.pause()
-        if self._drag is not None and self._drag[0] == "scrub":
-            self._seek_transport(s, seconds, scrubbing=True)
-        else:
-            s.seek(seconds, decode_preview=False)
+        self._seek_transport(s, seconds, scrubbing=True)
+        if self._drag != ("scrub",):
             self._finish_transport_preview(s)
 
     def _finish_transport_preview(self, s):
