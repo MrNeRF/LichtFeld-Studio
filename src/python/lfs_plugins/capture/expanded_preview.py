@@ -38,8 +38,8 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("panorama_label", lambda: self._timeline._panorama_label(controller_mod.get()) if self._timeline else "")
         for name, callback in (
             ("close", self._close),
-            ("back", lambda: controller_mod.get().step(-1)),
-            ("forward", lambda: controller_mod.get().step(1)),
+            ("back", lambda: self._timeline._step_frame(-1) if self._timeline else None),
+            ("forward", lambda: self._timeline._step_frame(1) if self._timeline else None),
             ("play", lambda: self._timeline._toggle_play() if self._timeline else None),
             ("panorama", lambda: self._timeline._toggle_panorama() if self._timeline else None),
         ):
@@ -82,12 +82,12 @@ class CaptureExpandedPreview(Panel):
         if not timeline or self._handle is None or self._doc is None:
             return
         s = controller_mod.get()
-        key = (tuple(timeline._well_key), timeline._panorama_active, timeline._playing,
+        urls = tuple(timeline._well_src)
+        key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count)
         if key == self._frame_key:
             return
         self._frame_key = key
-        urls = tuple(timeline._well_src)
         for lens, (old, new) in enumerate(zip(self._urls, urls)):
             if new == old:
                 continue
