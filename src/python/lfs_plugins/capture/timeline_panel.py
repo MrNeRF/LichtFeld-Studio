@@ -799,21 +799,30 @@ class CaptureTimelinePanel(Panel):
             self._transport_clip = index
             self._transport_snapshot = None
         self._awaiting_exact = False
-        if self._playing:
-            self._transport.play()
-        if scrubbing:
-            self._transport.seek(local_time, approximate=True)
-        else:
-            self._transport.seek(local_time)
+        try:
+            if self._playing:
+                self._transport.play()
+            if scrubbing:
+                self._transport.seek(local_time, approximate=True)
+            else:
+                self._transport.seek(local_time)
+        except RuntimeError:
+            if not self._transport.snapshot().error:
+                raise
+            self._recover_transport(s)
+            return
         self._request_update()
+
+    def _recover_transport(self, s):
+        self._close_transport()
+        self._playing = False
+        s.request_frame_decode(s.frame)
+        s.touch(rail=False)
 
     def _poll_transport(self, s):
         snapshot = self._transport.snapshot()
         if snapshot.error:
-            self._close_transport()
-            self._playing = False
-            s.request_frame_decode(s.frame)
-            s.touch(rail=False)
+            self._recover_transport(s)
             return
         if snapshot.loading:
             self._request_update()
