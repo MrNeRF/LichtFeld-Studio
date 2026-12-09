@@ -2124,17 +2124,6 @@ namespace lfs::slam::engine {
             }
         }
 
-        // Update landmark observability counters under brief lock.
-        {
-            std::lock_guard lock(map_.mutex);
-            for (const uint32_t id : visible_lms)
-                if (auto lm = map_.getLandmark(id))
-                    ++lm->visible_count;
-            for (const uint32_t id : found_lms)
-                if (auto lm = map_.getLandmark(id))
-                    ++lm->found_count;
-        }
-
         const size_t min_inliers = rot_prior ? 12 : 18;
         const bool have_prev = (status_ == TrackingStatus::Tracking && has_prev_frame_);
         double rot_deg = 0.0;
@@ -2146,6 +2135,17 @@ namespace lfs::slam::engine {
         const bool low_texture_ok = (!have_prev || rot_deg < 28.0) && opt.inliers >= 8 && opt.rmse_px < 1.50;
         if (opt.inliers < min_inliers && !tight_bridge_ok && !fast_turn_ok && !low_texture_ok)
             return false;
+
+        // Update landmark observability counters only after pose acceptance so failed retries do not erode fresh landmarks.
+        {
+            std::lock_guard lock(map_.mutex);
+            for (const uint32_t id : visible_lms)
+                if (auto lm = map_.getLandmark(id))
+                    ++lm->visible_count;
+            for (const uint32_t id : found_lms)
+                if (auto lm = map_.getLandmark(id))
+                    ++lm->found_count;
+        }
 
         frame.pose_cw = opt.pose_cw;
         frame.pose_valid = true;

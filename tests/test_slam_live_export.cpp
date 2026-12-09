@@ -2812,3 +2812,51 @@ TEST(SlamQualityPolish, AutoDynamicMaskDisabledByDefault) {
     const lfs::slam::Options defaults;
     EXPECT_FALSE(defaults.auto_dynamic_mask);
 }
+
+TEST(SlamQualityPolish, ExportRefusesToOverwriteSourceImagesInOutputDir) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_export_overlap_guard";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "images");
+
+    const fs::path img0 = root / "images" / "frame_000001.jpg";
+    const fs::path img1 = root / "images" / "frame_000002.jpg";
+    {
+        std::ofstream(img0, std::ios::binary) << "SOURCE_IMAGE_0";
+        std::ofstream(img1, std::ios::binary) << "SOURCE_IMAGE_1";
+    }
+
+    lfs::slam::Snapshot state;
+    state.lens_count = 1;
+    state.image_width = 640;
+    state.image_height = 480;
+    state.fx = 500.0;
+    state.fy = 500.0;
+    state.cx = 320.0;
+    state.cy = 240.0;
+
+    lfs::slam::CameraSample cam0;
+    cam0.id = 1;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 640;
+    cam0.image_height = 480;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(1.0, 0.0, 0.0);
+
+    state.cameras = {cam0, cam1};
+
+    EXPECT_THROW(lfs::slam::exportColmapDataset(state, root, 100), std::runtime_error);
+    EXPECT_TRUE(fs::is_regular_file(img0));
+    EXPECT_TRUE(fs::is_regular_file(img1));
+
+    fs::remove_all(root, ec);
+}

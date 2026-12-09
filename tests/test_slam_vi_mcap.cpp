@@ -787,4 +787,77 @@ namespace lfs::slam {
         std::filesystem::remove(tmp_mcap, ec);
     }
 
+    TEST(ViMcapTest, MonoBundleAdjustmentPreservesNonSquareFocalAspectRatio) {
+        Calibration true_cal;
+        true_cal.width = 1280;
+        true_cal.height = 720;
+        true_cal.fx = 920.0;
+        true_cal.fy = 840.0;
+        true_cal.cx = 640.0;
+        true_cal.cy = 360.0;
+        true_cal.model = Calibration::Model::Pinhole;
+        true_cal.source = "Supplied non-square calibration";
+        const auto true_cam = engine::CameraModel::fromMono(true_cal);
+        const double expected_aspect = true_cal.fx / true_cal.fy;
+
+        Calibration init_cal = true_cal;
+        init_cal.fx *= 1.06;
+        init_cal.fy *= 1.06;
+        const auto init_cam = engine::CameraModel::fromMono(init_cal);
+
+        std::vector<engine::BaPose> poses;
+        for (int i = 0; i < 6; ++i) {
+            engine::BaPose p;
+            p.kf_id = static_cast<uint32_t>(i + 1);
+            const double ang = -0.15 + 0.06 * double(i);
+            p.pose_cw.R = Eigen::AngleAxisd(ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            p.pose_cw.t = Eigen::Vector3d(-1.2 + 0.5 * double(i), 0.1 * std::sin(double(i)), 0.0);
+            p.fixed = (i == 0 || i == 5);
+            poses.push_back(p);
+        }
+
+        std::vector<engine::BaPoint> points;
+        std::vector<engine::BaEdge> edges;
+        for (int ix = -2; ix <= 2; ++ix) {
+            for (int iy = -1; iy <= 1; ++iy) {
+                for (int iz = 0; iz < 3; ++iz) {
+                    engine::BaPoint pt;
+                    pt.lm_id = static_cast<uint32_t>(points.size() + 1);
+                    pt.pos = Eigen::Vector3d(0.7 * double(ix), 0.6 * double(iy), 4.5 + 1.4 * double(iz));
+                    const int pid = static_cast<int>(points.size());
+                    points.push_back(pt);
+                    for (int ci = 0; ci < static_cast<int>(poses.size()); ++ci) {
+                        Eigen::Vector2d uv;
+                        if (true_cam.projectRig(0, poses[size_t(ci)].pose_cw * pt.pos, uv, false)) {
+                            engine::BaEdge e;
+                            e.pose_idx = ci;
+                            e.point_idx = pid;
+                            e.sensor = 0;
+                            e.pixel = uv;
+                            e.inv_var = 1.0;
+                            edges.push_back(e);
+                        }
+                    }
+                }
+            }
+        }
+        ASSERT_GT(edges.size(), 150u);
+
+        engine::BaOptions opts;
+        opts.max_iterations = 20;
+        opts.second_pass_iterations = 10;
+        opts.optimize_mono_intrinsics = true;
+        opts.optimize_principal_point = false;
+        opts.optimize_distortion = false;
+
+        engine::CameraModel refined;
+        const auto stats = engine::optimizeBundleAdjustment(init_cam, poses, points, edges, {}, opts, {}, &refined);
+        ASSERT_TRUE(stats.applied);
+        EXPECT_LT(stats.final_cost, stats.initial_cost * 0.05);
+        const auto& rc = refined.monoCalibration();
+        EXPECT_NEAR(rc.fx / rc.fy, expected_aspect, 1e-6);
+        EXPECT_NEAR(rc.fx, true_cal.fx, 15.0);
+        EXPECT_NEAR(rc.fy, true_cal.fy, 15.0);
+    }
+
 } // namespace lfs::slam
