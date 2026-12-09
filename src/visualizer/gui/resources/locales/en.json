@@ -2569,6 +2569,7 @@
   "video_extractor": {
     "title": "Extract Frames from Video",
     "select_preview": "Select a video file to preview",
+    "panorama_preview": "360° view",
     "step_backward": "Step backward",
     "step_forward": "Step forward",
     "pause": "Pause (Space)",

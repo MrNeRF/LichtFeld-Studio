@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Extraire des images d'une vidéo",
     "select_preview": "Sélectionnez une vidéo pour l'aperçu",
+    "panorama_preview": "Vue à 360°",
     "step_backward": "Image précédente",
     "step_forward": "Image suivante",
     "pause": "Pause (Espace)",

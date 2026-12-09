@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "동영상에서 프레임 추출",
     "select_preview": "미리보기할 동영상 파일 선택",
+    "panorama_preview": "360° 보기",
     "step_backward": "이전 프레임",
     "step_forward": "다음 프레임",
     "pause": "일시정지 (스페이스)",

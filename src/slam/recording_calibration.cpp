@@ -3,6 +3,7 @@
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "vi_mcap.hpp"
+#include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -165,6 +166,86 @@ namespace lfs::slam {
         return false;
     }
 
+    std::array<float, 2> RecordingPreviewLens::project(const std::array<float, 3>& ray) const {
+        const auto& m = lens_from_view;
+        const double z = m[6] * ray[0] + m[7] * ray[1] + m[8] * ray[2];
+        const double denominator = z + xi;
+        const double x = (m[0] * ray[0] + m[1] * ray[1] + m[2] * ray[2]) / denominator;
+        const double y = (m[3] * ray[0] + m[4] * ray[1] + m[5] * ray[2]) / denominator;
+        const double r2 = x * x + y * y;
+        const double r4 = r2 * r2;
+        const auto& d = distortion;
+        const double radial = 1.0 + r2 * (d[0] + r2 * (d[1] + r2 * (d[2] + r2 * (d[3] + r2 * d[4]))));
+        const double px = d[5] + r2 * d[7];
+        const double py = d[6] + r2 * d[8];
+        const double xy2 = 2.0 * x * y;
+        const double u = x * radial + (r2 + 2.0 * x * x) * px + xy2 * py + r2 * d[9] + r4 * d[11];
+        const double v = y * radial + (r2 + 2.0 * y * y) * py + xy2 * px + r2 * d[10] + r4 * d[12];
+        return {static_cast<float>(cx + fx * u), static_cast<float>(cy + fy * v)};
+    }
+
+    std::shared_ptr<const RecordingPreviewCalibration> recordingPreviewCalibration(const RecordingMetadata& metadata) {
+        if (!metadata.insta360 || !metadata.insta360->maker)
+            return {};
+        const auto& maker = *metadata.insta360->maker;
+        // The lens ordering, rotation and window mapping below are qualified
+        // for the X6 standard dual-track recording with lens type 193.
+        if (maker.camera_type != "Insta360 X6")
+            return {};
+        const auto& tracks = metadata.report.at("video_tracks");
+        if (tracks.size() != 2 || tracks[0].at("stream_index") != 0 || tracks[1].at("stream_index") != 1)
+            return {};
+        const auto field = [&](const uint32_t key) {
+            const auto it = maker.window_crop_info.find(key);
+            return it != maker.window_crop_info.end() && it->second.size() == 1 ? it->second.front() : 0;
+        };
+        const auto sensor = field(1);
+        const auto window = field(3);
+        if (sensor == 0 || sensor != field(2) || window == 0 || window != field(4) ||
+            window > sensor || sensor > 65536 || field(5) != 0 || field(6) != 0)
+            return {};
+
+        const auto profile = std::ranges::find(maker.calibration_profiles, 111u,
+                                               &InsvCalibrationProfile::protobuf_field);
+        if (profile == maker.calibration_profiles.end() || profile->lenses.size() != 2)
+            return {};
+
+        RecordingPreviewCalibration result;
+        for (size_t i = 0; i < result.size(); ++i) {
+            const auto& lens = profile->lenses[i];
+            if (!lens.distortion_v6 || lens.lens_type != 193 || lens.xi <= 1.0 ||
+                lens.width != 2 * static_cast<int>(sensor) || lens.height != static_cast<int>(sensor))
+                return {};
+            const double sensor_size = static_cast<double>(sensor);
+            const double window_size = static_cast<double>(window);
+            const double cx = (lens.cx - static_cast<double>(i) * sensor_size) / sensor_size;
+            const double cy = lens.cy / sensor_size;
+            if (!(cx > 0.4 && cx < 0.6 && cy > 0.4 && cy < 0.6))
+                return {};
+
+            constexpr double deg = std::numbers::pi_v<double> / 180.0;
+            const double sign = i == 0 ? 1.0 : -1.0;
+            const Eigen::Matrix3d axes = Eigen::Vector3d{sign, -1.0, -sign}.asDiagonal();
+            const Eigen::Matrix3d rotation =
+                (Eigen::AngleAxisd(-(lens.roll - 90.0) * deg, Eigen::Vector3d::UnitZ()) *
+                 Eigen::AngleAxisd(-lens.yaw * deg, Eigen::Vector3d::UnitX()) *
+                 Eigen::AngleAxisd(-lens.pitch * deg, Eigen::Vector3d::UnitY()))
+                    .toRotationMatrix() *
+                axes;
+            auto& out = result[i];
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    out.lens_from_view[3 * row + col] = rotation(row, col);
+            out.distortion = *lens.distortion_v6;
+            out.xi = lens.xi;
+            out.fx = lens.fx / window_size;
+            out.fy = lens.fy / window_size;
+            out.cx = cx;
+            out.cy = cy;
+        }
+        return std::make_shared<const RecordingPreviewCalibration>(std::move(result));
+    }
+
     std::vector<RecordingLensProfile> recordingLensProfiles(const RecordingMetadata& metadata) {
         std::vector<RecordingLensProfile> output;
         if (metadata.insta360 && metadata.insta360->maker) {
@@ -173,6 +254,8 @@ namespace lfs::slam {
                     continue;
                 for (size_t i = 0; i < profile.lenses.size(); ++i) {
                     const auto& lens = profile.lenses[i];
+                    if (lens.distortion_v6)
+                        continue; // V6 coefficients cannot enter the tracking projection.
                     RecordingLensProfile p;
                     p.id = "insta360:" + profile.field_name + ":" + std::to_string(i);
                     p.name = profile.field_name;

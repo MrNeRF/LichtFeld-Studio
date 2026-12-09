@@ -244,6 +244,7 @@ namespace lfs::slam {
                 clip.width = tl.width;
                 clip.height = tl.height;
                 clip.stream_indices = tl.stream_indices;
+                clip.preview = meta.clip_previews.empty() ? recordingPreviewInfo(meta) : std::move(meta.clip_previews[ci]);
 
                 std::error_code sz_ec;
                 const auto fsz = lfs::core::native_fs::file_size(video_paths[ci], sz_ec);

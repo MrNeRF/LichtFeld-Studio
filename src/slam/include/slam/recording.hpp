@@ -2,13 +2,34 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace lfs::slam {
+    struct RecordingPreviewLens {
+        // Row-major transform from the viewer direction to lens coordinates.
+        std::array<double, 9> lens_from_view;
+        std::array<double, 13> distortion;
+        double xi;
+        double fx, fy, cx, cy; // Normalized to the decoded lens rectangle.
+
+        [[nodiscard]] std::array<float, 2> project(const std::array<float, 3>& ray) const;
+    };
+
+    using RecordingPreviewCalibration = std::array<RecordingPreviewLens, 2>;
+
+    struct RecordingPreviewInfo {
+        std::string color;
+        std::string hdr_type;
+        std::string projection;
+        std::shared_ptr<const RecordingPreviewCalibration> calibration;
+    };
+
     enum class CameraVendor { Auto,
                               DJI,
                               Insta360 };

@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Frames aus Video extrahieren",
     "select_preview": "Videodatei zur Vorschau auswählen",
+    "panorama_preview": "360°-Ansicht",
     "step_backward": "Schritt zurück",
     "step_forward": "Schritt vorwärts",
     "pause": "Pause (Leertaste)",

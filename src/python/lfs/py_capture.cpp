@@ -360,6 +360,9 @@ namespace lfs::python {
                     d["height"] = c.height;
                     d["fps"] = c.fps;
                     d["size_bytes"] = c.size_bytes;
+                    d["color"] = c.preview.color;
+                    d["hdr_type"] = c.preview.hdr_type;
+                    d["projection"] = c.preview.projection;
                     out.append(d);
                 }
                 return out;

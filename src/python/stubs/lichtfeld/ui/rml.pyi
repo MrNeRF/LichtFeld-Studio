@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from typing import overload
 
+import lichtfeld.capture
+
 
 class RmlContext:
     def create_data_model(self, name: str) -> object: ...
@@ -24,6 +26,10 @@ class RmlEvent:
 
 class RmlElement:
     def get_element_by_id(self, arg: str, /) -> object: ...
+
+    def set_capture_panorama(self, source: lichtfeld.capture.CaptureSource, clip: int, left: str, right: str) -> None: ...
+
+    def reset_capture_panorama(self) -> None: ...
 
     def query_selector_all(self, arg: str, /) -> list: ...
 

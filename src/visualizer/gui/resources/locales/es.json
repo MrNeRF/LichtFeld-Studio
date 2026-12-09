@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Extraer fotogramas de video",
     "select_preview": "Seleccione un archivo de video para previsualizar",
+    "panorama_preview": "Vista de 360°",
     "step_backward": "Fotograma anterior",
     "step_forward": "Fotograma siguiente",
     "pause": "Pausar (Espacio)",

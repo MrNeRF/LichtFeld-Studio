@@ -2571,6 +2571,7 @@
   "video_extractor": {
     "title": "Estrai fotogrammi da video",
     "select_preview": "Seleziona un video per l'anteprima",
+    "panorama_preview": "Vista a 360°",
     "step_backward": "Fotogramma precedente",
     "step_forward": "Fotogramma successivo",
     "pause": "Pausa (Spazio)",

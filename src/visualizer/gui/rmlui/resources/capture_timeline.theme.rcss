@@ -19,3 +19,6 @@
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
 .cs-spinner > progress, .cs-spinner > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
+.cs-preview-badge { background-color: @{surface}; color: @{text_dim}; border-radius: @{radius.control}dp; }
+.cs-panorama-toggle.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
+.cs-panorama { background-color: @{background}; }

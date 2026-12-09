@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "从视频提取帧",
     "select_preview": "选择视频文件以预览",
+    "panorama_preview": "360° 视图",
     "step_backward": "上一帧",
     "step_forward": "下一帧",
     "pause": "暂停（空格）",

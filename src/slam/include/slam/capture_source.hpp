@@ -54,6 +54,7 @@ namespace lfs::slam {
         double fps = 30.0;
         uint64_t size_bytes = 0;
         std::vector<int> stream_indices;
+        RecordingPreviewInfo preview;
     };
 
     struct CaptureOdometryData {

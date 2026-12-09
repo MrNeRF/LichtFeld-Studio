@@ -1,0 +1,332 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "gui/rmlui/elements/panorama_preview_element.hpp"
+#include "rendering/environment_math.hpp"
+
+#include <RmlUi/Core/Event.h>
+#include <RmlUi/Core/RenderManager.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace lfs::vis::gui {
+
+    namespace {
+        using rendering::envmath::kPi;
+
+        float smoothTransition(const float x) {
+            const float t = std::clamp(x, 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        }
+
+        float planetFraction(const float fov) {
+            return smoothTransition((fov - kPi) / (0.65f * kPi));
+        }
+
+        struct Sample {
+            Rml::Vector2f position;
+            Rml::Vector2f uv;
+        };
+
+        // Split triangles crossing the longitude seam so a clamped texture
+        // samples the adjacent edges instead of interpolating across the frame.
+        void addTriangle(Rml::Mesh& mesh, std::array<Sample, 3> samples, const int rotation) {
+            const auto emit = [&](const Sample* vertices, const int count, const float shift) {
+                if (count < 3)
+                    return;
+                const int start = static_cast<int>(mesh.vertices.size());
+                for (int i = 0; i < count; ++i) {
+                    const auto& sample = vertices[i];
+                    const float u = sample.uv.x - shift;
+                    const float v = sample.uv.y;
+                    auto uv = Rml::Vector2f{u, v};
+                    switch (rotation) {
+                    case 90: uv = {1.0f - v, u}; break;
+                    case 180: uv = {1.0f - u, 1.0f - v}; break;
+                    case 270: uv = {v, 1.0f - u}; break;
+                    }
+                    mesh.vertices.push_back({sample.position, {255, 255, 255, 255}, uv});
+                }
+                for (int i = 1; i + 1 < count; ++i)
+                    mesh.indices.insert(mesh.indices.end(), {start, start + i, start + i + 1});
+            };
+
+            const auto [lo, hi] = std::ranges::minmax_element(samples, {}, [](const Sample& s) { return s.uv.x; });
+            if (hi->uv.x - lo->uv.x <= 0.5f) {
+                emit(samples.data(), 3, 0.0f);
+                return;
+            }
+
+            for (auto& sample : samples)
+                if (sample.uv.x < 0.5f)
+                    sample.uv.x += 1.0f;
+
+            for (const bool right : {false, true}) {
+                std::array<Sample, 4> clipped;
+                int count = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const auto& a = samples[i];
+                    const auto& b = samples[(i + 1) % 3];
+                    const bool inside_a = right ? a.uv.x >= 1.0f : a.uv.x < 1.0f;
+                    const bool inside_b = right ? b.uv.x >= 1.0f : b.uv.x < 1.0f;
+                    if (inside_a)
+                        clipped[count++] = a;
+                    if (inside_a != inside_b) {
+                        const float t = (1.0f - a.uv.x) / (b.uv.x - a.uv.x);
+                        clipped[count++] = {a.position + (b.position - a.position) * t,
+                                            {1.0f, std::lerp(a.uv.y, b.uv.y, t)}};
+                    }
+                }
+                emit(clipped.data(), count, right ? 1.0f : 0.0f);
+            }
+        }
+
+        using rendering::envmath::Vec3;
+        struct RaySample {
+            Rml::Vector2f position;
+            Vec3 ray;
+            Rml::Vector2f uv;
+        };
+
+        // Display-only projection for an opposed pair of circular fisheyes.
+        // Cut the mesh at the lens boundary; neither image samples across it.
+        void addLensTriangle(Rml::Mesh& mesh, const std::array<RaySample, 3>& triangle, const int lens,
+                             const slam::RecordingPreviewLens* calibration) {
+            constexpr float overlap = 0.06f;
+            constexpr float effective_half_fov = 0.5f * kPi + 0.065f;
+            const float sign = lens == 0 ? -1.0f : 1.0f;
+            const auto emit = [&](const RaySample& sample) {
+                const auto& ray = sample.ray;
+                const float radial = std::hypot(ray.x, ray.y);
+                const float forward = sign * ray.z;
+                const float angle = std::atan2(radial, forward);
+                const float scale = radial > 0.0f ? 0.485f * angle / (effective_half_fov * radial) : 0.0f;
+                auto uv = Rml::Vector2f{0.5f - sign * ray.x * scale, 0.5f - ray.y * scale};
+                if (calibration) {
+                    // Clipped vertices interpolate chord positions in ray space.
+                    const auto unit = rendering::envmath::normalized(ray);
+                    const auto point = calibration->project({unit.x, unit.y, unit.z});
+                    uv = {point[0], point[1]};
+                }
+                const float opacity = lens == 0 ? 1.0f : std::clamp((forward + overlap) / (2.0f * overlap), 0.0f, 1.0f);
+                const auto alpha = static_cast<unsigned char>(std::lround(255.0f * opacity));
+                mesh.vertices.push_back({sample.position, {alpha, alpha, alpha, alpha}, uv});
+            };
+
+            const auto clip = [&](const std::span<const RaySample> polygon, const float boundary,
+                                  const float direction, std::array<RaySample, 5>& output) {
+                size_t count = 0;
+                for (size_t i = 0; i < polygon.size(); ++i) {
+                    const auto& a = polygon[i];
+                    const auto& b = polygon[(i + 1) % polygon.size()];
+                    const float sa = direction * (sign * a.ray.z - boundary);
+                    const float sb = direction * (sign * b.ray.z - boundary);
+                    if (sa >= 0.0f)
+                        output[count++] = a;
+                    if ((sa >= 0.0f) != (sb >= 0.0f)) {
+                        const float t = sa / (sa - sb);
+                        output[count++] = {a.position + (b.position - a.position) * t,
+                                           rendering::envmath::mix(a.ray, b.ray, t),
+                                           {}};
+                    }
+                }
+                return std::span<const RaySample>{output.data(), count};
+            };
+            const auto emitPolygon = [&](const std::span<const RaySample> polygon) {
+                if (polygon.size() < 3)
+                    return;
+                const int start = static_cast<int>(mesh.vertices.size());
+                for (const auto& sample : polygon)
+                    emit(sample);
+                const int end = static_cast<int>(mesh.vertices.size());
+                for (int i = start + 1; i + 1 < end; ++i)
+                    mesh.indices.insert(mesh.indices.end(), {start, i, i + 1});
+            };
+
+            std::array<RaySample, 5> visible;
+            const auto polygon = clip(triangle, -overlap, 1.0f, visible);
+            if (lens == 0) {
+                emitPolygon(polygon);
+            } else {
+                // Split exactly where the base lens ends. Across that edge the
+                // overlay must already be opaque, even on coarse mesh triangles.
+                std::array<RaySample, 5> region;
+                emitPolygon(clip(polygon, overlap, -1.0f, region));
+                emitPolygon(clip(polygon, overlap, 1.0f, region));
+            }
+        }
+
+        std::array<Rml::Mesh, 2> panoramaMeshes(Rml::Vector2f size, float yaw, float pitch, float fov,
+                                                int rotation, bool dual,
+                                                const slam::RecordingPreviewCalibration* calibration) {
+            using namespace rendering::envmath;
+            constexpr int columns = 64;
+            constexpr int rows = 32;
+            constexpr float perspective_end = 0.5f * kPi;
+            constexpr float stereo_end = (140.0f / 180.0f) * kPi;
+            const float stereo = smoothTransition((fov - perspective_end) / (stereo_end - perspective_end));
+            const float planet = planetFraction(fov);
+            const float axis = std::lerp(std::max(size.x, size.y), std::min(size.x, size.y), planet);
+            const float span_x = size.x / axis;
+            const float span_y = size.y / axis;
+            const float perspective_scale = std::tan(std::min(fov, perspective_end) * 0.5f);
+            const float stereo_scale = std::tan(std::max(fov, stereo_end) * 0.25f);
+            const float cp = std::cos(pitch);
+            const float sp = std::sin(pitch);
+            const float cy = std::cos(yaw);
+            const float sy = std::sin(yaw);
+
+            std::vector<RaySample> samples;
+            samples.reserve((columns + 1) * (rows + 1));
+            for (int row = 0; row <= rows; ++row) {
+                const float v = float(row) / rows;
+                const float y = (1.0f - 2.0f * v) * span_y;
+                for (int col = 0; col <= columns; ++col) {
+                    const float u = float(col) / columns;
+                    const float x = (2.0f * u - 1.0f) * span_x;
+                    // Interpolate ray angles, keeping the image continuous as we
+                    // leave the perspective range and point toward the nadir.
+                    const float radius = std::hypot(x, y);
+                    const float angle = std::lerp(std::atan(radius * perspective_scale),
+                                                  2.0f * std::atan(radius * stereo_scale), stereo);
+                    const float radial_scale = radius > 0.0f ? std::sin(angle) / radius : 0.0f;
+                    const float forward = std::cos(angle);
+                    const auto ray = rotateAroundYCosSin(
+                        {x * radial_scale, y * radial_scale * cp + forward * sp,
+                         y * radial_scale * sp - forward * cp},
+                        cy, sy);
+                    const auto uv = dual ? EquirectUv{} : equirectUvForDirection(ray);
+                    samples.push_back({{u * size.x, v * size.y}, ray, {uv.u, uv.v}});
+                }
+            }
+
+            std::array<Rml::Mesh, 2> meshes;
+            const auto emit = [&](int a, int b, int c) {
+                const std::array triangle{samples[a], samples[b], samples[c]};
+                if (dual) {
+                    for (int i = 0; i < 2; ++i)
+                        addLensTriangle(meshes[i], triangle, i, calibration ? &(*calibration)[i] : nullptr);
+                } else {
+                    std::array<Sample, 3> projected;
+                    for (int i = 0; i < 3; ++i)
+                        projected[i] = {triangle[i].position, triangle[i].uv};
+                    addTriangle(meshes[0], projected, rotation);
+                }
+            };
+            for (int row = 0; row < rows; ++row) {
+                for (int col = 0; col < columns; ++col) {
+                    const int top = row * (columns + 1) + col;
+                    const int bottom = top + columns + 1;
+                    emit(top, top + 1, bottom);
+                    emit(top + 1, bottom + 1, bottom);
+                }
+            }
+            return meshes;
+        }
+    } // namespace
+
+    PanoramaPreviewElement::PanoramaPreviewElement(const Rml::String& tag) : Element(tag) {
+        AddEventListener(Rml::EventId::Mousescroll, this);
+    }
+
+    PanoramaPreviewElement::~PanoramaPreviewElement() {
+        RemoveEventListener(Rml::EventId::Mousescroll, this);
+    }
+
+    void PanoramaPreviewElement::ProcessEvent(Rml::Event& event) {
+        const float wheel = event.GetParameter("wheel_delta_y", 0.0f);
+        if (!std::isfinite(wheel) || wheel == 0.0f)
+            return;
+        const float previous_planet = planetFraction(fov_);
+        // A wheel notch changes image scale by a constant ratio in the
+        // stereographic range, where equal FOV steps would accelerate zoom.
+        const float scale = std::tan(fov_ * 0.25f) * std::exp(wheel * 0.12f);
+        fov_ = std::clamp(4.0f * std::atan(scale), 0.40f, kPi * (320.0f / 180.0f));
+        const float tilt = (planetFraction(fov_) - previous_planet) * (0.5f * kPi);
+        pitch_ = std::clamp(pitch_ - tilt, -0.5f * kPi, 0.5f * kPi);
+        dirty_ = true;
+        event.StopPropagation();
+        if (on_view_changed)
+            on_view_changed();
+    }
+
+    void PanoramaPreviewElement::setSource(const Rml::String& source, const int rotation) {
+        if (source_ != source)
+            source_ = source;
+        if (dual_ || rotation_ != rotation) {
+            dual_ = false;
+            rotation_ = rotation;
+            dirty_ = true;
+        }
+    }
+
+    void PanoramaPreviewElement::setLenses(
+        const std::array<Rml::String, 2>& sources,
+        const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration) {
+        lenses_ = sources;
+        if (!dual_ || calibration_ != calibration) {
+            dual_ = true;
+            calibration_ = calibration;
+            dirty_ = true;
+        }
+    }
+
+    void PanoramaPreviewElement::resetView() {
+        yaw_ = pitch_ = 0.0f;
+        fov_ = 1.4f;
+        dirty_ = true;
+    }
+
+    void PanoramaPreviewElement::OnResize() { dirty_ = true; }
+
+    void PanoramaPreviewElement::OnRender() {
+        auto* const manager = GetRenderManager();
+        const auto size = GetBox().GetSize(Rml::BoxArea::Content);
+        if (!manager || size.x <= 0.0f || size.y <= 0.0f ||
+            (dual_ ? lenses_[0].empty() || lenses_[1].empty() : source_.empty()))
+            return;
+        if (dirty_) {
+            auto meshes = panoramaMeshes(size, yaw_, pitch_, fov_, rotation_, dual_, calibration_.get());
+            for (size_t i = 0; i < meshes.size(); ++i)
+                geometry_[i] = meshes[i].indices.empty() ? Rml::Geometry{} : manager->MakeGeometry(std::move(meshes[i]));
+            dirty_ = false;
+        }
+        const auto offset = GetAbsoluteOffset(Rml::BoxArea::Content);
+        for (size_t i = 0; i < (dual_ ? lenses_.size() : 1); ++i) {
+            if (const auto texture = manager->LoadTexture(dual_ ? lenses_[i] : source_))
+                geometry_[i].Render(offset, texture);
+        }
+    }
+
+    void PanoramaPreviewElement::ProcessDefaultAction(Rml::Event& event) {
+        Element::ProcessDefaultAction(event);
+        const auto id = event.GetId();
+        const Rml::Vector2f position{event.GetParameter("mouse_x", 0.0f),
+                                     event.GetParameter("mouse_y", 0.0f)};
+        if (id == Rml::EventId::Mousedown && event.GetParameter("button", 0) == 0) {
+            pointer_ = position;
+            return;
+        }
+        if (id == Rml::EventId::Drag) {
+            const auto delta = position - std::exchange(pointer_, position);
+            const auto size = GetBox().GetSize(Rml::BoxArea::Content);
+            const float scale = std::min(fov_, kPi * 0.67f) / std::max({size.x, size.y, 1.0f});
+            yaw_ = std::remainder(yaw_ + delta.x * scale, 2.0f * kPi);
+            pitch_ = std::clamp(pitch_ + delta.y * scale, -0.5f * kPi, 0.5f * kPi);
+        } else if (id == Rml::EventId::Dblclick) {
+            resetView();
+        } else {
+            return;
+        }
+        dirty_ = true;
+        event.StopPropagation();
+        if (on_view_changed)
+            on_view_changed();
+    }
+
+} // namespace lfs::vis::gui

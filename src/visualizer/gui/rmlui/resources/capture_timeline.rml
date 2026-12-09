@@ -7,7 +7,20 @@
   <div id="cs-dock" class="cs-dock">
 
     <div id="cs-media" class="cs-media">
-      <div class="cs-wells">
+      <div class="cs-preview-chrome" data-if="show_video_chrome">
+        <span class="cs-preview-badge" data-if="has_video_color" data-attr-title="video_color_detail">{{video_color}}</span>
+        <span class="cs-preview-badge" data-if="has_video_projection">{{video_projection}}</span>
+        <span class="cs-spacer"></span>
+        <button class="btn btn--secondary cs-panorama-toggle" data-if="can_panorama"
+                data-event-click="panorama" data-class-active="panorama_active"
+                data-attr-aria-pressed="panorama_active" title="@tr:video_extractor.panorama_preview"
+                data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+      </div>
+      <div class="cs-panorama-view" data-if="panorama_active">
+        <panorama-preview id="cs-panorama" class="cs-panorama"/>
+        <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+      </div>
+      <div class="cs-wells" data-if="!panorama_active">
         <div id="cs-well-0" class="cs-well">
           <span class="cs-well-label">{{lens0_label}}</span>
           <div id="cs-img-0" class="cs-well-img"></div>

@@ -27,6 +27,7 @@ namespace lfs::slam {
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::optional<DjiRecordingIdentity> dji_identity;
         nlohmann::json report;
+        std::vector<RecordingPreviewInfo> clip_previews;
     };
 
     struct ClipTimelineEntry {
@@ -48,6 +49,8 @@ namespace lfs::slam {
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
         double fallback_fps = 30.0);
+
+    [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});

@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Wyodrębnij klatki z wideo",
     "select_preview": "Wybierz plik wideo do podglądu",
+    "panorama_preview": "Widok 360°",
     "step_backward": "Klatka wstecz",
     "step_forward": "Klatka do przodu",
     "pause": "Pauza (Spacja)",
