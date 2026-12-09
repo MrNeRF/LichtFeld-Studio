@@ -142,6 +142,7 @@ namespace lfs::python {
             .def_rw("out_time", &io::CaptureRange::out_time)
             .def_rw("excluded_spans", &io::CaptureRange::excluded_spans)
             .def_rw("density", &io::CaptureRange::density)
+            .def_rw("clip_density", &io::CaptureRange::clip_density)
             .def_rw("every_n", &io::CaptureRange::every_n)
             .def_rw("min_distance_m", &io::CaptureRange::min_distance_m)
             .def_rw("min_angle_deg", &io::CaptureRange::min_angle_deg)
@@ -435,6 +436,7 @@ namespace lfs::python {
             .def("compute_sharpness", [](const slam::CaptureSource& s, const size_t lens, const int max_dim, const int stride, const size_t first, const size_t stop) {
                     nb::gil_scoped_release release;
                     return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
+            .def("select_frames", &slam::CaptureSource::selectFrames, nb::arg("range"), nb::arg("lens") = size_t(0), nb::call_guard<nb::gil_scoped_release>())
             .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality) {
                     slam::CaptureExportResult res;
                     {

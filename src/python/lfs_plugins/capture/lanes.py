@@ -311,7 +311,7 @@ class LaneRenderer:
                     self._set_px(buf, w, x0, y, self.warning, 1.0)
                     self._set_px(buf, w, x1, y, self.warning, 1.0)
 
-        if show_handles and studio.density != "all":
+        if show_handles and studio.active_density != "all":
             times = studio.frame_times
             columns = {
                 self._x(times[index], d, w, t0)

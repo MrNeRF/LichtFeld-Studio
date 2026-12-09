@@ -316,11 +316,11 @@ def test_capture_range_draws_ticks_for_kept_frames(capture_timeline):
     ))
     studio = SimpleNamespace(
         duration=2.0, range_in=0.0, range_out=2.0, excluded=[],
-        suggestion=None, density="all", frame_times=[0.0, 0.5, 1.0, 1.5],
+        suggestion=None, active_density="all", frame_times=[0.0, 0.5, 1.0, 1.5],
         kept_indices=lambda: [0, 2], review_clip_span=lambda: None,
     )
     base = renderer.range_bytes(studio, 40, 12)
-    studio.density = "every2"
+    studio.active_density = "every2"
     sampled = renderer.range_bytes(studio, 40, 12)
     kept_pixel = (7 * 40 + 20) * 4
     dropped_pixel = (7 * 40 + 10) * 4

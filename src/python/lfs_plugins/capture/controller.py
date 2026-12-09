@@ -23,7 +23,6 @@ from . import preferences as prefs
 from .camera_director import (
     CameraDirector,
     _default_export_dir,
-    _interp1d,
     _rgb255,
     _smooth,
     _work_root,
@@ -414,7 +413,7 @@ class CaptureController(SlamHandoffMixin):
             return
         has_edits = source is not None and (
             (self.slam_phase == "done" and self.handoff_phase != "handed_off")
-            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all"
+            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
             or self.mask_presets != self._default_mask_presets(self.is_fisheye)
             or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
             or self._active_range_job_lens is not None or any(x is not None for x in self.static_paint)
@@ -943,10 +942,7 @@ class CaptureController(SlamHandoffMixin):
                     except Exception:
                         self.sharpness = []
                         self.lanes_rev += 1
-                    sharpness_selection_changed = bool(self.sharpness) and self.density == "sharpest"
-                    if sharpness_selection_changed:
-                        self.range_rev += 1
-                    self.touch(rail=sharpness_selection_changed)
+                    self.touch(rail=False)
                     changed = True
                 elif not self.loading:
                     self._start_preview_analysis()
@@ -1265,21 +1261,37 @@ class CaptureController(SlamHandoffMixin):
         self._sync_range_fields()
         self.touch()
 
+    @property
+    def active_density(self) -> str:
+        if not self.clips:
+            return self.density
+        first = int(self.clips[self.active_clip_index()]["start_frame"])
+        return "every2" if any(start == first for start, _ in self.capture_range.clip_density) else "all"
+
     def set_density(self, mode: str) -> None:
-        if self.loading:
+        if self.loading or self.source is None:
             return
-        self.density = mode
-        if mode == "every2":
-            self.capture_range.density = lf.capture.CaptureDensityMode.EVERY_NTH
+        modes = lf.capture.CaptureDensityMode
+        if mode not in ("all", "every2") and not (
+            mode == "distance" and self.odometry and self.odometry.get("times_s")
+        ):
+            return
+        if self.clips:
+            if mode == "distance":
+                return
+            first = int(self.clips[self.active_clip_index()]["start_frame"])
+            overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
+            if mode == "every2":
+                overrides[first] = modes.EVERY_NTH
             self.capture_range.every_n = 2
-        elif mode == "distance":
-            self.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
-            self.capture_range.min_distance_m = 0.5
-        elif mode == "sharpest":
-            self.capture_range.density = lf.capture.CaptureDensityMode.SHARPEST_IN_WINDOW
-            self.capture_range.window_seconds = 1.0
+            self.capture_range.clip_density = sorted(overrides.items())
         else:
-            self.capture_range.density = lf.capture.CaptureDensityMode.ALL
+            self.density = mode
+            self.capture_range.density = {
+                "all": modes.ALL, "every2": modes.EVERY_NTH, "distance": modes.BY_DISTANCE,
+            }[mode]
+            self.capture_range.every_n = 2
+            self.capture_range.min_distance_m = 0.5
         self._sync_range_fields()
         self.touch()
 
@@ -1398,20 +1410,7 @@ class CaptureController(SlamHandoffMixin):
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
             return []
-        positions = []
-        if self.density == "distance" and self.odometry and self.odometry.get("times_s"):
-            ot = self.odometry["times_s"]
-            op = self.odometry["positions_dataset"]
-            ox = [p[0] for p in op]
-            oy = [p[1] for p in op]
-            oz = [p[2] for p in op]
-            positions = [
-                (_interp1d(ot, ox, t), _interp1d(ot, oy, t), _interp1d(ot, oz, t))
-                for t in self.frame_times
-            ]
-        sharp = (list(self.sharpness)
-                 if not self.sharpness_pending and len(self.sharpness) == len(self.frame_times) else [])
-        return [int(i) for i in self.capture_range.select_frame_indices(self.frame_times, positions, [], sharp)]
+        return list(self.source.select_frames(self.capture_range)) if self.source is not None else []
 
     def kept_count(self) -> int:
         return len(self.kept_indices())
@@ -1432,6 +1431,7 @@ class CaptureController(SlamHandoffMixin):
         rng.out_time = self.capture_range.out_time
         rng.excluded_spans = list(self.capture_range.excluded_spans)
         rng.density = self.capture_range.density
+        rng.clip_density = list(self.capture_range.clip_density)
         rng.every_n = self.capture_range.every_n
         rng.min_distance_m = self.capture_range.min_distance_m
         self.export_frames_status = "Exporting frames…"

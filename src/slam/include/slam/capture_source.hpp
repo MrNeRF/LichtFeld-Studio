@@ -196,6 +196,10 @@ namespace lfs::slam {
         // Estimates persistent near-black fisheye rim occluder masks for up to 2 lenses in a single pass.
         [[nodiscard]] std::array<core::Tensor, 2> estimateRimOccluders(int max_dim = 364, int num_samples = 20) const;
 
+        // Selects frames on the capture clock using the source's odometry when available.
+        [[nodiscard]] std::vector<size_t> selectFrames(const io::CaptureRange& range,
+                                                       size_t lens = 0) const;
+
         // Exports kept frames for the given CaptureRange into output_dir (zero re-encode for MCAP JPGs).
         [[nodiscard]] CaptureExportResult exportFrames(
             const io::CaptureRange& range,

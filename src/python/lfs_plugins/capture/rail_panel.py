@@ -128,8 +128,6 @@ class CaptureRailPanel(Panel):
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
         b("suggestion_hint", self._suggestion_hint)
-        model.bind("range_density", lambda: st().density, lambda v: st().set_density(str(v)))
-        b("range_truth", self._range_truth)
         b("export_frames_busy", lambda: st().loading or st().export_frames_future is not None)
         b("export_frames_status", lambda: st().export_frames_status)
 
@@ -596,13 +594,6 @@ class CaptureRailPanel(Panel):
             return ""
         a, b = s.suggestion
         return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
-
-    @staticmethod
-    def _range_truth() -> str:
-        s = controller_mod.get()
-        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
-            return "LiDAR tracks the full walk · range applies to camera tracking, colorization, and 3DGS export"
-        return "Range and density apply to masking, SLAM tracking, and frame export"
 
     @staticmethod
     def _cov(lens: int) -> str:

@@ -41,7 +41,11 @@
         <span class="cs-time">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}}</span>
-        <span class="cs-tv cs-density-text" data-if="show_range" title="@tr:capture.range_density">{{density_text}}</span>
+        <select class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
+          <option value="all">@tr:capture.density_all</option>
+          <option value="every2">@tr:capture.density_every2</option>
+          <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
+        </select>
         <button class="btn btn--secondary cs-tbtn" data-if="show_range" data-event-click="exclude_here" data-attrif-disabled="!can_transport" title="@tr:capture.btn_exclude_key">X</button>
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous">&#x25C0;</button>
