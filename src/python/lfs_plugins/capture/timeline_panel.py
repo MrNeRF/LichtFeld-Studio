@@ -76,6 +76,7 @@ class CaptureTimelinePanel(Panel):
         b("show_video_chrome", lambda: self._show_video_chrome(st()))
         b("has_video_color", lambda: bool(self._video_clip(st()).get("color")))
         b("has_video_projection", lambda: bool(self._projection_badge(st())))
+        b("video_is_hdr", lambda: self._video_clip(st()).get("color") == "HDR")
         b("video_color", lambda: self._video_clip(st()).get("color", ""))
         b("video_color_detail", lambda: self._video_clip(st()).get("hdr_type", ""))
         b("video_projection", lambda: self._projection_badge(st()))
