@@ -139,9 +139,13 @@ class CaptureTimelinePanel(Panel):
         self._playhead_left = None
 
     def on_unmount(self, doc):
+        s = controller_mod.get()
+        restore_frame = (self._transport is not None and s.source is self._transport_source
+                         and not s.loading and s.displayed[0] != s.frame)
         self._close_transport()
         self._playing = False
-        s = controller_mod.get()
+        if restore_frame:
+            s.request_frame_decode(s.frame)
         self._finish_drag(s, commit=False)
         self._reset_film()
         if s.timeline_doc is doc:
@@ -803,7 +807,11 @@ class CaptureTimelinePanel(Panel):
             self._transport = lf.slam.RecordingPlayback()
             self._transport_source = s.source
         if self._transport_clip != index:
-            self._transport.open(clip["path"], width=320, allow_proxy=True)
+            try:
+                self._transport.open(clip["path"], width=320, allow_proxy=True)
+            except (RuntimeError, ValueError):
+                self._recover_transport(s)
+                return
             self._transport_clip = index
             self._transport_snapshot = None
         self._awaiting_exact = False
