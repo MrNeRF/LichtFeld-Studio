@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "engine/slam_engine.hpp"
 #include "sift_matcher.hpp"
+#include "vi_metric_align.hpp"
 
 #include <Eigen/SVD>
 #include <algorithm>
@@ -952,19 +953,35 @@ namespace lfs::slam::engine {
         if (status_ == TrackingStatus::Tracking && has_prev_frame_) {
             const SE3 prev_pose_cw = prev_frame_.pose_cw;
             if (has_velocity_) {
-                predicted_pose = velocity_ * prev_pose_cw;
+                if (coasted_frames_ > 0) {
+                    // Extrapolate translation linearly across coasted whip-pan/blur frames while
+                    // bounding step magnitude so projection stays near the local map.
+                    const Eigen::Vector3d c_prev = prev_pose_cw.center();
+                    const Eigen::Vector3d step_w = (velocity_ * prev_pose_cw).center() - c_prev;
+                    const double scale = double(coasted_frames_ + 1);
+                    Eigen::Vector3d delta = step_w * scale;
+                    if (prev_median_depth_ > 0.0 && delta.norm() > 1.5 * prev_median_depth_)
+                        delta = delta.normalized() * (1.5 * prev_median_depth_);
+                    const Eigen::Matrix3d R_pred = velocity_.R * prev_pose_cw.R;
+                    predicted_pose = SE3(R_pred, -(R_pred * (c_prev + delta)));
+                } else {
+                    predicted_pose = velocity_ * prev_pose_cw;
+                }
             } else {
                 predicted_pose = prev_pose_cw;
             }
 
             if (frame.motion.rotation_enabled && prev_frame_.motion.rotation_enabled) {
-                const auto interval = integrateRelativeRotation(prev_frame_.motion, frame.motion);
+                const auto interval = integrateRelativeRotation(
+                    prev_frame_.motion, frame.motion, Eigen::Vector3d::Zero(), 2.5);
                 if (interval) {
                     const Eigen::Matrix3d R_prior = interval->current_from_previous * prev_pose_cw.R;
                     const Eigen::Vector3d C_pred = predicted_pose.center();
                     predicted_pose.R = R_prior;
                     predicted_pose.t = -(R_prior * C_pred);
-                    const double sigma = std::max(0.004, interval->sigma_rad);
+                    const double min_sigma =
+                        (frame.motion.source && frame.motion.source->has_calibrated_accel) ? 0.015 : 0.004;
+                    const double sigma = std::max(min_sigma, interval->sigma_rad);
                     rot_prior = RotationPrior{R_prior, 1.0 / (sigma * sigma)};
                     frame.motion.tracking_rotation_prior = true;
                     metrics.imu_prior_used = true;
@@ -1064,6 +1081,32 @@ namespace lfs::slam::engine {
                 if (ok) {
                     ok = trackLocalMap(frame, rot_prior, metrics, pos_prior, false);
                 }
+                // Last-resort fast local recovery against the pooled recent keyframes before coasting/Loss
+                // (crucial on fast-moving rolling-shutter captures where single-KF matching thins out).
+                if (!ok && has_prev_frame_ && (reloc_probation_ == 0 || rot_prior.has_value())) {
+                    FrameData rec_frame = frame;
+                    std::fill(rec_frame.landmark_ids.begin(), rec_frame.landmark_ids.end(), 0);
+                    TrackingMetrics rec_metrics = metrics;
+                    bool matched_recent = false;
+                    if (relocalize(rec_frame, rec_metrics, &matched_recent) && matched_recent &&
+                        trackLocalMap(rec_frame, rot_prior, rec_metrics, pos_prior, false) &&
+                        rec_metrics.inliers >= 12 && rec_metrics.rmse_px < 3.2) {
+                        bool imu_ok = true;
+                        if (reloc_probation_ > 0 && rot_prior) {
+                            const double dev_deg =
+                                Eigen::AngleAxisd(rec_frame.pose_cw.R * rot_prior->R_cw_prior.transpose()).angle() *
+                                kRadToDeg;
+                            imu_ok = (dev_deg <= 4.5);
+                        }
+                        if (imu_ok) {
+                            frame.pose_cw = rec_frame.pose_cw;
+                            frame.pose_valid = true;
+                            frame.landmark_ids = std::move(rec_frame.landmark_ids);
+                            metrics = rec_metrics;
+                            ok = true;
+                        }
+                    }
+                }
             }
             // Reject implausible translation/rotation spikes on weak tracking without vetoing real fast
             // turns (subsampled image sequences can move 40-70 deg/frame with high geometric support).
@@ -1086,19 +1129,35 @@ namespace lfs::slam::engine {
             }
             // Probation after relocalization: require consecutive confirmed frames before allowing
             // KF insertion, but clear probation immediately once a follow-up frame confirms with
-            // strong visual support so wide-baseline sequences don't march blind and roll back.
+            // strong visual or IMU-verified support so fast-motion sequences don't roll back.
             if (reloc_probation_ > 0) {
-                const size_t min_prob_inliers = frame.observations.size() < 420 ? 16 : 22;
+                bool imu_rot_verified = false;
+                if (ok && frame.pose_valid && rot_prior) {
+                    const double dev_deg =
+                        Eigen::AngleAxisd(frame.pose_cw.R * rot_prior->R_cw_prior.transpose()).angle() * kRadToDeg;
+                    imu_rot_verified = (dev_deg <= 5.0);
+                }
+                const size_t min_prob_inliers =
+                    imu_rot_verified ? 12 : (frame.observations.size() < 420 ? 16 : 22);
                 const bool prob_strong = metrics.inliers >= 40 && metrics.rmse_px < 2.3;
                 const bool plausible = !has_prev_frame_ ||
                                        stepIsPlausible(frame.pose_cw, predicted_pose, rot_prior.has_value());
                 if (ok && metrics.inliers >= min_prob_inliers && (prob_strong || plausible)) {
-                    if (metrics.inliers >= 35 && metrics.rmse_px < 2.1 && plausible)
+                    if ((metrics.inliers >= 35 && metrics.rmse_px < 2.1 && plausible) ||
+                        (imu_rot_verified && metrics.inliers >= 24 && metrics.rmse_px < 2.4 && plausible))
                         reloc_probation_ = 0;
                     else
                         --reloc_probation_;
                     if (reloc_probation_ == 0)
                         probation_from_clip_reloc_ = false;
+                } else if (rot_prior && coasted_frames_ < 2 && has_prev_frame_) {
+                    // Allow up to 2 blurred/whip-pan coasted frames during IMU-guided probation
+                    // before rolling back a valid relocalization.
+                    ++coasted_frames_;
+                    metrics.status = TrackingStatus::Tracking;
+                    metrics.pose_valid = false;
+                    curr_frame_ = frame;
+                    return metrics;
                 } else {
                     {
                         std::lock_guard lock(map_.mutex);
@@ -1153,8 +1212,9 @@ namespace lfs::slam::engine {
                     }
                 }
             }
-            if (!ok && coasted_frames_ < 2 && has_prev_frame_ && reloc_probation_ == 0) {
-                // Skip an isolated bad/blurred frame without emitting a spike or corrupting velocity.
+            const int max_coast_frames = frame.motion.rotation_enabled ? 6 : 3;
+            if (!ok && coasted_frames_ < max_coast_frames && has_prev_frame_ && reloc_probation_ == 0) {
+                // Skip isolated blurred/whip-pan frames without emitting a spike or corrupting velocity.
                 ++coasted_frames_;
                 metrics.status = TrackingStatus::Tracking;
                 metrics.pose_valid = false;
@@ -1424,6 +1484,27 @@ namespace lfs::slam::engine {
                                     frame.landmark_ids = lkf->landmark_ids;
                                 }
                             }
+                        }
+                    }
+                }
+                if (!early_vi_rescaled_ && frame.motion.source && frame.motion.source->has_calibrated_accel) {
+                    size_t n_kfs = 0;
+                    {
+                        std::lock_guard lock(map_.mutex);
+                        n_kfs = map_.numKeyframes();
+                    }
+                    if (n_kfs >= next_early_vi_kf_attempt_ && next_early_vi_kf_attempt_ <= 120) {
+                        if (runEarlyViMetricRescale()) {
+                            std::lock_guard lock(map_.mutex);
+                            if (const auto lkf = map_.getKeyframe(frame.ref_keyframe_id)) {
+                                frame.pose_cw = lkf->pose_cw;
+                            }
+                            velocity_epoch_ = map_.warp_epoch;
+                            has_velocity_ = false;
+                            recent_steps_.clear();
+                            last_confirmed_.reset();
+                        } else {
+                            next_early_vi_kf_attempt_ = n_kfs + 15;
                         }
                     }
                 }
@@ -2079,7 +2160,8 @@ namespace lfs::slam::engine {
         std::vector<double> s(recent_steps_.begin(), recent_steps_.end());
         const size_t k = (s.size() * 9) / 10;
         std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(k), s.end());
-        const double max_dev = std::max(4.5 * s[k], 0.06 * prev_median_depth_);
+        const double coast_mult = double(std::max<int>(1, int(coasted_frames_) + 1));
+        const double max_dev = std::max(4.5 * coast_mult * s[k], 0.06 * coast_mult * prev_median_depth_);
         const double dev = (pose_cw.center() - predicted_cw.center()).norm();
         const double rot = Eigen::AngleAxisd(pose_cw.R * predicted_cw.R.transpose()).angle() * kRadToDeg;
         if (!std::isfinite(dev) || !std::isfinite(rot) || dev > max_dev || rot > (imu_rot ? 15.0 : 75.0))
@@ -2298,8 +2380,21 @@ namespace lfs::slam::engine {
                     spread_ok = std_sum >= 120.0 * res_scale;
                 }
             }
+            bool imu_recent_rot_ok = false;
+            if (cd.is_recent && last_confirmed_ && frame.motion.rotation_enabled &&
+                last_confirmed_->motion.rotation_enabled) {
+                if (const auto gap = integrateRelativeRotation(
+                        last_confirmed_->motion, frame.motion, Eigen::Vector3d::Zero(), 10.0)) {
+                    const Eigen::Matrix3d R_expected =
+                        gap->current_from_previous * last_confirmed_->pose_cw.R;
+                    const double dev_deg =
+                        Eigen::AngleAxisd(opt.pose_cw.R * R_expected.transpose()).angle() * kRadToDeg;
+                    imu_recent_rot_ok = dev_deg <= std::max(3.5, 3.0 * gap->sigma_rad * kRadToDeg);
+                }
+            }
             const bool accepted = cd.is_recent
                                       ? ((opt.inliers >= 15 && opt.rmse_px < 2.1) ||
+                                         (imu_recent_rot_ok && opt.inliers >= 14 && opt.rmse_px < 2.8) ||
                                          (low_texture_frame && opt.inliers >= 10 && opt.rmse_px < 1.65))
                                       : (spread_ok &&
                                          (clip_reloc_active_
@@ -2436,8 +2531,10 @@ namespace lfs::slam::engine {
                 if (lm_id != 0)
                     map_.addObservation(new_kf_id, uint32_t(i), lm_id);
             }
-            // Also triangulate cross-lens stereo pairs on calibrated dual-fisheye rigs!
-            if (camera_.isRig()) {
+            // Also triangulate cross-lens stereo pairs on wide-baseline calibrated rigs.
+            // Tiny (< 10 cm) opposed dual-fisheye baselines have poor rim-only stereo parallax
+            // and mismatched scale before metric alignment.
+            if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10) {
                 for (size_t i = 0; i < added->observations.size(); ++i) {
                     if (added->landmark_ids[i] != 0)
                         continue;
@@ -2931,6 +3028,7 @@ namespace lfs::slam::engine {
         std::vector<BaRelRotPrior> rot_priors;
         std::vector<BaPosPrior> pos_priors;
         std::vector<BaAbsRotPrior> abs_rot_priors;
+        std::vector<BaImuTripletPrior> imu_triplets;
 
         {
             std::lock_guard lock(map_.mutex);
@@ -2992,11 +3090,12 @@ namespace lfs::slam::engine {
 
             // Anchor scale gauge during early local BAs when scale is not yet constrained by
             // a calibrated multi-sensor rig baseline (monocular always needs 2 fixed poses when
-            // KF #1 is the sole anchor; calibrated N-camera rigs unlock scale once >= 2 distinct
-            // active sensors with non-zero baseline each observe enough landmarks).
+            // KF #1 is the sole anchor; wide-baseline calibrated rigs (>= 10 cm) unlock scale
+            // once >= 2 active sensors observe enough landmarks. Tiny back-to-back dual-fisheye
+            // baselines keep a 2-KF scale gauge until metric VI alignment.
             const double max_rig_baseline = camera_.maxPairwiseBaseline();
             bool rig_scale_observable = false;
-            if (camera_.isRig() && max_rig_baseline > 1e-4 && ba_poses.size() >= 4) {
+            if (camera_.isRig() && max_rig_baseline >= 0.10 && ba_poses.size() >= 4) {
                 std::vector<size_t> sensor_obs(camera_.sensorCount(), 0);
                 for (const auto& e : ba_edges) {
                     if (e.sensor < sensor_obs.size())
@@ -3032,7 +3131,9 @@ namespace lfs::slam::engine {
                 }
             }
 
-            // Add qualified IMU relative rotation priors between consecutive local keyframes.
+            // Add qualified IMU relative rotation priors and (once metric VI alignment is initialized)
+            // local IMU triplet scale/gravity priors so online visual scale never drifts in long corridors.
+            const LiveViState live_vi = live_vi_state_;
             std::vector<std::shared_ptr<Keyframe>> local_by_time;
             local_by_time.reserve(ba_poses.size());
             for (const auto& bp : ba_poses) {
@@ -3050,15 +3151,85 @@ namespace lfs::slam::engine {
                     continue;
                 if (kb->timestamp - ka->timestamp > 1.5)
                     continue;
-                const auto interval = integrateRelativeRotation(ka->motion, kb->motion);
+                const bool use_cal = live_vi.valid && ka->clip_id == live_vi.clip_id &&
+                                     ka->motion.source == live_vi.imu_src && kb->motion.source == live_vi.imu_src;
+                const auto interval = use_cal
+                                          ? integrateRelativeRotation(ka->motion, kb->motion, live_vi.gyro_bias, 2.0,
+                                                                      live_vi.timeshift_s)
+                                          : integrateRelativeRotation(ka->motion, kb->motion);
                 if (!interval)
                     continue;
                 const int ia = kf_to_idx.at(ka->id);
                 const int ib = kf_to_idx.at(kb->id);
                 if (ba_poses[ia].fixed && ba_poses[ib].fixed)
                     continue;
-                const double sigma = std::max(0.004, interval->sigma_rad);
-                rot_priors.push_back({ia, ib, interval->current_from_previous, 1.0 / (sigma * sigma)});
+                if (use_cal) {
+                    const double cal_sig = std::clamp(live_vi.gyro_med_deg * kDegToRad * 1.8, 0.0035, 0.012);
+                    const double sigma = std::hypot(cal_sig, 0.0007 * std::sqrt(interval->dt));
+                    constexpr double kLocalRotMult = 12.0;
+                    rot_priors.push_back({ia, ib, interval->current_from_previous,
+                                          kLocalRotMult / (sigma * sigma), 2.5 * std::sqrt(kLocalRotMult)});
+                } else {
+                    const double min_sigma =
+                        (kb->motion.source && kb->motion.source->has_calibrated_accel) ? 0.012 : 0.004;
+                    const double sigma = std::max(min_sigma, interval->sigma_rad);
+                    rot_priors.push_back({ia, ib, interval->current_from_previous, 1.0 / (sigma * sigma), 2.5});
+                }
+            }
+            if (live_vi.valid && live_vi.imu_src && ba_edges.size() >= 1500) {
+                std::vector<std::shared_ptr<Keyframe>> vi_chain;
+                vi_chain.reserve(local_by_time.size());
+                for (const auto& k : local_by_time) {
+                    if (k->clip_id != live_vi.clip_id || k->motion.source != live_vi.imu_src)
+                        continue;
+                    if (vi_chain.empty() || k->timestamp - vi_chain.back()->timestamp >= 0.45)
+                        vi_chain.push_back(k);
+                }
+                // Keep local IMU triplet weight gently bounded relative to visual support so sparse
+                // low-texture corridors never let stale-scale IMU triplets overpower vision or gyro.
+                const double local_imu_mult = std::clamp(double(ba_edges.size()) / 600.0, 4.0, 12.0);
+                for (size_t i = 0; i + 2 < vi_chain.size(); ++i) {
+                    const auto& ka = vi_chain[i];
+                    const auto& kb = vi_chain[i + 1];
+                    const auto& kc = vi_chain[i + 2];
+                    const double dt1 = kb->timestamp - ka->timestamp;
+                    const double dt2 = kc->timestamp - kb->timestamp;
+                    if (dt1 < 0.30 || dt2 < 0.30 || dt1 > 2.2 || dt2 > 2.2)
+                        continue;
+                    const int ia = kf_to_idx.at(ka->id);
+                    const int ib = kf_to_idx.at(kb->id);
+                    const int ic = kf_to_idx.at(kc->id);
+                    if (ba_poses[ia].fixed && ba_poses[ib].fixed && ba_poses[ic].fixed)
+                        continue;
+                    const auto pre1 = preintegrateImuInterval(
+                        *live_vi.imu_src, ka->timestamp + live_vi.timeshift_s,
+                        kb->timestamp + live_vi.timeshift_s, live_vi.gyro_bias, live_vi.accel_bias);
+                    const auto pre2 = preintegrateImuInterval(
+                        *live_vi.imu_src, kb->timestamp + live_vi.timeshift_s,
+                        kc->timestamp + live_vi.timeshift_s, live_vi.gyro_bias, live_vi.accel_bias);
+                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25)
+                        continue;
+                    const double aa = 1.0 / pre1.dt;
+                    const double ab = -(1.0 / pre1.dt + 1.0 / pre2.dt);
+                    const double ac = 1.0 / pre2.dt;
+                    const Eigen::Vector3d ma = live_vi.imu_src->rig_from_imu * (pre1.dv - pre1.dp / pre1.dt);
+                    const Eigen::Vector3d mb = live_vi.imu_src->rig_from_imu * (pre2.dp / pre2.dt);
+                    const Eigen::Vector3d va = aa * live_vi.imu_src->t_rig_imu - ma;
+                    const Eigen::Vector3d vb = ab * live_vi.imu_src->t_rig_imu - mb;
+                    const Eigen::Vector3d vc = ac * live_vi.imu_src->t_rig_imu;
+                    const Eigen::Vector3d g_term = 0.5 * live_vi.gravity_world * (pre1.dt + pre2.dt);
+                    const SE3& Ta = ba_poses[size_t(ia)].pose_cw;
+                    const SE3& Tb = ba_poses[size_t(ib)].pose_cw;
+                    const SE3& Tc = ba_poses[size_t(ic)].pose_cw;
+                    const Eigen::Vector3d r0 = aa * Ta.center() + ab * Tb.center() + ac * Tc.center() +
+                                               Ta.R.transpose() * va + Tb.R.transpose() * vb +
+                                               Tc.R.transpose() * vc - g_term;
+                    if (!r0.allFinite() || r0.norm() > 0.65)
+                        continue;
+                    const double sig = std::max(0.06, 0.08 * std::sqrt(pre1.dt + pre2.dt));
+                    imu_triplets.push_back({ia, ib, ic, aa, ab, ac, va, vb, vc, g_term,
+                                            local_imu_mult / (sig * sig), 2.5 * std::sqrt(local_imu_mult)});
+                }
             }
 
             // Soft live GPS ENU position priors and global gimbal attitude priors prevent
@@ -3113,7 +3284,8 @@ namespace lfs::slam::engine {
         opts.huber_delta_px = 2.447;
         opts.outlier_chi2 = 5.991;
         const auto stats = optimizeBundleAdjustment(
-            camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors);
+            camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors,
+            {}, imu_triplets);
         if (!stats.applied)
             return;
 
@@ -3589,6 +3761,319 @@ namespace lfs::slam::engine {
             }
         }
         resumeMapper();
+    }
+
+    bool SlamEngine::runEarlyViMetricRescale() {
+        if (early_vi_rescaled_)
+            return false;
+        pauseMapper();
+
+        std::shared_ptr<const ImuMeasurements> imu_src;
+        uint32_t imu_clip = 0;
+        std::vector<std::shared_ptr<Keyframe>> vi_kfs_ptrs;
+        {
+            std::lock_guard lock(map_.mutex);
+            for (const uint32_t id : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased || !kf->motion.source || !kf->motion.source->has_calibrated_accel ||
+                    kf->motion.source->samples.size() < 100)
+                    continue;
+                if (!imu_src) {
+                    imu_src = kf->motion.source;
+                    imu_clip = kf->clip_id;
+                }
+                if (kf->clip_id == imu_clip && kf->motion.source == imu_src)
+                    vi_kfs_ptrs.push_back(kf);
+            }
+        }
+        if (!imu_src || vi_kfs_ptrs.size() < 18) {
+            resumeMapper();
+            return false;
+        }
+        std::sort(vi_kfs_ptrs.begin(), vi_kfs_ptrs.end(),
+                  [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
+        const double dur_s = vi_kfs_ptrs.back()->timestamp - vi_kfs_ptrs.front()->timestamp;
+        if (dur_s < 6.5) {
+            resumeMapper();
+            return false;
+        }
+
+        const double t_base = std::min(vi_kfs_ptrs.front()->timestamp, imu_src->samples.front().time) - 1.0;
+        const double t_end_imu = vi_kfs_ptrs.back()->timestamp + 0.1;
+        std::vector<ViImuSample> vi_imu;
+        for (const auto& s : imu_src->samples) {
+            if (s.time > t_end_imu)
+                break;
+            ViImuSample out;
+            out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
+            out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
+            out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
+            vi_imu.push_back(out);
+        }
+        std::vector<ViKeyframePose> vi_kfs;
+        vi_kfs.reserve(vi_kfs_ptrs.size());
+        double raw_path = 0.0;
+        for (size_t i = 0; i < vi_kfs_ptrs.size(); ++i) {
+            const SE3 T_wc = vi_kfs_ptrs[i]->pose_cw.inverse();
+            if (i > 0)
+                raw_path += (T_wc.t - vi_kfs_ptrs[i - 1]->pose_cw.center()).norm();
+            ViKeyframePose kp;
+            kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((vi_kfs_ptrs[i]->timestamp - t_base) * 1e9)));
+            kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
+            vi_kfs.push_back(kp);
+        }
+        std::array<double, 9> R_ri_arr{};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                R_ri_arr[size_t(3 * r + c)] = imu_src->rig_from_imu(r, c);
+        const std::array<double, 3> t_ri_arr{
+            imu_src->t_rig_imu.x(), imu_src->t_rig_imu.y(), imu_src->t_rig_imu.z()};
+
+        ViMetricAlignOptions aopts;
+        aopts.refine_timeshift = true;
+        const auto aligned = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
+        const Eigen::Vector3d ba_chk(aligned.accel_bias_mps2[0], aligned.accel_bias_mps2[1], aligned.accel_bias_mps2[2]);
+        if (!aligned.valid || !(aligned.metres_per_unit > 0.05 && aligned.metres_per_unit < 20.0) ||
+            aligned.gyro_median_error_deg > 0.30 || aligned.pos_residual_rms_m > 0.04 ||
+            aligned.vel_residual_rms_mps > 0.18 || aligned.metres_per_unit * raw_path < 3.5 ||
+            !ba_chk.allFinite() || ba_chk.norm() > 0.50) {
+            resumeMapper();
+            return false;
+        }
+
+        const double sc = aligned.metres_per_unit;
+        Eigen::Matrix3d Rz;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                Rz(r, c) = aligned.R_zup_world[size_t(3 * r + c)];
+        const Eigen::Vector3d bg(aligned.gyro_bias_radps[0], aligned.gyro_bias_radps[1], aligned.gyro_bias_radps[2]);
+        const Eigen::Vector3d ba(aligned.accel_bias_mps2[0], aligned.accel_bias_mps2[1], aligned.accel_bias_mps2[2]);
+
+        // 1. Rescale & gravity-align the early map in-place into exact metric Z-up coordinates.
+        {
+            std::lock_guard lock(map_.mutex);
+            for (auto& [id, kf] : map_.keyframes) {
+                if (!kf || kf->erased)
+                    continue;
+                const Eigen::Matrix3d R_new = kf->pose_cw.R * Rz.transpose();
+                const Eigen::Vector3d c_new = sc * (Rz * kf->pose_cw.center());
+                kf->pose_cw = SE3(R_new, -(R_new * c_new));
+                map_.markKeyframePoseDirty(kf->id);
+            }
+            for (auto& [id, lm] : map_.landmarks) {
+                if (!lm || lm->erased)
+                    continue;
+                lm->position = sc * (Rz * lm->position);
+                map_.updateLandmarkGeometry(*lm);
+                map_.dirty_landmarks.insert(lm->id);
+            }
+            for (auto& rec : map_.trajectory) {
+                rec.rel_pose_from_ref.t *= sc;
+                const Eigen::Matrix3d R_new = rec.cached_pose_cw.R * Rz.transpose();
+                const Eigen::Vector3d c_new = sc * (Rz * rec.cached_pose_cw.center());
+                rec.cached_pose_cw = SE3(R_new, -(R_new * c_new));
+            }
+            // Structure-only landmark polish with fixed metric poses so secondary lenses reconcile t_sr.
+            constexpr double kDelta2 = 2.447 * 2.447;
+            for (auto& [lm_id, lm] : map_.landmarks) {
+                if (!lm || lm->erased || lm->observations.size() < 2)
+                    continue;
+                Eigen::Vector3d X = lm->position;
+                for (int iter = 0; iter < 6; ++iter) {
+                    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                    Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                    int valid_obs = 0;
+                    for (const auto& [kf_id, obs_idx] : lm->observations) {
+                        const auto kf = map_.getKeyframe(kf_id);
+                        if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                            continue;
+                        const auto& obs = kf->observations[obs_idx];
+                        Eigen::Vector2d uv;
+                        Eigen::Matrix<double, 2, 3> J_proj;
+                        if (!camera_.projectRigWithJacobian(obs.sensor, kf->pose_cw * X, uv, J_proj, false))
+                            continue;
+                        const Eigen::Vector2d r = uv - obs.pixel;
+                        const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                        const double e2 = iv * r.squaredNorm();
+                        const double w = e2 <= kDelta2 ? 1.0 : std::sqrt(kDelta2 / e2);
+                        const Eigen::Matrix<double, 2, 3> J = J_proj * kf->pose_cw.R;
+                        H.noalias() += (w * iv) * (J.transpose() * J);
+                        g.noalias() += (w * iv) * (J.transpose() * r);
+                        ++valid_obs;
+                    }
+                    if (valid_obs < 2)
+                        break;
+                    H.diagonal().array() += 1e-4;
+                    const Eigen::Vector3d dX = H.ldlt().solve(-g);
+                    if (!dX.allFinite() || dX.squaredNorm() > 4.0)
+                        break;
+                    X += dX;
+                    if (dX.squaredNorm() < 1e-8)
+                        break;
+                }
+                if (X.allFinite()) {
+                    lm->position = X;
+                    map_.updateLandmarkGeometry(*lm);
+                }
+            }
+            ++map_.warp_epoch;
+            map_.bumpGeometryVersion();
+        }
+        prev_median_depth_ *= sc;
+
+        // 2. Fast mini Metric VI-BA on the early keyframes so poses & landmarks settle at scale=1.0.
+        std::vector<BaPose> ba_poses;
+        std::vector<BaPoint> ba_points;
+        std::vector<BaEdge> ba_edges;
+        std::vector<BaRelRotPrior> rot_priors;
+        std::vector<BaPosPrior> pos_priors;
+        std::vector<BaAbsRotPrior> abs_rot_priors;
+        std::vector<BaDistPrior> dist_priors;
+        std::vector<BaImuTripletPrior> imu_triplets;
+        {
+            std::lock_guard lock(map_.mutex);
+            std::unordered_map<uint32_t, int> kf_to_idx;
+            std::vector<std::shared_ptr<Keyframe>> ordered;
+            for (const uint32_t id : map_.keyframe_order) {
+                if (auto kf = map_.getKeyframe(id); kf && !kf->erased) {
+                    kf_to_idx[id] = int(ba_poses.size());
+                    ba_poses.push_back({id, kf->pose_cw, false});
+                    ordered.push_back(kf);
+                }
+            }
+            if (ba_poses.size() >= 6) {
+                pos_priors.push_back({0, ba_poses[0].pose_cw.center(), 1.0 / (0.05 * 0.05), 10.0});
+                abs_rot_priors.push_back({0, ba_poses[0].pose_cw.R, 1.0 / (0.20 * 0.20), 10.0});
+                // Lock global chord distances at the verified VI metric scale during the early
+                // settling pass so reconciling the physical rig baseline (t_sr) cannot shrink
+                // poses back toward the pre-rescale scale.
+                const std::array<int, 3> anchors{0, int(ba_poses.size() / 2), int(ba_poses.size() - 1)};
+                for (size_t a = 0; a < anchors.size(); ++a) {
+                    for (size_t b = a + 1; b < anchors.size(); ++b) {
+                        const int ia = anchors[a], ib = anchors[b];
+                        const double d = (ba_poses[size_t(ib)].pose_cw.center() -
+                                          ba_poses[size_t(ia)].pose_cw.center())
+                                             .norm();
+                        if (std::isfinite(d) && d >= 0.5) {
+                            const double sig_d = std::max(0.02, 0.015 * d);
+                            dist_priors.push_back({ia, ib, d, 1.0 / (sig_d * sig_d)});
+                        }
+                    }
+                }
+                for (const auto& [lm_id, lm] : map_.landmarks) {
+                    if (!lm || lm->erased || lm->observations.size() < 2)
+                        continue;
+                    int valid = 0;
+                    for (const auto& [okf, oi] : lm->observations)
+                        if (kf_to_idx.contains(okf))
+                            ++valid;
+                    if (valid < 2)
+                        continue;
+                    const int pidx = int(ba_points.size());
+                    ba_points.push_back({lm_id, lm->position, false});
+                    for (const auto& [okf, oi] : lm->observations) {
+                        const auto it = kf_to_idx.find(okf);
+                        if (it == kf_to_idx.end())
+                            continue;
+                        const auto kf = map_.getKeyframe(okf);
+                        if (!kf || oi >= kf->observations.size())
+                            continue;
+                        const auto& obs = kf->observations[oi];
+                        const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                        ba_edges.push_back({it->second, pidx, oi, obs.sensor, obs.pixel, iv, false});
+                    }
+                }
+                for (size_t i = 1; i < ordered.size(); ++i) {
+                    const auto interval = integrateRelativeRotation(
+                        ordered[i - 1]->motion, ordered[i]->motion, bg, 2.0, aligned.timeshift_cam_imu_s);
+                    if (!interval)
+                        continue;
+                    const double sigma = std::max(0.010, interval->sigma_rad);
+                    rot_priors.push_back({int(i - 1), int(i), interval->current_from_previous,
+                                          8.0 / (sigma * sigma), 2.5 * std::sqrt(8.0)});
+                }
+                std::vector<int> chain;
+                for (size_t i = 0; i < ordered.size(); ++i) {
+                    if (chain.empty() || ordered[i]->timestamp - ordered[size_t(chain.back())]->timestamp >= 0.50)
+                        chain.push_back(int(i));
+                }
+                const Eigen::Vector3d g_world(0.0, 0.0, -9.80665);
+                for (size_t m = 0; m + 2 < chain.size(); ++m) {
+                    const int ia = chain[m], ib = chain[m + 1], ic = chain[m + 2];
+                    const auto pre1 = preintegrateImuInterval(
+                        *imu_src, ordered[size_t(ia)]->timestamp + aligned.timeshift_cam_imu_s,
+                        ordered[size_t(ib)]->timestamp + aligned.timeshift_cam_imu_s, bg, ba);
+                    const auto pre2 = preintegrateImuInterval(
+                        *imu_src, ordered[size_t(ib)]->timestamp + aligned.timeshift_cam_imu_s,
+                        ordered[size_t(ic)]->timestamp + aligned.timeshift_cam_imu_s, bg, ba);
+                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25)
+                        continue;
+                    const double aa = 1.0 / pre1.dt;
+                    const double ab = -(1.0 / pre1.dt + 1.0 / pre2.dt);
+                    const double ac = 1.0 / pre2.dt;
+                    const Eigen::Vector3d ma = imu_src->rig_from_imu * (pre1.dv - pre1.dp / pre1.dt);
+                    const Eigen::Vector3d mb = imu_src->rig_from_imu * (pre2.dp / pre2.dt);
+                    const double sig = std::max(0.06, 0.075 * std::sqrt(pre1.dt + pre2.dt));
+                    constexpr double kMult = 80.0;
+                    imu_triplets.push_back({ia, ib, ic, aa, ab, ac,
+                                            aa * imu_src->t_rig_imu - ma,
+                                            ab * imu_src->t_rig_imu - mb,
+                                            ac * imu_src->t_rig_imu,
+                                            0.5 * g_world * (pre1.dt + pre2.dt),
+                                            kMult / (sig * sig), 2.5 * std::sqrt(kMult)});
+                }
+            }
+        }
+        if (ba_poses.size() >= 6 && ba_points.size() >= 50 && imu_triplets.size() >= 8) {
+            BaOptions opts;
+            opts.max_iterations = 14;
+            opts.second_pass_iterations = 6;
+            opts.budget_seconds = 0.8;
+            opts.initial_lambda = 1e-4;
+            const auto st = optimizeBundleAdjustment(
+                camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_,
+                nullptr, pos_priors, abs_rot_priors, dist_priors, imu_triplets);
+            if (st.applied) {
+                std::lock_guard lock(map_.mutex);
+                for (const auto& bp : ba_poses) {
+                    if (auto kf = map_.getKeyframe(bp.kf_id)) {
+                        kf->pose_cw = bp.pose_cw;
+                        map_.markKeyframePoseDirty(kf->id);
+                    }
+                }
+                for (const auto& xp : ba_points) {
+                    if (auto lm = map_.getLandmark(xp.lm_id); lm && xp.pos.allFinite()) {
+                        lm->position = xp.pos;
+                        map_.updateLandmarkGeometry(*lm);
+                        map_.dirty_landmarks.insert(lm->id);
+                    }
+                }
+                ++map_.warp_epoch;
+                map_.bumpGeometryVersion();
+            }
+        }
+
+        {
+            std::lock_guard lock(map_.mutex);
+            live_vi_state_.valid = true;
+            live_vi_state_.clip_id = imu_clip;
+            live_vi_state_.imu_src = imu_src;
+            live_vi_state_.timeshift_s = aligned.timeshift_cam_imu_s;
+            live_vi_state_.gyro_med_deg = aligned.gyro_median_error_deg;
+            live_vi_state_.gyro_bias = bg;
+            live_vi_state_.accel_bias = ba;
+            live_vi_state_.gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        }
+        early_vi_rescaled_ = true;
+        LOG_INFO("Early online VI metric scale initialized at {} KFs ({:.1f}s, {:.1f}m): s={:.5f} m/unit, "
+                 "shift={:+.2f} ms, gyro_med={:.3f} deg, triplets={}",
+                 vi_kfs_ptrs.size(), dur_s, sc * raw_path, sc,
+                 aligned.timeshift_cam_imu_s * 1e3, aligned.gyro_median_error_deg, imu_triplets.size());
+        resumeMapper();
+        return true;
     }
 
     void SlamEngine::cullLandmarksAndKeyframes(const uint32_t kf_id) {
@@ -6631,11 +7116,28 @@ namespace lfs::slam::engine {
         const double total_budget = config_.final_global_ba_budget_seconds;
         const bool opt_mono_intrinsics = !camera_.isRig() && camera_.monoCameraCount() == 1 && !camera_.isFisheye();
 
+        struct ViMetricState {
+            bool active = false;
+            bool deskewed = false;
+            double last_rescale = 1.0;
+            double gyro_med_deg = 1.0;
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            double readout_s = 0.0;
+            Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        } vi_state;
+
         auto run_global_ba_pass = [&](double budget_seconds, int max_iters, int second_pass_iters,
                                       double pre_ba_max_err_sq, bool opt_mono,
                                       double gps_sigma_m, double gimbal_sigma_deg,
                                       double initial_lambda,
-                                      double outlier_chi2 = 5.991) -> BaStats {
+                                      double outlier_chi2 = 5.991,
+                                      double imu_weight_mult = 75.0,
+                                      bool lock_metric_scale = false) -> BaStats {
             BaStats pass_stats;
             if (!(budget_seconds > 0.25) || stop_.stop_requested())
                 return pass_stats;
@@ -6648,6 +7150,7 @@ namespace lfs::slam::engine {
             std::vector<BaPosPrior> pos_priors;
             std::vector<BaAbsRotPrior> abs_rot_priors;
             std::vector<BaDistPrior> dist_priors;
+            std::vector<BaImuTripletPrior> imu_triplets;
             std::vector<std::pair<uint32_t, uint32_t>> pre_ba_outliers;
             GpsSim3Fit gps_fit;
             GimbalWorldFit gimbal_fit;
@@ -6703,7 +7206,13 @@ namespace lfs::slam::engine {
                     }
                 }
 
-                // Consecutive qualified IMU relative rotation priors across global keyframes.
+                // Consecutive & multi-stride qualified IMU relative rotation priors across global keyframes.
+                const double vi_base_rot_sig =
+                    std::clamp(vi_state.gyro_med_deg * kDegToRad * 1.6, 0.0028, 0.012);
+                const Eigen::Matrix3d R_vi_delta =
+                    (vi_state.active && vi_state.imu_src)
+                        ? Eigen::Matrix3d(vi_state.R_rig_imu * vi_state.imu_src->rig_from_imu.transpose())
+                        : Eigen::Matrix3d::Identity();
                 for (size_t i = 1; i < ordered_kfs.size(); ++i) {
                     const auto& ka = ordered_kfs[i - 1];
                     const auto& kb = ordered_kfs[i];
@@ -6713,11 +7222,166 @@ namespace lfs::slam::engine {
                         continue;
                     if (kb->timestamp - ka->timestamp > 1.5)
                         continue;
-                    const auto interval = integrateRelativeRotation(ka->motion, kb->motion);
+                    const bool use_vi_cal = vi_state.active && ka->clip_id == vi_state.clip_id &&
+                                            kb->motion.source == vi_state.imu_src;
+                    const auto interval = use_vi_cal
+                                              ? integrateRelativeRotation(ka->motion, kb->motion,
+                                                                          vi_state.gyro_bias, 2.0,
+                                                                          vi_state.timeshift_s)
+                                              : integrateRelativeRotation(ka->motion, kb->motion);
                     if (!interval)
                         continue;
-                    const double sigma = std::max(0.004, interval->sigma_rad);
-                    rot_priors.push_back({int(i - 1), int(i), interval->current_from_previous, 1.0 / (sigma * sigma)});
+                    double sigma = std::max(0.004, interval->sigma_rad);
+                    double mult = 1.0;
+                    Eigen::Matrix3d R_ji = interval->current_from_previous;
+                    if (use_vi_cal) {
+                        sigma = std::hypot(vi_base_rot_sig, 0.0007 * std::sqrt(interval->dt));
+                        mult = 25.0;
+                        R_ji = R_vi_delta * R_ji * R_vi_delta.transpose();
+                    } else if (kb->motion.source && kb->motion.source->has_calibrated_accel) {
+                        sigma = std::max(0.012, interval->sigma_rad);
+                    }
+                    rot_priors.push_back({int(i - 1), int(i), R_ji,
+                                          mult / (sigma * sigma), 2.5 * std::sqrt(mult)});
+                }
+
+                // Multi-stride calibrated gyro rotation priors (2s..12s spans) directly stiffen
+                // low-frequency corridor yaw bending that consecutive-only edges cannot resist.
+                if (vi_state.active && vi_state.imu_src && vi_state.gyro_med_deg < 0.60) {
+                    constexpr std::array<size_t, 3> kRotStrides = {4, 10, 22};
+                    for (const size_t stride : kRotStrides) {
+                        const size_t step = (stride <= 4) ? 2 : (stride / 2);
+                        for (size_t i = 0; i + stride < ordered_kfs.size(); i += step) {
+                            const auto& ka = ordered_kfs[i];
+                            const auto& kb = ordered_kfs[i + stride];
+                            if (ka->clip_id != vi_state.clip_id || kb->clip_id != vi_state.clip_id)
+                                continue;
+                            if (ka->motion.source != vi_state.imu_src || kb->motion.source != vi_state.imu_src)
+                                continue;
+                            const double dt = kb->timestamp - ka->timestamp;
+                            if (dt < 0.8 || dt > 12.0)
+                                continue;
+                            const auto interval = integrateRelativeRotation(
+                                ka->motion, kb->motion, vi_state.gyro_bias, 12.5, vi_state.timeshift_s);
+                            if (!interval)
+                                continue;
+                            const double sigma = std::hypot(vi_base_rot_sig, 0.0007 * std::sqrt(interval->dt));
+                            constexpr double kStrideMult = 20.0;
+                            const Eigen::Matrix3d R_ji =
+                                R_vi_delta * interval->current_from_previous * R_vi_delta.transpose();
+                            rot_priors.push_back({int(i), int(i + stride), R_ji,
+                                                  kStrideMult / (sigma * sigma),
+                                                  2.5 * std::sqrt(kStrideMult)});
+                        }
+                    }
+                }
+
+                // Velocity-eliminated 3-pose IMU preintegration priors in metric Z-up world coordinates.
+                if (vi_state.active && vi_state.imu_src && imu_weight_mult > 0.0) {
+                    std::vector<int> vi_kf_indices;
+                    vi_kf_indices.reserve(ordered_kfs.size());
+                    for (size_t i = 0; i < ordered_kfs.size(); ++i) {
+                        if (ordered_kfs[i]->clip_id == vi_state.clip_id &&
+                            ordered_kfs[i]->motion.source == vi_state.imu_src)
+                            vi_kf_indices.push_back(int(i));
+                    }
+                    if (vi_kf_indices.size() >= 6) {
+                        const Eigen::Matrix3d& R_ri = vi_state.R_rig_imu;
+                        const Eigen::Vector3d& l_r = vi_state.imu_src->t_rig_imu;
+                        const Eigen::Vector3d& g_world = vi_state.gravity_world;
+                        auto add_macro_chain = [&](size_t start_offset, double min_span_s, double max_span_s,
+                                                   double weight_scale) {
+                            std::vector<int> chain;
+                            chain.reserve(vi_kf_indices.size());
+                            for (size_t j = start_offset; j < vi_kf_indices.size(); ++j) {
+                                const int idx = vi_kf_indices[j];
+                                if (chain.empty()) {
+                                    chain.push_back(idx);
+                                } else {
+                                    const double dt = ordered_kfs[size_t(idx)]->timestamp -
+                                                      ordered_kfs[size_t(chain.back())]->timestamp;
+                                    if (dt >= min_span_s)
+                                        chain.push_back(idx);
+                                }
+                            }
+                            for (size_t m = 0; m + 2 < chain.size(); ++m) {
+                                const int ia = chain[m];
+                                const int ib = chain[m + 1];
+                                const int ic = chain[m + 2];
+                                const double ta = ordered_kfs[size_t(ia)]->timestamp + vi_state.timeshift_s;
+                                const double tb = ordered_kfs[size_t(ib)]->timestamp + vi_state.timeshift_s;
+                                const double tc = ordered_kfs[size_t(ic)]->timestamp + vi_state.timeshift_s;
+                                const auto pre1 = preintegrateImuInterval(
+                                    *vi_state.imu_src, ta, tb, vi_state.gyro_bias, vi_state.accel_bias);
+                                const auto pre2 = preintegrateImuInterval(
+                                    *vi_state.imu_src, tb, tc, vi_state.gyro_bias, vi_state.accel_bias);
+                                if (!pre1.valid || !pre2.valid ||
+                                    pre1.dt < 0.30 || pre2.dt < 0.30 ||
+                                    pre1.dt > max_span_s || pre2.dt > max_span_s)
+                                    continue;
+                                const double alpha_a = 1.0 / pre1.dt;
+                                const double alpha_b = -(1.0 / pre1.dt + 1.0 / pre2.dt);
+                                const double alpha_c = 1.0 / pre2.dt;
+                                const Eigen::Vector3d m_a = R_ri * (pre1.dv - pre1.dp / pre1.dt);
+                                const Eigen::Vector3d m_b = R_ri * (pre2.dp / pre2.dt);
+                                const double sigma_mps =
+                                    std::max(0.06, 0.075 * std::sqrt(pre1.dt + pre2.dt));
+                                // Weight each macro-triplet to balance correlated visual observation multiplicity
+                                // (~1000 obs/KF) while keeping the Huber transition at exactly 2.5 * sigma_mps.
+                                const double kImuWeightMult = std::max(1.0, imu_weight_mult * weight_scale);
+                                BaImuTripletPrior tp;
+                                tp.pose_a = ia;
+                                tp.pose_b = ib;
+                                tp.pose_c = ic;
+                                tp.alpha_a = alpha_a;
+                                tp.alpha_b = alpha_b;
+                                tp.alpha_c = alpha_c;
+                                tp.v_a = alpha_a * l_r - m_a;
+                                tp.v_b = alpha_b * l_r - m_b;
+                                tp.v_c = alpha_c * l_r;
+                                tp.g_term = 0.5 * g_world * (pre1.dt + pre2.dt);
+                                tp.inv_var = kImuWeightMult / (sigma_mps * sigma_mps);
+                                tp.huber_delta = 2.5 * std::sqrt(kImuWeightMult);
+                                imu_triplets.push_back(tp);
+                            }
+                        };
+                        add_macro_chain(0, 0.60, 1.80, 1.0);
+                        // Interleaved half-shifted chain so intermediate keyframes also receive direct IMU coupling.
+                        size_t mid_start = 1;
+                        while (mid_start < vi_kf_indices.size() &&
+                               ordered_kfs[size_t(vi_kf_indices[mid_start])]->timestamp -
+                                       ordered_kfs[size_t(vi_kf_indices[0])]->timestamp <
+                                   0.30) {
+                            ++mid_start;
+                        }
+                        if (mid_start < vi_kf_indices.size())
+                            add_macro_chain(mid_start, 0.60, 1.80, 1.0);
+                        // Wide-span triplet chain (1.25s..3.2s legs) captures larger velocity changes
+                        // across turns and corridor accelerations for stronger local horizontal scale observability.
+                        add_macro_chain(0, 1.25, 3.20, 0.8);
+                        if (lock_metric_scale && vi_kf_indices.size() >= 6) {
+                            // Temporary chord anchors during a large-rescale settling pass so
+                            // reconciling rig baselines (t_sr) cannot shrink poses back.
+                            std::vector<int> anchors;
+                            constexpr size_t kNumAnchors = 5;
+                            for (size_t a = 0; a < kNumAnchors; ++a) {
+                                const size_t pos = (a * (vi_kf_indices.size() - 1)) / (kNumAnchors - 1);
+                                anchors.push_back(vi_kf_indices[pos]);
+                            }
+                            for (size_t a = 0; a < anchors.size(); ++a) {
+                                for (size_t b = a + 1; b < anchors.size(); ++b) {
+                                    const int ia = anchors[a], ib = anchors[b];
+                                    const double d = (ba_poses[size_t(ib)].pose_cw.center() -
+                                                      ba_poses[size_t(ia)].pose_cw.center())
+                                                         .norm();
+                                    if (std::isfinite(d) && d >= 1.0) {
+                                        const double sig_d = std::max(0.03, 0.015 * d);
+                                        dist_priors.push_back({ia, ib, d, 1.0 / (sig_d * sig_d)});
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Soft global GPS ENU position priors and global gimbal attitude priors (if present & verified).
@@ -6755,8 +7419,9 @@ namespace lfs::slam::engine {
             if (ba_poses.size() < 3 || ba_points.size() < 30)
                 return pass_stats;
 
-            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors (med={:.2f}deg)",
+            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} rot priors, {} IMU triplets, {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors (med={:.2f}deg)",
                      ba_poses.size(), ba_points.size(), ba_edges.size(), pre_ba_outliers.size(),
+                     rot_priors.size(), imu_triplets.size(),
                      pos_priors.size(), gps_fit.valid ? gps_fit.median_err_m : 0.0, gps_fit.valid ? gps_fit.scale : 0.0,
                      abs_rot_priors.size(), gimbal_fit.valid ? gimbal_fit.median_err_deg : 0.0);
 
@@ -6774,7 +7439,9 @@ namespace lfs::slam::engine {
                 return d.empty() ? 0.0 : medianOf(std::move(d));
             };
             const double max_rig_baseline = camera_.maxPairwiseBaseline();
-            const bool free_scale_gauge = (!camera_.isRig() || max_rig_baseline < 1e-4) && pos_priors.size() < 10;
+            const bool has_metric_imu = imu_triplets.size() >= 10;
+            const bool free_scale_gauge =
+                (!camera_.isRig() || max_rig_baseline < 0.10) && pos_priors.size() < 10 && !has_metric_imu;
             const double pre_mono_scale = free_scale_gauge ? median_baseline(ba_poses) : 0.0;
 
             // Anchor gauge (and scale for monocular / concentric zero-baseline rigs) per connected
@@ -6820,7 +7487,14 @@ namespace lfs::slam::engine {
                     const int anchor_a = *std::max_element(
                         members.begin(), members.end(),
                         [&](int x, int y) { return pose_edges[x] < pose_edges[y]; });
-                    ba_poses[anchor_a].fixed = true;
+                    if (has_metric_imu && comps.size() == 1) {
+                        // Metric IMU triplets lock scale and 2-DOF gravity roll/pitch; soft-pin
+                        // translation and yaw gauge on anchor_a without creating local tension.
+                        pos_priors.push_back({anchor_a, ba_poses[anchor_a].pose_cw.center(), 1.0 / (0.10 * 0.10), 10.0});
+                        abs_rot_priors.push_back({anchor_a, ba_poses[anchor_a].pose_cw.R, 1.0 / (0.25 * 0.25), 10.0});
+                    } else {
+                        ba_poses[anchor_a].fixed = true;
+                    }
                     if (free_scale_gauge && members.size() >= 2) {
                         const double med_b = std::max(1e-4, pre_mono_scale);
                         const Eigen::Vector3d c0 = ba_poses[anchor_a].pose_cw.center();
@@ -6837,9 +7511,9 @@ namespace lfs::slam::engine {
                                 break;
                             }
                         }
-                        if (opt_mono && std::isfinite(d_ab) && d_ab > 1e-5) {
+                        if ((opt_mono || vi_state.active) && std::isfinite(d_ab) && d_ab > 1e-5) {
                             // Use a 1-DOF scalar baseline distance prior instead of fixing all 6 DOF of
-                            // anchor_b so monocular focal refinement is not locked to the initial R_b*R_a^T.
+                            // anchor_b so monocular focal / VI gyro refinement is not locked to the initial R_b*R_a^T.
                             const double sigma_d = std::max(1e-4, 0.01 * d_ab);
                             dist_priors.push_back({anchor_a, anchor_b, d_ab, 1.0 / (sigma_d * sigma_d)});
                         } else {
@@ -6863,7 +7537,7 @@ namespace lfs::slam::engine {
             CameraModel refined_cam = camera_;
             pass_stats = optimizeBundleAdjustment(
                 camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_,
-                opt_mono ? &refined_cam : nullptr, pos_priors, abs_rot_priors, dist_priors);
+                opt_mono ? &refined_cam : nullptr, pos_priors, abs_rot_priors, dist_priors, imu_triplets);
             if (!pass_stats.applied)
                 return pass_stats;
 
@@ -6911,12 +7585,465 @@ namespace lfs::slam::engine {
             return pass_stats;
         };
 
+        // Visual-Inertial metric rescaling, gravity Z-up alignment, and automatic gyro-driven
+        // rotational rolling-shutter self-calibration & deskewing (when a calibrated metric IMU
+        // is attached to keyframes).
+        auto run_vi_metric_calibration = [&](bool apply_rescale, bool run_rs_calib) -> bool {
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            uint32_t imu_clip = 0;
+            std::vector<std::shared_ptr<Keyframe>> vi_kf_ptrs;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (const uint32_t id : map_.keyframe_order) {
+                    const auto kf = map_.getKeyframe(id);
+                    if (!kf || kf->erased || !kf->motion.source || !kf->motion.source->has_calibrated_accel ||
+                        kf->motion.source->samples.size() < 100)
+                        continue;
+                    if (!imu_src) {
+                        imu_src = kf->motion.source;
+                        imu_clip = kf->clip_id;
+                    }
+                    if (kf->clip_id == imu_clip && kf->motion.source == imu_src)
+                        vi_kf_ptrs.push_back(kf);
+                }
+            }
+            if (!imu_src || vi_kf_ptrs.size() < 12)
+                return false;
+            std::sort(vi_kf_ptrs.begin(), vi_kf_ptrs.end(),
+                      [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
+
+            const double t_base = std::min(vi_kf_ptrs.front()->timestamp, imu_src->samples.front().time) - 1.0;
+            std::vector<ViImuSample> vi_imu;
+            vi_imu.reserve(imu_src->samples.size());
+            for (const auto& s : imu_src->samples) {
+                ViImuSample out;
+                out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
+                out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
+                out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
+                vi_imu.push_back(out);
+            }
+            std::vector<ViKeyframePose> vi_kfs;
+            vi_kfs.reserve(vi_kf_ptrs.size());
+            for (const auto& kf : vi_kf_ptrs) {
+                const SE3 T_wc = kf->pose_cw.inverse();
+                ViKeyframePose kp;
+                kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((kf->timestamp - t_base) * 1e9)));
+                kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
+                vi_kfs.push_back(kp);
+            }
+            std::array<double, 9> R_ri_arr{};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R_ri_arr[size_t(3 * r + c)] = imu_src->rig_from_imu(r, c);
+            const std::array<double, 3> t_ri_arr{
+                imu_src->t_rig_imu.x(), imu_src->t_rig_imu.y(), imu_src->t_rig_imu.z()};
+
+            ViMetricAlignOptions aopts;
+            aopts.refine_timeshift = true;
+            const auto aligned = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
+            if (!aligned.valid || !(aligned.metres_per_unit > 1e-3 && aligned.metres_per_unit < 1e3))
+                return false;
+
+            vi_state.active = true;
+            vi_state.last_rescale = aligned.metres_per_unit;
+            vi_state.gyro_med_deg = aligned.gyro_median_error_deg;
+            vi_state.clip_id = imu_clip;
+            vi_state.imu_src = imu_src;
+            vi_state.timeshift_s = aligned.timeshift_cam_imu_s;
+            if (aligned.has_refined_extrinsic) {
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        vi_state.R_rig_imu(r, c) = aligned.R_cam0_imu_refined[size_t(3 * r + c)];
+            } else {
+                vi_state.R_rig_imu = imu_src->rig_from_imu;
+            }
+            vi_state.gyro_bias = Eigen::Vector3d(
+                aligned.gyro_bias_radps[0], aligned.gyro_bias_radps[1], aligned.gyro_bias_radps[2]);
+            vi_state.accel_bias = Eigen::Vector3d(
+                aligned.accel_bias_mps2[0], aligned.accel_bias_mps2[1], aligned.accel_bias_mps2[2]);
+
+            auto refine_structure_fixed_poses = [&]() {
+                std::lock_guard lock(map_.mutex);
+                constexpr double kDelta2 = 2.447 * 2.447;
+                for (auto& [lm_id, lm] : map_.landmarks) {
+                    if (!lm || lm->erased || lm->observations.size() < 2)
+                        continue;
+                    Eigen::Vector3d X = lm->position;
+                    for (int iter = 0; iter < 5; ++iter) {
+                        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                        int valid_obs = 0;
+                        for (const auto& [kf_id, obs_idx] : lm->observations) {
+                            const auto kf = map_.getKeyframe(kf_id);
+                            if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                                continue;
+                            const auto& obs = kf->observations[obs_idx];
+                            Eigen::Vector2d uv;
+                            Eigen::Matrix<double, 2, 3> J_proj;
+                            if (!camera_.projectRigWithJacobian(obs.sensor, kf->pose_cw * X, uv, J_proj, false))
+                                continue;
+                            const Eigen::Vector2d r = uv - obs.pixel;
+                            const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                            const double e2 = iv * r.squaredNorm();
+                            const double w = e2 <= kDelta2 ? 1.0 : std::sqrt(kDelta2 / e2);
+                            const Eigen::Matrix<double, 2, 3> J = J_proj * kf->pose_cw.R;
+                            H.noalias() += (w * iv) * (J.transpose() * J);
+                            g.noalias() += (w * iv) * (J.transpose() * r);
+                            ++valid_obs;
+                        }
+                        if (valid_obs < 2)
+                            break;
+                        H.diagonal().array() += 1e-4;
+                        const Eigen::Vector3d dX = H.ldlt().solve(-g);
+                        if (!dX.allFinite() || dX.squaredNorm() > 4.0)
+                            break;
+                        X += dX;
+                        if (dX.squaredNorm() < 1e-8)
+                            break;
+                    }
+                    if (X.allFinite()) {
+                        lm->position = X;
+                        map_.updateLandmarkGeometry(*lm);
+                        map_.dirty_landmarks.insert(lm->id);
+                    }
+                }
+                map_.bumpGeometryVersion();
+            };
+
+            if (apply_rescale) {
+                const double sc = aligned.metres_per_unit;
+                const bool metric_outlier =
+                    early_vi_rescaled_ &&
+                    (sc < 0.45 || sc > 2.2 || vi_state.accel_bias.norm() > 0.65 || aligned.pos_residual_rms_m > 0.35);
+                if (metric_outlier) {
+                    LOG_WARN("VI metric map rescaling rejected implausible rescale on already-metric map: "
+                             "s={:.5f}, |ba|={:.3f}, pos_rms={:.3f}m; retaining existing metric scale",
+                             sc, vi_state.accel_bias.norm(), aligned.pos_residual_rms_m);
+                    vi_state.last_rescale = 1.0;
+                    if (live_vi_state_.valid) {
+                        vi_state.timeshift_s = live_vi_state_.timeshift_s;
+                        vi_state.gyro_bias = live_vi_state_.gyro_bias;
+                        vi_state.accel_bias = live_vi_state_.accel_bias;
+                        vi_state.gravity_world = live_vi_state_.gravity_world;
+                    }
+                } else {
+                    vi_state.gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+                    // Rescale & gravity-align the entire map in-place into metric Z-up coordinates so
+                    // physical rig baselines (t_sr) and IMU triplet priors operate at exact scale 1.0 m/unit.
+                    Eigen::Matrix3d Rz;
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            Rz(r, c) = aligned.R_zup_world[size_t(3 * r + c)];
+                    {
+                        std::lock_guard lock(map_.mutex);
+                        for (auto& [id, kf] : map_.keyframes) {
+                            if (!kf || kf->erased)
+                                continue;
+                            const Eigen::Matrix3d R_new = kf->pose_cw.R * Rz.transpose();
+                            const Eigen::Vector3d c_new = sc * (Rz * kf->pose_cw.center());
+                            kf->pose_cw = SE3(R_new, -(R_new * c_new));
+                            map_.markKeyframePoseDirty(kf->id);
+                        }
+                        for (auto& [id, lm] : map_.landmarks) {
+                            if (!lm || lm->erased)
+                                continue;
+                            lm->position = sc * (Rz * lm->position);
+                            map_.updateLandmarkGeometry(*lm);
+                            map_.dirty_landmarks.insert(lm->id);
+                        }
+                        for (auto& rec : map_.trajectory) {
+                            rec.rel_pose_from_ref.t *= sc;
+                            const Eigen::Matrix3d R_new = rec.cached_pose_cw.R * Rz.transpose();
+                            const Eigen::Vector3d c_new = sc * (Rz * rec.cached_pose_cw.center());
+                            rec.cached_pose_cw = SE3(R_new, -(R_new * c_new));
+                        }
+                        ++map_.warp_epoch;
+                        map_.bumpGeometryVersion();
+                    }
+                    LOG_INFO("VI metric map rescaling: s={:.5f} m/unit, shift={:+.3f} ms, gyro_med={:.3f} deg, "
+                             "ba=[{:.4f},{:.4f},{:.4f}], |t_sr1|={:.4f}",
+                             sc, aligned.timeshift_cam_imu_s * 1e3, aligned.gyro_median_error_deg,
+                             vi_state.accel_bias.x(), vi_state.accel_bias.y(), vi_state.accel_bias.z(),
+                             camera_.sensorCount() > 1 ? camera_.t_sr(1).norm() : 0.0);
+                    if (std::abs(sc - 1.0) > 0.03)
+                        refine_structure_fixed_poses();
+                }
+            } else {
+                vi_state.gravity_world = Eigen::Vector3d(
+                    aligned.gravity_world[0], aligned.gravity_world[1], aligned.gravity_world[2]);
+                LOG_INFO("VI metric recalibration: scale={:.5f}, shift={:+.3f} ms, gyro_med={:.3f} deg, "
+                         "pos_rms={:.4f} m, vel_rms={:.4f} m/s",
+                         aligned.metres_per_unit, aligned.timeshift_cam_imu_s * 1e3,
+                         aligned.gyro_median_error_deg, aligned.pos_residual_rms_m,
+                         aligned.vel_residual_rms_mps);
+            }
+
+            // Automatic 1D rotational rolling-shutter calibration & in-place observation deskewing.
+            // Uses calm-keyframe landmarks projected into fast-rotating keyframes with pose-only
+            // re-centering so landmark triangulation and per-KF rotation cannot absorb rolling-shutter shear.
+            if (run_rs_calib && !vi_state.deskewed) {
+                std::unordered_map<uint32_t, Eigen::Vector3d> kf_omega_imu;
+                std::unordered_set<uint32_t> calm_kfs;
+                for (const auto& kf : vi_kf_ptrs) {
+                    const auto w_opt = sampleAngularVelocity(
+                        *imu_src, kf->timestamp + vi_state.timeshift_s, vi_state.gyro_bias, 0.008);
+                    if (!w_opt)
+                        continue;
+                    kf_omega_imu.emplace(kf->id, *w_opt);
+                    if (w_opt->norm() < 0.22)
+                        calm_kfs.insert(kf->id);
+                }
+
+                struct RsRotKf {
+                    SE3 pose_cw;
+                    Eigen::Vector3d omega_rig = Eigen::Vector3d::Zero();
+                    struct Obs {
+                        Eigen::Vector3d world;
+                        Eigen::Vector3d b_raw;
+                        double row_centered = 0.0;
+                        unsigned sensor = 0;
+                        double inv_var = 1.0;
+                    };
+                    std::vector<Obs> obs;
+                };
+                std::vector<RsRotKf> rot_kfs;
+                {
+                    std::lock_guard lock(map_.mutex);
+                    // Build rolling-shutter-free 3D positions using ONLY calm keyframes (||w|| < 0.22 rad/s)
+                    // so landmarks triangulated during turns cannot mask rolling-shutter shear!
+                    std::unordered_map<uint32_t, Eigen::Vector3d> calm_lm_pos;
+                    constexpr double kCalmDelta2 = 2.447 * 2.447;
+                    for (const auto& [lm_id, lm] : map_.landmarks) {
+                        if (!lm || lm->erased || lm->observations.size() < 2)
+                            continue;
+                        size_t calm_cnt = 0;
+                        for (const auto& [okf_id, obs_idx] : lm->observations) {
+                            if (calm_kfs.contains(okf_id))
+                                ++calm_cnt;
+                        }
+                        if (calm_cnt < 2)
+                            continue;
+                        Eigen::Vector3d X = lm->position;
+                        for (int iter = 0; iter < 5; ++iter) {
+                            Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                            Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                            int used = 0;
+                            for (const auto& [okf_id, obs_idx] : lm->observations) {
+                                if (!calm_kfs.contains(okf_id))
+                                    continue;
+                                const auto okf = map_.getKeyframe(okf_id);
+                                if (!okf || okf->erased || obs_idx >= okf->observations.size())
+                                    continue;
+                                const auto& oo = okf->observations[obs_idx];
+                                Eigen::Vector2d uv;
+                                Eigen::Matrix<double, 2, 3> Jp;
+                                if (!camera_.projectRigWithJacobian(oo.sensor, okf->pose_cw * X, uv, Jp, false))
+                                    continue;
+                                const Eigen::Vector2d r = uv - oo.pixel;
+                                const double iv = 1.0 / std::max(0.25, double(oo.sigma_px) * double(oo.sigma_px));
+                                const double e2 = iv * r.squaredNorm();
+                                const double w = e2 <= kCalmDelta2 ? 1.0 : std::sqrt(kCalmDelta2 / e2);
+                                const Eigen::Matrix<double, 2, 3> J = Jp * okf->pose_cw.R;
+                                H.noalias() += (w * iv) * (J.transpose() * J);
+                                g.noalias() += (w * iv) * (J.transpose() * r);
+                                ++used;
+                            }
+                            if (used < 2)
+                                break;
+                            H.diagonal().array() += 1e-4;
+                            const Eigen::Vector3d dX = H.ldlt().solve(-g);
+                            if (!dX.allFinite() || dX.squaredNorm() > 4.0)
+                                break;
+                            X += dX;
+                            if (dX.squaredNorm() < 1e-8)
+                                break;
+                        }
+                        if (X.allFinite())
+                            calm_lm_pos.emplace(lm_id, X);
+                    }
+                    const bool use_calm_filter = calm_lm_pos.size() >= 1000;
+                    struct CandKf {
+                        double omega_norm = 0.0;
+                        std::shared_ptr<Keyframe> kf;
+                        Eigen::Vector3d w_rig;
+                    };
+                    std::vector<CandKf> cands;
+                    for (const auto& kf : vi_kf_ptrs) {
+                        const auto wit = kf_omega_imu.find(kf->id);
+                        if (wit == kf_omega_imu.end() || wit->second.norm() < 0.35)
+                            continue;
+                        cands.push_back({wit->second.norm(), kf, imu_src->rig_from_imu * wit->second});
+                    }
+                    std::sort(cands.begin(), cands.end(),
+                              [](const CandKf& a, const CandKf& b) { return a.omega_norm > b.omega_norm; });
+                    for (const auto& c : cands) {
+                        if (rot_kfs.size() >= 28)
+                            break;
+                        RsRotKf rk;
+                        rk.pose_cw = c.kf->pose_cw;
+                        rk.omega_rig = c.w_rig;
+                        for (size_t oi = 0; oi < c.kf->observations.size(); ++oi) {
+                            const uint32_t lm_id = c.kf->landmark_ids[oi];
+                            if (lm_id == 0)
+                                continue;
+                            Eigen::Vector3d lm_pos;
+                            if (use_calm_filter) {
+                                const auto cit = calm_lm_pos.find(lm_id);
+                                if (cit == calm_lm_pos.end())
+                                    continue;
+                                lm_pos = cit->second;
+                            } else {
+                                const auto lm = map_.getLandmark(lm_id);
+                                if (!lm || lm->erased)
+                                    continue;
+                                lm_pos = lm->position;
+                            }
+                            const auto& o = c.kf->observations[oi];
+                            Eigen::Vector2d uv_chk;
+                            if (!camera_.projectRig(o.sensor, rk.pose_cw * lm_pos, uv_chk, false) ||
+                                (uv_chk - o.pixel).squaredNorm() > 400.0)
+                                continue;
+                            const double h = double(std::max(1, camera_.height(o.sensor)));
+                            const Eigen::Matrix3d& R_sr = camera_.R_sr(o.sensor);
+                            rk.obs.push_back({
+                                lm_pos,
+                                (R_sr * o.rig_dir).normalized(),
+                                o.pixel.y() / h - 0.5,
+                                o.sensor,
+                                1.0 / std::max(0.25, double(o.sigma_px) * double(o.sigma_px)),
+                            });
+                        }
+                        if (rk.obs.size() >= 35)
+                            rot_kfs.push_back(std::move(rk));
+                    }
+                }
+
+                if (rot_kfs.size() >= 6) {
+                    auto eval_rs_cost = [&](double t_r) -> double {
+                        double total = 0.0;
+                        size_t count = 0;
+                        constexpr double kDelta = 4.0;
+                        for (const auto& rk : rot_kfs) {
+                            std::vector<PoseOnlyObs> po;
+                            po.reserve(rk.obs.size());
+                            for (const auto& o : rk.obs) {
+                                const Eigen::Matrix3d& R_sr = camera_.R_sr(o.sensor);
+                                const Eigen::Vector3d b_gs =
+                                    expSO3((R_sr * rk.omega_rig) * (t_r * o.row_centered)) * o.b_raw;
+                                Eigen::Vector2d uv_gs;
+                                if (!camera_.projectSensor(o.sensor, b_gs, uv_gs, false))
+                                    continue;
+                                po.push_back({o.world, uv_gs, o.sensor, o.inv_var, false});
+                            }
+                            if (po.size() < 20)
+                                continue;
+                            const auto res = optimizePoseOnly(camera_, rk.pose_cw, po, std::nullopt, 5);
+                            for (const auto& p : po) {
+                                Eigen::Vector2d uv;
+                                if (!camera_.projectRig(p.sensor, res.pose_cw * p.world, uv, false)) {
+                                    total += 2.0 * kDelta * kDelta;
+                                } else {
+                                    const double e = (uv - p.pixel).norm();
+                                    total += (e <= kDelta) ? (0.5 * e * e) : (kDelta * (e - 0.5 * kDelta));
+                                }
+                                ++count;
+                            }
+                        }
+                        return count > 0 ? (total / double(count)) : 1e9;
+                    };
+
+                    const double zero_cost = eval_rs_cost(0.0);
+                    double best_tr = 0.0;
+                    double best_cost = zero_cost;
+                    constexpr int kGrid = 16;
+                    for (int g = 0; g <= kGrid; ++g) {
+                        const double tr = -0.040 + 0.080 * double(g) / double(kGrid);
+                        const double c = eval_rs_cost(tr);
+                        if (c < best_cost) {
+                            best_cost = c;
+                            best_tr = tr;
+                        }
+                    }
+                    double lo = std::max(-0.045, best_tr - 0.005);
+                    double hi = std::min(0.045, best_tr + 0.005);
+                    constexpr double kPhi = 0.6180339887498949;
+                    double c1 = hi - kPhi * (hi - lo);
+                    double c2 = lo + kPhi * (hi - lo);
+                    double f1 = eval_rs_cost(c1);
+                    double f2 = eval_rs_cost(c2);
+                    for (int it = 0; it < 9; ++it) {
+                        if (f1 < f2) {
+                            hi = c2;
+                            c2 = c1;
+                            f2 = f1;
+                            c1 = hi - kPhi * (hi - lo);
+                            f1 = eval_rs_cost(c1);
+                        } else {
+                            lo = c1;
+                            c1 = c2;
+                            f1 = f2;
+                            c2 = lo + kPhi * (hi - lo);
+                            f2 = eval_rs_cost(c2);
+                        }
+                    }
+                    best_tr = 0.5 * (lo + hi);
+                    best_cost = eval_rs_cost(best_tr);
+                    const double rel_red = (zero_cost - best_cost) / std::max(1e-9, zero_cost);
+                    if (std::abs(best_tr) >= 0.004 && rel_red >= 0.022) {
+                        size_t deskewed_obs = 0;
+                        {
+                            std::lock_guard lock(map_.mutex);
+                            for (const auto& kf : vi_kf_ptrs) {
+                                const auto wit = kf_omega_imu.find(kf->id);
+                                if (wit == kf_omega_imu.end())
+                                    continue;
+                                const Eigen::Vector3d w_rig = imu_src->rig_from_imu * wit->second;
+                                for (auto& obs : kf->observations) {
+                                    const double h = double(std::max(1, camera_.height(obs.sensor)));
+                                    const double dt_row = best_tr * (obs.pixel.y() / h - 0.5);
+                                    const Eigen::Matrix3d& R_sr = camera_.R_sr(obs.sensor);
+                                    const Eigen::Vector3d b_raw = R_sr * obs.rig_dir;
+                                    const Eigen::Vector3d b_gs =
+                                        (expSO3((R_sr * w_rig) * dt_row) * b_raw).normalized();
+                                    Eigen::Vector2d uv_gs;
+                                    if (camera_.projectSensor(obs.sensor, b_gs, uv_gs, true)) {
+                                        obs.pixel = uv_gs;
+                                        obs.rig_dir = (R_sr.transpose() * b_gs).normalized();
+                                        ++deskewed_obs;
+                                    }
+                                }
+                            }
+                            map_.bumpGeometryVersion();
+                        }
+                        refine_structure_fixed_poses();
+                        vi_state.readout_s = best_tr;
+                        vi_state.deskewed = true;
+                        LOG_INFO("Rolling-shutter deskew calibrated: readout={:+.2f} ms ({:.1f}% rotating-frame cost reduction across {} KFs, {} obs deskewed)",
+                                 best_tr * 1e3, rel_red * 100.0, rot_kfs.size(), deskewed_obs);
+                    } else {
+                        LOG_INFO("Rolling-shutter check: readout={:+.2f} ms ({:.1f}% reduction across {} KFs < 2.2% gate); keeping global shutter",
+                                 best_tr * 1e3, rel_red * 100.0, rot_kfs.size());
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Pre-Stage-3A metric alignment: bring calibrated VI maps into exact metric Z-up BEFORE
+        // the primary Global BA so Stage 3A already leverages IMU triplet priors and exact t_sr.
+        const bool pre_vi_ok = !stop_.stop_requested() &&
+                               run_vi_metric_calibration(/*apply_rescale=*/true, /*run_rs_calib=*/false);
+        const bool stage3a_lock_scale = pre_vi_ok && std::abs(vi_state.last_rescale - 1.0) > 0.06;
+
         // Stage 3A: Primary full-map Global Bundle Adjustment (jointly refining monocular intrinsics when perspective).
         // Use a wide pre-BA rejection gate (100 px) so P3P-bridged cross-loop observations from
         // slightly drifted passes survive into Huber-loss BA instead of being stripped pre-solve;
         // BA's own second-pass chi2=5.991 gate prunes true outliers after poses converge.
         const auto cal_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
-        const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.70);
+        const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.55);
         stats = run_global_ba_pass(
             pass1_budget,
             opt_mono_intrinsics ? 80 : 32,
@@ -6925,9 +8052,41 @@ namespace lfs::slam::engine {
             opt_mono_intrinsics,
             1.5,
             3.0,
-            1e-5);
+            1e-5,
+            5.991,
+            stage3a_lock_scale ? 140.0 : 90.0,
+            stage3a_lock_scale);
         if (on_progress)
             on_progress();
+
+        // Stage 3A.5: Post-Stage-3A VI recalibration & rolling-shutter self-calibration on clean metric poses.
+        if (stats.applied && !stop_.stop_requested()) {
+            const bool need_fallback_rescale = !vi_state.active;
+            if (run_vi_metric_calibration(/*apply_rescale=*/need_fallback_rescale, /*run_rs_calib=*/true)) {
+                const bool need_settle = need_fallback_rescale || stage3a_lock_scale || vi_state.deskewed;
+                if (need_settle) {
+                    const double elapsed_vi =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+                    const double vi_budget = std::min(5.0, std::max(0.0, total_budget - elapsed_vi));
+                    if (vi_budget > 1.0) {
+                        const bool lock_fb = need_fallback_rescale && std::abs(vi_state.last_rescale - 1.0) > 0.06;
+                        const auto pass_vi = run_global_ba_pass(
+                            vi_budget, 22, 8, 400.0, /*opt_mono=*/false, 1.5, 3.0, 1e-5,
+                            5.991, lock_fb ? 140.0 : 75.0, lock_fb);
+                        if (pass_vi.applied) {
+                            stats.iterations += pass_vi.iterations;
+                            stats.outlier_edges += pass_vi.outlier_edges;
+                            stats.final_cost = pass_vi.final_cost;
+                            stats.final_lambda = pass_vi.final_lambda;
+                            stats.budget_exhausted = pass_vi.budget_exhausted;
+                            (void)run_vi_metric_calibration(/*apply_rescale=*/false, /*run_rs_calib=*/false);
+                        }
+                    }
+                }
+                if (on_progress)
+                    on_progress();
+            }
+        }
 
         // Stage 3B: Iterative spatial covisibility enrichment + Global BA polish using aligned rings
         // and refined intrinsics. Continues up to 4 passes while significant cross-pass links unlock
@@ -6943,11 +8102,13 @@ namespace lfs::slam::engine {
         bool prev_intr_shifted = intr_shifted_since(cal_pre_stage3a);
         bool any_intr_shifted = prev_intr_shifted;
         size_t prev_pass_links = 0;
-        for (int polish = 0; polish < 4 && stats.applied && !stop_.stop_requested(); ++polish) {
+        const int max_polish_passes = opt_mono_intrinsics ? 4 : 3;
+        for (int polish = 0; polish < max_polish_passes && stats.applied && !stop_.stop_requested(); ++polish) {
             const double elapsed_p =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double rem_budget = total_budget - elapsed_p;
-            if (rem_budget <= (polish == 0 ? 2.5 : 1.8))
+            const double reserve_stage3d = (polish > 0 && !opt_mono_intrinsics) ? 5.0 : 0.0;
+            const double rem_budget = total_budget - elapsed_p - reserve_stage3d;
+            if (rem_budget <= (polish == 0 ? 2.5 : 1.5))
                 break;
             if (polish > 0 && !prev_intr_shifted && prev_pass_links < 200)
                 break;
@@ -6997,8 +8158,8 @@ namespace lfs::slam::engine {
             const double pre_ba_sq = allow_pnp ? 3600.0 : 225.0;
             const auto pass_p = run_global_ba_pass(
                 pass_budget,
-                opt_mono_intrinsics ? 45 : 20,
-                opt_mono_intrinsics ? 20 : 8,
+                opt_mono_intrinsics ? 45 : 25,
+                opt_mono_intrinsics ? 20 : 10,
                 pre_ba_sq,
                 opt_mono_intrinsics,
                 2.0,
@@ -7050,18 +8211,19 @@ namespace lfs::slam::engine {
             if (retri_links >= 200 && !stop_.stop_requested()) {
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                const double retri_budget = std::min(4.0, std::max(0.0, total_budget - elapsed_r));
+                const double retri_budget = std::min(6.0, std::max(0.0, total_budget - elapsed_r));
                 if (retri_budget > 0.6) {
                     const auto pass_r = run_global_ba_pass(
                         retri_budget,
-                        opt_mono_intrinsics ? 30 : 12,
-                        opt_mono_intrinsics ? 12 : 6,
+                        opt_mono_intrinsics ? 30 : 25,
+                        opt_mono_intrinsics ? 12 : 10,
                         16.0,
                         opt_mono_intrinsics,
                         1.5,
                         3.0,
                         1e-5,
-                        4.0);
+                        4.0,
+                        50.0);
                     if (pass_r.applied) {
                         stats.iterations += pass_r.iterations;
                         stats.outlier_edges += pass_r.outlier_edges;

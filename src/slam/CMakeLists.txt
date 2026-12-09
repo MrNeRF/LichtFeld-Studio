@@ -19,6 +19,8 @@ add_library(lfs_slam STATIC
     insv_metadata.cpp
     osmo_metadata.cpp
     tersus_mvp_s1.cpp
+    vi_mcap.cpp
+    vi_metric_align.cpp
     lidar/voxel_surfel_map.cpp
     lidar/ieskf.cpp
     lidar/loop_closure.cpp

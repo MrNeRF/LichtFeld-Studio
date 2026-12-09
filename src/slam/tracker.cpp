@@ -9,6 +9,7 @@
 #include "image_sequence.hpp"
 #include "moge_orientation.hpp"
 #include "physical_observation.hpp"
+#include "recording_metadata.hpp"
 #include "rig_observation_provenance.hpp"
 #include "sift_matcher.hpp"
 #include "sparse_point_buffer.hpp"
@@ -279,6 +280,7 @@ namespace lfs::slam {
             cfg.enable_loop_closure = true;
             cfg.deterministic_ordered_mapping = !options.realtime;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
+            cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
             engine = std::make_unique<engine::SlamEngine>(camera, cfg, stop);
 
             if (!camera_image_directory.empty() && !sensors) {
@@ -1439,6 +1441,44 @@ namespace lfs::slam {
     engine::SlamMap& Tracker::map() { return impl_->engine->map(); }
 
     const engine::SlamMap& Tracker::map() const { return impl_->engine->map(); }
+
+    std::vector<Tracker::SlamKeyframePose> Tracker::slamKeyframePoses() const {
+        std::vector<SlamKeyframePose> out;
+        if (!impl_ || !impl_->engine)
+            return out;
+        const auto& m = impl_->engine->map();
+        std::lock_guard lock(m.mutex);
+        out.reserve(m.keyframes.size());
+        for (const uint32_t id : m.keyframe_order) {
+            const auto kf = m.getKeyframe(id);
+            if (!kf || kf->erased)
+                continue;
+            out.push_back({kf->frame_id, kf->timestamp, kf->pose_cw.R, kf->pose_cw.t});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const SlamKeyframePose& a, const SlamKeyframePose& b) { return a.timestamp < b.timestamp; });
+        return out;
+    }
+
+    std::vector<Tracker::SlamKeyframePose> Tracker::trackedTrajectoryPoses() const {
+        std::vector<SlamKeyframePose> out;
+        if (!impl_ || !impl_->engine)
+            return out;
+        const auto& m = impl_->engine->map();
+        std::lock_guard lock(m.mutex);
+        out.reserve(m.trajectory.size());
+        for (const auto& rec : m.trajectory) {
+            engine::SE3 pose = rec.cached_pose_cw;
+            if (const auto ref = m.getKeyframe(rec.ref_kf_id); ref && !ref->erased)
+                pose = rec.rel_pose_from_ref * ref->pose_cw;
+            if (!pose.R.allFinite() || !pose.t.allFinite())
+                continue;
+            out.push_back({rec.frame_id, rec.timestamp, pose.R, pose.t});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const SlamKeyframePose& a, const SlamKeyframePose& b) { return a.timestamp < b.timestamp; });
+        return out;
+    }
 
     rig::MapSnapshot Tracker::rigMap(bool bulk, bool include_depth_provenance, bool incremental) const {
         auto& p = *impl_;

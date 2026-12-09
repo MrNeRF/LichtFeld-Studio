@@ -85,6 +85,7 @@ namespace lfs::slam::engine {
         int pose_j = 0;                                          // next KF
         Eigen::Matrix3d R_ji_meas = Eigen::Matrix3d::Identity(); // R_j * R_i^T
         double inv_var = 0.0;
+        double huber_delta = 2.5; // Huber threshold in sigma units (<= 0 disables Huber)
     };
 
     struct BaPosPrior {
@@ -108,6 +109,26 @@ namespace lfs::slam::engine {
         int pose_b = 0;
         double target_distance = 0.0;
         double inv_var = 0.0;
+    };
+
+    // Velocity-eliminated 3-pose IMU preintegration factor in metric Z-up world coordinates.
+    // Couples consecutive macro-intervals (a->b of dt_ab, b->c of dt_bc) without auxiliary velocity states:
+    //   r = alpha_a*c_a + alpha_b*c_b + alpha_c*c_c
+    //       + R_a^T*v_a + R_b^T*v_b + R_c^T*v_c - g_term   (m/s)
+    // Enforces metric local scale, trajectory smoothness, and 2-DOF gravity roll/pitch simultaneously.
+    struct BaImuTripletPrior {
+        int pose_a = 0;
+        int pose_b = 0;
+        int pose_c = 0;
+        double alpha_a = 0.0;                             //  1 / dt_ab
+        double alpha_b = 0.0;                             // -(1/dt_ab + 1/dt_bc)
+        double alpha_c = 0.0;                             //  1 / dt_bc
+        Eigen::Vector3d v_a = Eigen::Vector3d::Zero();    // alpha_a * lever_rig - R_ri * (dv_ab - dp_ab/dt_ab)
+        Eigen::Vector3d v_b = Eigen::Vector3d::Zero();    // alpha_b * lever_rig - R_ri * (dp_bc/dt_bc)
+        Eigen::Vector3d v_c = Eigen::Vector3d::Zero();    // alpha_c * lever_rig
+        Eigen::Vector3d g_term = Eigen::Vector3d::Zero(); // 0.5 * g_world * (dt_ab + dt_bc)
+        double inv_var = 0.0;                             // 1 / sigma_mps^2
+        double huber_delta = 2.5;                         // Huber threshold in sigma units
     };
 
     struct BaOptions {
@@ -148,7 +169,8 @@ namespace lfs::slam::engine {
         CameraModel* refined_camera = nullptr,
         const std::vector<BaPosPrior>& pos_priors = {},
         const std::vector<BaAbsRotPrior>& abs_rot_priors = {},
-        const std::vector<BaDistPrior>& dist_priors = {});
+        const std::vector<BaDistPrior>& dist_priors = {},
+        const std::vector<BaImuTripletPrior>& imu_triplets = {});
 
     struct PoseGraphNode {
         uint32_t kf_id = 0;

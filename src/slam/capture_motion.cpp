@@ -3,6 +3,7 @@
 #include "capture_motion.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
+#include "vi_mcap.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,66 @@ namespace lfs::slam {
             std::nth_element(values.begin(), values.begin() + index, values.end());
             return values[index];
         }
+
+        std::shared_ptr<const engine::ImuMeasurements> buildViMcapImuMeasurements(
+            const ViMcapMetadata& vi,
+            const rig::RigFrontendOptions& rig,
+            const double time_offset) {
+            if (!vi.cameras[0].has_extrinsics || vi.imu.size() < 20)
+                return nullptr;
+            // Estimate stationary gyro bias from calm windows (||w|| < 0.05 rad/s).
+            Eigen::Vector3d bg_sum = Eigen::Vector3d::Zero();
+            size_t calm_count = 0;
+            for (const auto& raw : vi.imu) {
+                const Eigen::Vector3d w(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]);
+                if (w.allFinite() && w.norm() < 0.05) {
+                    bg_sum += w;
+                    ++calm_count;
+                }
+            }
+            const Eigen::Vector3d bg = calm_count >= 50 ? Eigen::Vector3d(bg_sum / double(calm_count))
+                                                        : Eigen::Vector3d::Zero();
+
+            const double origin_s = double(vi.start_time_ns) * 1e-9;
+            std::vector<engine::ImuSample> samples;
+            samples.reserve(vi.imu.size());
+            std::vector<double> gyro_diffs, accel_diffs;
+            for (const auto& raw : vi.imu) {
+                engine::ImuSample s;
+                s.time = (double(raw.timestamp_ns) * 1e-9 - origin_s) + time_offset;
+                s.angular_velocity = Eigen::Vector3d(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]) - bg;
+                s.acceleration = Eigen::Vector3d(raw.accel_mps2[0], raw.accel_mps2[1], raw.accel_mps2[2]);
+                if (!std::isfinite(s.time) || !s.angular_velocity.allFinite() || !s.acceleration.allFinite())
+                    continue;
+                if (!samples.empty() && s.time <= samples.back().time)
+                    continue;
+                if (!samples.empty() && s.time - samples.back().time < 0.025) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        gyro_diffs.push_back(std::abs(s.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                        accel_diffs.push_back(std::abs(s.acceleration[axis] - samples.back().acceleration[axis]));
+                    }
+                }
+                samples.push_back(s);
+            }
+            if (samples.size() < 20 || gyro_diffs.empty())
+                return nullptr;
+            const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_diffs), 0.5) / 0.9538725524);
+            const double accel_noise = std::max(0.01, quantile(std::move(accel_diffs), 0.5) / 0.9538725524);
+            Eigen::Matrix3d R_c0_imu;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R_c0_imu(r, c) = vi.cameras[0].R_cam_imu[size_t(3 * r + c)];
+            const Eigen::Vector3d t_c0_imu(
+                vi.cameras[0].t_cam_imu[0], vi.cameras[0].t_cam_imu[1], vi.cameras[0].t_cam_imu[2]);
+            const Eigen::Vector3d t_rig_imu = rig.cameras[0].R_sr.transpose() * (t_c0_imu - rig.cameras[0].t_sr);
+            return std::make_shared<engine::ImuMeasurements>(
+                std::move(samples),
+                rig.cameras[0].R_sr.transpose() * R_c0_imu,
+                gyro_noise, accel_noise, 0.02,
+                "Calibrated visual-inertial MCAP IMU",
+                t_rig_imu,
+                true);
+        }
     } // namespace
 
     CaptureMotion::CaptureMotion(bool enabled, const RecordingMetadata* metadata, const rig::RigFrontendOptions* rig)
@@ -31,6 +92,16 @@ namespace lfs::slam {
             return;
         }
         source_status_ = "No qualified raw IMU profile for this camera";
+        if (metadata && metadata->vi_mcap) {
+            if (auto imu = buildViMcapImuMeasurements(*metadata->vi_mcap, *rig, 0.0)) {
+                source_ = std::move(imu);
+                calibrated_vi_ = true;
+                qualified_ = true;
+                qualified_at_ = 0.0;
+                source_status_ = "Calibrated visual-inertial gyroscope active";
+                return;
+            }
+        }
         if (!metadata || !metadata->insta360)
             return;
         const auto& capture = *metadata->insta360;
@@ -96,6 +167,17 @@ namespace lfs::slam {
         qualified_at_ = -1.0;
         rejected_intervals_ = 0;
         source_status_ = "No qualified raw IMU profile for this camera";
+        calibrated_vi_ = false;
+        if (metadata && metadata->vi_mcap) {
+            if (auto imu = buildViMcapImuMeasurements(*metadata->vi_mcap, *rig, time_offset)) {
+                source_ = std::move(imu);
+                calibrated_vi_ = true;
+                qualified_ = true;
+                qualified_at_ = time_offset;
+                source_status_ = "Calibrated visual-inertial gyroscope active";
+                return;
+            }
+        }
         if (!metadata || !metadata->insta360)
             return;
         const auto& capture = *metadata->insta360;

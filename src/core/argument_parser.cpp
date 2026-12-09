@@ -790,6 +790,9 @@ namespace {
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
+            ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
+            ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
             ::args::Flag slam_sharp_spatial(mode_group, "slam-frame-select", "Enable sharp-only + spatially distinct pre-dataset keyframe selection on --slam export", {"slam-frame-select"});
             ::args::ValueFlag<float> slam_min_sharpness(mode_group, "ratio", "Minimum sharpness ratio vs median (0.0..1.5, default 0.80) for --slam-frame-select", {"slam-min-sharpness"});
             ::args::ValueFlag<float> slam_max_overlap(mode_group, "pct", "Maximum spatial-angular overlap % (0..100, default 70) for --slam-frame-select", {"slam-max-overlap"});
@@ -1270,6 +1273,19 @@ namespace {
                         return std::unexpected("ERROR: --slam-fps must be between 1 and 60");
                     }
                     params.slam_fps = v;
+                }
+                if (slam_no_dense) {
+                    params.slam_no_dense = true;
+                }
+                if (slam_floorplan) {
+                    params.slam_floorplan = lfs::core::utf8_to_path(::args::get(slam_floorplan));
+                }
+                if (slam_floorplan_res) {
+                    const double r = ::args::get(slam_floorplan_res);
+                    if (!std::isfinite(r) || r <= 0.0 || r > 10.0) {
+                        return std::unexpected("ERROR: --slam-floorplan-resolution must be between 0 and 10");
+                    }
+                    params.slam_floorplan_resolution = r;
                 }
                 if (slam_sharp_spatial || slam_min_sharpness || slam_max_overlap || slam_max_frames) {
                     params.slam_frame_select = true;

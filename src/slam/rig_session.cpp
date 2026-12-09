@@ -13,6 +13,8 @@
 #include "rig_self_calibration.hpp"
 #include "sparse_point_buffer.hpp"
 #include "tracker.hpp"
+#include "vi_mcap.hpp"
+#include "vi_metric_align.hpp"
 #include <Eigen/Cholesky>
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -543,6 +545,8 @@ namespace lfs::slam {
         std::stop_token stop;
         rig::RigFrontendOptions cameras;
         std::unique_ptr<RigVideo> video;
+        std::unique_ptr<ViMcapRigReader> vi_mcap_reader;
+        std::shared_ptr<const ViMcapMetadata> primary_vi_mcap;
         std::unique_ptr<rig::RigFrontend> frontend;
         std::unique_ptr<Tracker> tracker;
         std::unique_ptr<RigDepthProjector> depth_projector;
@@ -580,6 +584,8 @@ namespace lfs::slam {
         std::array<core::Tensor, 2> native_valid_masks;
         std::array<core::Tensor, 2> native_mask_sample_rgb;
         std::array<bool, 2> native_valid_masks_built{false, false};
+        std::array<core::Tensor, 2> tracking_aperture_masks;
+        std::array<bool, 2> tracking_aperture_masks_built{false, false};
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_failures{0};
         Clock::time_point last_preview{};
@@ -656,8 +662,16 @@ namespace lfs::slam {
         static constexpr double preview_publish_interval = 0.05;
         static constexpr size_t tracking_only_preview_ring = 8;
         void openClipReader(size_t clip_idx, double time_offset) {
-            RigVideoOptions reader = base_reader_options;
             const auto& entry = clip_entries.at(clip_idx);
+            if (entry.metadata && entry.metadata->vi_mcap) {
+                video.reset();
+                vi_mcap_reader = std::make_unique<ViMcapRigReader>(
+                    entry.metadata->vi_mcap, base_reader_options.processing_width_per_camera, stop);
+                active_clip_offset = time_offset;
+                return;
+            }
+            vi_mcap_reader.reset();
+            RigVideoOptions reader = base_reader_options;
             for (unsigned lens = 0; lens < 2; ++lens) {
                 reader.cameras[lens].path = entry.path;
                 reader.cameras[lens].video_stream_index = entry.stream_indices[lens];
@@ -673,6 +687,19 @@ namespace lfs::slam {
                     source_epoch = now_tp - offset_dur;
                 video->setSourceEpoch(source_epoch + offset_dur);
             }
+        }
+        bool nextReaderPair(RigVideoFrame& out, double min_local_t) {
+            if (vi_mcap_reader)
+                return vi_mcap_reader->next(out, min_local_t);
+            if (video)
+                return video->next(out, min_local_t);
+            return false;
+        }
+        void seekReader(double local_t) {
+            if (vi_mcap_reader)
+                vi_mcap_reader->seek(local_t);
+            else if (video)
+                video->seek(local_t);
         }
         static void appendA1GravitySamples(GravityEstimator& gravity,
                                            const RecordingMetadata& meta,
@@ -694,6 +721,23 @@ namespace lfs::slam {
                         glm::dvec3(down0.x(), down0.y(), down0.z()));
                 }
                 gravity.source = "A1 raw negative specific force; lens0=[X,Z,-Y]";
+            } else if (meta.vi_mcap && meta.vi_mcap->cameras[0].has_extrinsics && !meta.vi_mcap->imu.empty()) {
+                const auto& vi = *meta.vi_mcap;
+                Eigen::Matrix3d R_c0_i;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        R_c0_i(r, c) = vi.cameras[0].R_cam_imu[size_t(3 * r + c)];
+                const double origin_s = double(vi.start_time_ns) * 1e-9;
+                const size_t stride = std::max<size_t>(1, vi.imu.size() / 20000);
+                for (size_t i = 0; i < vi.imu.size(); i += stride) {
+                    const auto& s = vi.imu[i];
+                    const Eigen::Vector3d a_imu(s.accel_mps2[0], s.accel_mps2[1], s.accel_mps2[2]);
+                    const Eigen::Vector3d down_c0 = -(R_c0_i * a_imu);
+                    gravity.down_camera.emplace(
+                        double(s.timestamp_ns) * 1e-9 - origin_s + time_offset,
+                        glm::dvec3(down_c0.x(), down_c0.y(), down_c0.z()));
+                }
+                gravity.source = "Visual-inertial MCAP calibrated accelerometer";
             }
         }
         Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token,
@@ -709,7 +753,11 @@ namespace lfs::slam {
             const bool has_rig_file = !calibration_path.empty() &&
                                       lfs::core::native_fs::is_regular_file(calibration_path, cal_ec);
             const bool can_self_calibrate = primary_meta->report.value("self_calibration_supported", false);
-            if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
+            primary_vi_mcap = primary_meta->vi_mcap;
+            if (primary_vi_mcap && !has_rig_file && options.calibration.empty()) {
+                cameras = loadRecordingRigConfiguration(*primary_meta, {}, options.processing_width);
+                calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
+            } else if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
                 auto self_cal = selfCalibrateDualFisheyeRig(options, *primary_meta, stop, startup_progress);
                 cameras = std::move(self_cal.cameras);
                 self_calib_report = std::move(self_cal.report);
@@ -835,7 +883,7 @@ namespace lfs::slam {
             openClipReader(decode_clip_index, clip_entries[decode_clip_index].start_offset);
             const double local_seek = std::max(0.0, initial_seek_time - clip_entries[decode_clip_index].start_offset);
             if (local_seek > 0.0 && (options.start_timestamp > 0.0 || !options.realtime))
-                video->seek(local_seek);
+                seekReader(local_seek);
             decode_local_next_time = local_seek;
             next_time = initial_seek_time;
             if (startup_progress) {
@@ -2126,7 +2174,7 @@ namespace lfs::slam {
         if (p.options.maximum_frames && p.prepared_pairs >= p.options.maximum_frames)
             return false;
         while (true) {
-            if (!p.video || !p.video->next(prepared.frame, p.decode_local_next_time)) {
+            if (!p.nextReaderPair(prepared.frame, p.decode_local_next_time)) {
                 ++p.decode_clip_index;
                 if (p.decode_clip_index >= p.clip_entries.size())
                     return false;
@@ -2182,14 +2230,14 @@ namespace lfs::slam {
                             p.openClipReader(p.decode_clip_index, next_offset);
                             const double seek_local = std::max(0.0, next_kept - p.clip_entries[p.decode_clip_index].start_offset);
                             if (seek_local > 0.0)
-                                p.video->seek(seek_local);
+                                p.seekReader(seek_local);
                             p.decode_local_next_time = seek_local;
                             p.pair_index_base = p.has_emitted_pair ? (p.last_emitted_pair_index + 1) : 0;
                             continue;
                         }
                         if (next_kept > prepared.frame.timestamp + 1.5) {
                             const double seek_local = std::max(0.0, next_kept - p.active_clip_offset);
-                            p.video->seek(seek_local);
+                            p.seekReader(seek_local);
                             p.decode_local_next_time = seek_local;
                         }
                     }
@@ -2208,6 +2256,84 @@ namespace lfs::slam {
             p.last_emitted_global_t = prepared.frame.timestamp;
             p.has_emitted_pair = true;
             break;
+        }
+        // Detect circular fisheye aperture edge once per lens so SIFT avoids dark bezel rims.
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            auto& cam = prepared.frame.cameras[lens];
+            if (!cam.rgb.is_valid() || cam.rgb.ndim() != 3 || cam.rgb.shape()[2] != 3 ||
+                cam.rgb.dtype() != core::DataType::UInt8)
+                continue;
+            const int mh = static_cast<int>(cam.rgb.shape()[0]);
+            const int mw = static_cast<int>(cam.rgb.shape()[1]);
+            if (!p.tracking_aperture_masks_built[lens]) {
+                p.tracking_aperture_masks_built[lens] = true;
+                const auto cpu = cam.rgb.device() == core::Device::CPU ? cam.rgb.contiguous() : cam.rgb.cpu().contiguous();
+                const uint8_t* ptr = cpu.ptr<uint8_t>();
+                auto patch_max = [&](int x0, int y0) {
+                    int mx = 0;
+                    const int x1 = std::min(mw, x0 + 12);
+                    const int y1 = std::min(mh, y0 + 12);
+                    for (int y = std::max(0, y0); y < y1; ++y) {
+                        const uint8_t* row = ptr + size_t(y) * size_t(mw) * 3;
+                        for (int x = std::max(0, x0); x < x1; ++x)
+                            mx = std::max({mx, int(row[3 * x]), int(row[3 * x + 1]), int(row[3 * x + 2])});
+                    }
+                    return mx;
+                };
+                if (mw >= 48 && mh >= 48 &&
+                    patch_max(0, 0) <= 20 && patch_max(mw - 12, 0) <= 20 &&
+                    patch_max(0, mh - 12) <= 20 && patch_max(mw - 12, mh - 12) <= 20) {
+                    const auto& lcam = p.cameras.cameras[lens];
+                    const Eigen::Vector2d p0 = lcam.image.forward(lcam.calibration.camera_matrix.block<2, 1>(0, 2));
+                    const double cx = p0.x();
+                    const double cy = p0.y();
+                    const double r_bound = 0.5 * std::hypot(double(mw), double(mh));
+                    std::vector<double> ray_radii;
+                    ray_radii.reserve(72);
+                    for (int ai = 0; ai < 72; ++ai) {
+                        const double phi = (2.0 * std::numbers::pi * double(ai)) / 72.0;
+                        const double dx = std::cos(phi);
+                        const double dy = std::sin(phi);
+                        double outer_bright = 0.0;
+                        for (int step = int(std::ceil(r_bound)); step >= 16; --step) {
+                            const int x = int(std::lround(cx + dx * double(step)));
+                            const int y = int(std::lround(cy + dy * double(step)));
+                            if (x < 0 || y < 0 || x >= mw || y >= mh)
+                                continue;
+                            const uint8_t* px = ptr + (size_t(y) * size_t(mw) + size_t(x)) * 3;
+                            if (std::max({px[0], px[1], px[2]}) > 20) {
+                                outer_bright = double(step);
+                                break;
+                            }
+                        }
+                        if (outer_bright > 16.0)
+                            ray_radii.push_back(outer_bright);
+                    }
+                    if (ray_radii.size() >= 24) {
+                        std::sort(ray_radii.begin(), ray_radii.end());
+                        const double r95 = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
+                        const double r_keep = r95 - 0.015 * double(std::min(mw, mh));
+                        if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(double(mw), double(mh))) {
+                            const double r2 = r_keep * r_keep;
+                            auto mask = core::Tensor::empty_unpinned({size_t(mh), size_t(mw)}, core::DataType::UInt8);
+                            uint8_t* dst = mask.ptr<uint8_t>();
+                            for (int y = 0; y < mh; ++y) {
+                                const double dy = double(y) - cy;
+                                uint8_t* row = dst + size_t(y) * size_t(mw);
+                                for (int x = 0; x < mw; ++x) {
+                                    const double dx = double(x) - cx;
+                                    row[x] = (dx * dx + dy * dy <= r2) ? 255 : 0;
+                                }
+                            }
+                            p.tracking_aperture_masks[lens] = std::move(mask);
+                            LOG_INFO("Rig lens {} tracking aperture mask active: center=({:.1f},{:.1f}) r={:.1f}px",
+                                     lens, cx, cy, r_keep);
+                        }
+                    }
+                }
+            }
+            if (p.tracking_aperture_masks[lens].is_valid())
+                cam.mask = p.tracking_aperture_masks[lens];
         }
         if ((p.options.capture_masks && p.options.capture_masks->hasExternalMasks()) ||
             p.options.auto_dynamic_mask) {
@@ -2238,7 +2364,7 @@ namespace lfs::slam {
         // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
         const Eigen::Vector3d origin0 = -p.cameras.cameras[0].R_sr.transpose() * p.cameras.cameras[0].t_sr;
         const Eigen::Vector3d origin1 = -p.cameras.cameras[1].R_sr.transpose() * p.cameras.cameras[1].t_sr;
-        if (p.cameras.single_lens < 0 && (origin0 - origin1).norm() > 1e-4) {
+        if (p.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
             const auto match_begin = Clock::now();
             prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
             prepared.timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
@@ -2467,6 +2593,117 @@ namespace lfs::slam {
             refine_cb);
         if (state.frames)
             impl_->publishMap(state, true);
+        if (impl_->primary_vi_mcap && !impl_->options.trajectory_output_dir.empty()) {
+            const auto& vi = *impl_->primary_vi_mcap;
+            std::vector<ViKeyframePose> kfs;
+            auto append_slam_pose = [&](const Tracker::SlamKeyframePose& sp) {
+                uint64_t ts_ns = vi.start_time_ns + uint64_t(std::max<long long>(0LL, std::llround(sp.timestamp * 1e9)));
+                if (sp.pair_index < vi.pairs.size())
+                    ts_ns = vi.pairs[sp.pair_index].cam0_ts_ns;
+                const Eigen::Matrix3d R_wc = sp.R_cw.transpose();
+                const Eigen::Vector3d p_wc = -(R_wc * sp.t_cw);
+                ViKeyframePose kf;
+                kf.timestamp_ns = ts_ns;
+                kf.p_w_c0 = {p_wc.x(), p_wc.y(), p_wc.z()};
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c)
+                        kf.R_w_c0[size_t(3 * r + c)] = R_wc(r, c);
+                }
+                kfs.push_back(kf);
+            };
+            // Read ALL Global-BA-optimized active SLAM keyframes directly from the SLAM map
+            // (never throttled by display-keyframe decimation and free of stale periodic frames).
+            const auto active_kfs = impl_->tracker->slamKeyframePoses();
+            const auto tracked_traj = impl_->tracker->trackedTrajectoryPoses();
+            kfs.reserve(active_kfs.size() + 8);
+            for (const auto& sp : active_kfs)
+                append_slam_pose(sp);
+            if (!tracked_traj.empty()) {
+                if (kfs.size() < 10) {
+                    kfs.clear();
+                    for (const auto& sp : tracked_traj)
+                        append_slam_pose(sp);
+                } else {
+                    const double first_kf_t = active_kfs.front().timestamp;
+                    const double last_kf_t = active_kfs.back().timestamp;
+                    if (tracked_traj.front().timestamp < first_kf_t - 0.05)
+                        append_slam_pose(tracked_traj.front());
+                    double last_tail_t = last_kf_t;
+                    for (const auto& sp : tracked_traj) {
+                        if (sp.timestamp > last_tail_t + 0.25) {
+                            append_slam_pose(sp);
+                            last_tail_t = sp.timestamp;
+                        }
+                    }
+                    if (tracked_traj.back().timestamp > last_tail_t + 0.05)
+                        append_slam_pose(tracked_traj.back());
+                }
+            }
+            std::sort(kfs.begin(), kfs.end(),
+                      [](const ViKeyframePose& a, const ViKeyframePose& b) { return a.timestamp_ns < b.timestamp_ns; });
+            kfs.erase(std::unique(kfs.begin(), kfs.end(),
+                                  [](const ViKeyframePose& a, const ViKeyframePose& b) {
+                                      return a.timestamp_ns == b.timestamp_ns;
+                                  }),
+                      kfs.end());
+
+            if (kfs.size() >= 10 && !vi.imu.empty() && vi.cameras[0].has_extrinsics) {
+                ViMetricAlignOptions align_opts;
+                align_opts.refine_timeshift = true;
+                const auto vi_align = alignVisualInertialMetric(
+                    kfs, vi.imu, vi.cameras[0].R_cam_imu, vi.cameras[0].t_cam_imu, align_opts);
+                if (vi_align.valid) {
+                    const auto slam_poses = bridgeTrajectoryImu(
+                        kfs, vi_align, vi.imu, vi.cameras[0].R_cam_imu, vi.cameras[0].t_cam_imu,
+                        vi.all_cam0_timestamps_ns);
+                    const auto traj_path = impl_->options.trajectory_output_dir / "trajectory.txt";
+                    writeTumTrajectory(traj_path, slam_poses);
+                    LOG_INFO("VI metric alignment: scale={:.6f} m/unit, shift={:+.3f} ms, gyro_med={:.3f} deg, "
+                             "pos_rms={:.3f} m, vel_rms={:.3f} m/s, ba=[{:.4f},{:.4f},{:.4f}], trajectory={} poses",
+                             vi_align.metres_per_unit, vi_align.timeshift_cam_imu_s * 1e3,
+                             vi_align.gyro_median_error_deg, vi_align.pos_residual_rms_m,
+                             vi_align.vel_residual_rms_mps, vi_align.accel_bias_mps2[0],
+                             vi_align.accel_bias_mps2[1], vi_align.accel_bias_mps2[2], slam_poses.size());
+
+                    if (!impl_->options.floorplan_path.empty() && vi.floorplan_init_pose.has_value()) {
+                        const auto& pts = impl_->sparse_points.points();
+                        std::vector<std::array<double, 3>> lms_zup;
+                        std::vector<int> lm_tracks;
+                        lms_zup.reserve(pts.size());
+                        lm_tracks.reserve(pts.size());
+                        const auto& Rz = vi_align.R_zup_world;
+                        const double sc = vi_align.metres_per_unit;
+                        for (const auto& pt : pts) {
+                            const double px = sc * pt.position.x();
+                            const double py = sc * pt.position.y();
+                            const double pz = sc * pt.position.z();
+                            lms_zup.push_back({
+                                Rz[0] * px + Rz[1] * py + Rz[2] * pz,
+                                Rz[3] * px + Rz[4] * py + Rz[5] * pz,
+                                Rz[6] * px + Rz[7] * py + Rz[8] * pz,
+                            });
+                            lm_tracks.push_back(int(pt.track_length));
+                        }
+                        FloorplanLocalizationOptions fp_opts;
+                        fp_opts.resolution_m_per_px = impl_->options.floorplan_resolution;
+                        const auto fp_res = localizeToFloorplan(
+                            impl_->options.floorplan_path, slam_poses, lms_zup, lm_tracks,
+                            *vi.floorplan_init_pose, fp_opts);
+                        if (fp_res.valid) {
+                            writeTumTrajectory(impl_->options.trajectory_output_dir / "trajectory_floorplan.txt",
+                                               fp_res.localized_poses);
+                            LOG_INFO("Floorplan localization: {} wall cells, wall_med {:.3f} -> {:.3f} m, "
+                                     "init_shift={:.3f} m, scale={:.5f}, poses={}",
+                                     fp_res.wall_cells_used, fp_res.initial_wall_median_m,
+                                     fp_res.final_wall_median_m, fp_res.init_pose_shift_m,
+                                     fp_res.scale, fp_res.localized_poses.size());
+                        }
+                    }
+                } else {
+                    LOG_WARN("VI metric alignment failed ({} keyframes, {} IMU samples)", kfs.size(), vi.imu.size());
+                }
+            }
+        }
         impl_->updateJpegStats(state);
         if (publish)
             publish();

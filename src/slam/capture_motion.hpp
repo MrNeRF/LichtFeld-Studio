@@ -36,7 +36,7 @@ namespace lfs::slam {
         nlohmann::json diagnostics() const;
 
     private:
-        bool requested_ = false, qualified_ = false;
+        bool requested_ = false, qualified_ = false, calibrated_vi_ = false;
         std::shared_ptr<const engine::ImuMeasurements> source_;
         std::string source_status_;
         std::optional<engine::FrameMotion> anchor_;
