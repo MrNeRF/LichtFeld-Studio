@@ -1974,7 +1974,7 @@ namespace lfs::vis {
         }
 
         const int mods = getModifierKeys();
-        const input::Action scroll_action = bindings_.getActionForScroll(getCurrentToolMode(), mods, held_keys_);
+        const input::Action scroll_action = scrollActionForPointer(mods);
         if (selection_tool_ && selection_tool_->isEnabled()) {
             if (scroll_action == input::Action::DEPTH_ADJUST_FAR &&
                 selection_tool_->isDepthFilterEnabled()) {
@@ -4607,6 +4607,10 @@ namespace lfs::vis {
 
     input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {
         return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_);
+    }
+
+    input::Action InputController::scrollActionForPointer(const int modifiers) const {
+        return bindings_.getActionForScroll(getCurrentToolMode(), modifiers, held_keys_);
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {

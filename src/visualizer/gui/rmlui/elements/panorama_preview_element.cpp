@@ -22,6 +22,13 @@ namespace lfs::vis::gui {
     namespace {
         using rendering::envmath::kPi;
 
+        int pointerModifiers(const Rml::Event& event) {
+            return (event.GetParameter("shift_key", 0) ? input::MODIFIER_SHIFT : 0) |
+                   (event.GetParameter("ctrl_key", 0) ? input::MODIFIER_CTRL : 0) |
+                   (event.GetParameter("alt_key", 0) ? input::MODIFIER_ALT : 0) |
+                   (event.GetParameter("meta_key", 0) ? input::MODIFIER_SUPER : 0);
+        }
+
         float smoothTransition(const float x) {
             const float t = std::clamp(x, 0.0f, 1.0f);
             return t * t * (3.0f - 2.0f * t);
@@ -250,6 +257,10 @@ namespace lfs::vis::gui {
         const float wheel = event.GetParameter("wheel_delta_y", 0.0f);
         if (!std::isfinite(wheel) || wheel == 0.0f)
             return;
+        const auto* const window = services().windowOrNull();
+        const auto* const controller = window ? window->inputController() : nullptr;
+        if (!controller || controller->scrollActionForPointer(pointerModifiers(event)) != input::Action::CAMERA_ZOOM)
+            return;
         const float previous_planet = planetFraction(fov_);
         // A wheel notch changes image scale by a constant ratio in the
         // stereographic range, where equal FOV steps would accelerate zoom.
@@ -323,13 +334,8 @@ namespace lfs::vis::gui {
             const int button = event.GetParameter("button", -1);
             const auto* const window = services().windowOrNull();
             const auto* const controller = window ? window->inputController() : nullptr;
-            const int mods =
-                (event.GetParameter("shift_key", 0) ? input::MODIFIER_SHIFT : 0) |
-                (event.GetParameter("ctrl_key", 0) ? input::MODIFIER_CTRL : 0) |
-                (event.GetParameter("alt_key", 0) ? input::MODIFIER_ALT : 0) |
-                (event.GetParameter("meta_key", 0) ? input::MODIFIER_SUPER : 0);
             if (controller && button >= 0 && button < 3 &&
-                controller->dragActionForPointer(static_cast<input::MouseButton>(button), mods) ==
+                controller->dragActionForPointer(static_cast<input::MouseButton>(button), pointerModifiers(event)) ==
                     input::Action::CAMERA_ORBIT) {
                 orbit_button_ = button;
                 pointer_ = position;
