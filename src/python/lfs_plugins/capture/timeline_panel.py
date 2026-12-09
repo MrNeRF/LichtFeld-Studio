@@ -264,8 +264,11 @@ class CaptureTimelinePanel(Panel):
             self._panorama_key = None
             if self._handle is not None:
                 self._handle.dirty("panorama_active")
-        if self.expanded_preview is not None and not self._can_expand(s) and not s.loading:
-            lf.ui.set_panel_enabled("lfs.capture_preview", False)
+        if self.expanded_preview is not None:
+            if not lf.ui.is_panel_enabled("lfs.capture_preview"):
+                self.detach_expanded_preview(self.expanded_preview, restore_view=False)
+            elif not self._can_expand(s) and not s.loading:
+                lf.ui.set_panel_enabled("lfs.capture_preview", False)
         self._sync_review_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
@@ -344,6 +347,8 @@ class CaptureTimelinePanel(Panel):
             lf.ui.set_panel_enabled("lfs.capture_preview", True)
 
     def attach_expanded_preview(self, panel):
+        if self.expanded_preview is panel:
+            return
         if self._doc is not None:
             dock = self._doc.get_element_by_id("cs-panorama")
             panel.panorama().copy_capture_panorama_view(dock)
@@ -352,10 +357,10 @@ class CaptureTimelinePanel(Panel):
         self._sync_review_quality(s)
         s.touch(rail=False)
 
-    def detach_expanded_preview(self, panel):
+    def detach_expanded_preview(self, panel, *, restore_view=True):
         if self.expanded_preview is not panel:
             return
-        if self._doc is not None:
+        if restore_view and self._doc is not None:
             dock = self._doc.get_element_by_id("cs-panorama")
             dock.copy_capture_panorama_view(panel.panorama())
         self.expanded_preview = None

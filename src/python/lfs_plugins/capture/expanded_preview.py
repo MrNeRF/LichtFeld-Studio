@@ -25,6 +25,7 @@ class CaptureExpandedPreview(Panel):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
+        model.bind_func("panel_label", lambda: lf.ui.tr("capture.expanded_preview"))
         model.bind_func("close_label", lambda: lf.ui.tr("common.close"))
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
@@ -48,11 +49,11 @@ class CaptureExpandedPreview(Panel):
         if self._timeline is None:
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
             return
-        self.on_visibility_changed(True)
         doc.add_event_listener("keydown", self._key_down)
         for event in ("mousemove", "mousescroll", "dblclick"):
             self.panorama().add_event_listener(event, lambda _e: self._handle.request_update())
-        self.sync()
+        if lf.ui.is_panel_enabled("lfs.capture_preview"):
+            self.on_visibility_changed(True)
 
     def _key_down(self, event):
         if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
