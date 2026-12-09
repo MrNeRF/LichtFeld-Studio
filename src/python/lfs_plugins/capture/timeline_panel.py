@@ -128,7 +128,6 @@ class CaptureTimelinePanel(Panel):
             "play": self._toggle_play,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
-            "exclude_here": lambda: st().exclude_around_playhead(),
             "accept_suggestion": lambda: st().accept_suggestion(),
         }
         for name, fn in events.items():

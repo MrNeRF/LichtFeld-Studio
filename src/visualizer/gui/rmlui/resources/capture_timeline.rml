@@ -41,16 +41,16 @@
         <span class="cs-time">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}}</span>
-        <select class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
+        <label class="cs-tdim" for="cs-density" data-if="show_range">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
           <option value="all">@tr:capture.density_all</option>
           <option value="every2">@tr:capture.density_every2</option>
           <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
         </select>
-        <button class="btn btn--secondary cs-tbtn" data-if="show_range" data-event-click="exclude_here" data-attrif-disabled="!can_transport" title="@tr:capture.btn_exclude_key">X</button>
         <span class="cs-spacer"></span>
-        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous">&#x25C0;</button>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous"><img class="cs-step-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
         <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
-        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_fwd" data-attrif-disabled="!can_clip_fwd" title="@tr:image_preview.next">&#x25B6;</button>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_fwd" data-attrif-disabled="!can_clip_fwd" title="@tr:image_preview.next"><img class="cs-step-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
         <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
         <span class="cs-tdim" data-if="!show_chip">{{right_text}}</span>
       </div>
