@@ -331,13 +331,23 @@ class CaptureController(SlamHandoffMixin):
         if not self.can_edit_videos():
             return
         path = lf.ui.open_folder_dialog()
-        if path:
-            videos = lf.slam.discover_video_files(path)
-            if videos:
-                self.append_videos(videos)
-            else:
-                self.error = lf.ui.tr("capture.folder_no_videos")
-                self.touch()
+        if path and self.can_edit_videos():
+            self._probe_source_folder(lf.slam.discover_video_files, path, self._append_discovered_videos)
+
+    def _append_discovered_videos(self, videos) -> None:
+        if videos:
+            self.append_videos(videos)
+        else:
+            self.error = lf.ui.tr("capture.folder_no_videos")
+
+    def _probe_source_folder(self, probe, argument, accept) -> None:
+        self.ensure_hooks()
+        future = self.pool.submit(probe, argument)
+        self._jobs["source_folder"] = (future, accept)
+        self.loading = True
+        self.error = ""
+        future.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.touch()
 
     def append_videos(self, picked: Sequence[str]) -> None:
         if not self.can_edit_videos():
@@ -452,23 +462,32 @@ class CaptureController(SlamHandoffMixin):
             return
 
         paths = tuple(path) if isinstance(path, (list, tuple)) else path
-        bundle = None
+        masks = tuple(mask_paths or ())
+
+        def accept(bundle=None):
+            if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
+                    not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+                self.append_videos(bundle["videos"])
+                return
+            self._confirm_source_change(
+                lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                          video_paths_only, bundle)
+            )
+
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
+            candidates = [paths] if isinstance(paths, str) else list(paths)
+            if any(Path(logical_path(str(candidate))).is_dir() for candidate in candidates):
+                self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
+                return
             try:
-                bundle = lf.slam.classify_capture_drop([paths] if isinstance(paths, str) else list(paths))
+                bundle = lf.slam.classify_capture_drop(candidates)
             except Exception as error:
                 self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
                 self.touch()
                 return
-            if (bundle["videos"] and bundle["is_clean_slam_drop"] and
-                    not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
-                self.append_videos(bundle["videos"])
-                return
-        masks = tuple(mask_paths or ())
-        self._confirm_source_change(
-            lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
-                                      video_paths_only, bundle)
-        )
+            accept(bundle)
+            return
+        accept()
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
                      video_paths_only, bundle=None) -> None:
@@ -654,6 +673,17 @@ class CaptureController(SlamHandoffMixin):
 
     def _poll_jobs(self) -> bool:
         changed = False
+        folder_probe = self._jobs.get("source_folder")
+        if folder_probe is not None and folder_probe[0].done():
+            future, accept = self._jobs.pop("source_folder")
+            self.loading = False
+            try:
+                discovered = future.result()
+            except Exception as error:
+                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
+            else:
+                accept(discovered)
+            changed = True
         pending_open = self._jobs.get("open")
         if pending_open is not None and pending_open[0].done():
             self._jobs.pop("open")

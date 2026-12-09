@@ -750,6 +750,36 @@ def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkey
     assert ctrl.error and ctrl.source is active
 
 
+def test_capture_probes_recent_folder_without_blocking_source_controls(capture_modules, monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.capture_path = "rig.insv"
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl.ensure_hooks = Mock()
+    ctrl._open_source = Mock()
+    future = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = future
+    classify = Mock()
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+
+    ctrl.open(str(tmp_path), append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(tmp_path)])
+    assert ctrl.loading and ctrl.source is active
+    ctrl._poll_jobs()
+    ctrl._open_source.assert_not_called()
+
+    bundle = dict(videos=[], mcap=[], image_sequences=[str(tmp_path)], calibration="",
+                  masks=[], is_clean_slam_drop=True)
+    future.set_result(bundle)
+    assert ctrl._poll_jobs()
+    assert not ctrl.loading and ctrl.source is active
+    ctrl._open_source.assert_called_once_with(str(tmp_path), 1, False, "", "", (), False, bundle)
+
+
 def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
