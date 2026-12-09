@@ -122,9 +122,8 @@ class CaptureRailPanel(Panel):
         b("source_note", self._source_note)
 
         # Stage 2: Range
-        b("in_text", lambda: controller_mod.fmt_clock(st().range_in))
-        b("out_text", lambda: controller_mod.fmt_clock(st().range_out))
-        b("kept_text", self._kept_text)
+        b("range_total", lambda: str(st().frame_count))
+        b("range_selected", lambda: str(st().kept_count()))
         b("suggestion_accepted", lambda: st().suggestion_accepted)
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
@@ -323,15 +322,16 @@ class CaptureRailPanel(Panel):
             elif not self._shelf_built and doc.get_element_by_id("cs-shelf") is not None:
                 self._build_shelf(doc, self._recent_rows)
                 self._shelf_built = True
-        if not s.capture_path or doc.get_element_by_id("cs-clips") is None:
+        reviewing = s.stage == 2 and len(s.clips) > 1
+        list_id = "cs-range-clips" if reviewing else "cs-clips"
+        if not s.capture_path or doc.get_element_by_id(list_id) is None:
             self._clips_sig = None
         else:
-            clips = list(getattr(s, "clips", ()) or ())
-            can_edit = s.can_edit_videos()
-            csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips),
-                    can_edit, tuple(s.dropped_mask_paths))
+            clips = s.clips
+            can_edit = not s.loading and (reviewing or s.can_edit_videos())
+            csig = (list_id, s.source, can_edit, s.active_clip_index(), s.range_rev if reviewing else tuple(s.dropped_mask_paths))
             if csig != self._clips_sig:
-                self._build_clips(doc, clips, can_edit)
+                self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
                 self._clips_sig = csig
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
@@ -345,11 +345,14 @@ class CaptureRailPanel(Panel):
                     el.remove_property("decorator")
         return False
 
-    def _build_clips(self, doc, clips, can_edit: bool):
-        el = doc.get_element_by_id("cs-clips")
+    def _build_clips(self, doc, clips, can_edit: bool, *, list_id="cs-clips", reviewing=False):
+        el = doc.get_element_by_id(list_id)
         if el is None:
             return
         html = []
+        s = controller_mod.get()
+        prefix = "cs-range-clip" if reviewing else "cs-clip"
+        active = s.active_clip_index()
         remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
         state = controller_mod.get()
         for i, c in enumerate(clips):
@@ -360,11 +363,25 @@ class CaptureRailPanel(Panel):
             h = int(c.get("height", 0) or 0)
             dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
             meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
-            can_remove = can_edit and state.can_remove_video(i)
-            rm_btn = (f'<button type="button" class="cs-clip-rm" id="cs-clip-rm-{i}"'
-                      f' title="{remove}" aria-label="{remove}">×</button>') if can_remove else ""
+            action, glyph = remove, "×"
+            if reviewing:
+                span = s.review_clip_span(i)
+                kept = s.clip_kept_frames(span) if span is not None else None
+                if kept is None:
+                    meta = lf.ui.tr("capture.clip_excluded")
+                    action, glyph = lf.ui.tr("capture.clip_include_action"), "+"
+                else:
+                    origin = s.frame_times[span[0]]
+                    a = controller_mod.fmt_clock(s.frame_times[kept[0]] - origin)
+                    b = controller_mod.fmt_clock(s.frame_times[kept[1] - 1] - origin)
+                    meta = f"{a} – {b}"
+                    action = lf.ui.tr("capture.clip_exclude_action")
+                action = html_lib.escape(action, quote=True)
+            selected = " is-active" if i == active else ""
+            rm_btn = (f'<button type="button" class="cs-clip-rm" id="{prefix}-rm-{i}"'
+                      f' title="{action}" aria-label="{action}">{glyph}</button>') if can_edit and (reviewing or s.can_remove_video(i)) else ""
             html.append(
-                f'<div class="cs-clip-row" id="cs-clip-{i}" title="{title}">'
+                f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
                 f'<span class="cs-clip-idx">{i + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
                 f'<span class="cs-clip-meta">{meta}</span></div>'
@@ -372,16 +389,19 @@ class CaptureRailPanel(Panel):
             )
         el.set_inner_rml("".join(html))
         for i, c in enumerate(clips):
-            row = doc.get_element_by_id(f"cs-clip-{i}")
+            row = doc.get_element_by_id(f"{prefix}-{i}")
             if row is not None:
                 start_t = float(c.get("start_time", 0.0) or 0.0)
                 row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
             if can_edit:
-                rm = doc.get_element_by_id(f"cs-clip-rm-{i}")
+                rm = doc.get_element_by_id(f"{prefix}-rm-{i}")
                 if rm is not None:
                     def _on_rm(ev, idx=i):
                         ev.stop_propagation()
-                        controller_mod.get().remove_video(idx)
+                        if reviewing:
+                            controller_mod.get().toggle_clip_exclusion(idx)
+                        else:
+                            controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
 
     def _toggle_recent(self):
@@ -563,13 +583,6 @@ class CaptureRailPanel(Panel):
         unit = "pairs" if s.lens_count > 1 else "frames"
         ex = f" · {len(s.excluded)} excluded" if s.excluded else ""
         return f"{kept} / {s.frame_count} {unit}{ex}"
-
-    @staticmethod
-    def _kept_text() -> str:
-        s = controller_mod.get()
-        if s.frame_count <= 0:
-            return "—"
-        return f"{s.kept_count()} / {s.frame_count}"
 
     @staticmethod
     def _suggestion_text() -> str:

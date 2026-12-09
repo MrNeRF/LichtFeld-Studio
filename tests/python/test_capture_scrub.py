@@ -243,48 +243,47 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     panel._handle.request_update.assert_called_once_with()
 
 
-def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
+def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
     panel = capture_timeline.CaptureTimelinePanel()
     timeline = SimpleNamespace(absolute_left=100, absolute_width=200)
     range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
     panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
-    studio = SimpleNamespace(
-        loading=False,
-        timeline_mode="range",
-        stage=2,
-        frame_count=4,
-        frame_times=[0.0, 1.0, 2.0, 3.0],
-        clips=[{"start_frame": 0, "frame_count": 2}, {"start_frame": 2, "frame_count": 2}],
-        active_clip_index=lambda: 0,
-        review_clip_span=lambda: (0, 2),
-        range_in=0.0,
-        range_out=4.0,
-        duration=4.0,
-        set_out=Mock(),
-    )
-    capture_timeline.controller_mod.get = lambda: studio
+    module = capture_timeline.controller_mod
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.frame_count, studio.duration = 6, 6.0
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    studio.clips = [{"start_frame": 0, "frame_count": 3}, {"start_frame": 3, "frame_count": 3}]
+    studio.active_clip_index = lambda: 0
+    studio.source = SimpleNamespace(nearest_frame=lambda lens, time: round(time))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 6.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(6.0)
+    studio.touch = Mock()
+    module.get = lambda: studio
 
     def event(x):
         return SimpleNamespace(get_parameter=lambda name, default: str(x if name == "mouse_x" else 30))
 
-    panel._scrub_to = Mock()
-    panel._on_lane_down(event(299))
-    panel._on_up(None)
-    studio.set_out.assert_not_called()
-    panel._scrub_to.assert_called_once_with(studio, 1.0)
+    def indices():
+        return studio.capture_range.select_frame_indices(studio.frame_times)
 
-    # A saved Out between two clip timestamps belongs to the preceding clip.
-    studio.range_out = 1.5
     panel._on_lane_down(event(299))
-    panel._on_move(event(250))
+    assert panel._drag == ("out",)
+    panel._on_move(event(200))
     panel._on_up(None)
-    studio.set_out.assert_called_once_with(0.75)
-    studio.set_out.reset_mock()
+    assert indices() == [0, 1, 3, 4, 5]
 
-    studio.range_out = 3.5
     studio.active_clip_index = lambda: 1
-    studio.review_clip_span = lambda: (2, 4)
     panel._on_lane_down(event(299))
-    panel._on_move(event(250))
+    assert panel._drag == ("out",)
+    panel._on_move(event(200))
     panel._on_up(None)
-    studio.set_out.assert_called_once_with(2.75)
+    assert indices() == [0, 1, 3, 4]
+
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1]
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1, 3, 4, 5]
