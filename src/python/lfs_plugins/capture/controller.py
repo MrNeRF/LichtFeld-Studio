@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from _lfs_path_io import Path, logical_path
 from typing import Any
@@ -209,6 +210,8 @@ class CaptureController(SlamHandoffMixin):
         self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
         self.brush_cursor: tuple[int, float, float] | None = None
         self._stroke = None
+        self._stroke_history = None
+        self._mask_edit_identity = object()
 
         # SLAM state (Stage 4)
         self.session = None
@@ -1569,6 +1572,7 @@ class CaptureController(SlamHandoffMixin):
     def set_mask_tool(self, tool: str) -> None:
         if tool not in ("sam", "box", "paint", "erase"):
             return
+        self.brush_end()
         self.mask_tool = tool
         if tool not in ("paint", "erase"):
             self.brush_cursor = None
@@ -1577,6 +1581,7 @@ class CaptureController(SlamHandoffMixin):
 
     def set_paint_scope(self, scope: str) -> None:
         if scope in ("static", "frame"):
+            self.brush_end()
             self.paint_scope = scope
             self.touch()
 
@@ -1653,10 +1658,53 @@ class CaptureController(SlamHandoffMixin):
                     self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
                     mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
+    def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0) -> None:
+        owner = weakref.ref(self)
+        identity = self._mask_edit_identity
+
+        def restore(value):
+            controller = owner()
+            if controller is None or controller._mask_edit_identity is not identity:
+                return
+            if controller.loading or controller.slam_phase != "ready":
+                raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
+            apply(controller, value)
+            controller._update_coverage()
+            controller.wells_rev += 1
+            controller.lanes_rev += 1
+            controller.touch()
+
+        lf.undo.push(lf.ui.tr(label), lambda: restore(before), lambda: restore(after),
+                     scope="capture_mask", estimated_bytes=estimated_bytes)
+
+    def _brush_buffers(self, scope, lens, frame):
+        if scope == "static":
+            return (self._static_paint_for(frame)[lens],)
+        key = (lens, frame)
+        return self.frame_add.get(key), self.frame_erase.get(key)
+
+    def _set_brush_buffers(self, scope, lens, frame, buffers):
+        if scope == "static":
+            self._static_paint_for(frame, create=True)[lens] = buffers[0]
+            return
+        key = (lens, frame)
+        for masks, buffer in zip((self.frame_add, self.frame_erase), buffers):
+            if buffer is None:
+                masks.pop(key, None)
+            else:
+                masks[key] = buffer
+
     def brush_start(self, lens: int, u: float, v: float) -> None:
         if self.loading:
             return
+        self.brush_end()
         p = (u, v)
+        scope, frame = self.paint_scope, self.frame
+        label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        before = self._brush_buffers(scope, lens, frame)
+        # Later strokes edit private copies so the shared undo entries stay immutable.
+        self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
+        self._stroke_history = (scope, lens, frame, label, before)
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
         self.brush_cursor = (lens, u, v)
@@ -1678,9 +1726,21 @@ class CaptureController(SlamHandoffMixin):
         if self._stroke is None:
             return
         self._stroke = None
+        history, self._stroke_history = self._stroke_history, None
+        if history is not None:
+            scope, lens, frame, label, before = history
+            after = self._brush_buffers(scope, lens, frame)
+            self._record_mask_edit(
+                label, lambda owner, value: owner._restore_brush_stroke(scope, lens, frame, value),
+                before, after, sum(t.numel for t in (*before, *after) if t is not None),
+            )
         self.lanes_rev += 1
         self._update_coverage()
         self.touch()
+
+    def _restore_brush_stroke(self, scope, lens, frame, buffers) -> None:
+        self._set_brush_buffers(scope, lens, frame, buffers)
+        self.paint_rev[lens] += 1
 
     def _after_stamp(self, lens: int) -> None:
         self.paint_rev[lens] += 1
@@ -1748,10 +1808,71 @@ class CaptureController(SlamHandoffMixin):
         if (bx1 - bx0) < 0.01 or (by1 - by0) < 0.01:
             return
         key = (lens, self.frame)
-        self.sam_boxes[key] = (bx0, by0, bx1, by1)
-        self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
-        self.set_mask_preset("operator", True)
-        self._submit_sam_preview(lens, self.frame)
+        self._edit_mask_box(key, (bx0, by0, bx1, by1))
+
+    def _current_mask_box_key(self):
+        seed = self.sam_seeds.get(self._mask_clip(self.frame))
+        if seed is not None and seed[1] == self.frame and seed in self.sam_boxes:
+            return seed
+        return next(((lens, self.frame) for lens in range(self.lens_count)
+                     if (lens, self.frame) in self.sam_boxes), None)
+
+    def has_mask_box(self) -> bool:
+        return self._current_mask_box_key() is not None
+
+    def remove_mask_box(self) -> None:
+        if self.loading or self.source is None or self.slam_phase != "ready":
+            return
+        key = self._current_mask_box_key()
+        if key is not None:
+            self._edit_mask_box(key, None)
+
+    def _edit_mask_box(self, key, box) -> None:
+        clip = self._mask_clip(key[1])
+        seed = self.sam_seeds.get(clip)
+        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed)
+        if before[0] == box:
+            return
+        if box is not None or self.sam_points.get(key):
+            seed = key
+        elif seed == key:
+            seed = None
+        after = (box, None, seed)
+        self._restore_mask_box(key, after)
+        mask = before[1]
+        self._record_mask_edit(
+            "capture.remove_box" if box is None else "capture.tool_box",
+            lambda owner, value: owner._restore_mask_box(key, value),
+            before, after, mask.numel if mask is not None else 0,
+        )
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def _restore_mask_box(self, key, state) -> None:
+        lens, frame = key
+        box, mask, seed = state
+        if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
+            self.sam.close()
+        if box is None:
+            self.sam_boxes.pop(key, None)
+        else:
+            self.sam_boxes[key] = box
+        if mask is None:
+            self.sam_single.pop(key, None)
+        else:
+            self.sam_single[key] = mask
+        clip = self._mask_clip(frame)
+        if seed is None:
+            self.sam_seeds.pop(clip, None)
+        else:
+            self.sam_seeds[clip] = seed
+        if frame == self.frame and (box is not None or self.sam_points.get(key)):
+            if box is not None:
+                self.set_mask_preset("operator", True)
+            if mask is None:
+                self._submit_sam_preview(lens, frame)
 
     def _submit_sam_preview(self, lens: int, frame_idx: int) -> None:
         key = (lens, frame_idx)
@@ -1772,7 +1893,7 @@ class CaptureController(SlamHandoffMixin):
         self.sam.error = ""
 
         def _submit():
-            if self.source is not source:
+            if self.source is not source or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts:
                 return
             try:
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
@@ -1952,6 +2073,17 @@ class CaptureController(SlamHandoffMixin):
             return True
         if self.slam_phase != "ready" or self.source is None:
             return False
+        if self.stage == 3 and action in (A.UNDO, A.REDO):
+            self.brush_end()
+            if action == A.UNDO:
+                if not lf.undo.can_undo():
+                    return False
+                lf.undo.undo()
+                return True
+            if not lf.undo.can_redo():
+                return False
+            lf.undo.redo()
+            return True
         if action == A.CAPTURE_TOGGLE_MASK_OVERLAY and self.stage == 3:
             self.toggle_mask_overlay()
             return True

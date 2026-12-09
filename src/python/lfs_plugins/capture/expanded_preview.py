@@ -74,6 +74,8 @@ class CaptureExpandedPreview(Panel):
         if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
             event.stop_propagation()
             self._close()
+        else:
+            controller_mod.get().on_rml_key(event)
 
     @staticmethod
     def _close():

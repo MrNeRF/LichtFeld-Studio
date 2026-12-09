@@ -24,6 +24,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         ("set_tool_erase", "capture.mask_erase"),
         ("apply_mask_range", "capture.mask_apply_range"),
         ("cancel_mask_range", "capture.mask_cancel_range"),
+        ("remove_mask_box", "capture.remove_box"),
         ("clear_sam", "capture.btn_clear_sam"),
         ("clear_paint", "capture.btn_clear"),
         ("toggle_overlay", "capture.mask_overlay"),
@@ -57,6 +58,8 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("can_track_range", lambda: state().can_track_mask_range())
     model.bind_func("track_mask_progress", lambda: str(float(state().mask_range_status.get("progress", 0.0))))
     model.bind_func("sam_tool_status", lambda: sam_tool_status(state()))
+    model.bind_func("has_mask_box", lambda: state().has_mask_box())
+    model.bind_event("remove_mask_box", lambda *_args: state().remove_mask_box())
     model.bind_event("clear_sam", lambda *_args: state().clear_sam())
     model.bind_event("apply_mask_range", lambda *_args: state().apply_mask_range())
     model.bind_event("cancel_mask_range", lambda *_args: state().cancel_mask_range())
