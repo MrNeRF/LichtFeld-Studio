@@ -61,7 +61,6 @@ body { width: 100%; height: 100%; }
 
 .cs-dock--compact .cs-legend, .cs-dock--compact .cs-status, .cs-dock--compact .cs-well-foot { display: none; }
 
-.cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp,
-.cs-dock--short .cs-lane-mask { display: none; }
-.cs-dock--minimal .cs-lane-film, .cs-dock--minimal .cs-lane-slam { display: none; }
+.cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp { display: none; }
+.cs-dock--minimal .cs-lane-film { display: none; }
 .cs-dock--match .cs-status { display: block; }
