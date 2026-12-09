@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",
+    "expanded_preview": "Voorbeeld vergroten",
     "approximate_panorama": "Geschatte 360°-weergave",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",

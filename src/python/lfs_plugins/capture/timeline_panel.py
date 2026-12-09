@@ -50,6 +50,7 @@ class CaptureTimelinePanel(Panel):
         self._transport_snapshot = None
         self._awaiting_exact = False
         self._exact_preview_revision = 0
+        self.expanded_preview = None
         self._panorama_active = False
         self._panorama_key = None
         self._film_revision = 0
@@ -73,7 +74,11 @@ class CaptureTimelinePanel(Panel):
         st = controller_mod.get
         b = model.bind_func
 
-        b("show_video_chrome", lambda: self._show_video_chrome(st()))
+        b("show_video_chrome", lambda: self._show_video_chrome(st()) or self._can_expand(st()))
+        b("can_expand", lambda: self._can_expand(st()))
+        b("preview_expanded", lambda: self.expanded_preview is not None)
+        b("dock_panorama", lambda: self.expanded_preview is None and self._panorama_active)
+        b("dock_wells", lambda: self.expanded_preview is None and not self._panorama_active)
         b("has_video_color", lambda: bool(self._video_clip(st()).get("color")))
         b("has_video_projection", lambda: bool(self._projection_badge(st())))
         b("video_is_hdr", lambda: self._video_clip(st()).get("color") == "HDR")
@@ -139,6 +144,7 @@ class CaptureTimelinePanel(Panel):
             "step_fwd": lambda: self._step_frame(1),
             "play": self._toggle_play,
             "panorama": self._toggle_panorama,
+            "expand_preview": self._toggle_expanded_preview,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
             "accept_suggestion": lambda: st().accept_suggestion(),
@@ -185,6 +191,9 @@ class CaptureTimelinePanel(Panel):
         self._playhead_left = None
 
     def on_unmount(self, doc):
+        if self.expanded_preview is not None:
+            self.expanded_preview.release_surfaces()
+            lf.ui.set_panel_enabled("lfs.capture_preview", False)
         s = controller_mod.get()
         restore_frame = (self._transport is not None and s.source is self._transport_source
                          and not s.loading and s.displayed[0] != s.frame)
@@ -192,7 +201,7 @@ class CaptureTimelinePanel(Panel):
         self._playing = False
         if restore_frame:
             s.request_frame_decode(s.frame)
-        s.panorama_preview_dim = 0
+        s.review_preview_dim = 0
         self._panorama_active = False
         self._panorama_key = None
         self._finish_drag(s, commit=False)
@@ -253,12 +262,15 @@ class CaptureTimelinePanel(Panel):
         if self._panorama_active and not self._can_panorama(s):
             self._panorama_active = False
             self._panorama_key = None
-            s.panorama_preview_dim = 0
             if self._handle is not None:
                 self._handle.dirty("panorama_active")
-        self._sync_panorama_quality(s)
+        if self.expanded_preview is not None and not self._can_expand(s) and not s.loading:
+            lf.ui.set_panel_enabled("lfs.capture_preview", False)
+        self._sync_review_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
+        if self.expanded_preview is not None:
+            self.expanded_preview.sync()
         if s.source is None:
             self._reset_film()
             return self._clear_timeline(doc)
@@ -303,16 +315,54 @@ class CaptureTimelinePanel(Panel):
         if not self._can_panorama(s):
             return
         self._panorama_active = not self._panorama_active
-        self._sync_panorama_quality(s)
+        self._sync_review_quality(s)
         s.touch(rail=False)
 
-    def _sync_panorama_quality(self, s):
+    def _sync_review_quality(self, s):
         projection = self._video_clip(s).get("projection") if self._panorama_active else None
-        dim = {"dual_fisheye": 1024, "equirectangular": 2048}.get(projection, 0)
-        if dim != getattr(s, "panorama_preview_dim", 0):
-            s.panorama_preview_dim = dim
-            if dim and not self._playing and self._drag != ("scrub",):
-                s.request_frame_decode(s.frame)
+        if projection in ("dual_fisheye", "equirectangular"):
+            width = 1024 if projection == "dual_fisheye" else 2048
+            if self.expanded_preview is not None:
+                width = width * 5 // 4
+        elif self.expanded_preview is not None and s.timeline_mode == "range":
+            width = 1024 if s.lens_count > 1 else 1536
+        else:
+            width = 0
+        previous = s.review_preview_dim
+        s.review_preview_dim = width
+        if width > previous and not self._playing and self._drag != ("scrub",):
+            s.request_frame_decode(s.frame)
+
+    @staticmethod
+    def _can_expand(s):
+        return s.timeline_mode in ("range", "mask") and s.source is not None and not s.loading
+
+    def _toggle_expanded_preview(self):
+        if self.expanded_preview is not None:
+            lf.ui.set_panel_enabled("lfs.capture_preview", False)
+        elif self._can_expand(controller_mod.get()):
+            lf.ui.set_panel_enabled("lfs.capture_preview", True)
+
+    def attach_expanded_preview(self, panel):
+        if self._doc is not None:
+            dock = self._doc.get_element_by_id("cs-panorama")
+            panel.panorama().copy_capture_panorama_view(dock)
+        self.expanded_preview = panel
+        s = controller_mod.get()
+        self._sync_review_quality(s)
+        s.touch(rail=False)
+
+    def detach_expanded_preview(self, panel):
+        if self.expanded_preview is not panel:
+            return
+        if self._doc is not None:
+            dock = self._doc.get_element_by_id("cs-panorama")
+            dock.copy_capture_panorama_view(panel.panorama())
+        self.expanded_preview = None
+        s = controller_mod.get()
+        self._sync_review_quality(s)
+        self._sync_review_quality(s)
+        s.touch(rail=False)
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -330,8 +380,8 @@ class CaptureTimelinePanel(Panel):
         scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
         compact = H < 260 * scale
         has_footer = not compact and _show_well_footer(s)
-        has_video_chrome = self._show_video_chrome(s)
-        key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer, has_video_chrome)
+        has_video_chrome = self._show_video_chrome(s) or self._can_expand(s)
+        key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer, has_video_chrome, self.expanded_preview is not None)
         if key == self._layout_key:
             return
         first = self._layout_key is None
@@ -356,6 +406,8 @@ class CaptureTimelinePanel(Panel):
             width = max(available - lanes_w, available * media_min / (media_min + lanes_w))
             well_w = max(0.0, width - gap) / wells_n
             wells_h = min(well_h, well_w / MATCH_ASPECT + chrome_h)
+        if self.expanded_preview is not None:
+            width = min(width, 152.0 * scale)
         width_px = f"{width:.0f}px"
         if first:
             media.set_property("width", width_px)
@@ -488,7 +540,8 @@ class CaptureTimelinePanel(Panel):
                 self._well_src[lens] = src
 
         if self._panorama_active and (not self._awaiting_exact or self._settled_proxy_preview(s) is not None):
-            panorama = doc.get_element_by_id("cs-panorama")
+            panorama = (self.expanded_preview.panorama() if self.expanded_preview is not None
+                        else doc.get_element_by_id("cs-panorama"))
             if panorama is not None:
                 index = s.active_clip_index()
                 key = (s.source, index)

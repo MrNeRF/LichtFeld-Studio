@@ -1,0 +1,114 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Floating surface for the active Capture preview."""
+
+import lichtfeld as lf
+
+from ..panels import panel_class
+from ..rml_keys import KI_ESCAPE
+from ..types import Panel
+from . import controller as controller_mod
+
+MODEL = "capture_preview"
+
+
+@panel_class("capture_preview")
+class CaptureExpandedPreview(Panel):
+    def __init__(self):
+        self._doc = None
+        self._handle = None
+        self._timeline = None
+        self._frame_key = None
+        self._urls = ("", "")
+
+    def on_bind_model(self, ctx):
+        model = ctx.create_data_model(MODEL)
+        if model is None:
+            return
+        model.bind_func("panel_label", lambda: lf.ui.tr("capture.expanded_preview"))
+        model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
+        model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
+        model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
+        model.bind_func("play_glyph", lambda: "❚❚" if self._timeline and self._timeline._playing else "▶")
+        model.bind_func("frame_time", lambda: self._timeline._time_text() if self._timeline else "")
+        model.bind_func("panorama_label", lambda: self._timeline._panorama_label(controller_mod.get()) if self._timeline else "")
+        for name, callback in (
+            ("back", lambda: controller_mod.get().step(-1)),
+            ("forward", lambda: controller_mod.get().step(1)),
+            ("play", lambda: self._timeline._toggle_play() if self._timeline else None),
+            ("panorama", lambda: self._timeline._toggle_panorama() if self._timeline else None),
+        ):
+            model.bind_event(name, lambda *_event, callback=callback: callback())
+        self._handle = model.get_handle()
+
+    def on_mount(self, doc):
+        self._doc = doc
+        self._timeline = lf.ui.get_panel_object("lfs.capture_timeline")
+        if self._timeline is None:
+            lf.ui.set_panel_enabled("lfs.capture_preview", False)
+            return
+        self.on_visibility_changed(True)
+        doc.add_event_listener("keydown", self._key_down)
+        for event in ("drag", "mousescroll", "dblclick"):
+            self.panorama().add_event_listener(event, lambda _e: self._handle.request_update())
+        self.sync()
+
+    def _key_down(self, event):
+        if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
+            event.stop_propagation()
+            lf.ui.set_panel_enabled("lfs.capture_preview", False)
+
+    def panorama(self):
+        return self._doc.get_element_by_id("capture-expanded-panorama")
+
+    def sync(self):
+        timeline = self._timeline
+        if not timeline or self._handle is None or self._doc is None:
+            return
+        s = controller_mod.get()
+        key = (tuple(timeline._well_key), timeline._panorama_active, timeline._playing,
+               s.source, s.frame, s.loading, s.lens_count)
+        if key == self._frame_key:
+            return
+        self._frame_key = key
+        urls = tuple(timeline._well_src)
+        for lens, (old, new) in enumerate(zip(self._urls, urls)):
+            if new == old:
+                continue
+            image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
+            if image is not None:
+                if new:
+                    image.set_property("decorator", f"image({new} contain center)")
+                else:
+                    image.remove_property("decorator")
+        self._urls = urls
+        self._handle.dirty_all()
+        self._handle.request_update()
+
+    def on_visibility_changed(self, visible):
+        if self._doc is None or self._timeline is None:
+            return
+        if visible:
+            self.panorama().remove_property("display")
+            self._timeline.attach_expanded_preview(self)
+            self.sync()
+        else:
+            self._timeline.detach_expanded_preview(self)
+            self.release_surfaces()
+
+    def release_surfaces(self):
+        if self._doc is None:
+            return
+        self.panorama().set_property("display", "none")
+        for lens in range(2):
+            self._doc.get_element_by_id(f"capture-expanded-lens-{lens}").remove_property("decorator")
+        self._urls = ("", "")
+        self._frame_key = None
+
+    def on_unmount(self, doc):
+        self.release_surfaces()
+        if self._timeline is not None:
+            self._timeline.detach_expanded_preview(self)
+        doc.remove_data_model(MODEL)
+        self._timeline = self._doc = self._handle = self._frame_key = None
+        self._urls = ("", "")

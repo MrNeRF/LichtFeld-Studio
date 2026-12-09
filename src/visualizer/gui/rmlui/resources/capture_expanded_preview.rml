@@ -1,0 +1,26 @@
+<rml>
+<head>
+  <link type="text/template" href="floating_window.rml"/>
+  <link type="text/rcss" href="capture_expanded_preview.rcss"/>
+</head>
+<body template="floating-window" data-model="capture_preview">
+  <div class="capture-expanded-body">
+    <div class="capture-expanded-media">
+      <panorama-preview id="capture-expanded-panorama" class="capture-expanded-panorama" data-if="panoramic"/>
+      <div class="capture-expanded-lenses" data-if="!panoramic">
+        <div id="capture-expanded-lens-0" class="capture-expanded-lens"></div>
+        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens"></div>
+      </div>
+    </div>
+    <div class="capture-expanded-toolbar">
+      <button class="btn btn--secondary" data-event-click="back" title="@tr:video_extractor.step_backward"><img src="../icon/sequencer/skip-back.png"/></button>
+      <button class="btn btn--secondary" data-event-click="play">{{play_glyph}}</button>
+      <button class="btn btn--secondary" data-event-click="forward" title="@tr:video_extractor.step_forward"><img src="../icon/sequencer/skip-forward.png"/></button>
+      <span>{{frame_time}}</span>
+      <button class="btn btn--secondary" data-event-click="panorama" data-if="can_panorama"
+              data-class-active="panoramic" data-attr-aria-pressed="panoramic"
+              data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+    </div>
+  </div>
+</body>
+</rml>

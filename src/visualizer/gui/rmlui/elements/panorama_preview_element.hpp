@@ -22,6 +22,7 @@ namespace lfs::vis::gui {
         void setLenses(const std::array<Rml::String, 2>& sources,
                        const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration);
         void resetView();
+        void copyViewFrom(const PanoramaPreviewElement& other);
 
     protected:
         void OnRender() override;

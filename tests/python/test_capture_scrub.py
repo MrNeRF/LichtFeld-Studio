@@ -397,3 +397,10 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     panel._sync_panorama_quality(studio)
     assert studio.panorama_preview_dim == 2048
     assert [call.args for call in studio.request_frame_decode.call_args_list] == [(3,), (20,)]
+
+    panel.expanded_preview = object()
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 2560
+    studio.active_clip_index.return_value = 0
+    panel._sync_review_quality(studio)
+    assert studio.review_preview_dim == 1280

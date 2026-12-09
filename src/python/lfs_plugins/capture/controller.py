@@ -62,7 +62,7 @@ def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
 class CaptureController(SlamHandoffMixin):
     """Unified Capture state machine driving rail, timeline dock, and HUD."""
 
-    panorama_preview_dim = 0
+    review_preview_dim = 0
 
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
@@ -1125,7 +1125,7 @@ class CaptureController(SlamHandoffMixin):
             self.frame_preview_failed = False
             self.touch()
         with self._frame_lock:
-            self._pending_frame = (source, idx, self.panorama_preview_dim if self.stage != 3 else 0)
+            self._pending_frame = (source, idx, self.review_preview_dim if self.stage != 3 else 0)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
