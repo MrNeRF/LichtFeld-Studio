@@ -901,7 +901,10 @@ class CaptureController(SlamHandoffMixin):
                     except Exception:
                         self.sharpness = []
                         self.lanes_rev += 1
-                    self.touch(rail=False)
+                    sharpness_selection_changed = bool(self.sharpness) and self.density == "sharpest"
+                    if sharpness_selection_changed:
+                        self.range_rev += 1
+                    self.touch(rail=sharpness_selection_changed)
                     changed = True
                 elif not self.loading:
                     self._start_preview_analysis()
