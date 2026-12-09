@@ -212,6 +212,25 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     assert result[y, w // 4] and not result[y, x]
 
 
+def test_capture_box_undo_recomputes_mask_after_points_change(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    ctrl = CaptureController()
+    key = (0, 0)
+    old_points = [(0.2, 0.3, True)]
+    ctrl.sam_boxes[key] = (0.1, 0.1, 0.8, 0.8)
+    ctrl.sam_points[key] = [*old_points, (0.5, 0.5, True)]
+    ctrl.sam_seeds[0] = key
+    ctrl.sam_single[key] = object()
+    ctrl._submit_sam_preview = Mock()
+
+    ctrl._restore_mask_box(key, (None, object(), key, tuple(old_points)))
+
+    assert key not in ctrl.sam_boxes and key not in ctrl.sam_single
+    assert len(ctrl.sam_points[key]) == 2 and ctrl.sam_seeds[0] == key
+    ctrl._submit_sam_preview.assert_called_once_with(*key)
+
+
 def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
     from lfs_plugins.capture.controller import CaptureController
 

@@ -1848,14 +1848,15 @@ class CaptureController(SlamHandoffMixin):
     def _edit_mask_box(self, key, box) -> None:
         clip = self._mask_clip(key[1])
         seed = self.sam_seeds.get(clip)
-        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed)
+        points = tuple(self.sam_points.get(key, ()))
+        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed, points)
         if before[0] == box:
             return
         if box is not None or self.sam_points.get(key):
             seed = key
         elif seed == key:
             seed = None
-        after = (box, None, seed)
+        after = (box, None, seed, points)
         self._restore_mask_box(key, after)
         mask = before[1]
         self._record_mask_edit(
@@ -1870,7 +1871,11 @@ class CaptureController(SlamHandoffMixin):
 
     def _restore_mask_box(self, key, state) -> None:
         lens, frame = key
-        box, mask, seed = state
+        box, mask, seed, points = state
+        clip = self._mask_clip(frame)
+        if tuple(self.sam_points.get(key, ())) != points:
+            mask = None
+            seed = self.sam_seeds.get(clip)
         if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
             self.sam.close()
         if box is None:
@@ -1881,7 +1886,6 @@ class CaptureController(SlamHandoffMixin):
             self.sam_single.pop(key, None)
         else:
             self.sam_single[key] = mask
-        clip = self._mask_clip(frame)
         if seed is None:
             self.sam_seeds.pop(clip, None)
         else:
