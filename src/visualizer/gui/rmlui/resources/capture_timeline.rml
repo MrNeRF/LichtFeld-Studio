@@ -80,7 +80,7 @@
           </div>
           <div id="cs-texcol" class="cs-track-overlay">
             <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
-            <div id="cs-hit" class="cs-hit"></div>
+            <div id="cs-hit" class="cs-hit" data-pointer-drag="0"></div>
             <div id="cs-inset" class="cs-inset">
               <div id="cs-inset-tex" class="cs-inset-tex"></div>
               <span class="cs-inset-label">{{inset_text}}</span>

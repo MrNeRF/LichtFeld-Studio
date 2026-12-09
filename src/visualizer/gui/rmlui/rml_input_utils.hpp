@@ -48,6 +48,15 @@ namespace lfs::vis::gui::rml_input {
         visit(visit, root);
     }
 
+    inline Rml::Element* pointerDragTarget(Rml::Element* element, const int button) {
+        for (; element; element = element->GetParentNode()) {
+            if (element->GetAttribute<int>("data-pointer-drag", -1) == button ||
+                element->GetAttribute<Rml::String>("data-pointer-drag", "") == "any")
+                return element;
+        }
+        return nullptr;
+    }
+
     inline bool hasFocusedKeyboardTarget(Rml::Element* element) {
         return element && element->GetTagName() != "body";
     }
