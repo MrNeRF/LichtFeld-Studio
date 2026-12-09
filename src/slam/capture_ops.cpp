@@ -518,16 +518,20 @@ namespace lfs::slam {
                 const int c1y = is_fisheye ? int(fh * 0.88) : fh;
                 const int c0x = is_fisheye ? int(fw * 0.12) : 0;
                 const int c1x = is_fisheye ? int(fw * 0.88) : fw;
-                const double aspect = double(std::max(1, c1x - c0x)) / std::max(1, c1y - c0y);
-                const int side_w = std::clamp(int(std::lround(available_h * aspect)), 1, available_w);
-                const int side_h = std::clamp(int(std::lround(side_w / aspect)), 1, available_h);
+                // Cover each cell. At low dock heights a fixed sample budget can leave wide cells.
+                const double scale = std::max(double(available_w) / std::max(1, c1x - c0x),
+                                              double(available_h) / std::max(1, c1y - c0y));
+                const double crop_x = 0.5 * (c0x + c1x - available_w / scale);
+                const double crop_y = 0.5 * (c0y + c1y - available_h / scale);
+                const int side_w = available_w;
+                const int side_h = available_h;
                 const int y0 = (h - side_h) / 2;
                 const int x0 = std::clamp(int(std::lround(double(k) * tw + (tw - side_w) * 0.5)), 0, std::max(0, w - side_w));
                 const uint8_t* fp = f.ptr<uint8_t>();
                 for (int dy = 0; dy < side_h; ++dy) {
-                    const int sy = std::clamp(c0y + (dy * (c1y - c0y)) / side_h, 0, fh - 1);
+                    const int sy = std::clamp(static_cast<int>(crop_y + (dy + 0.5) / scale), 0, fh - 1);
                     for (int dx = 0; dx < side_w; ++dx) {
-                        const int sx = std::clamp(c0x + (dx * (c1x - c0x)) / side_w, 0, fw - 1);
+                        const int sx = std::clamp(static_cast<int>(crop_x + (dx + 0.5) / scale), 0, fw - 1);
                         const size_t soff = (static_cast<size_t>(sy) * fw + sx) * fc;
                         const size_t doff = (static_cast<size_t>(y0 + dy) * w + (x0 + dx)) * 4;
                         dst[doff + 0] = fp[soff + 0];

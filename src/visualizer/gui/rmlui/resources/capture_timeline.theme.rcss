@@ -14,6 +14,7 @@
 .cs-tick { background-color: @{alpha(text_dim,0.7)}; }
 .cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{warning}; border-radius: @{radius.control}dp; }
 .cs-inset-label { color: @{warning}; }
-.cs-tex { border-radius: @{radius.control}dp; }
+.cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
+.cs-lab, .cs-axis { background-color: @{surface}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
