@@ -254,6 +254,39 @@ def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
     studio._record_mask_edit.assert_called_once()
 
 
+def test_capture_terminal_slam_leaves_global_undo_unblocked(lf, monkeypatch):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    push = Mock()
+    monkeypatch.setattr(lf.undo, "push", push)
+    apply = Mock()
+    studio._record_mask_edit("capture.mask_brush", apply, "before", "after")
+    undo = push.call_args.args[1]
+
+    studio.slam_phase = "running"
+    with pytest.raises(RuntimeError):
+        undo()
+    studio.slam_phase = "done"
+    undo()
+    apply.assert_not_called()
+
+
+def test_capture_global_mask_summary_includes_masks_on_inactive_clips(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.clips = [{}, {}]
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda frame: int(frame > 0))
+    studio.sam_clip_enabled[1] = True
+    studio.sam_single[(0, 1)] = object()
+
+    assert studio.mask_summary() == "None"
+    assert studio.mask_summary(all_clips=True) == "SAM 2"
+    studio.sam_clip_enabled[1] = False
+    assert studio.mask_summary(all_clips=True) == "None"
+
+
 def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     panel._renderer = Mock()

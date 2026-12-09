@@ -1673,8 +1673,10 @@ class CaptureController(SlamHandoffMixin):
             controller = owner()
             if controller is None or controller._mask_edit_identity is not identity:
                 return
-            if controller.loading or controller.slam_phase != "ready":
+            if controller.loading or controller.slam_phase in ("starting", "running", "finishing"):
                 raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
+            if controller.slam_phase != "ready":
+                return
             apply(controller, value)
             controller._update_coverage()
             controller.wells_rev += 1
@@ -2070,21 +2072,29 @@ class CaptureController(SlamHandoffMixin):
                     spec.set_static_lens_mask_file(lens, str(p))
         return spec
 
-    def mask_summary(self) -> str:
+    def mask_summary(self, *, all_clips: bool = False) -> str:
         parts = []
         if self.mask_presets.get("circle") and self.is_fisheye:
             parts.append("Lens circle")
         if self.mask_presets.get("rim") and self.is_fisheye:
             parts.append("rim")
-        if self.has_static_paint():
+        static_paint = (self.static_paint, *self.clip_paint.values()) if all_clips else (
+            self._static_paint_for(self.frame),)
+        if any(mk.any_nonzero(mask) for paint in static_paint for mask in paint):
             parts.append("static paint")
         if self.has_frame_paint():
             parts.append("frame paint")
-        tracked = self.tracked_mask_count()
-        if tracked > 0 and self.sam_enabled_for(self.frame):
-            parts.append(f"SAM 2 ({tracked} frames)")
-        elif self.sam_single and self.sam_enabled_for(self.frame):
-            parts.append("SAM 2")
+        if all_clips:
+            has_tracked = any(self._sam_enabled_in_clip(clip) for clip, _ in self.mask_range_jobs)
+            has_preview = any(self.sam_enabled_for(frame) for _, frame in self.sam_single)
+            if has_tracked or has_preview:
+                parts.append("SAM 2")
+        elif self.sam_enabled_for(self.frame):
+            tracked = self.tracked_mask_count()
+            if tracked > 0:
+                parts.append(f"SAM 2 ({tracked} frames)")
+            elif any((lens, self.frame) in self.sam_single for lens in range(self.lens_count)):
+                parts.append("SAM 2")
         return " · ".join(parts) if parts else "None"
 
     # ------------------------------------------------------------------ Keymap & Tick

@@ -95,7 +95,7 @@ class CaptureRailPanel(Panel):
         b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("sum1", self._sum1)
         b("sum2", self._sum2)
-        b("sum3", lambda: st().mask_summary() if st().capture_path else "")
+        b("sum3", lambda: st().mask_summary(all_clips=True) if st().capture_path else "")
         b("sum4", self._sum4)
         b("sum5", self._sum5)
 
@@ -712,7 +712,7 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _result_masks() -> str:
         s = controller_mod.get()
-        return f"Unified masks: {s.mask_summary()}"
+        return f"Unified masks: {s.mask_summary(all_clips=True)}"
 
     @staticmethod
     def _result_range() -> str:
