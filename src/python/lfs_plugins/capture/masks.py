@@ -16,8 +16,8 @@ PREVIEW_PX = 364
 ENGINE_CIRCLE_FRAC = 0.455
 
 
-def bind_mask_tools(model, state) -> None:
-    model.bind_func("show_mask_tools", lambda: state().stage == 3 and state().timeline_mode == "mask")
+def bind_mask_tools(model, state, *, available=lambda: True) -> None:
+    model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
     model.bind_func("tool_brushing", lambda: state().mask_tool in ("paint", "erase"))
     model.bind_func("mask_overlay_on", lambda: state().mask_show)
@@ -32,6 +32,41 @@ def bind_mask_tools(model, state) -> None:
         model.bind_event(f"set_scope_{scope}", lambda *_args, scope=scope: state().set_paint_scope(scope))
     model.bind_event("clear_paint", lambda *_args: state().clear_paint())
     model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
+
+    model.bind_func("fisheye_masks", lambda: state().is_fisheye)
+    for name in ("circle", "rim", "operator"):
+        model.bind("preset_" + name,
+                   lambda name=name: (state().sam_enabled_for(state().frame) if name == "operator"
+                                      else bool(state().mask_presets.get(name))),
+                   lambda enabled, name=name: state().set_mask_preset(name, bool(enabled)))
+    model.bind_func("track_running", lambda: track_runs_on_current_clip(state()))
+    model.bind_func("has_sam_edit", lambda: state().has_sam_edit())
+    model.bind_func("can_track_range", lambda: state().can_track_mask_range())
+    model.bind_func("track_mask_progress", lambda: str(float(state().mask_range_status.get("progress", 0.0))))
+    model.bind_func("sam_tool_status", lambda: sam_tool_status(state()))
+    model.bind_event("clear_sam", lambda *_args: state().clear_sam())
+    model.bind_event("apply_mask_range", lambda *_args: state().apply_mask_range())
+    model.bind_event("cancel_mask_range", lambda *_args: state().cancel_mask_range())
+
+
+def track_runs_on_current_clip(s) -> bool:
+    return s._active_range_job is not None and s._active_range_job[0] == s._mask_clip(s.frame)
+
+
+def sam_tool_status(s) -> str:
+    if track_runs_on_current_clip(s):
+        return lf.ui.tr("image_preview.sam_tracking")
+    if s.sam.key is not None and s._mask_clip(s.sam.key[1]) != s._mask_clip(s.frame):
+        return ""
+    if s.sam.phase == "error":
+        return lf.ui.tr("capture.err_mask_tracking").format(error=s.sam.error)
+    if s.sam.busy:
+        return lf.ui.tr("image_preview.sam_loading")
+    if s.tracked_mask_count():
+        return lf.ui.tr("image_preview.sam_tracked")
+    if s.sam.phase == "ready" and s.has_sam_edit():
+        return lf.ui.tr("image_preview.sam_ready")
+    return ""
 
 
 def lens_circle(cx: float, cy: float, width: int, height: int,
@@ -131,11 +166,11 @@ def build_capture_mask_spec(
     lens_count: int,
     lens_shapes: list[tuple[int, int]],
     static_paint: list[lf.Tensor | None],
+    clip_paint=(),
     frame_add: dict[tuple[int, int], lf.Tensor],
     frame_erase: dict[tuple[int, int], lf.Tensor],
     sam_single_masks: dict[tuple[int, int], lf.Tensor],
-    sam_enabled: bool,
-    range_jobs: dict[int, Any],
+    range_jobs: dict[tuple[int, int], Any],
     rim_occluders: list[lf.Tensor | None] | None = None,
 ) -> Any:
     """Build native lf.capture.CaptureMaskSpec fed into SLAM tracking AND COLMAP export."""
@@ -156,32 +191,36 @@ def build_capture_mask_spec(
             valid_st = lf.capture.combine_masks_to_valid_u8(h, w, st, occ, None, None)
             spec.set_static_lens_mask(lens, valid_st)
 
-        tracked_frames: set[int] = set()
-        job = range_jobs.get(lens) if sam_enabled else None
-        if job is not None:
-            job.populate_mask_spec(spec)
-            try:
-                tracked_frames = {int(k) for k in job.mask_paths().keys()}
-            except Exception:
-                tracked_frames = set()
+        clip_layers = []
+        for span, paint in clip_paint:
+            if span is not None and any_nonzero(paint[lens]):
+                first, stop = span
+                clip_layers.append((first, stop, paint[lens]))
+                valid = lf.capture.combine_masks_to_valid_u8(h, w, paint[lens], None, None, None)
+                spec.set_clip_mask(lens, first, stop, valid)
+
+        tracked_frames = {}
+        for (_, job_lens), job in range_jobs.items():
+            if job_lens == lens:
+                job.populate_mask_spec(spec)
+                tracked_frames.update((int(index), job) for index in job.mask_paths())
 
         per_frame_keys = {f for (l, f) in frame_add.keys() if l == lens} | {
             f for (l, f) in frame_erase.keys() if l == lens
         }
-        if sam_enabled:
-            per_frame_keys |= {f for (l, f) in sam_single_masks.keys() if l == lens}
+        per_frame_keys |= {f for (l, f) in sam_single_masks.keys() if l == lens}
 
         for frame_idx in sorted(per_frame_keys):
             add = frame_add.get((lens, frame_idx))
             erase = frame_erase.get((lens, frame_idx))
-            sam = sam_single_masks.get((lens, frame_idx)) if sam_enabled else None
+            sam = sam_single_masks.get((lens, frame_idx))
             has_add = any_nonzero(add)
             has_erase = any_nonzero(erase)
             has_sam = any_nonzero(sam)
 
             tracked_masked = None
-            if job is not None and frame_idx in tracked_frames:
-                pm = job.preview_mask(int(frame_idx))
+            if frame_idx in tracked_frames:
+                pm = tracked_frames[frame_idx].preview_mask(int(frame_idx))
                 if pm is not None:
                     tracked_masked = valid_to_masked(pm, h, w)
 
@@ -199,8 +238,14 @@ def build_capture_mask_spec(
                     # Combine both SAM sources
                     valid_tmp = lf.capture.combine_masks_to_valid_u8(h, w, tracked_masked, sam, None, None)
                     sam_combined = valid_to_masked(valid_tmp, h, w)
+                painted_static = st
+                if has_erase:
+                    for first, stop, paint in clip_layers:
+                        if first <= frame_idx < stop:
+                            painted_static = paint
+                            break
                 valid_frame = lf.capture.combine_masks_to_valid_u8(
-                    h, w, st if has_erase else None, add, erase, sam_combined
+                    h, w, painted_static if has_erase else None, add, erase, sam_combined
                 )
                 if has_erase and occ is not None:
                     painted = valid_to_masked(valid_frame, h, w)

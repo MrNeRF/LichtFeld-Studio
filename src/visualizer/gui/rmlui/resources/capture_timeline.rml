@@ -6,7 +6,7 @@
   <link type="text/template" href="capture_mask_tools.rml"/>
 </head>
 <body template="docked-panel" data-model="capture_timeline">
-  <div id="cs-dock" class="cs-dock">
+  <div id="cs-dock" class="cs-dock" data-class-mask-preview-expanded="mask_preview_expanded">
 
     <div id="cs-media" class="cs-media">
       <div class="cs-preview-chrome" data-if="show_video_chrome">

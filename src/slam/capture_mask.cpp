@@ -134,14 +134,12 @@ namespace lfs::slam {
     }
 
     bool CaptureMaskSpec::hasExternalMasksForLens(const size_t lens) const noexcept {
-        if (lens >= static_lens_valid_mask.size() &&
-            lens >= frame_valid_masks.size() &&
-            lens >= frame_mask_paths.size())
-            return false;
         const bool has_static = lens < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[lens]);
         const bool has_frame = lens < frame_valid_masks.size() && !frame_valid_masks[lens].empty();
         const bool has_path = lens < frame_mask_paths.size() && !frame_mask_paths[lens].empty();
-        return has_static || has_frame || has_path;
+        return has_static || has_frame || has_path || std::ranges::any_of(clip_masks, [lens](const ClipMask& mask) {
+                   return mask.lens == lens;
+               });
     }
 
     bool CaptureMaskSpec::hasExternalMasks() const noexcept {
@@ -157,6 +155,13 @@ namespace lfs::slam {
         const bool has_t = lens < frame_valid_masks.size() && frame_valid_masks[lens].contains(source_frame_index);
         const bool has_p = lens < frame_mask_paths.size() && frame_mask_paths[lens].contains(source_frame_index);
         return has_t || has_p;
+    }
+
+    const core::Tensor* CaptureMaskSpec::clipMask(const size_t lens, const uint64_t frame) const noexcept {
+        const auto mask = std::ranges::find_if(clip_masks, [lens, frame](const ClipMask& clip) {
+            return clip.lens == lens && clip.first <= frame && frame < clip.stop;
+        });
+        return mask == clip_masks.end() ? nullptr : &mask->valid;
     }
 
     const CaptureMaskSpec::FrameMask* CaptureMaskSpec::frameMask(const size_t lens, const uint64_t frame) const noexcept {
@@ -189,6 +194,11 @@ namespace lfs::slam {
             isValidCpuMaskU8(static_lens_valid_mask[lens]) &&
             !sampleTensorMaskClear(static_lens_valid_mask[lens], u_norm, v_norm, ref_dim, clearance_px))
             return false;
+        if (!frame || !frame->replaces_static) {
+            if (const auto* clip = clipMask(lens, source_frame_index);
+                clip && !sampleTensorMaskClear(*clip, u_norm, v_norm, ref_dim, clearance_px))
+                return false;
+        }
         return !frame || sampleTensorMaskClear(frame->valid, u_norm, v_norm, ref_dim, clearance_px);
     }
 
@@ -211,6 +221,11 @@ namespace lfs::slam {
             const auto& m = static_lens_valid_mask[lens];
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (!frame || !frame->replaces_static) {
+            if (const auto* clip = clipMask(lens, source_frame_index))
+                applyMaskAndNearest(out.data(), lw, lh, clip->ptr<uint8_t>(),
+                                    static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
         }
         if (frame && isValidCpuMaskU8(frame->valid)) {
             const auto& m = frame->valid;
@@ -242,7 +257,8 @@ namespace lfs::slam {
             has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
         }
 
-        if (!has_static && !has_frame_tensor && !has_frame_path)
+        const auto* clip = has_frame_tensor && frame->replaces_static ? nullptr : clipMask(lens, source_frame_index);
+        if (!has_static && !has_frame_tensor && !has_frame_path && !clip)
             return base_native_mask;
 
         auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
@@ -267,6 +283,10 @@ namespace lfs::slam {
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
+
+        if (clip)
+            applyMaskAndNearest(dst, native_w, native_h, clip->ptr<uint8_t>(),
+                                static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
 
         bool applied_frame_path = false;
         if (has_frame_path) {

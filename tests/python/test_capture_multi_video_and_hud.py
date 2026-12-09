@@ -68,6 +68,34 @@ def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypa
     state.touch.assert_not_called()
 
 
+def test_capture_sam_tracking_keeps_lens_jobs_and_windows_per_clip(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda frame: int(frame >= 4))
+    studio.frame_count = 8
+    studio.frame_times = list(range(8))
+    studio.clips = [{"start_frame": 0, "frame_count": 4}, {"start_frame": 4, "frame_count": 4}]
+    studio.slam_phase = "ready"
+    studio.sam.close = Mock()
+    left_job = Mock()
+    right_job = Mock()
+    launch = Mock(side_effect=(left_job, right_job))
+    monkeypatch.setattr(module.lf.capture, "mask_range", launch, raising=False)
+    monkeypatch.setattr(module, "_work_root", lambda: str(tmp_path))
+    studio.sam_points = {(0, 1): [(0.3, 0.4, True)], (0, 5): [(0.6, 0.4, True)]}
+    studio.sam_seeds = {0: (0, 1), 1: (0, 5)}
+
+    studio.frame = 1
+    assert studio.apply_mask_range(frame_window=(0, 7))
+    assert launch.call_args.kwargs["frame_window"] == (0, 3)
+    studio._active_range_job = None
+
+    studio.frame = 5
+    assert studio.apply_mask_range()
+    assert launch.call_args.kwargs["frame_window"] == (4, 7)
+    assert studio.mask_range_jobs == {(0, 0): left_job, (1, 0): right_job}
+
+
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
     transport.has_pending_seek.return_value = False

@@ -221,6 +221,27 @@ namespace lfs::python {
                 },
                 nb::arg("lens"))
             .def(
+                "set_clip_mask",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t first, const uint64_t stop,
+                   const PyTensor& mask) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses || first >= stop)
+                        throw std::invalid_argument("Invalid Capture clip mask range");
+                    auto valid = slam::normalizeBinaryMaskU8(mask.tensor());
+                    if (!valid.is_valid())
+                        throw std::invalid_argument("Capture clip mask must be a uint8 image");
+                    for (auto& clip : spec.clip_masks) {
+                        if (clip.lens != lens || clip.stop <= first || stop <= clip.first)
+                            continue;
+                        if (clip.first != first || clip.stop != stop)
+                            throw std::invalid_argument("Overlapping Capture clip mask ranges");
+                        clip.valid = std::move(valid);
+                        return;
+                    }
+                    spec.ensureLensCount(lens + 1);
+                    spec.clip_masks.push_back({lens, first, stop, std::move(valid)});
+                },
+                nb::arg("lens"), nb::arg("first"), nb::arg("stop"), nb::arg("mask"))
+            .def(
                 "set_frame_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask,
                    const bool replaces_static) {

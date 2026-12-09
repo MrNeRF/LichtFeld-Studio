@@ -132,16 +132,7 @@ class CaptureRailPanel(Panel):
         b("export_frames_status", lambda: st().export_frames_status)
 
         # Stage 3: Unified Mask
-        b("circle_on", lambda: bool(st().mask_presets.get("circle", False)))
-        b("rim_on", lambda: bool(st().mask_presets.get("rim", False)))
-        b("sam_on", lambda: bool(st().mask_presets.get("operator", False)))
-        b("has_sam_seed", lambda: bool(st().sam_points or st().sam_boxes or st().tracked_mask_count()))
-        b("track_running", lambda: st()._active_range_job_lens is not None)
-        b("can_track_range", lambda: bool(st().sam_points or st().sam_boxes) and st().slam_phase == "ready")
-        b("track_mask_progress", lambda: str(float(st().mask_range_status.get("progress", 0.0))))
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job_lens is not None)
-        b("sam_ready", lambda: st().sam.phase == "ready" or st().tracked_mask_count() > 0)
-        b("sam_text", self._sam_text)
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
         b("has_second_lens", lambda: st().lens_count > 1)
         b("cov0", lambda: self._cov(0))
         b("cov1", lambda: self._cov(1))
@@ -233,12 +224,6 @@ class CaptureRailPanel(Panel):
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
             "export_frames": lambda: st().export_frames(),
-            "preset_circle": lambda: st().toggle_preset("circle"),
-            "preset_rim": lambda: st().toggle_preset("rim"),
-            "preset_operator": lambda: st().toggle_preset("operator"),
-            "clear_sam": lambda: st().clear_sam(),
-            "apply_mask_range": lambda: st().apply_mask_range(),
-            "cancel_mask_range": lambda: st().cancel_mask_range(),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),
@@ -589,28 +574,6 @@ class CaptureRailPanel(Panel):
         if c["sam"] > 0.001:
             parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
         return " · ".join(parts)
-
-    @staticmethod
-    def _sam_text() -> str:
-        s = controller_mod.get()
-        if s._active_range_job_lens is not None:
-            st = s.mask_range_status
-            comp = int(st.get("completed", 0))
-            tot = int(st.get("total", 0))
-            stage = str(st.get("stage", "tracking"))
-            return f"SAM 2 tracking ({stage}): {comp}/{tot} frames…"
-        tracked = s.tracked_mask_count()
-        if tracked > 0:
-            wall = float(s.mask_range_status.get("wall_seconds", 0.0))
-            return f"SAM 2 tracked {tracked} frames ({wall:.1f} s) — feeds SLAM & 3DGS"
-        if s.sam.phase == "running" or s.sam.phase == "queued":
-            return "SAM 2 proposing mask…"
-        if s.sam.phase == "error":
-            return f"SAM 2: {s.sam.error}"
-        if s.sam.phase == "ready":
-            sc = f" (score {s.sam.scores[0]:.2f})" if s.sam.scores else ""
-            return f"SAM 2 seed ready{sc} — click Apply to range to track across capture"
-        return "Click or draw a box on an object, or brush with B / E."
 
     @staticmethod
     def _engine_text() -> str:

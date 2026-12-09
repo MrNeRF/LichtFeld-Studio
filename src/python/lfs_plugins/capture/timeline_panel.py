@@ -74,7 +74,8 @@ class CaptureTimelinePanel(Panel):
             return
         st = controller_mod.get
         b = model.bind_func
-        mk.bind_mask_tools(model, st)
+        mk.bind_mask_tools(model, st, available=lambda: self.expanded_preview is None)
+        b("mask_preview_expanded", lambda: self.expanded_preview is not None and st().stage == 3)
 
         b("show_video_chrome", lambda: self._show_video_chrome(st()) or self._can_expand(st()))
         b("can_expand", lambda: self._can_expand(st()))
@@ -503,7 +504,7 @@ class CaptureTimelinePanel(Panel):
             op = s.sam_mask_for(lens, idx)
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx)
-            static = s.static_paint[lens]
+            static = s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
                 frame,
                 circ,

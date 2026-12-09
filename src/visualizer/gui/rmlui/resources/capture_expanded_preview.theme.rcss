@@ -2,3 +2,6 @@
 .capture-expanded-toolbar button.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
 
 .capture-brush-cursor { border-color: @{text}; }
+
+.capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
+.capture-mask-status { color: @{text_dim}; }

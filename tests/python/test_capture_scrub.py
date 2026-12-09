@@ -187,9 +187,11 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
 
     studio = CaptureController.__new__(CaptureController)
     studio.lens_count = 1
+    studio.clips = []
     studio.brush_px = 16.0
     studio.static_paint = [None, None]
     studio.paint_scope, studio.mask_tool, studio.mask_presets = "static", "paint", {"circle": False}
+    studio.frame = 0
     studio.displayed = (0, lf.Tensor.zeros([*first_shape, 3], device="cpu", dtype="uint8"), None)
     studio._stamp(0, (0.25, 0.5), (0.25, 0.5))
 

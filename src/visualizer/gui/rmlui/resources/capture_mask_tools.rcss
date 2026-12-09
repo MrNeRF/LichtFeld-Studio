@@ -7,6 +7,13 @@
 .capture-mask-tools-row { display: flex; align-items: center; gap: 3dp; }
 .capture-mask-tools-row input { width: 68dp; }
 .capture-mask-tools-row button { min-height: 18dp; padding: 1dp 5dp; white-space: nowrap; }
-.cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 122dp; }
+.cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 142dp; }
 .cs-dock .capture-mask-tools-row { flex-wrap: wrap; }
-.capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; }
+.capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
+.cs-dock.mask-preview-expanded .cs-media { display: none; }
+.capture-mask-options, .capture-mask-sam { display: flex; flex-wrap: wrap; align-items: center; gap: 4dp; }
+.capture-mask-options label { display: flex; align-items: center; gap: 4dp; min-height: 18dp; }
+.capture-mask-options label input { flex-shrink: 0; }
+.capture-mask-sam button { min-height: 22dp; height: auto; padding: 3dp 6dp; white-space: normal; }
+.capture-mask-status { font-size: 10dp; white-space: normal; }
+.cs-dock .capture-mask-options, .cs-dock .capture-mask-sam { flex-direction: column; align-items: stretch; }

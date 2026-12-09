@@ -28,6 +28,14 @@ namespace lfs::slam {
         // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
         std::vector<core::Tensor> static_lens_valid_mask{2};
 
+        struct ClipMask {
+            size_t lens;
+            uint64_t first;
+            uint64_t stop;
+            core::Tensor valid;
+        };
+        std::vector<ClipMask> clip_masks;
+
         // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Combines tracked SAM 2 masks and per-frame brush touch-ups.
         struct FrameMask {
@@ -36,6 +44,8 @@ namespace lfs::slam {
             bool replaces_static = false;
         };
         std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
+
+        [[nodiscard]] const core::Tensor* clipMask(size_t lens, uint64_t frame) const noexcept;
 
         [[nodiscard]] const FrameMask* frameMask(size_t lens, uint64_t frame) const noexcept;
 

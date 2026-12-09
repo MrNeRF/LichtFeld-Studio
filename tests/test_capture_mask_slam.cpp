@@ -154,6 +154,25 @@ namespace {
         EXPECT_EQ(native.ptr<uint8_t>()[1], 0);
     }
 
+    TEST(CaptureMaskSlamTest, ClipPaintIsScopedToTheLensAndFrameSpan) {
+        CaptureMaskSpec spec;
+        auto paint = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        paint.ptr<uint8_t>()[0] = 0;
+        spec.clip_masks.push_back({1, 10, 20, paint});
+
+        EXPECT_TRUE(spec.hasExternalMasksForLens(1));
+        EXPECT_FALSE(spec.hasExternalMasksForLens(0));
+        EXPECT_TRUE(spec.isPixelValid(1, 9, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(1, 10, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(1, 19, 0.25, 0.25));
+        EXPECT_TRUE(spec.isPixelValid(1, 20, 0.25, 0.25));
+        EXPECT_EQ(spec.composeLowresValidMask(1, 10, 2, 2, {}), (std::vector<uint8_t>{0, 255, 255, 255}));
+        const auto native = spec.composeNativeValidMask(1, 10, 2, 2, {});
+        ASSERT_TRUE(native.is_valid());
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 0);
+        EXPECT_FALSE(spec.composeNativeValidMask(1, 20, 2, 2, {}).is_valid());
+    }
+
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {
         EXPECT_EQ(slamPhaseName(SlamPhase::Idle), "idle");
         EXPECT_EQ(slamPhaseName(SlamPhase::Initializing), "initializing");

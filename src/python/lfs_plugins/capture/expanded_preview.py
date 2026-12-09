@@ -91,7 +91,10 @@ class CaptureExpandedPreview(Panel):
         urls = tuple(timeline._well_src)
         key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
-               s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase)
+               s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase,
+               tuple(s.mask_presets.items()), s.sam.phase, s.sam.busy, s.sam.error,
+               s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
+               s.mask_range_status.get("progress"), s.tracked_mask_count())
         if key == self._frame_key:
             return
         self._frame_key = key
