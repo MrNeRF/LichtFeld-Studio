@@ -50,7 +50,7 @@ def _percentile(values: list[float], pct: float) -> float:
 def visible_range_handles(studio, view):
     span = studio.review_clip_span()
     if span is not None:
-        kept = studio.clip_kept_frames(span)
+        kept = studio.clip_trim_frames(span)
         if kept is None:
             return ()
         first, stop = kept
