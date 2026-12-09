@@ -813,22 +813,8 @@ namespace lfs::slam {
         return masks;
     }
 
-    CaptureExportResult CaptureSource::exportFrames(
-        const io::CaptureRange& range,
-        const std::filesystem::path& output_dir,
-        const std::string& format,
-        const int jpeg_quality,
-        const std::function<void(size_t, size_t)>& progress,
-        const std::function<bool()>& cancel) const {
-        core::native_fs::create_directories(output_dir);
-        CaptureExportResult res;
-        res.output_dir = output_dir;
-
-        const size_t nlenses = std::max<size_t>(1, lensCount());
-        const auto& times = frameTimes(0);
-        if (times.empty())
-            return res;
-
+    std::vector<size_t> CaptureSource::selectFrames(const io::CaptureRange& range, const size_t lens) const {
+        const auto& times = frameTimes(lens);
         std::vector<std::array<double, 3>> interp_pos;
         std::vector<double> interp_yaw;
         if (impl_->odometry && !impl_->odometry->times_s.empty() &&
@@ -845,7 +831,55 @@ namespace lfs::slam {
             }
         }
 
-        const auto selected = range.selectFrameIndices(times, interp_pos, interp_yaw);
+        if (range.clip_density.empty())
+            return range.selectFrameIndices(times, interp_pos, interp_yaw);
+
+        if (impl_->kind != CaptureSourceKind::Video || clips().empty() ||
+            (range.density != io::CaptureDensityMode::All && range.density != io::CaptureDensityMode::EveryNth)) {
+            throw std::invalid_argument("Clip density requires a video capture with interval sampling");
+        }
+        size_t previous = SIZE_MAX;
+        for (const auto& [first, mode] : range.clip_density) {
+            if (first >= frameCount(0) ||
+                clips()[clipIndexForFrame(first)].start_frame != first ||
+                (previous != SIZE_MAX && first <= previous) ||
+                (mode != io::CaptureDensityMode::All && mode != io::CaptureDensityMode::EveryNth)) {
+                throw std::invalid_argument("Invalid clip density override");
+            }
+            previous = first;
+        }
+
+        auto clip_range = range;
+        clip_range.clip_density.clear();
+        std::vector<size_t> selected;
+        for (const auto& clip : clips()) {
+            const size_t first = std::min(clip.start_frame, times.size());
+            const size_t count = std::min(clip.frame_count, times.size() - first);
+            const auto override = std::ranges::find(range.clip_density, first, &std::pair<size_t, io::CaptureDensityMode>::first);
+            clip_range.density = override == range.clip_density.end() ? range.density : override->second;
+            for (const size_t index : clip_range.selectFrameIndices(std::span(times).subspan(first, count)))
+                selected.push_back(first + index);
+        }
+        return selected;
+    }
+
+    CaptureExportResult CaptureSource::exportFrames(
+        const io::CaptureRange& range,
+        const std::filesystem::path& output_dir,
+        const std::string& format,
+        const int jpeg_quality,
+        const std::function<void(size_t, size_t)>& progress,
+        const std::function<bool()>& cancel) const {
+        const auto selected = selectFrames(range);
+        core::native_fs::create_directories(output_dir);
+        CaptureExportResult res;
+        res.output_dir = output_dir;
+
+        const size_t nlenses = std::max<size_t>(1, lensCount());
+        const auto& times = frameTimes(0);
+        if (times.empty())
+            return res;
+
         const size_t total = selected.size() * nlenses;
         size_t done = 0;
 
@@ -1073,23 +1107,7 @@ namespace lfs::slam {
                     return;
                 }
 
-                std::vector<std::array<double, 3>> interp_pos;
-                std::vector<double> interp_yaw;
-                if (source->odometry() && !source->odometry()->times_s.empty() &&
-                    range.density == io::CaptureDensityMode::ByDistance) {
-                    const auto& od = *source->odometry();
-                    interp_pos.resize(times.size());
-                    interp_yaw.resize(times.size(), 0.0);
-                    for (size_t i = 0; i < times.size(); ++i) {
-                        const auto it = std::lower_bound(od.times_s.begin(), od.times_s.end(), times[i]);
-                        const size_t idx = it == od.times_s.end() ? (od.times_s.size() - 1)
-                                                                  : static_cast<size_t>(it - od.times_s.begin());
-                        interp_pos[i] = od.positions_world[idx];
-                        interp_yaw[i] = od.yaws_rad[idx];
-                    }
-                }
-
-                auto selected = range.selectFrameIndices(times, interp_pos, interp_yaw);
+                auto selected = source->selectFrames(range, req.lens);
                 if (req.frame_window) {
                     const auto [lo, hi] = *req.frame_window;
                     std::erase_if(selected, [&](const size_t idx) { return idx < lo || idx > hi; });

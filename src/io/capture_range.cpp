@@ -127,6 +127,7 @@ namespace lfs::io {
         out_time = (duration > 0.0 && std::isfinite(duration)) ? duration : -1.0;
         excluded_spans.clear();
         density = CaptureDensityMode::All;
+        clip_density.clear();
         every_n = 1;
         min_distance_m = 0.5;
         min_angle_deg = 15.0;
@@ -271,7 +272,7 @@ namespace lfs::io {
     bool CaptureRange::isDefault(const double duration) const noexcept {
         if (!excluded_spans.empty())
             return false;
-        if (density != CaptureDensityMode::All)
+        if (density != CaptureDensityMode::All || !clip_density.empty())
             return false;
         if (in_time > kMergeEpsilon)
             return false;
@@ -285,6 +286,8 @@ namespace lfs::io {
         const std::span<const std::array<double, 3>> positions,
         const std::span<const double> yaws_rad,
         const std::span<const double> sharpness) const {
+        if (!clip_density.empty())
+            throw std::invalid_argument("Clip density requires a capture source");
         std::vector<size_t> candidates;
         candidates.reserve(frame_times.size());
         for (size_t i = 0; i < frame_times.size(); ++i) {

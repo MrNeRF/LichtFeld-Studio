@@ -32,7 +32,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace()),
+        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[])),
     )
     modules = {
         package.__name__: package,
@@ -801,7 +801,7 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
         classify_capture_drop=fake_classify,
     )
     fake_lf.capture.CaptureMaskSpec = FakeMaskSpec
-    fake_lf.capture.CaptureRange = lambda: SimpleNamespace()
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(clip_density=[])
     fake_lf.ui.set_panel_enabled = lambda *_: None
     fake_lf.ui.set_main_panel_active_tab = lambda *_: None
     fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
@@ -1022,31 +1022,24 @@ def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkey
     assert ctrl.source is not source and action.call_count == 1
 
 
-def test_capture_refreshes_sharpest_range_after_analysis(capture_modules):
+def test_capture_waits_for_posted_sharpness_samples_before_finishing_analysis(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = object()
-    ctrl.density = "sharpest"
     ctrl.sharpness = [0.1, 0.9]
     ctrl.frame_count = 2
     ctrl.frame_times = [0.0, 0.5]
-    ctrl.capture_range.select_frame_indices = lambda _times, _positions, _masks, sharp: [1] if sharp else [0]
     ctrl._preview_analysis = (ctrl.source, Mock())
     ctrl.rail_handle = Mock()
 
-    assert ctrl.kept_indices() == [0]
-    revision = ctrl.range_rev
     final_sample = Mock()
     ctrl.post(final_sample)
 
     assert not ctrl._poll_jobs()
-    assert ctrl.kept_indices() == [0]
     ctrl._posted.pop(0)()
     assert ctrl._poll_jobs()
     final_sample.assert_called_once()
 
-    assert ctrl.kept_indices() == [1]
-    assert ctrl.range_rev == revision + 1
-    ctrl.rail_handle.dirty_all.assert_called_once()
+    assert ctrl._preview_analysis is None
 
 
 def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):

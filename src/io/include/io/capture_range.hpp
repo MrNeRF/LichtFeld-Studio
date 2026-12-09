@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lfs::io {
@@ -45,6 +46,9 @@ namespace lfs::io {
         double min_distance_m = 0.5;
         double min_angle_deg = 15.0;
         double target_fps = 2.0;
+
+        // Overrides keyed by the source clip's first frame on the capture clock.
+        std::vector<std::pair<size_t, CaptureDensityMode>> clip_density;
 
         [[nodiscard]] bool operator==(const CaptureRange& other) const noexcept = default;
 

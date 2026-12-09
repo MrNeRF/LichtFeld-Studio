@@ -83,12 +83,8 @@ class CaptureTimelinePanel(Panel):
         b("legend_right", self._legend_right)
         b("scrub_mode", lambda: st().timeline_mode in ("range", "mask"))
         b("show_range", lambda: st().timeline_mode == "range" and st().stage == 2)
-        b("density_text", lambda: lf.ui.tr({
-            "all": "capture.density_all",
-            "every2": "capture.density_every2",
-            "distance": "capture.density_half_m",
-            "sharpest": "capture.density_sharpest",
-        }[st().density]))
+        model.bind("range_density", lambda: st().active_density, lambda value: st().set_density(str(value)))
+        b("show_distance_density", lambda: not st().clips and bool(st().odometry and st().odometry.get("times_s")))
         b("slam_live", lambda: st().slam_phase in ("starting", "running", "finishing"))
         b("slam_state", self._slam_state)
         b("step_back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
