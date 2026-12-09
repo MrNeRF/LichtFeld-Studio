@@ -251,6 +251,7 @@ def test_capture_range_out_can_be_dragged_from_the_clip_edge(capture_timeline):
     studio = SimpleNamespace(
         loading=False,
         timeline_mode="range",
+        stage=2,
         frame_count=4,
         frame_times=[0.0, 1.0, 2.0, 3.0],
         clips=[{"start_frame": 0, "frame_count": 2}, {"start_frame": 2, "frame_count": 2}],

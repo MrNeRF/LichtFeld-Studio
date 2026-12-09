@@ -38,6 +38,7 @@
         <span class="cs-time">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}}</span>
+        <span class="cs-tv cs-density-text" data-if="show_range" title="@tr:capture.range_density">{{density_text}}</span>
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous">&#x25C0;</button>
         <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
@@ -66,7 +67,7 @@
           <span class="cs-lab">@tr:capture.lane_mask</span>
           <div id="cs-tex-mask" class="cs-tex"></div>
         </div>
-        <div class="cs-lane cs-lane-range">
+        <div class="cs-lane cs-lane-range" data-if="show_range">
           <span class="cs-lab">@tr:capture.lane_range</span>
           <div id="cs-tex-range" class="cs-tex"></div>
         </div>

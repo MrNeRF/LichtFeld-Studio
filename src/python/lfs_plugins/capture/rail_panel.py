@@ -129,10 +129,7 @@ class CaptureRailPanel(Panel):
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
         b("suggestion_hint", self._suggestion_hint)
-        b("dens_all", lambda: st().density == "all")
-        b("dens_every2", lambda: st().density == "every2")
-        b("dens_distance", lambda: st().density == "distance")
-        b("dens_sharpest", lambda: st().density == "sharpest")
+        model.bind("range_density", lambda: st().density, lambda v: st().set_density(str(v)))
         b("range_truth", self._range_truth)
         b("export_frames_busy", lambda: st().loading or st().export_frames_future is not None)
         b("export_frames_status", lambda: st().export_frames_status)
@@ -251,10 +248,6 @@ class CaptureRailPanel(Panel):
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
-            "set_dens_all": lambda: st().set_density("all"),
-            "set_dens_every2": lambda: st().set_density("every2"),
-            "set_dens_distance": lambda: st().set_density("distance"),
-            "set_dens_sharpest": lambda: st().set_density("sharpest"),
             "export_frames": lambda: st().export_frames(),
             "preset_circle": lambda: st().toggle_preset("circle"),
             "preset_rim": lambda: st().toggle_preset("rim"),
