@@ -160,6 +160,7 @@ namespace lfs::slam::engine {
         bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr);
         bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
         void runEarlyMonoIntrinsicsCalibration();
+        bool runEarlyViMetricRescale();
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
         void insertKeyframe(FrameData& frame);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
@@ -313,6 +314,17 @@ namespace lfs::slam::engine {
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
         int early_mono_calib_passes_ = 0;
+        bool early_vi_rescaled_ = false;
+        struct LiveViState {
+            bool valid = false;
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        };
+        LiveViState live_vi_state_;
     };
 
 } // namespace lfs::slam::engine
