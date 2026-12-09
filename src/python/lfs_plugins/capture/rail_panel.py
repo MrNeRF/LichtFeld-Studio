@@ -155,7 +155,7 @@ class CaptureRailPanel(Panel):
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
         b("mask_audit_text", self._mask_audit_text)
         b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
-        b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
+        b("timeline_visible", lambda: st().timeline_visible)
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
@@ -781,7 +781,7 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return "Preparing scene…"
-        return "Train 3DGS"
+        return lf.ui.tr("capture.train_3dgs")
 
     @staticmethod
     def _export_note() -> str:

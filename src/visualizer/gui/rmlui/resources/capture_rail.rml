@@ -139,7 +139,7 @@
         <span class="cs-dot" data-class-dot-done="done4" data-class-dot-busy="running4" data-class-dot-ready="ready4"></span>
       </div>
       <div class="cs-card-body" data-if="open4">
-        <span class="cs-engine">{{engine_text}}</span>
+        <span class="cs-engine" data-if="!slam_started">{{engine_text}}</span>
         <div class="cs-steps" data-if="slam_started">
           <div class="cs-step" data-class-step-done="step0_done" data-class-step-on="step0_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_tracking</span><span class="cs-spacer"></span><span class="cs-step-v">{{step0_v}}</span></div>
           <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step0_on"></progress>
@@ -147,26 +147,25 @@
           <div class="cs-step" data-class-step-done="step2_done" data-class-step-on="step2_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_refine</span><span class="cs-spacer"></span><span class="cs-step-v">{{step2_v}}</span></div>
           <div class="cs-step" data-class-step-done="step3_done" data-class-step-on="step3_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_colorize</span><span class="cs-spacer"></span><span class="cs-step-v">{{step3_v}}</span></div>
         </div>
-        <span class="cs-slam-msg" data-if="slam_started">{{slam_msg}}</span>
+        <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
-        <div class="cs-mask-row" data-if="!slam_started">
-          <span class="cs-k">@tr:capture.slam_fps</span>
+        <div class="cs-stage-slider" data-if="!slam_started">
+          <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
           <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" step="1" data-value="slam_fps"/>
-          <span class="cs-v cs-alpha-v">{{slam_fps_text}}</span>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam">@tr:capture.start_slam</button>
-        <div class="cs-btn-row" data-if="slam_running">
+        <div class="cs-btn-row cs-stage-actions" data-if="slam_running">
           <button class="btn cs-half" data-event-click="pause_slam">{{pause_label}}</button>
           <button class="btn btn--secondary cs-half" data-event-click="stop_slam">@tr:capture.stop_slam</button>
         </div>
         <div class="cs-seg" data-if="slam_started">
-          <span id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb">@tr:slam.color_live_rgb</span>
-          <span id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb">@tr:slam.color_rgb</span>
-          <span id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar">@tr:slam.color_lidar</span>
+          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb">@tr:slam.color_live_rgb</button>
+          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb">@tr:slam.color_rgb</button>
+          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar">@tr:slam.color_lidar</button>
         </div>
-        <div class="cs-btn-row" data-if="slam_started">
-          <button class="btn btn--secondary cs-half" data-event-click="toggle_visuals">{{visuals_btn}}</button>
-          <button class="btn btn--secondary cs-half" data-event-click="show_timeline">{{timeline_btn}}</button>
+        <div class="cs-btn-row cs-stage-actions" data-if="slam_started">
+          <button class="btn btn--secondary cs-half" data-event-click="toggle_visuals" data-attr-aria-expanded="show_visuals">{{visuals_btn}}</button>
+          <button class="btn btn--secondary cs-half" data-event-click="show_timeline" data-class-is-selected="timeline_visible" data-attr-aria-pressed="timeline_visible">@tr:capture.timeline_label</button>
         </div>
         <div class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">
@@ -206,20 +205,17 @@
             <span id="cs-fs-sharp" class="cs-chip" data-class-is-on="fs_sharp_only" data-event-click="toggle_fs_sharp">@tr:capture.fs_sharp_only</span>
             <span id="cs-fs-spatial" class="cs-chip" data-class-is-on="fs_spatial" data-event-click="toggle_fs_spatial">@tr:capture.fs_spatial</span>
           </div>
-          <div class="cs-mask-row" data-if="fs_sharp_only">
-            <span class="cs-k">@tr:capture.fs_min_sharpness</span>
+          <div class="cs-stage-slider" data-if="fs_sharp_only">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-min-sharp">@tr:capture.fs_min_sharpness</label><span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span></div>
             <input type="range" id="cs-fs-min-sharp" class="cs-alpha" min="0" max="100" step="5" data-value="fs_min_sharp_pct"/>
-            <span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span>
           </div>
-          <div class="cs-mask-row" data-if="fs_spatial">
-            <span class="cs-k">@tr:capture.fs_max_overlap</span>
+          <div class="cs-stage-slider" data-if="fs_spatial">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-max-overlap">@tr:capture.fs_max_overlap</label><span class="cs-v cs-alpha-v">{{fs_max_overlap_text}}</span></div>
             <input type="range" id="cs-fs-max-overlap" class="cs-alpha" min="20" max="100" step="5" data-value="fs_max_overlap_pct"/>
-            <span class="cs-v cs-alpha-v">{{fs_max_overlap_text}}</span>
           </div>
-          <div class="cs-mask-row">
-            <span class="cs-k">@tr:capture.fs_max_frames</span>
+          <div class="cs-stage-slider">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-max-frames">@tr:capture.fs_max_frames</label><span class="cs-v cs-alpha-v">{{fs_max_frames_text}}</span></div>
             <input type="range" id="cs-fs-max-frames" class="cs-alpha" min="0" max="1000" step="10" data-value="fs_max_frames"/>
-            <span class="cs-v cs-alpha-v">{{fs_max_frames_text}}</span>
           </div>
           <span class="cs-readout" data-if="proposal_text">{{proposal_text}}</span>
         </div>
@@ -227,7 +223,7 @@
         <span class="cs-slam-msg">{{handoff_text}}</span>
         <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="train" data-attrif-disabled="!can_train">{{train_label}}</button>
         <button class="btn btn--secondary cs-primary" data-if="handed_off" data-event-click="open_training_tab">@tr:capture.open_training_tab</button>
-        <span class="cs-note">{{export_note}}</span>
+        <span class="cs-note" data-if="export_note != ''">{{export_note}}</span>
       </div>
     </div>
 
