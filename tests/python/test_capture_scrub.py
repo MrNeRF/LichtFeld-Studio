@@ -33,7 +33,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         source=object(), loading=False, frame=1, displayed=(1, "frame", None), stage=3,
         timeline_mode="mask", slam_phase="ready", mask_tool="paint" if gesture == "brush" else "box",
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
-        touch=Mock(),
+        touch=Mock(), mask_edit_locked=lambda: False,
     )
     module.controller_mod.get = lambda: studio
     panel = module.CaptureTimelinePanel()
@@ -739,6 +739,7 @@ def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoa
         module = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio._reset_people_masking()
     studio.loading = False
     studio.source = object()
     studio.slam_phase = "ready"
@@ -775,5 +776,10 @@ def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoa
     studio.clear_sam()
     assert studio.sam_boxes == {}
     assert len(undo_stack) == 2
+    studio._people_range = object()
+    with pytest.raises(RuntimeError, match="projects.gallery.error.busy"):
+        undo_stack[-1][0]()
+    assert studio.sam_boxes == {}
+    studio._people_range = None
     undo_stack[-1][0]()
     assert studio.sam_boxes == {(0, 0): (0.1, 0.1, 0.5, 0.5)}

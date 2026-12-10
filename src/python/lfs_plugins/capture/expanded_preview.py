@@ -104,7 +104,7 @@ class CaptureExpandedPreview(Panel):
                s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase,
                tuple(s.mask_presets.items()), s.sam.phase, s.sam.busy, s.sam.error,
                s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
-               s.mask_range_status.get("progress"), s.tracked_mask_count())
+               s.mask_range_status.get("progress"), s.tracked_mask_count(), s._people_ui_key())
         if key == self._frame_key:
             if cursor_changed:
                 self._handle.request_update()

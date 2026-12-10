@@ -9,9 +9,11 @@
 #include "recording_metadata.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
+#include "slam/capture_source.hpp"
 #include "slam/session.hpp"
 
 #include <core/image_io.hpp>
+#include <core/native_fs.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +23,42 @@
 namespace {
 
     using namespace lfs::slam;
+
+    TEST(CaptureMaskSlamTest, CaptureReviewedJobRejectsExcludedSeedAndCleansFailedWork) {
+        const lfs::test::licht::TemporaryDirectory output("lfs-capture-reviewed-job");
+        const auto images = output.path / "images";
+        const auto cache = output.path / "cache";
+        lfs::core::native_fs::create_directories(images);
+        const std::vector<uint8_t> rgb(32 * 32 * 3, 127);
+        ASSERT_TRUE(lfs::core::save_png(images / "00000.png", rgb.data(), 32, 32, 3, 8, 1));
+        ASSERT_TRUE(lfs::core::save_png(images / "00001.png", rgb.data(), 32, 32, 3, 8, 1));
+        const auto source = CaptureSource::open(images);
+        ASSERT_EQ(source->frameCount(0), 2u);
+        lfs::io::CaptureRange range;
+        range.in_time = source->frameTime(0, 1);
+        range.out_time = range.in_time;
+        CaptureMaskRangeRequest request;
+        request.cache_dir = cache;
+        request.reviewed_border_offset = 2;
+        EXPECT_THROW((void)source->maskRange(range, request), std::invalid_argument);
+        request.seed_mask = lfs::core::Tensor::ones({1, 1, 8, 8}, lfs::core::Device::CPU);
+        {
+            const auto job = source->maskRange(range, request);
+            job->wait();
+            EXPECT_NE(job->status().error.find("outside the selected capture range"), std::string::npos);
+        }
+        EXPECT_FALSE(lfs::core::native_fs::exists(cache));
+
+        request.seed_source_frame = 1;
+        request.weights = output.path / "missing-weights.safetensors";
+        {
+            const auto job = source->maskRange(range, request);
+            job->wait();
+            EXPECT_FALSE(job->status().error.empty());
+            EXPECT_TRUE(lfs::core::native_fs::exists(cache));
+        }
+        EXPECT_TRUE(std::filesystem::is_empty(cache));
+    }
 
     TEST(CaptureMaskSlamTest, PanoramaIntrinsicsUseTheCenteredRecordingWindow) {
         auto insv = std::make_shared<InsvMetadata>();

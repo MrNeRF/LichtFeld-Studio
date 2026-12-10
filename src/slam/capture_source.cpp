@@ -1091,22 +1091,19 @@ namespace lfs::slam {
         std::filesystem::path staging_frames_dir;
         std::filesystem::path owned_work_root;
         bool discard_cancelled_masks = false;
-
-        ~Impl() {
-            const bool discarded = cancel_flag.exchange(true, std::memory_order_acq_rel);
-            if (worker.joinable())
-                worker.join();
-            // The destructor can itself request cancellation. Inspect the final
-            // status after the worker has stopped before releasing its private files.
-            if (discard_cancelled_masks && (discarded || status.cancelled || !status.error.empty()))
-                removeDirQuietly(owned_work_root);
-            else
-                removeDirQuietly(staging_frames_dir);
-        }
     };
 
     CaptureMaskRangeJob::CaptureMaskRangeJob() : impl_(std::make_unique<Impl>()) {}
-    CaptureMaskRangeJob::~CaptureMaskRangeJob() = default;
+    CaptureMaskRangeJob::~CaptureMaskRangeJob() {
+        const bool discarded = impl_->cancel_flag.exchange(true, std::memory_order_acq_rel);
+        wait();
+        // Keep the worker's owner alive through join, then use its final status.
+        if (impl_->discard_cancelled_masks &&
+            (discarded || impl_->status.cancelled || !impl_->status.error.empty()))
+            removeDirQuietly(impl_->owned_work_root);
+        else
+            removeDirQuietly(impl_->staging_frames_dir);
+    }
 
     void CaptureMaskRangeJob::cancel() {
         impl_->cancel_flag.store(true, std::memory_order_release);

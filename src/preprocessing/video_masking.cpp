@@ -1440,14 +1440,21 @@ namespace lfs::preprocessing {
                                     finish_mask();
                                 continue;
                             }
-                            if (options.reviewed_border_offset && index == seed_index) {
+                            const bool reviewed_seed_frame = options.reviewed_border_offset && index == seed_index;
+                            if (reviewed_seed_frame) {
                                 raw_mask = core::nn::resize2d(seed, height, width, core::nn::ResizeMode::Nearest,
-                                                              core::nn::CoordTransform::HalfPixel);
+                                                              core::nn::CoordTransform::HalfPixel)
+                                               .gt(0)
+                                               .logical_and(circle_tensor)
+                                               .to(DataType::Float32);
                             }
                             const auto object = core::nn::offset_binary_disk(raw_mask, output_offset).squeeze(0).squeeze(0).gt(0);
                             const auto keep = (options.keep_subject ? object : !object).logical_and(circle_tensor).to(DataType::Float32).mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
-                            const float score = options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>() : 0;
-                            const bool reliable = options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0;
+                            const float score = reviewed_seed_frame  ? 1.0f
+                                                : options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>()
+                                                                     : 0.0f;
+                            const bool reliable = reviewed_seed_frame ||
+                                                  (options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0);
                             auto completion = std::make_shared<MaskCompletion>(stream);
                             ++sam_frames;
                             pending_masks.push_back(std::async(std::launch::async,

@@ -693,6 +693,7 @@ namespace lfs::python {
                     throw std::invalid_argument("Expected a nonempty uint8 mask and a border offset between -6 and 6");
                 if (offset == 0)
                     return PyTensor(input);
+                nb::gil_scoped_release release;
                 const auto shape = input.shape();
                 const auto binary = input.cuda().gt(0).to(core::DataType::Float32).reshape({1, 1, static_cast<int>(shape[0]), static_cast<int>(shape[1])});
                 const auto result = core::nn::offset_binary_disk(binary, offset);
