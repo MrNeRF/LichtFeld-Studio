@@ -90,6 +90,7 @@ namespace lfs::slam {
         std::optional<std::pair<uint64_t, uint64_t>> frame_window;
         std::filesystem::path weights;
         int dilation_radius = 12;
+        std::optional<int> reviewed_border_offset;
         bool apply_lens_circle = true;
         double circle_radius_fraction = 0.455;
         preprocessing::VideoMaskDirection direction = preprocessing::VideoMaskDirection::Both;

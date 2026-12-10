@@ -8,11 +8,17 @@
   </div>
   <div class="capture-mask-tool-picker" id="capture-mask-tools-content">
     <div class="capture-mask-tools-row">
-      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="find_people" data-class-is-selected="people_pending" data-attrif-disabled="!can_find_people" data-attr-title="find_people_label" data-attr-aria-label="find_people_label"><img src="../icon/people.png"/></button>
-      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_sam_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
-      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_box_label" data-attr-aria-label="set_tool_box_label"><img src="../icon/rectangle.png"/></button>
-      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_paint_label" data-attr-aria-label="set_tool_paint_label"><img src="../icon/brush.png"/></button>
-      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready" data-attr-title="set_tool_erase_label" data-attr-aria-label="set_tool_erase_label"><img src="../icon/cursor/select-remove.png"/></button>
+      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="find_people" data-class-is-selected="people_pending" data-attr-aria-pressed="people_pending ? 'true' : 'false'" data-attrif-disabled="!can_find_people" data-attr-title="find_people_label" data-attr-aria-label="find_people_label"><img src="../icon/people.png"/></button>
+      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || people_pending" data-attr-title="set_tool_sam_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
+      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || people_pending" data-attr-title="set_tool_box_label" data-attr-aria-label="set_tool_box_label"><img src="../icon/rectangle.png"/></button>
+      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || people_pending" data-attr-title="set_tool_paint_label" data-attr-aria-label="set_tool_paint_label"><img src="../icon/brush.png"/></button>
+      <button class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || people_pending" data-attr-title="set_tool_erase_label" data-attr-aria-label="set_tool_erase_label"><img src="../icon/cursor/select-remove.png"/></button>
+    </div>
+    <div class="capture-mask-size" data-if="people_ready">
+      <label class="capture-mask-tools-row" for="capture-people-border">
+        <span>@tr:capture.people_border</span><span class="capture-mask-size-value">{{people_border_text}}</span>
+      </label>
+      <input id="capture-people-border" type="range" min="-6" max="6" step="1" data-value="people_border" title="@tr:capture.people_border_hint"/>
     </div>
     <div class="capture-mask-size" data-if="tool_brushing">
       <label class="capture-mask-tools-row" for="capture-tool-size">
@@ -23,10 +29,11 @@
   </div>
   <div class="capture-mask-sam" data-if="people_status != ''">
     <button type="button" class="btn capture-mask-icon btn--secondary" data-if="people_ready" data-event-click="apply_people" data-attr-title="apply_people_label" data-attr-aria-label="apply_people_label"><img src="../icon/check.png"/></button>
+    <button type="button" class="btn capture-mask-icon btn--secondary" data-if="people_ready" data-event-click="apply_people_range" data-attrif-disabled="!can_track_people_range" data-attr-title="people_range_label" data-attr-aria-label="people_range_label"><img src="../icon/sequencer/film-strip.png"/></button>
     <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="cancel_people" data-attr-title="cancel_people_label" data-attr-aria-label="cancel_people_label"><img src="../icon/scene/x.png"/></button>
     <span class="capture-mask-status">{{people_status}}</span>
   </div>
-  <div class="capture-mask-sam" data-if="!people_pending &amp;&amp; (tool_sam || tool_box || has_sam_edit || track_running || sam_tool_status != '')">
+  <div class="capture-mask-sam" data-if="track_running || (!people_pending &amp;&amp; (tool_sam || tool_box || has_sam_edit || sam_tool_status != ''))">
     <button class="btn btn--primary capture-mask-propagate" data-if="!track_running" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range" data-attr-title="apply_mask_range_hint"><img src="../icon/sequencer/film-strip.png"/><span>{{apply_mask_range_label}}</span></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="track_running" data-event-click="cancel_mask_range" data-attr-title="cancel_mask_range_label" data-attr-aria-label="cancel_mask_range_label"><img src="../icon/sequencer/stop.png"/></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="!track_running &amp;&amp; has_mask_box" data-event-click="remove_mask_box" data-attrif-disabled="!mask_tools_ready" data-attr-title="remove_mask_box_label" data-attr-aria-label="remove_mask_box_label"><img src="../icon/deselect.png"/></button>

@@ -37,7 +37,7 @@ class SlamHandoffMixin:
     def start_slam(self) -> None:
         if self.session is not None and self.snap.get("running"):
             return
-        if self.loading or self.source is None:
+        if self.loading or self.source is None or self._people_range is not None:
             return
         self._stop_timeline_transport()
         self.sam.close()

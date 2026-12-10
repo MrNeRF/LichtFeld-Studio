@@ -1059,6 +1059,12 @@ namespace lfs::core::nn {
         return output;
     }
 
+    Tensor offset_binary_disk(const Tensor& input, const int offset) {
+        if (offset >= 0)
+            return offset == 0 ? input : dilate_binary_disk(input, offset);
+        return dilate_binary_disk(input.eq(0).to(DataType::Float32), -offset).eq(0).to(DataType::Float32);
+    }
+
     namespace {
         Tensor replace_small_components(const Tensor& scores, const float fill, const bool foreground) {
             require_nn_tensor(scores, "replace_small_components", "scores");

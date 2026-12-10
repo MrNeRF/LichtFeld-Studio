@@ -98,6 +98,8 @@ namespace lfs::preprocessing {
         float fisheye_fov_degrees = 200;
         float view_fov_degrees = 160;
         int dilation_radius = 12;
+        // Pixels in the reviewed seed raster, scaled to the output raster.
+        std::optional<int> reviewed_border_offset;
         std::optional<VideoMaskSeedPrompt> prompt;
         std::function<bool()> cancel_requested;
         std::function<void(const VideoMaskProgress&)> progress;

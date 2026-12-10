@@ -19,7 +19,7 @@ ENGINE_CIRCLE_FRAC = 0.455
 def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     for name, key in (
         ("find_people", "capture.find_people"),
-        ("apply_people", "common.apply"),
+        ("apply_people", "image_preview.sam_approve"),
         ("cancel_people", "common.cancel"),
         ("set_tool_sam", "capture.tool_sam_click"),
         ("set_tool_box", "capture.tool_box"),
@@ -37,13 +37,20 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
     model.bind_func("can_find_people", lambda: state().can_find_people())
-    model.bind_func("people_pending", lambda: state().people_proposal is not None)
+    model.bind_func("people_pending", lambda: state().mask_edit_locked())
+    model.bind_func("can_track_people_range", lambda: state().can_track_people_range())
+    model.bind_func("people_range_label", lambda: lf.ui.tr("capture.people_propagate"))
+    model.bind_event("apply_people_range", lambda *_args: state().apply_people_range())
     model.bind_func("people_ready", lambda: state().people_proposal is not None and state().people_proposal.ready)
     model.bind_func("people_status", lambda: state().people_status)
+    model.bind("people_border", lambda: people_border(state()),
+               lambda value: state().set_people_border_offset(round(float(value))))
+    model.bind_func("people_border_text", lambda: lf.ui.tr("capture.mask_size_pixels").format(
+        size=f"{people_border(state()):+d}" if people_border(state()) else "0"))
     model.bind_event("find_people", lambda *_args: state().find_people())
     model.bind_event("apply_people", lambda *_args: state().apply_people())
     model.bind_event("cancel_people", lambda *_args: state().cancel_people())
-    model.bind_func("tool_brushing", lambda: state().mask_tool in ("paint", "erase"))
+    model.bind_func("tool_brushing", lambda: not state().mask_edit_locked() and state().mask_tool in ("paint", "erase"))
     model.bind_func("mask_overlay_on", lambda: state().mask_show)
     model.bind("brush_px", lambda: state().brush_px, lambda value: state().set_brush_px(float(value)))
     model.bind("mask_alpha", lambda: state().mask_alpha, lambda value: state().set_mask_alpha(float(value)))
@@ -53,7 +60,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("apply_mask_range_hint", lambda: lf.ui.tr(
         "capture.mask_apply_range" if state().has_sam_edit() else "capture.err_need_sam_seed"))
     for tool in ("sam", "box", "paint", "erase"):
-        model.bind_func("tool_" + tool, lambda tool=tool: state().mask_tool == tool)
+        model.bind_func("tool_" + tool, lambda tool=tool: not state().mask_edit_locked() and state().mask_tool == tool)
         model.bind_event(f"set_tool_{tool}", lambda *_args, tool=tool: state().set_mask_tool(tool))
     for scope in ("static", "frame"):
         model.bind_func("scope_" + scope, lambda scope=scope: state().paint_scope == scope)
@@ -67,7 +74,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
                    lambda name=name: (state().sam_enabled_for(state().frame) if name == "operator"
                                       else bool(state().mask_presets.get(name))),
                    lambda enabled, name=name: state().set_mask_preset(name, bool(enabled)))
-    model.bind_func("track_running", lambda: track_runs_on_current_clip(state()))
+    model.bind_func("track_running", lambda: state()._people_range is not None or track_runs_on_current_clip(state()))
     model.bind_func("has_sam_edit", lambda: state().has_sam_edit())
     model.bind_func("can_track_range", lambda: state().can_track_mask_range())
     model.bind_func("track_mask_progress", lambda: str(float(state().mask_range_status.get("progress", 0.0))))
@@ -77,6 +84,10 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_event("clear_sam", lambda *_args: state().clear_sam())
     model.bind_event("apply_mask_range", lambda *_args: state().apply_mask_range())
     model.bind_event("cancel_mask_range", lambda *_args: state().cancel_mask_range())
+
+
+def people_border(s) -> int:
+    return s.people_proposal.border_offset if s.people_proposal is not None else 0
 
 
 def track_runs_on_current_clip(s) -> bool:

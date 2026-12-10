@@ -369,3 +369,70 @@ def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
     assert studio.people_proposal is None
     assert not studio.people_status
     assert not studio.frame_add
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
+    from lfs_plugins.capture import controller as capture
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 1, "ready"
+    studio.frame_times = [0.0, 0.1, 0.2]
+    studio.capture_range.out_time = 0.2
+    studio.lens_count = 2
+    studio.sam = types.SimpleNamespace(busy=True)
+    mask = lf.Tensor.full([2, 2], 255, dtype="uint8", device="cpu")
+    adjusted = lf.Tensor.full([2, 2], 0, dtype="uint8", device="cpu")
+    studio.people_proposal = capture.PeopleProposal(
+        studio.source, studio.frame, {}, masks={0: mask, 1: mask}, ready=True,
+        border_offset=-2, adjusted_masks={0: adjusted, 1: adjusted})
+    monkeypatch.setattr(studio, "_update_coverage", lambda: None)
+    jobs = []
+
+    class Job:
+        done = False
+        error = ""
+        cancelled = False
+
+        def status(self):
+            return dict(done=self.done, error=self.error, cancelled=self.cancelled)
+
+        def cancel(self):
+            self.cancelled = True
+
+    def launch(lens, seed_frame, window, *, selection, seed_mask, reviewed_border_offset):
+        assert lens == len(jobs)
+        assert seed_frame == 1 and window == (0, 2)
+        assert selection is not studio.capture_range
+        assert list(seed_mask.shape) == [1, 1, 2, 2]
+        assert seed_mask.to("float32").sum().item() == 4 * 255
+        assert reviewed_border_offset == -2
+        jobs.append(Job())
+        return jobs[-1]
+
+    monkeypatch.setattr(studio, "_launch_mask_range", launch)
+    studio.apply_people_range()
+    assert studio.people_proposal is None
+    assert not studio._poll_people_range() and not jobs
+    studio.sam.busy = False
+    assert studio._poll_people_range()
+    jobs[0].done = True
+    assert studio._poll_people_range()
+    assert not studio.mask_range_jobs
+    assert len(jobs) == 2
+
+    if outcome == "cancel":
+        studio.cancel_mask_range()
+        assert studio._active_range_job is not None
+    elif outcome == "failure":
+        jobs[1].error = "write failed"
+    jobs[1].done = True
+    assert studio._poll_people_range()
+    assert studio._active_range_job is None
+    if outcome == "success":
+        assert studio.mask_range_jobs == {(0, 0): jobs[0], (0, 1): jobs[1]}
+        assert studio.sam_enabled_for(studio.frame)
+    else:
+        assert not studio.mask_range_jobs
+        assert all(job.cancelled for job in jobs)

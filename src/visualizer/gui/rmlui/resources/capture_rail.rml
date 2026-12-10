@@ -124,7 +124,7 @@
         <span class="cs-readout cs-mask-readout">{{cov0}}</span>
         <span class="cs-readout cs-mask-readout" data-if="has_second_lens">{{cov1}}</span>
         <span class="cs-truth">@tr:capture.mask_legend</span>
-        <button class="btn btn--primary cs-primary" data-event-click="continue3">@tr:capture.next_slam</button>
+        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running">@tr:capture.next_slam</button>
       </div>
     </div>
 
@@ -153,7 +153,7 @@
           <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
           <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" step="1" data-value="slam_fps"/>
         </div>
-        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam">@tr:capture.start_slam</button>
+        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="people_range_running">@tr:capture.start_slam</button>
         <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
                   data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>

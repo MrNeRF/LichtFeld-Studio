@@ -1077,6 +1077,10 @@ namespace lfs::preprocessing {
             return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid video masking inputs"));
         if (subject && (!options.enabled || !options.prompt || !options.prompt->mask.is_valid() || options.recenter_fisheye))
             return std::unexpected(failure(ErrorCode::InvalidArgument, "Subject tracking requires a reviewed seed mask"));
+        if (options.reviewed_border_offset &&
+            (!options.prompt || !options.prompt->mask.is_valid() ||
+             *options.reviewed_border_offset < -6 || *options.reviewed_border_offset > 6))
+            return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid reviewed mask border offset"));
         for (const auto& frame : frames)
             if (frame.width <= 0 || frame.height <= 0 ||
                 (!options.mask_ready && frame.mask_path.empty()) || frame.image_path.empty() || !std::isfinite(frame.time_seconds))
@@ -1271,6 +1275,12 @@ namespace lfs::preprocessing {
                     const int width = input.width(seed_image), height = input.height(seed_image);
                     const auto circle_tensor = byte_tensor(circle_keep, height, width).to(Device::CUDA, stream).gt(0);
                     const auto seed = seed_mask.to(Device::CUDA, stream);
+                    const double border_scale = double(std::max(width, height)) /
+                                                std::max(seed.size(2), seed.size(3));
+                    const int output_offset = options.reviewed_border_offset
+                                                  ? int(std::lround(std::clamp(*options.reviewed_border_offset * border_scale,
+                                                                               -128.0, 128.0)))
+                                                  : options.dilation_radius;
                     std::optional<OperatorView> view;
                     Tensor tracking_seed = seed;
                     if (options.recenter_fisheye && circle.radius_x > 0 && circle.radius_y > 0) {
@@ -1429,7 +1439,11 @@ namespace lfs::preprocessing {
                                     finish_mask();
                                 continue;
                             }
-                            const auto object = core::nn::dilate_binary_disk(raw_mask, options.dilation_radius).squeeze(0).squeeze(0).gt(0).logical_and(circle_tensor);
+                            if (options.reviewed_border_offset && index == seed_index) {
+                                raw_mask = core::nn::resize2d(seed, height, width, core::nn::ResizeMode::Nearest,
+                                                              core::nn::CoordTransform::HalfPixel);
+                            }
+                            const auto object = core::nn::offset_binary_disk(raw_mask, output_offset).squeeze(0).squeeze(0).gt(0);
                             const auto keep = (options.keep_subject ? object : !object).logical_and(circle_tensor).to(DataType::Float32).mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
                             const float score = options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>() : 0;
                             const bool reliable = options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0;

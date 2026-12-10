@@ -1133,7 +1133,7 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             return
-        if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
+        if s.mask_edit_locked() or s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
         uv = self._well_norm(lens, event, image)
         if uv is None:

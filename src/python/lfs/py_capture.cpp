@@ -12,6 +12,8 @@
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
 
+#include <core/nn/ops.hpp>
+
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -90,7 +92,8 @@ namespace lfs::python {
             const std::string& direction,
             const bool keep_subject,
             const int preview_mask_size,
-            const std::string& cache_dir) {
+            const std::string& cache_dir,
+            const std::optional<int> reviewed_border_offset) {
             if (!source)
                 throw std::invalid_argument("mask_range: source must not be None");
             slam::CaptureMaskRangeRequest req;
@@ -104,6 +107,7 @@ namespace lfs::python {
             if (!weights.empty())
                 req.weights = core::utf8_to_path(weights);
             req.dilation_radius = dilation;
+            req.reviewed_border_offset = reviewed_border_offset;
             req.apply_lens_circle = apply_lens_circle;
             req.circle_radius_fraction = circle_radius_fraction;
             req.direction = parseDirection(direction);
@@ -492,7 +496,7 @@ namespace lfs::python {
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
                     return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95)
-            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "");
+            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt);
 
         m.def(
             "open",
@@ -525,7 +529,7 @@ namespace lfs::python {
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
               nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
-              nb::arg("cache_dir") = "",
+              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt,
               "Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.");
 
         m.def(
@@ -679,6 +683,23 @@ namespace lfs::python {
             nb::arg("h"), nb::arg("w"), nb::arg("static_masked") = std::nullopt,
             nb::arg("frame_add") = std::nullopt, nb::arg("frame_erase") = std::nullopt,
             "Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).");
+
+        m.def(
+            "offset_masked_boundary_u8",
+            [](const PyTensor& mask, const int offset) {
+                const auto& input = mask.tensor();
+                if (!input.is_valid() || input.ndim() != 2 || input.dtype() != core::DataType::UInt8 ||
+                    input.numel() == 0 || offset < -6 || offset > 6)
+                    throw std::invalid_argument("Expected a nonempty uint8 mask and a border offset between -6 and 6");
+                if (offset == 0)
+                    return PyTensor(input);
+                const auto shape = input.shape();
+                const auto binary = input.cuda().gt(0).to(core::DataType::Float32).reshape({1, 1, static_cast<int>(shape[0]), static_cast<int>(shape[1])});
+                const auto result = core::nn::offset_binary_disk(binary, offset);
+                return PyTensor(result.reshape(shape).mul(255).to(core::DataType::UInt8).cpu());
+            },
+            nb::arg("mask"), nb::arg("offset"),
+            "Expand or contract a CPU uint8 masked-pixel tensor by a signed offset.");
 
         m.def(
             "mask_coverage",

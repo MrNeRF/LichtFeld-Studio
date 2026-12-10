@@ -5,7 +5,7 @@
 
 .capture-mask-tools { display: flex; gap: 4dp; flex-shrink: 0; min-height: 0; }
 .capture-mask-tool-picker, .capture-mask-size { display: flex; flex-direction: column; gap: 3dp; }
-.capture-mask-size-value { margin-left: auto; }
+.capture-mask-size-value { margin-left: auto; width: 42dp; flex-shrink: 0; text-align: right; white-space: nowrap; }
 .capture-mask-size input { width: 100%; }
 .capture-mask-propagate {
     display: flex;
