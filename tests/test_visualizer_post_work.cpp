@@ -1922,8 +1922,10 @@ namespace lfs::vis {
         ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
 
         // Match user-stopped training: training stops without auto-saving,
-        // handleTrainingCompleted inserts the Background SPLT node, and then the
-        // user triggers an explicit Save Project while the finished trainer flushes CKPT.
+        // syncLearnedSkyboxNode keeps the transient Skysphere handle in the scene tree,
+        // explicit Save Project persists CKPT without creating an unmigrated shell while
+        // the trainer is attached, and switching to Edit Mode materializes Trained Model
+        // and Skysphere as two separate SPLAT nodes that explicit save persists.
         ASSERT_TRUE(viewer.startTraining());
         ASSERT_TRUE(wait([&] {
             auto* trainer = viewer.getTrainer();
@@ -1934,32 +1936,48 @@ namespace lfs::vis {
             return viewer.getTrainerManager()->isFinished() &&
                    !viewer.getTrainerManager()->isCompletionPending();
         }));
-        const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
-        ASSERT_NE(bg_node, nullptr);
-        const auto bg_uuid = bg_node->uuid;
+        viewer.getSceneManager()->syncLearnedSkyboxNode();
+        const auto* handle_node = viewer.getScene().getNode(std::string(core::kSkysphereNodeName));
+        ASSERT_NE(handle_node, nullptr);
+        EXPECT_TRUE(core::is_skybox_handle(*handle_node));
 
         {
-            auto before_save = io::project::ProjectDocument::open(project);
-            ASSERT_TRUE(before_save) << lfs::format_for_developer(before_save.error());
-            EXPECT_TRUE(before_save->checkpoint_uuids().empty());
-            EXPECT_EQ(before_save->find_splat(bg_uuid), nullptr);
+            const auto saved_training_req = viewer.projectSave(false);
+            ASSERT_TRUE(saved_training_req) << lfs::format_for_developer(saved_training_req.error());
+            ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+            ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+            ASSERT_TRUE(viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error.empty())
+                << viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error;
+
+            auto saved_training = io::project::ProjectDocument::open(project);
+            ASSERT_TRUE(saved_training) << lfs::format_for_developer(saved_training.error());
+            EXPECT_FALSE(saved_training->checkpoint_uuids().empty());
         }
+
+        // Switching into Edit Mode must keep FG (Trained Model) and BG (Skysphere) separate.
+        viewer.getSceneManager()->switchToEditMode();
+        const auto* fg_node = viewer.getScene().getNode("Trained Model");
+        const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkysphereNodeName));
+        ASSERT_NE(fg_node, nullptr);
+        ASSERT_NE(bg_node, nullptr);
+        EXPECT_NE(fg_node->id, bg_node->id);
+        EXPECT_NE(fg_node->model, nullptr);
+        EXPECT_NE(bg_node->model, nullptr);
+        EXPECT_FALSE(core::is_skybox_handle(*bg_node));
+        const auto bg_uuid = bg_node->uuid;
 
         const auto saved_req = viewer.projectSave(false);
         ASSERT_TRUE(saved_req) << lfs::format_for_developer(saved_req.error());
         ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
         ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
-        ASSERT_TRUE(viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error.empty())
-            << viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error;
 
         auto saved = io::project::ProjectDocument::open(project);
         ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
-        EXPECT_FALSE(saved->checkpoint_uuids().empty());
         const auto nodes = saved->scene_graph().nodes();
         ASSERT_TRUE(nodes);
         int bg_count = 0;
         for (const auto& rec : *nodes) {
-            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+            if (rec.type == "splat" && rec.name == core::kSkysphereNodeName) {
                 ++bg_count;
                 EXPECT_EQ(rec.uuid, bg_uuid);
                 ASSERT_TRUE(rec.payload.has_value());
@@ -2213,8 +2231,10 @@ namespace lfs::vis {
                 return viewer.getTrainerManager()->isFinished() &&
                        !viewer.getTrainerManager()->isCompletionPending();
             }));
-            const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
+            viewer.getSceneManager()->syncLearnedSkyboxNode();
+            const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkysphereNodeName));
             EXPECT_NE(bg_node, nullptr);
+            EXPECT_TRUE(bg_node && core::is_skybox_handle(*bg_node));
             const auto bg_uuid = bg_node ? bg_node->uuid : core::Uuid{};
             const auto saved_req = viewer.projectSave(false);
             EXPECT_TRUE(saved_req) << (saved_req ? std::string{} : lfs::format_for_developer(saved_req.error()));
@@ -2223,25 +2243,36 @@ namespace lfs::vis {
             return bg_uuid;
         };
 
-        const auto bg1_uuid = run_stop_and_save();
-        ASSERT_FALSE(bg1_uuid.is_nil());
+        const auto handle1_uuid = run_stop_and_save();
+        ASSERT_FALSE(handle1_uuid.is_nil());
         lfs::core::events::cmd::ResetTraining{}.emit();
         ASSERT_TRUE(wait([&] { return viewer.getTrainerManager()->getState() == TrainingState::Ready; }));
-        const auto bg2_uuid = run_stop_and_save();
-        ASSERT_FALSE(bg2_uuid.is_nil());
-        ASSERT_NE(bg2_uuid, bg1_uuid);
+        const auto handle2_uuid = run_stop_and_save();
+        ASSERT_FALSE(handle2_uuid.is_nil());
+
+        // Switching to Edit Mode after the second run materializes a fresh Skysphere SPLT node.
+        viewer.getSceneManager()->switchToEditMode();
+        const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkysphereNodeName));
+        ASSERT_NE(bg_node, nullptr);
+        EXPECT_FALSE(core::is_skybox_handle(*bg_node));
+        ASSERT_NE(bg_node->model, nullptr);
+        const auto bg_uuid = bg_node->uuid;
+        const auto saved_req = viewer.projectSave(false);
+        ASSERT_TRUE(saved_req) << lfs::format_for_developer(saved_req.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
 
         auto saved = io::project::ProjectDocument::open(project);
         ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
-        EXPECT_EQ(saved->find_splat(bg1_uuid), nullptr);
-        EXPECT_NE(saved->find_splat(bg2_uuid), nullptr);
+        EXPECT_EQ(saved->find_splat(handle1_uuid), nullptr);
+        EXPECT_NE(saved->find_splat(bg_uuid), nullptr);
         const auto saved_nodes = saved->scene_graph().nodes();
         ASSERT_TRUE(saved_nodes);
         int bg_count = 0;
         for (const auto& rec : *saved_nodes) {
-            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+            if (rec.type == "splat" && rec.name == core::kSkysphereNodeName) {
                 ++bg_count;
-                EXPECT_EQ(rec.uuid, bg2_uuid);
+                EXPECT_EQ(rec.uuid, bg_uuid);
             }
         }
         EXPECT_EQ(bg_count, 1);

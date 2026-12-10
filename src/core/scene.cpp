@@ -1135,6 +1135,10 @@ namespace lfs::core {
             return nullptr; // Never pair stale geometry with current transform/mask metadata.
         }
         if (!model_cache_valid_.load(std::memory_order_acquire)) {
+            if (liveModelMutex() != nullptr && !training_model_node_.empty()) {
+                rebuildModelCacheIfNeeded();
+                return single_node_model_ ? single_node_model_ : cached_combined_.get();
+            }
             requestCombinedModelBuildIfNeeded();
             size_t visible_count = 0;
             size_t visible_node_count = 0;
@@ -1708,6 +1712,9 @@ namespace lfs::core {
     }
 
     void Scene::requestCombinedModelBuildIfNeeded(const bool include_hidden_splats) const {
+        if (!include_hidden_splats && liveModelMutex() != nullptr && !training_model_node_.empty()) {
+            return;
+        }
         if (combined_model_build_failure_ &&
             combined_model_build_failure_->first == render_generation_.load(std::memory_order_acquire))
             return;

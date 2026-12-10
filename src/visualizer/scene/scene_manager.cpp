@@ -1868,6 +1868,12 @@ namespace lfs::vis {
         if (scene_.cameraRemovalError(id))
             return std::unexpected(std::string(LOC("scene.remove_temporal_camera_group")));
 
+        if (lfs::core::is_skybox_handle(*node)) {
+            if (const auto* trainer = services().trainerOrNull(); trainer && trainer->hasTrainer()) {
+                return std::unexpected("Cannot delete the learned skysphere while training is attached");
+            }
+        }
+
         if (const auto* locked = firstLockedNode(scene_, id)) {
             return std::unexpected(
                 std::format("Cannot delete '{}': node is locked", locked->name));
@@ -4107,7 +4113,6 @@ namespace lfs::vis {
         bool early_stop_skybox_use_lidar = false;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
-        const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
         if (trainer_mgr) {
             if (trainer_mgr->isPaused()) {
                 if (auto* active_trainer = trainer_mgr->getTrainer()) {
@@ -4126,8 +4131,7 @@ namespace lfs::vis {
                 ppisp = trainer->takePPISP();
                 controller_pool = trainer->takePPISPControllerPool();
             }
-            if (trainer && !trainer_was_finished &&
-                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+            if (trainer && trainer->skybox_active()) {
                 early_stop_skybox = trainer->skybox_snapshot();
                 early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
             }
@@ -4177,8 +4181,18 @@ namespace lfs::vis {
         };
         std::vector<PreservedSplatNode> preserved_extra_splats;
         bool has_preserved_background = false;
+        bool skybox_handle_visible = true;
+        bool skybox_handle_locked = false;
         for (const auto* node : scene_.getNodes()) {
-            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT || !node->model) {
+            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT) {
+                continue;
+            }
+            if (lfs::core::is_skybox_handle(*node)) {
+                skybox_handle_visible = node->visible;
+                skybox_handle_locked = node->locked;
+                continue;
+            }
+            if (!node->model) {
                 continue;
             }
             const bool is_bg = lfs::core::is_skybox_background_node_name(node->name);
@@ -4204,13 +4218,19 @@ namespace lfs::vis {
         // Keep the model owned by the scene until trainer teardown succeeds:
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
+        const auto edit_splat_allocator = makeViewerSplatTensorAllocator();
         for (auto& extra : preserved_extra_splats) {
             auto* node = scene_.getMutableNode(extra.name);
             if (!node && extra.name == lfs::core::kSkysphereNodeName) {
                 node = scene_.getMutableNode(std::string(lfs::core::kLegacySkyboxBackgroundNodeName));
             }
-            if (node) {
+            if (node && node->model) {
                 extra.model = std::move(node->model);
+                if (edit_splat_allocator && !lfs::io::splatTensorsRendererReady(*extra.model)) {
+                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*extra.model, edit_splat_allocator); !migrated) {
+                        LOG_WARN("Preserved splat edit-mode migration skipped for '{}': {}", extra.name, migrated.error().format());
+                    }
+                }
             }
         }
         if (motion) {
@@ -4231,9 +4251,8 @@ namespace lfs::vis {
             LOG_ERROR("Edit mode keeps the noise infill: {}", e.what());
         }
 
-        // If the user switched to edit mode before training completed (e.g. from a paused skybox run),
-        // materialize the learned skybox as the separate Background shell node so it is not lost,
-        // and prune any model splats outside the skybox sphere (for both LiDAR and SfM).
+        // Materialize the learned skysphere as a separate Skysphere node alongside the foreground model,
+        // contracting any distant splats smoothly inside the sphere rather than pruning them.
         if (!has_preserved_background && early_stop_skybox &&
             lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
             try {
@@ -4262,20 +4281,20 @@ namespace lfs::vis {
                     }
                     if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
                         if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
-                            LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+                            LOG_WARN("Skysphere edit-mode migration skipped: {}", migrated.error().format());
                         }
                     }
                     preserved_extra_splats.push_back({
-                        .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+                        .name = std::string(lfs::core::kSkysphereNodeName),
                         .model = std::move(bg_shell),
                         .world_transform = old_model_world,
-                        .visible = true,
-                        .locked = false,
+                        .visible = skybox_handle_visible,
+                        .locked = skybox_handle_locked,
                     });
                     has_preserved_background = true;
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("Edit mode skipped skybox shell materialization: {}", e.what());
+                LOG_ERROR("Edit mode skipped skysphere materialization: {}", e.what());
             }
         } else if (has_preserved_background) {
             for (const auto& extra : preserved_extra_splats) {
@@ -4304,6 +4323,11 @@ namespace lfs::vis {
         size_t num_gaussians = splat_data->size();
 
         scene_.clear();
+        if (edit_splat_allocator) {
+            scene_.setCombinedModelAllocator(edit_splat_allocator);
+        }
+        last_skybox_sync_trainer_ = nullptr;
+        last_skybox_sync_revision_ = 0;
         {
             std::lock_guard lock(state_mutex_);
             splat_paths_.clear();
@@ -4359,6 +4383,67 @@ namespace lfs::vis {
 
         op::undoHistory().clear();
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
+    }
+
+    void SceneManager::syncLearnedSkyboxNode() {
+        const auto* trainer_mgr = services().trainerOrNull();
+        const auto* trainer = (trainer_mgr && trainer_mgr->hasTrainer()) ? trainer_mgr->getTrainer() : nullptr;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snap;
+        if (trainer && trainer->skybox_active()) {
+            snap = trainer->skybox_snapshot();
+        }
+        const bool want_handle = snap && lfs::core::skybox_snapshot_is_non_black(*snap);
+        const std::uint64_t snap_revision = want_handle ? snap->revision : 0;
+        const auto* existing = lfs::core::find_skybox_background_node(scene_);
+        const bool has_handle = existing && lfs::core::is_skybox_handle(*existing);
+        const bool has_shell = existing && !has_handle;
+
+        if (trainer == last_skybox_sync_trainer_ &&
+            snap_revision == last_skybox_sync_revision_ &&
+            want_handle == has_handle &&
+            !(trainer && has_shell)) {
+            return;
+        }
+
+        bool mutated = false;
+        if (trainer) {
+            if (want_handle) {
+                if (!has_handle) {
+                    mutated = lfs::core::upsert_skybox_handle_node(scene_) != lfs::core::NULL_NODE;
+                }
+            } else if (has_handle) {
+                scene_.removeNodeById(existing->id, false);
+                mutated = true;
+            }
+        } else if (has_handle) {
+            scene_.removeNodeById(existing->id, false);
+            mutated = true;
+        }
+
+        last_skybox_sync_trainer_ = trainer;
+        last_skybox_sync_revision_ = snap_revision;
+
+        if (mutated) {
+            state::SceneChanged{
+                .mutation_flags = static_cast<std::uint32_t>(core::Scene::MutationType::MODEL_CHANGED)}
+                .emit();
+            if (auto* rm = services().renderingOrNull()) {
+                rm->markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
+            }
+        }
+    }
+
+    bool SceneManager::learnedSkyboxVisible() const {
+        const auto* bg = lfs::core::find_skybox_background_node(scene_);
+        const auto* trainer_mgr = services().trainerOrNull();
+        const bool has_trainer = trainer_mgr && trainer_mgr->hasTrainer();
+        if (has_trainer) {
+            if (bg && lfs::core::is_skybox_handle(*bg)) {
+                return scene_.isNodeEffectivelyVisible(bg->id);
+            }
+            return !(bg && bg->model);
+        }
+        return !(bg && bg->model);
     }
 
     const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
@@ -5794,6 +5879,9 @@ namespace lfs::vis {
             if (destination &&
                 !core::isSceneNodeParentCompatible(destination->type, scene_.getNodeById(id)->type))
                 return false;
+            if (lfs::core::is_skybox_handle(*scene_.getNodeById(id))) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot move '{}': node is locked", locked->name);
                 return false;
@@ -5914,6 +6002,9 @@ namespace lfs::vis {
             if (scene_.getNodeById(id)->parent_id != parent_id)
                 return false;
         for (const core::NodeId id : ids) {
+            if (const auto* candidate = scene_.getNodeById(id); candidate && lfs::core::is_skybox_handle(*candidate)) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot group '{}': node is locked", locked->name);
                 return false;
@@ -6163,6 +6254,9 @@ namespace lfs::vis {
         const auto* src = scene_.getNodeById(id);
         if (!src)
             return {};
+        if (lfs::core::is_skybox_handle(*src)) {
+            return {};
+        }
         if (const auto* locked = firstLockedNode(scene_, id)) {
             LOG_WARN("Cannot duplicate '{}': node is locked", locked->name);
             return {};

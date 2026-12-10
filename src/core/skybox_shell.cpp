@@ -911,6 +911,56 @@ namespace lfs::core {
         return scene.getNode(std::string(kLegacySkyboxBackgroundNodeName));
     }
 
+    bool is_skybox_handle(const SceneNode& node) noexcept {
+        return node.type == NodeType::SPLAT &&
+               is_skybox_background_node_name(node.name) &&
+               node.transient &&
+               !node.model;
+    }
+
+    NodeId upsert_skybox_handle_node(Scene& scene) {
+        const SceneNode* anchor = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+        if (!anchor || anchor->type != NodeType::SPLAT || !anchor->model) {
+            anchor = nullptr;
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == NodeType::SPLAT && node->model &&
+                    !is_skybox_background_node_name(node->name)) {
+                    anchor = node;
+                    break;
+                }
+            }
+        }
+        if (!anchor)
+            return NULL_NODE;
+
+        const NodeId parent_id = anchor->parent_id;
+        const glm::mat4 anchor_local = anchor->local_transform.get();
+
+        bool visible = true;
+        bool locked = false;
+        if (const auto* existing = find_skybox_background_node(scene)) {
+            if (is_skybox_handle(*existing) && existing->name == kSkysphereNodeName &&
+                existing->parent_id == parent_id) {
+                return existing->id;
+            }
+            visible = existing->visible;
+            locked = existing->locked;
+            scene.removeNodeById(existing->id, false);
+        }
+
+        const NodeId id = scene.addSplatPlaceholder(std::string(kSkysphereNodeName), parent_id);
+        if (id == NULL_NODE)
+            return NULL_NODE;
+        if (auto* created = scene.getNodeById(id)) {
+            created->transient = true;
+            created->payload_hydration = PayloadHydrationState::NotApplicable;
+            created->visible = visible;
+            created->locked = locked;
+            created->local_transform = anchor_local;
+        }
+        return id;
+    }
+
     NodeId upsert_skybox_background_node(Scene& scene, const SkyboxSHSnapshot& snapshot,
                                          const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))

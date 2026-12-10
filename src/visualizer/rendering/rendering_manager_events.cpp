@@ -351,6 +351,7 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             settings_.raster_backend_before_equirectangular.reset();
             learned_skybox_.reset();
+            learned_skybox_visible_ = true;
             learned_skybox_trainer_ = nullptr;
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;

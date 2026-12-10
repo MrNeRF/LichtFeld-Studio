@@ -2011,9 +2011,7 @@ namespace lfs::vis {
                 bool skybox_changed = false;
                 bool mode_changed = false;
                 if (auto live_snap = trainer->skybox_snapshot()) {
-                    const bool trainer_uses_skybox =
-                        trainer->getParams().optimization.bg_mode ==
-                        lfs::core::param::BackgroundMode::Skysphere;
+                    const bool trainer_uses_skybox = trainer->skybox_active();
                     std::lock_guard lock(settings_mutex_);
                     const bool snap_differs =
                         learned_skybox_trainer_ != trainer || !learned_skybox_ ||
@@ -2056,12 +2054,14 @@ namespace lfs::vis {
                 }
             }
         }
+        const bool skybox_visible = !scene_manager || scene_manager->learnedSkyboxVisible();
         std::shared_ptr<const std::filesystem::path> environment_map_path;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
-        RenderSettings frame_settings = [this, &environment_map_path, &learned_skybox] {
+        RenderSettings frame_settings = [this, skybox_visible, &environment_map_path, &learned_skybox] {
             std::lock_guard lock(settings_mutex_);
+            learned_skybox_visible_ = skybox_visible;
             environment_map_path = environment_map_path_;
-            learned_skybox = learned_skybox_;
+            learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
             return settings_;
         }();
         const bool has_learned_skybox = learned_skybox != nullptr;

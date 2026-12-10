@@ -2380,6 +2380,9 @@ namespace lfs::vis {
         if (gui_manager_ && gui_manager_->asyncTasks().hasPendingMainThreadCompletions())
             gui_manager_->asyncTasks().pollImportCompletion();
 
+        if (scene_manager_)
+            scene_manager_->syncLearnedSkyboxNode();
+
         // Shader compiles and publications wake the loop without input.
         rendering_manager_->syncCustomPrograms();
 
@@ -5288,29 +5291,7 @@ namespace lfs::vis {
                 model_node && !model_node->visible) {
                 scene.setNodeVisibility(model_node->id, true);
             }
-            if ((event.success || event.user_stopped) && trainer_manager_) {
-                if (const auto* trainer = trainer_manager_->getTrainer();
-                    trainer &&
-                    trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
-                    if (const auto snap = trainer->skybox_snapshot();
-                        snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
-                        const lfs::core::SkyboxShellOptions shell_opts =
-                            trainer->getParams().optimization.use_lidar_priors
-                                ? lfs::core::make_lidar_skybox_shell_options()
-                                : lfs::core::SkyboxShellOptions{};
-                        if (lfs::core::upsert_skybox_background_node(scene, *snap, shell_opts) != lfs::core::NULL_NODE) {
-                            lfs::core::events::state::SceneChanged{
-                                .mutation_flags = static_cast<std::uint32_t>(
-                                    lfs::core::Scene::MutationType::MODEL_CHANGED)}
-                                .emit();
-                            if (rendering_manager_) {
-                                rendering_manager_->setLearnedSkybox(snap, false);
-                                rendering_manager_->deactivateAutoSkyboxMode();
-                            }
-                        }
-                    }
-                }
-            }
+            scene_manager_->syncLearnedSkyboxNode();
         }
 
         pending_training_completion_refresh_frames_ = 3;

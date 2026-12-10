@@ -31,6 +31,13 @@ namespace lfs::core {
     // Finds the skysphere node ("Skysphere", or legacy "Background") in `scene`.
     [[nodiscard]] LFS_CORE_API const SceneNode* find_skybox_background_node(const Scene& scene) noexcept;
 
+    // True when `node` is the model-less transient "Skysphere" scene-tree handle
+    // controlling analytic skysphere visibility while a trainer is attached.
+    [[nodiscard]] LFS_CORE_API bool is_skybox_handle(const SceneNode& node) noexcept;
+
+    // Upserts a model-less transient "Skysphere" handle node as a sibling of the training model,
+    // preserving visible/locked from any existing skysphere or legacy Background node.
+    [[nodiscard]] LFS_CORE_API NodeId upsert_skybox_handle_node(Scene& scene);
     // Smooth C1 band contraction bounds as fractions of the skysphere shell radius R:
     // - Primary band maps (kSkyboxContractionInnerRatio*R, inf) -> (inner, kSkyboxContractionRadiusRatio*R).
     // - Continue-training drift up to kSkyboxContractionTriggerRatio*R is left untouched.

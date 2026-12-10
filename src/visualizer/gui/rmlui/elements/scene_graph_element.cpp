@@ -17,6 +17,7 @@
 #include "core/number_format.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "gui/async_task_manager.hpp"
@@ -1326,20 +1327,24 @@ namespace lfs::vis::gui {
         }
 
         for (auto& [id, snapshot] : snapshots) {
-            const bool read_only = scene.getNodeById(id)->isExternalPreview();
+            const auto* live_node = scene.getNodeById(id);
+            const bool is_sky_handle = live_node && core::is_skybox_handle(*live_node);
+            const bool read_only = live_node && live_node->isExternalPreview();
             const auto parent_it = snapshots.find(snapshot.parent_id);
             const bool parent_is_dataset =
                 parent_it != snapshots.end() && parent_it->second.type == core::NodeType::DATASET;
             snapshot.temporal_camera_group = snapshot.type == core::NodeType::CAMERA_GROUP &&
                                              parent_it != snapshots.end() && parent_it->second.temporal_dataset;
-            snapshot.draggable = canDrag(snapshot.type, parent_is_dataset, snapshot.locked) ||
-                                 snapshot.type == core::NodeType::SPLAT || snapshot.type == core::NodeType::GROUP;
-            snapshot.can_delete = (!read_only && snapshot.temporal_camera_group) ||
-                                  (!snapshot.temporal_observation && isDeletable(snapshot.type, parent_is_dataset));
+            snapshot.draggable = !is_sky_handle &&
+                                 (canDrag(snapshot.type, parent_is_dataset, snapshot.locked) ||
+                                  snapshot.type == core::NodeType::SPLAT || snapshot.type == core::NodeType::GROUP);
+            snapshot.can_delete = !is_sky_handle &&
+                                  ((!read_only && snapshot.temporal_camera_group) ||
+                                   (!snapshot.temporal_observation && isDeletable(snapshot.type, parent_is_dataset)));
             snapshot.delete_enabled = snapshot.can_delete &&
                                       !snapshot.locked &&
                                       !delete_blocked_ids.contains(id);
-            snapshot.can_rename = isRenamable(snapshot.type, parent_is_dataset);
+            snapshot.can_rename = !is_sky_handle && isRenamable(snapshot.type, parent_is_dataset);
             snapshot.rename_enabled = snapshot.can_rename && !read_only;
             snapshot.can_toggle_training =
                 !read_only && !snapshot.temporal_observation &&

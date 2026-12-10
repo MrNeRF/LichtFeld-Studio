@@ -483,4 +483,39 @@ namespace {
         EXPECT_LT(stray_r, kSkyboxContractionStrayCapRatio * R);
     }
 
+    TEST(SkyboxShellTest, SkysphereHandleUpsertPreservesVisibilityDemotesShellAndIgnoredByModelQueries) {
+        using namespace lfs::core;
+        Scene scene;
+        const auto group_id = scene.addGroup("dataset");
+        const auto model_id = scene.addSplat("Model", make_ref_model(), group_id);
+        ASSERT_NE(model_id, NULL_NODE);
+        scene.setTrainingModelNode(model_id);
+
+        // Start with a materialized shell hidden and locked.
+        const auto sky = make_skybox(false);
+        const auto shell_id = upsert_skybox_background_node(scene, sky, {.subdivisions = 3});
+        ASSERT_NE(shell_id, NULL_NODE);
+        scene.setNodeVisibility(shell_id, false);
+        scene.setNodeLocked(std::string(kSkysphereNodeName), true);
+
+        // Demoting to handle preserves visible/locked and drops the shell model.
+        const auto handle_id = upsert_skybox_handle_node(scene);
+        ASSERT_NE(handle_id, NULL_NODE);
+        const auto* handle = scene.getNodeById(handle_id);
+        ASSERT_NE(handle, nullptr);
+        EXPECT_TRUE(is_skybox_handle(*handle));
+        EXPECT_EQ(handle->name, kSkysphereNodeName);
+        EXPECT_EQ(handle->parent_id, group_id);
+        EXPECT_TRUE(handle->transient);
+        EXPECT_EQ(handle->model, nullptr);
+        EXPECT_FALSE(handle->visible);
+        EXPECT_TRUE(handle->locked);
+
+        // Model queries only see the training model, never the model-less handle.
+        EXPECT_EQ(scene.getVisibleSplatNodeSlots().size(), 1u);
+        const auto* combined = scene.getCombinedModel();
+        ASSERT_NE(combined, nullptr);
+        EXPECT_EQ(combined->size(), 64u);
+    }
+
 } // namespace
