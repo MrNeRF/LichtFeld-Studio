@@ -119,7 +119,6 @@ class ExportPanel(Panel):
         self._handle = None
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._last_lang = ""
         self._exporting = False
         self._last_progress = -1.0
@@ -378,7 +377,6 @@ class ExportPanel(Panel):
         self._last_progress = -1.0
         self._selection_seeded = False
         self._last_node_key = None
-        self._last_colmap_source_path = ""
         self._last_lang = lf.ui.get_current_language()
 
         export_form = doc.get_element_by_id("export-form")
@@ -431,7 +429,6 @@ class ExportPanel(Panel):
     def _request_scene_update(self):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._request_reactive_update()
 
     def _request_reactive_update(self):
@@ -479,14 +476,6 @@ class ExportPanel(Panel):
         splat_nodes = [node for node in scene_nodes if self._is_exportable_splat(node)]
         # Parentage is in the key so a regroup rebuilds once, and a quiet frame does not.
         node_key = self._model_structure_key(scene_nodes)
-        colmap_info = self._get_colmap_export_info()
-        colmap_source_path = (colmap_info[0] or None) if colmap_info is not None else ""
-
-        if colmap_source_path != self._last_colmap_source_path:
-            self._last_colmap_source_path = colmap_source_path
-            self._dirty_model("can_export", "export_error_text")
-            dirty = True
-
         if self._sync_selection(splat_nodes):
             self._rebuild_model_records(scene_nodes)
             self._dirty_model("export_label", "can_export", "export_error_text")
@@ -498,7 +487,7 @@ class ExportPanel(Panel):
             self._dirty_model("show_no_models", "show_splat_settings", "can_export", "export_error_text")
             dirty = True
 
-        colmap_key = (self._format, self._can_export_colmap())
+        colmap_key = (self._format, self._get_colmap_export_info(), self._can_export_colmap())
         if colmap_key != self._last_colmap_key:
             self._last_colmap_key = colmap_key
             self._dirty_model("can_export", "export_error_text")
@@ -510,7 +499,6 @@ class ExportPanel(Panel):
     def on_scene_changed(self, doc):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
 
     def on_unmount(self, doc):
         self._unsubscribe_reactive_state()
