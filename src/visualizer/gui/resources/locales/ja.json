@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "動画からフレームを抽出",
     "select_preview": "プレビューする動画ファイルを選択",
+    "panorama_preview": "360° ビュー",
     "step_backward": "前のフレーム",
     "step_forward": "次のフレーム",
     "pause": "一時停止（スペース）",
@@ -4311,6 +4312,8 @@
     "vis_loop_rings": "ループリング"
   },
   "capture": {
+    "assumed_sdr": "色のメタデータがないため、SDR として表示します。",
+    "approximate_panorama": "近似 360° ビュー",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

@@ -378,6 +378,27 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     assert panel._well_norm(0, event) is None
 
 
+def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    studio = SimpleNamespace(
+        timeline_mode="range", loading=False,
+        clips=[{"projection": "dual_fisheye"}, {"projection": "equirectangular"}],
+        active_clip_index=Mock(return_value=0), panorama_preview_dim=0, frame=3,
+        request_frame_decode=Mock(), touch=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._toggle_panorama()
+    assert studio.panorama_preview_dim == 1024
+    studio.request_frame_decode.assert_called_once_with(3)
+
+    studio.active_clip_index.return_value = 1
+    studio.frame = 20
+    panel._sync_panorama_quality(studio)
+    panel._sync_panorama_quality(studio)
+    assert studio.panorama_preview_dim == 2048
+    assert [call.args for call in studio.request_frame_decode.call_args_list] == [(3,), (20,)]
+
+
 def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture_timeline):
     lf = pytest.importorskip("lichtfeld")
     transport = Mock()
@@ -446,7 +467,6 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     studio.playhead = 6.2
     studio.exclude_around_playhead(2.0)
     assert all(a >= 6.0 - 1e-6 for a, _ in studio.excluded if a >= 5.5)
-
     # Stale clip edit indices are pruned safely and excluded spans stay normalized.
     studio._clip_trims[99] = (0, 1)
     studio._excluded_clips.add(100)
@@ -462,3 +482,39 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     studio.set_density("every2")
     assert studio.capture_range.density == lf.capture.CaptureDensityMode.ALL
     assert studio.capture_range.clip_density == [(6, lf.capture.CaptureDensityMode.EVERY_NTH)]
+
+
+def test_capture_panorama_clears_stale_sources_and_refreshes_while_settling(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    panorama = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+    )
+    img0 = SimpleNamespace(set_property=Mock(), remove_property=Mock())
+    img1 = SimpleNamespace(set_property=Mock(), remove_property=Mock())
+    doc = SimpleNamespace(get_element_by_id={
+        "cs-img-0": img0, "cs-img-1": img1, "cs-panorama": panorama,
+    }.get)
+    source = SimpleNamespace(clip_index_for_frame=lambda _idx: 0)
+    studio = SimpleNamespace(
+        source=source, loading=False, stage=2, timeline_mode="range",
+        clips=[{"projection": "dual_fisheye"}], active_clip_index=lambda: 0,
+        lens_count=2, frame=0, displayed=(0, None, None), frame_preview_revision=1,
+        panorama_preview_dim=1024, request_frame_decode=Mock(), touch=Mock(),
+    )
+    panel._doc = doc
+    panel._panorama_active = True
+    panel._awaiting_exact = True
+    panel._well_key = [("raw", source, 0, 0, 1), ("raw", source, 0, 1, 1)]
+    panel._well_src = ["lfs-vk://live0", "lfs-vk://live1"]
+    panel._well_image = lambda _s, lens: (panel._well_key[lens], None, 1.0)
+
+    # Even while awaiting an exact frame, active panorama binds live URLs instead of going black/stale.
+    panel._update_wells(doc, studio)
+    panorama.set_capture_panorama.assert_called_once_with(source, 0, "lfs-vk://live0", "lfs-vk://live1")
+
+    # Turning panorama off clears stored texture references immediately.
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._toggle_panorama()
+    panorama.clear_capture_panorama.assert_called_once_with()

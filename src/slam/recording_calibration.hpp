@@ -4,6 +4,7 @@
 
 #include "rig_frontend.hpp"
 #include <nlohmann/json.hpp>
+#include <slam/recording.hpp>
 
 namespace lfs::slam {
     struct RecordingMetadata;
@@ -20,6 +21,8 @@ namespace lfs::slam {
         std::string mapping, status;
         bool supported = false;
     };
+
+    [[nodiscard]] std::shared_ptr<const RecordingPreviewCalibration> recordingPreviewCalibration(const RecordingMetadata&);
 
     std::vector<RecordingLensProfile> recordingLensProfiles(const RecordingMetadata&);
 

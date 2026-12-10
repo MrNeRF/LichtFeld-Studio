@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "从视频提取帧",
     "select_preview": "选择视频文件以预览",
+    "panorama_preview": "360° 视图",
     "step_backward": "上一帧",
     "step_forward": "下一帧",
     "pause": "暂停（空格）",
@@ -4311,6 +4312,8 @@
     "vis_loop_rings": "闭环波纹"
   },
   "capture": {
+    "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",
+    "approximate_panorama": "近似 360° 视图",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

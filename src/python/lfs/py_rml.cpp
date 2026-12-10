@@ -5,8 +5,10 @@
 #include "py_rml.hpp"
 #include "core/logger.hpp"
 #include "core/number_format.hpp"
+#include "gui/rmlui/elements/panorama_preview_element.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
+#include <slam/capture_source.hpp>
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Context.h>
@@ -1248,6 +1250,21 @@ namespace lfs::python {
 
         nb::class_<PyRmlElement>(rml, "RmlElement")
             .def("get_element_by_id", &PyRmlElement::get_element_by_id)
+            .def("set_capture_panorama", [](PyRmlElement& element, const slam::CaptureSource& source, const size_t index, const std::string& left, const std::string& right) {
+                auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw());
+                if (!panorama || index >= source.clips().size())
+                    return;
+                const auto& preview = source.clips()[index].preview;
+                if (preview.projection == "dual_fisheye")
+                    panorama->setLenses({left, right}, preview.calibration);
+                else if (preview.projection == "equirectangular")
+                    panorama->setSource(left, 0); }, nb::arg("source"), nb::arg("clip"), nb::arg("left"), nb::arg("right"))
+            .def("clear_capture_panorama", [](PyRmlElement& element) {
+                if (auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw()))
+                    panorama->clearSources(); })
+            .def("reset_capture_panorama", [](PyRmlElement& element) {
+                if (auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw()))
+                    panorama->resetView(); })
             .def("query_selector_all", &PyRmlElement::query_selector_all)
             .def("query_selector", &PyRmlElement::query_selector)
             .def("parent", &PyRmlElement::parent)

@@ -1213,7 +1213,7 @@ namespace lfs::vis {
         const auto double_click_action = is_general_double_click
                                              ? bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, true)
                                              : input::Action::NONE;
-        const auto drag_action = bindings_.getActionForDrag(tool_mode, mouse_btn, mods, held_keys_);
+        const auto drag_action = dragActionForPointer(mouse_btn, mods);
         const auto single_click_action = bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, false);
         auto bound_action = double_click_action;
         if (bound_action == input::Action::NONE) {
@@ -1974,7 +1974,7 @@ namespace lfs::vis {
         }
 
         const int mods = getModifierKeys();
-        const input::Action scroll_action = bindings_.getActionForScroll(getCurrentToolMode(), mods, held_keys_);
+        const input::Action scroll_action = scrollActionForPointer(mods);
         if (selection_tool_ && selection_tool_->isEnabled()) {
             if (scroll_action == input::Action::DEPTH_ADJUST_FAR &&
                 selection_tool_->isDepthFilterEnabled()) {
@@ -4603,6 +4603,14 @@ namespace lfs::vis {
             local_y,
             rendering->getFocalLengthMm());
         return {camera_pos, world_dir};
+    }
+
+    input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {
+        return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_);
+    }
+
+    input::Action InputController::scrollActionForPointer(const int modifiers) const {
+        return bindings_.getActionForScroll(getCurrentToolMode(), modifiers, held_keys_);
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {

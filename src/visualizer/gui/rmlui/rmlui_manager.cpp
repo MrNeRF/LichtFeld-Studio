@@ -15,6 +15,7 @@
 #include "gui/rmlui/elements/color_picker_element.hpp"
 #include "gui/rmlui/elements/crf_curve_element.hpp"
 #include "gui/rmlui/elements/loss_graph_element.hpp"
+#include "gui/rmlui/elements/panorama_preview_element.hpp"
 #include "gui/rmlui/elements/python_editor_element.hpp"
 #include "gui/rmlui/elements/scene_graph_element.hpp"
 #include "gui/rmlui/elements/terminal_element.hpp"
@@ -777,6 +778,8 @@ namespace lfs::vis::gui {
         static Rml::ElementInstancerGeneric<PythonEditorElement> python_editor_instancer;
         static Rml::ElementInstancerGeneric<SceneGraphElement> scene_graph_instancer;
         static Rml::ElementInstancerGeneric<TerminalElement> terminal_instancer;
+        static Rml::ElementInstancerGeneric<PanoramaPreviewElement> panorama_instancer;
+        Rml::Factory::RegisterElementInstancer("panorama-preview", &panorama_instancer);
         Rml::Factory::RegisterElementInstancer("chromaticity-diagram", &chromaticity_instancer);
         Rml::Factory::RegisterElementInstancer("color-picker", &color_picker_instancer);
         Rml::Factory::RegisterElementInstancer("crf-curve", &crf_curve_instancer);

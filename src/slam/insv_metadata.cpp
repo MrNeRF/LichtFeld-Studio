@@ -233,14 +233,25 @@ namespace lfs::slam {
                 const int count = std::stoi(parts.front());
                 if (count <= 0 || count > 8)
                     throw std::runtime_error("invalid lens count");
-                if (parts.size() != 2 + static_cast<size_t>(count) * 19)
+                const bool v6 = field_number == 111 || field_number == 112;
+                const size_t fields_per_lens = v6 ? 27 : 19;
+                if (parts.size() != 2 + static_cast<size_t>(count) * fields_per_lens)
                     throw std::runtime_error("unexpected field count");
+                if (v6) {
+                    size_t consumed = 0;
+                    const auto packed = std::stoul(parts.back(), &consumed);
+                    if (consumed != parts.back().size() || packed > std::numeric_limits<uint32_t>::max() ||
+                        (packed >> 16) != 6)
+                        throw std::runtime_error("unexpected V6 calibration generation");
+                }
                 for (int i = 0; i < count; ++i) {
-                    const size_t at = 1 + static_cast<size_t>(i) * 19;
+                    const size_t at = 1 + static_cast<size_t>(i) * fields_per_lens;
                     auto number = [&](const size_t index) {
-                        const double value = std::stod(parts[at + index]);
-                        if (!std::isfinite(value))
-                            throw std::runtime_error("non-finite calibration value");
+                        size_t consumed = 0;
+                        const auto& token = parts[at + index];
+                        const double value = std::stod(token, &consumed);
+                        if (!std::isfinite(value) || (v6 && consumed != token.size()))
+                            throw std::runtime_error("invalid numeric calibration value");
                         return value;
                     };
                     InsvLensCalibration lens;
@@ -255,14 +266,29 @@ namespace lfs::slam {
                     lens.tx = number(8);
                     lens.ty = number(9);
                     lens.tz = number(10);
-                    lens.k1 = number(11);
-                    lens.k2 = number(12);
-                    lens.k3 = number(13);
-                    lens.p1 = number(14);
-                    lens.p2 = number(15);
-                    lens.width = static_cast<int>(number(16));
-                    lens.height = static_cast<int>(number(17));
-                    lens.lens_type = static_cast<int>(number(18));
+                    if (v6) {
+                        auto& coefficients = lens.distortion_v6.emplace();
+                        for (size_t j = 0; j < coefficients.size(); ++j)
+                            coefficients[j] = number(11 + j);
+                        if (lens.fx <= 0.0 || lens.fy <= 0.0)
+                            throw std::runtime_error("non-positive V6 focal length");
+                    } else {
+                        lens.k1 = number(11);
+                        lens.k2 = number(12);
+                        lens.k3 = number(13);
+                        lens.p1 = number(14);
+                        lens.p2 = number(15);
+                    }
+                    const auto integer = [&](size_t index) {
+                        const double value = number(index);
+                        if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max() ||
+                            (v6 && std::trunc(value) != value))
+                            throw std::runtime_error("invalid integer calibration value");
+                        return static_cast<int>(value);
+                    };
+                    lens.width = integer(fields_per_lens - 3);
+                    lens.height = integer(fields_per_lens - 2);
+                    lens.lens_type = integer(fields_per_lens - 1);
                     if (lens.width <= 0 || lens.height <= 0)
                         throw std::runtime_error("non-positive calibration dimensions");
                     profile.lenses.push_back(lens);
@@ -306,7 +332,7 @@ namespace lfs::slam {
             result.is_raw_gyro = integer(fields, 62).transform([](const auto value) { return value != 0; });
             result.pts_type_raw = integer(fields, 64);
             result.gyro_config = nested_varints(fields, 65);
-            constexpr std::array<std::pair<uint32_t, std::string_view>, 5> profiles = {{{5, "offset"}, {53, "offset_v2"}, {54, "offset_v3"}, {55, "original_offset_v2"}, {56, "original_offset_v3"}}};
+            constexpr std::array<std::pair<uint32_t, std::string_view>, 7> profiles = {{{5, "offset"}, {53, "offset_v2"}, {54, "offset_v3"}, {55, "original_offset_v2"}, {56, "original_offset_v3"}, {111, "offset_v6"}, {112, "original_offset_v6"}}};
             for (const auto& [number, name] : profiles)
                 if (const auto value = text(fields, number))
                     result.calibration_profiles.push_back(calibration_profile(number, std::string(name), *value));
@@ -432,7 +458,13 @@ namespace lfs::slam {
         }
 
         json lens_json(const InsvLensCalibration& lens) {
-            return {{"xi", lens.xi}, {"fx", lens.fx}, {"fy", lens.fy}, {"cx", lens.cx}, {"cy", lens.cy}, {"yaw", lens.yaw}, {"pitch", lens.pitch}, {"roll", lens.roll}, {"tx", lens.tx}, {"ty", lens.ty}, {"tz", lens.tz}, {"k1", lens.k1}, {"k2", lens.k2}, {"k3", lens.k3}, {"p1", lens.p1}, {"p2", lens.p2}, {"width", lens.width}, {"height", lens.height}, {"lens_type", lens.lens_type}};
+            json result = {{"xi", lens.xi}, {"fx", lens.fx}, {"fy", lens.fy}, {"cx", lens.cx}, {"cy", lens.cy}, {"yaw", lens.yaw}, {"pitch", lens.pitch}, {"roll", lens.roll}, {"tx", lens.tx}, {"ty", lens.ty}, {"tz", lens.tz}, {"k1", lens.k1}, {"k2", lens.k2}, {"k3", lens.k3}, {"p1", lens.p1}, {"p2", lens.p2}, {"width", lens.width}, {"height", lens.height}, {"lens_type", lens.lens_type}};
+            if (lens.distortion_v6) {
+                for (const char* key : {"k1", "k2", "k3", "p1", "p2"})
+                    result.erase(key);
+                result["distortion_v6"] = *lens.distortion_v6;
+            }
+            return result;
         }
 
         json maker_json(const InsvMakerMetadata& maker) {

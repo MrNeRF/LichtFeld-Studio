@@ -62,13 +62,15 @@ def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
 class CaptureController(SlamHandoffMixin):
     """Unified Capture state machine driving rail, timeline dock, and HUD."""
 
+    panorama_preview_dim = 0
+
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
         self._preview_analysis = None
         self._frame_lock = threading.Lock()
-        self._pending_frame: tuple[lf.capture.CaptureSource, int] | None = None
+        self._pending_frame: tuple[lf.capture.CaptureSource, int, int] | None = None
         self._ready_frame: tuple[lf.capture.CaptureSource, int, lf.Tensor | None, lf.Tensor | None] | None = None
         self._frame_worker_busy = False
         self.camera = CameraDirector()
@@ -1145,7 +1147,7 @@ class CaptureController(SlamHandoffMixin):
             self.frame_preview_failed = False
             self.touch()
         with self._frame_lock:
-            self._pending_frame = (source, idx)
+            self._pending_frame = (source, idx, self.panorama_preview_dim if self.stage != 3 else 0)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
@@ -1153,10 +1155,10 @@ class CaptureController(SlamHandoffMixin):
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
 
     @staticmethod
-    def _decode_frame_preview(source, index):
+    def _decode_frame_preview(source, index, max_dim=0):
         try:
             dual_lens = source.lens_count > 1
-            max_dim = mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM
+            max_dim = max_dim or (mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM)
             left = source.read_preview(0, index, max_dim)
             right = source.read_preview(1, index, max_dim) if dual_lens else None
             return left, right
@@ -1171,8 +1173,8 @@ class CaptureController(SlamHandoffMixin):
                 if request is None:
                     self._frame_worker_busy = False
                     return
-            src, idx = request
-            img0, img1 = self._decode_frame_preview(src, idx)
+            src, idx, max_dim = request
+            img0, img1 = self._decode_frame_preview(src, idx, max_dim)
             with self._frame_lock:
                 self._ready_frame = (src, idx, img0, img1)
 

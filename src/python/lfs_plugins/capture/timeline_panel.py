@@ -51,6 +51,8 @@ class CaptureTimelinePanel(Panel):
         self._transport_snapshot = None
         self._awaiting_exact = False
         self._exact_preview_revision = 0
+        self._panorama_active = False
+        self._panorama_key = None
         self._film_revision = 0
         self._film = None
         self._film_n = 0
@@ -72,6 +74,16 @@ class CaptureTimelinePanel(Panel):
         st = controller_mod.get
         b = model.bind_func
 
+        b("show_video_chrome", lambda: self._show_video_chrome(st()))
+        b("has_video_color", lambda: bool(self._video_clip(st()).get("color")))
+        b("has_video_projection", lambda: bool(self._projection_badge(st())))
+        b("video_is_hdr", lambda: self._video_clip(st()).get("color") == "HDR")
+        b("video_color", lambda: self._video_clip(st()).get("color", ""))
+        b("video_color_detail", lambda: self._video_color_detail(st()))
+        b("video_projection", lambda: self._projection_badge(st()))
+        b("panorama_label", lambda: self._panorama_label(st()))
+        b("can_panorama", lambda: self._can_panorama(st()))
+        b("panorama_active", lambda: self._panorama_active)
         b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
         b("show_second_well", lambda: st().lens_count > 1 or st().timeline_mode == "match")
         b("empty_text", lambda: "Indexing capture frames…" if st().capture_path else "Open a capture in the Capture tab")
@@ -127,6 +139,7 @@ class CaptureTimelinePanel(Panel):
             "step_back": lambda: self._step_frame(-1),
             "step_fwd": lambda: self._step_frame(1),
             "play": self._toggle_play,
+            "panorama": self._toggle_panorama,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
             "accept_suggestion": lambda: st().accept_suggestion(),
@@ -150,6 +163,9 @@ class CaptureTimelinePanel(Panel):
         media = doc.get_element_by_id("cs-media")
         if media is not None:
             media.add_event_listener("animationend", lambda _e: self._request_update())
+        panorama = doc.get_element_by_id("cs-panorama")
+        if panorama is not None:
+            panorama.add_event_listener("change", lambda _e: self._request_update())
         hit = doc.get_element_by_id("cs-hit")
         if hit is not None:
             hit.add_event_listener("mousedown", self._on_lane_down)
@@ -186,9 +202,18 @@ class CaptureTimelinePanel(Panel):
             self.stop_transport(restore_frame=True)
             self._finish_drag(controller_mod.get(), commit=False)
 
+    @staticmethod
+    def _clear_panorama_element(panorama):
+        if panorama is not None and hasattr(panorama, "clear_capture_panorama"):
+            panorama.clear_capture_panorama()
+
     def on_unmount(self, doc):
         s = controller_mod.get()
         self.stop_transport(restore_frame=True)
+        self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
+        s.panorama_preview_dim = 0
+        self._panorama_active = False
+        self._panorama_key = None
         self._finish_drag(s, commit=False)
         self._reset_film()
         if s.timeline_doc is doc:
@@ -244,6 +269,14 @@ class CaptureTimelinePanel(Panel):
             if self._handle is not None:
                 self._handle.dirty("preview_pending")
         self._cancel_stale_mask_drag(s)
+        if self._panorama_active and not self._can_panorama(s):
+            self._panorama_active = False
+            self._panorama_key = None
+            s.panorama_preview_dim = 0
+            self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
+            if self._handle is not None:
+                self._handle.dirty("panorama_active")
+        self._sync_panorama_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
         if s.source is None:
@@ -254,6 +287,54 @@ class CaptureTimelinePanel(Panel):
         self._update_axis(doc, s)
         self._update_playhead(doc, s)
         return lanes_changed
+
+    @staticmethod
+    def _video_clip(s):
+        if s.timeline_mode != "range" or s.loading or not s.clips:
+            return {}
+        return s.clips[s.active_clip_index()]
+
+    def _video_color_detail(self, s):
+        clip = self._video_clip(s)
+        if clip.get("assumed_sdr"):
+            return lf.ui.tr("capture.assumed_sdr")
+        return clip.get("hdr_type", "")
+
+    def _projection_badge(self, s):
+        projection = self._video_clip(s).get("projection")
+        if projection in ("equirectangular", "dual_fisheye", "cubemap"):
+            return "360°"
+        return ""
+
+    def _show_video_chrome(self, s):
+        return bool(self._video_clip(s).get("color") or self._projection_badge(s))
+
+    def _panorama_label(self, s):
+        clip = self._video_clip(s)
+        if clip.get("projection") == "dual_fisheye" and not clip.get("projection_calibrated"):
+            return lf.ui.tr("capture.approximate_panorama")
+        return lf.ui.tr("video_extractor.panorama_preview")
+
+    def _can_panorama(self, s):
+        return self._video_clip(s).get("projection") in ("equirectangular", "dual_fisheye")
+
+    def _toggle_panorama(self):
+        s = controller_mod.get()
+        if not self._can_panorama(s):
+            return
+        self._panorama_active = not self._panorama_active
+        if not self._panorama_active and self._doc is not None:
+            self._clear_panorama_element(self._doc.get_element_by_id("cs-panorama"))
+        self._sync_panorama_quality(s)
+        s.touch(rail=False)
+
+    def _sync_panorama_quality(self, s):
+        projection = self._video_clip(s).get("projection") if self._panorama_active else None
+        dim = {"dual_fisheye": 1024, "equirectangular": 2048}.get(projection, 0)
+        if dim != getattr(s, "panorama_preview_dim", 0):
+            s.panorama_preview_dim = dim
+            if dim and not self._playing and self._drag != ("scrub",):
+                s.request_frame_decode(s.frame)
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -271,7 +352,8 @@ class CaptureTimelinePanel(Panel):
         scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
         compact = H < 260 * scale
         has_footer = not compact and _show_well_footer(s)
-        key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer)
+        has_video_chrome = self._show_video_chrome(s)
+        key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer, has_video_chrome)
         if key == self._layout_key:
             return
         first = self._layout_key is None
@@ -281,6 +363,8 @@ class CaptureTimelinePanel(Panel):
         dock.set_class("cs-dock--short", H < 145 * scale)
         dock.set_class("cs-dock--minimal", H < 108 * scale)
         well_h = max(40.0, H - (0.0 if compact else 19.0 * scale))
+        if has_video_chrome:
+            well_h = max(20.0 * scale, well_h - 25.0 * scale)
         chrome_h = (18.0 + (16.0 if has_footer else 0.0)) * scale
         gap = 6.0 * scale if wells_n == 2 else 0.0
         if s.timeline_mode != "match":
@@ -425,6 +509,28 @@ class CaptureTimelinePanel(Panel):
             if src != self._well_src[lens]:
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
+
+        panorama = doc.get_element_by_id("cs-panorama")
+        if panorama is not None:
+            if not self._panorama_active or s.source is None or not s.clips:
+                self._clear_panorama_element(panorama)
+            else:
+                index = s.active_clip_index()
+                key = (s.source, index)
+                if self._panorama_key != key:
+                    panorama.reset_capture_panorama()
+                    self._panorama_key = key
+                urls = []
+                for frame_key, url in zip(self._well_key, self._well_src):
+                    if not frame_key or (
+                        frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index
+                    ):
+                        url = ""
+                    urls.append(url)
+                if any(urls):
+                    panorama.set_capture_panorama(s.source, index, *urls)
+                else:
+                    self._clear_panorama_element(panorama)
 
     def _cancel_film_work(self):
         if self._film_job is None:

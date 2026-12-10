@@ -186,9 +186,10 @@ namespace lfs::slam {
                         AV_PKT_DATA_SPHERICAL);
                     if (sd && sd->size >= sizeof(AVSphericalMapping)) {
                         const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
-                        if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR ||
-                            sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
+                        if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
                             spherical_projection = "equirectangular";
+                        } else if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
+                            spherical_projection = "equirectangular_tile";
                         } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
                             spherical_projection = "cubemap";
                         }
@@ -200,7 +201,7 @@ namespace lfs::slam {
                                                                           : 0.0;
                 io::video::VideoMetadata color;
                 io::video::readVideoHdrMetadata(stream->codecpar, color);
-                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
             }
             if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
                 dji_tracks.insert(int(i));
@@ -234,7 +235,7 @@ namespace lfs::slam {
                 if (!spherical_projection.empty()) {
                     report["spherical_projection"] = spherical_projection;
                     report["tracking_calibration_ready"] = false;
-                    report["status"] = "Stitched 360 spherical video (" + spherical_projection +
+                    report["status"] = "Stitched spherical video (" + spherical_projection +
                                        ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
                 } else {
                     const auto& track = report["video_tracks"][0];
@@ -398,6 +399,35 @@ namespace lfs::slam {
         return result;
     }
 
+    RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata) {
+        RecordingPreviewInfo info;
+        const auto tracks = metadata.report.value("video_tracks", nlohmann::json::array());
+        if (tracks.empty())
+            return info;
+        const auto all = [&](const auto predicate) { return std::ranges::all_of(tracks, predicate); };
+        const auto hdr = [](const auto& track) { return track.value("hdr", false); };
+        if (std::ranges::any_of(tracks, hdr)) {
+            info.color = "HDR";
+            const auto type = tracks.front().value("hdr_type", std::string{});
+            if (all([&](const auto& track) { return track.value("hdr_type", std::string{}) == type; }))
+                info.hdr_type = type;
+        } else {
+            // The preview decoder uses the SDR path when it detects no HDR transfer.
+            info.color = "SDR";
+            info.assumed_sdr = !all([](const auto& track) { return track.value("color_known", false); });
+        }
+        info.projection = metadata.report.value("spherical_projection", std::string{});
+        if (tracks.size() == 2 && metadata.detected_vendor != CameraVendor::Auto &&
+            all([](const auto& track) {
+                const int width = track.value("width", 0);
+                return width > 0 && width == track.value("height", 0);
+            })) {
+            info.projection = "dual_fisheye";
+            info.calibration = recordingPreviewCalibration(metadata);
+        }
+        return info;
+    }
+
     RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
                                              const CameraVendor vendor, const std::stop_token stop) {
         using nlohmann::json;
@@ -474,7 +504,12 @@ namespace lfs::slam {
             per_clip.push_back(std::move(clip));
         }
 
+        std::vector<RecordingPreviewInfo> clip_previews;
+        clip_previews.reserve(per_clip.size());
+        for (const auto& clip : per_clip)
+            clip_previews.push_back(recordingPreviewInfo(clip));
         RecordingMetadata result = std::move(per_clip.front());
+        result.clip_previews = std::move(clip_previews);
         result.source = videos.front();
         auto& report = result.report;
         report["input_kind"] = expected_tracks == 2 ? "multi_video_rig" : "multi_video";

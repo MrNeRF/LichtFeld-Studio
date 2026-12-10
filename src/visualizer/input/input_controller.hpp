@@ -130,6 +130,8 @@ namespace lfs::vis {
         // Input bindings (customizable hotkeys/mouse)
         input::InputBindings& getBindings() { return bindings_; }
         const input::InputBindings& getBindings() const { return bindings_; }
+        [[nodiscard]] input::Action dragActionForPointer(input::MouseButton button, int modifiers) const;
+        [[nodiscard]] input::Action scrollActionForPointer(int modifiers) const;
         void loadInputProfile(const std::string& name) { bindings_.loadProfile(name); }
         [[nodiscard]] CameraNavigationMode cameraNavigationMode() const { return camera_navigation_mode_; }
         bool setCameraNavigationMode(CameraNavigationMode mode);

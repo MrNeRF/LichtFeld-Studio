@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Frames aus Video extrahieren",
     "select_preview": "Videodatei zur Vorschau auswählen",
+    "panorama_preview": "360°-Ansicht",
     "step_backward": "Schritt zurück",
     "step_forward": "Schritt vorwärts",
     "pause": "Pause (Leertaste)",
@@ -4311,6 +4312,8 @@
     "vis_loop_rings": "Schleifenringe"
   },
   "capture": {
+    "assumed_sdr": "Farbmetadaten fehlen. Anzeige als SDR.",
+    "approximate_panorama": "Ungefähre 360°-Ansicht",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

@@ -2558,6 +2558,7 @@
   "video_extractor": {
     "title": "Extraire des images d'une vidéo",
     "select_preview": "Sélectionnez une vidéo pour l'aperçu",
+    "panorama_preview": "Vue à 360°",
     "step_backward": "Image précédente",
     "step_forward": "Image suivante",
     "pause": "Pause (Espace)",
@@ -4311,6 +4312,8 @@
     "vis_loop_rings": "Anneaux de boucle"
   },
   "capture": {
+    "assumed_sdr": "Métadonnées de couleur absentes. Affichage en SDR.",
+    "approximate_panorama": "Vue à 360° approximative",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
