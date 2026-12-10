@@ -41,6 +41,7 @@ namespace lfs::slam {
         double cy = 0.0;
         std::array<double, 4> k{}; // equidistant (OpenCV fisheye) k1..k4
         std::string distortion_model;
+        std::string frame_id;
         bool has_intrinsics = false;
 
         // T_cam_imu: X_cam = R_cam_imu * X_imu + t_cam_imu (row-major 3x3).
@@ -71,7 +72,6 @@ namespace lfs::slam {
         uint64_t start_time_ns = 0;
         double duration_seconds = 0.0;
         double native_fps = 30.0;
-        double rolling_shutter_readout_s = 0.0;
     };
 
     // Fast non-throwing check for a dual-camera visual-inertial MCAP recording

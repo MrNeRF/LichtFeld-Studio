@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "capture_motion.hpp"
 #include "engine/optimizer.hpp"
+#include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
 #include "vi_mcap.hpp"
@@ -1011,6 +1012,497 @@ namespace lfs::slam {
         for (int i = 0; i < kNumPoses; ++i)
             max_pos_err = std::max(max_pos_err, (ba_poses[size_t(i)].pose_cw.center() - true_poses[size_t(i)].center()).norm());
         EXPECT_LT(max_pos_err, 0.005);
+    }
+
+    TEST(SlamViMetricAlignTest, WidensTimeshiftSearchBeyondDefaultWindow) {
+        const Eigen::Vector3d bg_true(0.002, -0.003, 0.001);
+        const Eigen::Vector3d ba_true(0.03, -0.02, 0.01);
+        constexpr double kTrueScale = 1.9;
+        // +48 ms lies outside the default [-30, +30] ms initial coarse bracket and requires
+        // automatic boundary expansion.
+        constexpr double kShiftTrue = 0.048;
+        const auto cap = buildSyntheticCapture(36.0, 0.2, kTrueScale, kShiftTrue, bg_true, ba_true);
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = true;
+        opts.timeshift_search_radius_s = 0.030;
+        const auto align = alignVisualInertialMetric(cap.kfs, cap.imu, cap.R_c0_i, cap.t_c0_i, opts);
+        ASSERT_TRUE(align.valid);
+        EXPECT_NEAR(align.timeshift_cam_imu_s, kShiftTrue, 0.003);
+        EXPECT_NEAR(align.metres_per_unit, kTrueScale, 0.015 * kTrueScale);
+        EXPECT_LT(align.eiv_spread, 0.15);
+        EXPECT_LT(align.scale_std_rel, 0.10);
+    }
+
+    TEST(SlamViMetricAlignTest, ConstantVelocityDegeneracyReportsPoorScaleObservability) {
+        // Pure constant-velocity straight motion (zero linear acceleration) leaves metric scale
+        // unobservable from inertial measurements. Verify either rejection or degraded observability metrics.
+        const Eigen::Matrix3d R_c0_i = Eigen::Matrix3d::Identity();
+        const std::array<double, 9> R_arr = mat3ToArr(R_c0_i);
+        const std::array<double, 3> t_arr{0.0, 0.0, 0.0};
+        const Eigen::Vector3d g_w(0.0, 0.0, -9.80665);
+        constexpr double t_base = 10000.0;
+
+        std::vector<ViImuSample> imu;
+        std::mt19937 rng(99);
+        std::normal_distribution<double> n_acc(0.0, 0.02);
+        std::normal_distribution<double> n_gyr(0.0, 0.001);
+        for (int i = 0; i <= 25 * 200; ++i) {
+            const double t = double(i) / 200.0;
+            // Pure constant-speed yaw rotation around gravity with constant linear velocity.
+            const double yaw = 0.25 * t;
+            const Eigen::Matrix3d R_w_i = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+            const Eigen::Vector3d a_imu = R_w_i.transpose() * (-g_w) + Eigen::Vector3d(n_acc(rng), n_acc(rng), n_acc(rng));
+            const Eigen::Vector3d w_imu = Eigen::Vector3d(0.0, 0.0, 0.25) + Eigen::Vector3d(n_gyr(rng), n_gyr(rng), n_gyr(rng));
+            ViImuSample s;
+            s.timestamp_ns = uint64_t(std::llround((t_base + t) * 1e9));
+            s.accel_mps2 = {a_imu.x(), a_imu.y(), a_imu.z()};
+            s.gyro_radps = {w_imu.x(), w_imu.y(), w_imu.z()};
+            imu.push_back(s);
+        }
+
+        std::vector<ViKeyframePose> kfs;
+        for (int i = 0; i <= 100; ++i) {
+            const double t = 0.5 + 0.22 * double(i);
+            const double yaw = 0.25 * t;
+            const Eigen::Matrix3d R_w_i = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+            const Eigen::Vector3d c_w(1.2 * t, 0.0, 1.0); // constant velocity, zero acceleration
+            ViKeyframePose kf;
+            kf.timestamp_ns = uint64_t(std::llround((t_base + t) * 1e9));
+            kf.R_w_c0 = mat3ToArr(R_w_i);
+            kf.p_w_c0 = {c_w.x(), c_w.y(), c_w.z()};
+            kfs.push_back(kf);
+        }
+
+        ViMetricAlignOptions opts;
+        opts.refine_timeshift = false;
+        const auto align = alignVisualInertialMetric(kfs, imu, R_arr, t_arr, opts);
+        if (align.valid) {
+            EXPECT_TRUE(align.eiv_spread > 0.20 || align.scale_std_rel > 0.20);
+        } else {
+            SUCCEED();
+        }
+    }
+
+    TEST(SlamViMetricAlignTest, FloorplanLocalizationRejectsSparseWallMapAndTracksRefinementFlag) {
+        constexpr int W = 400, H = 400;
+        // Almost blank floorplan with only 5 wall pixels (< 30 minimum wall cells).
+        std::vector<uint8_t> blank_img(size_t(W) * size_t(H), 255);
+        for (int c = 100; c < 105; ++c)
+            blank_img[200u * W + size_t(c)] = 0;
+        const auto tmp_png = std::filesystem::temp_directory_path() / "test_slam_floorplan_sparse.png";
+        ASSERT_NE(stbi_write_png(tmp_png.string().c_str(), W, H, 1, blank_img.data(), W), 0);
+
+        std::vector<TumPose> slam_poses;
+        for (int i = 0; i < 20; ++i)
+            slam_poses.push_back({1000.0 + 0.5 * double(i), {2.0 + 0.05 * double(i), 2.0, 1.3}, {0, 0, 0, 1}});
+        std::vector<std::array<double, 3>> lms;
+        std::vector<int> tracks;
+        for (int i = 0; i < 120; ++i) {
+            lms.push_back({1.0 + 0.01 * double(i), 2.0, 1.0 + 0.01 * double(i % 10)});
+            tracks.push_back(6);
+        }
+        ViPoseStamped init_pose;
+        init_pose.timestamp_ns = 1000'000'000'000ULL;
+        init_pose.position = {2.0, 2.0, 1.3};
+        init_pose.quat_xyzw = {0, 0, 0, 1};
+
+        FloorplanLocalizationOptions fopts;
+        fopts.resolution_m_per_px = 0.01;
+        const auto res = localizeToFloorplan(tmp_png, slam_poses, lms, tracks, init_pose, fopts);
+        std::error_code ec;
+        std::filesystem::remove(tmp_png, ec);
+        EXPECT_FALSE(res.valid);
+        EXPECT_FALSE(res.refinement_applied);
+    }
+
+    TEST(SlamViMcapRos2CdrTest, ComposesMultiHopTfRejectsNonFisheyeAndPairsOneToOne) {
+        auto append_le = [](std::vector<uint8_t>& buf, auto val) {
+            const size_t off = buf.size();
+            buf.resize(off + sizeof(val));
+            std::memcpy(buf.data() + off, &val, sizeof(val));
+        };
+        auto append_str = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            append_le(buf, static_cast<uint32_t>(s.size()));
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        auto append_record = [&](std::vector<uint8_t>& buf, uint8_t op, const std::vector<uint8_t>& body) {
+            append_le(buf, op);
+            append_le(buf, static_cast<uint64_t>(body.size()));
+            buf.insert(buf.end(), body.begin(), body.end());
+        };
+        auto cdr_align = [](std::vector<uint8_t>& buf, size_t a) {
+            const size_t rem = (buf.size() - 4) % a;
+            if (rem != 0)
+                buf.resize(buf.size() + (a - rem), 0);
+        };
+        auto cdr_write_str = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            cdr_align(buf, 4);
+            append_le(buf, static_cast<uint32_t>(s.size() + 1));
+            buf.insert(buf.end(), s.begin(), s.end());
+            buf.push_back(0);
+        };
+        auto encode_cdr_image = [&](int32_t sec, uint32_t nsec, const std::vector<uint8_t>& img_bytes) {
+            std::vector<uint8_t> b{0x00, 0x01, 0x00, 0x00};
+            append_le(b, sec);
+            append_le(b, nsec);
+            cdr_write_str(b, "cam");
+            cdr_write_str(b, "png");
+            cdr_align(b, 4);
+            append_le(b, static_cast<uint32_t>(img_bytes.size()));
+            b.insert(b.end(), img_bytes.begin(), img_bytes.end());
+            return b;
+        };
+        auto encode_cdr_imu = [&](int32_t sec, uint32_t nsec, const std::string& frame_id,
+                                  const std::array<double, 3>& gyro, const std::array<double, 3>& accel) {
+            std::vector<uint8_t> b{0x00, 0x01, 0x00, 0x00};
+            append_le(b, sec);
+            append_le(b, nsec);
+            cdr_write_str(b, frame_id);
+            cdr_align(b, 8);
+            for (int i = 0; i < 13; ++i)
+                append_le(b, 0.0);
+            for (double v : gyro)
+                append_le(b, v);
+            for (int i = 0; i < 9; ++i)
+                append_le(b, 0.0);
+            for (double v : accel)
+                append_le(b, v);
+            for (int i = 0; i < 9; ++i)
+                append_le(b, 0.0);
+            return b;
+        };
+        auto make_png = [](int w, int h) {
+            std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3u, 110u);
+            std::vector<uint8_t> out;
+            auto cb = [](void* ctx, void* data, int sz) {
+                auto* v = static_cast<std::vector<uint8_t>*>(ctx);
+                const auto* p = static_cast<const uint8_t*>(data);
+                v->insert(v->end(), p, p + sz);
+            };
+            stbi_write_png_to_func(cb, &out, w, h, 3, rgb.data(), w * 3);
+            return out;
+        };
+        auto append_varint = [](std::vector<uint8_t>& buf, uint64_t v) {
+            do {
+                uint8_t b = uint8_t(v & 0x7Fu);
+                v >>= 7;
+                if (v != 0)
+                    b |= 0x80u;
+                buf.push_back(b);
+            } while (v != 0);
+        };
+        auto append_proto_str = [&](std::vector<uint8_t>& buf, uint32_t field, const std::string& s) {
+            append_varint(buf, (uint64_t(field) << 3) | 2u);
+            append_varint(buf, s.size());
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        auto append_proto_bytes = [&](std::vector<uint8_t>& buf, uint32_t field, const std::vector<uint8_t>& bytes) {
+            append_varint(buf, (uint64_t(field) << 3) | 2u);
+            append_varint(buf, bytes.size());
+            buf.insert(buf.end(), bytes.begin(), bytes.end());
+        };
+        auto append_proto_fixed32 = [&](std::vector<uint8_t>& buf, uint32_t field, uint32_t v) {
+            append_varint(buf, (uint64_t(field) << 3) | 5u);
+            append_le(buf, v);
+        };
+        auto append_proto_double = [&](std::vector<uint8_t>& buf, uint32_t field, double v) {
+            append_varint(buf, (uint64_t(field) << 3) | 1u);
+            uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            append_le(buf, bits);
+        };
+        auto encode_calib_proto = [&](const std::string& frame_id, uint32_t w, uint32_t h,
+                                      const std::string& dist_model, const std::array<double, 4>& D,
+                                      const std::array<double, 9>& K) {
+            std::vector<uint8_t> b;
+            append_proto_fixed32(b, 2, w);
+            append_proto_fixed32(b, 3, h);
+            append_proto_str(b, 4, dist_model);
+            for (double d : D)
+                append_proto_double(b, 5, d);
+            for (double k : K)
+                append_proto_double(b, 6, k);
+            append_proto_str(b, 9, frame_id);
+            return b;
+        };
+        auto encode_tf_proto = [&](const std::string& parent, const std::string& child,
+                                   const std::array<double, 3>& t, const std::array<double, 4>& q) {
+            std::vector<uint8_t> tv;
+            append_proto_double(tv, 1, t[0]);
+            append_proto_double(tv, 2, t[1]);
+            append_proto_double(tv, 3, t[2]);
+            std::vector<uint8_t> qv;
+            append_proto_double(qv, 1, q[0]);
+            append_proto_double(qv, 2, q[1]);
+            append_proto_double(qv, 3, q[2]);
+            append_proto_double(qv, 4, q[3]);
+            std::vector<uint8_t> b;
+            append_proto_str(b, 2, parent);
+            append_proto_str(b, 3, child);
+            append_proto_bytes(b, 4, tv);
+            append_proto_bytes(b, 5, qv);
+            return b;
+        };
+        auto make_mcap = [&](const std::vector<uint8_t>& cam0_calib_pb, const std::vector<uint8_t>& cam1_calib_pb,
+                             const std::vector<std::vector<uint8_t>>& tf_pbs) {
+            const auto png0 = make_png(32, 24);
+            const auto png1 = make_png(16, 12);
+            struct Msg {
+                uint16_t ch = 0;
+                uint64_t ts = 0;
+                std::vector<uint8_t> data;
+            };
+            std::vector<Msg> msgs;
+            constexpr uint64_t t0 = 500'000'000'000ULL;
+            // Two cam0 frames at +0 ms and +10 ms competing for ONE cam1 frame at +4 ms -> strict 1-to-1 must yield 1 pair.
+            // Header timestamp leads log timestamp by 8 ms (within 5 s tolerance) to verify header timestamp usage.
+            msgs.push_back({1, t0 + 0, encode_cdr_image(499, 992'000'000u, png0)});
+            msgs.push_back({1, t0 + 10'000'000ULL, encode_cdr_image(500, 2'000'000u, png0)});
+            msgs.push_back({2, t0 + 4'000'000ULL, encode_cdr_image(499, 996'000'000u, png1)});
+            // Second valid pair at +100 ms log time, +96 ms header time (12 ms transport latency vs 8 ms on pair 0).
+            msgs.push_back({1, t0 + 100'000'000ULL, encode_cdr_image(500, 88'000'000u, png0)});
+            msgs.push_back({2, t0 + 101'000'000ULL, encode_cdr_image(500, 89'000'000u, png1)});
+            // IMU stream with custom frame_id "imu_body".
+            for (int i = 0; i < 60; ++i) {
+                const uint64_t ts = t0 + uint64_t(i) * 5'000'000ULL;
+                msgs.push_back({3, ts,
+                                encode_cdr_imu(int32_t(ts / 1'000'000'000ULL), uint32_t(ts % 1'000'000'000ULL),
+                                               "imu_body", {0.0, 0.0, 0.0}, {0.0, 0.0, 9.80665})});
+            }
+            msgs.push_back({4, t0, cam0_calib_pb});
+            msgs.push_back({5, t0, cam1_calib_pb});
+            const bool include_tf = !tf_pbs.empty();
+            for (size_t i = 0; i < tf_pbs.size(); ++i)
+                msgs.push_back({6, t0 + i, tf_pbs[i]});
+
+            constexpr std::array<uint8_t, 8> kMagic = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+            std::vector<uint8_t> mcap;
+            mcap.insert(mcap.end(), kMagic.begin(), kMagic.end());
+            {
+                std::vector<uint8_t> hdr;
+                append_str(hdr, "ros2");
+                append_str(hdr, "lfs_test");
+                append_record(mcap, 0x01, hdr);
+            }
+            std::vector<uint8_t> inner;
+            uint64_t min_t = std::numeric_limits<uint64_t>::max(), max_t = 0;
+            std::map<uint16_t, uint64_t> counts;
+            uint32_t seq = 0;
+            for (const auto& m : msgs) {
+                std::vector<uint8_t> mb;
+                append_le(mb, m.ch);
+                append_le(mb, ++seq);
+                append_le(mb, m.ts);
+                append_le(mb, m.ts);
+                mb.insert(mb.end(), m.data.begin(), m.data.end());
+                append_record(inner, 0x05, mb);
+                min_t = std::min(min_t, m.ts);
+                max_t = std::max(max_t, m.ts);
+                ++counts[m.ch];
+            }
+            const uint64_t chunk_off = mcap.size();
+            {
+                std::vector<uint8_t> cb;
+                append_le(cb, min_t);
+                append_le(cb, max_t);
+                append_le(cb, static_cast<uint64_t>(inner.size()));
+                append_le(cb, uint32_t(0));
+                append_str(cb, "");
+                append_le(cb, static_cast<uint64_t>(inner.size()));
+                cb.insert(cb.end(), inner.begin(), inner.end());
+                append_record(mcap, 0x06, cb);
+            }
+            const uint64_t chunk_len = mcap.size() - chunk_off;
+            {
+                std::vector<uint8_t> de;
+                append_le(de, uint32_t(0));
+                append_record(mcap, 0x0F, de);
+            }
+            const uint64_t summary_start = mcap.size();
+            auto write_schema = [&](uint16_t id, const std::string& name, const std::string& enc) {
+                std::vector<uint8_t> sb;
+                append_le(sb, id);
+                append_str(sb, name);
+                append_str(sb, enc);
+                append_str(sb, "");
+                append_record(mcap, 0x03, sb);
+            };
+            auto write_channel = [&](uint16_t id, uint16_t sid, const std::string& topic, const std::string& enc) {
+                std::vector<uint8_t> cb;
+                append_le(cb, id);
+                append_le(cb, sid);
+                append_str(cb, topic);
+                append_str(cb, enc);
+                append_le(cb, uint32_t(0));
+                append_record(mcap, 0x04, cb);
+            };
+            write_schema(1, "sensor_msgs/msg/CompressedImage", "ros2msg");
+            write_schema(2, "sensor_msgs/msg/Imu", "ros2msg");
+            write_schema(3, "foxglove.CameraCalibration", "protobuf");
+            write_schema(4, "foxglove.FrameTransform", "protobuf");
+            write_channel(1, 1, "/cam0/image_raw/compressed", "cdr");
+            write_channel(2, 1, "/cam1/image_raw/compressed", "cdr");
+            write_channel(3, 2, "/imu/data_raw", "cdr");
+            write_channel(4, 3, "/cam0-calibration", "protobuf");
+            write_channel(5, 3, "/cam1-calibration", "protobuf");
+            if (include_tf)
+                write_channel(6, 4, "/tf", "protobuf");
+            {
+                std::vector<uint8_t> st;
+                append_le(st, static_cast<uint64_t>(msgs.size()));
+                append_le(st, uint16_t(4));
+                append_le(st, uint32_t(include_tf ? 6 : 5));
+                append_le(st, uint32_t(0));
+                append_le(st, uint32_t(0));
+                append_le(st, uint32_t(1));
+                append_le(st, min_t);
+                append_le(st, max_t);
+                append_le(st, static_cast<uint32_t>(counts.size() * 10));
+                for (const auto& [cid, cnt] : counts) {
+                    append_le(st, cid);
+                    append_le(st, cnt);
+                }
+                append_record(mcap, 0x0B, st);
+            }
+            {
+                std::vector<uint8_t> ci;
+                append_le(ci, min_t);
+                append_le(ci, max_t);
+                append_le(ci, chunk_off);
+                append_le(ci, chunk_len);
+                append_le(ci, uint32_t(0));
+                append_le(ci, uint64_t(0));
+                append_str(ci, "");
+                append_le(ci, static_cast<uint64_t>(inner.size()));
+                append_le(ci, static_cast<uint64_t>(inner.size()));
+                append_record(mcap, 0x08, ci);
+            }
+            {
+                std::vector<uint8_t> ft;
+                append_le(ft, summary_start);
+                append_le(ft, uint64_t(0));
+                append_le(ft, uint32_t(0));
+                append_record(mcap, 0x02, ft);
+            }
+            mcap.insert(mcap.end(), kMagic.begin(), kMagic.end());
+            return mcap;
+        };
+
+        // Case 1: Valid equidistant fisheye (with strong negative k1 folding < 1.65 rad),
+        // mixed resolution (32x24 and 16x12), and 2-hop /tf chain via rig_base.
+        const auto cam0_ok = encode_calib_proto(
+            "cam0_optical", 32, 24, "equidistant", {-0.30, 0.01, 0.0, 0.0},
+            {16.0, 0.0, 16.0, 0.0, 16.0, 12.0, 0.0, 0.0, 1.0});
+        const auto cam1_ok = encode_calib_proto(
+            "cam1_optical", 16, 12, "kannala_brandt", {-0.05, 0.01, 0.0, 0.0},
+            {8.0, 0.0, 8.0, 0.0, 8.0, 6.0, 0.0, 0.0, 1.0});
+        // Multi-hop graph: rig_base -> imu_body (t=[0.1,0,0], R=I),
+        //                  rig_base -> cam0_optical (t=[0.2,0,0], R=I),
+        //                  rig_base -> cam1_optical (t=[-0.1,0,0], R=Rz(90deg)).
+        // Expected T_cam0_imu = T_cam0_rig * T_rig_imu -> t = [-0.1, 0, 0], R = I.
+        // Expected T_cam1_imu = T_cam1_rig * T_rig_imu -> R = Rz(-90deg), t = Rz(-90deg) * [0.2, 0, 0] = [0, -0.2, 0].
+        const double s45 = std::sin(std::numbers::pi / 4.0);
+        const std::vector<std::vector<uint8_t>> tf_multi_hop = {
+            encode_tf_proto("rig_base", "imu_body", {0.1, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}),
+            encode_tf_proto("rig_base", "cam0_optical", {0.2, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}),
+            encode_tf_proto("rig_base", "cam1_optical", {-0.1, 0.0, 0.0}, {0.0, 0.0, s45, s45}),
+        };
+
+        const auto tmp_ok = std::filesystem::temp_directory_path() / "test_slam_vi_multihop.mcap";
+        {
+            const auto bytes = make_mcap(cam0_ok, cam1_ok, tf_multi_hop);
+            std::ofstream out(lfs::core::native_fs::native_path(tmp_ok), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(bool(out));
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto meta_ok = readViMcapMetadata(tmp_ok);
+        ASSERT_NE(meta_ok.vi_mcap, nullptr);
+        EXPECT_TRUE(meta_ok.vi_mcap->cameras[0].has_intrinsics);
+        EXPECT_TRUE(meta_ok.vi_mcap->cameras[1].has_intrinsics);
+        EXPECT_TRUE(meta_ok.vi_mcap->cameras[0].has_extrinsics);
+        EXPECT_TRUE(meta_ok.vi_mcap->cameras[1].has_extrinsics);
+        // Strict 1-to-1 pairing must produce exactly 2 pairs (not 3 by reusing cam1 frame 0).
+        ASSERT_EQ(meta_ok.vi_mcap->pairs.size(), 2u);
+        EXPECT_NEAR(meta_ok.vi_mcap->cameras[0].t_cam_imu[0], -0.1, 1e-6);
+        EXPECT_NEAR(meta_ok.vi_mcap->cameras[0].t_cam_imu[1], 0.0, 1e-6);
+        EXPECT_NEAR(meta_ok.vi_mcap->cameras[1].t_cam_imu[0], 0.0, 1e-6);
+        EXPECT_NEAR(meta_ok.vi_mcap->cameras[1].t_cam_imu[1], -0.2, 1e-6);
+
+        // Build rig config: mixed resolution lenses preserved + strong negative k1 theta_max clamped below fold (< 1.15 rad).
+        const auto rig_opts = loadRecordingRigConfiguration(meta_ok, {}, 0);
+        EXPECT_EQ(rig_opts.cameras[0].image.output_width, 32);
+        EXPECT_EQ(rig_opts.cameras[0].image.output_height, 24);
+        EXPECT_EQ(rig_opts.cameras[1].image.output_width, 16);
+        EXPECT_EQ(rig_opts.cameras[1].image.output_height, 12);
+        EXPECT_LT(rig_opts.cameras[0].calibration.theta_max, 1.15);
+        EXPECT_NO_THROW((void)rig::RigFrontend(rig_opts));
+
+        // Verify ViMcapRigReader anchors start_time_ns at pair 0's header timestamp (zero-origin, never negative)
+        // and uses header timestamps for frame elapsed times (0.096 s vs 0.100 s log delta).
+        EXPECT_EQ(meta_ok.vi_mcap->start_time_ns, 499'992'000'000ULL);
+        ViMcapRigReader reader(meta_ok.vi_mcap, 0, std::stop_token{});
+        RigVideoFrame f0, f1;
+        ASSERT_TRUE(reader.next(f0));
+        EXPECT_NEAR(f0.timestamp, 0.0, 1e-6);
+        EXPECT_EQ(f0.reader_source_frame_index, 0u);
+        ASSERT_TRUE(reader.next(f1));
+        EXPECT_NEAR(f1.timestamp, 0.096, 1e-4);
+        EXPECT_EQ(f1.reader_source_frame_index, 1u);
+
+        std::error_code ec;
+        std::filesystem::remove(tmp_ok, ec);
+
+        // Case 1b: Common-parent /tf fallback when body frame is not named "imu*" (e.g. body -> cam0/cam1).
+        const std::vector<std::vector<uint8_t>> tf_body_parent = {
+            encode_tf_proto("body", "cam0_optical", {0.05, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}),
+            encode_tf_proto("body", "cam1_optical", {-0.05, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}),
+        };
+        const auto tmp_body = std::filesystem::temp_directory_path() / "test_slam_vi_body_tf.mcap";
+        {
+            const auto bytes = make_mcap(cam0_ok, cam1_ok, tf_body_parent);
+            std::ofstream out(lfs::core::native_fs::native_path(tmp_body), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(bool(out));
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto meta_body = readViMcapMetadata(tmp_body);
+        ASSERT_NE(meta_body.vi_mcap, nullptr);
+        EXPECT_TRUE(meta_body.vi_mcap->cameras[0].has_extrinsics);
+        EXPECT_TRUE(meta_body.vi_mcap->cameras[1].has_extrinsics);
+        EXPECT_NEAR(meta_body.vi_mcap->cameras[0].t_cam_imu[0], -0.05, 1e-6);
+        EXPECT_NEAR(meta_body.vi_mcap->cameras[1].t_cam_imu[0], 0.05, 1e-6);
+        std::filesystem::remove(tmp_body, ec);
+
+        // Case 2: Non-fisheye distortion_model ("plumb_bob") must be rejected rather than misinterpreted as equidistant.
+        const auto cam0_plumb = encode_calib_proto(
+            "cam0_optical", 32, 24, "plumb_bob", {-0.25, 0.08, 0.001, -0.001},
+            {16.0, 0.0, 16.0, 0.0, 16.0, 12.0, 0.0, 0.0, 1.0});
+        const auto tmp_bad_dist = std::filesystem::temp_directory_path() / "test_slam_vi_plumbbob.mcap";
+        {
+            const auto bytes = make_mcap(cam0_plumb, cam1_ok, tf_multi_hop);
+            std::ofstream out(lfs::core::native_fs::native_path(tmp_bad_dist), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(bool(out));
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto meta_bad_dist = readViMcapMetadata(tmp_bad_dist);
+        ASSERT_NE(meta_bad_dist.vi_mcap, nullptr);
+        EXPECT_FALSE(meta_bad_dist.vi_mcap->cameras[0].has_intrinsics);
+        EXPECT_THROW((void)loadRecordingRigConfiguration(meta_bad_dist, {}, 0), std::invalid_argument);
+        std::filesystem::remove(tmp_bad_dist, ec);
+
+        // Case 3: Missing /tf extrinsics must throw from loadRecordingRigConfiguration instead of fabricating identity baseline.
+        const auto tmp_no_tf = std::filesystem::temp_directory_path() / "test_slam_vi_notf.mcap";
+        {
+            const auto bytes = make_mcap(cam0_ok, cam1_ok, {});
+            std::ofstream out(lfs::core::native_fs::native_path(tmp_no_tf), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(bool(out));
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto meta_no_tf = readViMcapMetadata(tmp_no_tf);
+        ASSERT_NE(meta_no_tf.vi_mcap, nullptr);
+        EXPECT_FALSE(meta_no_tf.vi_mcap->cameras[0].has_extrinsics);
+        EXPECT_THROW((void)loadRecordingRigConfiguration(meta_no_tf, {}, 0), std::invalid_argument);
+        std::filesystem::remove(tmp_no_tf, ec);
     }
 
 } // namespace lfs::slam

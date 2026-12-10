@@ -959,10 +959,6 @@ body {
     background-color: transparent;
 }
 
-.icon-btn.disabled img {
-    image-color: rgba(255, 255, 255, 95);
-}
-
 .viewport-export-fields {
     display: flex;
     align-items: center;
@@ -2388,8 +2384,6 @@ body {
     box-sizing: border-box;
     padding: 4dp 8dp;
 
-    background-color: rgba(20, 23, 28, 160);
-    color: rgba(255, 255, 255, 210);
     font-size: 12dp;
     white-space: nowrap;
     overflow: hidden;
