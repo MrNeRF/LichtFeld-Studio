@@ -21,14 +21,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -400,10 +407,6 @@ namespace lfs::slam {
         cam_frames.reserve(1400);
         std::vector<CapturedRigPair> rig_pairs;
         rig_pairs.reserve(700);
-        std::array<PreviewImageBuffer, 2> latest_previews;
-        std::array<std::vector<uint8_t>, 2> latest_live_masks;
-        std::array<int, 2> latest_live_mask_w{0, 0};
-        std::array<int, 2> latest_live_mask_h{0, 0};
         std::array<std::vector<uint8_t>, 2> precomputed_circle_lowres;
         for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
             const int lw = params.preview_max_dim;
@@ -437,51 +440,378 @@ namespace lfs::slam {
         double last_kept_time_s = -1e9;
         size_t skipped_range_pairs = 0;
 
-        std::array<LiveLensMatchRef, 2> live_match_ref;
-        std::unique_ptr<TensorSift> live_sift_extractor;
-        bool live_sift_disabled = false;
+        struct LiveLensColorSnapshot {
+            PreviewImageBuffer preview;
+            std::vector<uint8_t> lowres_mask;
+            int mask_w = 0;
+            int mask_h = 0;
+        };
 
-        auto stageAndDecodePreview = [&](const size_t pair_idx, const uint64_t source_pair_idx,
-                                         const size_t lens_idx, const uint64_t source_frame_idx,
-                                         const Ros1CompressedImage& msg) -> size_t {
-            const auto jpg_path = ensureStageDir() / std::format("rig_{:012}_lens{}.jpg", source_pair_idx, lens_idx + 1);
-            {
-                std::ofstream out(lfs::core::native_fs::native_path(jpg_path), std::ios::binary);
-                if (!out)
-                    throw std::runtime_error("Cannot create staged camera image: " + core::path_to_utf8(jpg_path));
-                out.write(reinterpret_cast<const char*>(msg.data.data()), static_cast<std::streamsize>(msg.data.size()));
-                out.flush();
-                if (!out)
-                    throw std::runtime_error("Failed writing staged camera image: " + core::path_to_utf8(jpg_path));
+        std::mutex live_color_mtx;
+        std::array<std::shared_ptr<const LiveLensColorSnapshot>, 2> latest_live_color;
+        std::array<size_t, 2> latest_live_color_cf_idx{0, 0};
+
+        // Drop-oldest background GPU SIFT feature-match preview worker (interactive GUI only).
+        // Keeps live side-by-side match thumbnails responsive while taking 0 ms on the SLAM thread.
+        struct AsyncLiveMatchWorker {
+            struct Job {
+                size_t lens_idx = 0;
+                size_t pair_idx = 0;
+                uint64_t source_frame_index = 0;
+                PreviewImageBuffer preview;
+                bool valid = false;
+            };
+
+            const TersusMvpS1Capture& cap;
+            const std::vector<rig::LensCalibration>& rig_cals;
+            const CaptureMaskSpec* capture_masks = nullptr;
+            std::mutex in_mtx;
+            std::condition_variable in_cv;
+            std::array<Job, 2> pending{};
+            bool stopping = false;
+
+            std::mutex out_mtx;
+            core::Tensor preview_left;
+            core::Tensor preview_right;
+            bool has_left = false;
+            bool has_right = false;
+            size_t features = 0;
+            size_t masked_rejected_delta = 0;
+            size_t masked_in_mask_delta = 0;
+
+            std::jthread worker;
+
+            AsyncLiveMatchWorker(const TersusMvpS1Capture& cap_in,
+                                 const std::vector<rig::LensCalibration>& rig_cals_in,
+                                 const CaptureMaskSpec* masks_in,
+                                 const bool enabled)
+                : cap(cap_in), rig_cals(rig_cals_in), capture_masks(masks_in) {
+                if (!enabled)
+                    return;
+                worker = std::jthread([this] { run(); });
             }
 
+            ~AsyncLiveMatchWorker() { stopAndJoin(); }
+
+            void submit(const size_t lens_idx, const size_t pair_idx, const uint64_t src_idx,
+                        PreviewImageBuffer prev) {
+                if (!worker.joinable() || lens_idx >= 2)
+                    return;
+                {
+                    std::lock_guard lock(in_mtx);
+                    if (stopping)
+                        return;
+                    pending[lens_idx] = Job{lens_idx, pair_idx, src_idx, std::move(prev), true};
+                }
+                in_cv.notify_one();
+            }
+
+            void applyTo(Snapshot& state) {
+                std::lock_guard lock(out_mtx);
+                if (has_left) {
+                    state.preview = std::move(preview_left);
+                    has_left = false;
+                }
+                if (has_right) {
+                    state.preview_right = std::move(preview_right);
+                    has_right = false;
+                }
+                if (features > 0)
+                    state.features = features;
+                state.masked_keypoints_rejected += masked_rejected_delta;
+                state.masked_keypoints_in_mask += masked_in_mask_delta;
+                masked_rejected_delta = 0;
+                masked_in_mask_delta = 0;
+            }
+
+            void stopAndJoin() {
+                if (!worker.joinable())
+                    return;
+                {
+                    std::lock_guard lock(in_mtx);
+                    stopping = true;
+                }
+                in_cv.notify_all();
+                worker.join();
+            }
+
+        private:
+            void run() {
+                std::array<LiveLensMatchRef, 2> refs;
+                std::unique_ptr<TensorSift> sift;
+                bool sift_disabled = false;
+                while (true) {
+                    Job job;
+                    {
+                        std::unique_lock lock(in_mtx);
+                        in_cv.wait(lock, [&] { return stopping || pending[0].valid || pending[1].valid; });
+                        if (stopping)
+                            break;
+                        const size_t slot = pending[0].valid ? 0 : 1;
+                        job = std::move(pending[slot]);
+                        pending[slot].valid = false;
+                    }
+                    if (!job.valid || job.lens_idx >= cap.cameras.size() || job.lens_idx >= rig_cals.size())
+                        continue;
+                    Snapshot scratch;
+                    updateLiveFeatureMatchPreview(
+                        job.lens_idx, job.pair_idx, job.source_frame_index, job.preview,
+                        cap.cameras[job.lens_idx], rig_cals[job.lens_idx],
+                        capture_masks, sift, sift_disabled, refs, scratch);
+                    std::lock_guard lock(out_mtx);
+                    if (job.lens_idx == 0 && scratch.preview.is_valid()) {
+                        preview_left = std::move(scratch.preview);
+                        has_left = true;
+                    } else if (job.lens_idx == 1 && scratch.preview_right.is_valid()) {
+                        preview_right = std::move(scratch.preview_right);
+                        has_right = true;
+                    }
+                    if (scratch.features > 0)
+                        features = scratch.features;
+                    masked_rejected_delta += scratch.masked_keypoints_rejected;
+                    masked_in_mask_delta += scratch.masked_keypoints_in_mask;
+                }
+                sift.reset();
+            }
+        };
+
+        AsyncLiveMatchWorker live_match_worker(cap, rig_cals, capture_masks, options.realtime);
+
+        // Bounded background worker pool for staging kept camera JPEGs to disk and decoding
+        // 364px previews directly from RAM (overlaps disk writes & libjpeg DCT with LiDAR IESKF).
+        struct AsyncCameraStagePool {
+            struct Job {
+                size_t cf_idx = 0;
+                size_t pair_idx = 0;
+                size_t lens_idx = 0;
+                uint64_t source_frame_index = 0;
+                std::filesystem::path jpg_path;
+                std::vector<uint8_t> jpeg_bytes;
+                Eigen::Matrix3d R_WC = Eigen::Matrix3d::Identity();
+                Eigen::Vector3d C_W = Eigen::Vector3d::Zero();
+            };
+
+            size_t max_queued = 24;
+            int preview_max_dim = 364;
+            const std::array<std::vector<uint8_t>, 2>& circle_lowres;
+            const CaptureMaskSpec* capture_masks = nullptr;
+            std::mutex& live_color_mtx_ref;
+            std::array<std::shared_ptr<const LiveLensColorSnapshot>, 2>& latest_live_color_ref;
+            std::array<size_t, 2>& latest_live_color_cf_idx_ref;
+            AsyncLiveMatchWorker& match_worker;
+
+            std::mutex q_mtx;
+            std::condition_variable q_cv;
+            std::deque<Job> queue;
+            bool draining = false;
+            bool cancelled = false;
+            std::exception_ptr first_error;
+
+            std::mutex res_mtx;
+            std::vector<std::pair<size_t, PreviewImageBuffer>> decoded_previews;
+
+            std::vector<std::jthread> workers;
+
+            AsyncCameraStagePool(
+                const int max_dim,
+                const std::array<std::vector<uint8_t>, 2>& circle_in,
+                const CaptureMaskSpec* masks_in,
+                std::mutex& color_mtx_in,
+                std::array<std::shared_ptr<const LiveLensColorSnapshot>, 2>& live_color_in,
+                std::array<size_t, 2>& live_cf_idx_in,
+                AsyncLiveMatchWorker& match_worker_in)
+                : preview_max_dim(max_dim),
+                  circle_lowres(circle_in),
+                  capture_masks(masks_in),
+                  live_color_mtx_ref(color_mtx_in),
+                  latest_live_color_ref(live_color_in),
+                  latest_live_color_cf_idx_ref(live_cf_idx_in),
+                  match_worker(match_worker_in) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const size_t n_workers = std::clamp<size_t>(hw >= 8 ? 3 : 2, 1, 3);
+                workers.reserve(n_workers);
+                for (size_t i = 0; i < n_workers; ++i)
+                    workers.emplace_back([this] { runWorker(); });
+            }
+
+            ~AsyncCameraStagePool() { finish(true); }
+
+            void submit(Job job) {
+                std::unique_lock lock(q_mtx);
+                q_cv.wait(lock, [&] { return queue.size() < max_queued || cancelled || draining; });
+                if (first_error)
+                    std::rethrow_exception(first_error);
+                if (cancelled || draining)
+                    return;
+                queue.push_back(std::move(job));
+                lock.unlock();
+                q_cv.notify_one();
+            }
+
+            void finish(const bool cancel_pending) {
+                if (workers.empty())
+                    return;
+                {
+                    std::lock_guard lock(q_mtx);
+                    if (cancel_pending) {
+                        cancelled = true;
+                        queue.clear();
+                    } else {
+                        draining = true;
+                    }
+                }
+                q_cv.notify_all();
+                for (auto& w : workers) {
+                    if (w.joinable())
+                        w.join();
+                }
+                workers.clear();
+            }
+
+            void rethrowIfFailed() const {
+                if (first_error)
+                    std::rethrow_exception(first_error);
+            }
+
+        private:
+            void runWorker() {
+                while (true) {
+                    Job job;
+                    {
+                        std::unique_lock lock(q_mtx);
+                        q_cv.wait(lock, [&] { return !queue.empty() || draining || cancelled; });
+                        if (cancelled)
+                            break;
+                        if (queue.empty()) {
+                            if (draining)
+                                break;
+                            continue;
+                        }
+                        job = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                    q_cv.notify_one();
+
+                    try {
+                        {
+                            std::ofstream out(lfs::core::native_fs::native_path(job.jpg_path), std::ios::binary);
+                            if (!out) {
+                                throw std::runtime_error(
+                                    "Cannot create staged camera image: " + core::path_to_utf8(job.jpg_path));
+                            }
+                            out.write(reinterpret_cast<const char*>(job.jpeg_bytes.data()),
+                                      static_cast<std::streamsize>(job.jpeg_bytes.size()));
+                            if (!out) {
+                                throw std::runtime_error(
+                                    "Failed writing staged camera image: " + core::path_to_utf8(job.jpg_path));
+                            }
+                        }
+
+                        PreviewImageBuffer decoded;
+                        decoded.R_WC = job.R_WC;
+                        decoded.C_W = job.C_W;
+                        if (!job.jpeg_bytes.empty()) {
+                            auto [rgb_ptr, pw, ph, pc] = core::load_image_dct_preview_from_memory(
+                                job.jpeg_bytes.data(), job.jpeg_bytes.size(), preview_max_dim);
+                            if (rgb_ptr && pw > 0 && ph > 0 && pc >= 3) {
+                                decoded.width = pw;
+                                decoded.height = ph;
+                                decoded.rgb.resize(size_t(pw) * size_t(ph) * 3);
+                                if (pc == 3) {
+                                    std::memcpy(decoded.rgb.data(), rgb_ptr, decoded.rgb.size());
+                                } else {
+                                    for (size_t i = 0, n = size_t(pw) * size_t(ph); i < n; ++i) {
+                                        decoded.rgb[3 * i + 0] = rgb_ptr[pc * i + 0];
+                                        decoded.rgb[3 * i + 1] = rgb_ptr[pc * i + 1];
+                                        decoded.rgb[3 * i + 2] = rgb_ptr[pc * i + 2];
+                                    }
+                                }
+                            }
+                            if (rgb_ptr)
+                                core::free_image(rgb_ptr);
+                        }
+
+                        // Publish decoded preview for live colorization & drop-oldest SIFT preview.
+                        if (decoded.width > 0 && decoded.height > 0 && job.lens_idx < 2) {
+                            auto snap = std::make_shared<LiveLensColorSnapshot>();
+                            snap->preview = decoded;
+                            const int lw = decoded.width;
+                            const int lh = decoded.height;
+                            const auto& base_circle =
+                                (lw == preview_max_dim && lh == preview_max_dim)
+                                    ? circle_lowres[job.lens_idx]
+                                    : std::vector<uint8_t>{};
+                            if (capture_masks) {
+                                snap->lowres_mask = capture_masks->composeLowresValidMask(
+                                    job.lens_idx, job.source_frame_index, lw, lh, base_circle);
+                            } else {
+                                snap->lowres_mask = base_circle;
+                            }
+                            snap->mask_w = lw;
+                            snap->mask_h = lh;
+                            bool newer = false;
+                            {
+                                std::lock_guard lock(live_color_mtx_ref);
+                                if (!latest_live_color_ref[job.lens_idx] ||
+                                    job.cf_idx >= latest_live_color_cf_idx_ref[job.lens_idx]) {
+                                    latest_live_color_ref[job.lens_idx] = snap;
+                                    latest_live_color_cf_idx_ref[job.lens_idx] = job.cf_idx;
+                                    newer = true;
+                                }
+                            }
+                            if (newer)
+                                match_worker.submit(job.lens_idx, job.pair_idx, job.source_frame_index, decoded);
+                        }
+
+                        {
+                            std::lock_guard lock(res_mtx);
+                            decoded_previews.emplace_back(job.cf_idx, std::move(decoded));
+                        }
+                    } catch (...) {
+                        // LFS-CENSUS-OK(empty-catch): forward camera staging exception to caller via std::exception_ptr
+                        std::lock_guard lock(q_mtx);
+                        if (!first_error)
+                            first_error = std::current_exception();
+                        cancelled = true;
+                        queue.clear();
+                        q_cv.notify_all();
+                        break;
+                    }
+                }
+            }
+        };
+
+        AsyncCameraStagePool camera_stage_pool(
+            params.preview_max_dim, precomputed_circle_lowres, capture_masks,
+            live_color_mtx, latest_live_color, latest_live_color_cf_idx, live_match_worker);
+
+        auto enqueueStageAndDecode = [&](const size_t pair_idx, const uint64_t source_pair_idx,
+                                         const size_t lens_idx, const uint64_t source_frame_idx,
+                                         const Eigen::Matrix3d& R_wc, const Eigen::Vector3d& C_w,
+                                         Ros1CompressedImage&& msg) -> size_t {
+            const auto jpg_path = ensureStageDir() / std::format("rig_{:012}_lens{}.jpg", source_pair_idx, lens_idx + 1);
             CapturedCameraFrame cf;
             cf.pair_index = pair_idx;
             cf.source_frame_index = source_frame_idx;
             cf.lens_index = lens_idx;
             cf.timestamp_ns = msg.timestamp_ns;
             cf.staged_jpg_path = jpg_path;
-
-            auto [rgb_ptr, pw, ph, pc] = core::load_image_dct_preview(jpg_path, params.preview_max_dim);
-            if (rgb_ptr && pw > 0 && ph > 0 && pc >= 3) {
-                cf.preview.width = pw;
-                cf.preview.height = ph;
-                cf.preview.rgb.resize(size_t(pw) * size_t(ph) * 3);
-                if (pc == 3) {
-                    std::memcpy(cf.preview.rgb.data(), rgb_ptr, cf.preview.rgb.size());
-                } else {
-                    for (size_t i = 0, n = size_t(pw) * size_t(ph); i < n; ++i) {
-                        cf.preview.rgb[3 * i + 0] = rgb_ptr[pc * i + 0];
-                        cf.preview.rgb[3 * i + 1] = rgb_ptr[pc * i + 1];
-                        cf.preview.rgb[3 * i + 2] = rgb_ptr[pc * i + 2];
-                    }
-                }
-            }
-            if (rgb_ptr)
-                core::free_image(rgb_ptr);
+            cf.preview.R_WC = R_wc;
+            cf.preview.C_W = C_w;
 
             const size_t idx = cam_frames.size();
             cam_frames.push_back(std::move(cf));
+
+            AsyncCameraStagePool::Job job;
+            job.cf_idx = idx;
+            job.pair_idx = pair_idx;
+            job.lens_idx = lens_idx;
+            job.source_frame_index = source_frame_idx;
+            job.jpg_path = jpg_path;
+            job.jpeg_bytes = std::move(msg.data);
+            job.R_WC = R_wc;
+            job.C_W = C_w;
+            camera_stage_pool.submit(std::move(job));
             return idx;
         };
 
@@ -563,56 +893,24 @@ namespace lfs::slam {
                 last_kept_R = rp.R_WI_lidar;
                 last_kept_time_s = pair_rel_t;
 
-                std::array<bool, 2> updated_lens = {false, false};
-                std::array<uint64_t, 2> updated_src_idx = {0, 0};
-                auto attach = [&](const PendingCam& pc_item) {
-                    const size_t cf_idx = stageAndDecodePreview(
-                        pidx, rp.source_pair_index, pc_item.lens, pc_item.source_frame_index, pc_item.msg);
-                    rp.cam_frame_idx[pc_item.lens] = cf_idx;
-                    auto& cf = cam_frames[cf_idx];
+                auto attach = [&](PendingCam& pc_item) {
                     Eigen::Matrix3d R_wi = rp.R_WI_lidar;
                     Eigen::Vector3d p_wi = rp.p_WI_lidar;
                     (void)interpolatePose(continuous_poses, pc_item.msg.timestamp_ns, R_wi, p_wi,
                                           params.pose_interp_tolerance_ns);
                     const auto& cam = cap.cameras[pc_item.lens];
-                    cf.preview.R_WC = R_wi * cam.R_cam_imu.transpose();
-                    cf.preview.C_W = p_wi - cf.preview.R_WC * cam.t_cam_imu;
-                    latest_previews[pc_item.lens] = cf.preview;
-                    if (cf.preview.width > 0 && cf.preview.height > 0) {
-                        const int lw = cf.preview.width;
-                        const int lh = cf.preview.height;
-                        const auto& base_circle =
-                            (lw == params.preview_max_dim && lh == params.preview_max_dim)
-                                ? precomputed_circle_lowres[pc_item.lens]
-                                : std::vector<uint8_t>{};
-                        if (capture_masks) {
-                            latest_live_masks[pc_item.lens] = capture_masks->composeLowresValidMask(
-                                pc_item.lens, cf.source_frame_index, lw, lh, base_circle);
-                        } else {
-                            latest_live_masks[pc_item.lens] = base_circle;
-                        }
-                        latest_live_mask_w[pc_item.lens] = lw;
-                        latest_live_mask_h[pc_item.lens] = lh;
-                    }
-                    updated_lens[pc_item.lens] = true;
-                    updated_src_idx[pc_item.lens] = cf.source_frame_index;
+                    const Eigen::Matrix3d R_wc = R_wi * cam.R_cam_imu.transpose();
+                    const Eigen::Vector3d C_w = p_wi - R_wc * cam.t_cam_imu;
+                    const size_t cf_idx = enqueueStageAndDecode(
+                        pidx, rp.source_pair_index, pc_item.lens, pc_item.source_frame_index,
+                        R_wc, C_w, std::move(pc_item.msg));
+                    rp.cam_frame_idx[pc_item.lens] = cf_idx;
                 };
                 attach(first);
                 if (partner)
                     attach(*partner);
 
                 rig_pairs.push_back(std::move(rp));
-
-                // Update live side-by-side feature-matching preview in interactive GUI runs only (skip in headless).
-                if (options.realtime) {
-                    for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
-                        if (updated_lens[l] && !latest_previews[l].rgb.empty()) {
-                            updateLiveFeatureMatchPreview(
-                                l, pidx, updated_src_idx[l], latest_previews[l], cap.cameras[l], rig_cals[l],
-                                capture_masks, live_sift_extractor, live_sift_disabled, live_match_ref, state);
-                        }
-                    }
-                }
             }
         };
 
@@ -784,18 +1082,26 @@ namespace lfs::slam {
                 dense_world.reserve(dense_sample.size());
                 for (const auto& pb : dense_sample)
                     dense_world.push_back(nav.R * pb + nav.p);
+                std::array<std::shared_ptr<const LiveLensColorSnapshot>, 2> color_snaps;
+                {
+                    std::lock_guard lock(live_color_mtx);
+                    color_snaps = latest_live_color;
+                }
                 const bool has_cam_preview =
-                    (!cap.cameras.empty() && !latest_previews[0].rgb.empty()) ||
-                    (cap.cameras.size() > 1 && !latest_previews[1].rgb.empty());
+                    (!cap.cameras.empty() && color_snaps[0] && !color_snaps[0]->preview.rgb.empty()) ||
+                    (cap.cameras.size() > 1 && color_snaps[1] && !color_snaps[1]->preview.rgb.empty());
                 live_dense_cloud.insertScan(
                     dense_world, nav.p,
                     [&](const Eigen::Vector3d& pw, Eigen::Vector3f& col_sum, float& col_weight) {
                         for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
+                            const auto& snap = color_snaps[l];
+                            if (!snap || snap->preview.rgb.empty())
+                                continue;
                             Eigen::Vector3f rgb;
                             float w = 0.0f;
-                            const uint8_t* lm = latest_live_masks[l].empty() ? nullptr : latest_live_masks[l].data();
-                            if (sampleColorFromImage(latest_previews[l], cap.cameras[l], pw,
-                                                     lm, latest_live_mask_w[l], latest_live_mask_h[l], rgb, w)) {
+                            const uint8_t* lm = snap->lowres_mask.empty() ? nullptr : snap->lowres_mask.data();
+                            if (sampleColorFromImage(snap->preview, cap.cameras[l], pw,
+                                                     lm, snap->mask_w, snap->mask_h, rgb, w)) {
                                 col_sum += w * rgb;
                                 col_weight += w;
                             }
@@ -893,10 +1199,11 @@ namespace lfs::slam {
 
             const auto now = Clock::now();
             const double since_pub = std::chrono::duration<double>(now - last_publish_wall).count();
-            if (scans_processed == 3 || since_pub >= 0.25) {
+            if (scans_processed == 3 || since_pub >= 0.05) {
                 ++state.map_version;
                 publishLiveCamerasAndTrajectory(nav.R, nav.p, rel_t);
                 live_dense_cloud.publishToSnapshot(state);
+                live_match_worker.applyTo(state);
                 state.depth_message = std::format(
                     "Live LiDAR fusion: {} voxels ({:.1f} cm), {} loops",
                     live_dense_cloud.emittedCount(), live_dense_cloud.voxelSize() * 100.0, state.loop_closures);
@@ -982,12 +1289,25 @@ namespace lfs::slam {
         active_kf_acc.release();
 
         if (stop.stop_requested()) {
+            camera_stage_pool.finish(true);
+            live_match_worker.stopAndJoin();
             finalizeCancelled();
             return;
         }
 
         if (!continuous_poses.empty())
             flushPendingCameras(continuous_poses.back().t_ns + params.pose_interp_tolerance_ns, true);
+
+        // Drain all staged JPEG writes & in-memory DCT decodes, then stop live SIFT preview cleanly.
+        camera_stage_pool.finish(false);
+        camera_stage_pool.rethrowIfFailed();
+        for (auto& [cf_idx, decoded] : camera_stage_pool.decoded_previews) {
+            if (cf_idx < cam_frames.size())
+                cam_frames[cf_idx].preview = std::move(decoded);
+        }
+        camera_stage_pool.decoded_previews.clear();
+        live_match_worker.stopAndJoin();
+        live_match_worker.applyTo(state);
 
         if (lidar_kfs.empty()) {
             state.preview = {};
@@ -1020,7 +1340,7 @@ namespace lfs::slam {
                      grav.tilt_deg, grav.samples_used);
         }
 
-        // Stage 3: Global multi-submap loop closure sweep (Pass 1 + conditional Pass 2) + 6-DOF PGO.
+        // Stage 3: Parallel global multi-submap loop closure sweep (Pass 1 + conditional Pass 2) + 6-DOF PGO.
         auto runGlobalLoopSweep = [&](const int pass_idx) -> size_t {
             if (lidar_kfs.size() < 25 || stop.stop_requested())
                 return 0;
@@ -1033,23 +1353,45 @@ namespace lfs::slam {
                 return false;
             };
 
-            size_t added = 0;
-            for (size_t cur_id = 20; cur_id < lidar_kfs.size() && !stop.stop_requested(); cur_id += 2) {
-                if (hasNearLoopTo(cur_id))
-                    continue;
+            std::vector<size_t> cand_ids;
+            for (size_t cur_id = 20; cur_id < lidar_kfs.size(); cur_id += 2) {
+                if (!hasNearLoopTo(cur_id))
+                    cand_ids.push_back(cur_id);
+            }
+            if (cand_ids.empty())
+                return 0;
+
+            struct SweepOut {
+                std::optional<PoseGraphEdge> edge;
                 IcpResult icp;
                 bool had_cand = false;
-                if (auto edge = tryLoopClosure(lidar_kfs, cur_id, 20, 16.0, &icp, &had_cand, 8.0, 8.0)) {
-                    pg_edges.push_back(*edge);
-                    loop_pairs_found.emplace_back(edge->from, edge->to);
+            };
+            std::vector<SweepOut> results(cand_ids.size());
+
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, cand_ids.size()), [&](const tbb::blocked_range<size_t>& r) {
+                for (size_t i = r.begin(); i < r.end(); ++i) {
+                    if (stop.stop_requested())
+                        return;
+                    results[i].edge = tryLoopClosure(
+                        lidar_kfs, cand_ids[i], 20, 16.0, &results[i].icp, &results[i].had_cand, 8.0, 8.0);
+                }
+            });
+
+            size_t added = 0;
+            for (size_t i = 0; i < cand_ids.size(); ++i) {
+                if (results[i].had_cand) {
+                    ++state.loop_checks;
+                    ++state.loop_candidates;
+                }
+                if (results[i].edge && !hasNearLoopTo(cand_ids[i])) {
+                    const auto& edge = *results[i].edge;
+                    const auto& icp = results[i].icp;
+                    pg_edges.push_back(edge);
+                    loop_pairs_found.emplace_back(edge.from, edge.to);
                     ++state.loop_closures;
                     ++added;
                     LOG_INFO("Global LiDAR loop closure (pass {}): kf {} <-> kf {} (inliers={} {:.1f}%, med={:.3f}m)",
-                             pass_idx, edge->from, edge->to, icp.inliers, 100.0 * icp.inlier_ratio, icp.median_res);
-                }
-                if (had_cand) {
-                    ++state.loop_checks;
-                    ++state.loop_candidates;
+                             pass_idx, edge.from, edge.to, icp.inliers, 100.0 * icp.inlier_ratio, icp.median_res);
                 }
             }
             return added;
@@ -1132,8 +1474,7 @@ namespace lfs::slam {
             }
         }
 
-        // Release live-preview SIFT singleton before high-res BA extractor.
-        live_sift_extractor.reset();
+        // Live-preview SIFT worker was already stopped & joined before Stage 3.
 
         // Stage 4: Build per-lens fisheye, rim occluder, and unified per-frame masks.
         std::array<core::Tensor, 2> native_masks;
@@ -1352,7 +1693,7 @@ namespace lfs::slam {
         }
 
         auto accumulateVoxelColor = [&](ColorVoxel& v, const Eigen::Vector3d& pw, const size_t p0, const size_t p1) {
-            if (rig_pairs.empty())
+            if (rig_pairs.empty() || v.col_weight >= 4.0f)
                 return;
             for (size_t pi = p0; pi <= p1 && pi < rig_pairs.size(); ++pi) {
                 for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {

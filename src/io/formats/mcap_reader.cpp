@@ -8,12 +8,17 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace lfs::io {
@@ -97,7 +102,12 @@ namespace lfs::io {
             uint64_t publish_time_ns = 0;
         };
 
-        DecodedChunk readAndDecodeChunk(std::ifstream& input, const uint64_t file_size, const McapChunkIndex& ci) {
+        DecodedChunk readAndDecodeChunk(
+            std::ifstream& input,
+            const uint64_t file_size,
+            const McapChunkIndex& ci,
+            ZSTD_DCtx* const dctx = nullptr,
+            std::vector<uint8_t>* const raw_scratch = nullptr) {
             if (ci.chunk_length < 9 ||
                 ci.chunk_start_offset > file_size ||
                 ci.chunk_length > file_size - ci.chunk_start_offset) {
@@ -123,7 +133,9 @@ namespace lfs::io {
             if (rlen != expected_body_len || rlen > kMaxChunkBytes)
                 throw std::runtime_error("MCAP chunk record length does not match chunk index");
 
-            std::vector<uint8_t> raw_chunk(static_cast<size_t>(rlen));
+            std::vector<uint8_t> local_raw;
+            std::vector<uint8_t>& raw_chunk = raw_scratch ? *raw_scratch : local_raw;
+            raw_chunk.resize(static_cast<size_t>(rlen));
             if (rlen > 0) {
                 input.read(reinterpret_cast<char*>(raw_chunk.data()), static_cast<std::streamsize>(rlen));
                 if (!input || static_cast<uint64_t>(input.gcount()) != rlen)
@@ -156,9 +168,11 @@ namespace lfs::io {
                 if (ci.uncompressed_size > 0 && uncomp_size != ci.uncompressed_size)
                     throw std::runtime_error("MCAP zstd chunk uncompressed_size disagrees with chunk index");
                 out.storage.resize(static_cast<size_t>(uncomp_size));
-                const size_t res = ZSTD_decompress(
-                    out.storage.data(), out.storage.size(),
-                    raw_chunk.data() + coff, static_cast<size_t>(recs_len));
+                const size_t res =
+                    dctx ? ZSTD_decompressDCtx(dctx, out.storage.data(), out.storage.size(),
+                                               raw_chunk.data() + coff, static_cast<size_t>(recs_len))
+                         : ZSTD_decompress(out.storage.data(), out.storage.size(),
+                                           raw_chunk.data() + coff, static_cast<size_t>(recs_len));
                 if (ZSTD_isError(res)) {
                     throw std::runtime_error(std::string("ZSTD decompression failed in MCAP chunk: ") +
                                              ZSTD_getErrorName(res));
@@ -168,8 +182,14 @@ namespace lfs::io {
                 out.records_ptr = out.storage.data();
                 out.records_size = out.storage.size();
             } else if (compression.empty()) {
-                out.storage = std::move(raw_chunk);
-                out.records_ptr = out.storage.data() + coff;
+                if (raw_scratch) {
+                    out.storage.assign(raw_chunk.begin() + static_cast<std::ptrdiff_t>(coff),
+                                       raw_chunk.begin() + static_cast<std::ptrdiff_t>(coff + recs_len));
+                    out.records_ptr = out.storage.data();
+                } else {
+                    out.storage = std::move(raw_chunk);
+                    out.records_ptr = out.storage.data() + coff;
+                }
                 out.records_size = static_cast<size_t>(recs_len);
             } else {
                 throw std::runtime_error("Unsupported MCAP chunk compression: " + compression);
@@ -697,8 +717,18 @@ namespace lfs::io {
 
         // Group chunks whose [start_time_ns, end_time_ns] intervals overlap so messages across
         // overlapping chunks (and unsorted intra-chunk messages) are emitted in strict log_time order.
-        size_t idx = 0;
-        while (idx < summary.chunks.size() && !stop.stop_requested()) {
+        struct DecodedGroup {
+            std::vector<DecodedChunk> chunks;
+            std::vector<IndexedMessage> msgs;
+        };
+
+        auto decodeNextGroup = [&](std::ifstream& in,
+                                   ZSTD_DCtx* const dctx,
+                                   std::vector<uint8_t>& raw_scratch,
+                                   size_t& idx,
+                                   const std::function<bool()>& should_stop) -> std::optional<DecodedGroup> {
+            if (idx >= summary.chunks.size() || should_stop())
+                return std::nullopt;
             size_t group_end = idx + 1;
             uint64_t max_end_ns = summary.chunks[idx].end_time_ns;
             uint64_t est_bytes = std::max(summary.chunks[idx].uncompressed_size, summary.chunks[idx].chunk_length);
@@ -713,35 +743,131 @@ namespace lfs::io {
                 ++group_end;
             }
 
-            std::vector<DecodedChunk> group_chunks;
-            group_chunks.reserve(group_end - idx);
-            std::vector<IndexedMessage> msgs;
+            DecodedGroup group;
+            group.chunks.reserve(group_end - idx);
             for (size_t k = idx; k < group_end; ++k) {
-                if (stop.stop_requested())
-                    return;
-                auto decoded = readAndDecodeChunk(input, file_size, summary.chunks[k]);
-                const size_t slot = group_chunks.size();
-                group_chunks.push_back(std::move(decoded));
-                collectWantedMessages(group_chunks[slot], slot, channel_wanted, msgs);
+                if (should_stop())
+                    return std::nullopt;
+                auto decoded = readAndDecodeChunk(in, file_size, summary.chunks[k], dctx, &raw_scratch);
+                const size_t slot = group.chunks.size();
+                group.chunks.push_back(std::move(decoded));
+                collectWantedMessages(group.chunks[slot], slot, channel_wanted, group.msgs);
             }
 
-            std::stable_sort(msgs.begin(), msgs.end(), [](const IndexedMessage& a, const IndexedMessage& b) {
+            std::stable_sort(group.msgs.begin(), group.msgs.end(), [](const IndexedMessage& a, const IndexedMessage& b) {
                 return a.log_time_ns < b.log_time_ns;
             });
+            idx = group_end;
+            return group;
+        };
 
-            for (const auto& m : msgs) {
+        auto emitGroup = [&](const DecodedGroup& group) -> bool {
+            for (const auto& m : group.msgs) {
                 if (stop.stop_requested())
-                    return;
+                    return false;
                 McapMessageView view;
                 view.channel_id = m.channel_id;
                 view.sequence = m.sequence;
                 view.log_time_ns = m.log_time_ns;
                 view.publish_time_ns = m.publish_time_ns;
-                view.data = std::span<const uint8_t>(group_chunks[m.chunk_slot].records_ptr + m.data_offset, m.data_size);
+                view.data = std::span<const uint8_t>(
+                    group.chunks[m.chunk_slot].records_ptr + m.data_offset, m.data_size);
                 if (!callback(view))
+                    return false;
+            }
+            return true;
+        };
+
+        // Fast single-chunk path (avoids thread overhead on tiny recordings/tests).
+        if (summary.chunks.size() <= 1) {
+            std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+            std::vector<uint8_t> raw_scratch;
+            size_t idx = 0;
+            while (auto group = decodeNextGroup(input, dctx.get(), raw_scratch, idx,
+                                                [&] { return stop.stop_requested(); })) {
+                if (!emitGroup(*group))
                     return;
             }
-            idx = group_end;
+            return;
+        }
+
+        // Double-buffered background prefetch: overlaps disk I/O + zstd decompression + sorting
+        // with downstream SLAM processing while keeping bounded prefetch memory (<= 2 groups).
+        constexpr size_t kMaxBufferedGroups = 2;
+        std::mutex q_mtx;
+        std::condition_variable q_cv;
+        std::deque<DecodedGroup> ready_queue;
+        bool producer_done = false;
+        std::atomic<bool> consumer_stopped{false};
+        std::exception_ptr prod_error;
+
+        std::jthread producer([&] {
+            try {
+                std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+                std::vector<uint8_t> raw_scratch;
+                size_t idx = 0;
+                const auto should_stop = [&] {
+                    return stop.stop_requested() || consumer_stopped.load(std::memory_order_relaxed);
+                };
+                while (!should_stop()) {
+                    auto group = decodeNextGroup(input, dctx.get(), raw_scratch, idx, should_stop);
+                    if (!group)
+                        break;
+                    std::unique_lock lock(q_mtx);
+                    q_cv.wait(lock, [&] { return ready_queue.size() < kMaxBufferedGroups || should_stop(); });
+                    if (should_stop())
+                        break;
+                    ready_queue.push_back(std::move(*group));
+                    lock.unlock();
+                    q_cv.notify_one();
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): forward producer exception to caller via std::exception_ptr
+                std::lock_guard lock(q_mtx);
+                prod_error = std::current_exception();
+            }
+            {
+                std::lock_guard lock(q_mtx);
+                producer_done = true;
+            }
+            q_cv.notify_all();
+        });
+
+        // Ensure producer wakes and exits cleanly even if callback throws.
+        struct StopGuard {
+            std::atomic<bool>& flag;
+            std::mutex& mtx;
+            std::condition_variable& cv;
+            ~StopGuard() {
+                flag.store(true, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(mtx);
+                }
+                cv.notify_all();
+            }
+        } stop_guard{consumer_stopped, q_mtx, q_cv};
+
+        while (true) {
+            DecodedGroup group;
+            {
+                std::unique_lock lock(q_mtx);
+                q_cv.wait(lock, [&] {
+                    return !ready_queue.empty() || producer_done || stop.stop_requested();
+                });
+                if (ready_queue.empty()) {
+                    if (prod_error && !stop.stop_requested())
+                        std::rethrow_exception(prod_error);
+                    break;
+                }
+                group = std::move(ready_queue.front());
+                ready_queue.pop_front();
+            }
+            q_cv.notify_one();
+            if (!emitGroup(group)) {
+                consumer_stopped.store(true, std::memory_order_relaxed);
+                q_cv.notify_all();
+                break;
+            }
         }
     }
 

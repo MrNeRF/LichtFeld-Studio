@@ -20,7 +20,7 @@ SLAM_STEPS = (
     ("Refining poses", ("refining",)),
     ("Colouring cloud", ("colorizing",)),
 )
-SCENE_PUBLISH_INTERVAL_S = 0.25
+SCENE_PUBLISH_INTERVAL_S = 0.05
 SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
