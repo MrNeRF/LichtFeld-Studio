@@ -2228,12 +2228,14 @@ namespace lfs::vis {
             const void* idx_key = has_indices ? req.transform_indices->data_ptr() : nullptr;
             const lfs::core::DataType idx_dtype =
                 has_indices ? req.transform_indices->dtype() : lfs::core::DataType::Int32;
+            const bool idx_same_identity =
+                has_indices &&
+                binding(cache.transform_indices).buffer != VK_NULL_HANDLE &&
+                idx_key == cache.cached_transform_indices_ptr &&
+                idx_dtype == cache.cached_transform_indices_dtype;
             const bool indices_changed =
                 has_indices
-                    ? (binding(cache.transform_indices).buffer == VK_NULL_HANDLE ||
-                       idx_key != cache.cached_transform_indices_ptr ||
-                       idx_dtype != cache.cached_transform_indices_dtype ||
-                       cache.cached_transform_indices_count != n_points)
+                    ? (!idx_same_identity || cache.cached_transform_indices_count != n_points)
                     : (cache.cached_transform_indices_count != 0);
 
             const void* pos_key = req.positions->ptr<float>();
@@ -2365,10 +2367,14 @@ namespace lfs::vis {
                 }
 
                 if (need_idx_upload) {
+                    const bool idx_incremental =
+                        linear_incremental && idx_same_identity &&
+                        cache.cached_transform_indices_count <= n_points;
                     if (auto r = uploadPoints(cb, req.transform_indices->flatten(),
                                               lfs::core::DataType::Int32,
                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                              cache.transform_indices, "transform indices");
+                                              cache.transform_indices, "transform indices",
+                                              req.dirty_ranges, idx_incremental);
                         !r) {
                         return std::unexpected(std::string(r.error().detail()));
                     }

@@ -24,6 +24,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <slam/session.hpp>
@@ -725,6 +726,18 @@ namespace lfs::vis {
         double last_wave_tick_sec_ = -10.0;
         size_t wave_active_begin_ = 0;
         bool wave_needs_settle_pass_ = false;
+        std::deque<std::pair<size_t, double>> wave_cohorts_;
+
+        void advanceSettledWaveCohorts(const double now_s, const size_t total_points) noexcept {
+            while (!wave_cohorts_.empty() && now_s > wave_cohorts_.front().second) {
+                wave_active_begin_ = std::max(wave_active_begin_, std::min(wave_cohorts_.front().first, total_points));
+                wave_cohorts_.pop_front();
+            }
+            if (wave_cohorts_.empty()) {
+                wave_active_begin_ = total_points;
+                wave_needs_settle_pass_ = false;
+            }
+        }
 
         // Live loop-closure pulse rings & live camera pose state.
         size_t last_loop_closures_ = 0;
@@ -1011,7 +1024,8 @@ namespace lfs::vis {
                     depth_node->point_cloud->colors = src_cols_gpu;
                 }
                 if (depth_node->point_cloud->render_cache_revision)
-                    ++depth_node->point_cloud->render_cache_revision;
+                    depth_node->point_cloud->recordRenderDirtyRange(
+                        depth_node->point_cloud->render_cache_revision + 1, 0);
                 depth_node->payload_diverged = true;
                 mutated = true;
             }
@@ -1276,7 +1290,7 @@ namespace lfs::vis {
             if (wave_animating && depth_source_.is_valid() && depth_colors_source_.is_valid()) {
                 auto* depth_node = scene->getNodeByUuid(depth_);
                 const size_t n = depth_source_.shape()[0];
-                const double min_interval = n > 1500000 ? 0.11 : 0.065;
+                const double min_interval = 0.033;
                 if (depth_node && depth_node->point_cloud && n > 0 &&
                     depth_display_points_storage_.is_valid() && depth_display_colors_storage_.is_valid() &&
                     depth_display_points_storage_.shape()[0] >= n &&
@@ -1295,13 +1309,16 @@ namespace lfs::vis {
                                 : core::Tensor{};
                         runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n, elapsedSec());
                         if (depth_node->point_cloud->render_cache_revision)
-                            ++depth_node->point_cloud->render_cache_revision;
+                            depth_node->point_cloud->recordRenderDirtyRange(
+                                depth_node->point_cloud->render_cache_revision + 1, begin);
                         depth_node->payload_diverged = true;
                         scene->setPointCloudModified(true);
                         scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
                     }
                     last_wave_tick_sec_ = now_s;
+                    advanceSettledWaveCohorts(now_s, n);
                     if (now_s > wave_active_until_sec_) {
+                        wave_cohorts_.clear();
                         wave_active_begin_ = n;
                         wave_needs_settle_pass_ = false;
                     }
@@ -1318,7 +1335,17 @@ namespace lfs::vis {
             return active;
         }
 
-        bool updateTrajectory(const slam::Snapshot& snapshot, core::Scene* scene, bool& geometry_changed) {
+        struct TrajectorySyncState {
+            bool changed = false;
+            bool append = false;
+            size_t begin_vertex = 0;
+            size_t count = 0;
+            glm::dvec3 path_min{0.0};
+            glm::dvec3 path_max{0.0};
+        };
+
+        TrajectorySyncState updateTrajectoryState(const slam::Snapshot& snapshot, core::Scene* scene) {
+            TrajectorySyncState sync{};
             const auto poses = snapshot.trajectorySamples();
             bool same = poses.size() == trajectory_poses_.size();
             for (size_t i = 0; same && i < poses.size(); ++i)
@@ -1332,7 +1359,7 @@ namespace lfs::vis {
             } else if (same) {
                 trajectory_update_points_ = 0;
                 trajectory_upload_bytes_ = 0;
-                return false;
+                return sync;
             }
 
             const size_t begin_pose = append ? trajectory_poses_.size() : 0;
@@ -1398,7 +1425,7 @@ namespace lfs::vis {
             const auto delta = trajectory_publication_.since(
                 trajectory_cursor_sequence_, trajectory_cursor_generation_, trajectory_cursor_count_);
             if (delta.kind == TrajectoryDelta::Kind::Unchanged)
-                return false;
+                return sync;
             trajectory_cursor_sequence_ = delta.sequence;
             trajectory_cursor_generation_ = delta.generation;
             trajectory_cursor_count_ = count;
@@ -1416,35 +1443,51 @@ namespace lfs::vis {
                 has_path_bounds_ = true;
                 camera_span_ = std::max(glm::length(path_max - path_min), 1.0);
             }
+            sync.changed = true;
+            sync.append = (delta.kind == TrajectoryDelta::Kind::Append);
+            sync.begin_vertex = delta.begin;
+            sync.count = count;
+            sync.path_min = path_min;
+            sync.path_max = path_max;
+            return sync;
+        }
+
+        void syncTrajectoryNode(const slam::Snapshot& snapshot,
+                                const TrajectorySyncState& sync,
+                                core::Scene* scene,
+                                bool& geometry_changed) {
+            if (!sync.changed || sync.count == 0)
+                return;
             auto* path = scene->getNodeByUuid(trajectory_);
-            if (count) {
-                auto cloud = path && path->point_cloud ? path->point_cloud : std::make_shared<core::PointCloud>();
-                cloud->means = trajectory_publication_.points;
-                cloud->colors = trajectory_publication_.colors;
-                if (!path || !path->point_cloud || cloud->render_cache_revision)
-                    cloud->render_cache_revision = snapshot.bulk_revision + 1;
-                if (!path) {
-                    const auto* root_node = scene->getNodeByUuid(root_);
-                    if (!root_node)
-                        return false;
-                    const auto id = scene->addPointCloud(name_ + " Trajectory", std::move(cloud),
-                                                         root_node->id);
-                    path = scene->getNodeById(id);
-                    if (!path)
-                        return false;
-                    trajectory_ = path->uuid;
-                    // Continuous anti-aliased cyan-to-amber trajectory ribbon renders cleanly in the Vulkan overlay.
-                    scene->setNodeVisibility(path->name, false);
-                    geometry_changed = true;
-                } else {
-                    path->point_cloud = std::move(cloud);
-                }
-                path->gaussian_count = count;
-                path->centroid = glm::vec3((path_min + path_max) * 0.5);
-                path->payload_diverged = true;
-                scene->setPointCloudModified(true);
+            auto cloud = path && path->point_cloud ? path->point_cloud : std::make_shared<core::PointCloud>();
+            cloud->means = trajectory_publication_.points;
+            cloud->colors = trajectory_publication_.colors;
+            if (path && path->point_cloud && sync.append && cloud->render_cache_revision) {
+                cloud->recordRenderDirtyRange(cloud->render_cache_revision + 1, sync.begin_vertex);
+            } else if (!path || !path->point_cloud || cloud->render_cache_revision) {
+                const uint64_t next_rev = std::max(cloud->render_cache_revision + 1, snapshot.bulk_revision + 1);
+                cloud->recordRenderDirtyRange(next_rev, 0);
             }
-            return true;
+            if (!path) {
+                const auto* root_node = scene->getNodeByUuid(root_);
+                if (!root_node)
+                    return;
+                const auto id = scene->addPointCloud(name_ + " Trajectory", std::move(cloud),
+                                                     root_node->id);
+                path = scene->getNodeById(id);
+                if (!path)
+                    return;
+                trajectory_ = path->uuid;
+                // Continuous anti-aliased cyan-to-amber trajectory ribbon renders cleanly in the Vulkan overlay.
+                scene->setNodeVisibility(path->name, false);
+                geometry_changed = true;
+            } else {
+                path->point_cloud = std::move(cloud);
+            }
+            path->gaussian_count = sync.count;
+            path->centroid = glm::vec3((sync.path_min + sync.path_max) * 0.5);
+            path->payload_diverged = true;
+            scene->setPointCloudModified(true);
         }
 
         bool publish(const slam::Session& session, bool publish_dense) {
@@ -1549,8 +1592,9 @@ namespace lfs::vis {
                 }
             }
 
-            // Update trajectory BEFORE dense surface so ceiling anchors & local camera height are always fresh!
-            updateTrajectory(*latest, scene, geometry_changed);
+            // Update trajectory state BEFORE dense surface so ceiling anchors & local camera height are fresh;
+            // sync the hidden Trajectory scene node AFTER Depth so Depth sits ahead of Trajectory in merge order.
+            const auto trajectory_sync = updateTrajectoryState(*latest, scene);
 
             // Capture current live camera pose in map coordinates for spatial wavefront ripple.
             for (const auto& pose : latest->cameras) {
@@ -1916,6 +1960,7 @@ namespace lfs::vis {
                 const size_t new_count = snapshot_depth_count;
                 const float now_el = elapsedSec();
 
+                size_t render_dirty_begin = 0;
                 if (processed) {
                     if (color_mode_ == SlamColorMode::LidarHeight && (!can_append || !lidar_bounds_valid_)) {
                         computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_,
@@ -1938,6 +1983,7 @@ namespace lfs::vis {
                     const size_t dirty_wave_begin =
                         had_active_wave ? std::min(wave_active_begin_, prev_count) : prev_count;
                     if (!allow_scan_wave) {
+                        wave_cohorts_.clear();
                         wave_active_begin_ = new_count;
                         wave_active_until_sec_ = 0.0;
                         wave_needs_settle_pass_ = false;
@@ -1955,6 +2001,7 @@ namespace lfs::vis {
                             launchSlamInitBirthTimes(src_pts_gpu.contiguous().ptr<float>(),
                                                      depth_birth_times_storage_.ptr<float>(),
                                                      wave, depth_stream);
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
                             wave_active_begin_ = std::min(wave_active_begin_, prev_count);
                             wave_active_until_sec_ = now_s + 1.85;
                             wave_needs_settle_pass_ = true;
@@ -1967,6 +2014,8 @@ namespace lfs::vis {
                             launchSlamInitBirthTimes(src_pts_gpu.contiguous().ptr<float>(),
                                                      depth_birth_times_storage_.ptr<float>(),
                                                      wave, depth_stream);
+                            wave_cohorts_.clear();
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
                             wave_active_begin_ = 0;
                             wave_active_until_sec_ = now_s + 1.85;
                             wave_needs_settle_pass_ = true;
@@ -1979,11 +2028,15 @@ namespace lfs::vis {
                                 ? (color_mode_ == SlamColorMode::LiveRgb ? std::min(wave_active_begin_, prev_count)
                                                                          : prev_count)
                                 : dirty_wave_begin;
+                        render_dirty_begin = kernel_begin;
                         if (new_count > kernel_begin) {
                             runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu,
                                                     kernel_begin, new_count, now_el, allow_scan_wave);
                         }
+                        if (allow_scan_wave && color_mode_ == SlamColorMode::LiveRgb)
+                            advanceSettledWaveCohorts(now_s, new_count);
                     } else {
+                        render_dirty_begin = 0;
                         runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, new_count, now_el,
                                                 allow_scan_wave);
                     }
@@ -1991,14 +2044,20 @@ namespace lfs::vis {
                     cloud->means = residentPrefix(depth_display_points_storage_, new_count, "slam.display_points");
                     cloud->colors = residentPrefix(depth_display_colors_storage_, new_count, "slam.display_colors");
                 } else {
+                    render_dirty_begin = can_append ? prev_count : 0;
                     cloud->means = src_pts_gpu;
                     cloud->colors = src_cols_gpu;
                 }
 
                 if (src_nrms_gpu.is_valid())
                     cloud->normals = src_nrms_gpu;
-                if (!can_append || cloud->render_cache_revision)
-                    cloud->render_cache_revision = (native ? s->depth_updates : s->depth_revision) + 1;
+                if (can_append && cloud->render_cache_revision != 0) {
+                    cloud->recordRenderDirtyRange(cloud->render_cache_revision + 1, render_dirty_begin);
+                } else if (!can_append || cloud->render_cache_revision != 0) {
+                    const uint64_t next_rev =
+                        std::max(cloud->render_cache_revision + 1, (native ? s->depth_updates : s->depth_revision) + 1);
+                    cloud->recordRenderDirtyRange(next_rev, 0);
+                }
                 if (!depth_node) {
                     const auto* root_node = scene->getNodeByUuid(root_);
                     if (root_node) {
@@ -2036,6 +2095,7 @@ namespace lfs::vis {
                 if (session)
                     session->recordSurfaceConsumption(s->depth_revision);
             }
+            syncTrajectoryNode(*latest, trajectory_sync, scene, geometry_changed);
             const auto surface_finished_ns = steadyClockNs();
 
             std::vector<const slam::CameraSample*> poses;
@@ -2185,6 +2245,7 @@ namespace lfs::vis {
                 const bool had_live_effects = ceiling_cut_active_ || wave_needs_settle_pass_ ||
                                               steadyClockSec() <= wave_active_until_sec_;
                 ceiling_cut_active_ = false;
+                wave_cohorts_.clear();
                 wave_needs_settle_pass_ = false;
                 wave_active_until_sec_ = 0.0;
                 if (had_live_effects) {
@@ -2215,7 +2276,8 @@ namespace lfs::vis {
                             final_depth->point_cloud->colors = src_cols_gpu;
                         }
                         if (final_depth->point_cloud->render_cache_revision)
-                            ++final_depth->point_cloud->render_cache_revision;
+                            final_depth->point_cloud->recordRenderDirtyRange(
+                                final_depth->point_cloud->render_cache_revision + 1, 0);
                         final_depth->payload_diverged = true;
                         scene->setPointCloudModified(true);
                         scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);

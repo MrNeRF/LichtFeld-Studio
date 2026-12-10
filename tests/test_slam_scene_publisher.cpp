@@ -925,3 +925,64 @@ TEST(SlamScenePublisherTest, PostFinalizationCutawayToggleKeepsSettledCloudFinit
     for (size_t i = 0; i < kTotal * 3; ++i)
         EXPECT_TRUE(std::isfinite(means.ptr<float>()[i])) << "unexpected NaN after post-finalization toggle at " << i;
 }
+
+TEST(SlamScenePublisherTest, IncrementalAppendRecordsDirtyTailAndOrdersDepthBeforeTrajectory) {
+    // 1. Verify PointCloud dirty-tail ring history tracks consecutive mutations cleanly.
+    lfs::core::PointCloud pc;
+    pc.recordRenderDirtyRange(2, 0);
+    EXPECT_FALSE(pc.dirtyBeginSince(1).has_value());
+    pc.recordRenderDirtyRange(3, 100);
+    pc.recordRenderDirtyRange(4, 120);
+    const auto min_since_2 = pc.dirtyBeginSince(2);
+    ASSERT_TRUE(min_since_2.has_value());
+    EXPECT_EQ(*min_since_2, 100u);
+    const auto min_since_3 = pc.dirtyBeginSince(3);
+    ASSERT_TRUE(min_since_3.has_value());
+    EXPECT_EQ(*min_since_3, 120u);
+
+    // 2. Verify SlamScenePublisher records a partial dirty-tail on incremental Depth appends
+    // and adds Depth ahead of Trajectory so Trajectory growth never shifts Depth in merge order.
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LidarHeight);
+
+    constexpr size_t kCap = 2000;
+    std::vector<float> host_pts(kCap * 3, 0.0f);
+    for (size_t i = 0; i < kCap; ++i) {
+        host_pts[3 * i + 0] = float(i % 50) * 0.1f;
+        host_pts[3 * i + 1] = float(i / 50) * 0.1f;
+        host_pts[3 * i + 2] = 2.0f;
+    }
+    const auto gpu_storage = lfs::core::Tensor::from_vector(host_pts, {kCap, 3}, lfs::core::Device::CUDA);
+
+    auto makeTraj = [](size_t count) {
+        std::vector<lfs::slam::CameraSample> traj;
+        for (size_t i = 0; i < count; ++i) {
+            lfs::slam::CameraSample c;
+            c.id = static_cast<uint32_t>(i);
+            c.center = glm::dvec3(double(i) * 0.1, 0.0, 0.0);
+            traj.push_back(c);
+        }
+        return traj;
+    };
+
+    auto s1 = makeSnapshot(1, 1, makeNativeDensePrefix(gpu_storage, 500), 500);
+    s1->trajectory = makeTraj(2);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+
+    const auto* depth_node = scene.getNode("Camera Tracking Depth");
+    const auto* traj_node = scene.getNode("Camera Tracking Trajectory");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(traj_node, nullptr);
+    EXPECT_LT(depth_node->id, traj_node->id);
+    const uint64_t rev1 = depth_node->point_cloud->render_cache_revision;
+    ASSERT_GT(rev1, 0u);
+
+    auto s2 = makeSnapshot(2, 2, makeNativeDensePrefix(gpu_storage, 600), 600);
+    s2->trajectory = makeTraj(3);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    const auto dirty_after_append = depth_node->point_cloud->dirtyBeginSince(rev1);
+    ASSERT_TRUE(dirty_after_append.has_value());
+    EXPECT_EQ(*dirty_after_append, 500u);
+    EXPECT_EQ(depth_node->point_cloud->render_cache_revision, rev1 + 1u);
+}

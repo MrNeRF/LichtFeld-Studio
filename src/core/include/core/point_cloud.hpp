@@ -5,8 +5,12 @@
 #pragma once
 
 #include "core/tensor.hpp"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +37,52 @@ namespace lfs::core {
         // the mutable behavior (always refreshed); file loaders and publishers
         // set non-zero revisions to enable caching.
         uint64_t render_cache_revision = 0;
+
+        // Ring history of dirty-tail updates for streaming publishers. Consumers
+        // holding a cached revision matching an unbroken suffix of this history
+        // (and matching tensor pointers) only need to re-copy [min_begin .. N).
+        struct RenderDirtyRecord {
+            uint64_t revision = 0;
+            size_t begin = 0;
+        };
+        static constexpr size_t kRenderDirtyHistorySize = 8;
+        std::array<RenderDirtyRecord, kRenderDirtyHistorySize> render_dirty_history{};
+        uint8_t render_dirty_history_len = 0;
+        uint8_t render_dirty_history_head = 0;
+
+        void recordRenderDirtyRange(const uint64_t new_revision, const size_t dirty_begin) noexcept {
+            render_cache_revision = new_revision;
+            if (dirty_begin == 0) {
+                render_dirty_history_len = 0;
+                render_dirty_history_head = 0;
+                return;
+            }
+            render_dirty_history[render_dirty_history_head] = {new_revision, dirty_begin};
+            render_dirty_history_head = static_cast<uint8_t>((render_dirty_history_head + 1) % kRenderDirtyHistorySize);
+            if (render_dirty_history_len < kRenderDirtyHistorySize)
+                ++render_dirty_history_len;
+        }
+
+        [[nodiscard]] std::optional<size_t> dirtyBeginSince(const uint64_t cached_revision) const noexcept {
+            if (cached_revision == 0 || render_cache_revision <= cached_revision)
+                return std::nullopt;
+            const uint64_t steps = render_cache_revision - cached_revision;
+            if (steps > render_dirty_history_len)
+                return std::nullopt;
+            size_t min_begin = std::numeric_limits<size_t>::max();
+            uint64_t expected_rev = render_cache_revision;
+            for (uint64_t s = 0; s < steps; ++s) {
+                const size_t idx =
+                    (render_dirty_history_head + kRenderDirtyHistorySize - 1 - static_cast<size_t>(s)) %
+                    kRenderDirtyHistorySize;
+                const auto& rec = render_dirty_history[idx];
+                if (rec.revision != expected_rev)
+                    return std::nullopt;
+                min_begin = std::min(min_begin, rec.begin);
+                --expected_rev;
+            }
+            return min_begin;
+        }
 
         // Metadata
         std::vector<std::string> attribute_names;
@@ -68,6 +118,9 @@ namespace lfs::core {
             pc.scaling = scaling.is_valid() ? scaling.to(device) : scaling;
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
             pc.render_cache_revision = render_cache_revision;
+            pc.render_dirty_history = render_dirty_history;
+            pc.render_dirty_history_len = render_dirty_history_len;
+            pc.render_dirty_history_head = render_dirty_history_head;
             pc.attribute_names = attribute_names;
             return pc;
         }
