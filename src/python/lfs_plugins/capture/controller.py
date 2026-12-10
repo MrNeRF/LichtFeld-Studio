@@ -500,10 +500,15 @@ class CaptureController(SlamHandoffMixin):
         if stop < len(self.frame_times):
             rng.exclude_span(self._frame_boundary(stop), self.duration, self.duration)
 
+    def _copy_excluded_spans(self):
+        # The binding exposes span elements by reference to the native vector.
+        return [lf.capture.CaptureSpan(span.start, span.end)
+                for span in self.capture_range.excluded_spans]
+
     def _begin_clip_edits(self):
         if self._manual_exclusions is None:
             self._use_clip_exclusions()
-            self._manual_exclusions = self.capture_range.excluded_spans
+            self._manual_exclusions = self._copy_excluded_spans()
 
     def _apply_clip_edits(self):
         if self._manual_exclusions is None:
@@ -527,7 +532,7 @@ class CaptureController(SlamHandoffMixin):
         self.capture_range.excluded_spans = self._manual_exclusions
         try:
             operation(*args)
-            self._manual_exclusions = self.capture_range.excluded_spans
+            self._manual_exclusions = self._copy_excluded_spans()
         finally:
             self._apply_clip_edits()
             self.capture_range.normalize(self.duration)
