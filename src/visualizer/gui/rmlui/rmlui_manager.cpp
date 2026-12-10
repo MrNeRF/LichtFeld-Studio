@@ -1977,9 +1977,21 @@ namespace lfs::vis::gui {
             contexts.clear();
             // Render-time pointer masking must not suppress a later native press.
             // Each context hit-tests the current event, including outside-click blur.
-            for (const auto& [context, handler] : input_handlers_)
-                if (contextWindow(context) == dispatch_window && handler.enabled && (handler.persistent || handler.frame == input_frame_))
+            for (auto& [context, handler] : input_handlers_) {
+                if (contextWindow(context) != dispatch_window)
+                    continue;
+                if (handler.enabled && (handler.persistent || handler.frame == input_frame_)) {
                     contexts.push_back(context_ids_.at(context));
+                } else {
+                    for (int button = 0; button < 3; ++button) {
+                        if (single.mouse_released[button]) {
+                            handler.pointer_presses[button] = PointerPressState::None;
+                            handler.pointer_documents[button] = nullptr;
+                            handler.pointer_drag_targets[button] = nullptr;
+                        }
+                    }
+                }
+            }
             // Underlays see an outside click before the target context focuses.
             std::ranges::sort(contexts, [&](const auto a, const auto b) {
                 return tracked_context_frames_[contextById(a)].order < tracked_context_frames_[contextById(b)].order;
