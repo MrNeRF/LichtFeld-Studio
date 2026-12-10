@@ -30,7 +30,11 @@ def _install_recording_lf(monkeypatch):
         LEFT_DOCK="LEFT_DOCK",
     )
     panel_height_mode = SimpleNamespace(FILL="fill", CONTENT="content")
-    panel_option = SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER")
+    panel_option = SimpleNamespace(
+        DEFAULT_CLOSED="DEFAULT_CLOSED",
+        HIDE_HEADER="HIDE_HEADER",
+        FILL_VIEWPORT="FILL_VIEWPORT",
+    )
 
     class Panel:
         pass

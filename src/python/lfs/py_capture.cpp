@@ -250,7 +250,7 @@ namespace lfs::python {
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
                     if (norm.is_valid())
-                        spec.frame_valid_masks[lens][frame_index] = {std::move(norm), replaces_static};
+                        spec.frame_valid_masks[lens][frame_index] = {std::move(norm), replaces_static, replaces_static};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
