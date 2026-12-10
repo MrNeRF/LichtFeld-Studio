@@ -875,7 +875,16 @@ class CaptureController(SlamHandoffMixin):
         )
         self.camera.tween_to(eye, tgt, duration, then)
 
+    def _stop_timeline_transport(self) -> None:
+        try:
+            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+        except Exception:
+            panel = None
+        if panel is not None and hasattr(panel, "stop_transport"):
+            panel.stop_transport()
+
     def close_capture(self) -> None:
+        self._stop_timeline_transport()
         self.cancel_mask_range()
         sam = self.sam
         sam.close()
@@ -1018,18 +1027,19 @@ class CaptureController(SlamHandoffMixin):
             self._update_coverage()
         return True
 
-    def seek(self, seconds: float) -> None:
+    def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
         if self.loading or self.source is None or self.frame_count <= 0:
             return
         self.playhead = float(max(0.0, min(self.duration, seconds)))
         idx = int(self.source.nearest_frame(0, self.playhead))
         if idx != self.frame:
             self.frame = idx
-            self.request_frame_decode(idx)
+            if decode_preview or self.stage == 3:
+                self.request_frame_decode(idx)
             if self.stage == 3:
                 self._update_coverage()
                 self.wells_rev += 1
-        elif self.frame_preview_failed:
+        elif self.frame_preview_failed and decode_preview:
             self.request_frame_decode(idx)
         self.touch(rail=False)
 

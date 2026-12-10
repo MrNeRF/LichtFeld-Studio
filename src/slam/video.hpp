@@ -51,6 +51,7 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix = VideoColorMatrix::SoftwareDefault;
         bool allow_cpu_fallback = true;
         bool retain_cpu_preview = true;
+        bool tonemap_preview = false;
         int preview_max_width = 640;
         // Synthetic frame rate used when opening an image-sequence directory.
         double sequence_fps = 30.0;
@@ -197,7 +198,10 @@ namespace lfs::slam {
         Video(const std::filesystem::path& path, int max_width, std::stop_token stop,
               VideoOptions options = {});
         ~Video();
-        bool next(VideoFrame& frame, double minimum_timestamp);
+        // With a finite preview deadline, the first available frame may precede
+        // minimum_timestamp once that deadline expires. Exact callers omit it.
+        bool next(VideoFrame& frame, double minimum_timestamp,
+                  std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
         void seek(double timestamp); // Offline image sampling; resets attitude history.
         int width() const;
         int height() const;

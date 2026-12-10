@@ -274,11 +274,8 @@ namespace lfs::python {
 
                 if (t.device() == core::Device::CPU)
                     t = t.cuda();
-                const auto orig_dtype = t.dtype();
-                if (orig_dtype != core::DataType::Float32)
+                if (t.dtype() != core::DataType::Float32 && t.dtype() != core::DataType::UInt8)
                     t = t.to(core::DataType::Float32);
-                if (orig_dtype == core::DataType::UInt8)
-                    t = t / 255.0f;
 
                 const int w = t.size(1);
                 const int h = t.size(0);

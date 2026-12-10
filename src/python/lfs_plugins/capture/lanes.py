@@ -134,11 +134,11 @@ class LaneRenderer:
                 for x in range(x0, x1):
                     self._set_px(buf, w, x, y, rgb, alpha)
 
-    def filmstrip(self, studio, w: int, h: int, tiles) -> lf.Tensor:
+    def filmstrip(self, studio, w: int, h: int, tiles, lens: int) -> lf.Tensor:
         cols = self._excluded_cols(studio, w)
-        tensors = [frame for (_idx, frame) in (tiles or [])]
+        fisheye = lens < len(studio.lenses) and studio.lenses[lens].get("is_fisheye", False)
         return lf.capture.render_filmstrip_lane(
-            tensors, int(w), int(h), bool(studio.is_fisheye),
+            tiles, int(w), int(h), fisheye,
             [self.bg[0], self.bg[1], self.bg[2]], cols, 0.68,
         )
 

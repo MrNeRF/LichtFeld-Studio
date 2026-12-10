@@ -8,6 +8,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -51,6 +52,98 @@ def capture_modules():
             rail=rail_mod,
             timeline=tl_mod,
         )
+
+
+def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.has_pending_seek.return_value = False
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(),
+        loading=False,
+        source_kind="video",
+        timeline_mode="range",
+        stage=2,
+        playhead=0.5,
+        range_in=0.0,
+        range_out=3.0,
+        clips=[{"path": "a.mp4", "start_time": 0.0}, {"path": "b.mp4", "start_time": 2.0}],
+        frame=0,
+        request_frame_decode=Mock(),
+        touch=Mock(),
+    )
+    state.active_clip_index = lambda: int(state.playhead >= 2.0)
+    state.seek = Mock(side_effect=lambda time, **_kw: setattr(state, "playhead", time))
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    transport.open.assert_called_once_with("a.mp4", width=320, allow_proxy=True)
+    transport.seek.assert_called_once_with(0.5)
+    transport.play.assert_called_once()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
+    )
+    panel._poll_transport(state)
+    transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
+    transport.seek.assert_called_with(0.0)
+    assert state.playhead == 2.0
+    state.request_frame_decode.assert_not_called()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.0, finished=False, revision=2,
+    )
+    panel._poll_transport(state)
+    assert state.playhead == state.range_out
+    transport.pause.assert_called_once()
+    state.request_frame_decode.assert_called_once_with(state.frame)
+
+
+def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.open.side_effect = RuntimeError("cannot open clip")
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(), clips=[{"path": "clip.insv", "start_time": 0.0}],
+        frame=3, playhead=0.1, active_clip_index=lambda: 0,
+        seek=Mock(), pool=Mock(), request_frame_decode=Mock(), touch=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._seek_transport(state, 0.1)
+
+    state.request_frame_decode.assert_called_once_with(3)
+    state.pool.submit.assert_called_once_with(transport.close)
+    assert panel._transport is None
+
+
+def test_capture_timeline_visibility_hide_closes_transport(capture_modules, monkeypatch):
+    transport = Mock()
+    source = object()
+    state = SimpleNamespace(
+        source=source,
+        loading=False,
+        frame=7,
+        displayed=(2, "old", None),
+        pool=Mock(),
+        request_frame_decode=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._transport = transport
+    panel._transport_source = source
+    panel._playing = True
+
+    panel.on_visibility_changed(False)
+
+    assert panel._transport is None
+    assert not panel._playing
+    transport.pause.assert_called_once_with()
+    state.pool.submit.assert_called_once_with(transport.close)
+    state.request_frame_decode.assert_called_once_with(7)
 
 
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
@@ -232,6 +325,37 @@ def test_legacy_preferences_migrate_to_capture_json(tmp_path, monkeypatch):
     assert (tmp_path / "capture.json").is_file()
 
 
+def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
+    fallback = object()
+    fresh = object()
+    first, second = Mock(), Mock()
+    first.snapshot.side_effect = [
+        SimpleNamespace(revision=1), SimpleNamespace(revision=2, error="seek failed"),
+    ]
+    second.snapshot.side_effect = [
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=2, error="", lens_count=1, loading=False,
+                        preview=[Mock(cpu=Mock(return_value=fresh))]),
+    ]
+    first.has_pending_seek.return_value = second.has_pending_seek.return_value = False
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=Mock(side_effect=[first, second]))
+    source = Mock()
+    source.clip_index_for_frame.return_value = 0
+    source.nearest_frame.side_effect = lambda _lens, ts: ts
+    source.read_preview.return_value = fallback
+    panel = capture_modules.timeline.CaptureTimelinePanel
+
+    samples = list(panel._film_samples(source, [{"path": "clip.insv", "start_time": 0}],
+                                       1, [(0, 0.1), (1, 0.5)], Event()))
+
+    assert samples == [(0, [fallback]), (1, [fresh])]
+    second.seek.assert_called_once_with(0.5, approximate=True)
+    source.read_preview.assert_called_once_with(0, 0.1, 160)
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+
+
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
     tl_mod = capture_modules.timeline
     panel = tl_mod.CaptureTimelinePanel()
@@ -239,7 +363,9 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        source_kind="images",
         loading=False,
+        lens_count=2,
         frame_count=10,
         frame_times=[float(i) for i in range(10)],
         duration=10.0,
@@ -256,7 +382,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     res = panel._ensure_film(s, 8)
     assert res is None
     assert panel._film is None
-    assert panel._film_n == 0
+    assert panel._film_n == 8
     assert panel._film_source is src_b
     assert "film" not in panel._lane_keys
     assert canceled.is_set()

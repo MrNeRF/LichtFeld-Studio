@@ -17,7 +17,7 @@ from . import masks as mk
 
 MODEL = "capture_timeline"
 MATCH_ASPECT = 964.0 / 360.0
-LANE_IDS = ("film", "motion", "sharp", "mask", "range", "slam")
+LANE_IDS = ("film", "film2", "motion", "sharp", "mask", "range", "slam")
 
 
 def _show_well_footer(studio):
@@ -42,6 +42,12 @@ class CaptureTimelinePanel(Panel):
         self._drag = None
         self._playing = False
         self._play_last = 0.0
+        self._transport = None
+        self._transport_source = None
+        self._transport_clip = None
+        self._transport_snapshot = None
+        self._awaiting_exact = False
+        self._film_revision = 0
         self._film = None
         self._film_n = 0
         self._film_source = None
@@ -83,6 +89,7 @@ class CaptureTimelinePanel(Panel):
         b("chip_text", self._chip_text)
         b("right_text", self._right_text)
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
         b("show_sharp", lambda: st().timeline_mode in ("range", "mask"))
         b("show_mask_lane", lambda: st().timeline_mode == "mask" or st().tracked_mask_count() > 0 or st().has_static_paint() or st().has_frame_paint())
         b("inset_text", self._inset_text)
@@ -131,10 +138,28 @@ class CaptureTimelinePanel(Panel):
         self._axis_key = None
         self._playhead_left = None
 
+    def stop_transport(self, *, restore_frame: bool = False):
+        s = controller_mod.get()
+        should_restore = (
+            restore_frame and self._transport is not None
+            and s.source is self._transport_source and not s.loading
+            and s.displayed[0] != s.frame
+        )
+        self._close_transport()
+        self._playing = False
+        if should_restore:
+            s.request_frame_decode(s.frame)
+
+    def on_visibility_changed(self, visible):
+        if not visible:
+            self.stop_transport(restore_frame=True)
+            self._finish_drag(controller_mod.get(), commit=False)
+
     def on_unmount(self, doc):
         s = controller_mod.get()
+        self.stop_transport(restore_frame=True)
         self._finish_drag(s, commit=False)
-        self._cancel_film()
+        self._reset_film()
         if s.timeline_doc is doc:
             s.timeline_doc = None
             s.timeline_handle = None
@@ -157,8 +182,16 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             self._playing = False
-            self._cancel_film()
-        if self._playing and s.frame_count > 0:
+            self._reset_film()
+        if self._transport is not None:
+            if not self._uses_transport(s) or s.source is not self._transport_source:
+                if s.source is self._transport_source and s.displayed[0] != s.frame:
+                    s.request_frame_decode(s.frame)
+                self._close_transport()
+                self._playing = False
+            else:
+                self._poll_transport(s)
+        if self._playing and self._transport is None and s.frame_count > 0:
             now = time.monotonic()
             dt = min(0.1, now - self._play_last)
             self._play_last = now
@@ -168,19 +201,19 @@ class CaptureTimelinePanel(Panel):
             s.seek(min(nxt, s.range_out))
             if self._playing:
                 self._request_update()
+        if self._awaiting_exact and (s.displayed[0] == s.frame or s.frame_preview_failed):
+            self._awaiting_exact = False
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
         if s.source is None:
-            self._cancel_film()
-            self._film = self._film_source = None
-            self._film_n = 0
+            self._reset_film()
             return self._clear_timeline(doc)
-        self._update_lanes(doc, s)
+        lanes_changed = self._update_lanes(doc, s)
         self._update_inset(doc, s)
         self._update_axis(doc, s)
         self._update_playhead(doc, s)
-        return False
+        return lanes_changed
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -237,6 +270,16 @@ class CaptureTimelinePanel(Panel):
         if mode == "match":
             img = s.match_images[lens]
             return ("match", s.match_rev, lens), img, MATCH_ASPECT
+        scrub_active = self._drag is not None and self._drag[0] == "scrub"
+        snapshot = self._transport_snapshot if mode == "range" and (self._playing or scrub_active or self._awaiting_exact) else None
+        if snapshot is not None and lens < snapshot.lens_count:
+            key = ("transport", self._transport, snapshot.revision, lens)
+            if key == self._well_key[lens]:
+                return key, None, self._well_aspect[lens]
+            frame = snapshot.preview[lens]
+            if frame is not None:
+                aspect = float(frame.shape[1]) / max(1.0, float(frame.shape[0]))
+                return key, frame, aspect
         idx, left, right = s.displayed
         frame = left if lens == 0 else right
         if frame is None:
@@ -290,8 +333,8 @@ class CaptureTimelinePanel(Panel):
             key, tensor, aspect = self._well_image(s, lens)
             if key == self._well_key[lens]:
                 continue
-            self._well_key[lens] = key
             if tensor is None:
+                self._well_key[lens] = key
                 if self._well_src[lens]:
                     el.remove_property("decorator")
                     self._well_src[lens] = ""
@@ -299,59 +342,155 @@ class CaptureTimelinePanel(Panel):
             if self._well_tex[lens] is None:
                 self._well_tex[lens] = lf.ui.DynamicTexture()
             self._well_tex[lens].update(tensor)
+            self._well_key[lens] = key
             self._well_aspect[lens] = aspect
             src = self._well_tex[lens].rml_source
             if src != self._well_src[lens]:
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
 
-    def _cancel_film(self):
-        if self._film_job is not None:
+    def _reset_film(self):
+        if self._film_cancel is not None:
             self._film_cancel.set()
             self._film_job.cancel()
-            self._film_job = self._film_cancel = None
+        self._film = self._film_source = self._film_job = self._film_cancel = None
+        self._film_n = 0
+
+    @staticmethod
+    def _film_samples(source, clips, lenses, samples, cancel):
+        playback = None
+        active_clip = None
+        failed_seeks = {}
+        # Group samples by clip, preserving progressive order inside each clip.
+        jobs = ((source.clip_index_for_frame(source.nearest_frame(0, timestamp)) if clips else 0,
+                 index, timestamp) for index, timestamp in samples)
+        if len(clips) > 1:
+            # Show one sample per clip first, then amortize decoder opens.
+            first_by_clip, remaining = {}, []
+            for job in jobs:
+                if job[0] in first_by_clip:
+                    remaining.append(job)
+                else:
+                    first_by_clip[job[0]] = job
+            jobs = [*first_by_clip.values(), *sorted(remaining, key=lambda job: job[0])]
+        try:
+            for clip_index, index, timestamp in jobs:
+                if cancel.is_set():
+                    break
+                previews = ()
+                if clips:
+                    if failed_seeks.get(clip_index, 0) < 3:
+                        clip = clips[clip_index]
+                        try:
+                            if playback is None:
+                                playback = lf.slam.RecordingPlayback()
+                            if clip_index != active_clip:
+                                playback.open(clip["path"], width=160, allow_proxy=True)
+                                active_clip = clip_index
+                            before = playback.snapshot().revision
+                            playback.seek(max(0.0, timestamp - float(clip["start_time"])), approximate=True)
+                            deadline = time.monotonic() + 2.0
+                            while not cancel.is_set() and time.monotonic() < deadline:
+                                snapshot = playback.snapshot()
+                                if snapshot.revision != before and not playback.has_pending_seek(snapshot.revision):
+                                    if snapshot.error:
+                                        break
+                                    if snapshot.lens_count and not snapshot.loading:
+                                        previews = [frame.cpu() if frame is not None else None for frame in snapshot.preview]
+                                        break
+                                cancel.wait(0.005)
+                        except (RuntimeError, ValueError):
+                            active_clip = None
+                        if any(frame is not None for frame in previews):
+                            failed_seeks.pop(clip_index, None)
+                        else:
+                            failed_seeks[clip_index] = failed_seeks.get(clip_index, 0) + 1
+                            if playback is not None:
+                                playback.close()
+                                playback = None
+                                active_clip = None
+                if cancel.is_set():
+                    break
+                frames = []
+                for lens in range(lenses):
+                    frame = previews[lens] if lens < len(previews) else None
+                    if frame is None:
+                        try:
+                            frame = source.read_preview(lens, source.nearest_frame(lens, timestamp), 160)
+                        except (RuntimeError, ValueError, IndexError):
+                            pass
+                    frames.append(frame)
+                yield index, frames
+        finally:
+            if playback is not None:
+                playback.close()
 
     def _ensure_film(self, s, n: int):
         if s.loading:
             return self._film
         if self._film_source is not s.source:
-            self._cancel_film()
-            self._film = None
-            self._film_n = 0
-            self._film_job = None
+            self._reset_film()
             self._film_source = s.source
-            self._lane_keys.clear()
-        if s.source is None or s.frame_count <= 0:
-            return None
-        if self._film is not None and self._film_n == n:
-            return self._film
+            self._lane_keys.pop("film", None)
+            self._lane_keys.pop("film2", None)
         if self._film_job is not None:
-            if self._film_job.done():
-                try:
-                    tiles = self._film_job.result()
-                    self._film, self._film_n = tiles, len(tiles)
-                except Exception:
-                    self._film = []
-                self._film_job = self._film_cancel = None
+            if not self._film_job.done():
                 return self._film
+            try:
+                self._film = self._film_job.result()
+            except Exception:
+                self._film = ()
+            self._film_job = self._film_cancel = None
+            self._film_revision += 1
+        if self._film_n == n:
             return self._film
-        fc = s.frame_count
-        idxs = [int(round(k * (fc - 1) / max(1, n - 1))) for k in range(n)] if n > 1 else [0]
-        src = s.source
+
+        src, duration = s.source, s.duration
+        clips = tuple(s.clips) if s.source_kind == "video" else ()
+        lenses = min(2, s.lens_count)
         cancel = Event()
 
-        def _work():
-            tiles = []
-            for index in idxs:
-                if cancel.is_set():
-                    break
-                tiles.append((index, src.read_preview(0, index, 160)))
-            return tiles
+        def _publish(rows):
+            if self._film_cancel is cancel and not cancel.is_set():
+                self._film = rows
+                self._film_revision += 1
+                self._request_update()
 
+        def _work():
+            rows = [[None] * n for _ in range(lenses)]
+            # Cover the timeline first, then fill the gaps in the same rows.
+            order = [*range(0, n, 8), *range(4, n, 8), *range(2, n, 4), *range(1, n, 2)]
+            samples = ((k, duration * (k + 0.5) / n) for k in order)
+            for completed, (k, frames) in enumerate(self._film_samples(src, clips, lenses, samples, cancel), 1):
+                for row, frame in zip(rows, frames):
+                    row[k] = frame
+                if completed < n and (completed == 1 or completed % 4 == 0):
+                    snapshot = [row.copy() for row in rows]
+                    s.post(lambda snapshot=snapshot: _publish(snapshot))
+            return rows
+
+        self._film_n = n
         self._film_cancel = cancel
         self._film_job = s.pool.submit(_work)
         self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
+
+    @staticmethod
+    def _film_slots(rows, width, height, lens):
+        if not rows:
+            return []
+        n = len(rows[0])
+        aspect = (1.0 if lens.get("is_fisheye") else
+                  max(1, lens.get("width", 1)) / max(1, lens.get("height", 1)))
+        pitch = max(1.0, (height - 2) * aspect + 2.0)
+        count = min(n, max(1, round(width / pitch)))
+        slots = []
+        for slot in range(count):
+            start, end = slot * n // count, (slot + 1) * n // count
+            center = (start + end - 1) * 0.5
+            available = (i for i in range(start, end) if any(row[i] is not None for row in rows))
+            slots.append(min(available, key=lambda i: abs(i - center), default=start))
+        return slots
 
     def _set_tex(self, doc, key_name: str, el_id: str, tensor: lf.Tensor) -> None:
         el = doc.get_element_by_id(el_id)
@@ -362,7 +501,8 @@ class CaptureTimelinePanel(Panel):
         self._tex[key_name].update(tensor)
         src = self._tex[key_name].rml_source
         if src != self._tex_src.get(key_name):
-            el.set_property("decorator", f"image({src} fill)")
+            fit = "contain center" if key_name in ("film", "film2") else "fill"
+            el.set_property("decorator", f"image({src} {fit})")
             self._tex_src[key_name] = src
 
     def _clear_timeline(self, doc):
@@ -388,10 +528,13 @@ class CaptureTimelinePanel(Panel):
 
     def _update_lanes(self, doc, s):
         if s.frame_count <= 0 or s.duration <= 0.0:
-            return
+            return False
         if self._renderer is None:
             self._renderer = lanes_mod.LaneRenderer(s.palette())
         R = self._renderer
+        changed = False
+        film_rows = None
+        film_slots = []
         for lane in LANE_IDS:
             el = doc.get_element_by_id(f"cs-tex-{lane}")
             if el is None:
@@ -399,10 +542,13 @@ class CaptureTimelinePanel(Panel):
             w, h = int(el.absolute_width), int(el.absolute_height)
             if w < 8 or h < 4:
                 continue
-            if lane == "film":
-                n = max(4, int(w // max(1, h)))
-                tiles = self._ensure_film(s, n)
-                key = (w, h, s.range_rev, len(tiles or []), self._film_n)
+            if lane in ("film", "film2"):
+                lens = int(lane == "film2")
+                if lens == 0:
+                    film_rows = self._ensure_film(s, min(s.frame_count, 64))
+                    film_slots = self._film_slots(film_rows, w, h, s.lenses[0] if s.lenses else {})
+                row = film_rows[lens] if film_rows and lens < len(film_rows) else []
+                key = (w, h, s.range_rev, self._film_revision)
             elif lane == "motion":
                 key = (w, h, s.range_rev, s.odometry is not None)
             elif lane == "sharp":
@@ -417,8 +563,8 @@ class CaptureTimelinePanel(Panel):
             if key == self._lane_keys.get(lane):
                 continue
             self._lane_keys[lane] = key
-            if lane == "film":
-                tensor = R.filmstrip(s, w, h, tiles or [])
+            if lane in ("film", "film2"):
+                tensor = R.filmstrip(s, w, h, [row[i] for i in film_slots] if row else [], lens)
             elif lane == "motion":
                 tensor = R.motion(s, w, h)
             elif lane == "sharp":
@@ -430,6 +576,8 @@ class CaptureTimelinePanel(Panel):
             else:
                 tensor = R.slam_lane(s, w, h)
             self._set_tex(doc, lane, f"cs-tex-{lane}", tensor)
+            changed = True
+        return changed
 
     def _update_inset(self, doc, s):
         el = doc.get_element_by_id("cs-inset")
@@ -538,7 +686,7 @@ class CaptureTimelinePanel(Panel):
                 self._drag = ("out",)
                 return
         self._drag = ("scrub",)
-        s.seek(t)
+        self._scrub_to(s, t)
 
     def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
         el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None
@@ -607,7 +755,7 @@ class CaptureTimelinePanel(Panel):
         kind = self._drag[0]
         if kind == "scrub":
             t, _, _ = self._lane_time(event)
-            s.seek(t)
+            self._scrub_to(s, t)
         elif kind == "in":
             t, _, _ = self._lane_time(event)
             s.set_in(t)
@@ -646,7 +794,9 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
-        if drag[0] == "brush":
+        if drag[0] == "scrub" and self._transport is not None:
+            self._finish_transport_preview(s)
+        elif drag[0] == "brush":
             if drag[-1][0] is s.source:
                 s.brush_end()
         elif drag[0] == "box":
@@ -655,10 +805,118 @@ class CaptureTimelinePanel(Panel):
                 s.mask_box(*drag[1:6])
             self._request_update()
 
+    @staticmethod
+    def _uses_transport(s):
+        return not s.loading and s.source_kind == "video" and bool(s.clips) and s.stage in (1, 2) and s.timeline_mode == "range"
+
+    def _close_transport(self):
+        if self._transport is not None:
+            self._transport.pause()
+            controller_mod.get().pool.submit(self._transport.close)
+        self._transport = self._transport_source = self._transport_clip = None
+        self._transport_snapshot = None
+        self._awaiting_exact = False
+
+    def _seek_transport(self, s, seconds, *, scrubbing=False):
+        s.seek(seconds, decode_preview=False)
+        index = s.active_clip_index()
+        clip = s.clips[index]
+        local_time = max(0.0, s.playhead - float(clip["start_time"]))
+        if self._transport_source is not s.source:
+            self._close_transport()
+            self._transport = lf.slam.RecordingPlayback()
+            self._transport_source = s.source
+        if self._transport_clip != index:
+            try:
+                self._transport.open(clip["path"], width=320, allow_proxy=True)
+            except (RuntimeError, ValueError):
+                self._recover_transport(s)
+                return
+            self._transport_clip = index
+            self._transport_snapshot = None
+        self._awaiting_exact = False
+        try:
+            if self._playing:
+                self._transport.play()
+            if scrubbing:
+                self._transport.seek(local_time, approximate=True)
+            else:
+                self._transport.seek(local_time)
+        except RuntimeError:
+            if not self._transport.snapshot().error:
+                raise
+            self._recover_transport(s)
+            return
+        self._request_update()
+
+    def _recover_transport(self, s):
+        self._close_transport()
+        self._playing = False
+        s.request_frame_decode(s.frame)
+        s.touch(rail=False)
+
+    def _poll_transport(self, s):
+        snapshot = self._transport.snapshot()
+        if snapshot.error:
+            self._recover_transport(s)
+            return
+        if snapshot.loading:
+            self._request_update()
+            return
+        if self._transport.has_pending_seek(snapshot.revision):
+            self._request_update()
+            if self._drag is None or self._drag[0] != "scrub":
+                return
+        if not snapshot.lens_count:
+            return
+        self._transport_snapshot = snapshot
+        if not self._playing:
+            return
+        self._request_update()
+        clip = s.clips[self._transport_clip]
+        timestamp = float(clip["start_time"]) + snapshot.timestamp
+        if timestamp >= s.range_out:
+            self._playing = False
+            self._transport.pause()
+            s.seek(s.range_out, decode_preview=False)
+            self._finish_transport_preview(s)
+        elif snapshot.finished:
+            next_index = self._transport_clip + 1
+            if next_index < len(s.clips) and s.clips[next_index]["start_time"] < s.range_out:
+                self._seek_transport(s, s.clips[next_index]["start_time"])
+            else:
+                self._playing = False
+                s.seek(timestamp, decode_preview=False)
+                self._finish_transport_preview(s)
+        elif timestamp != s.playhead:
+            s.seek(timestamp, decode_preview=False)
+
+    def _scrub_to(self, s, seconds):
+        if not self._uses_transport(s):
+            s.seek(seconds)
+            return
+        if self._playing:
+            self._playing = False
+            if self._transport is not None:
+                self._transport.pause()
+        self._seek_transport(s, seconds, scrubbing=self._drag is not None and self._drag[0] == "scrub")
+
+    def _finish_transport_preview(self, s):
+        self._awaiting_exact = True
+        s.request_frame_decode(s.frame)
+
     def _toggle_play(self):
+        s = controller_mod.get()
         self._playing = not self._playing
         self._play_last = time.monotonic()
-        controller_mod.get().touch(rail=False)
+        if self._uses_transport(s):
+            if self._playing:
+                start = max(s.range_in, s.playhead) if s.playhead < s.range_out else s.range_in
+                self._seek_transport(s, start)
+            elif self._transport is not None:
+                self._transport.pause()
+                self._finish_transport_preview(s)
+        s.touch(rail=False)
 
     # ------------------------------------------------------------------ Text helpers
     @staticmethod

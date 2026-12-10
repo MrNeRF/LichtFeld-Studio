@@ -3,6 +3,7 @@
 #include "recording_metadata.hpp"
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
+#include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
 #include "tersus_mvp_s1.hpp"
 #include "vi_mcap.hpp"
@@ -197,7 +198,9 @@ namespace lfs::slam {
                                             ? stream->duration * av_q2d(stream->time_base)
                                         : raw->duration != AV_NOPTS_VALUE ? double(raw->duration) / AV_TIME_BASE
                                                                           : 0.0;
-                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                io::video::VideoMetadata color;
+                io::video::readVideoHdrMetadata(stream->codecpar, color);
+                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
             }
             if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
                 dji_tracks.insert(int(i));
@@ -286,6 +289,12 @@ namespace lfs::slam {
                     if (dji::field(header, 7).integer || dji::field(header, 8).integer)
                         throw std::runtime_error("Encrypted or compressed DJI metadata is unsupported");
                     const std::string product(dji::field(header, 10).bytes);
+                    if (schema == "dvtm_AVATA360.proto" && !result.dji_identity) {
+                        const auto serial = dji::field(header, 5).bytes;
+                        const auto timestamp = dji::field(header, 9);
+                        if (!serial.empty() && timestamp.number)
+                            result.dji_identity = DjiRecordingIdentity{std::string(serial), timestamp.integer};
+                    }
                     if (!report["product"].get<std::string>().empty() && report["product"] != product)
                         throw std::runtime_error("DJI metadata streams disagree about camera product");
                     report["product"] = product;

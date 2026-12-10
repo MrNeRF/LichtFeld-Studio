@@ -3,7 +3,9 @@
 #include "video.hpp"
 #include "cuda/video_preprocess.cuh"
 #include "image_sequence.hpp"
+#include "io/hdr_libplacebo.hpp"
 #include "io/video/stream_display_rotation.hpp"
+#include "io/video/video_metadata.hpp"
 #include "motion.hpp"
 #include "vi_mcap.hpp"
 
@@ -29,6 +31,7 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -330,6 +333,9 @@ namespace lfs::slam {
         AVFrame* transfer_frame = nullptr;
         AVPacket* packet = nullptr;
         SwsContext* scaler = nullptr;
+        io::HdrFormat hdr_format = io::HdrFormat::SDR;
+        std::unique_ptr<io::HdrLibplaceboRenderer> hdr_preview;
+        std::vector<unsigned char> hdr_rgb;
         int scaler_src_w = 0;
         int scaler_src_h = 0;
         int scaler_dst_w = 0;
@@ -628,6 +634,14 @@ namespace lfs::slam {
                                          : "No supported video stream");
         auto* stream = d.format->streams[d.stream];
         d.display_rotation = io::video::streamDisplayRotation(*stream);
+        if (options.tonemap_preview) {
+            io::video::VideoMetadata color;
+            io::video::readVideoHdrMetadata(stream->codecpar, color);
+            d.hdr_format = color.hdr_format;
+            if (color.is_hdr && io::isHdrTonemapSupported(d.hdr_format))
+                d.hdr_preview = std::make_unique<io::HdrLibplaceboRenderer>();
+        }
+
         d.diagnostics.video_stream_index = d.stream;
 
         // A DJI ``djmd`` packet contains the fused attitude batch parsed by
@@ -827,6 +841,8 @@ namespace lfs::slam {
         if (av_seek_frame(d.format, d.stream, target, AVSEEK_FLAG_BACKWARD) < 0)
             throw std::runtime_error("Cannot seek video for vocabulary sampling");
         avcodec_flush_buffers(d.codec);
+        if (d.hdr_preview)
+            d.hdr_preview->reset();
         av_frame_unref(d.frame);
         av_frame_unref(d.transfer_frame);
         av_packet_unref(d.packet);
@@ -835,7 +851,8 @@ namespace lfs::slam {
         d.motion = Motion{};
     }
 
-    bool Video::next(VideoFrame& output, const double minimum_timestamp) {
+    bool Video::next(VideoFrame& output, const double minimum_timestamp,
+                     const std::chrono::steady_clock::time_point preview_deadline) {
         pinVideoWorkerIfConfigured();
         auto& d = *impl_;
         output = VideoFrame{};
@@ -925,7 +942,7 @@ namespace lfs::slam {
                 // This aggregate includes every decoded source frame,
                 // including the 120-fps frames skipped before conversion.
                 d.diagnostics.decode_seconds += frame_decode_seconds;
-                if (time + 1e-6 < minimum_timestamp)
+                if (time + 1e-6 < minimum_timestamp && std::chrono::steady_clock::now() < preview_deadline)
                     continue;
                 if (d.options.causal_replay &&
                     d.options.source_epoch.time_since_epoch().count() != 0 &&
@@ -973,7 +990,8 @@ namespace lfs::slam {
                                                         : AV_PIX_FMT_NONE;
                     const bool p010 = sw_format == AV_PIX_FMT_P010LE;
                     d.diagnostics.source_is_p010 = p010;
-                    if ((sw_format == AV_PIX_FMT_NV12 || p010) && d.frame->data[0] && d.frame->data[1]) {
+                    if (!d.hdr_preview && (sw_format == AV_PIX_FMT_NV12 || p010) &&
+                        d.frame->data[0] && d.frame->data[1]) {
                         const bool full_range = frame_full_range(d.frame, d.codec);
                         const ChromaDecision chroma =
                             resolve_chroma_location(d.frame, d.codec, d.options.color_matrix);
@@ -1006,7 +1024,19 @@ namespace lfs::slam {
                         source = d.transfer_frame;
                     }
                 }
-                if (!converted_on_gpu) {
+                if (d.hdr_preview) {
+                    const auto* stream = d.format->streams[d.stream];
+                    io::video::inheritHdrStreamColorimetry(source, stream->codecpar, d.hdr_format);
+                    std::string error;
+                    if (!d.hdr_preview->tonemapToSdr(source, stream, d.hdr_format, d.width, d.height, d.hdr_rgb, error))
+                        throw std::runtime_error("Recording HDR preview: " + error);
+                    output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
+                                                     core::Device::CPU, core::DataType::UInt8);
+                    const auto bytes = static_cast<std::size_t>(d.height) * d.width * 3;
+                    if (d.hdr_rgb.size() != bytes)
+                        throw std::runtime_error("Recording HDR preview returned invalid dimensions");
+                    std::memcpy(output.rgb.ptr<uint8_t>(), d.hdr_rgb.data(), bytes);
+                } else if (!converted_on_gpu) {
                     d.diagnostics.source_is_p010 =
                         static_cast<AVPixelFormat>(source->format) == AV_PIX_FMT_P010LE;
                     const bool full_range = frame_full_range(source, d.codec);

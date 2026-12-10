@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <string>
 
+struct AVCodecParameters;
 struct AVFormatContext;
+struct AVFrame;
 
 namespace lfs::io::video {
 
@@ -26,6 +28,9 @@ namespace lfs::io::video {
         bool dolby_vision_single_layer = false;
         HdrFormat hdr_format = HdrFormat::SDR;
     };
+
+    void readVideoHdrMetadata(const AVCodecParameters* parameters, VideoMetadata& metadata);
+    void inheritHdrStreamColorimetry(AVFrame* frame, const AVCodecParameters* parameters, HdrFormat format);
 
     // Reads stream-level metadata from an already opened demuxer. It does not configure a
     // decoder, create a CUDA context, or decode a preview frame.

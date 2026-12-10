@@ -80,6 +80,64 @@ namespace lfs::io::video {
 
     } // namespace
 
+    void readVideoHdrMetadata(const AVCodecParameters* const parameters, VideoMetadata& metadata) {
+        metadata.has_dolby_vision = false;
+        metadata.dolby_vision_single_layer = false;
+        if (!parameters) {
+            metadata.hdr_format = HdrFormat::SDR;
+            metadata.is_hdr = false;
+            return;
+        }
+        metadata.hdr_format = detectHdrFormat(
+            parameters->color_trc, pixelFormatBitDepth(parameters),
+            hasCodedSideData(parameters, AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
+            hasCodedSideData(parameters, AV_PKT_DATA_CONTENT_LIGHT_LEVEL));
+        for (int i = 0; i < parameters->nb_coded_side_data; ++i) {
+            const AVPacketSideData& side_data = parameters->coded_side_data[i];
+            if (side_data.type != AV_PKT_DATA_DOVI_CONF ||
+                side_data.size < static_cast<int>(sizeof(AVDOVIDecoderConfigurationRecord))) {
+                continue;
+            }
+            const auto* const dovi = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data.data);
+            if (dovi->dv_profile > 0) {
+                metadata.has_dolby_vision = true;
+                metadata.dolby_vision_single_layer = dovi->bl_present_flag && !dovi->el_present_flag && dovi->rpu_present_flag;
+                metadata.hdr_format = detectDolbyVisionFormat(parameters->color_trc, dovi->dv_profile,
+                                                              dovi->dv_bl_signal_compatibility_id);
+            }
+            break;
+        }
+        metadata.is_hdr = isHdrFormat(metadata.hdr_format);
+    }
+
+    void inheritHdrStreamColorimetry(AVFrame* const frame, const AVCodecParameters* const parameters,
+                                     const HdrFormat hdr_format) {
+        if (!frame || !parameters)
+            return;
+        if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
+            frame->colorspace = parameters->color_space != AVCOL_SPC_UNSPECIFIED
+                                    ? parameters->color_space
+                                    : AVCOL_SPC_BT2020_NCL;
+        if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
+            frame->color_range = parameters->color_range != AVCOL_RANGE_UNSPECIFIED
+                                     ? parameters->color_range
+                                     : AVCOL_RANGE_MPEG;
+        if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED)
+            frame->color_primaries = parameters->color_primaries != AVCOL_PRI_UNSPECIFIED
+                                         ? parameters->color_primaries
+                                         : AVCOL_PRI_BT2020;
+        if (frame->color_trc == AVCOL_TRC_UNSPECIFIED) {
+            frame->color_trc = parameters->color_trc != AVCOL_TRC_UNSPECIFIED
+                                   ? parameters->color_trc
+                                   : (hdr_format == HdrFormat::HLG ||
+                                              hdr_format == HdrFormat::DOLBY_VISION_HLG
+                                          ? AVCOL_TRC_ARIB_STD_B67
+                                          : AVCOL_TRC_SMPTE2084);
+        }
+        if (frame->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
+            frame->chroma_location = parameters->chroma_location;
+    }
+
     bool probeVideoMetadata(AVFormatContext* const context, VideoMetadata& metadata,
                             std::string& error) {
         metadata = {};
@@ -117,26 +175,7 @@ namespace lfs::io::video {
         const AVCodecParameters* const parameters = stream->codecpar;
         metadata.rotation = streamDisplayRotation(*stream);
 
-        metadata.hdr_format = detectHdrFormat(
-            parameters->color_trc, pixelFormatBitDepth(parameters),
-            hasCodedSideData(parameters, AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
-            hasCodedSideData(parameters, AV_PKT_DATA_CONTENT_LIGHT_LEVEL));
-        for (int i = 0; i < parameters->nb_coded_side_data; ++i) {
-            const AVPacketSideData& side_data = parameters->coded_side_data[i];
-            if (side_data.type != AV_PKT_DATA_DOVI_CONF ||
-                side_data.size < static_cast<int>(sizeof(AVDOVIDecoderConfigurationRecord))) {
-                continue;
-            }
-            const auto* const dovi = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data.data);
-            if (dovi->dv_profile > 0) {
-                metadata.has_dolby_vision = true;
-                metadata.dolby_vision_single_layer = dovi->bl_present_flag && !dovi->el_present_flag && dovi->rpu_present_flag;
-                metadata.hdr_format = detectDolbyVisionFormat(parameters->color_trc, dovi->dv_profile,
-                                                              dovi->dv_bl_signal_compatibility_id);
-            }
-            break;
-        }
-        metadata.is_hdr = isHdrFormat(metadata.hdr_format);
+        readVideoHdrMetadata(parameters, metadata);
 
         metadata.fps = av_q2d(stream->avg_frame_rate);
         if (!std::isfinite(metadata.fps) || metadata.fps <= 0.0)

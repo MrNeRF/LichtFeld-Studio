@@ -500,8 +500,8 @@ namespace lfs::slam {
         const size_t n = tiles.size();
         if (n > 0 && w >= 4 && h >= 4) {
             const double tw = double(w) / double(n);
-            const int side_h = std::max(4, h - 2);
-            const int y0 = (h - side_h) / 2;
+            const int available_h = h - 2;
+            const int available_w = std::max(1, std::min(w, static_cast<int>(tw) - 2));
             for (size_t k = 0; k < n; ++k) {
                 if (!tiles[k].is_valid())
                     continue;
@@ -518,8 +518,10 @@ namespace lfs::slam {
                 const int c1y = is_fisheye ? int(fh * 0.88) : fh;
                 const int c0x = is_fisheye ? int(fw * 0.12) : 0;
                 const int c1x = is_fisheye ? int(fw * 0.88) : fw;
-                const int side_w = is_fisheye ? std::min(side_h, std::max(4, int(tw - 2.0)))
-                                              : std::max(4, std::min(int(tw - 2.0), int(side_h * 1.6)));
+                const double aspect = double(std::max(1, c1x - c0x)) / std::max(1, c1y - c0y);
+                const int side_w = std::clamp(int(std::lround(available_h * aspect)), 1, available_w);
+                const int side_h = std::clamp(int(std::lround(side_w / aspect)), 1, available_h);
+                const int y0 = (h - side_h) / 2;
                 const int x0 = std::clamp(int(std::lround(double(k) * tw + (tw - side_w) * 0.5)), 0, std::max(0, w - side_w));
                 const uint8_t* fp = f.ptr<uint8_t>();
                 for (int dy = 0; dy < side_h; ++dy) {
