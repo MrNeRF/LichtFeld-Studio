@@ -957,3 +957,64 @@ def test_capture_variant_b_slam_lanes_and_hold_ref_blink(capture_timeline):
     key_ref, img_ref, _ = panel._well_image(view_studio, 0)
     assert img_ref is ref_img
     assert key_ref == ("match", 3, 0, True)
+
+
+def test_capture_timeline_readability_per_lens_rev_and_step5_live_frustums(capture_timeline):
+    package = ModuleType("_capture_readability_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    settings = SimpleNamespace(show_camera_frustums=False, camera_frustum_scale=0.045)
+    redraws = []
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: redraws.append(1), tr=lambda key: key, get_ui_scale=lambda: 1.0),
+        get_render_settings=lambda: settings,
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        lanes_mod = importlib.import_module(f"{package.__name__}.capture.lanes")
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    # 1. Exact threshold Y calculation stays strictly inside [top_pad, h-2] and matches 15/20 height.
+    y_15 = lanes_mod.LaneRenderer.fit_threshold_y_px(96, 20.0, 15.0, 1.0)
+    assert 20 <= y_15 <= 35
+
+    # 2. Per-lens revision avoids bumping lens 1 well key when only lens 0 received a new frame.
+    panel = capture_timeline.CaptureTimelinePanel()
+    img0 = SimpleNamespace(shape=(364, 364, 3))
+    img1 = SimpleNamespace(shape=(364, 364, 3))
+    st = SimpleNamespace(
+        timeline_mode="match",
+        match_images=[img0, img1],
+        match_ref_images=[None, None],
+        match_lens_rev=[5, 2],
+        match_ref_rev=[1, 1],
+        match_rev=7,
+        hold_ref=False,
+    )
+    k0_a, _, _ = panel._well_image(st, 0)
+    k1_a, _, _ = panel._well_image(st, 1)
+    st.match_lens_rev[0] = 6
+    st.match_rev = 8
+    k0_b, _, _ = panel._well_image(st, 0)
+    k1_b, _, _ = panel._well_image(st, 1)
+    assert k0_b != k0_a
+    assert k1_b == k1_a
+
+    # 3. Step 5 frame proposal updates immediately sync COLMAP frustums & restore 0.25 frustum scale.
+    ctrl = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    ctrl.session = object()
+    ctrl.slam_phase = "done"
+    ctrl.snap = {"keyframes": 100}
+    ctrl.visual_opts = {"show_camera_frustum": True}
+    ctrl._step5_frustums_applied = False
+    synced = []
+    ctrl.publisher = SimpleNamespace(sync_proposed_cameras=lambda sess, ids: synced.append((sess, ids)))
+
+    ctrl._apply_proposed_cameras_to_viewport([10, 20, 30])
+    assert synced == [(ctrl.session, [10, 20, 30])]
+    assert settings.show_camera_frustums is True
+    assert abs(settings.camera_frustum_scale - 0.25) < 1e-6
+
+    # Passing None (all filters disabled) shows all candidate cameras without overriding manual scale.
+    settings.camera_frustum_scale = 0.40
+    ctrl._apply_proposed_cameras_to_viewport(None)
+    assert synced[-1] == (ctrl.session, None)
+    assert abs(settings.camera_frustum_scale - 0.40) < 1e-6

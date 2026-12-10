@@ -355,8 +355,7 @@ namespace lfs::python {
                 for (const auto& [src_idx, p] : job.allMaskPaths())
                     out[nb::cast(src_idx)] = core::path_to_utf8(p);
                 return out; })
-            .def("mask_count", [](const slam::CaptureMaskRangeJob& job) {
-                return job.allMaskPaths().size(); })
+            .def("mask_count", [](const slam::CaptureMaskRangeJob& job) { return job.allMaskPaths().size(); })
             .def("populate_mask_spec", &slam::CaptureMaskRangeJob::populateMaskSpec, nb::arg("spec"));
 
         nb::class_<slam::CaptureSource>(
@@ -370,26 +369,20 @@ namespace lfs::python {
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
             .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
             .def("without_video", &slam::CaptureSource::withoutVideo, nb::arg("index"), nb::call_guard<nb::gil_scoped_release>(), "Rebuild a video source without the selected clip, reusing unchanged clip metadata.")
-            .def(
-                "with_videos",
-                [](const slam::CaptureSource& s, const std::vector<std::string>& paths) {
+            .def("with_videos", [](const slam::CaptureSource& s, const std::vector<std::string>& paths) {
                     std::vector<std::filesystem::path> fs_paths;
                     fs_paths.reserve(paths.size());
                     for (const auto& p : paths)
                         fs_paths.push_back(core::utf8_to_path(p));
                     nb::gil_scoped_release release;
-                    return s.withVideos(fs_paths);
-                },
-                nb::arg("paths"),
-                "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
+                    return s.withVideos(fs_paths); }, nb::arg("paths"), "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
             .def_prop_ro("video_paths", [](const slam::CaptureSource& s) {
                 std::vector<std::string> out;
                 const auto paths = s.videoPaths();
                 out.reserve(paths.size());
                 for (const auto& p : paths)
                     out.push_back(core::path_to_utf8(p));
-                return out;
-            })
+                return out; })
             .def("clips", [](const slam::CaptureSource& s) {
                 nb::list out;
                 for (const auto& c : s.clips()) {
@@ -411,18 +404,13 @@ namespace lfs::python {
                     d["projection_calibrated"] = bool(c.preview.calibration);
                     out.append(d);
                 }
-                return out;
-            })
+                return out; })
             .def("clip_index_for_frame", &slam::CaptureSource::clipIndexForFrame, nb::arg("frame_index"))
             .def("clip_index_for_time", &slam::CaptureSource::clipIndexForTime, nb::arg("time_s"))
             .def_prop_ro("start_time_ns", &slam::CaptureSource::startTimeNs)
             .def_prop_ro("has_preview_point_cloud", &slam::CaptureSource::hasPreviewPointCloud)
-            .def_prop_ro("preview_point_cloud_path", [](const slam::CaptureSource& s) {
-                return s.previewPointCloudPath().empty() ? std::string{} : core::path_to_utf8(s.previewPointCloudPath());
-            })
-            .def("metadata", [](const slam::CaptureSource& s) {
-                return jsonToPython(nlohmann::json::parse(s.metadataJson()));
-            })
+            .def_prop_ro("preview_point_cloud_path", [](const slam::CaptureSource& s) { return s.previewPointCloudPath().empty() ? std::string{} : core::path_to_utf8(s.previewPointCloudPath()); })
+            .def("metadata", [](const slam::CaptureSource& s) { return jsonToPython(nlohmann::json::parse(s.metadataJson())); })
             .def("lenses", [](const slam::CaptureSource& s) {
                 nb::list out;
                 for (const auto& l : s.lenses()) {
@@ -438,8 +426,7 @@ namespace lfs::python {
                     d["is_fisheye"] = l.is_fisheye;
                     out.append(d);
                 }
-                return out;
-            })
+                return out; })
             .def("frame_count", &slam::CaptureSource::frameCount, nb::arg("lens") = size_t(0))
             .def("frame_time", &slam::CaptureSource::frameTime, nb::arg("lens"), nb::arg("frame_index"))
             .def("frame_times", &slam::CaptureSource::frameTimes, nb::arg("lens") = size_t(0))
@@ -778,6 +765,62 @@ namespace lfs::python {
             nb::arg("tiles"), nb::arg("w"), nb::arg("h"), nb::arg("is_fisheye"), nb::arg("bg_rgb"),
             nb::arg("dim_cols") = std::vector<uint8_t>{}, nb::arg("dim_amount") = 0.68f,
             "Render a filmstrip timeline lane RGBA uint8 tensor from preview frame tensors.");
+
+        m.def(
+            "render_slam_loops_lane",
+            [](const int w,
+               const int h,
+               const double duration,
+               const double ts,
+               const std::vector<double>& kf_times,
+               const std::vector<std::pair<double, double>>& loop_arcs,
+               const std::vector<double>& loop_marks,
+               const float dp_scale) {
+                return PyTensor(slam::renderSlamLoopsLane(
+                    w, h, duration, ts, kf_times, loop_arcs, loop_marks, dp_scale));
+            },
+            nb::arg("w"), nb::arg("h"), nb::arg("duration"), nb::arg("ts"),
+            nb::arg("kf_times"), nb::arg("loop_arcs"), nb::arg("loop_marks"),
+            nb::arg("dp_scale") = 1.0f,
+            "Render the SLAM Loops & Keyframes timeline lane in native C++.");
+
+        m.def(
+            "render_slam_motion_lane",
+            [](const int w,
+               const int h,
+               const double duration,
+               const double ts,
+               const std::vector<double>& times_s,
+               const std::vector<double>& speeds_mps,
+               const std::vector<std::pair<double, double>>& at_rest_spans,
+               const double vmax,
+               const float dp_scale) {
+                return PyTensor(slam::renderSlamMotionLane(
+                    w, h, duration, ts, times_s, speeds_mps, at_rest_spans, vmax, dp_scale));
+            },
+            nb::arg("w"), nb::arg("h"), nb::arg("duration"), nb::arg("ts"),
+            nb::arg("times_s"), nb::arg("speeds_mps"), nb::arg("at_rest_spans"),
+            nb::arg("vmax"), nb::arg("dp_scale") = 1.0f,
+            "Render the SLAM Speed / Motion timeline lane in native C++.");
+
+        m.def(
+            "render_slam_fit_lane",
+            [](const int w,
+               const int h,
+               const double duration,
+               const double ts,
+               const std::vector<double>& trace_times,
+               const std::vector<double>& trace_values,
+               const double ymax,
+               const double thresh,
+               const float dp_scale) {
+                return PyTensor(slam::renderSlamFitLane(
+                    w, h, duration, ts, trace_times, trace_values, ymax, thresh, dp_scale));
+            },
+            nb::arg("w"), nb::arg("h"), nb::arg("duration"), nb::arg("ts"),
+            nb::arg("trace_times"), nb::arg("trace_values"),
+            nb::arg("ymax"), nb::arg("thresh"), nb::arg("dp_scale") = 1.0f,
+            "Render the SLAM LiDAR Fit / Reprojection timeline lane in native C++.");
     }
 
 } // namespace lfs::python

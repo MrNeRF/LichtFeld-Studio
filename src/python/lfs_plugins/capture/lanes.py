@@ -465,9 +465,15 @@ class LaneRenderer:
                 if 0 <= xx < w and dx * dx + dy * dy <= r2:
                     self._set_px(buf, w, xx, yy, rgb, alpha)
 
-    def slam_loops_lane(self, studio, w: int, h: int) -> lf.Tensor:
+    def slam_loops_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
         d = max(1e-6, float(studio.duration or 0.0))
         ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        native = getattr(getattr(lf, "capture", None), "render_slam_loops_lane", None)
+        if callable(native):
+            kf_times = [float(t) for t, _kf in getattr(studio, "kf_marks", ())]
+            arcs = [(float(a), float(b)) for a, b in (getattr(studio, "loop_arcs", ()) or ())]
+            marks = sorted(set(round(float(t), 1) for t in (getattr(studio, "loop_marks", ()) or ())))
+            return native(int(w), int(h), float(studio.duration or 0.0), ts, kf_times, arcs, marks, float(dp_scale))
         buf, x_now = self._match_canvas(w, h, ts, d)
         if studio.duration <= 0.0 or h < 12:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
@@ -545,17 +551,38 @@ class LaneRenderer:
         p98 = _percentile(speeds, 98.0)
         return max(2.0, math.ceil(p98 * 1.15 * 2.0) / 2.0)
 
-    def slam_motion_lane(self, studio, w: int, h: int) -> lf.Tensor:
+    @staticmethod
+    def speed_at_and_peak(studio, ts: float) -> tuple[float | None, float]:
+        odo = getattr(studio, "odometry", None)
+        if not odo or not odo.get("times_s") or not odo.get("speeds_mps"):
+            return None, 0.0
+        times = odo["times_s"]
+        speeds = odo["speeds_mps"]
+        cur = _interp1d(times, speeds, ts) if ts > 0.0 else speeds[0]
+        if ts > 0.0:
+            end_i = min(len(speeds), max(1, bisect.bisect_right(times, ts)))
+            peak = max(speeds[:end_i])
+        else:
+            peak = max(speeds)
+        return float(cur), float(peak)
+
+    def slam_motion_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
         d = max(1e-6, float(studio.duration or 0.0))
         ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
-        buf, x_now = self._match_canvas(w, h, ts, d)
         odo = getattr(studio, "odometry", None)
+        vmax = self.motion_scale_max(studio)
+        native = getattr(getattr(lf, "capture", None), "render_slam_motion_lane", None)
+        if callable(native):
+            times = [float(t) for t in (odo.get("times_s") if odo else ())]
+            speeds = [float(v) for v in (odo.get("speeds_mps") if odo else ())]
+            rests = [(float(a), float(b)) for a, b in (odo.get("at_rest_spans", ()) if odo else ())]
+            return native(int(w), int(h), float(studio.duration or 0.0), ts, times, speeds, rests, float(vmax), float(dp_scale))
+        buf, x_now = self._match_canvas(w, h, ts, d)
         if not odo or not odo.get("times_s") or studio.duration <= 0.0 or h < 8:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
         times = odo["times_s"]
         speeds = odo["speeds_mps"]
-        vmax = self.motion_scale_max(studio)
         blue = (74, 143, 247)
         rest_col = (91, 100, 114)
 
@@ -597,17 +624,34 @@ class LaneRenderer:
             return 20.0, 15.0, "cm"
         return 4.0, 2.0, "px"
 
-    def slam_fit_lane(self, studio, w: int, h: int) -> lf.Tensor:
+    @staticmethod
+    def fit_threshold_y_px(h: int, ymax: float, thresh: float, dp_scale: float = 1.0) -> int:
+        dp = max(0.75, min(3.0, float(dp_scale)))
+        top_pad = max(6, int(round(7.0 * dp)))
+        bot_pad = max(3, int(round(4.0 * dp)))
+        y_base = float(h - bot_pad)
+        usable_h = max(4.0, y_base - float(top_pad))
+        frac = max(0.0, min(1.0, float(thresh) / max(1e-3, float(ymax))))
+        return max(top_pad, min(max(top_pad, h - 2), int(round(y_base - frac * usable_h))))
+
+    def slam_fit_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
         d = max(1e-6, float(studio.duration or 0.0))
         ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        ymax, thresh, _unit = self.fit_scale_and_threshold(studio)
+        native = getattr(getattr(lf, "capture", None), "render_slam_fit_lane", None)
+        if callable(native):
+            trace = getattr(studio, "fit_trace", ()) or ()
+            xs_tr = [float(pt[0]) for pt in trace]
+            ys_tr = [float(pt[1]) for pt in trace]
+            return native(int(w), int(h), float(studio.duration or 0.0), ts, xs_tr, ys_tr, float(ymax), float(thresh), float(dp_scale))
         buf, x_now = self._match_canvas(w, h, ts, d)
         if studio.duration <= 0.0 or h < 8:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
-        ymax, thresh, _unit = self.fit_scale_and_threshold(studio)
-        top_pad = 6
-        usable_h = max(4.0, float(h - 2 - top_pad))
-        y_thresh = max(top_pad, min(h - 2, int(round(float(h - 2) - (thresh / ymax) * usable_h))))
+        top_pad = max(6, int(round(7.0 * max(0.75, min(3.0, float(dp_scale))))))
+        bot_pad = max(3, int(round(4.0 * max(0.75, min(3.0, float(dp_scale))))))
+        usable_h = max(4.0, float(h - bot_pad - top_pad))
+        y_thresh = self.fit_threshold_y_px(h, ymax, thresh, dp_scale)
         amber = (232, 168, 74)
         slate = (196, 203, 214)
 

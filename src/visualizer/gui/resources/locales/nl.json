@@ -4490,6 +4490,22 @@
     "crumb_refine": "Verfijnen",
     "crumb_color": "Kleur",
     "lane_loops": "Lussen",
-    "lane_fit": "Fit"
+    "lane_fit": "Fit",
+    "hold_ref_short": "Ref",
+    "lane_speed": "Snelheid",
+    "loops_empty": "Nog geen lussluiting · kom terug bij een eerder punt",
+    "lane_lidar_fit": "LiDAR-fit",
+    "lane_reproj": "Reproj.-fout",
+    "fit_good": "Goed",
+    "fit_watch": "Let op",
+    "fit_poor": "Slecht",
+    "fit_limit": "limiet",
+    "matched_unit": "matches",
+    "phase_tracking_lidar": "Poseschatting uit LiDAR + IMU",
+    "phase_tracking_visual": "Visuele kenmerken & cameraposes volgen",
+    "phase_loops": "Lussen sluiten & posegraaf optimaliseren",
+    "phase_refine": "Bundelvereffening van cameraposes",
+    "phase_color": "Dichte puntenwolk inkleuren",
+    "phase_done": "Klaar voor datasetselectie & training"
   }
 }

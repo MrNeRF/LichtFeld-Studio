@@ -4490,6 +4490,22 @@
     "crumb_refine": "Verfeinern",
     "crumb_color": "Farbe",
     "lane_loops": "Schleifen",
-    "lane_fit": "Fit"
+    "lane_fit": "Fit",
+    "hold_ref_short": "Ref",
+    "lane_speed": "Tempo",
+    "loops_empty": "Noch kein Schleifenschluss · bekannten Bereich erneut besuchen",
+    "lane_lidar_fit": "LiDAR-Fit",
+    "lane_reproj": "Reproj.-Fehler",
+    "fit_good": "Gut",
+    "fit_watch": "Achtung",
+    "fit_poor": "Schlecht",
+    "fit_limit": "Limit",
+    "matched_unit": "Treffer",
+    "phase_tracking_lidar": "Posenschätzung aus LiDAR + IMU",
+    "phase_tracking_visual": "Visuelle Merkmale & Kameraposen verfolgen",
+    "phase_loops": "Schleifen schließen & Posengraph optimieren",
+    "phase_refine": "Bündelausgleich der Kameraposen",
+    "phase_color": "Dichte Punktwolke kolorieren",
+    "phase_done": "Bereit für Datensatzauswahl & Training"
   }
 }

@@ -4490,6 +4490,22 @@
     "crumb_refine": "Affiner",
     "crumb_color": "Couleur",
     "lane_loops": "Boucles",
-    "lane_fit": "Ajust."
+    "lane_fit": "Ajust.",
+    "hold_ref_short": "Réf",
+    "lane_speed": "Vitesse",
+    "loops_empty": "Aucune fermeture de boucle · repassez par une zone déjà vue",
+    "lane_lidar_fit": "Ajust. LiDAR",
+    "lane_reproj": "Err. reproj.",
+    "fit_good": "Bon",
+    "fit_watch": "Vigilance",
+    "fit_poor": "Élevé",
+    "fit_limit": "limite",
+    "matched_unit": "app.",
+    "phase_tracking_lidar": "Estimation de pose via LiDAR + IMU",
+    "phase_tracking_visual": "Suivi des points visuels et poses caméra",
+    "phase_loops": "Fermeture de boucles et graphe de poses",
+    "phase_refine": "Ajustement de faisceaux des poses",
+    "phase_color": "Colorisation du nuage de points dense",
+    "phase_done": "Prêt pour la sélection et l'entraînement"
   }
 }

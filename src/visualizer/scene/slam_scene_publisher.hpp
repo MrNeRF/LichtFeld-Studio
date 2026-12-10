@@ -113,6 +113,14 @@ namespace lfs::vis {
         bool publishSnapshot(const std::shared_ptr<const slam::Snapshot>& snapshot, core::Scene& scene,
                              bool publish_dense = true);
 
+        // Synchronize proposed Step-5 dataset cameras as standard COLMAP frustum nodes in the viewport.
+        // Pass std::nullopt for selected_ids to show all eligible candidate cameras.
+        size_t syncProposedCameras(const slam::Session& session,
+                                   const std::optional<std::vector<uint32_t>>& selected_ids = std::nullopt);
+        size_t syncProposedCameras(const std::shared_ptr<const slam::Snapshot>& snapshot,
+                                   core::Scene& scene,
+                                   const std::optional<std::vector<uint32_t>>& selected_ids = std::nullopt);
+
         // Advance time-dependent GPU visual effects (cyan scan-wavefront fade, loop-closure rings).
         // Returns true while any visual animation remains active.
         bool tickVisuals();

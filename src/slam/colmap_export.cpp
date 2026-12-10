@@ -1019,6 +1019,21 @@ namespace lfs::slam {
         return count > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count))) : 0.0f;
     }
 
+    std::vector<CameraSample> collectDatasetCandidateCameras(
+        const Snapshot& state,
+        const bool use_tracked_trajectory) {
+        DatasetFrameSelectionOptions opts;
+        opts.enabled = true;
+        opts.use_tracked_trajectory = use_tracked_trajectory;
+        const auto candidate_storage = buildExportCandidatePool(state, opts);
+        const auto eligible = collectEligibleExportSamples(state, candidate_storage);
+        std::vector<CameraSample> result;
+        result.reserve(eligible.size());
+        for (const auto* s : eligible)
+            result.push_back(*s);
+        return result;
+    }
+
     DatasetFrameProposal proposeDatasetKeyframes(
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,

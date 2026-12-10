@@ -102,6 +102,39 @@ namespace lfs::slam {
         const std::vector<uint8_t>& dim_cols = {},
         float dim_amount = 0.68f);
 
+    // Native high-speed Capture Timeline SLAM telemetry lane renderers (CPU uint8 RGBA [h, w, 4]).
+    [[nodiscard]] core::Tensor renderSlamLoopsLane(
+        int w,
+        int h,
+        double duration,
+        double ts,
+        const std::vector<double>& kf_times,
+        const std::vector<std::pair<double, double>>& loop_arcs,
+        const std::vector<double>& loop_marks,
+        float dp_scale = 1.0f);
+
+    [[nodiscard]] core::Tensor renderSlamMotionLane(
+        int w,
+        int h,
+        double duration,
+        double ts,
+        const std::vector<double>& times_s,
+        const std::vector<double>& speeds_mps,
+        const std::vector<std::pair<double, double>>& at_rest_spans,
+        double vmax,
+        float dp_scale = 1.0f);
+
+    [[nodiscard]] core::Tensor renderSlamFitLane(
+        int w,
+        int h,
+        double duration,
+        double ts,
+        const std::vector<double>& trace_times,
+        const std::vector<double>& trace_values,
+        double ymax,
+        double thresh,
+        float dp_scale = 1.0f);
+
     // Computes robust percentile 3D bounds of a finite [N, 3] point cloud tensor.
     [[nodiscard]] std::optional<std::pair<std::array<double, 3>, std::array<double, 3>>>
     computePointCloudBounds(const core::Tensor& means, double lo_pct = 2.0, double hi_pct = 98.0);

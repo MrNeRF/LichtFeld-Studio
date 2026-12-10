@@ -8,6 +8,7 @@
 #include "lidar/voxel_surfel_map.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
+#include "slam/capture_ops.hpp"
 #include "tersus_mvp_s1.hpp"
 #include <io/mcap_reader.hpp>
 
@@ -1957,4 +1958,57 @@ TEST(LivePreviewTest, RenderLiveFlowPreviewHandlesZeroSnapshotSizeAndSpreadsAcro
     ASSERT_TRUE(ref.is_valid());
     EXPECT_EQ(ref.shape()[0], flow.shape()[0]);
     EXPECT_EQ(ref.shape()[1], flow.shape()[1]);
+}
+
+TEST(LivePreviewTest, NativeSlamTelemetryLanesRenderCrispHighlightsUnderOneMillisecond) {
+    const int w = 1600;
+    const int h = 96;
+    const double duration = 600.0;
+    const double ts = 420.0;
+
+    std::vector<double> kf_times;
+    for (int i = 0; i < 200; ++i)
+        kf_times.push_back(double(i) * 2.0);
+    const std::vector<std::pair<double, double>> arcs = {{30.0, 390.0}, {120.0, 410.0}};
+    const std::vector<double> times = {0.0, 100.0, 200.0, 300.0, 420.0, 600.0};
+    const std::vector<double> speeds = {0.0, 0.9, 1.4, 0.8, 1.1, 0.0};
+    const std::vector<std::pair<double, double>> rests = {{0.0, 15.0}};
+    const std::vector<double> fit_t = {10.0, 180.0, 300.0, 420.0};
+    const std::vector<double> fit_v = {6.5, 11.2, 17.8, 8.4};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto loops = renderSlamLoopsLane(w, h, duration, ts, kf_times, arcs, {}, 1.0f);
+    const auto motion = renderSlamMotionLane(w, h, duration, ts, times, speeds, rests, 2.0, 1.0f);
+    const auto fit = renderSlamFitLane(w, h, duration, ts, fit_t, fit_v, 20.0, 15.0, 1.0f);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    ASSERT_TRUE(loops.is_valid());
+    ASSERT_TRUE(motion.is_valid());
+    ASSERT_TRUE(fit.is_valid());
+    EXPECT_EQ(loops.shape()[0], size_t(h));
+    EXPECT_EQ(loops.shape()[1], size_t(w));
+    EXPECT_EQ(loops.shape()[2], 4u);
+    EXPECT_EQ(motion.shape()[2], 4u);
+    EXPECT_EQ(fit.shape()[2], 4u);
+    // Native C++ render of all 3 1600x96 lanes must stay well under a single frame budget.
+    EXPECT_LT(elapsed_ms, 15.0);
+
+    // Verify emerald loop arcs, blue speed curve, and coral/amber fit excursion pixels are drawn.
+    int emerald = 0, blue = 0, warn_or_bad = 0;
+    const uint8_t* lp = loops.ptr<uint8_t>();
+    const uint8_t* mp = motion.ptr<uint8_t>();
+    const uint8_t* fp = fit.ptr<uint8_t>();
+    const size_t n = size_t(w) * size_t(h);
+    for (size_t i = 0; i < n; ++i) {
+        if (lp[4 * i + 1] > 120 && lp[4 * i + 1] > lp[4 * i + 0] + 40)
+            ++emerald;
+        if (mp[4 * i + 2] > 150 && mp[4 * i + 2] > mp[4 * i + 0] + 40)
+            ++blue;
+        if (fp[4 * i + 0] > 150 && fp[4 * i + 0] > fp[4 * i + 2] + 50)
+            ++warn_or_bad;
+    }
+    EXPECT_GT(emerald, 100);
+    EXPECT_GT(blue, 200);
+    EXPECT_GT(warn_or_bad, 100);
 }

@@ -4490,6 +4490,22 @@
     "crumb_refine": "정밀화",
     "crumb_color": "색상",
     "lane_loops": "루프",
-    "lane_fit": "정합"
+    "lane_fit": "정합",
+    "hold_ref_short": "참조",
+    "lane_speed": "속도",
+    "loops_empty": "루프 폐합 없음 · 이전 구역을 다시 지나가세요",
+    "lane_lidar_fit": "LiDAR 정합",
+    "lane_reproj": "재투영 오차",
+    "fit_good": "양호",
+    "fit_watch": "주의",
+    "fit_poor": "불량",
+    "fit_limit": "한계",
+    "matched_unit": "일치",
+    "phase_tracking_lidar": "LiDAR + IMU로 포즈 추정 중",
+    "phase_tracking_visual": "시각 특징 및 카메라 포즈 추적 중",
+    "phase_loops": "루프 폐합 및 포즈 그래프 최적화 중",
+    "phase_refine": "카메라 포즈 번들 조정 중",
+    "phase_color": "고밀도 포인트 클라우드 컬러화 중",
+    "phase_done": "데이터셋 선택 및 학습 준비 완료"
   }
 }

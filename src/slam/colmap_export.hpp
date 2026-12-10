@@ -57,6 +57,12 @@ namespace lfs::slam {
         const DatasetFrameSelectionOptions& options,
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr);
 
+    // Collects the eligible dataset candidate cameras in the exact ID space returned by
+    // proposeDatasetKeyframes().selected_camera_ids.
+    [[nodiscard]] std::vector<CameraSample> collectDatasetCandidateCameras(
+        const Snapshot& state,
+        bool use_tracked_trajectory = true);
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
                              size_t max_points = kDefaultColmapExportMaxPoints,

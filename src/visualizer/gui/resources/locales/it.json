@@ -4490,6 +4490,22 @@
     "crumb_refine": "Affina",
     "crumb_color": "Colore",
     "lane_loops": "Cicli",
-    "lane_fit": "Fit"
+    "lane_fit": "Fit",
+    "hold_ref_short": "Rif",
+    "lane_speed": "Velocità",
+    "loops_empty": "Nessuna chiusura di anello · ripassa in una zona già vista",
+    "lane_lidar_fit": "Fit LiDAR",
+    "lane_reproj": "Err. riproiez.",
+    "fit_good": "Buono",
+    "fit_watch": "Attenzione",
+    "fit_poor": "Scarso",
+    "fit_limit": "limite",
+    "matched_unit": "corrisp.",
+    "phase_tracking_lidar": "Stima della posa da LiDAR + IMU",
+    "phase_tracking_visual": "Tracciamento feature visive e pose camera",
+    "phase_loops": "Chiusura anelli e ottimizzazione grafo pose",
+    "phase_refine": "Ottimizzazione bundle delle pose camera",
+    "phase_color": "Colorazione nuvola di punti densa",
+    "phase_done": "Pronto per selezione dataset e training"
   }
 }

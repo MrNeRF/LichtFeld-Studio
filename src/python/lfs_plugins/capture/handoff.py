@@ -91,6 +91,11 @@ class SlamHandoffMixin:
         self.fit_unit = "cm" if self.source_kind in ("lidar_rig_mcap", "tersus_mcap") else "px"
         self.match_images = [None, None]
         self.match_ref_images = [None, None]
+        self.match_lens_rev = [0, 0]
+        self.match_ref_rev = [0, 0]
+        self._last_preview_rev = [0, 0]
+        self._last_ref_rev = [0, 0]
+        self._step5_frustums_applied = False
         self.match_counts = [(0, 0), (0, 0)]
         self.hold_ref = False
         self.render_mode_set = False
@@ -233,15 +238,35 @@ class SlamHandoffMixin:
             self.preview_cloud = False
 
         if (img_l is not None or img_r is not None or ref_l is not None or ref_r is not None) and self.slam_phase not in ("finishing", "done"):
-            if img_l is not None:
-                self.match_images[0] = img_l
-            if img_r is not None:
-                self.match_images[1] = img_r
-            if ref_l is not None:
-                self.match_ref_images[0] = ref_l
-            if ref_r is not None:
-                self.match_ref_images[1] = ref_r
-            self.match_rev += 1
+            if not hasattr(self, "_last_preview_rev"):
+                self._last_preview_rev = [0, 0]
+            if not hasattr(self, "_last_ref_rev"):
+                self._last_ref_rev = [0, 0]
+            if not hasattr(self, "match_lens_rev"):
+                self.match_lens_rev = [0, 0]
+            if not hasattr(self, "match_ref_rev"):
+                self.match_ref_rev = [0, 0]
+            rev_l = int(state.get("preview_revision_left", 0) or 0) if state is not None else 0
+            rev_r = int(state.get("preview_revision_right", 0) or 0) if state is not None else 0
+            rrev_l = int(state.get("preview_ref_revision_left", 0) or 0) if state is not None else 0
+            rrev_r = int(state.get("preview_ref_revision_right", 0) or 0) if state is not None else 0
+            any_updated = False
+            for idx, img, rev in ((0, img_l, rev_l), (1, img_r, rev_r)):
+                if img is not None and (rev == 0 or rev != self._last_preview_rev[idx] or self.match_images[idx] is None):
+                    self.match_images[idx] = img
+                    if rev > 0:
+                        self._last_preview_rev[idx] = rev
+                    self.match_lens_rev[idx] += 1
+                    any_updated = True
+            for idx, rimg, rrev in ((0, ref_l, rrev_l), (1, ref_r, rrev_r)):
+                if rimg is not None and (rrev == 0 or rrev != self._last_ref_rev[idx] or self.match_ref_images[idx] is None):
+                    self.match_ref_images[idx] = rimg
+                    if rrev > 0:
+                        self._last_ref_rev[idx] = rrev
+                    self.match_ref_rev[idx] += 1
+                    any_updated = True
+            if any_updated:
+                self.match_rev += 1
 
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
@@ -281,6 +306,8 @@ class SlamHandoffMixin:
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
                 self.match_ref_images = [None, None]
+                self.match_lens_rev = [self.match_lens_rev[0] + 1, self.match_lens_rev[1] + 1]
+                self.match_ref_rev = [self.match_ref_rev[0] + 1, self.match_ref_rev[1] + 1]
                 self.hold_ref = False
                 self.match_rev += 1
                 self.track_done_at = time.monotonic()
@@ -290,7 +317,29 @@ class SlamHandoffMixin:
                 self._on_slam_terminal(state)
 
         self._update_slam_camera()
-        return True
+        return bool(state is not None or created)
+
+    def _apply_proposed_cameras_to_viewport(self, selected_ids) -> None:
+        if self.session is None or self.publisher is None or self.slam_phase != "done":
+            return
+        sync_fn = getattr(self.publisher, "sync_proposed_cameras", None)
+        if not callable(sync_fn):
+            return
+        ids_arg = None if selected_ids is None else [int(x) for x in selected_ids]
+        try:
+            sync_fn(self.session, ids_arg)
+        except Exception:
+            return
+        settings = lf.get_render_settings()
+        if settings is not None:
+            if not getattr(self, "_step5_frustums_applied", False):
+                self._step5_frustums_applied = True
+                if hasattr(settings, "show_camera_frustums") and self.visual_opts.get("show_camera_frustum", True):
+                    settings.show_camera_frustums = True
+                # Restore standard COLMAP frustum scale when still at our tiny live-SLAM default.
+                if hasattr(settings, "camera_frustum_scale") and abs(float(settings.camera_frustum_scale) - 0.045) < 0.01:
+                    settings.camera_frustum_scale = 0.25
+        lf.ui.request_redraw()
 
     def _on_slam_terminal(self, state: dict[str, Any]) -> None:
         phase_str = str(state.get("phase", "")).lower()
@@ -306,6 +355,10 @@ class SlamHandoffMixin:
                 self.collapse_state = "armed"
             self.match_images = [None, None]
             self.match_ref_images = [None, None]
+            if hasattr(self, "match_lens_rev"):
+                self.match_lens_rev = [self.match_lens_rev[0] + 1, self.match_lens_rev[1] + 1]
+            if hasattr(self, "match_ref_rev"):
+                self.match_ref_rev = [self.match_ref_rev[0] + 1, self.match_ref_rev[1] + 1]
             self.hold_ref = False
             self.match_rev += 1
             try:
