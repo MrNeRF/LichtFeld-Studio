@@ -55,6 +55,42 @@ namespace {
         EXPECT_FALSE(recordingPreviewCalibration(metadata));
     }
 
+    TEST(CaptureMaskSlamTest, OsmoPreviewUsesTheEmbeddedRearAndFrontLensProfiles) {
+        RecordingMetadata metadata;
+        metadata.report["product"] = "Osmo 360";
+        metadata.report["video_tracks"] = {
+            {{"stream_index", 0}, {"width", 3840}, {"height", 3840}},
+            {{"stream_index", 1}, {"width", 3840}, {"height", 3840}},
+        };
+        auto& recording = metadata.dji_osmo.emplace_back();
+        recording.metadata_stream_index = 4;
+        for (const bool master : {true, false}) {
+            auto& profile = recording.dewarp_profiles.emplace_back();
+            profile.kind = master ? "native_refine_master" : "native_refine_slave";
+            profile.width = profile.height = 3840;
+            profile.fx = profile.fy = 1000;
+            profile.cx = master ? 1900 : 1920;
+            profile.cy = 1920;
+            profile.lens_model = 8;
+            profile.has_intrinsics = true;
+            std::fill_n(profile.distortion_present.begin(), 5, true);
+            profile.tangent_coeff = {0, 0};
+            profile.cam_extri_q = master ? osmo::Quaternion{.y = 1, .present = true}
+                                         : osmo::Quaternion{.w = 1, .present = true};
+        }
+
+        const auto calibrated = recordingPreviewCalibration(metadata);
+        ASSERT_TRUE(calibrated);
+        const auto rear = (*calibrated)[0].project({0, 0, -1});
+        const auto front = (*calibrated)[1].project({0, 0, 1});
+        EXPECT_FLOAT_EQ(rear[0], 1920.5f / 3840);
+        EXPECT_FLOAT_EQ(front[0], 1900.5f / 3840);
+        EXPECT_FLOAT_EQ(front[1], rear[1]);
+
+        recording.dewarp_profiles.front().cam_extri_q = {};
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+    }
+
     TEST(CaptureMaskSlamTest, UnifiedMaskRejectsEveryMaskedPixelAndComposesNativeMask) {
         constexpr int kSize = 100;
         CaptureMaskSpec spec;

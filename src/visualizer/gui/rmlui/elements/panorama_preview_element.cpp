@@ -107,7 +107,7 @@ namespace lfs::vis::gui {
         // Cut the mesh at the lens boundary; neither image samples across it.
         void addLensTriangle(Rml::Mesh& mesh, const std::array<RaySample, 3>& triangle, const int lens,
                              const slam::RecordingPreviewLens* calibration) {
-            constexpr float overlap = 0.06f;
+            constexpr float overlap = slam::kRecordingPreviewLensOverlap;
             constexpr float effective_half_fov = 0.5f * kPi + 0.065f;
             const float sign = lens == 0 ? -1.0f : 1.0f;
             const auto emit = [&](const RaySample& sample) {
@@ -121,7 +121,8 @@ namespace lfs::vis::gui {
                     // Clipped vertices interpolate chord positions in ray space.
                     const auto unit = rendering::envmath::normalized(ray);
                     const auto point = calibration->project({unit.x, unit.y, unit.z});
-                    uv = {point[0], point[1]};
+                    if (std::isfinite(point[0]) && std::isfinite(point[1]))
+                        uv = {point[0], point[1]};
                 }
                 const float opacity = lens == 0 ? 1.0f : std::clamp((forward + overlap) / (2.0f * overlap), 0.0f, 1.0f);
                 const auto alpha = static_cast<unsigned char>(std::lround(255.0f * opacity));
