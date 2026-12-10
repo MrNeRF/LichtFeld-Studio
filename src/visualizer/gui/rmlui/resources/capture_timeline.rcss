@@ -3,6 +3,9 @@ body { width: 100%; height: 100%; }
 body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100%; }
 #content { display: flex; flex-direction: column; height: 100%; padding: 2dp 8dp 3dp 8dp; box-sizing: border-box; }
 .cs-dock { display: flex; flex-direction: row; gap: 10dp; flex: 1 1 0; min-height: 0; height: 100%; overflow: hidden; }
+.cs-dock.preview-expanded .cs-media,
+.cs-dock.preview-expanded .cs-transport > .preview-transport,
+.cs-dock.preview-expanded .cs-transport > .cs-time { display: none; }
 .cs-spacer { flex: 1 1 0; min-width: 4dp; }
 
 .cs-media { display: flex; flex-direction: column; flex: 0 0 auto; width: 540px; min-height: 0; height: 100%; overflow: hidden; }
@@ -88,7 +91,6 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 }
 
 .cs-preview-chrome { display: flex; flex-direction: row; align-items: center; gap: 4dp; height: 22dp; margin-bottom: 3dp; flex-shrink: 0; overflow: hidden; }
-.cs-preview-badge { flex: 0 0 auto; border-width: 1dp; font-size: 10dp; line-height: 13dp; padding: 0 5dp; white-space: nowrap; }
 .cs-panorama-toggle img { width: 12dp; height: 12dp; vertical-align: middle; }
 .cs-panorama-view { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden; }
 .cs-panorama { display: block; width: 100%; height: 100%; }

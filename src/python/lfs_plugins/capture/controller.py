@@ -72,7 +72,7 @@ class CaptureController(SlamHandoffMixin):
         self._preview_analysis = None
         self._frame_lock = threading.Lock()
         self._pending_frame: tuple[lf.capture.CaptureSource, int, int] | None = None
-        self._ready_frame: tuple[lf.capture.CaptureSource, int, lf.Tensor | None, lf.Tensor | None] | None = None
+        self._ready_frame: tuple[lf.capture.CaptureSource, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
         self._frame_worker_busy = False
         self.camera = CameraDirector()
         self.rail_handle = None
@@ -1191,14 +1191,17 @@ class CaptureController(SlamHandoffMixin):
             src, idx, max_dim = request
             img0, img1 = self._decode_frame_preview(src, idx, max_dim)
             with self._frame_lock:
-                self._ready_frame = (src, idx, img0, img1)
+                self._ready_frame = (src, idx, max_dim, img0, img1)
 
     def _poll_frame_decode(self) -> bool:
         with self._frame_lock:
             ready, self._ready_frame = self._ready_frame, None
         if ready is None:
             return False
-        return self._accept_frame_preview(*ready)
+        source, index, width, left, right = ready
+        if width < self.review_preview_dim:
+            return False
+        return self._accept_frame_preview(source, index, left, right)
 
     def _accept_frame_preview(self, source, index, left, right) -> bool:
         if source is not self.source or index != self.frame:
@@ -2248,6 +2251,9 @@ class CaptureController(SlamHandoffMixin):
 
         now = time.monotonic()
         if now - self._last_tick < 0.004:
+            # A settled frame may be the only update that wakes an idle viewport.
+            if self._poll_frame_decode():
+                self.touch()
             return
         self._last_tick = now
 

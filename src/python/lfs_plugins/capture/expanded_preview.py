@@ -32,6 +32,9 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
         model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
+        timeline = lf.ui.get_panel_object("lfs.capture_timeline")
+        if timeline is not None:
+            timeline.bind_preview_badges(model.bind_func)
         model.bind_func("back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
         model.bind_func("forward_label", lambda: lf.ui.tr("video_extractor.step_forward"))
         model.bind_func("play_label", self._play_label)

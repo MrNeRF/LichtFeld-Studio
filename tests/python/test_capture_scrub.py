@@ -452,6 +452,10 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     studio.seek.side_effect = seek
     panel._on_lane_down(None)
     studio.request_frame_decode.assert_not_called()
+    panel._transport.seek.assert_called_once_with(0.48, approximate=True)
+    panel._transport.has_pending_seek.return_value = False
+    panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview], timestamp=0.0)
+    assert panel._well_image(studio, 0)[1] is None
     panel._on_move(None)
     assert studio.seek.call_count == 2
     panel._transport.seek.assert_called_with(2.0, approximate=True)
@@ -463,6 +467,7 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     event = SimpleNamespace(get_parameter=lambda *_: "40")
     assert panel._well_norm(0, event) is None
     panel._on_up(None)
+    panel._transport.seek.assert_called_with(2.0)
     studio.request_frame_decode.assert_called_once_with(50)
     panel._transport.has_pending_seek.return_value = False
     assert panel._well_image(studio, 0) == (key, None, aspect)
@@ -501,6 +506,32 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     studio.active_clip_index.return_value = 0
     panel._sync_review_quality(studio)
     assert studio.review_preview_dim == 1280
+
+
+def test_capture_expanding_requeues_quality_and_rejects_an_older_preview(capture_timeline):
+    from threading import Lock
+
+    panel = capture_timeline.CaptureTimelinePanel()
+    controller = capture_timeline.controller_mod
+    studio = controller.CaptureController.__new__(controller.CaptureController)
+    studio.timeline_mode, studio.lens_count, studio.frame = "range", 2, 3
+    studio.review_preview_dim = 1024
+    studio.request_frame_decode = Mock()
+    studio.touch = Mock()
+    studio._frame_lock = Lock()
+    studio._accept_frame_preview = Mock(return_value=True)
+    controller.get = lambda: studio
+
+    panel.attach_expanded_preview(object())
+
+    studio.request_frame_decode.assert_called_once_with(3)
+    source, image = object(), object()
+    studio._ready_frame = (source, 3, 0, image, image)
+    assert not studio._poll_frame_decode()
+    studio._accept_frame_preview.assert_not_called()
+    studio._ready_frame = (source, 3, 1024, image, image)
+    assert studio._poll_frame_decode()
+    studio._accept_frame_preview.assert_called_once_with(source, 3, image, image)
 
 
 def test_capture_expanded_preview_preserves_review_quality_in_mask_editing(capture_timeline):

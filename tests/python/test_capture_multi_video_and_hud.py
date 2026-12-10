@@ -179,7 +179,7 @@ def test_capture_transport_open_failure_requests_exact_preview(capture_modules, 
     capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     state = SimpleNamespace(
         source=object(), clips=[{"path": "clip.insv", "start_time": 0.0}],
-        frame=3, playhead=0.1, active_clip_index=lambda: 0,
+        frame=3, frame_times=[0.0, 0.04, 0.08, 0.12], playhead=0.1, active_clip_index=lambda: 0,
         seek=Mock(), pool=Mock(), request_frame_decode=Mock(), touch=Mock(),
     )
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
@@ -471,6 +471,8 @@ def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules,
     s.duration = 1.0
     assert panel._ensure_film(s, 2) is rows
     assert s.pool.submit.call_count == 1
+    s.playhead = 0.1
+    assert panel._scrub_tile(s, 0, None) is rows[0][0]
 
     second.write_bytes(b"replacement clip")
     s.source = object()
