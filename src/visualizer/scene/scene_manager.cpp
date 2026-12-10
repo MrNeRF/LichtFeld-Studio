@@ -4632,6 +4632,23 @@ namespace lfs::vis {
                     }
                     return result.contiguous();
                 };
+                const auto as_cuda_u8 = [](const core::Tensor& source) {
+                    core::Tensor result = source.device() == core::Device::CUDA ? source : source.cuda();
+                    if (result.dtype() != core::DataType::UInt8) {
+                        result = result.to(core::DataType::UInt8);
+                    }
+                    return result.contiguous();
+                };
+                const bool all_u8_colors = !parts.empty() && std::all_of(
+                                                                 parts.begin(), parts.end(),
+                                                                 [](const MergedPointCloudCachePart& part) {
+                                                                     return part.colors_dtype == core::DataType::UInt8;
+                                                                 });
+                const core::DataType target_color_dtype =
+                    all_u8_colors ? core::DataType::UInt8 : core::DataType::Float32;
+                const size_t target_point_bytes =
+                    3 * sizeof(float) +
+                    (target_color_dtype == core::DataType::UInt8 ? 3 * sizeof(uint8_t) : 3 * sizeof(float));
                 const auto source_identity_matches = [](const MergedPointCloudCachePart& old,
                                                         const MergedPointCloudCachePart& current) {
                     return old.node_uuid == current.node_uuid &&
@@ -4646,26 +4663,25 @@ namespace lfs::vis {
                                            size_t count) {
                     if (count == 0)
                         return;
-                    const auto means = as_cuda_float(part.source->means)
-                                           .slice(0, source_begin, source_begin + count);
-                    auto colors = as_cuda_float(part.source->colors)
-                                      .slice(0, source_begin, source_begin + count);
-                    if (part.source->colors.dtype() == core::DataType::UInt8) {
-                        colors = colors.mul(1.0f / 255.0f);
-                    }
+                    const auto means = as_cuda_float(
+                        part.source->means.slice(0, source_begin, source_begin + count));
                     means_destination.slice(0, destination_begin, destination_begin + count)
                         .copy_from(means);
-                    colors_destination.slice(0, destination_begin, destination_begin + count)
-                        .copy_from(colors);
-                };
-                const auto make_indices = [&](const std::vector<MergedPointCloudCachePart>& layout) {
-                    std::vector<int> indices;
-                    indices.reserve(offset);
-                    for (size_t slot = 0; slot < layout.size(); ++slot) {
-                        indices.insert(indices.end(), layout[slot].count, static_cast<int>(slot));
+                    const auto src_colors_slice =
+                        part.source->colors.slice(0, source_begin, source_begin + count);
+                    if (colors_destination.dtype() == core::DataType::UInt8 &&
+                        part.source->colors.dtype() == core::DataType::UInt8) {
+                        const auto colors = as_cuda_u8(src_colors_slice);
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
+                    } else {
+                        auto colors = as_cuda_float(src_colors_slice);
+                        if (part.source->colors.dtype() == core::DataType::UInt8) {
+                            colors = colors.mul(1.0f / 255.0f);
+                        }
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
                     }
-                    return std::make_shared<core::Tensor>(
-                        core::Tensor::from_vector(indices, {indices.size()}, core::Device::CPU).cuda());
                 };
                 const auto ensure_merged_view = [&] {
                     if (!cache.merged) {
@@ -4675,7 +4691,8 @@ namespace lfs::vis {
                         cache.merged->means = core::Tensor::zeros(
                             {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
                         cache.merged->colors = core::Tensor::zeros(
-                            {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+                            {size_t{0}, size_t{3}}, core::Device::CUDA,
+                            cache.colors_storage.is_valid() ? cache.colors_storage.dtype() : core::DataType::Float32);
                     } else {
                         cache.merged->means = cache.means_storage.slice(0, 0, cache.logical_points);
                         cache.merged->colors = cache.colors_storage.slice(0, 0, cache.logical_points);
@@ -4690,9 +4707,17 @@ namespace lfs::vis {
                     cache.means_storage = core::Tensor::zeros_direct(
                         {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
                     cache.colors_storage = core::Tensor::zeros_direct(
-                        {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
-                    for (const auto& part : parts) {
+                        {capacity, size_t{3}}, capacity, core::Device::CUDA, target_color_dtype);
+                    cache.transform_indices_storage = core::Tensor::zeros_direct(
+                        {capacity}, capacity, core::Device::CUDA, core::DataType::Int32);
+                    for (size_t slot = 0; slot < parts.size(); ++slot) {
+                        const auto& part = parts[slot];
                         copy_node(cache.means_storage, cache.colors_storage, part, 0, part.offset, part.count);
+                        if (part.count > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, part.offset, part.offset + part.count)
+                                .fill_(static_cast<float>(slot));
+                        }
                     }
                     cache.logical_points = total;
                     cache.data_capacity = capacity;
@@ -4703,7 +4728,12 @@ namespace lfs::vis {
                         cache.transforms.push_back(part.world_transform);
                         cache.visibility.push_back(part.visible);
                     }
-                    cache.transform_indices = make_indices(cache.parts);
+                    cache.transform_indices =
+                        total == 0
+                            ? std::make_shared<core::Tensor>(
+                                  core::Tensor::zeros({size_t{0}}, core::Device::CUDA, core::DataType::Int32))
+                            : std::make_shared<core::Tensor>(
+                                  cache.transform_indices_storage.slice(0, 0, total));
                     ++cache.revision;
                     cache.force_full_upload = true;
                     cache.dirty_ranges = total == 0
@@ -4713,14 +4743,16 @@ namespace lfs::vis {
                     ++point_cloud_render_cache_stats_.merge_builds;
                     point_cloud_render_cache_stats_.merge_build_seconds +=
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - merge_begin).count();
-                    const size_t bytes = total * sizeof(float) * 6;
+                    const size_t bytes = total * target_point_bytes;
                     point_cloud_render_cache_stats_.device_bytes_moved += bytes;
                     if (deletion_rebuild) {
                         point_cloud_render_cache_stats_.deletion_rebuild_bytes += bytes;
                     }
                 };
 
-                bool rebuild = !cache.merged || cache.parts.size() != parts.size();
+                bool rebuild = !cache.merged || !cache.transform_indices_storage.is_valid() ||
+                               cache.colors_storage.dtype() != target_color_dtype ||
+                               cache.parts.size() != parts.size();
                 if (!rebuild) {
                     for (size_t i = 0; i < parts.size(); ++i) {
                         if (!source_identity_matches(cache.parts[i], parts[i])) {
@@ -4739,6 +4771,7 @@ namespace lfs::vis {
                     bool data_changed = false;
                     bool layout_changed = false;
                     size_t operation_bytes = 0;
+                    const size_t prev_logical_points = cache.logical_points;
                     size_t layout_dirty_begin = cache.logical_points;
                     std::vector<bool> count_changed(parts.size(), false);
                     for (size_t i = 0; i < parts.size(); ++i)
@@ -4762,7 +4795,9 @@ namespace lfs::vis {
                             core::Tensor new_means = core::Tensor::zeros_direct(
                                 {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
                             core::Tensor new_colors = core::Tensor::zeros_direct(
-                                {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                                {capacity, size_t{3}}, capacity, core::Device::CUDA, target_color_dtype);
+                            core::Tensor new_indices = core::Tensor::zeros_direct(
+                                {capacity}, capacity, core::Device::CUDA, core::DataType::Int32);
                             for (const auto& old_part : cache.parts) {
                                 if (old_part.count == 0)
                                     continue;
@@ -4775,12 +4810,16 @@ namespace lfs::vis {
                                 new_colors.slice(0, destination, destination + old_part.count)
                                     .copy_from(cache.colors_storage.slice(0, old_part.offset,
                                                                           old_part.offset + old_part.count));
+                                new_indices.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.transform_indices_storage.slice(0, old_part.offset,
+                                                                                     old_part.offset + old_part.count));
                             }
                             cache.means_storage = std::move(new_means);
                             cache.colors_storage = std::move(new_colors);
+                            cache.transform_indices_storage = std::move(new_indices);
                             cache.data_capacity = capacity;
                             cache.force_full_upload = true;
-                            operation_bytes += old_logical_points * sizeof(float) * 6;
+                            operation_bytes += old_logical_points * (target_point_bytes + sizeof(std::int32_t));
                         } else if (suffix_count > 0) {
                             const size_t destination = static_cast<size_t>(
                                 static_cast<std::ptrdiff_t>(suffix_begin) + delta);
@@ -4790,15 +4829,37 @@ namespace lfs::vis {
                             const auto colors_suffix = cache.colors_storage
                                                            .slice(0, suffix_begin, suffix_begin + suffix_count)
                                                            .clone();
+                            const auto indices_suffix = cache.transform_indices_storage
+                                                            .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                            .clone();
                             cache.means_storage.slice(0, destination, destination + suffix_count)
                                 .copy_from(means_suffix);
                             cache.colors_storage.slice(0, destination, destination + suffix_count)
                                 .copy_from(colors_suffix);
-                            operation_bytes += suffix_count * sizeof(float) * 6;
+                            cache.transform_indices_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(indices_suffix);
+                            operation_bytes += suffix_count * (target_point_bytes + sizeof(std::int32_t));
                         }
+                        size_t copy_begin = 0;
+                        if (delta > 0 &&
+                            old.means_ptr == current.means_ptr &&
+                            old.colors_ptr == current.colors_ptr &&
+                            old.means_dtype == current.means_dtype &&
+                            old.colors_dtype == current.colors_dtype) {
+                            if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                copy_begin = std::min(*dirty_begin, old_count);
+                            }
+                        }
+                        const size_t copy_count = current.count - copy_begin;
                         copy_node(cache.means_storage, cache.colors_storage, current,
-                                  0, old.offset, current.count);
-                        operation_bytes += current.count * sizeof(float) * 6;
+                                  copy_begin, old.offset + copy_begin, copy_count);
+                        operation_bytes += copy_count * target_point_bytes;
+                        if (delta > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, old.offset + old_count, old.offset + current.count)
+                                .fill_(static_cast<float>(i));
+                            operation_bytes += static_cast<size_t>(delta) * sizeof(std::int32_t);
+                        }
                         cache.logical_points = static_cast<size_t>(
                             static_cast<std::ptrdiff_t>(old_logical_points) + delta);
                         old.count = current.count;
@@ -4807,7 +4868,7 @@ namespace lfs::vis {
                                 static_cast<std::ptrdiff_t>(parts[j].offset) + delta);
                             cache.parts[j].offset = parts[j].offset;
                         }
-                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset);
+                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset + copy_begin);
                         data_changed = true;
                         layout_changed = true;
                     }
@@ -4824,11 +4885,23 @@ namespace lfs::vis {
                                                      old.means_dtype != current.means_dtype ||
                                                      old.colors_dtype != current.colors_dtype;
                         if (content_changed && current.count > 0 && !count_changed[i]) {
-                            copy_node(cache.means_storage, cache.colors_storage, current,
-                                      0, current.offset, current.count);
-                            cache.dirty_ranges.emplace_back(current.offset, current.count);
-                            operation_bytes += current.count * sizeof(float) * 6;
-                            data_changed = true;
+                            size_t copy_begin = 0;
+                            if (old.means_ptr == current.means_ptr &&
+                                old.colors_ptr == current.colors_ptr &&
+                                old.means_dtype == current.means_dtype &&
+                                old.colors_dtype == current.colors_dtype) {
+                                if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                    copy_begin = std::min(*dirty_begin, current.count);
+                                }
+                            }
+                            if (copy_begin < current.count) {
+                                const size_t copy_count = current.count - copy_begin;
+                                copy_node(cache.means_storage, cache.colors_storage, current,
+                                          copy_begin, current.offset + copy_begin, copy_count);
+                                cache.dirty_ranges.emplace_back(current.offset + copy_begin, copy_count);
+                                operation_bytes += copy_count * target_point_bytes;
+                                data_changed = true;
+                            }
                         }
                     }
 
@@ -4867,8 +4940,16 @@ namespace lfs::vis {
                         cache.visibility[i] = parts[i].visible;
                     }
                     if (layout_changed) {
-                        cache.transform_indices = make_indices(parts);
-                        operation_bytes += offset * sizeof(std::int32_t);
+                        cache.transform_indices =
+                            offset == 0
+                                ? std::make_shared<core::Tensor>(
+                                      core::Tensor::zeros({size_t{0}}, core::Device::CUDA, core::DataType::Int32))
+                                : std::make_shared<core::Tensor>(
+                                      cache.transform_indices_storage.slice(0, 0, offset));
+                        if (offset == prev_logical_points) {
+                            // Equal-net-delta boundary shift between parts: force upload so Vulkan refreshes shifted indices.
+                            cache.force_full_upload = true;
+                        }
                     }
                     if (data_changed) {
                         ++cache.revision;

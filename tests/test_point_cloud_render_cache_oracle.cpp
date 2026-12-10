@@ -471,3 +471,72 @@ TEST_F(RenderCacheOracleTest, UInt8ColorsStayNormalizedAtMergedBoundary) {
     const std::string difference = first_color_difference(specs, actual);
     EXPECT_TRUE(difference.empty()) << "transition=UInt8 initial merge, " << difference;
 }
+
+TEST_F(RenderCacheOracleTest, AllUInt8MergedCloudsKeepUInt8StorageAndPartialDirtyTail) {
+    // 1. All-UInt8 merged clouds keep compact UInt8 colors_storage (avoids 4x Float32 bloat on 14M+ LAS).
+    SceneManager u8_mgr;
+    auto& u8_scene = u8_mgr.getScene();
+    auto c1 = std::make_shared<PointCloud>(
+        Tensor::zeros({16, 3}, Device::CUDA, DataType::Float32),
+        Tensor::full({16, 3}, 128.0f, Device::CUDA, DataType::UInt8));
+    auto c2 = std::make_shared<PointCloud>(
+        Tensor::ones({8, 3}, Device::CUDA, DataType::Float32),
+        Tensor::full({8, 3}, 200.0f, Device::CUDA, DataType::UInt8));
+    c1->render_cache_revision = 1;
+    c2->render_cache_revision = 1;
+    u8_scene.addPointCloud("Preview", c1);
+    u8_scene.addPointCloud("Path", c2);
+    const auto u8_state = u8_mgr.buildRenderState();
+    ASSERT_NE(u8_state.point_cloud, nullptr);
+    EXPECT_EQ(u8_state.point_cloud->colors.dtype(), DataType::UInt8);
+    EXPECT_EQ(u8_state.point_cloud->size(), 24);
+
+    // 2. Streaming append & in-place wavefront tick emit partial dirty_ranges < total points.
+    SceneManager stream_mgr;
+    auto& s_scene = stream_mgr.getScene();
+    auto pts_storage = Tensor::zeros({512, 3}, Device::CUDA, DataType::Float32);
+    auto col_storage = Tensor::ones({512, 3}, Device::CUDA, DataType::Float32);
+    auto make_view = [](const Tensor& storage, size_t n) {
+        auto owner = std::make_shared<Tensor>(storage);
+        void* const ptr = owner->data_ptr();
+        return Tensor::from_external_owner(ptr, {n, 3}, storage.device(), storage.dtype(),
+                                           std::move(owner), storage.shape()[0], storage.stream(),
+                                           "slam.display_points");
+    };
+
+    auto sparse = std::make_shared<PointCloud>(
+        Tensor::zeros({4, 3}, Device::CUDA, DataType::Float32),
+        Tensor::ones({4, 3}, Device::CUDA, DataType::Float32));
+    sparse->render_cache_revision = 1;
+    auto dense = std::make_shared<PointCloud>(make_view(pts_storage, 100), make_view(col_storage, 100));
+    dense->recordRenderDirtyRange(1, 0);
+    s_scene.addPointCloud("Sparse", sparse);
+    const NodeId dense_id = s_scene.addPointCloud("Dense", dense);
+    ASSERT_NE(dense_id, lfs::core::NULL_NODE);
+
+    (void)stream_mgr.buildRenderState();
+
+    // Warmup append (100 -> 150) doubles cache capacity cleanly.
+    dense->means = make_view(pts_storage, 150);
+    dense->colors = make_view(col_storage, 150);
+    dense->recordRenderDirtyRange(2, 100);
+    (void)stream_mgr.buildRenderState();
+
+    // Append within doubled capacity (150 -> 180) must emit partial dirty tail of 30 points!
+    dense->means = make_view(pts_storage, 180);
+    dense->colors = make_view(col_storage, 180);
+    dense->recordRenderDirtyRange(3, 150);
+    const auto r_append = stream_mgr.buildRenderState();
+    ASSERT_NE(r_append.point_cloud, nullptr);
+    EXPECT_FALSE(r_append.point_cloud_force_full_upload);
+    ASSERT_EQ(r_append.point_cloud_dirty_ranges.size(), 1u);
+    EXPECT_EQ(r_append.point_cloud_dirty_ranges[0], (std::pair<size_t, size_t>{4u + 150u, 30u}));
+
+    // In-place wavefront tick on last 20 points must emit partial dirty tail of 20 points!
+    dense->recordRenderDirtyRange(4, 160);
+    const auto r_wave = stream_mgr.buildRenderState();
+    ASSERT_NE(r_wave.point_cloud, nullptr);
+    EXPECT_FALSE(r_wave.point_cloud_force_full_upload);
+    ASSERT_EQ(r_wave.point_cloud_dirty_ranges.size(), 1u);
+    EXPECT_EQ(r_wave.point_cloud_dirty_ranges[0], (std::pair<size_t, size_t>{4u + 160u, 20u}));
+}

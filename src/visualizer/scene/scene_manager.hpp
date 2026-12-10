@@ -569,6 +569,7 @@ namespace lfs::vis {
             std::shared_ptr<core::PointCloud> merged;
             core::Tensor means_storage;
             core::Tensor colors_storage;
+            core::Tensor transform_indices_storage;
             std::shared_ptr<core::Tensor> transform_indices;
             std::vector<glm::mat4> transforms;
             std::vector<bool> visibility;
@@ -582,6 +583,7 @@ namespace lfs::vis {
                 merged.reset();
                 means_storage = {};
                 colors_storage = {};
+                transform_indices_storage = {};
                 transform_indices.reset();
                 transforms.clear();
                 visibility.clear();
