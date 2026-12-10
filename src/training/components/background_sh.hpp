@@ -59,6 +59,7 @@ namespace lfs::training {
         float stage1_sky_fraction = 0.0f;
         float stage2_sky_fraction = 0.0f;
         bool closed_scene = true;
+        bool narrow_sky = false;
     };
 
     // Real spherical-harmonics skybox up to degree 3 (16 RGB coefficients) fitted with Adam.
@@ -100,6 +101,9 @@ namespace lfs::training {
         void step();
         void zero_grad();
         void reset();
+        // Initializes an active, learnable uniform SH prior above the black-lock threshold
+        // (used when the user explicitly requests a skybox on a scene with weak/undetected sky).
+        void initialize_neutral_learnable(const std::array<float, 3>& rgb = {0.5f, 0.5f, 0.5f});
 
         [[nodiscard]] int degree() const noexcept { return degree_; }
         [[nodiscard]] int num_coeffs() const noexcept { return (degree_ + 1) * (degree_ + 1); }

@@ -464,9 +464,28 @@ namespace lfs::training {
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
-        // The learned sky of --bg-mode skybox; null until a run uses that mode.
+        enum class SkyboxState : std::uint8_t {
+            Off,
+            Active,
+        };
+
+        enum class SkyboxNotice : std::uint8_t {
+            None,
+            WeakDetectionNeutral,
+        };
+
+        // The learned skysphere of --bg-mode skysphere; null until a run uses that mode.
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
-        // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
+        [[nodiscard]] SkyboxState skybox_state() const noexcept {
+            return skybox_state_.load(std::memory_order_acquire);
+        }
+        [[nodiscard]] bool skybox_active() const noexcept {
+            return skybox_state() == SkyboxState::Active;
+        }
+        [[nodiscard]] SkyboxNotice skybox_notice() const noexcept {
+            return skybox_notice_.load(std::memory_order_acquire);
+        }
+        // Thread-safe host snapshot of the learned skysphere coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
@@ -653,6 +672,9 @@ namespace lfs::training {
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
+        [[nodiscard]] bool has_skybox_segment_masks() const;
+        void compute_sky_capture_volume();
+        void resolve_skybox_state_after_load();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
@@ -1007,6 +1029,11 @@ namespace lfs::training {
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
+        std::atomic<SkyboxState> skybox_state_{SkyboxState::Off};
+        std::atomic<SkyboxNotice> skybox_notice_{SkyboxNotice::None};
+        bool skybox_disable_nullspace_reg_ = false;
+        std::array<float, 3> sky_capture_center_{0.0f, 0.0f, 0.0f};
+        float sky_capture_radius_ = 0.0f;
         lfs::core::Tensor skybox_bg_buffer_{};
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};

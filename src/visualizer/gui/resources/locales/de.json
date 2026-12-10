@@ -3454,7 +3454,8 @@
       "title": "Trainer nicht wiederhergestellt",
       "message": "Das Projektmodell ist zum Anzeigen verfügbar, aber das Training konnte nicht fortgesetzt werden. Prüfen Sie den Dataset-Pfad und die Protokolle."
     },
-    "camera_masks_disabled": "Dieser Datensatz enthält Bildmasken, aber die Maskierung ist deaktiviert. Wählen Sie in den Trainingseinstellungen einen Maskenmodus, um sie zu verwenden."
+    "camera_masks_disabled": "Dieser Datensatz enthält Bildmasken, aber die Maskierung ist deaktiviert. Wählen Sie in den Trainingseinstellungen einen Maskenmodus, um sie zu verwenden.",
+    "skysphere_weak_detection": "Schwaches Himmelssignal erkannt. Die Skysphere bleibt mit neutraler Initialisierung und Vordergrundschutz aktiviert."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio wurde unerwartet beendet",

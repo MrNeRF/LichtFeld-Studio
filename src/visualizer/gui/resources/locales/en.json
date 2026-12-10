@@ -3466,7 +3466,8 @@
       "title": "Trainer not restored",
       "message": "The project model is available for viewing, but training could not be resumed. Check the dataset path and logs."
     },
-    "camera_masks_disabled": "This dataset has image masks, but masking is disabled. Choose a mask mode in Training settings to use them."
+    "camera_masks_disabled": "This dataset has image masks, but masking is disabled. Choose a mask mode in Training settings to use them.",
+    "skysphere_weak_detection": "Weak sky signal detected. Skysphere remains enabled with neutral initialization and foreground protection."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio closed unexpectedly",

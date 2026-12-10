@@ -159,6 +159,13 @@ namespace fast_lfs::rasterization {
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
+        float sky_cap_center_x = 0.0f;
+        float sky_cap_center_y = 0.0f;
+        float sky_cap_center_z = 0.0f;
+        float sky_cap_radius = 0.0f;
+        const float* sky_render_alpha = nullptr;
+        int sky_render_alpha_w = 0;
+        int sky_render_alpha_h = 0;
         const float* vis_weight = nullptr;
         float inv_hw = 0.0f;
         float flatten_reg_weight = 0.0f;

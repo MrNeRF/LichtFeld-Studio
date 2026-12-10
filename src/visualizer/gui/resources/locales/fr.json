@@ -3454,7 +3454,8 @@
       "title": "Entraîneur non restauré",
       "message": "Le modèle du projet est disponible pour la visualisation, mais l'entraînement n'a pas pu être repris. Vérifiez le chemin du jeu de données et les journaux."
     },
-    "camera_masks_disabled": "Ce jeu de données contient des masques d’image, mais le masquage est désactivé. Choisissez un mode de masque dans les paramètres d’entraînement pour les utiliser."
+    "camera_masks_disabled": "Ce jeu de données contient des masques d’image, mais le masquage est désactivé. Choisissez un mode de masque dans les paramètres d’entraînement pour les utiliser.",
+    "skysphere_weak_detection": "Signal de ciel faible détecté. La skysphere reste activée avec une initialisation neutre et une protection du premier plan."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio s'est fermé de façon inattendue",

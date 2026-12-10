@@ -162,6 +162,16 @@ namespace lfs::training {
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
+        // SfM foreground protection for sky_nullspace_reg (ignored when LiDAR zone/fg masks are bound):
+        // - capture-volume smoothstep gate over distance from camera centroid [r_g, 2 * r_g]
+        // - open-sky transmittance gate from current tile render alpha at mean2d
+        float sky_cap_center_x = 0.0f;
+        float sky_cap_center_y = 0.0f;
+        float sky_cap_center_z = 0.0f;
+        float sky_cap_radius = 0.0f;
+        const float* sky_render_alpha = nullptr;
+        int sky_render_alpha_w = 0;
+        int sky_render_alpha_h = 0;
         float depth_coherence_reg_weight = 0.0f;
         const float* lidar_depth_map = nullptr;
         float lidar_los_weight = 0.0f;

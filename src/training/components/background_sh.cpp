@@ -389,11 +389,15 @@ namespace lfs::training {
             // smooth, low-variance, wide-baseline consensus so closed interiors stay locked black.
             std::array<double, kParallaxBins> p_sky{};
             std::array<glm::dvec3, kParallaxBins> tr_mu{};
+            std::array<double, kParallaxBins> p_sky_narrow{};
+            std::array<glm::dvec3, kParallaxBins> tr_mu_narrow{};
             int n_s2 = 0;
+            int n_s2_narrow = 0;
             std::vector<double> ch_vals;
             std::vector<size_t> bright_idx;
             std::vector<size_t> inliers;
             constexpr double kInvSqrt3 = 0.5773502691896258;
+            const double v_thresh_narrow = std::max(0.65, v_thresh);
 
             for (size_t b = 0; b < kParallaxBins; ++b) {
                 const auto& recs = stage2_records[b];
@@ -428,7 +432,8 @@ namespace lfs::training {
                 for (const size_t idx : inliers)
                     mu_i += glm::dvec3(recs[idx].rgb);
                 mu_i *= inv_ni;
-                if (std::max({mu_i.r, mu_i.g, mu_i.b}) <= v_thresh)
+                const double mu_max = std::max({mu_i.r, mu_i.g, mu_i.b});
+                if (mu_max <= v_thresh)
                     continue;
 
                 double var_sum = 0.0;
@@ -443,6 +448,17 @@ namespace lfs::training {
                 const double sig_i = std::sqrt((var_sum * inv_ni) / 3.0);
                 if (sig_i >= 0.055)
                     continue;
+
+                const double ratio = sig_i / 0.035;
+                const double w_bin = std::exp(-0.5 * ratio * ratio);
+                // Stage 2b candidate: bright, smooth, multi-view consistent sky strip (e.g. narrow
+                // canyons/alleys where cameras walk linearly and lack wide lateral parallax spread).
+                if (mu_max > v_thresh_narrow) {
+                    tr_mu_narrow[b] = mu_i;
+                    p_sky_narrow[b] = w_bin;
+                    ++n_s2_narrow;
+                }
+
                 cp_mean *= inv_ni;
                 double cp_var = 0.0;
                 for (const size_t idx : inliers) {
@@ -454,8 +470,7 @@ namespace lfs::training {
                     continue;
 
                 tr_mu[b] = mu_i;
-                const double ratio = sig_i / 0.035;
-                p_sky[b] = std::exp(-0.5 * ratio * ratio);
+                p_sky[b] = w_bin;
                 ++n_s2;
             }
 
@@ -467,9 +482,22 @@ namespace lfs::training {
             }
             result.summary.stage2_bins = n_s2;
             result.summary.stage2_sky_fraction = static_cast<float>(sum_wd / tot_omega);
+            bool used_narrow_sky = false;
             if (sum_wd / tot_omega < 0.004) {
-                set_closed_scene();
-                return result;
+                double sum_wd_narrow = 0.0;
+                for (size_t b = 0; b < kParallaxBins; ++b)
+                    sum_wd_narrow += bin_omega[b] * p_sky_narrow[b];
+                if (n_s2_narrow >= 2 && sum_wd_narrow > 0.0) {
+                    p_sky = p_sky_narrow;
+                    tr_mu = tr_mu_narrow;
+                    sum_wd = sum_wd_narrow;
+                    result.summary.stage2_bins = n_s2_narrow;
+                    result.summary.stage2_sky_fraction = static_cast<float>(sum_wd_narrow / tot_omega);
+                    used_narrow_sky = true;
+                } else {
+                    set_closed_scene();
+                    return result;
+                }
             }
 
             constexpr std::array<double, sky::kMaxCoeffs> kDirichletPen{
@@ -477,6 +505,10 @@ namespace lfs::training {
             std::vector<double> A(static_cast<size_t>(k_count * k_count), 0.0);
             std::vector<double> rhs(static_cast<size_t>(k_count * 3), 0.0);
             const double lower_scale = (lower_omega > 0.0) ? (0.008 * sum_wd / lower_omega) : 0.0;
+            const double sky_frac = (tot_omega > 0.0) ? (sum_wd / tot_omega) : 0.0;
+            const double narrow_t = std::clamp(1.0 - sky_frac / 0.05, 0.0, 1.0);
+            const double dirichlet_scale =
+                (used_narrow_sky || sky_frac < 0.05) ? (2.5e-4 + 0.08 * narrow_t * narrow_t) : 2.5e-4;
 
             for (size_t b = 0; b < kParallaxBins; ++b) {
                 const double wd = bin_omega[b] * p_sky[b];
@@ -489,7 +521,7 @@ namespace lfs::training {
             for (int i = 0; i < k_count; ++i) {
                 for (int j = 0; j < i; ++j)
                     A[static_cast<size_t>(j * k_count + i)] = A[static_cast<size_t>(i * k_count + j)];
-                A[static_cast<size_t>(i * k_count + i)] += 2.5e-4 * sum_wd * kDirichletPen[static_cast<size_t>(i)];
+                A[static_cast<size_t>(i * k_count + i)] += dirichlet_scale * sum_wd * kDirichletPen[static_cast<size_t>(i)];
             }
 
             std::vector<double> solved;
@@ -500,6 +532,7 @@ namespace lfs::training {
             for (size_t i = 0; i < solved.size(); ++i)
                 result.coeffs[i] = static_cast<float>(solved[i]);
             result.summary.closed_scene = false;
+            result.summary.narrow_sky = used_narrow_sky || (sky_frac < 0.03);
             return result;
         }
 
@@ -682,10 +715,11 @@ namespace lfs::training {
                                               solved.coeffs.data(), solved.coeffs.size(), num_coeffs());
 
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        LOG_INFO("Sky parallax prior: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, elapsed={:.0f}ms",
+        LOG_INFO("Sky parallax prior: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, narrow={}, elapsed={:.0f}ms",
                  solved.summary.views_used, solved.summary.stage1_bins,
                  solved.summary.stage1_sky_fraction * 100.0f, solved.summary.stage2_bins,
-                 solved.summary.stage2_sky_fraction * 100.0f, solved.summary.closed_scene, elapsed_ms);
+                 solved.summary.stage2_sky_fraction * 100.0f, solved.summary.closed_scene,
+                 solved.summary.narrow_sky, elapsed_ms);
         return solved.summary;
     }
 
@@ -921,6 +955,22 @@ namespace lfs::training {
         c_init_ = Tensor::zeros({k, 3}, Device::CUDA, DataType::Float32);
         up_axis_ = kDefaultUpAxis;
         y_sphere_ = build_sphere_floor_basis(degree_, up_axis_);
+        step_ = 0;
+        closed_black_ = false;
+    }
+
+    void BackgroundSH::initialize_neutral_learnable(const std::array<float, 3>& rgb) {
+        const auto k = static_cast<size_t>(num_coeffs());
+        std::vector<float> coeffs(3 * k, 0.0f);
+        for (int c = 0; c < 3; ++c) {
+            const float clamped = std::clamp(std::isfinite(rgb[c]) ? rgb[c] : 0.5f, 0.08f, 1.0f);
+            coeffs[static_cast<size_t>(c)] = static_cast<float>((static_cast<double>(clamped) - sky::kColorOffset) / kShC0);
+        }
+        std::vector<float> full_values(3 * k * 3, 0.0f);
+        std::copy(coeffs.begin(), coeffs.end(), full_values.begin());
+        values_ = Tensor::from_vector(full_values, {3, k, 3}, Device::CUDA);
+        c_init_ = Tensor::from_vector(coeffs, {k, 3}, Device::CUDA);
+        grad_.zero_();
         step_ = 0;
         closed_black_ = false;
     }
