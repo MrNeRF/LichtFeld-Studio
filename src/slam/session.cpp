@@ -265,7 +265,8 @@ namespace lfs::slam {
                                                 !(snapshot.depth_surface_map_version_compatible &&
                                                   snapshot.depth_surface_compatible_map_version == snapshot.map_version));
             }
-            snapshot.depth_updates = depth_updates;
+            if (depth_result || depth_updates > 0)
+                snapshot.depth_updates = depth_updates;
             snapshot.stale_depth_results = stale_depth_results;
             snapshot.depth_dependency_version_matches = depth_dependency_version_matches;
             snapshot.depth_dependency_version_failures = depth_dependency_version_failures;

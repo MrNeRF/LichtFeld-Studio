@@ -384,9 +384,7 @@ namespace lfs::slam {
 
         VoxelSurfelMap surfel_map(params.surfel_voxel_m, params.surfel_max_pts_per_voxel,
                                   params.surfel_planarity_thresh, params.max_surfel_voxels);
-        std::unordered_map<uint64_t, ColorVoxel> live_dense_map;
-        live_dense_map.reserve(262144);
-        const double kLiveInvVoxel = 1.0 / params.live_voxel_m;
+        LiveDenseCloud live_dense_cloud(params.live_voxel_m, params.max_live_dense_voxels, R_DW);
 
         std::vector<TimedPose> continuous_poses;
         continuous_poses.reserve(60000);
@@ -779,33 +777,31 @@ namespace lfs::slam {
 
             flushPendingCameras(scan_end_ns, false);
 
-            // Accumulate into bounded live dense display cloud.
+            // Accumulate into adaptive noise-filtered live dense display cloud.
             if (scan_reliable_for_map) {
-                const auto dense_sample = voxelDownsample(upd.deskewed_imu, params.live_voxel_m);
-                for (const auto& pb : dense_sample) {
-                    const Eigen::Vector3d pw = nav.R * pb + nav.p;
-                    const uint64_t key = voxelKeyFor(pw, kLiveInvVoxel);
-                    auto it = live_dense_map.find(key);
-                    if (it == live_dense_map.end()) {
-                        if (live_dense_map.size() >= params.max_live_dense_voxels)
-                            continue;
-                        it = live_dense_map.emplace(key, ColorVoxel{}).first;
-                    }
-                    auto& v = it->second;
-                    v.pos_sum += pw.cast<float>();
-                    ++v.count;
-                    v.nrm_sum += (nav.p - pw).normalized().cast<float>();
-                    for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
-                        Eigen::Vector3f rgb;
-                        float w = 0.0f;
-                        const uint8_t* lm = latest_live_masks[l].empty() ? nullptr : latest_live_masks[l].data();
-                        if (sampleColorFromImage(latest_previews[l], cap.cameras[l], pw,
-                                                 lm, latest_live_mask_w[l], latest_live_mask_h[l], rgb, w)) {
-                            v.col_sum += w * rgb;
-                            v.col_weight += w;
+                const auto dense_sample = voxelDownsample(upd.deskewed_imu, live_dense_cloud.voxelSize());
+                std::vector<Eigen::Vector3d> dense_world;
+                dense_world.reserve(dense_sample.size());
+                for (const auto& pb : dense_sample)
+                    dense_world.push_back(nav.R * pb + nav.p);
+                const bool has_cam_preview =
+                    (!cap.cameras.empty() && !latest_previews[0].rgb.empty()) ||
+                    (cap.cameras.size() > 1 && !latest_previews[1].rgb.empty());
+                live_dense_cloud.insertScan(
+                    dense_world, nav.p,
+                    [&](const Eigen::Vector3d& pw, Eigen::Vector3f& col_sum, float& col_weight) {
+                        for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
+                            Eigen::Vector3f rgb;
+                            float w = 0.0f;
+                            const uint8_t* lm = latest_live_masks[l].empty() ? nullptr : latest_live_masks[l].data();
+                            if (sampleColorFromImage(latest_previews[l], cap.cameras[l], pw,
+                                                     lm, latest_live_mask_w[l], latest_live_mask_h[l], rgb, w)) {
+                                col_sum += w * rgb;
+                                col_weight += w;
+                            }
                         }
-                    }
-                }
+                    },
+                    has_cam_preview);
             }
 
             // Keyframe creation & online loop closure.
@@ -888,22 +884,22 @@ namespace lfs::slam {
             state.tracked_frames = scans_processed;
             state.keyframes = lidar_kfs.size();
             state.inliers = upd.inliers;
-            state.map_points = surfel_map.voxelCount();
+            state.map_points = std::max(live_dense_cloud.emittedCount(), surfel_map.voxelCount());
             state.timestamp = rel_t;
             state.processing_ms = scan_ms;
             state.lidar_rmse_m = upd.rmse_m;
             state.rmse = upd.rmse_m;
             state.depth_views = scans_processed;
-            state.depth_updates = scans_processed;
 
             const auto now = Clock::now();
             const double since_pub = std::chrono::duration<double>(now - last_publish_wall).count();
             if (scans_processed == 3 || since_pub >= 0.25) {
                 ++state.map_version;
                 publishLiveCamerasAndTrajectory(nav.R, nav.p, rel_t);
-                exportVoxelCloudToSnapshot(live_dense_map, R_DW, state);
-                state.depth_message =
-                    std::format("Live LiDAR fusion: {} voxels, {} loops", live_dense_map.size(), state.loop_closures);
+                live_dense_cloud.publishToSnapshot(state);
+                state.depth_message = std::format(
+                    "Live LiDAR fusion: {} voxels ({:.1f} cm), {} loops",
+                    live_dense_cloud.emittedCount(), live_dense_cloud.voxelSize() * 100.0, state.loop_closures);
                 publish(state);
                 last_publish_wall = now;
             }
@@ -1307,7 +1303,7 @@ namespace lfs::slam {
         state.message = "Building final colorized metric LiDAR point cloud";
         publish(state);
 
-        live_dense_map.clear();
+        live_dense_cloud.clear();
 
         for (auto& rp : rig_pairs) {
             for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
@@ -1602,6 +1598,7 @@ namespace lfs::slam {
         }
 
         exportVoxelCloudsToSnapshot(final_near, final_far, R_DW, state);
+        const size_t exported_final_points = state.depth_point_count;
         state.keyframes = !rig_pairs.empty() ? rig_pairs.size() : lidar_kfs.size();
         state.phase = SlamPhase::Finished;
         state.preview = {};
@@ -1609,9 +1606,9 @@ namespace lfs::slam {
         state.state = "Finished";
         state.message = state.final_ba_status.empty()
                             ? std::format("LiDAR-Inertial SLAM complete ({} points, {} loops)",
-                                          total_final_voxels, state.loop_closures)
+                                          exported_final_points, state.loop_closures)
                             : state.final_ba_status;
-        state.depth_message = std::format("Colorized LiDAR cloud: {} points", total_final_voxels);
+        state.depth_message = std::format("Colorized LiDAR cloud: {} points", exported_final_points);
         publish(state);
     }
 

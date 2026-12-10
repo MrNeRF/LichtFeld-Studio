@@ -52,11 +52,11 @@ namespace lfs::slam::lidar {
         uint64_t camera_pair_lookahead_ns = 350'000'000ULL;
         uint64_t pose_interp_tolerance_ns = 50'000'000ULL;
 
-        // Explicit host RAM caps.
+        // Explicit host RAM caps (max_live_dense_voxels triggers adaptive coarsening instead of stopping).
         int preview_max_dim = 364;
         size_t max_surfel_voxels = 400'000;
-        size_t max_live_dense_voxels = 1'500'000;
-        size_t max_final_dense_voxels = 3'500'000;
+        size_t max_live_dense_voxels = 4'000'000;
+        size_t max_final_dense_voxels = 6'000'000;
         size_t max_pending_cam_frames = 128;
         size_t max_pending_cam_bytes = 128ULL * 1024ULL * 1024ULL;
         size_t max_keyframe_dense_pts = 48'000;

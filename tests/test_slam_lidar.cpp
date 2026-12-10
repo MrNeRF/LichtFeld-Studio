@@ -999,11 +999,11 @@ TEST(LidarDenseAccumulationTest, SampleColorFromImageSupportsUpTo65MetersAndKeep
     EXPECT_FALSE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 66.0), nullptr, 0, 0, rgb, w_bad));
     EXPECT_FALSE(sampleColorFromImage(img, cam, Eigen::Vector3d(0.0, 0.0, 0.2), nullptr, 0, 0, rgb, w_bad));
 
-    // Live viewport budgets must remain lightweight while dense final cloud budget is raised cleanly.
+    // Live viewport budgets coarsen adaptively (4M) while dense final cloud budget is raised cleanly (6M).
     const LioParams params;
     EXPECT_DOUBLE_EQ(params.live_voxel_m, 0.08);
-    EXPECT_EQ(params.max_live_dense_voxels, 1'500'000u);
-    EXPECT_EQ(params.max_final_dense_voxels, 3'500'000u);
+    EXPECT_EQ(params.max_live_dense_voxels, 4'000'000u);
+    EXPECT_EQ(params.max_final_dense_voxels, 6'000'000u);
     EXPECT_EQ(params.max_keyframe_dense_pts, 48'000u);
     EXPECT_DOUBLE_EQ(params.far_cloud_voxel_m, 0.08);
     EXPECT_DOUBLE_EQ(params.far_preserve_range_m, 8.0);
@@ -1545,4 +1545,130 @@ TEST(LoopClosureAndGravityTest, CoarseIcpRecoversLargeOffsetAndRejectsTwoPlaneCo
     const auto corr_icp =
         runPointToPlaneIcp(corr_map, corr_pts, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 8.0, 0.35);
     EXPECT_FALSE(corr_icp.accepted);
+}
+
+TEST(IeskfAndColorTest, FilterLivoxScanInliersRejectsSkyAndFlyingPixelsKeepsSmoothWall) {
+    LivoxLidarScan scan;
+    scan.timebase_ns = 1'000'000'000ULL;
+
+    // 1. Smooth horizontal wall along line 0 at x = 10.0 m (0.1 deg steps, 20 us firing period).
+    constexpr int kWallPts = 12;
+    for (int i = 0; i < kWallPts; ++i) {
+        const float y = -0.5f + 0.08f * float(i);
+        scan.points.push_back({uint32_t(i * 20'000U), 10.0f, y, 0.0f, 80, 0, 0});
+    }
+    // 2. Mid-air flying pixel at 18 m flanked by 10 m wall points (same line, adjacent rays).
+    const size_t flying_idx = scan.points.size();
+    scan.points.push_back({uint32_t(kWallPts * 20'000U), 18.0f, 0.50f, 0.0f, 40, 0, 0});
+    scan.points.push_back({uint32_t((kWallPts + 1) * 20'000U), 10.0f, 0.58f, 0.0f, 80, 0, 0});
+
+    // 3. Lone sky return flanked by zero-range miss returns on line 1.
+    scan.points.push_back({100'000U, 0.0f, 0.0f, 0.0f, 0, 0, 1});
+    const size_t sky_idx = scan.points.size();
+    scan.points.push_back({120'000U, 0.0f, 39.0f, 0.0f, 5, 0, 1});
+    scan.points.push_back({140'000U, 0.0f, 0.0f, 0.0f, 0, 0, 1});
+
+    // 4. Livox hardware-flagged edge noise (tag & 0x03 != 0) next to a depth jump on line 2.
+    scan.points.push_back({200'000U, 5.0f, 0.0f, 0.0f, 70, 0, 2});
+    const size_t edge_idx = scan.points.size();
+    scan.points.push_back({220'000U, 8.0f, 0.05f, 0.0f, 20, 0x01, 2});
+    scan.points.push_back({240'000U, 8.0f, 0.10f, 0.0f, 70, 0, 2});
+
+    const auto keep = filterLivoxScanInliers(scan, 0.5, 65.0);
+    ASSERT_EQ(keep.size(), scan.points.size());
+    for (int i = 0; i < kWallPts; ++i)
+        EXPECT_EQ(keep[size_t(i)], 1u) << "smooth wall point " << i << " must be kept";
+    EXPECT_EQ(keep[flying_idx], 0u);
+    EXPECT_EQ(keep[sky_idx], 0u);
+    EXPECT_EQ(keep[edge_idx], 0u);
+}
+
+TEST(LidarDenseAccumulationTest, LiveDenseCloudFiltersNoiseStreamsIncrementallyAndCoarsensWithoutStopping) {
+    const Eigen::Matrix3d R_DW = datasetFromWorldRotation();
+    LiveDenseCloud cloud(0.08, /*max_voxels=*/200, R_DW);
+    Snapshot snap;
+
+    // 1. Isolated single-hit sky specks far apart must NOT be emitted.
+    std::vector<Eigen::Vector3d> sky_specks;
+    for (int i = 0; i < 20; ++i)
+        sky_specks.emplace_back(50.0 + double(i) * 5.0, 20.0, 30.0);
+    cloud.insertScan(sky_specks, Eigen::Vector3d::Zero(), nullptr, false);
+    EXPECT_EQ(cloud.emittedCount(), 0u);
+
+    // 2. Dense wall patch -> promoted via coarse support & published as "slam.native_dense".
+    std::vector<Eigen::Vector3d> wall1;
+    for (int x = 0; x < 10; ++x)
+        for (int z = 0; z < 10; ++z)
+            wall1.emplace_back(0.08 * double(x), 4.0, 0.08 * double(z));
+    cloud.insertScan(wall1, Eigen::Vector3d::Zero(), nullptr, false);
+    ASSERT_EQ(cloud.emittedCount(), 100u);
+    cloud.publishToSnapshot(snap);
+    EXPECT_EQ(snap.depth_points.external_storage_kind(), "slam.native_dense");
+    EXPECT_EQ(snap.depth_point_count, 100u);
+    const uint64_t rev_after_first = snap.depth_revision;
+    const uint64_t upd_after_first = snap.depth_updates;
+    EXPECT_GE(rev_after_first, 1u);
+    EXPECT_GE(upd_after_first, 1u);
+
+    // 3. Second scan adds a nearby wall patch -> incremental append keeps depth_revision unchanged
+    // while advancing depth_updates monotonically.
+    std::vector<Eigen::Vector3d> wall2;
+    for (int x = 10; x < 15; ++x)
+        for (int z = 0; z < 10; ++z)
+            wall2.emplace_back(0.08 * double(x), 4.0, 0.08 * double(z));
+    cloud.insertScan(wall2, Eigen::Vector3d::Zero(), nullptr, false);
+    ASSERT_EQ(cloud.emittedCount(), 150u);
+    cloud.publishToSnapshot(snap);
+    EXPECT_EQ(snap.depth_point_count, 150u);
+    EXPECT_EQ(snap.depth_revision, rev_after_first);
+    EXPECT_EQ(snap.depth_updates, upd_after_first + 1u);
+
+    // 4. Pushing past max_voxels (200) must adaptively coarsen instead of stopping, bump
+    // depth_revision, and keep accepting new points along the rest of the trajectory.
+    std::vector<Eigen::Vector3d> wall3;
+    for (int x = 15; x < 30; ++x)
+        for (int z = 0; z < 10; ++z)
+            wall3.emplace_back(0.08 * double(x), 4.0, 0.08 * double(z));
+    cloud.insertScan(wall3, Eigen::Vector3d::Zero(), nullptr, false);
+    EXPECT_GE(cloud.coarsenCount(), 1u);
+    EXPECT_GT(cloud.voxelSize(), 0.08);
+    cloud.publishToSnapshot(snap);
+    EXPECT_GT(snap.depth_revision, rev_after_first);
+    const size_t after_coarsen = cloud.emittedCount();
+
+    // New geometry far along the walk MUST still be added after coarsening.
+    std::vector<Eigen::Vector3d> far_wall;
+    for (int x = 0; x < 6; ++x)
+        for (int z = 0; z < 6; ++z)
+            far_wall.emplace_back(100.0 + cloud.voxelSize() * double(x), 4.0, cloud.voxelSize() * double(z));
+    cloud.insertScan(far_wall, Eigen::Vector3d(100.0, 0.0, 0.0), nullptr, false);
+    EXPECT_GT(cloud.emittedCount(), after_coarsen);
+}
+
+TEST(LidarDenseAccumulationTest, ExportVoxelCloudsToSnapshotFiltersIsolatedFloatingSpecks) {
+    std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash> near_voxels;
+    std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash> far_voxels;
+
+    // 80 dense wall voxels (each count=1, packed tightly inside 4x coarse cells -> supported).
+    for (int ix = 0; ix < 10; ++ix) {
+        for (int iz = 0; iz < 8; ++iz) {
+            ColorVoxel v;
+            v.pos_sum = Eigen::Vector3f(0.035f * float(ix), 2.0f, 0.035f * float(iz));
+            v.nrm_sum = Eigen::Vector3f(0.0f, -1.0f, 0.0f);
+            v.count = 1;
+            near_voxels[packVoxelKey(ix, 57, iz)] = v;
+        }
+    }
+    // 10 isolated single-hit sky specks far from everything -> must be filtered out.
+    for (int i = 0; i < 10; ++i) {
+        ColorVoxel v;
+        v.pos_sum = Eigen::Vector3f(50.0f + 5.0f * float(i), 50.0f, 30.0f);
+        v.count = 1;
+        near_voxels[packVoxelKey(1400 + i * 150, 1400, 850)] = v;
+    }
+
+    Snapshot snap;
+    exportVoxelCloudsToSnapshot(near_voxels, far_voxels, datasetFromWorldRotation(), snap);
+    EXPECT_EQ(snap.depth_point_count, 80u);
+    EXPECT_EQ(snap.depth_points.shape()[0], 80u);
 }

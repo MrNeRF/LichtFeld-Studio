@@ -5,6 +5,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace lfs::slam::lidar {
@@ -181,6 +182,107 @@ namespace lfs::slam::lidar {
         return scan;
     }
 
+    std::vector<uint8_t> filterLivoxScanInliers(
+        const LivoxLidarScan& scan,
+        const double min_range_m,
+        const double max_range_m) {
+        const size_t n = scan.points.size();
+        std::vector<uint8_t> keep(n, 0);
+        if (n == 0)
+            return keep;
+
+        const double min_r2 = min_range_m * min_range_m;
+        const double max_r2 = max_range_m * max_range_m;
+        thread_local std::vector<float> ranges;
+        thread_local std::array<std::vector<size_t>, 16> by_line;
+        ranges.assign(n, 0.0f);
+        for (auto& v : by_line)
+            v.clear();
+
+        for (size_t i = 0; i < n; ++i) {
+            const auto& pt = scan.points[i];
+            const double d2 = double(pt.x) * pt.x + double(pt.y) * pt.y + double(pt.z) * pt.z;
+            const bool finite_pos = std::isfinite(d2) && d2 > 1e-8;
+            if (finite_pos)
+                ranges[i] = static_cast<float>(std::sqrt(d2));
+            if (pt.line < by_line.size())
+                by_line[pt.line].push_back(i);
+            if ((pt.tag & 0x3C) == 0 && finite_pos && d2 >= min_r2 && d2 <= max_r2)
+                keep[i] = 1;
+        }
+
+        // Per-laser-line firing-order continuity filter: rejects lone sky/dust returns surrounded by
+        // missing returns (r=0) and mixed-beam flying pixels across foreground/background range jumps.
+        constexpr uint32_t kMaxNeighborDtNs = 2'000'000U; // 2 ms along one scan line (~100x Mid-360 firing period)
+        constexpr float kAdjacentRayCosMin = 0.995f;      // ~5.7 deg angular adjacency guard
+
+        auto evalNeighbor = [&](const size_t curr_idx, const size_t nb_idx,
+                                bool& is_adj_out, bool& is_disc_out, bool& is_edge_disc_out) {
+            is_adj_out = false;
+            is_disc_out = false;
+            is_edge_disc_out = false;
+            const auto& cur = scan.points[curr_idx];
+            const auto& nb = scan.points[nb_idx];
+            const uint32_t dt = cur.offset_time_ns >= nb.offset_time_ns
+                                    ? (cur.offset_time_ns - nb.offset_time_ns)
+                                    : (nb.offset_time_ns - cur.offset_time_ns);
+            if (dt > kMaxNeighborDtNs)
+                return;
+            const float rc = ranges[curr_idx];
+            const float rn = ranges[nb_idx];
+            if (rn < 1e-3f) {
+                // Missing / open-sky return adjacent in firing order.
+                is_adj_out = true;
+                is_disc_out = true;
+                is_edge_disc_out = true;
+                return;
+            }
+            const float inv_prod = 1.0f / (rc * rn);
+            const float cos_a = (cur.x * nb.x + cur.y * nb.y + cur.z * nb.z) * inv_prod;
+            if (cos_a < kAdjacentRayCosMin)
+                return;
+            is_adj_out = true;
+            const float dr = std::abs(rc - rn);
+            const float thr = std::max(0.35f, 0.06f * rc);
+            const float edge_thr = std::max(0.25f, 0.04f * rc);
+            is_disc_out = (dr > thr);
+            is_edge_disc_out = (dr > edge_thr);
+        };
+
+        for (const auto& line_pts : by_line) {
+            const size_t len = line_pts.size();
+            if (len < 3)
+                continue;
+            for (size_t k = 0; k < len; ++k) {
+                const size_t idx = line_pts[k];
+                if (!keep[idx])
+                    continue;
+                const auto& pt = scan.points[idx];
+                bool prev_adj = false, prev_disc = false, prev_edge = false;
+                bool next_adj = false, next_disc = false, next_edge = false;
+                if (k > 0)
+                    evalNeighbor(idx, line_pts[k - 1], prev_adj, prev_disc, prev_edge);
+                if (k + 1 < len)
+                    evalNeighbor(idx, line_pts[k + 1], next_adj, next_disc, next_edge);
+
+                if (prev_adj && next_adj && prev_disc && next_disc) {
+                    keep[idx] = 0;
+                    continue;
+                }
+                if ((pt.tag & 0x03) != 0 && ((prev_adj && prev_edge) || (next_adj && next_edge))) {
+                    keep[idx] = 0;
+                    continue;
+                }
+                if (pt.reflectivity == 0 && ranges[idx] > 10.0f &&
+                    ((prev_adj && prev_disc) || (next_adj && next_disc))) {
+                    keep[idx] = 0;
+                    continue;
+                }
+            }
+        }
+        return keep;
+    }
+
     ScanUpdateResult propagateDeskewAndUpdateIeskf(
         const LivoxLidarScan& scan,
         std::deque<Ros1ImuSample>& imu_buffer,
@@ -243,16 +345,13 @@ namespace lfs::slam::lidar {
         const Eigen::Matrix3d R_end_T = nav_pred.R.transpose();
         const Eigen::Vector3d p_end = nav_pred.p;
 
-        // 2. Deskew Livox points into scan-end IMU frame, filtering confidence tag & range.
-        const double min_r2 = params.min_range_m * params.min_range_m;
-        const double max_r2 = params.max_range_m * params.max_range_m;
+        // 2. Deskew Livox points into scan-end IMU frame, filtering confidence tag, range & scanline spikes.
+        const auto inlier_mask = filterLivoxScanInliers(scan, params.min_range_m, params.max_range_m);
         res.deskewed_imu.reserve(scan.points.size());
-        for (const auto& pt : scan.points) {
-            if ((pt.tag & 0x3C) != 0)
+        for (size_t i = 0; i < scan.points.size(); ++i) {
+            if (!inlier_mask[i])
                 continue;
-            const double d2 = double(pt.x) * pt.x + double(pt.y) * pt.y + double(pt.z) * pt.z;
-            if (!std::isfinite(d2) || d2 < min_r2 || d2 > max_r2)
-                continue;
+            const auto& pt = scan.points[i];
             const Eigen::Vector3d p_imu = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
             const uint64_t pt_t = scan_start_ns + uint64_t(pt.offset_time_ns);
             Eigen::Matrix3d R_t;
