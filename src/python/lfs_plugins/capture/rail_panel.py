@@ -299,7 +299,8 @@ class CaptureRailPanel(Panel):
         else:
             clips = s.clips
             can_edit = not s.loading and (reviewing or s.can_edit_videos())
-            csig = (list_id, s.source, can_edit, s.active_clip_index(),
+            reorder = can_edit and not reviewing and s.can_reorder_videos()
+            csig = (list_id, s.source, can_edit, reorder, s.active_clip_index(),
                     s.range_rev if reviewing else tuple(s.dropped_mask_paths))
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
@@ -404,8 +405,8 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         target = index + (-1 if key == KI_UP else 1)
         if s.can_reorder_videos() and 0 <= index < len(s.clips) and 0 <= target < len(s.clips):
-            self._clip_focus_path = s.clips[index]["path"]
-            s.move_video(index, target)
+            moved_path = s.clips[index]["path"]
+            s.move_video(index, target, on_commit=lambda p=moved_path: setattr(self, "_clip_focus_path", p))
 
     def _start_clip_drag(self, index):
         self._clip_drag = (controller_mod.get().source, index)

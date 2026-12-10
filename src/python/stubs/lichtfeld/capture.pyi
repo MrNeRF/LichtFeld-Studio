@@ -240,6 +240,11 @@ class CaptureSource:
         Rebuild a video source without the selected clip, reusing unchanged clip metadata.
         """
 
+    def with_videos(self, paths: Sequence[str]) -> CaptureSource:
+        """
+        Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.
+        """
+
     @property
     def video_paths(self) -> list[str]: ...
 

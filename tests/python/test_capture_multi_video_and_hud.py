@@ -598,6 +598,13 @@ def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):
         assert trimmed.frame_times(0) == fresh.frame_times(0)
         assert trimmed.clip_index_for_frame(0) == 0
 
+        reversed_paths = list(reversed(src.video_paths))
+        reordered = src.with_videos(reversed_paths)
+        fresh_reordered = lf.capture.open(reversed_paths)
+        assert reordered.video_paths == reversed_paths
+        assert reordered.metadata() == fresh_reordered.metadata()
+        assert reordered.frame_times(0) == fresh_reordered.frame_times(0)
+
 
 def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     import re
@@ -1243,3 +1250,117 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert ctrl.handoff_phase == "exporting"
     assert len(submitted) == 1
     assert submitted[0][1][0] == str(explicit_dir)
+
+
+def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(capture_modules, tmp_path, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    rail_mod = capture_modules.rail
+    fake_lf = capture_modules.lf
+
+    clip_a = tmp_path / "a.mp4"
+    clip_b = tmp_path / "b.mp4"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = "ready"
+    ctrl.stage = 1
+    ctrl.capture_path = str(clip_a)
+    ctrl.video_paths = [str(clip_a), str(clip_b)]
+    ctrl.clips = [
+        {"path": str(clip_a), "display_name": "a.mp4", "start_time": 0.0, "duration": 2.0,
+         "start_frame": 0, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+        {"path": str(clip_b), "display_name": "b.mp4", "start_time": 2.0, "duration": 2.0,
+         "start_frame": 60, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+    ]
+    ctrl.frame_times = [i / 30.0 for i in range(120)]
+    ctrl.duration = 4.0
+    ctrl.range_out = 4.0
+
+    with_videos_calls = []
+    fake_reordered = SimpleNamespace(
+        kind="video",
+        metadata=lambda: {},
+        lenses=lambda: [{"width": 640, "height": 360, "is_fisheye": False}],
+        frame_times=lambda _l: [0.0],
+        video_paths=[str(clip_b), str(clip_a)],
+        clips=lambda: [],
+        odometry=lambda: None,
+        lens_count=1,
+        read_preview=lambda *_a: None,
+    )
+    ctrl.source = SimpleNamespace(
+        clip_index_for_frame=lambda _f: 0,
+        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+    )
+
+    monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
+
+    class FakeEl:
+        def __init__(self):
+            self.rml = ""
+            self.attrs = {}
+            self.listeners = {}
+
+        def set_inner_rml(self, rml):
+            self.rml = rml
+
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+        def add_event_listener(self, ev, fn):
+            self.listeners[ev] = fn
+
+        def focus(self):
+            pass
+
+    elements = {"cs-clips": FakeEl(), "cs-review-clips": FakeEl()}
+
+    class FakeDoc:
+        def get_element_by_id(self, eid):
+            if eid not in elements:
+                elements[eid] = FakeEl()
+            return elements[eid]
+
+    panel = rail_mod.CaptureRailPanel()
+    doc = FakeDoc()
+
+    # Stage 1 shows reorder grips; Stage 3 hides them (same cs-clips container); returning to Stage 1 restores them.
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    ctrl.stage = 3
+    panel.on_update(doc)
+    assert "cs-clip-grip" not in elements["cs-clips"].rml
+
+    ctrl.stage = 1
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    # Cancelling discard dialog during keyboard reorder must not leave stale _clip_focus_path.
+    ctrl.range_in = 0.5  # unsaved edit forces confirm_dialog
+    confirm = Mock()
+    monkeypatch.setattr(fake_lf.ui, "confirm_dialog", confirm, raising=False)
+    submitted = []
+    ctrl.pool = SimpleNamespace(
+        submit=lambda fn: (submitted.append(fn), SimpleNamespace(add_done_callback=lambda _cb: None))[1]
+    )
+    event = SimpleNamespace(
+        get_parameter=lambda _k, _d="0": str(rail_mod.KI_DOWN),
+        stop_propagation=lambda: None,
+    )
+    panel._reorder_clip_with_key(event, 0)
+    confirm.assert_called_once()
+    assert panel._clip_focus_path is None
+    confirm.call_args.args[-1]("common.cancel")
+    assert panel._clip_focus_path is None
+    assert len(submitted) == 0
+
+    # Confirming discard sets focus target and runs previous.with_videos(reordered_paths).
+    confirm.call_args.args[-1]("exit_popup.discard")
+    assert panel._clip_focus_path == str(clip_a)
+    assert len(submitted) == 1
+    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    submitted[0]()
+    assert with_videos_calls == [[str(clip_b), str(clip_a)]]

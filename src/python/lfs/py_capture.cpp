@@ -366,6 +366,18 @@ namespace lfs::python {
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
             .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
             .def("without_video", &slam::CaptureSource::withoutVideo, nb::arg("index"), nb::call_guard<nb::gil_scoped_release>(), "Rebuild a video source without the selected clip, reusing unchanged clip metadata.")
+            .def(
+                "with_videos",
+                [](const slam::CaptureSource& s, const std::vector<std::string>& paths) {
+                    std::vector<std::filesystem::path> fs_paths;
+                    fs_paths.reserve(paths.size());
+                    for (const auto& p : paths)
+                        fs_paths.push_back(core::utf8_to_path(p));
+                    nb::gil_scoped_release release;
+                    return s.withVideos(fs_paths);
+                },
+                nb::arg("paths"),
+                "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
             .def_prop_ro("video_paths", [](const slam::CaptureSource& s) {
                 std::vector<std::string> out;
                 const auto paths = s.videoPaths();

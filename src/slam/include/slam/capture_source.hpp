@@ -151,6 +151,7 @@ namespace lfs::slam {
         static std::shared_ptr<CaptureSource> open(const std::vector<std::filesystem::path>& paths,
                                                    CameraVendor vendor = CameraVendor::Auto);
         [[nodiscard]] std::shared_ptr<CaptureSource> withoutVideo(size_t index) const;
+        [[nodiscard]] std::shared_ptr<CaptureSource> withVideos(const std::vector<std::filesystem::path>& paths) const;
         ~CaptureSource();
         CaptureSource(const CaptureSource&) = delete;
         CaptureSource& operator=(const CaptureSource&) = delete;

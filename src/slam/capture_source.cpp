@@ -241,6 +241,10 @@ namespace lfs::slam {
                 if (!probe) {
                     auto raw = readRecordingMetadata(input, vendor);
                     RecordingMetadata clip;
+                    clip.source = std::move(raw.source);
+                    clip.detected_vendor = raw.detected_vendor;
+                    clip.tracking_calibration = std::move(raw.tracking_calibration);
+                    clip.dji_identity = std::move(raw.dji_identity);
                     clip.clip_previews.push_back(recordingPreviewInfo(raw));
                     clip.report = std::move(raw.report);
                     // The timeline uses track summaries. Keep the larger vendor
@@ -363,6 +367,41 @@ namespace lfs::slam {
         }
     };
 
+    namespace {
+
+        std::vector<std::filesystem::path> expandVideoPaths(const std::vector<std::filesystem::path>& paths) {
+            if (paths.empty())
+                throw std::invalid_argument("CaptureSource::open requires at least one path");
+            std::vector<std::filesystem::path> expanded;
+            std::unordered_set<std::string> seen_canonical;
+            auto push_unique = [&](const std::filesystem::path& file) {
+                if (!lfs::core::is_slam_video_file_extension(core::path_to_utf8(file.extension()))) {
+                    throw std::invalid_argument("Unsupported video file in multi-video capture: " + core::path_to_utf8(file));
+                }
+                std::error_code can_ec;
+                const auto canon = lfs::core::native_fs::weakly_canonical(file, can_ec);
+                const std::string key = core::path_to_utf8(can_ec ? file : canon);
+                if (seen_canonical.insert(key).second)
+                    expanded.push_back(file);
+            };
+            for (const auto& entry : paths) {
+                std::error_code ec;
+                if (lfs::core::native_fs::is_directory(entry, ec)) {
+                    for (const auto& v : lfs::core::discover_slam_video_files(entry))
+                        push_unique(v);
+                } else if (lfs::core::native_fs::is_regular_file(entry, ec)) {
+                    push_unique(entry);
+                } else {
+                    throw std::invalid_argument("Capture path does not exist: " + core::path_to_utf8(entry));
+                }
+            }
+            if (expanded.empty())
+                throw std::invalid_argument("No supported video files found in the selected paths");
+            return expanded;
+        }
+
+    } // namespace
+
     CaptureSource::CaptureSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
     std::shared_ptr<CaptureSource> CaptureSource::withoutVideo(const size_t index) const {
@@ -372,6 +411,16 @@ namespace lfs::slam {
         paths.erase(paths.begin() + index);
         auto next = std::make_unique<Impl>();
         next->initVideos(paths, paths.front(), impl_->video_vendor, impl_.get());
+        return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
+    }
+
+    std::shared_ptr<CaptureSource> CaptureSource::withVideos(
+        const std::vector<std::filesystem::path>& paths) const {
+        if (impl_->kind != CaptureSourceKind::Video)
+            throw std::invalid_argument("Rebuilding a video source requires a video CaptureSource");
+        auto expanded = expandVideoPaths(paths);
+        auto next = std::make_unique<Impl>();
+        next->initVideos(expanded, expanded.front(), impl_->video_vendor, impl_.get());
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
     }
 
@@ -495,31 +544,7 @@ namespace lfs::slam {
         if (paths.size() == 1)
             return CaptureSource::open(paths.front(), vendor);
 
-        std::vector<std::filesystem::path> expanded;
-        std::unordered_set<std::string> seen_canonical;
-        auto push_unique = [&](const std::filesystem::path& file) {
-            if (!lfs::core::is_slam_video_file_extension(core::path_to_utf8(file.extension()))) {
-                throw std::invalid_argument("Unsupported video file in multi-video capture: " + core::path_to_utf8(file));
-            }
-            std::error_code can_ec;
-            const auto canon = lfs::core::native_fs::weakly_canonical(file, can_ec);
-            const std::string key = core::path_to_utf8(can_ec ? file : canon);
-            if (seen_canonical.insert(key).second)
-                expanded.push_back(file);
-        };
-        for (const auto& entry : paths) {
-            std::error_code ec;
-            if (lfs::core::native_fs::is_directory(entry, ec)) {
-                for (const auto& v : lfs::core::discover_slam_video_files(entry))
-                    push_unique(v);
-            } else if (lfs::core::native_fs::is_regular_file(entry, ec)) {
-                push_unique(entry);
-            } else {
-                throw std::invalid_argument("Capture path does not exist: " + core::path_to_utf8(entry));
-            }
-        }
-        if (expanded.empty())
-            throw std::invalid_argument("No supported video files found in the selected paths");
+        const auto expanded = expandVideoPaths(paths);
         if (expanded.size() == 1)
             return CaptureSource::open(expanded.front(), vendor);
 
