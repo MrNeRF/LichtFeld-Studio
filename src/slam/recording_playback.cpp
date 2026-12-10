@@ -212,7 +212,9 @@ namespace lfs::slam {
                 throw std::runtime_error("Recording playback proxy has an unexpected layout");
             for (size_t lens = 0; lens < 2; ++lens) {
                 const size_t start = (reverse_lenses ? 1 - lens : lens) * half;
-                state.preview[lens] = rgb.slice(1, start, start + half).contiguous();
+                auto image = rgb.slice(1, start, start + half).contiguous();
+                state.preview[lens] = frame.display_rotation == 0 ? std::move(image)
+                                                                  : orientPlaybackPreview(image, frame.display_rotation);
                 state.source_pts[lens] = frame.source_pts;
                 state.source_time_base_num[lens] = frame.source_time_base_num;
                 state.source_time_base_den[lens] = frame.source_time_base_den;

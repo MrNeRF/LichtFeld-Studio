@@ -27,7 +27,7 @@
               data-attr-title="forward_label" data-attr-aria-label="forward_label"><img src="../icon/sequencer/skip-forward.png"/></button>
       <span class="capture-expanded-time">{{frame_time}}</span>
       <button class="btn btn--secondary capture-expanded-button" data-event-click="panorama" data-if="can_panorama"
-              data-class-active="panoramic" data-attr-aria-pressed="panoramic"
+              data-class-active="panoramic" data-attr-aria-pressed="panoramic ? 'true' : 'false'"
               data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
     </div>
   </div>

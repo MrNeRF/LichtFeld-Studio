@@ -52,12 +52,12 @@ class Session:
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: object | None = None) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None) -> str:
         """
         Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: object | None = None) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
         """
         Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
         """
