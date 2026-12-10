@@ -4,6 +4,7 @@
 
 #include "calibration.hpp"
 #include "rig_camera.hpp"
+#include "rig_camera_detail.hpp"
 #include "rig_frontend.hpp"
 
 #include <Eigen/Core>
@@ -35,10 +36,13 @@ namespace lfs::slam::engine {
             m.multi_camera_rig_ = false;
             m.sensor_count_ = 1;
             m.mono_ = cal;
+            m.mono_limit_ = computeMonotonicLimit(cal);
             m.mono_cameras_.resize(kMaxMonoCameras);
             m.mono_initial_cameras_.resize(kMaxMonoCameras);
+            m.mono_limits_.resize(kMaxMonoCameras, 16.0);
             m.mono_cameras_[0] = cal;
             m.mono_initial_cameras_[0] = cal;
+            m.mono_limits_[0] = m.mono_limit_;
             m.mono_count_.store(1, std::memory_order_release);
             m.resizeSensorStorage(1);
             m.width_[0] = cal.width;
@@ -82,11 +86,14 @@ namespace lfs::slam::engine {
             if (mono_cameras_.size() < kMaxMonoCameras) {
                 mono_cameras_.resize(kMaxMonoCameras);
                 mono_initial_cameras_.resize(kMaxMonoCameras);
+                mono_limits_.resize(kMaxMonoCameras, 16.0);
             }
             mono_cameras_[count] = cal;
             mono_initial_cameras_[count] = cal;
+            mono_limits_[count] = computeMonotonicLimit(cal);
             if (count == 0) {
                 mono_ = cal;
+                mono_limit_ = mono_limits_[0];
                 width_[0] = cal.width;
                 height_[0] = cal.height;
                 focal_[0] = 0.5 * (cal.fx + cal.fy);
@@ -98,20 +105,26 @@ namespace lfs::slam::engine {
         void setMonoCalibration(const Calibration& cal, unsigned s = 0) {
             if (is_rig_)
                 return;
+            const double lim = computeMonotonicLimit(cal);
             const size_t count = mono_count_.load(std::memory_order_acquire);
             if (s == 0 && count == 0) {
                 if (mono_cameras_.size() < kMaxMonoCameras) {
                     mono_cameras_.resize(kMaxMonoCameras);
                     mono_initial_cameras_.resize(kMaxMonoCameras);
+                    mono_limits_.resize(kMaxMonoCameras, 16.0);
                 }
                 mono_cameras_[0] = cal;
                 mono_initial_cameras_[0] = cal;
+                mono_limits_[0] = lim;
                 mono_count_.store(1, std::memory_order_release);
             } else if (s < count) {
                 mono_cameras_[s] = cal;
+                if (s < mono_limits_.size())
+                    mono_limits_[s] = lim;
             }
             if (s == 0) {
                 mono_ = cal;
+                mono_limit_ = lim;
                 width_[0] = cal.width;
                 height_[0] = cal.height;
                 focal_[0] = 0.5 * (cal.fx + cal.fy);
@@ -127,8 +140,8 @@ namespace lfs::slam::engine {
             m.resizeSensorStorage(2);
             for (unsigned s = 0; s < 2; ++s) {
                 const auto& cam = rig_opts.cameras[s];
-                m.width_[s] = rig_opts.processing_width_per_camera;
-                m.height_[s] = rig_opts.processing_height_per_camera;
+                m.width_[s] = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
+                m.height_[s] = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
                 const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
                 const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
                 m.focal_[s] = std::max(100.0, 0.5 * (fx + fy));
@@ -136,6 +149,7 @@ namespace lfs::slam::engine {
                 m.t_sr_[s] = cam.t_sr;
                 m.sensor_origin_in_rig_[s] = -cam.R_sr.transpose() * cam.t_sr;
                 m.sensor_active_[s] = rig_opts.uses_camera(s);
+                m.rig_valid_[s] = cam.calibration.valid() && cam.image.valid();
             }
             return m;
         }
@@ -151,6 +165,7 @@ namespace lfs::slam::engine {
             m.sensor_count_ = static_cast<unsigned>(rig_opts.sensors.size());
             m.multi_rig_ = rig_opts;
             m.resizeSensorStorage(m.sensor_count_);
+            m.multi_rig_limits_.resize(m.sensor_count_, 16.0);
             for (unsigned s = 0; s < m.sensor_count_; ++s) {
                 const auto& sensor = rig_opts.sensors[s];
                 const auto& cal = sensor.calibration;
@@ -161,6 +176,7 @@ namespace lfs::slam::engine {
                 m.t_sr_[s] = sensor.t_sr;
                 m.sensor_origin_in_rig_[s] = -sensor.R_sr.transpose() * sensor.t_sr;
                 m.sensor_active_[s] = rig_opts.uses_sensor(s);
+                m.multi_rig_limits_[s] = computeMonotonicLimit(cal);
             }
             return m;
         }
@@ -279,13 +295,16 @@ namespace lfs::slam::engine {
             if (!p_s.allFinite())
                 return false;
             if (!is_rig_ || multi_camera_rig_) {
-                return projectCalibration(monoCalibration(s), p_s, uv, check_bounds, margin);
+                return projectCalibration(monoCalibration(s), monotonicLimit(s), p_s, uv, check_bounds, margin);
             }
+            if (s >= 2 || !rig_valid_[s])
+                return false;
             const auto& cam = rig_.cameras[s];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
-            const auto px = rig::project(cam.calibration, p_s / norm, cam.image, check_bounds, cam.inverse_branch);
+            const auto px =
+                rig::detail::project_assuming_valid(cam.calibration, p_s / norm, cam.image, check_bounds, cam.inverse_branch);
             if (!px)
                 return false;
             uv = *px;
@@ -318,15 +337,18 @@ namespace lfs::slam::engine {
             if (!p_s.allFinite())
                 return false;
             if (!is_rig_ || multi_camera_rig_) {
-                return projectCalibrationWithJacobian(monoCalibration(s), p_s, uv, J_s, check_bounds);
+                return projectCalibrationWithJacobian(monoCalibration(s), monotonicLimit(s), p_s, uv, J_s, check_bounds);
             }
 
             // Dual-fisheye LensCalibration rig projection & Jacobian.
+            if (s >= 2 || !rig_valid_[s])
+                return false;
             const auto& cam = rig_.cameras[s];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
-            const auto px = rig::project(cam.calibration, p_s / norm, cam.image, check_bounds, cam.inverse_branch);
+            const auto px =
+                rig::detail::project_assuming_valid(cam.calibration, p_s / norm, cam.image, check_bounds, cam.inverse_branch);
             if (!px)
                 return false;
             uv = *px;
@@ -377,8 +399,10 @@ namespace lfs::slam::engine {
                 Eigen::Vector3d p_plus = p_s, p_minus = p_s;
                 p_plus[axis] += eps;
                 p_minus[axis] -= eps;
-                const auto uv_p = rig::project(cam.calibration, p_plus.normalized(), cam.image, false, cam.inverse_branch);
-                const auto uv_m = rig::project(cam.calibration, p_minus.normalized(), cam.image, false, cam.inverse_branch);
+                const auto uv_p = rig::detail::project_assuming_valid(
+                    cam.calibration, p_plus.normalized(), cam.image, false, cam.inverse_branch);
+                const auto uv_m = rig::detail::project_assuming_valid(
+                    cam.calibration, p_minus.normalized(), cam.image, false, cam.inverse_branch);
                 if (!uv_p || !uv_m)
                     return false;
                 J_s.col(axis) = (*uv_p - *uv_m) / (2.0 * eps);
@@ -415,7 +439,54 @@ namespace lfs::slam::engine {
                 sensor_active_[0] = true;
         }
 
-        static bool projectCalibration(const Calibration& cal, const Eigen::Vector3d& p_s,
+        // Precomputes the strict monotonic projection boundary to prevent polynomial fold-back:
+        // - For Fisheye: maximum angle theta_max <= 1.54 rad where d(theta_d)/d(theta) > 0.05.
+        // - For RadialTangential: maximum r_max^2 <= 16.0 where d(r * radial(r))/dr > 0.05.
+        static double computeMonotonicLimit(const Calibration& cal) {
+            if (cal.model == Calibration::Model::Fisheye) {
+                double best_th = 0.0;
+                constexpr double kHardMax = 1.54;
+                constexpr int kSteps = 308;
+                for (int i = 1; i <= kSteps; ++i) {
+                    const double th = kHardMax * double(i) / double(kSteps);
+                    const double t2 = th * th;
+                    const double td = th * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                    const double dtd =
+                        1.0 + t2 * (3.0 * cal.k[0] + t2 * (5.0 * cal.k[1] + t2 * (7.0 * cal.k[2] + t2 * 9.0 * cal.k[3])));
+                    if (!std::isfinite(td) || !std::isfinite(dtd) || td <= 0.0 || dtd <= 0.05)
+                        break;
+                    best_th = th;
+                }
+                return std::max(0.1, best_th);
+            }
+            if (cal.model == Calibration::Model::RadialTangential) {
+                double best_r = 0.0;
+                constexpr double kHardMaxR = 4.0;
+                constexpr int kSteps = 400;
+                for (int i = 1; i <= kSteps; ++i) {
+                    const double r = kHardMaxR * double(i) / double(kSteps);
+                    const double r2 = r * r;
+                    const double rad = 1.0 + r2 * (cal.k[0] + r2 * (cal.k[1] + r2 * cal.k[2]));
+                    const double dr = 1.0 + r2 * (3.0 * cal.k[0] + r2 * (5.0 * cal.k[1] + r2 * 7.0 * cal.k[2]));
+                    if (!std::isfinite(rad) || !std::isfinite(dr) || rad <= 0.05 || dr <= 0.05)
+                        break;
+                    best_r = r;
+                }
+                return std::max(0.01, best_r * best_r);
+            }
+            return 16.0;
+        }
+
+        [[nodiscard]] double monotonicLimit(unsigned s = 0) const {
+            if (is_rig_ && multi_camera_rig_ && s < multi_rig_limits_.size())
+                return multi_rig_limits_[s];
+            if (s < mono_count_.load(std::memory_order_acquire) && s < mono_limits_.size())
+                return mono_limits_[s];
+            return mono_limit_;
+        }
+
+        static bool projectCalibration(const Calibration& cal, const double mono_limit,
+                                       const Eigen::Vector3d& p_s,
                                        Eigen::Vector2d& uv, bool check_bounds, double margin) {
             if (p_s.z() <= 1e-6)
                 return false;
@@ -427,7 +498,7 @@ namespace lfs::slam::engine {
                 if (r2 > 1e-16) {
                     const double r = std::sqrt(r2);
                     const double theta = std::atan(r);
-                    if (theta > 1.54)
+                    if (theta > mono_limit)
                         return false;
                     const double t2 = theta * theta;
                     const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
@@ -436,7 +507,7 @@ namespace lfs::slam::engine {
                     dy *= scale;
                 }
             } else if (cal.model == Calibration::Model::RadialTangential) {
-                if (r2 > 16.0)
+                if (r2 > mono_limit)
                     return false;
                 const double radial = 1.0 + r2 * (cal.k[0] + r2 * (cal.k[1] + r2 * cal.k[2]));
                 const double tx = 2.0 * cal.p1 * dx * dy + cal.p2 * (r2 + 2.0 * dx * dx);
@@ -455,7 +526,8 @@ namespace lfs::slam::engine {
             return true;
         }
 
-        static bool projectCalibrationWithJacobian(const Calibration& cal, const Eigen::Vector3d& p_s,
+        static bool projectCalibrationWithJacobian(const Calibration& cal, const double mono_limit,
+                                                   const Eigen::Vector3d& p_s,
                                                    Eigen::Vector2d& uv, Eigen::Matrix<double, 2, 3>& J_s,
                                                    bool check_bounds) {
             if (p_s.z() <= 1e-6)
@@ -485,7 +557,7 @@ namespace lfs::slam::engine {
                 } else {
                     const double r = std::sqrt(r2);
                     const double theta = std::atan(r);
-                    if (theta > 1.54)
+                    if (theta > mono_limit)
                         return false;
                     const double t2 = theta * theta;
                     const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
@@ -507,7 +579,7 @@ namespace lfs::slam::engine {
                 }
             } else { // RadialTangential
                 const double r2 = a * a + b * b;
-                if (r2 > 16.0)
+                if (r2 > mono_limit)
                     return false;
                 const double k1 = cal.k[0], k2 = cal.k[1], k3 = cal.k[2];
                 const double p1 = cal.p1, p2 = cal.p2;
@@ -539,11 +611,15 @@ namespace lfs::slam::engine {
         bool multi_camera_rig_ = false;
         unsigned sensor_count_ = 1;
         Calibration mono_;
+        double mono_limit_ = 16.0;
         std::vector<Calibration> mono_cameras_;
         std::vector<Calibration> mono_initial_cameras_;
+        std::vector<double> mono_limits_;
         CopyableAtomicSize mono_count_;
         rig::RigFrontendOptions rig_;
+        std::array<bool, 2> rig_valid_{false, false};
         MultiCameraRigOptions multi_rig_;
+        std::vector<double> multi_rig_limits_;
         std::vector<int> width_;
         std::vector<int> height_;
         std::vector<double> focal_;

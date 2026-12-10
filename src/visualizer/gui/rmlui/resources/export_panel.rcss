@@ -207,11 +207,6 @@
 
 /* ── Progress section ──────────────────────────────── */
 
-@keyframes ep-pulse {
-    from { background-color: #89b4fa; }
-    to   { background-color: #b4d0fb; }
-}
-
 .ep-progress-wrap {
     position: relative;
     margin: 6dp 0;

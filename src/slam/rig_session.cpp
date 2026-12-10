@@ -586,6 +586,8 @@ namespace lfs::slam {
         std::array<bool, 2> native_valid_masks_built{false, false};
         std::array<core::Tensor, 2> tracking_aperture_masks;
         std::array<bool, 2> tracking_aperture_masks_built{false, false};
+        std::array<int, 2> tracking_aperture_mask_probes{0, 0};
+        std::array<std::vector<double>, 2> tracking_aperture_r_votes;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_failures{0};
         Clock::time_point last_preview{};
@@ -756,7 +758,11 @@ namespace lfs::slam {
                                       lfs::core::native_fs::is_regular_file(calibration_path, cal_ec);
             const bool can_self_calibrate = primary_meta->report.value("self_calibration_supported", false);
             primary_vi_mcap = primary_meta->vi_mcap;
-            if (primary_vi_mcap && !has_rig_file && options.calibration.empty()) {
+            const bool vi_mcap_fully_calibrated =
+                primary_vi_mcap &&
+                primary_vi_mcap->cameras[0].has_intrinsics && primary_vi_mcap->cameras[1].has_intrinsics &&
+                primary_vi_mcap->cameras[0].has_extrinsics && primary_vi_mcap->cameras[1].has_extrinsics;
+            if (vi_mcap_fully_calibrated && !has_rig_file && options.calibration.empty()) {
                 cameras = loadRecordingRigConfiguration(*primary_meta, {}, options.processing_width);
                 calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
             } else if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
@@ -2198,7 +2204,10 @@ namespace lfs::slam {
             p.decode_local_next_time = local_t + 1.0 / p.options.target_fps - 0.001;
             prepared.frame.source_video_index = static_cast<uint32_t>(p.decode_clip_index);
             prepared.frame.source_frame_index =
-                entry.start_frame + static_cast<uint64_t>(std::max(0.0, std::round(local_t * entry.fps)));
+                entry.start_frame +
+                (prepared.frame.reader_source_frame_index
+                     ? *prepared.frame.reader_source_frame_index
+                     : static_cast<uint64_t>(std::max(0.0, std::round(local_t * entry.fps))));
             prepared.frame.source_video_path = entry.path;
             prepared.frame.source_local_timestamp = local_t;
             prepared.frame.timestamp = p.active_clip_offset + local_t;
@@ -2278,7 +2287,8 @@ namespace lfs::slam {
             p.has_emitted_pair = true;
             break;
         }
-        // Detect circular fisheye aperture edge once per lens so SIFT avoids dark bezel rims.
+        // Detect circular fisheye aperture edge across the first several frames per lens so a single
+        // dark or flared frame 0 never locks an undersized or missing mask for the entire session.
         for (unsigned lens = 0; lens < 2; ++lens) {
             auto& cam = prepared.frame.cameras[lens];
             if (!cam.rgb.is_valid() || cam.rgb.ndim() != 3 || cam.rgb.shape()[2] != 3 ||
@@ -2287,7 +2297,8 @@ namespace lfs::slam {
             const int mh = static_cast<int>(cam.rgb.shape()[0]);
             const int mw = static_cast<int>(cam.rgb.shape()[1]);
             if (!p.tracking_aperture_masks_built[lens]) {
-                p.tracking_aperture_masks_built[lens] = true;
+                constexpr int kMaxApertureProbes = 5;
+                ++p.tracking_aperture_mask_probes[lens];
                 const auto cpu = cam.rgb.device() == core::Device::CPU ? cam.rgb.contiguous() : cam.rgb.cpu().contiguous();
                 const uint8_t* ptr = cpu.ptr<uint8_t>();
                 auto patch_max = [&](int x0, int y0) {
@@ -2301,13 +2312,13 @@ namespace lfs::slam {
                     }
                     return mx;
                 };
+                const auto& lcam = p.cameras.cameras[lens];
+                const Eigen::Vector2d p0 = lcam.image.forward(lcam.calibration.camera_matrix.block<2, 1>(0, 2));
+                const double cx = p0.x();
+                const double cy = p0.y();
                 if (mw >= 48 && mh >= 48 &&
                     patch_max(0, 0) <= 20 && patch_max(mw - 12, 0) <= 20 &&
                     patch_max(0, mh - 12) <= 20 && patch_max(mw - 12, mh - 12) <= 20) {
-                    const auto& lcam = p.cameras.cameras[lens];
-                    const Eigen::Vector2d p0 = lcam.image.forward(lcam.calibration.camera_matrix.block<2, 1>(0, 2));
-                    const double cx = p0.x();
-                    const double cy = p0.y();
                     const double r_bound = 0.5 * std::hypot(double(mw), double(mh));
                     std::vector<double> ray_radii;
                     ray_radii.reserve(72);
@@ -2334,23 +2345,38 @@ namespace lfs::slam {
                         std::sort(ray_radii.begin(), ray_radii.end());
                         const double r95 = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
                         const double r_keep = r95 - 0.015 * double(std::min(mw, mh));
-                        if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(double(mw), double(mh))) {
-                            const double r2 = r_keep * r_keep;
-                            auto mask = core::Tensor::empty_unpinned({size_t(mh), size_t(mw)}, core::DataType::UInt8);
-                            uint8_t* dst = mask.ptr<uint8_t>();
-                            for (int y = 0; y < mh; ++y) {
-                                const double dy = double(y) - cy;
-                                uint8_t* row = dst + size_t(y) * size_t(mw);
-                                for (int x = 0; x < mw; ++x) {
-                                    const double dx = double(x) - cx;
-                                    row[x] = (dx * dx + dy * dy <= r2) ? 255 : 0;
-                                }
-                            }
-                            p.tracking_aperture_masks[lens] = std::move(mask);
-                            LOG_INFO("Rig lens {} tracking aperture mask active: center=({:.1f},{:.1f}) r={:.1f}px",
-                                     lens, cx, cy, r_keep);
+                        if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(double(mw), double(mh)))
+                            p.tracking_aperture_r_votes[lens].push_back(r_keep);
+                    }
+                }
+                const auto& votes = p.tracking_aperture_r_votes[lens];
+                const bool finalize = (p.tracking_aperture_mask_probes[lens] >= kMaxApertureProbes) ||
+                                      votes.size() >= 3;
+                if (!votes.empty()) {
+                    auto sorted_votes = votes;
+                    std::sort(sorted_votes.begin(), sorted_votes.end());
+                    // Use the upper-median radius across probed frames so dark corners never shrink the circle.
+                    const double r_keep = sorted_votes[size_t(0.75 * double(sorted_votes.size() - 1))];
+                    const double r2 = r_keep * r_keep;
+                    auto mask = core::Tensor::empty_unpinned({size_t(mh), size_t(mw)}, core::DataType::UInt8);
+                    uint8_t* dst = mask.ptr<uint8_t>();
+                    for (int y = 0; y < mh; ++y) {
+                        const double dy = double(y) - cy;
+                        uint8_t* row = dst + size_t(y) * size_t(mw);
+                        for (int x = 0; x < mw; ++x) {
+                            const double dx = double(x) - cx;
+                            row[x] = (dx * dx + dy * dy <= r2) ? 255 : 0;
                         }
                     }
+                    p.tracking_aperture_masks[lens] = std::move(mask);
+                    if (finalize) {
+                        LOG_INFO("Rig lens {} tracking aperture mask active ({} votes): center=({:.1f},{:.1f}) r={:.1f}px",
+                                 lens, votes.size(), cx, cy, r_keep);
+                    }
+                }
+                if (finalize) {
+                    p.tracking_aperture_masks_built[lens] = true;
+                    p.tracking_aperture_r_votes[lens].clear();
                 }
             }
             if (p.tracking_aperture_masks[lens].is_valid())
@@ -2503,8 +2529,6 @@ namespace lfs::slam {
             state.software_frames += frame.counters.cpu_frames;
             state.hardware_decode = state.hardware_decode && frame.counters.hardware_active;
             state.decoder_fallback = state.decoder_fallback || frame.counters.cpu_fallback;
-            if (p.tracked.diagnostics.contains("pose_inliers_per_lens"))
-                state.lens_inliers[lens] = p.tracked.diagnostics.at("pose_inliers_per_lens").at(lens).get<size_t>();
             if (p.tracker && frame.preview_rgb.is_valid())
                 p.tracker->cacheRigPreview(state.timestamp, lens, frame.preview_rgb);
             if (!encode_preview)

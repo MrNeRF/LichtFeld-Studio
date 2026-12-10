@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
+#include "rig_self_calibration.hpp"
 #include "vi_mcap.hpp"
 #include <Eigen/Geometry>
 #include <Eigen/LU>
@@ -395,10 +396,8 @@ namespace lfs::slam {
             const auto& vi = *metadata.vi_mcap;
             if (!vi.cameras[0].has_intrinsics || !vi.cameras[1].has_intrinsics)
                 throw std::invalid_argument("Visual-inertial MCAP is missing embedded dual-camera intrinsics");
-            const int src_w0 = vi.cameras[0].width;
-            const int src_h0 = vi.cameras[0].height;
-            const int proc_w = (width > 0 && width < src_w0) ? width : src_w0;
-            const int proc_h = (proc_w == src_w0) ? src_h0 : std::max(2, (src_h0 * proc_w) / std::max(1, src_w0));
+            if (!vi.cameras[0].has_extrinsics || !vi.cameras[1].has_extrinsics)
+                throw std::invalid_argument("Visual-inertial MCAP is missing calibrated dual-camera extrinsics (/tf)");
 
             auto to_mat3 = [](const std::array<double, 9>& a) {
                 Eigen::Matrix3d m;
@@ -414,11 +413,28 @@ namespace lfs::slam {
             const Eigen::Matrix3d R_c1_c0 = R_c1_i * R_c0_i.transpose();
             const Eigen::Vector3d t_c1_c0 = t_c1_i - R_c1_c0 * t_c0_i;
 
+            auto proc_size_for = [&](const ViCameraCalibration& vc) {
+                const int pw = (width > 0 && width < vc.width) ? width : vc.width;
+                const int ph = (pw == vc.width) ? vc.height : std::max(2, (vc.height * pw) / std::max(1, vc.width));
+                return std::pair{pw, ph};
+            };
+            const auto [proc_w0, proc_h0] = proc_size_for(vi.cameras[0]);
             rig::RigFrontendOptions result;
-            result.processing_width_per_camera = proc_w;
-            result.processing_height_per_camera = proc_h;
+            result.processing_width_per_camera = proc_w0;
+            result.processing_height_per_camera = proc_h0;
             for (size_t lens = 0; lens < 2; ++lens) {
                 const auto& vc = vi.cameras[lens];
+                std::string dm_lower = vc.distortion_model;
+                std::transform(dm_lower.begin(), dm_lower.end(), dm_lower.begin(),
+                               [](unsigned char ch) { return char(std::tolower(ch)); });
+                const bool supported_equidistant =
+                    dm_lower.empty() || dm_lower == "equidistant" || dm_lower == "kannala_brandt" ||
+                    dm_lower == "fisheye" || dm_lower == "opencv_fisheye";
+                if (!supported_equidistant) {
+                    throw std::invalid_argument("Unsupported VI-MCAP distortion_model '" + vc.distortion_model +
+                                                "' for cam" + std::to_string(lens));
+                }
+                const auto [lens_w, lens_h] = proc_size_for(vc);
                 rig::LensCalibration cal;
                 cal.model = rig::LensModel::ThetaPolynomial4;
                 cal.width = vc.width;
@@ -429,18 +445,20 @@ namespace lfs::slam {
                 cal.camera_matrix(0, 2) = vc.cx;
                 cal.camera_matrix(1, 2) = vc.cy;
                 cal.theta_polynomial = vc.k;
-                cal.theta_max = 1.65;
+                const double f_min = std::max(1.0, std::min(vc.fx, vc.fy));
+                const double r_nat = 0.5 * std::hypot(double(vc.width), double(vc.height));
+                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, 2.02);
                 cal.provenance = "Embedded visual-inertial MCAP equidistant calibration";
 
                 auto& cam = result.cameras[lens];
                 cam.video_stream_index = int(lens);
                 cam.calibration = cal;
-                cam.image.scale_x = double(proc_w) / double(cal.width);
-                cam.image.scale_y = double(proc_h) / double(cal.height);
+                cam.image.scale_x = double(lens_w) / double(cal.width);
+                cam.image.scale_y = double(lens_h) / double(cal.height);
                 cam.image.offset_x = 0.5 * cam.image.scale_x - 0.5;
                 cam.image.offset_y = 0.5 * cam.image.scale_y - 0.5;
-                cam.image.output_width = proc_w;
-                cam.image.output_height = proc_h;
+                cam.image.output_width = lens_w;
+                cam.image.output_height = lens_h;
                 cam.inverse_branch = rig::InverseBranch::RejectAmbiguous;
                 if (lens == 0) {
                     cam.R_sr = Eigen::Matrix3d::Identity();

@@ -50,6 +50,34 @@ namespace lfs::slam::engine {
         return n > 1e-12 ? Eigen::Vector3d((theta / n) * axis) : Eigen::Vector3d::Zero();
     }
 
+    ImuMeasurements::ImuMeasurements(std::vector<ImuSample> s, Eigen::Matrix3d r_fi,
+                                     const double g_noise, const double a_noise, const double gap,
+                                     std::string prov, Eigen::Vector3d t_ri, const bool calibrated_accel)
+        : samples(std::move(s)),
+          rig_from_imu(std::move(r_fi)),
+          t_rig_imu(std::move(t_ri)),
+          gyro_noise(g_noise),
+          accel_noise(a_noise),
+          max_gap(gap),
+          has_calibrated_accel(calibrated_accel),
+          provenance(std::move(prov)) {
+        if (samples.size() >= 2) {
+            std::vector<double> dts;
+            const size_t stride = std::max<size_t>(1, (samples.size() - 1) / 512);
+            dts.reserve(std::min<size_t>(samples.size() - 1, 512));
+            for (size_t i = 1; i < samples.size(); i += stride) {
+                const double dt = samples[i].time - samples[i - 1].time;
+                if (std::isfinite(dt) && dt > 1e-6 && dt < 0.25)
+                    dts.push_back(dt);
+            }
+            if (!dts.empty()) {
+                const size_t mid = dts.size() / 2;
+                std::nth_element(dts.begin(), dts.begin() + ptrdiff_t(mid), dts.end());
+                nominal_dt = dts[mid];
+            }
+        }
+    }
+
     size_t ImuMeasurements::sampleCountThrough(const double time) const {
         if (!std::isfinite(time))
             return 0;
@@ -93,9 +121,21 @@ namespace lfs::slam::engine {
         const double t0 = previous.timestamp + time_offset_s;
         const double t1 = current.timestamp + time_offset_s;
 
+        const double effective_max_gap = std::max(src.max_gap, std::clamp(2.5 * src.nominal_dt, 0.02, 0.05));
+        const double gap_inflate_thresh = std::max(0.012, 1.5 * src.nominal_dt);
+        double var_acc = 0.0;
+        auto add_step_var = [&](const double dt) {
+            var_acc += src.gyro_noise * src.gyro_noise * dt;
+            if (dt > gap_inflate_thresh) {
+                // Inflate uncertainty over dropped IMU samples instead of trusting linear interpolation.
+                const double excess = dt - gap_inflate_thresh;
+                var_acc += (0.35 * excess) * (0.35 * excess);
+            }
+        };
+
         auto it = std::lower_bound(samples.begin(), samples.end(), t0,
                                    [](const ImuSample& s, double t) { return s.time < t; });
-        if (it == samples.end() || it->time - t0 > src.max_gap)
+        if (it == samples.end() || it->time - t0 > effective_max_gap)
             return std::nullopt;
 
         // Midpoint SO(3) integration of body angular velocity in IMU frame.
@@ -103,17 +143,16 @@ namespace lfs::slam::engine {
         Eigen::Matrix3d R_prev_from_curr = Eigen::Matrix3d::Identity();
         double t_cur = t0;
         Eigen::Vector3d w_prev = (it != samples.begin() ? std::prev(it)->angular_velocity : it->angular_velocity) - gyro_bias;
-        double var_acc = 0.0;
 
         for (; it != samples.end() && it->time <= t1; ++it) {
             const double dt = it->time - t_cur;
-            if (dt < 0.0 || dt > src.max_gap)
+            if (dt < 0.0 || dt > effective_max_gap)
                 return std::nullopt;
             const Eigen::Vector3d w_now = it->angular_velocity - gyro_bias;
             if (dt > 0.0) {
                 const Eigen::Vector3d w_mid = 0.5 * (w_prev + w_now);
                 R_prev_from_curr = R_prev_from_curr * expSO3(w_mid * dt);
-                var_acc += src.gyro_noise * src.gyro_noise * dt;
+                add_step_var(dt);
             }
             t_cur = it->time;
             w_prev = w_now;
@@ -121,12 +160,12 @@ namespace lfs::slam::engine {
 
         if (t1 > t_cur) {
             const double dt = t1 - t_cur;
-            if (dt > src.max_gap)
+            if (dt > effective_max_gap)
                 return std::nullopt;
             const Eigen::Vector3d w_end = (it != samples.end() ? (it->angular_velocity - gyro_bias) : w_prev);
             const Eigen::Vector3d w_mid = 0.5 * (w_prev + w_end);
             R_prev_from_curr = R_prev_from_curr * expSO3(w_mid * dt);
-            var_acc += src.gyro_noise * src.gyro_noise * dt;
+            add_step_var(dt);
         }
 
         // Convert to rig/camera frame: R_rig_curr_from_prev = R_ri * R_imu_curr_from_prev * R_ri^T.

@@ -81,6 +81,7 @@ namespace lfs::slam {
         // Multi-video provenance (populated when streaming N >= 1 dual-fisheye clips).
         uint32_t source_video_index = 0;
         uint64_t source_frame_index = 0; // Global CaptureSource frame index for mask alignment.
+        std::optional<uint64_t> reader_source_frame_index;
         std::filesystem::path source_video_path;
         double source_local_timestamp = 0.0;
     };
