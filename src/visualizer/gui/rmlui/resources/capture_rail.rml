@@ -160,10 +160,10 @@
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
                   data-event-click="stop_slam" data-attr-title="stop_slam_label" data-attr-aria-label="stop_slam_label"><img src="../icon/sequencer/stop.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action cs-slam-view-action" data-event-click="toggle_visuals"
-                  data-class-is-selected="show_visuals" data-attr-aria-expanded="show_visuals ? 'true' : 'false'" aria-controls="cs-slam-visuals"
+                  data-class-is-on="show_visuals" data-attr-aria-expanded="show_visuals ? 'true' : 'false'" aria-controls="cs-slam-visuals"
                   data-attr-title="visuals_btn" data-attr-aria-label="visuals_btn"><img src="../icon/layout-grid.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-event-click="show_timeline"
-                  data-class-is-selected="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
+                  data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
                   data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
         </div>
         <div class="cs-seg" data-if="slam_started">
