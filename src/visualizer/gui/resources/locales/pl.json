@@ -4482,6 +4482,13 @@
     "fs_spatial": "Rozkład przestrzenny",
     "fs_min_sharpness": "Ostrość",
     "fs_max_overlap": "Maks. nakładanie",
-    "fs_max_frames": "Maks. klatek"
+    "fs_max_frames": "Maks. klatek",
+    "hold_r_ref": "Przytrzymaj R · Ref",
+    "crumb_track": "Śledź",
+    "crumb_loops": "Pętle",
+    "crumb_refine": "Uściślij",
+    "crumb_color": "Kolor",
+    "lane_loops": "Pętle",
+    "lane_fit": "Dopas."
   }
 }

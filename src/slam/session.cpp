@@ -1273,6 +1273,8 @@ namespace lfs::slam {
             }
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
             state.reprojection_median_px = state.rmse;
             state.message = stop.stop_requested()
@@ -1766,6 +1768,8 @@ namespace lfs::slam {
             export_rig_state(true);
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
             state.message = stop.stop_requested()
                                 ? "Rig tracking stopped"
@@ -2329,8 +2333,17 @@ namespace lfs::slam {
                     double preview_ms = 0;
                     if (encode_preview) {
                         const auto& preview = frame.preview_rgb.is_valid() ? frame.preview_rgb : frame.rgb;
-                        state.preview = renderSideBySideMatchPreview(
-                            preview, tracker.imagePoints(), tracker.matchPreviewInput(), state);
+                        const auto match_input = tracker.matchPreviewInput();
+                        const auto& pts = tracker.imagePoints();
+                        state.preview = renderLiveFlowPreview(preview, pts, match_input, state);
+                        state.preview_ref = match_input.ref_rgb.is_valid()
+                                                ? renderRefPreview(match_input.ref_rgb, state)
+                                                : renderRefPreview(preview, state);
+                        state.lens_features = {pts.size(), 0};
+                        if (state.lens_inliers.empty())
+                            state.lens_inliers = {state.inliers, 0};
+                        else
+                            state.lens_inliers[0] = state.inliers;
                         preview_ms = seconds(preview_begin) * 1000;
                         last_preview = Clock::now();
                     }
@@ -2438,6 +2451,8 @@ namespace lfs::slam {
                 state.required_drain_seconds = seconds(drain_begin);
                 state.preview = {};
                 state.preview_right = {};
+                state.preview_ref = {};
+                state.preview_ref_right = {};
                 state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
                 state.reprojection_median_px = state.rmse;
                 state.message = stop.stop_requested()
@@ -2451,6 +2466,8 @@ namespace lfs::slam {
                 if (!stop.stop_requested()) {
                     state.preview = {};
                     state.preview_right = {};
+                    state.preview_ref = {};
+                    state.preview_ref_right = {};
                     state.phase = SlamPhase::Error;
                     state.state = "Error";
                     state.error = error.what();

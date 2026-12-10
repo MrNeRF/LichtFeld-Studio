@@ -263,4 +263,163 @@ namespace lfs::slam {
 
         return result;
     }
+
+    namespace {
+        Color flowDepthColor(const float depth) {
+            // Emerald (near) -> sky-blue (far) matching the Capture Timeline Variant B palette.
+            if (!(depth > 0.0f))
+                return {52, 211, 153};
+            const float t = std::clamp(std::log2(1.0f + depth) / 4.2f, 0.0f, 1.0f);
+            return {
+                uint8_t(std::lround(52.0f + t * (90.0f - 52.0f))),
+                uint8_t(std::lround(211.0f + t * (178.0f - 211.0f))),
+                uint8_t(std::lround(153.0f + t * (255.0f - 153.0f))),
+            };
+        }
+
+        void drawFadedFlowTail(uint8_t* out, const int width, const int height,
+                               const float x0, const float y0, const float x1, const float y1,
+                               const Color c) {
+            constexpr int kSegments = 4;
+            for (int s = 0; s < kSegments; ++s) {
+                const float t0 = float(s) / float(kSegments);
+                const float t1 = float(s + 1) / float(kSegments);
+                const float sx0 = x0 + (x1 - x0) * t0;
+                const float sy0 = y0 + (y1 - y0) * t0;
+                const float sx1 = x0 + (x1 - x0) * t1;
+                const float sy1 = y0 + (y1 - y0) * t1;
+                const float alpha = 0.16f + 0.66f * ((t0 + t1) * 0.5f);
+                drawLineAA(out, width, height, sx0, sy0, sx1, sy1, c, alpha);
+            }
+        }
+    } // namespace
+
+    core::Tensor renderRefPreview(const core::Tensor& ref_rgb, const Snapshot& snapshot) {
+        if (!ref_rgb.is_valid() || ref_rgb.ndim() != 3 || ref_rgb.shape()[2] != 3)
+            return {};
+        constexpr int pane_w = 480;
+        const DisplayOrientation orientation(snapshot.display_rotation);
+        const int src_w = std::max(1, int(ref_rgb.shape()[1]));
+        const int src_h = std::max(1, int(ref_rgb.shape()[0]));
+        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 240, 480);
+        const auto pane = orientation.size(pane_w, pane_h);
+        auto result = core::Tensor::empty({size_t(pane.y), size_t(pane.x), 3}, core::Device::CPU, core::DataType::UInt8);
+        uint8_t* out = result.ptr<uint8_t>();
+        std::fill(out, out + pane.x * pane.y * 3, uint8_t(12));
+        blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, ref_rgb, orientation, 0.90f);
+        return result;
+    }
+
+    core::Tensor renderLiveFlowPreview(
+        const core::Tensor& curr_rgb,
+        const std::vector<DisplayPoint>& curr_features,
+        const MatchPreviewInput& match_input,
+        const Snapshot& snapshot) {
+        if (!curr_rgb.is_valid() || curr_rgb.ndim() != 3 || curr_rgb.shape()[2] != 3)
+            return {};
+
+        constexpr int pane_w = 480;
+        const DisplayOrientation orientation(snapshot.display_rotation);
+        const int src_w = std::max(1, int(curr_rgb.shape()[1]));
+        const int src_h = std::max(1, int(curr_rgb.shape()[0]));
+        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 240, 480);
+        const auto pane = orientation.size(pane_w, pane_h);
+
+        auto result = core::Tensor::empty({size_t(pane.y), size_t(pane.x), 3}, core::Device::CPU, core::DataType::UInt8);
+        uint8_t* out = result.ptr<uint8_t>();
+        std::fill(out, out + pane.x * pane.y * 3, uint8_t(12));
+        blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, curr_rgb, orientation, 0.94f);
+
+        const int fallback_w = match_input.ref_width > 0 ? match_input.ref_width : src_w;
+        const int fallback_h = match_input.ref_height > 0 ? match_input.ref_height : src_h;
+        const float img_w = float(std::max(1, snapshot.image_width > 0 ? snapshot.image_width : fallback_w));
+        const float img_h = float(std::max(1, snapshot.image_height > 0 ? snapshot.image_height : fallback_h));
+        const float ref_w = float(std::max(1, match_input.ref_width > 0 ? match_input.ref_width : int(img_w)));
+        const float ref_h = float(std::max(1, match_input.ref_height > 0 ? match_input.ref_height : int(img_h)));
+
+        // Quiet muted-slate 1 px candidate dots for unmatched keypoints.
+        for (const auto& f : curr_features) {
+            if (f.mapped)
+                continue;
+            const auto pixel = orientation.point(
+                f.pixel.x * float(pane_w) / img_w,
+                f.pixel.y * float(pane_h) / img_h,
+                pane_w, pane_h);
+            blendPixel(out, pane.x, pane.y, int(std::lround(pixel.x)), int(std::lround(pixel.y)),
+                       {139, 147, 161}, 0.36f);
+        }
+
+        // Spatially distributed optical-flow vectors (~90 max across an 11x9 grid) so trails stay
+        // crisp and legible even in high-feature outdoor scenes.
+        constexpr int kGridX = 11, kGridY = 9;
+        std::array<bool, kGridX * kGridY> occupied{};
+        occupied.fill(false);
+
+        std::vector<const DisplayMatchPair*> selected;
+        selected.reserve(kGridX * kGridY);
+        for (const auto& m : match_input.matches) {
+            if (!m.inlier)
+                continue;
+            const int gx = std::clamp(int(m.curr_pixel.x * float(kGridX) / img_w), 0, kGridX - 1);
+            const int gy = std::clamp(int(m.curr_pixel.y * float(kGridY) / img_h), 0, kGridY - 1);
+            if (!occupied[size_t(gy * kGridX + gx)]) {
+                occupied[size_t(gy * kGridX + gx)] = true;
+                selected.push_back(&m);
+            }
+        }
+
+        const float min_dim = float(std::min(pane.x, pane.y));
+        const float wide_thresh = 0.20f * min_dim;
+        const float max_tail = 0.16f * min_dim;
+
+        for (const auto* m : selected) {
+            const auto ref = orientation.point(
+                m->ref_pixel.x * float(pane_w) / ref_w,
+                m->ref_pixel.y * float(pane_h) / ref_h,
+                pane_w, pane_h);
+            const auto live = orientation.point(
+                m->curr_pixel.x * float(pane_w) / img_w,
+                m->curr_pixel.y * float(pane_h) / img_h,
+                pane_w, pane_h);
+            float x0 = ref.x, y0 = ref.y;
+            const float x1 = live.x, y1 = live.y;
+            const float dx = x1 - x0;
+            const float dy = y1 - y0;
+            const float len = std::hypot(dx, dy);
+            const Color col = flowDepthColor(m->depth);
+
+            if (len > 1.5f) {
+                if (len > wide_thresh) {
+                    // Wide baseline: keep only the last 30% of the trail (capped at 16% of tile size).
+                    const float keep_len = std::min(len * 0.30f, max_tail);
+                    const float scale = keep_len / len;
+                    x0 = x1 - dx * scale;
+                    y0 = y1 - dy * scale;
+                }
+                drawFadedFlowTail(out, pane.x, pane.y, x0, y0, x1, y1, col);
+            }
+            const int hx = int(std::lround(x1));
+            const int hy = int(std::lround(y1));
+            drawDot(out, pane.x, pane.y, hx, hy, {12, 16, 20}, 3, 0.85f);
+            drawDot(out, pane.x, pane.y, hx, hy, col, 2, 1.0f);
+        }
+
+        // If no matches exist yet (first reference frame), draw mapped features cleanly.
+        if (selected.empty()) {
+            for (const auto& f : curr_features) {
+                if (!f.mapped)
+                    continue;
+                const auto pixel = orientation.point(
+                    f.pixel.x * float(pane_w) / img_w,
+                    f.pixel.y * float(pane_h) / img_h,
+                    pane_w, pane_h);
+                const int hx = int(std::lround(pixel.x));
+                const int hy = int(std::lround(pixel.y));
+                drawDot(out, pane.x, pane.y, hx, hy, {12, 16, 20}, 3, 0.85f);
+                drawDot(out, pane.x, pane.y, hx, hy, {52, 211, 153}, 2, 1.0f);
+            }
+        }
+
+        return result;
+    }
 } // namespace lfs::slam

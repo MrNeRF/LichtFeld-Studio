@@ -86,7 +86,13 @@ class SlamHandoffMixin:
         self.slam_revision = -1
         self.next_publish = 0.0
         self.kf_marks, self.loop_marks, self.last_loops = [], [], 0
+        self.loop_arcs = []
+        self.fit_trace = []
+        self.fit_unit = "cm" if self.source_kind in ("lidar_rig_mcap", "tersus_mcap") else "px"
         self.match_images = [None, None]
+        self.match_ref_images = [None, None]
+        self.match_counts = [(0, 0), (0, 0)]
+        self.hold_ref = False
         self.render_mode_set = False
         self.voxel_unit = None
         self._last_auto_voxel_size = None
@@ -199,11 +205,13 @@ class SlamHandoffMixin:
         if self.publisher is not None and self.publisher.name:
             self.publisher.tick_visuals()
         state = self.session.snapshot(self.slam_revision if self.slam_revision >= 0 else (2**64 - 1))
-        img_l = img_r = None
+        img_l = img_r = ref_l = ref_r = None
         if state is not None:
             self.slam_revision = state["revision"]
             img_l = state.pop("preview", None)
             img_r = state.pop("preview_right", None)
+            ref_l = state.pop("preview_ref", None)
+            ref_r = state.pop("preview_ref_right", None)
             self.snap = state
         phase_str = str(self.snap.get("phase", "")).lower()
         terminal = (
@@ -224,20 +232,45 @@ class SlamHandoffMixin:
                     scene.remove_node(name)
             self.preview_cloud = False
 
-        if (img_l is not None or img_r is not None) and self.slam_phase not in ("finishing", "done"):
+        if (img_l is not None or img_r is not None or ref_l is not None or ref_r is not None) and self.slam_phase not in ("finishing", "done"):
             if img_l is not None:
                 self.match_images[0] = img_l
             if img_r is not None:
                 self.match_images[1] = img_r
+            if ref_l is not None:
+                self.match_ref_images[0] = ref_l
+            if ref_r is not None:
+                self.match_ref_images[1] = ref_r
             self.match_rev += 1
 
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
                 self.slam_phase = "running"
+            lens_in = state.get("lens_inliers") or ()
+            lens_fe = state.get("lens_features") or ()
+            for l_idx in range(2):
+                inl = int(lens_in[l_idx]) if l_idx < len(lens_in) else 0
+                fea = int(lens_fe[l_idx]) if l_idx < len(lens_fe) else 0
+                if inl > 0 or fea > 0:
+                    self.match_counts[l_idx] = (inl, fea)
             ts = float(state.get("timestamp", 0.0) or 0.0)
             kf = int(state.get("keyframes", 0) or 0)
             if phase_str == "tracking" and (not self.kf_marks or kf != self.kf_marks[-1][1]):
                 self.kf_marks.append((ts, kf))
+                self.range_rev += 1
+            lidar_m = float(state.get("lidar_rmse_m", 0.0) or 0.0)
+            reproj_px = float(state.get("reprojection_median_px", 0.0) or state.get("rmse", 0.0) or 0.0)
+            proc_ms = float(state.get("processing_ms", 0.0) or 0.0)
+            if phase_str == "tracking" and ts > 0.0 and (not self.fit_trace or ts >= self.fit_trace[-1][0] + 0.20):
+                if lidar_m > 0.0:
+                    self.fit_unit = "cm"
+                    self.fit_trace.append((ts, lidar_m * 100.0, proc_ms))
+                elif reproj_px > 0.0:
+                    self.fit_unit = "px"
+                    self.fit_trace.append((ts, reproj_px, proc_ms))
+            raw_arcs = state.get("loop_arcs")
+            if raw_arcs is not None and len(raw_arcs) != len(self.loop_arcs):
+                self.loop_arcs = [(float(a), float(b)) for a, b in raw_arcs]
                 self.range_rev += 1
             loops = int(state.get("loop_closures", 0) or 0)
             if loops > self.last_loops and phase_str in ("tracking", "loop_closure"):
@@ -247,6 +280,8 @@ class SlamHandoffMixin:
             if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase == "running":
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
+                self.match_ref_images = [None, None]
+                self.hold_ref = False
                 self.match_rev += 1
                 self.track_done_at = time.monotonic()
                 if self.collapse_state == "none":
@@ -270,6 +305,8 @@ class SlamHandoffMixin:
             if self.collapse_state == "none":
                 self.collapse_state = "armed"
             self.match_images = [None, None]
+            self.match_ref_images = [None, None]
+            self.hold_ref = False
             self.match_rev += 1
             try:
                 self.samples = list(self.session.keyframe_samples())

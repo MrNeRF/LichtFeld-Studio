@@ -4482,6 +4482,13 @@
     "fs_spatial": "空间分布",
     "fs_min_sharpness": "清晰度",
     "fs_max_overlap": "最大重叠",
-    "fs_max_frames": "最大帧数"
+    "fs_max_frames": "最大帧数",
+    "hold_r_ref": "按住 R · 参考",
+    "crumb_track": "跟踪",
+    "crumb_loops": "回环",
+    "crumb_refine": "优化",
+    "crumb_color": "着色",
+    "lane_loops": "回环",
+    "lane_fit": "拟合"
   }
 }

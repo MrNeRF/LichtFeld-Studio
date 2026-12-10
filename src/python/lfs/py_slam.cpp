@@ -513,6 +513,14 @@ namespace lfs::python {
                     for (const size_t cnt : s->lens_inliers)
                         inliers_list.append(cnt);
                     result["lens_inliers"] = nb::tuple(inliers_list);
+                    nb::list features_list;
+                    for (const size_t cnt : s->lens_features)
+                        features_list.append(cnt);
+                    result["lens_features"] = nb::tuple(features_list);
+                    nb::list arcs_list;
+                    for (const auto& [t_from, t_to] : s->loop_arcs)
+                        arcs_list.append(nb::make_tuple(t_from, t_to));
+                    result["loop_arcs"] = std::move(arcs_list);
                     result["running"] = s->running;
                     result["paused"] = s->paused;
                     result["phase"] = std::string(slam::slamPhaseName(s->phase));
@@ -632,6 +640,8 @@ namespace lfs::python {
                     result["stale_depth_results"] = s->stale_depth_results;
                     result["preview"] = s->preview.is_valid() ? nb::cast(PyTensor(s->preview)) : nb::none();
                     result["preview_right"] = s->preview_right.is_valid() ? nb::cast(PyTensor(s->preview_right)) : nb::none();
+                    result["preview_ref"] = s->preview_ref.is_valid() ? nb::cast(PyTensor(s->preview_ref)) : nb::none();
+                    result["preview_ref_right"] = s->preview_ref_right.is_valid() ? nb::cast(PyTensor(s->preview_ref_right)) : nb::none();
                     return result; }, nb::arg("since") = uint64_t(-1))
             .def("covisibility", [](const slam::Session& session) {
                     std::vector<slam::CovisibilityKeyframe> rows;

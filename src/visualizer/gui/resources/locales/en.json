@@ -4482,6 +4482,13 @@
     "fs_spatial": "Spatial spread",
     "fs_min_sharpness": "Sharpness",
     "fs_max_overlap": "Max overlap",
-    "fs_max_frames": "Max frames"
+    "fs_max_frames": "Max frames",
+    "hold_r_ref": "Hold R · Ref",
+    "crumb_track": "Track",
+    "crumb_loops": "Loops",
+    "crumb_refine": "Refine",
+    "crumb_color": "Color",
+    "lane_loops": "Loops",
+    "lane_fit": "Fit"
   }
 }

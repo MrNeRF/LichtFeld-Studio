@@ -138,16 +138,23 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
 
 
 @pytest.mark.parametrize(
-    ("scale", "dock_width", "expected_width"),
-    [(1.0, 1150, 800), (1.5, 1150, 625), (2.0, 1150, 581), (1.5, 500, 249), (2.0, 350, 170)],
+    ("lens_count", "scale", "dock_width", "expected_width"),
+    [
+        (2, 1.0, 1350, 248),
+        (2, 1.5, 1150, 247),
+        (2, 2.0, 1150, 249),
+        (1, 1.0, 1150, 296),
+        (1, 1.5, 500, 175),
+        (1, 2.0, 350, 119),
+    ],
 )
-def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, dock_width, expected_width):
+def test_capture_match_layout_scales_the_lane_budget(capture_timeline, lens_count, scale, dock_width, expected_width):
     capture_timeline.lf.ui.get_ui_scale = lambda: scale
     panel = capture_timeline.CaptureTimelinePanel()
     dock = SimpleNamespace(absolute_width=1600, absolute_height=420, set_class=Mock())
     media = Mock()
     doc = SimpleNamespace(get_element_by_id={"cs-dock": dock, "cs-media": media}.get)
-    studio = SimpleNamespace(lens_count=1, timeline_mode="match", displayed=(0, None, None))
+    studio = SimpleNamespace(lens_count=lens_count, timeline_mode="match", displayed=(0, None, None))
 
     panel._layout(doc, studio)
     media.reset_mock()
@@ -807,3 +814,146 @@ def test_late_preview_cloud_ignored_while_slam_session_active():
     assert changed is False
     assert "cloud" not in studio._jobs
     studio._show_device_preview.assert_not_called()
+
+
+def test_capture_variant_b_slam_lanes_and_hold_ref_blink(capture_timeline):
+    captured = []
+
+    def fake_tensor_from_bytes(raw: bytes, shape: list[int]):
+        captured.append((raw, tuple(shape)))
+        return SimpleNamespace(raw=raw, shape=tuple(shape))
+
+    package = ModuleType("_capture_variant_b_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        capture=SimpleNamespace(tensor_from_bytes=fake_tensor_from_bytes),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        lanes_mod = importlib.import_module(f"{package.__name__}.capture.lanes")
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    # 1. Adaptive tick intervals stay clean across short, medium, and narrow/long captures.
+    assert lanes_mod.timeline_tick_step(45.0, 800) == 5.0
+    assert lanes_mod.timeline_tick_step(912.0, 1000) == 60.0
+    assert lanes_mod.timeline_tick_step(912.0, 480) == 120.0
+
+    # 2. All three Variant B hero lanes render non-empty RGBA canvases with loops, motion, and fit excursions.
+    renderer = lanes_mod.LaneRenderer({
+        "primary": (0.29, 0.56, 0.97, 1.0),
+        "primary_dim": (0.20, 0.38, 0.65, 1.0),
+        "warning": (0.91, 0.66, 0.29, 1.0),
+        "success": (0.20, 0.83, 0.60, 1.0),
+        "error": (0.92, 0.34, 0.34, 1.0),
+        "text": (0.90, 0.92, 0.95, 1.0),
+        "text_dim": (0.55, 0.58, 0.64, 1.0),
+        "border": (0.22, 0.24, 0.28, 1.0),
+    })
+    studio = SimpleNamespace(
+        duration=600.0,
+        session=object(),
+        snap={"timestamp": 420.0},
+        kf_marks=[(20.0, 1), (120.0, 50), (300.0, 140), (410.0, 210)],
+        loop_arcs=[(40.0, 390.0), (120.0, 410.0)],
+        loop_marks=[390.0, 410.0],
+        odometry={
+            "times_s": [0.0, 100.0, 200.0, 300.0, 420.0, 600.0],
+            "speeds_mps": [0.0, 0.9, 1.4, 0.8, 1.1, 0.0],
+            "at_rest_spans": [(0.0, 15.0)],
+        },
+        fit_trace=[(10.0, 8.0), (180.0, 11.5), (300.0, 17.8), (420.0, 9.2)],
+        fit_unit="cm",
+    )
+
+    loops_tex = renderer.slam_loops_lane(studio, 320, 72)
+    motion_tex = renderer.slam_motion_lane(studio, 320, 96)
+    fit_tex = renderer.slam_fit_lane(studio, 320, 92)
+    assert loops_tex.shape == (72, 320, 4)
+    assert motion_tex.shape == (96, 320, 4)
+    assert fit_tex.shape == (92, 320, 4)
+    # Emerald loop arc pixels must appear above the KF rail.
+    emerald_hits = sum(
+        1 for i in range(0, len(loops_tex.raw), 4)
+        if loops_tex.raw[i + 1] > 110 and loops_tex.raw[i + 1] > loops_tex.raw[i] + 35
+    )
+    assert emerald_hits > 20
+    # Amber fit excursion pixels (> 15 cm threshold) must appear in the Fit lane.
+    amber_hits = sum(
+        1 for i in range(0, len(fit_tex.raw), 4)
+        if fit_tex.raw[i] > 140 and fit_tex.raw[i + 1] > 90 and fit_tex.raw[i] > fit_tex.raw[i + 2] + 60
+    )
+    assert amber_hits > 20
+    # Visual SLAM pixel-mode scale switches cleanly to 4 px max / 2 px threshold.
+    studio.fit_unit = "px"
+    assert renderer.fit_scale_and_threshold(studio) == (4.0, 2.0, "px")
+
+    # 3. Hold-R toggles Ref KF blink only while match mode is active and resets cleanly on keyup.
+    fake_lf.keymap = SimpleNamespace(
+        Modifier=SimpleNamespace(SHIFT=1, CTRL=2, ALT=4, SUPER=8),
+        ToolMode=SimpleNamespace(CAPTURE=1),
+        Action=SimpleNamespace(NONE=0),
+        get_action_for_key=lambda _mode, _code, _mods: 0,
+    )
+    ctrl = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    ctrl.capture_path = "/tmp/demo"
+    ctrl.source = object()
+    ctrl.loading = False
+    ctrl.stage = 4
+    ctrl.slam_phase = "tracking"
+    ctrl.timeline_mode = "match"
+    ctrl.hold_ref = False
+    ctrl.match_rev = 0
+    ctrl.touch = Mock()
+
+    def make_key_event(ki: int):
+        return SimpleNamespace(
+            target=lambda: None,
+            get_parameter=lambda name, default="0": str(ki) if name == "key_identifier" else default,
+            get_bool_parameter=lambda _name, default=False: default,
+            stop_propagation=Mock(),
+        )
+
+    # RmlUI KI_R = 18 -> native_key(18) == ord('R')? Use ctrl_mod.native_key lookup dynamically.
+    r_ki = next(k for k in range(1, 256) if ctrl_mod.native_key(k) == ord("R"))
+    ev_down = make_key_event(r_ki)
+    ctrl.on_rml_key(ev_down)
+    assert ctrl.hold_ref is True
+    assert ctrl.match_rev == 1
+    ev_down.stop_propagation.assert_called_once_with()
+
+    ev_up = make_key_event(r_ki)
+    ctrl.on_rml_keyup(ev_up)
+    assert ctrl.hold_ref is False
+    assert ctrl.match_rev == 2
+    ev_up.stop_propagation.assert_called_once_with()
+
+    ctrl.timeline_mode = "range"
+    ctrl.on_rml_key(make_key_event(r_ki))
+    assert ctrl.hold_ref is False
+
+    ctrl.set_hold_ref(True)
+    assert ctrl.hold_ref is True
+    assert ctrl.match_rev == 3
+    ctrl.set_hold_ref(False)
+    assert ctrl.hold_ref is False
+    assert ctrl.match_rev == 4
+
+    # 4. Timeline panel swaps live flow tile to reference keyframe image while hold_ref is active.
+    panel = capture_timeline.CaptureTimelinePanel()
+    live_img = SimpleNamespace(shape=(240, 480, 3))
+    ref_img = SimpleNamespace(shape=(240, 480, 3))
+    view_studio = SimpleNamespace(
+        timeline_mode="match",
+        match_images=[live_img, None],
+        match_ref_images=[ref_img, None],
+        match_rev=3,
+        hold_ref=False,
+    )
+    key_live, img_live, _ = panel._well_image(view_studio, 0)
+    assert img_live is live_img
+    assert key_live == ("match", 3, 0, False)
+
+    view_studio.hold_ref = True
+    key_ref, img_ref, _ = panel._well_image(view_studio, 0)
+    assert img_ref is ref_img
+    assert key_ref == ("match", 3, 0, True)
