@@ -168,14 +168,26 @@ class CaptureTimelinePanel(Panel):
         self._axis_key = None
         self._playhead_left = None
 
-    def on_unmount(self, doc):
+    def stop_transport(self, *, restore_frame: bool = False):
         s = controller_mod.get()
-        restore_frame = (self._transport is not None and s.source is self._transport_source
-                         and not s.loading and s.displayed[0] != s.frame)
+        should_restore = (
+            restore_frame and self._transport is not None
+            and s.source is self._transport_source and not s.loading
+            and s.displayed[0] != s.frame
+        )
         self._close_transport()
         self._playing = False
-        if restore_frame:
+        if should_restore:
             s.request_frame_decode(s.frame)
+
+    def on_visibility_changed(self, visible):
+        if not visible:
+            self.stop_transport(restore_frame=True)
+            self._finish_drag(controller_mod.get(), commit=False)
+
+    def on_unmount(self, doc):
+        s = controller_mod.get()
+        self.stop_transport(restore_frame=True)
         self._finish_drag(s, commit=False)
         self._reset_film()
         if s.timeline_doc is doc:
@@ -397,8 +409,8 @@ class CaptureTimelinePanel(Panel):
             key, tensor, aspect = self._well_image(s, lens)
             if key == self._well_key[lens]:
                 continue
-            self._well_key[lens] = key
             if tensor is None:
+                self._well_key[lens] = key
                 if self._well_src[lens]:
                     el.remove_property("decorator")
                     self._well_src[lens] = ""
@@ -406,6 +418,7 @@ class CaptureTimelinePanel(Panel):
             if self._well_tex[lens] is None:
                 self._well_tex[lens] = lf.ui.DynamicTexture()
             self._well_tex[lens].update(tensor)
+            self._well_key[lens] = key
             self._well_aspect[lens] = aspect
             src = self._well_tex[lens].rml_source
             if src != self._well_src[lens]:

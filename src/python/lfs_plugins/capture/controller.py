@@ -1038,7 +1038,16 @@ class CaptureController(SlamHandoffMixin):
         )
         self.camera.tween_to(eye, tgt, duration, then)
 
+    def _stop_timeline_transport(self) -> None:
+        try:
+            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+        except Exception:
+            panel = None
+        if panel is not None and hasattr(panel, "stop_transport"):
+            panel.stop_transport()
+
     def close_capture(self) -> None:
+        self._stop_timeline_transport()
         self.cancel_mask_range()
         sam = self.sam
         sam.close()

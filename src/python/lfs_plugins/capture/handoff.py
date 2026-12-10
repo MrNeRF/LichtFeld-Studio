@@ -39,6 +39,7 @@ class SlamHandoffMixin:
             return
         if self.loading or self.source is None:
             return
+        self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
         mask_spec = self.build_mask_spec()
