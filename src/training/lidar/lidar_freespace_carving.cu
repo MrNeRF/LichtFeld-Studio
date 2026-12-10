@@ -29,6 +29,7 @@ namespace lfs::training {
             const float* __restrict__ w2c,
             const ProjectorCameraParams cam,
             const float* __restrict__ lidar_depth,
+            const float* __restrict__ lidar_solid_depth,
             const void* __restrict__ mask_ptr,
             const uint64_t* __restrict__ fine_table,
             const int32_t* __restrict__ fine_payload_idx,
@@ -323,7 +324,6 @@ namespace lfs::training {
                 fine_mask, inv_fine_voxel, px_w, py_w, pz_w, 0.065f * 0.065f, 2);
             const float margin = in_vol_porous ? fmaxf(0.18f, 0.06f * d_near) : fmaxf(0.045f, 0.022f * d_near);
             const float surf_band = in_vol_porous ? fmaxf(0.18f, 0.06f * d_near) : fmaxf(0.060f, 0.028f * d_near);
-            const float occ_margin = fmaxf(0.30f, 0.08f * d_near);
             const bool mid_air_between_bar_and_wall =
                 (d_center > d_near + fmaxf(0.50f, 0.15f * d_near)) &&
                 (d_splat > d_near + fmaxf(0.18f, 0.05f * d_near)) &&
@@ -338,8 +338,25 @@ namespace lfs::training {
                 violations[i] += 1;
             } else if (fabsf(d_splat - d_near) <= surf_band) {
                 surface_hits[i] += 1;
-            } else if (occluded != nullptr && d_splat > d_near + occ_margin) {
-                occluded[i] += 1;
+            } else if (occluded != nullptr) {
+                // Occlusion ("hidden") tests strictly against non-porous SOLID LiDAR when available so
+                // bare winter tree branches and ivy never count as impenetrable walls that kill distant
+                // buildings, valleys, or ivy-shadowed stone behind them.
+                float d_occ_ref = d_near;
+                if (lidar_solid_depth != nullptr) {
+                    const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(cam.width) + static_cast<size_t>(px);
+                    const float ds = lidar_solid_depth[pidx];
+                    if (!(ds > 0.5f) || !isfinite(ds)) {
+                        if (open_views != nullptr)
+                            open_views[i] += 1;
+                        return;
+                    }
+                    d_occ_ref = ds;
+                }
+                const float occ_margin = fmaxf(0.30f, 0.08f * d_occ_ref);
+                if (d_splat > d_occ_ref + occ_margin) {
+                    occluded[i] += 1;
+                }
             }
         }
 
@@ -493,11 +510,8 @@ namespace lfs::training {
                     // kill on real free-space violations (v >= 2) or purely hidden behind-wall puffs
                     // (occ >= min_hidden_occ && open == 0), without murdering distant street-end buildings/vans
                     // seen through open street rays (open >= 1) that happen to be occluded from side alleys.
-                    hard_kill = true;
-                    reason = 5;
-                } else if (lidar_core_mask != nullptr && i < lidar_core_size &&
-                           !lidar_core_mask[i] && !is_zone_b_supported && raw_op < -2.197225f) {
-                    // Zone-B unsupported low-opacity outer haze prune (op < 0.10).
+                    // Never execute blind opacity-only Zone-B kills without geometric evidence: MRNF's
+                    // blend-peak ghost prune recycles genuinely dead splats without wiping nascent far structure.
                     hard_kill = true;
                     reason = 5;
                 }
@@ -726,7 +740,9 @@ namespace lfs::training {
                                     : 1.0f;
             const int sw = std::max(32, static_cast<int>(std::lround(static_cast<float>(src_w) * scale)));
             const int sh = std::max(32, static_cast<int>(std::lround(static_cast<float>(src_h) * scale)));
-            if (!project_depth_only(*cam, sw, sh, sweep_depth_, stream))
+            const bool use_solid_occ = has_solid_field();
+            if (!project_depth_only(*cam, sw, sh, sweep_depth_, stream, 0, 0, 0.0f, 0.0f, nullptr, 0.50f,
+                                    use_solid_occ ? &sweep_solid_depth_ : nullptr))
                 continue;
             const ProjectorCameraParams cp = build_camera_params(
                 *cam, sw, sh, 0, 0, config_, oriented_normals_);
@@ -734,7 +750,8 @@ namespace lfs::training {
                 means.ptr<float>(), raw_opacities.ptr<float>(),
                 scaling_ptr, rotations_ptr,
                 frozen_ptr, frozen_n, deleted_ptr, deleted_n, num_splats,
-                cam->world_view_transform_ptr(), cp, sweep_depth_.ptr<float>(), nullptr,
+                cam->world_view_transform_ptr(), cp, sweep_depth_.ptr<float>(),
+                use_solid_occ ? sweep_solid_depth_.ptr<float>() : nullptr, nullptr,
                 fine_ptr, fine_payload_ptr, fine_pos_ptr, fine_nrm_ptr, fine_solid_ptr, fine_line_ptr,
                 fine_subvoxel_ptr, fine_hash_mask_, inv_fine, fine_voxel_size_,
                 /*virtual_view=*/false,
@@ -839,7 +856,7 @@ namespace lfs::training {
                         means.ptr<float>(), raw_opacities.ptr<float>(),
                         nullptr, nullptr,
                         frozen_ptr, frozen_n, deleted_ptr, deleted_n, num_splats,
-                        virt_w2c_dev_.ptr<float>(), vcp, sweep_depth_.ptr<float>(), nullptr,
+                        virt_w2c_dev_.ptr<float>(), vcp, sweep_depth_.ptr<float>(), nullptr, nullptr,
                         fine_ptr, fine_payload_ptr, fine_pos_ptr, fine_nrm_ptr, fine_solid_ptr, fine_line_ptr,
                         fine_subvoxel_ptr, fine_hash_mask_, inv_fine, fine_voxel_size_,
                         /*virtual_view=*/true,

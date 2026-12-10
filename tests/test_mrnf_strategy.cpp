@@ -2973,6 +2973,16 @@ TEST(MRNFStrategyTest, GrowthExchangeRanksByContributionPerView) {
     strategy._exchange_windows = strategy.exchange_warmup_windows() + 1;
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(1)), (std::vector<int64_t>{1}));
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(2)), (std::vector<int64_t>{1, 2}));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 5.0f);
+
+    // Multi-thousand-view linear walks must cap the view floor at 12 so once-visited walls aren't penalized.
+    std::vector<std::shared_ptr<Camera>> walk_cams;
+    walk_cams.reserve(600);
+    for (int i = 0; i < 600; ++i)
+        walk_cams.push_back(make_hull_camera(0.0f, 0.0f, 0.2f * static_cast<float>(i), i));
+    strategy.set_training_dataset(
+        std::make_shared<CameraDataset>(std::move(walk_cams), cfg, CameraDataset::Split::ALL));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 12.0f);
 }
 
 // Keep covered scales both decays by the row's reach: reach 1 gives the plain decay bit for bit, reach 0

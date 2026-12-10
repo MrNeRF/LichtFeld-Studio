@@ -287,6 +287,7 @@ namespace lfs::training {
             const float up_y,
             const float up_z,
             const uint8_t* __restrict__ visual_barrier_u8,
+            const float* __restrict__ photo_chw,
             uint8_t* __restrict__ fg_render_mask_out,
             uint8_t* __restrict__ fg_sky_bwd_mask_out,
             uint8_t* __restrict__ behind_porous_mask_out,
@@ -429,9 +430,12 @@ namespace lfs::training {
                         fg_sky_bwd_mask_out[idx] = 255u;
                         behind_porous_mask_out[idx] = 0u;
                     } else {
-                        // POROUS against open sky (tree canopy, iron gate tips):
-                        // composite over skybox (HOLD) with ZERO skybox gradient.
-                        fg_render_mask_out[idx] = 0u;
+                        // POROUS above horizon without a measured wall behind:
+                        // only treat as porous-against-open-sky when the photo itself shows smooth sky;
+                        // textured stone/buildings/foliage seen behind ivy or branches stay fg_render=255
+                        // so sky_nullspace_reg never dissolves them.
+                        const bool sky_like = photo_is_sky_like(photo_chw, cam.width, cam.height, px, py);
+                        fg_render_mask_out[idx] = sky_like ? 0u : 255u;
                         fg_sky_bwd_mask_out[idx] = 255u;
                         behind_porous_mask_out[idx] = 0u;
                     }
@@ -453,8 +457,14 @@ namespace lfs::training {
                 return;
             }
 
-            fg_render_mask_out[idx] = vis_bar ? 255u : 0u;
-            fg_sky_bwd_mask_out[idx] = vis_bar ? 255u : 0u;
+            // Above-horizon pixel with no LiDAR return: treat as OPEN sky ONLY when it is not covered
+            // by a visual landmark AND the photo shows smooth sky. Textured far buildings, trees, and
+            // valleys beyond LiDAR range hold fg_render=255 & fg_sky_bwd=255 so BackgroundSH never
+            // absorbs far structure into a beige horizon and sky_nullspace never melts far splats.
+            const bool sky_like = photo_is_sky_like(photo_chw, cam.width, cam.height, px, py);
+            const bool hold = vis_bar || !sky_like;
+            fg_render_mask_out[idx] = hold ? 255u : 0u;
+            fg_sky_bwd_mask_out[idx] = hold ? 255u : 0u;
             behind_porous_mask_out[idx] = 0u;
         }
 
@@ -1649,7 +1659,8 @@ namespace lfs::training {
                                                    core::Tensor& solid_depth_out,
                                                    cudaStream_t stream,
                                                    const int tile_x_offset,
-                                                   const int tile_y_offset) {
+                                                   const int tile_y_offset,
+                                                   const core::Tensor& photo_chw) {
         if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1725,11 +1736,23 @@ namespace lfs::training {
             uz = 0.0f;
         }
 
+        core::Tensor photo_c;
+        const float* photo_ptr = nullptr;
+        if (photo_chw.is_valid() && photo_chw.device() == core::Device::CUDA &&
+            photo_chw.dtype() == core::DataType::Float32 &&
+            photo_chw.ndim() == 3 && photo_chw.shape()[0] == 3 &&
+            photo_chw.shape()[1] == H && photo_chw.shape()[2] == W) {
+            photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
+            photo_c.sync_to_stream(stream);
+            photo_ptr = photo_c.ptr<float>();
+        }
+
         finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_solid, zbuf_porous, zbuf_porous_far,
             solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(),
             ray_ptr, w2c, cp, r_e, r_hole, ux, uy, uz,
             visual_barrier_u8_.ptr<uint8_t>(),
+            photo_ptr,
             fg_render_mask_out.ptr<uint8_t>(),
             fg_sky_bwd_mask_out.ptr<uint8_t>(),
             behind_porous_mask_out.ptr<uint8_t>(),

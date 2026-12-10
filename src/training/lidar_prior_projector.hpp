@@ -93,7 +93,8 @@ namespace lfs::training {
                                 float max_near_splat_radius = 0.0f,
                                 float near_max_dist = 0.0f,
                                 core::Tensor* max_depth_out = nullptr,
-                                float radius_mult = 0.50f);
+                                float radius_mult = 0.50f,
+                                core::Tensor* solid_depth_out = nullptr);
 
         // Builds LiDAR-verified clear corridor bubbles around training camera centers AND
         // anchors for the 2-level (near/far) 3D LiDAR occupancy support shell.
@@ -248,14 +249,15 @@ namespace lfs::training {
                                        core::Tensor& fg_mask_out,
                                        cudaStream_t stream = nullptr,
                                        int tile_x_offset = 0,
-                                       int tile_y_offset = 0);
+                                       int tile_y_offset = 0,
+                                       const core::Tensor& photo_chw = {});
 
         // Projects per-view 4-class LiDAR Solid Field labels (SOLID_CLEAN / SOLID_BEHIND_POROUS /
         // POROUS / OPEN):
-        // - `fg_render_mask_out` [H, W] UInt8: 255 on SOLID/below-horizon, 254 on enclosed solid
-        //   dropout holes (kept_share=1 in BackgroundSH), 0 on POROUS/OPEN (renders skybox).
-        // - `fg_sky_bwd_mask_out` [H, W] UInt8: 255 on SOLID/POROUS/below-horizon (skybox grad=0),
-        //   0 ONLY on OPEN sky.
+        // - `fg_render_mask_out` [H, W] UInt8: 255 on SOLID/below-horizon/non-sky, 254 on enclosed solid
+        //   dropout holes (kept_share=1 in BackgroundSH), 0 on sky-verified POROUS/OPEN (renders skybox).
+        // - `fg_sky_bwd_mask_out` [H, W] UInt8: 255 on SOLID/POROUS/below-horizon/non-sky (skybox grad=0),
+        //   0 ONLY on photo-verified OPEN sky.
         // - `behind_porous_mask_out` [H, W] UInt8: 255 on SOLID_BEHIND_POROUS (zero kept_bg to black).
         // - `solid_depth_out` [H, W] Float32: eroded interior SOLID depth (0 elsewhere) for L_solid.
         bool project_solid_labels(const core::Camera& cam,
@@ -268,7 +270,8 @@ namespace lfs::training {
                                   core::Tensor& solid_depth_out,
                                   cudaStream_t stream = nullptr,
                                   int tile_x_offset = 0,
-                                  int tile_y_offset = 0);
+                                  int tile_y_offset = 0,
+                                  const core::Tensor& photo_chw = {});
 
         // Adds `gamma * (1 - alpha)` into [H, W] float32 `error_map` wherever `solid_depth > 0.25f`
         // or `fg_render_mask == 254` (enclosed solid dropout hole) so MRNF grows into dark/black-bg holes.
@@ -386,11 +389,13 @@ namespace lfs::training {
         // Compact scratch buffers for depth-only free-space sweeps.
         int sweep_w_ = 0;
         int sweep_h_ = 0;
-        core::Tensor sweep_ray_lut_;      // [sH * sW * 4] float32
-        core::Tensor sweep_zbuf_u32_;     // [sH * sW]     int32
-        core::Tensor sweep_zbuf_max_u32_; // [sH * sW]     int32
-        core::Tensor sweep_depth_;        // [sH, sW]      float32
-        core::Tensor sweep_max_depth_;    // [sH, sW]      float32
+        core::Tensor sweep_ray_lut_;        // [sH * sW * 4] float32
+        core::Tensor sweep_zbuf_u32_;       // [sH * sW]     int32
+        core::Tensor sweep_zbuf_max_u32_;   // [sH * sW]     int32
+        core::Tensor sweep_zbuf_solid_u32_; // [sH * sW]     int32 (non-porous SOLID occluders only)
+        core::Tensor sweep_depth_;          // [sH, sW]      float32
+        core::Tensor sweep_max_depth_;      // [sH, sW]      float32
+        core::Tensor sweep_solid_depth_;    // [sH, sW]      float32
 
         // Per-Gaussian free-space carving counters (resized lazily to N splats).
         core::Tensor fs_violations_;      // [N] int32

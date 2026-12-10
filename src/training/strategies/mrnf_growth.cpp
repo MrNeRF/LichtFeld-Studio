@@ -169,8 +169,11 @@ namespace lfs::training {
 
     float MRNF::exchange_view_floor() const {
         const size_t views = _views ? _views->size() : 0;
+        // Cap the view floor at 12 so multi-thousand-view linear walks (e.g. 3,000+ split views)
+        // never penalize once-visited walls and grass patches seen by 15-50 views, while keeping
+        // standard 100-240 view SfM captures identical to 0.05 * views.
         return static_cast<float>(
-            std::max(1.0, std::round(MRNF_EXCHANGE_VIEW_FLOOR_SHARE * static_cast<double>(views))));
+            std::clamp(std::round(MRNF_EXCHANGE_VIEW_FLOOR_SHARE * static_cast<double>(views)), 1.0, 12.0));
     }
 
     // Exchange victims: the eligible splats with the least contribution per view that saw them. Structure seen
