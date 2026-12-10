@@ -105,12 +105,12 @@ namespace lfs::vis::gui {
 
         // Display-only projection for an opposed pair of circular fisheyes.
         // Cut the mesh at the lens boundary; neither image samples across it.
-        void addLensTriangle(Rml::Mesh& mesh, const std::array<RaySample, 3>& triangle, const int lens,
+        bool addLensTriangle(Rml::Mesh& mesh, const std::array<RaySample, 3>& triangle, const int lens,
                              const slam::RecordingPreviewLens* calibration) {
-            constexpr float overlap = 0.06f;
+            constexpr float overlap = slam::kRecordingPreviewLensOverlap;
             constexpr float effective_half_fov = 0.5f * kPi + 0.065f;
             const float sign = lens == 0 ? -1.0f : 1.0f;
-            const auto emit = [&](const RaySample& sample) {
+            const auto emit = [&](const RaySample& sample) -> bool {
                 const auto& ray = sample.ray;
                 const float radial = std::hypot(ray.x, ray.y);
                 const float forward = sign * ray.z;
@@ -121,11 +121,14 @@ namespace lfs::vis::gui {
                     // Clipped vertices interpolate chord positions in ray space.
                     const auto unit = rendering::envmath::normalized(ray);
                     const auto point = calibration->project({unit.x, unit.y, unit.z});
+                    if (!std::isfinite(point[0]) || !std::isfinite(point[1]))
+                        return false;
                     uv = {point[0], point[1]};
                 }
                 const float opacity = lens == 0 ? 1.0f : std::clamp((forward + overlap) / (2.0f * overlap), 0.0f, 1.0f);
                 const auto alpha = static_cast<unsigned char>(std::lround(255.0f * opacity));
                 mesh.vertices.push_back({sample.position, {alpha, alpha, alpha, alpha}, uv});
+                return true;
             };
 
             const auto clip = [&](const std::span<const RaySample> polygon, const float boundary,
@@ -147,28 +150,29 @@ namespace lfs::vis::gui {
                 }
                 return std::span<const RaySample>{output.data(), count};
             };
-            const auto emitPolygon = [&](const std::span<const RaySample> polygon) {
+            const auto emitPolygon = [&](const std::span<const RaySample> polygon) -> bool {
                 if (polygon.size() < 3)
-                    return;
+                    return true;
                 const int start = static_cast<int>(mesh.vertices.size());
                 for (const auto& sample : polygon)
-                    emit(sample);
+                    if (!emit(sample))
+                        return false;
                 const int end = static_cast<int>(mesh.vertices.size());
                 for (int i = start + 1; i + 1 < end; ++i)
                     mesh.indices.insert(mesh.indices.end(), {start, i, i + 1});
+                return true;
             };
 
             std::array<RaySample, 5> visible;
             const auto polygon = clip(triangle, -overlap, 1.0f, visible);
-            if (lens == 0) {
-                emitPolygon(polygon);
-            } else {
-                // Split exactly where the base lens ends. Across that edge the
-                // overlay must already be opaque, even on coarse mesh triangles.
-                std::array<RaySample, 5> region;
-                emitPolygon(clip(polygon, overlap, -1.0f, region));
-                emitPolygon(clip(polygon, overlap, 1.0f, region));
-            }
+            if (lens == 0)
+                return emitPolygon(polygon);
+
+            // Split exactly where the base lens ends. Across that edge the
+            // overlay must already be opaque, even on coarse mesh triangles.
+            std::array<RaySample, 5> region;
+            return emitPolygon(clip(polygon, overlap, -1.0f, region)) &&
+                   emitPolygon(clip(polygon, overlap, 1.0f, region));
         }
 
         std::array<Rml::Mesh, 2> panoramaMeshes(Rml::Vector2f size, float yaw, float pitch, float fov,
@@ -216,24 +220,26 @@ namespace lfs::vis::gui {
             }
 
             std::array<Rml::Mesh, 2> meshes;
-            const auto emit = [&](int a, int b, int c) {
+            const auto emit = [&](int a, int b, int c) -> bool {
                 const std::array triangle{samples[a], samples[b], samples[c]};
                 if (dual) {
                     for (int i = 0; i < 2; ++i)
-                        addLensTriangle(meshes[i], triangle, i, calibration ? &(*calibration)[i] : nullptr);
+                        if (!addLensTriangle(meshes[i], triangle, i, calibration ? &(*calibration)[i] : nullptr))
+                            return false;
                 } else {
                     std::array<Sample, 3> projected;
                     for (int i = 0; i < 3; ++i)
                         projected[i] = {triangle[i].position, triangle[i].uv};
                     addTriangle(meshes[0], projected, rotation);
                 }
+                return true;
             };
             for (int row = 0; row < rows; ++row) {
                 for (int col = 0; col < columns; ++col) {
                     const int top = row * (columns + 1) + col;
                     const int bottom = top + columns + 1;
-                    emit(top, top + 1, bottom);
-                    emit(top + 1, bottom + 1, bottom);
+                    if (!emit(top, top + 1, bottom) || !emit(top + 1, bottom + 1, bottom))
+                        return panoramaMeshes(size, yaw, pitch, fov, rotation, dual, nullptr);
                 }
             }
             return meshes;

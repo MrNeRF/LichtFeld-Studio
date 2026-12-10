@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -169,10 +170,22 @@ namespace lfs::slam {
 
     std::array<float, 2> RecordingPreviewLens::project(const std::array<float, 3>& ray) const {
         const auto& m = lens_from_view;
-        const double z = m[6] * ray[0] + m[7] * ray[1] + m[8] * ray[2];
-        const double denominator = z + xi;
-        const double x = (m[0] * ray[0] + m[1] * ray[1] + m[2] * ray[2]) / denominator;
-        const double y = (m[3] * ray[0] + m[4] * ray[1] + m[5] * ray[2]) / denominator;
+        const Eigen::Vector3d direction{
+            m[0] * ray[0] + m[1] * ray[1] + m[2] * ray[2],
+            m[3] * ray[0] + m[4] * ray[1] + m[5] * ray[2],
+            m[6] * ray[0] + m[7] * ray[1] + m[8] * ray[2]};
+        if (theta_calibration) {
+            const auto pixel = rig::project(*theta_calibration, direction);
+            if (!pixel) {
+                const auto invalid = std::numeric_limits<float>::quiet_NaN();
+                return {invalid, invalid};
+            }
+            return {static_cast<float>((pixel->x() + 0.5) / theta_calibration->width),
+                    static_cast<float>((pixel->y() + 0.5) / theta_calibration->height)};
+        }
+        const double denominator = direction.z() + xi;
+        const double x = direction.x() / denominator;
+        const double y = direction.y() / denominator;
         const double r2 = x * x + y * y;
         const double r4 = r2 * r2;
         const auto& d = distortion;
@@ -185,7 +198,77 @@ namespace lfs::slam {
         return {static_cast<float>(cx + fx * u), static_cast<float>(cy + fy * v)};
     }
 
+    namespace {
+        std::shared_ptr<const RecordingPreviewCalibration> osmoPreviewCalibration(const RecordingMetadata& metadata) {
+            const auto product = metadata.report.find("product");
+            const auto tracks_it = metadata.report.find("video_tracks");
+            if (product == metadata.report.end() || *product != "Osmo 360" ||
+                tracks_it == metadata.report.end() || !tracks_it->is_array() || tracks_it->size() != 2)
+                return {};
+            const auto& tracks = *tracks_it;
+            const auto matches_integer = [](const json& track, const char* field, const int expected) {
+                const auto it = track.find(field);
+                return it != track.end() && it->is_number_integer() && *it == expected;
+            };
+            if (!matches_integer(tracks[0], "stream_index", 0) || !matches_integer(tracks[1], "stream_index", 1))
+                return {};
+
+            RecordingLensProfile master, slave;
+            if (!selectBestOsmoProfilePair(metadata, master, slave) ||
+                master.name != "native_refine_master" || slave.name != "native_refine_slave" ||
+                master.metadata_stream_index != slave.metadata_stream_index)
+                return {};
+
+            // The original OQ101 sample aligns stream 0 to slave and stream 1 to master.
+            // Metadata alone does not establish that association. The preview
+            // uses the slave as its orientation reference. Tracking verifies its
+            // rig assignment and transforms independently.
+            const std::array profiles{&slave, &master};
+            std::array<Eigen::Quaterniond, 2> rotations;
+            for (size_t i = 0; i < profiles.size(); ++i) {
+                const auto& profile = *profiles[i];
+                const auto& calibration = profile.calibration;
+                const auto& geometry = profile.raw_geometry;
+                const auto present = geometry.find("has_camera_rotation");
+                const auto rotation = geometry.find("camera_rotation_wxyz");
+                if (!matches_integer(tracks[i], "width", calibration.width) ||
+                    !matches_integer(tracks[i], "height", calibration.height) ||
+                    present == geometry.end() || *present != true ||
+                    rotation == geometry.end() || !rotation->is_array() || rotation->size() != 4 ||
+                    !std::ranges::all_of(*rotation, [](const json& component) { return component.is_number(); }))
+                    return {};
+                const auto q = rotation->get<std::array<double, 4>>();
+                rotations[i] = Eigen::Quaterniond{q[0], q[1], q[2], q[3]};
+                if (!rotations[i].coeffs().allFinite() || std::abs(rotations[i].norm() - 1.0) > 0.01)
+                    return {};
+                rotations[i].normalize();
+            }
+
+            const Eigen::Matrix3d relative = (rotations[1] * rotations[0].conjugate()).toRotationMatrix();
+            const Eigen::Matrix3d opposed = Eigen::Vector3d{-1.0, 1.0, -1.0}.asDiagonal();
+            const double deviation = Eigen::AngleAxisd(relative * opposed).angle();
+            // The renderer clips at the nominal hemispheres with a 0.06 ray-space overlap.
+            const double needed_angle = std::numbers::pi_v<double> / 2 + std::asin(static_cast<double>(kRecordingPreviewLensOverlap)) + deviation;
+            if (deviation > 0.10 || slave.calibration.theta_max < needed_angle ||
+                master.calibration.theta_max < needed_angle)
+                return {};
+
+            const Eigen::Matrix3d rear = Eigen::Vector3d{1.0, -1.0, -1.0}.asDiagonal();
+            const std::array<Eigen::Matrix3d, 2> transform{rear, relative * rear};
+            RecordingPreviewCalibration result{};
+            for (size_t i = 0; i < result.size(); ++i) {
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        result[i].lens_from_view[3 * row + col] = transform[i](row, col);
+                result[i].theta_calibration = std::make_shared<const rig::LensCalibration>(profiles[i]->calibration);
+            }
+            return std::make_shared<const RecordingPreviewCalibration>(std::move(result));
+        }
+    } // namespace
+
     std::shared_ptr<const RecordingPreviewCalibration> recordingPreviewCalibration(const RecordingMetadata& metadata) {
+        if (!metadata.dji_osmo.empty())
+            return osmoPreviewCalibration(metadata);
         if (!metadata.insta360 || !metadata.insta360->maker)
             return {};
         const auto& maker = *metadata.insta360->maker;

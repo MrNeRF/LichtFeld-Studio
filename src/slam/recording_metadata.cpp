@@ -401,9 +401,11 @@ namespace lfs::slam {
 
     RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata) {
         RecordingPreviewInfo info;
-        const auto tracks = metadata.report.value("video_tracks", nlohmann::json::array());
-        if (tracks.empty())
+        const auto tracks_it = metadata.report.find("video_tracks");
+        if (tracks_it == metadata.report.end() || !tracks_it->is_array() || tracks_it->empty() ||
+            !std::ranges::all_of(*tracks_it, [](const auto& track) { return track.is_object(); }))
             return info;
+        const auto& tracks = *tracks_it;
         const auto all = [&](const auto predicate) { return std::ranges::all_of(tracks, predicate); };
         const auto hdr = [](const auto& track) { return track.value("hdr", false); };
         if (std::ranges::any_of(tracks, hdr)) {
@@ -419,8 +421,10 @@ namespace lfs::slam {
         info.projection = metadata.report.value("spherical_projection", std::string{});
         if (tracks.size() == 2 && metadata.detected_vendor != CameraVendor::Auto &&
             all([](const auto& track) {
-                const int width = track.value("width", 0);
-                return width > 0 && width == track.value("height", 0);
+                const auto width = track.find("width");
+                const auto height = track.find("height");
+                return width != track.end() && width->is_number_integer() && *width > 0 &&
+                       height != track.end() && height->is_number_integer() && *width == *height;
             })) {
             info.projection = "dual_fisheye";
             info.calibration = recordingPreviewCalibration(metadata);

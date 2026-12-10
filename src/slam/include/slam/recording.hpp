@@ -11,12 +11,20 @@
 #include <vector>
 
 namespace lfs::slam {
+    namespace rig {
+        struct LensCalibration;
+    }
+
+    inline constexpr float kRecordingPreviewLensOverlap = 0.06f;
+
     struct RecordingPreviewLens {
         // Row-major transform from the viewer direction to lens coordinates.
         std::array<double, 9> lens_from_view;
         std::array<double, 13> distortion;
         double xi;
         double fx, fy, cx, cy; // Normalized to the decoded lens rectangle.
+        // When set, the native theta model replaces the normalized unified model above.
+        std::shared_ptr<const rig::LensCalibration> theta_calibration;
 
         [[nodiscard]] std::array<float, 2> project(const std::array<float, 3>& ray) const;
     };
