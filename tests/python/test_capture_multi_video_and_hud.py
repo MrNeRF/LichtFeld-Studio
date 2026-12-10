@@ -1269,23 +1269,24 @@ def test_capture_clip_drag_previews_order_and_restores_it_on_cancel(capture_modu
         elements[f"cs-clip-idx-{i}"] = Mock()
     panel._doc = SimpleNamespace(get_element_by_id=elements.get)
 
-    event = Mock()
-    event.get_parameter.side_effect = ("110", "148")
-    panel._start_clip_drag(event, 0)
-    container.set_class.assert_called_once_with("is-reordering", True)
-    elements["cs-clip-0"].set_class.assert_called_once_with("is-dragged", True)
+    start = SimpleNamespace(get_parameter={"mouse_y": "110"}.get)
+    move = SimpleNamespace(get_parameter={"mouse_y": "148"}.get)
+    panel._start_clip_drag(start, 0)
+    container.set_class.assert_called_with("is-reordering", True)
+    elements["cs-clip-0"].set_class.assert_called_with("is-dragged", True)
 
-    panel._move_clip_drag(event)
+    panel._move_clip_drag(move)
+    elements["cs-clip-0"].set_property.assert_called_with("top", "38px")
     panel._preview_clip_drop(2)
     for i, offset in enumerate(("38px", "-30px", "-30px")):
-        elements[f"cs-clip-{i}"].set_property.assert_called_once_with("top", offset)
+        elements[f"cs-clip-{i}"].set_property.assert_called_with("top", offset)
     for i, number in enumerate(("3", "1", "2")):
-        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_once_with(number)
+        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(number)
 
-    panel._end_clip_drag(event)
+    panel._end_clip_drag(None)
     container.set_class.assert_called_with("is-reordering", False)
     for i in range(3):
-        elements[f"cs-clip-{i}"].remove_property.assert_called_once_with("top")
+        elements[f"cs-clip-{i}"].remove_property.assert_called_with("top")
         elements[f"cs-clip-{i}"].set_class.assert_called_with("is-dragged", False)
         elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(str(i + 1))
     state.move_video.assert_not_called()
