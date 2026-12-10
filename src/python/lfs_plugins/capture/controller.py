@@ -20,7 +20,7 @@ from typing import Any
 import lichtfeld as lf
 
 from ..bert_tokenizer import BertTokenizer
-from ..preview_masking import DEFAULT_SEMANTIC_CONFIDENCE, PERSON_DESCRIPTION
+from ..preview_masking import DEFAULT_SEMANTIC_CONFIDENCE_PCT, PERSON_DESCRIPTION
 from ..rml_keys import native_key
 from . import masks as mk
 from . import preferences as prefs
@@ -2077,7 +2077,7 @@ class CaptureController(SlamHandoffMixin):
             if self._people_tokenizer is None:
                 self._people_tokenizer = BertTokenizer.load()
             semantic = {"descriptions": [list(self._people_tokenizer.encode(PERSON_DESCRIPTION))],
-                        "confidence": DEFAULT_SEMANTIC_CONFIDENCE / 100.0}
+                        "confidence": DEFAULT_SEMANTIC_CONFIDENCE_PCT / 100.0}
         except (OSError, EOFError, ValueError):
             self.people_status = lf.ui.tr("image_preview.sam_semantic_resource_error")
             self.touch()

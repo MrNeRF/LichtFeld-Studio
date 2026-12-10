@@ -1089,16 +1089,19 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> preview_masks;
         std::unordered_map<uint64_t, std::filesystem::path> mask_paths;
         std::filesystem::path staging_frames_dir;
-        std::filesystem::path owned_masks_dir;
+        std::filesystem::path owned_work_root;
         bool discard_cancelled_masks = false;
 
         ~Impl() {
             const bool discarded = cancel_flag.exchange(true, std::memory_order_acq_rel);
             if (worker.joinable())
                 worker.join();
-            removeDirQuietly(staging_frames_dir);
-            if (discard_cancelled_masks && discarded)
-                removeDirQuietly(owned_masks_dir);
+            // The destructor can itself request cancellation. Inspect the final
+            // status after the worker has stopped before releasing its private files.
+            if (discard_cancelled_masks && (discarded || status.cancelled || !status.error.empty()))
+                removeDirQuietly(owned_work_root);
+            else
+                removeDirQuietly(staging_frames_dir);
         }
     };
 
@@ -1245,6 +1248,7 @@ namespace lfs::slam {
                     work_root = core::native_fs::temp_directory_path() /
                                 ("lfs_capture_masks_" + core::generate_uuid_v4().to_string());
                 }
+                impl_->owned_work_root = work_root;
                 frames_dir = work_root / "frames";
                 masks_dir = work_root / "masks";
                 core::native_fs::create_directories(frames_dir);
@@ -1252,7 +1256,6 @@ namespace lfs::slam {
                 {
                     std::lock_guard lock(impl_->mutex);
                     impl_->staging_frames_dir = frames_dir;
-                    impl_->owned_masks_dir = masks_dir;
                     impl_->status.stage = "staging";
                     impl_->status.total = selected.size();
                     impl_->status.completed = 0;
