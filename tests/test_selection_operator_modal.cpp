@@ -206,6 +206,19 @@ protected:
     std::unique_ptr<OperatorContext> context_;
 };
 
+TEST_F(SelectionOperatorModalTest, CancelledStrokeReleasesModalInput) {
+    SelectionStrokeOperator op;
+    OperatorProperties props;
+    props.set("mode", 2);
+    props.set("op", 0);
+    props.set("x", 0.0);
+    props.set("y", 0.0);
+    ASSERT_EQ(op.invoke(*context_, props), OperatorResult::RUNNING_MODAL);
+
+    service().cancelInteractiveSelection();
+    EXPECT_EQ(dispatch(op, key_press(lfs::vis::input::KEY_ESCAPE), props), OperatorResult::CANCELLED);
+}
+
 TEST_F(SelectionOperatorModalTest, PolygonOperatorUndoesOnlyFromBoundActionAndUnboundKeysPassThrough) {
     set_initial_selection({1, 0});
     service().setTestingScreenPositions(make_screen_positions({

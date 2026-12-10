@@ -3972,6 +3972,7 @@ namespace lfs::vis {
     }
 
     void SelectionService::clearInteractivePreviewState() {
+        passive_ring_preview_key_valid_ = false;
         if (rendering_manager_) {
             rendering_manager_->clearSelectionPreviews();
             rendering_manager_->markDirty(DirtyFlag::SELECTION, lfs::vis::FrameReason::Selection);

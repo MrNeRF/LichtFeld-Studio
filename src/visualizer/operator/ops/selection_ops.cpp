@@ -100,7 +100,7 @@ namespace lfs::vis::op {
 
     OperatorResult SelectionStrokeOperator::modal(OperatorContext& ctx, OperatorProperties& /*props*/) {
         auto* const service = ctx.scene().getSelectionService();
-        if (!service) {
+        if (!service || !service->isInteractiveSelectionActive()) {
             return OperatorResult::CANCELLED;
         }
 

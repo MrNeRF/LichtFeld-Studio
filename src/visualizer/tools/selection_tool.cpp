@@ -7,6 +7,7 @@
 #include "gui/gui_focus_state.hpp"
 #include "gui/gui_manager.hpp"
 #include "input/sdl_coordinate_utils.hpp"
+#include "operator/operator_registry.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
@@ -359,6 +360,10 @@ namespace lfs::vis::tools {
 
     void SelectionTool::onSelectionModeChanged() {
         if (!tool_context_) {
+            return;
+        }
+        if (op::operators().isModal(op::BuiltinOp::SelectionStroke)) {
+            op::operators().cancelModalOperator();
             return;
         }
         if (auto* const sm = tool_context_->getSceneManager()) {
