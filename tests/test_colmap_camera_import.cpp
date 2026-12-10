@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/scene.hpp"
+#include "io/formats/colmap.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/training/training_manager.hpp"
@@ -145,6 +146,26 @@ TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles
         ASSERT_NE(sm.getScene().getInitialPointCloud(), nullptr);
         EXPECT_EQ(sm.getScene().getInitialPointCloud()->size(), 4);
     }
+
+    const auto source = sm.getColmapExportSource();
+    ASSERT_TRUE(source.has_value());
+    EXPECT_TRUE(source->from_scene);
+    ASSERT_NE(source->original_points, nullptr);
+
+    const auto snapshot = sm.captureColmapExportSnapshot(source->original_points);
+    const auto destination = temp_dir_ / "exported" / "sparse" / "0";
+    const auto written = lfs::io::write_colmap_reconstruction(
+        staging, destination, snapshot.cameras, snapshot.point_cloud.get(), snapshot.point_cloud_transform,
+        {.from_scene = source->from_scene});
+    ASSERT_TRUE(written.has_value()) << written.error().message;
+    EXPECT_TRUE(fs::exists(destination / "cameras.bin"));
+    EXPECT_TRUE(fs::exists(destination / "points3D.bin"));
+    const auto roundtrip = lfs::io::read_colmap_cameras_only(destination);
+    ASSERT_TRUE(roundtrip.has_value()) << roundtrip.error().message;
+    const auto& cameras = std::get<0>(*roundtrip);
+    ASSERT_EQ(cameras.size(), 2u);
+    EXPECT_EQ(cameras.at(1)->image_name(), "frame_0001.jpg");
+    EXPECT_FLOAT_EQ(cameras.at(1)->T().to_vector()[0], 1.0f);
 
     // Clearing the scene drops the in-memory backup so unrelated loads still validate disk paths.
     ASSERT_TRUE(sm.clear());

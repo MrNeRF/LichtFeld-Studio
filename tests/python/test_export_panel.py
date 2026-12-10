@@ -93,7 +93,14 @@ def _install_lf_stub(monkeypatch):
         ),
         get_content_type=lambda: state.content_type,
     )
-    lf_stub.get_colmap_sparse_source_path = lambda: state.colmap_source_path
+    def colmap_export_info():
+        if not state.colmap_source_path:
+            return None
+        folder = Path(state.colmap_source_path)
+        binary = (folder / "cameras.bin").is_file() and (folder / "images.bin").is_file()
+        return state.colmap_source_path, "bin" if binary else "txt"
+
+    lf_stub.get_colmap_export_info = colmap_export_info
     lf_stub.get_scene = lambda: SimpleNamespace(
         get_nodes=lambda: list(state.nodes),
         active_camera_count=state.active_camera_count,

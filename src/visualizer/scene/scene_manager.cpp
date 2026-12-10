@@ -3387,6 +3387,74 @@ namespace lfs::vis {
         syncDatasetCameraFrustumsToRenderSettings();
     }
 
+    std::optional<SceneManager::ColmapExportSource> SceneManager::getColmapExportSource() const {
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard lock(state_mutex_);
+            if (content_type_ != ContentType::Dataset || dataset_path_.empty())
+                return std::nullopt;
+            if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == "slam_in_memory" &&
+                in_memory_dataset_backup_->staging_root == dataset_path_) {
+                return ColmapExportSource{
+                    .folder = dataset_path_,
+                    .from_scene = true,
+                    .original_points = in_memory_dataset_backup_->point_cloud};
+            }
+            dataset_path = dataset_path_;
+        }
+
+        auto sparse_path = lfs::io::find_colmap_sparse_model_path(dataset_path);
+        if (!sparse_path)
+            return std::nullopt;
+        std::error_code ec;
+        const bool binary = lfs::core::native_fs::exists(*sparse_path / "cameras.bin", ec) &&
+                            lfs::core::native_fs::exists(*sparse_path / "images.bin", ec);
+        return ColmapExportSource{.folder = std::move(*sparse_path), .binary = binary};
+    }
+
+    SceneManager::ColmapExportSnapshot SceneManager::captureColmapExportSnapshot(
+        std::shared_ptr<const core::PointCloud> original_points) const {
+        const auto& scene = getScene();
+        const auto cameras = scene.getAllCameras();
+        ColmapExportSnapshot snapshot;
+        snapshot.cameras.reserve(cameras.size());
+        for (const auto& camera : cameras) {
+            if (!camera)
+                continue;
+            snapshot.cameras.push_back(io::ColmapCameraWriteData{
+                .camera = camera,
+                .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
+            });
+        }
+
+        if (const auto* node = scene.getDatasetPointCloudNode()) {
+            if (scene.isNodeEffectivelyVisible(node->id)) {
+                snapshot.point_cloud = node->point_cloud;
+                snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+            }
+        } else {
+            snapshot.point_cloud = original_points;
+        }
+        // If no live POINTCLOUD node exists (e.g. the splat model replaced it
+        // once training started), the export will fall through to the source
+        // COLMAP points3D file. Those points are in the original COLMAP frame
+        // and the writer otherwise leaves them untransformed, which makes the
+        // exported cameras (which DO get a world transform) inconsistent with
+        // the points after the user reorients the scene. Anchor the point
+        // transform to the DATASET node so points and cameras share the same
+        // user-applied orientation.
+        if (!snapshot.point_cloud || snapshot.point_cloud == original_points) {
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::DATASET) {
+                    snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+                    break;
+                }
+            }
+        }
+
+        return snapshot;
+    }
+
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
         const std::filesystem::path& path,
         const lfs::core::param::TrainingParameters& params,

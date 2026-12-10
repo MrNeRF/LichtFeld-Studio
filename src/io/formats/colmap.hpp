@@ -223,6 +223,8 @@ namespace lfs::io {
 
     struct ColmapWriteOptions {
         ColmapWriteFormat format = ColmapWriteFormat::Auto;
+        // An in-memory SLAM dataset has no source sparse records or observation tracks.
+        bool from_scene = false;
     };
 
     /**

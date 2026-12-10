@@ -213,65 +213,22 @@ namespace lfs::vis::gui {
         return plan;
     }
 
-    struct ColmapExportSnapshot {
+    struct ColmapExportRequest {
+        SceneManager::ColmapExportSnapshot snapshot;
         std::filesystem::path source_path;
-        std::vector<io::ColmapCameraWriteData> cameras;
-        std::shared_ptr<const core::PointCloud> point_cloud;
-        glm::mat4 point_cloud_transform{1.0f};
+        bool from_scene;
     };
 
-    [[nodiscard]] std::expected<ColmapExportSnapshot, std::string>
-    makeColmapExportSnapshot(const lfs::vis::SceneManager& scene_manager) {
-        if (!scene_manager.hasDataset()) {
+    std::expected<ColmapExportRequest, std::string> makeColmapExportSnapshot(const SceneManager& scene_manager) {
+        if (!scene_manager.hasDataset())
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_DATASET));
-        }
-
-        const auto source_path = scene_manager.getDatasetPath();
-        if (source_path.empty()) {
+        const auto source = scene_manager.getColmapExportSource();
+        if (!source)
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_SOURCE_PATH));
-        }
-
-        const auto& scene = scene_manager.getScene();
-        auto cameras = scene.getAllCameras();
-        if (cameras.empty()) {
+        auto snapshot = scene_manager.captureColmapExportSnapshot(source->original_points);
+        if (snapshot.cameras.empty())
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_CAMERAS));
-        }
-
-        ColmapExportSnapshot snapshot;
-        snapshot.source_path = source_path;
-        snapshot.cameras.reserve(cameras.size());
-        for (const auto& camera : cameras) {
-            if (!camera)
-                continue;
-            snapshot.cameras.push_back(io::ColmapCameraWriteData{
-                .camera = camera,
-                .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
-            });
-        }
-
-        if (const auto* node = scene.getDatasetPointCloudNode();
-            node && scene.isNodeEffectivelyVisible(node->id)) {
-            snapshot.point_cloud = node->point_cloud;
-            snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
-        }
-        // If no live POINTCLOUD node exists (e.g. the splat model replaced it
-        // once training started), the export will fall through to the source
-        // COLMAP points3D file. Those points are in the original COLMAP frame
-        // and the writer otherwise leaves them untransformed, which makes the
-        // exported cameras (which DO get a world transform) inconsistent with
-        // the points after the user reorients the scene. Anchor the point
-        // transform to the DATASET node so points and cameras share the same
-        // user-applied orientation.
-        if (!snapshot.point_cloud) {
-            for (const auto* node : scene.getNodes()) {
-                if (node && node->type == core::NodeType::DATASET) {
-                    snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
-                    break;
-                }
-            }
-        }
-
-        return snapshot;
+        return ColmapExportRequest{std::move(snapshot), source->folder, source->from_scene};
     }
 
     template <typename F>
@@ -2462,10 +2419,10 @@ namespace lfs::vis::gui {
                         auto result = io::write_colmap_reconstruction(
                             snapshot.source_path,
                             path,
-                            snapshot.cameras,
-                            snapshot.point_cloud.get(),
-                            snapshot.point_cloud_transform,
-                            io::ColmapWriteOptions{.format = io::ColmapWriteFormat::Auto});
+                            snapshot.snapshot.cameras,
+                            snapshot.snapshot.point_cloud.get(),
+                            snapshot.snapshot.point_cloud_transform,
+                            io::ColmapWriteOptions{.from_scene = snapshot.from_scene});
                         if (result) {
                             success = true;
                             update_stage(1.0f, LOC(lichtfeld::Strings::Runtime::TASK_COMPLETE));
